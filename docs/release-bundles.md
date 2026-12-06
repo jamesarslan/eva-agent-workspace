@@ -23,7 +23,7 @@ cargo run -p xtask -- sizes
 
 ## Third-party notices
 
-Every bundle carries `THIRD-PARTY-NOTICES.txt`. It lists each third-party package that the shipped programs use as a normal dependency on the build target (not dev or build dependencies), with its version, licence and repository, and then the licence texts read from each package's source. Identical texts are printed once. The file is made from `cargo metadata`, so no extra tool is needed, and the same `Cargo.lock` and target always give the same bytes.
+Every bundle carries `THIRD-PARTY-NOTICES.txt`. It lists each third-party package that is built into the shipped programs as a normal dependency on the build target (not dev or build dependencies, and not optional dependencies the build leaves off), with its version, licence and repository, and then the licence texts read from each package's source. Identical texts are printed once. The list comes from `cargo tree` and the licences from `cargo metadata`, so no extra tool is needed, and the same `Cargo.lock` and target always give the same bytes.
 
 `dist` stops with a plain message naming the package when a package gives no licence at all, or uses a licence that is not on the allow-list in `crates/xtask/src/notices.rs`.
 

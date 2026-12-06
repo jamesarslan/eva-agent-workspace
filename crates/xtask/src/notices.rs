@@ -1,8 +1,13 @@
 //! `THIRD-PARTY-NOTICES.txt`: the licences of the third-party crates built into the shipped programs.
 //!
-//! The list comes from `cargo metadata` (no extra tool), limited to the packages reachable from the
-//! four shipped binaries through normal dependencies for one target. The text is deterministic and
-//! never contains a local path.
+//! `cargo tree` names the packages the four shipped binaries are built from for one target, through
+//! normal dependencies and with the features the build really turns on. `cargo metadata` gives each
+//! package's licence and source folder. Both come with cargo, so no extra tool is needed. The text
+//! is deterministic and never contains a local path.
+//!
+//! The dependency graph in `cargo metadata` is not used for the list: it also holds optional
+//! dependencies that the build never turns on, for example one named only in a `dep?/feature`
+//! entry, or one turned on by a feature that only another platform uses.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -80,7 +85,7 @@ pub fn rustc_version_command(workspace_root: &Path) -> CommandSpec {
     }
 }
 
-/// `cargo metadata` for the workspace, with only the dependencies used on `target_triple`.
+/// `cargo metadata` for the workspace, with only the packages used on `target_triple`.
 pub fn cargo_metadata_command(workspace_root: &Path, target_triple: &str) -> CommandSpec {
     CommandSpec {
         program: "cargo".to_string(),
@@ -92,6 +97,41 @@ pub fn cargo_metadata_command(workspace_root: &Path, target_triple: &str) -> Com
             "--filter-platform".to_string(),
             target_triple.to_string(),
         ],
+        cwd: workspace_root.to_path_buf(),
+        env: Vec::new(),
+    }
+}
+
+/// `cargo tree` for the workspace packages in `packages`: one `name vX.Y.Z ...` line for every
+/// package built into them on `target_triple` through normal dependencies (not dev or build
+/// dependencies). Like `cargo build`, it turns on the features of all the packages together.
+pub fn cargo_tree_command(
+    workspace_root: &Path,
+    target_triple: &str,
+    packages: &[String],
+) -> CommandSpec {
+    let mut args: Vec<String> = [
+        "tree",
+        "--locked",
+        "--target",
+        target_triple,
+        "--edges",
+        "normal",
+        "--prefix",
+        "none",
+        "--format",
+        "{p}",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    for pkg in packages {
+        args.push("--package".to_string());
+        args.push(pkg.clone());
+    }
+    CommandSpec {
+        program: "cargo".to_string(),
+        args,
         cwd: workspace_root.to_path_buf(),
         env: Vec::new(),
     }
@@ -118,27 +158,41 @@ pub fn host_target_triple(
         .ok_or_else(|| "`rustc -vV` did not report a host target.".to_string())
 }
 
-/// Build the notices text for the host target: run `rustc -vV` and `cargo metadata`, check the
-/// licence policy, and read the licence files.
+/// Build the notices text for the host target: run `rustc -vV`, `cargo metadata` and `cargo tree`,
+/// check the licence policy, and read the licence files.
 pub fn generate_notices(
     runner: &dyn CommandRunner,
     workspace_root: &Path,
 ) -> Result<String, String> {
     let triple = host_target_triple(runner, workspace_root)?;
-    let out = runner.run(&cargo_metadata_command(workspace_root, &triple))?;
-    if !out.success() {
+    let metadata = runner.run(&cargo_metadata_command(workspace_root, &triple))?;
+    if !metadata.success() {
         return Err(format!(
             "`cargo metadata` failed (exit {}): {}",
-            out.status_code,
-            out.stderr.trim()
+            metadata.status_code,
+            metadata.stderr.trim()
         ));
     }
-    notices_from_metadata(&out.stdout, &triple)
+    let shipped = shipped_packages(&metadata.stdout)?;
+    let tree = runner.run(&cargo_tree_command(workspace_root, &triple, &shipped))?;
+    if !tree.success() {
+        return Err(format!(
+            "`cargo tree` failed (exit {}): {}",
+            tree.status_code,
+            tree.stderr.trim()
+        ));
+    }
+    notices_from_cargo(&metadata.stdout, &tree.stdout, &triple)
 }
 
-/// Build the notices text from `cargo metadata` JSON for `target_triple`.
-pub fn notices_from_metadata(metadata_json: &str, target_triple: &str) -> Result<String, String> {
-    let packages = third_party_packages(metadata_json)?;
+/// Build the notices text for `target_triple` from `cargo metadata` JSON and the `cargo tree`
+/// output of [`cargo_tree_command`].
+pub fn notices_from_cargo(
+    metadata_json: &str,
+    tree_output: &str,
+    target_triple: &str,
+) -> Result<String, String> {
+    let packages = third_party_packages(metadata_json, tree_output)?;
     check_licence_policy(&packages)?;
     render_notices(&packages, target_triple)
 }
@@ -156,100 +210,125 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Every package that is not a workspace member and is reachable from the packages that build the
-/// shipped binaries through normal dependencies only, sorted by name then version.
-pub fn third_party_packages(metadata_json: &str) -> Result<Vec<ThirdPartyPackage>, String> {
-    let meta: Value = serde_json::from_str(metadata_json)
-        .map_err(|e| format!("could not read `cargo metadata` output: {e}"))?;
+/// The package list and the workspace member ids of `cargo metadata` output.
+fn packages_and_members(meta: &Value) -> Result<(&[Value], BTreeSet<&str>), String> {
     let packages = meta
         .get("packages")
         .and_then(Value::as_array)
         .ok_or_else(|| "`cargo metadata` output has no package list.".to_string())?;
-    let members: BTreeSet<&str> = meta
+    let members = meta
         .get("workspace_members")
         .and_then(Value::as_array)
         .ok_or_else(|| "`cargo metadata` output has no workspace member list.".to_string())?
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    let nodes = meta
-        .get("resolve")
-        .and_then(|r| r.get("nodes"))
-        .and_then(Value::as_array)
-        .ok_or_else(|| "`cargo metadata` output has no dependency graph.".to_string())?;
+    Ok((packages, members))
+}
 
-    let by_id: BTreeMap<&str, &Value> = packages
-        .iter()
-        .filter_map(|p| p.get("id").and_then(Value::as_str).map(|id| (id, p)))
-        .collect();
+fn parse_metadata(metadata_json: &str) -> Result<Value, String> {
+    serde_json::from_str(metadata_json)
+        .map_err(|e| format!("could not read `cargo metadata` output: {e}"))
+}
 
-    // The roots are the workspace packages that build the shipped binaries.
-    let mut roots: Vec<&str> = Vec::new();
+fn is_member(package: &Value, members: &BTreeSet<&str>) -> bool {
+    package
+        .get("id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| members.contains(id))
+}
+
+/// Names of the workspace packages that build the shipped binaries, each once.
+fn shipped_package_names(
+    packages: &[Value],
+    members: &BTreeSet<&str>,
+) -> Result<Vec<String>, String> {
+    let mut names: Vec<String> = Vec::new();
     for bin in SHIPPED_BINS {
-        let found = packages.iter().find(|p| {
-            let is_member = p
-                .get("id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| members.contains(id));
-            is_member && builds_bin(p, bin)
-        });
-        let id = found
-            .and_then(|p| p.get("id"))
-            .and_then(Value::as_str)
+        let name = packages
+            .iter()
+            .find(|p| is_member(p, members) && builds_bin(p, bin))
+            .and_then(|p| str_field(p, "name"))
             .ok_or_else(|| {
                 format!("No workspace package in `cargo metadata` builds the program `{bin}`.")
             })?;
-        roots.push(id);
+        if !names.contains(&name) {
+            names.push(name);
+        }
     }
+    Ok(names)
+}
 
-    let mut normal_deps: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for node in nodes {
-        let Some(id) = node.get("id").and_then(Value::as_str) else {
+/// Names of the workspace packages that build the shipped binaries, read from `cargo metadata`
+/// JSON. These are the packages [`cargo_tree_command`] asks about.
+pub fn shipped_packages(metadata_json: &str) -> Result<Vec<String>, String> {
+    let meta = parse_metadata(metadata_json)?;
+    let (packages, members) = packages_and_members(&meta)?;
+    shipped_package_names(packages, &members)
+}
+
+/// The `(name, version)` of every package in the output of [`cargo_tree_command`]. Each line starts
+/// with `name vX.Y.Z`; what follows it (a source, `(proc-macro)`, or `(*)` for a package already
+/// shown) is not needed.
+fn tree_packages(tree_output: &str) -> Result<BTreeSet<(String, String)>, String> {
+    let mut found = BTreeSet::new();
+    for line in tree_output.lines() {
+        let mut words = line.split_whitespace();
+        let Some(name) = words.next() else {
             continue;
         };
-        let mut deps = Vec::new();
-        for dep in node
-            .get("deps")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let is_normal = dep
-                .get("dep_kinds")
-                .and_then(Value::as_array)
-                .is_some_and(|kinds| {
-                    kinds
-                        .iter()
-                        .any(|k| k.get("kind").is_none_or(Value::is_null))
-                });
-            if let (true, Some(pkg)) = (is_normal, dep.get("pkg").and_then(Value::as_str)) {
-                deps.push(pkg);
-            }
-        }
-        normal_deps.insert(id, deps);
+        let version = words
+            .next()
+            .and_then(|word| word.strip_prefix('v'))
+            .filter(|version| !version.is_empty())
+            .ok_or_else(|| format!("could not read the `cargo tree` line `{}`.", line.trim()))?;
+        found.insert((name.to_string(), version.to_string()));
     }
+    Ok(found)
+}
 
-    let mut seen: BTreeSet<&str> = roots.iter().copied().collect();
-    let mut stack = roots;
-    while let Some(id) = stack.pop() {
-        for &dep in normal_deps.get(id).map(Vec::as_slice).unwrap_or(&[]) {
-            if seen.insert(dep) {
-                stack.push(dep);
-            }
+/// Every package in the `cargo tree` output that is not a workspace member, with its licence and
+/// source folder from `cargo metadata`, sorted by name then version.
+pub fn third_party_packages(
+    metadata_json: &str,
+    tree_output: &str,
+) -> Result<Vec<ThirdPartyPackage>, String> {
+    let meta = parse_metadata(metadata_json)?;
+    let (packages, members) = packages_and_members(&meta)?;
+    let built = tree_packages(tree_output)?;
+    for shipped in shipped_package_names(packages, &members)? {
+        if !built.iter().any(|(name, _)| *name == shipped) {
+            return Err(format!(
+                "`cargo tree` does not list the workspace package `{shipped}`."
+            ));
         }
     }
 
     let mut result = Vec::new();
-    for id in seen {
-        if members.contains(id) {
+    for (name, version) in built {
+        let same: Vec<&Value> = packages
+            .iter()
+            .filter(|p| {
+                p.get("name").and_then(Value::as_str) == Some(name.as_str())
+                    && p.get("version").and_then(Value::as_str) == Some(version.as_str())
+            })
+            .collect();
+        let pkg = match same.as_slice() {
+            [pkg] => *pkg,
+            [] => {
+                return Err(format!(
+                    "`cargo tree` lists `{name} {version}`, but `cargo metadata` does not describe it."
+                ));
+            }
+            _ => {
+                return Err(format!(
+                    "`cargo metadata` describes more than one package `{name} {version}`, so the notices cannot tell which one is built."
+                ));
+            }
+        };
+        if is_member(pkg, &members) {
             continue;
         }
-        let pkg = by_id.get(id).ok_or_else(|| {
-            format!("`cargo metadata` lists dependency `{id}` without its package.")
-        })?;
-        let name = str_field(pkg, "name")
-            .ok_or_else(|| format!("`cargo metadata` lists package `{id}` without a name."))?;
-        let version = str_field(pkg, "version").unwrap_or_default();
         let manifest_path = pkg
             .get("manifest_path")
             .and_then(Value::as_str)

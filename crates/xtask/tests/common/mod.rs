@@ -1,5 +1,5 @@
-//! Shared fixture for the third-party notices: a small `cargo metadata` graph and package folders
-//! with licence files in a temporary folder.
+//! Shared fixture for the third-party notices: small `cargo metadata` and `cargo tree` outputs and
+//! package folders with licence files in a temporary folder.
 #![allow(dead_code)]
 
 use std::fs;
@@ -26,11 +26,34 @@ fn ws_id(name: &str) -> String {
     format!("path+file:///ws/{name}#0.1.0")
 }
 
+/// What `cargo tree` prints for the fixture's shipped packages: the workspace members, then the
+/// third-party packages alpha 0.9.0, alpha 0.10.0, alpha 1.0.0, beta 0.2.0, delta 1.1.0,
+/// epsilon 0.1.0 and gamma 2.0.0, with the extra words cargo adds after some lines.
+pub const FIXTURE_TREE: &str = "\
+demo-cli v0.1.0 (/ws/demo-cli)
+ws-core v0.1.0 (/ws/ws-core)
+delta v1.1.0
+epsilon v0.1.0
+alpha v1.0.0
+
+demo-daemon v0.1.0 (/ws/demo-daemon)
+alpha v0.9.0
+beta v0.2.0 (proc-macro)
+
+demo-wb v0.1.0 (/ws/demo-wb)
+gamma v2.0.0
+ws-core v0.1.0 (/ws/ws-core) (*)
+
+demo-evals v0.1.0 (/ws/demo-evals)
+alpha v0.10.0 (registry `example`)
+";
+
 /// Write the package folders under `root` and return the matching `cargo metadata` JSON value.
 ///
-/// Reachable third-party packages: alpha 0.9.0, alpha 0.10.0, alpha 1.0.0, beta 0.2.0,
-/// delta 1.1.0, epsilon 0.1.0 and gamma 2.0.0. Not reachable: dev-only, dev-child, build-only and
-/// tool-only (only behind a dev or build dependency, or only used by a workspace tool).
+/// Besides the packages in [`FIXTURE_TREE`], it describes packages that are not built into the
+/// shipped programs, as real `cargo metadata` output does: dev-only, dev-child, build-only,
+/// tool-only and optional-only (behind a dev or build dependency, used only by a workspace tool,
+/// or an optional dependency that no feature turns on).
 pub fn fixture_metadata(root: &Path) -> Value {
     let reg = root.join("registry");
     let ws = root.join("ws");
@@ -136,7 +159,13 @@ pub fn fixture_metadata(root: &Path) -> Value {
         Value::Null,
         &[("UNLICENSE", b"This is free and unencumbered software.\n")],
     );
-    for name in ["dev-only", "dev-child", "build-only", "tool-only"] {
+    for name in [
+        "dev-only",
+        "dev-child",
+        "build-only",
+        "tool-only",
+        "optional-only",
+    ] {
         let text = format!("Licence of {name}.\n");
         third(
             name,
@@ -176,47 +205,12 @@ pub fn fixture_metadata(root: &Path) -> Value {
     member("ws-core", &[]);
     member("demo-xtask", &["xtask"]);
 
-    let normal = json!([{"kind": null, "target": null}]);
-    let dev = json!([{"kind": "dev", "target": null}]);
-    let build = json!([{"kind": "build", "target": null}]);
-    let both = json!([{"kind": "dev", "target": null}, {"kind": null, "target": null}]);
-    let dep = |pkg: String, kinds: &Value| json!({"name": "x", "pkg": pkg, "dep_kinds": kinds});
-
-    let nodes = json!([
-        {"id": ws_id("demo-cli"), "deps": [
-            dep(ws_id("ws-core"), &normal),
-            dep(id("alpha", "1.0.0"), &normal),
-            dep(id("dev-only", "1.0.0"), &dev),
-            dep(id("build-only", "1.0.0"), &build),
-        ]},
-        {"id": ws_id("demo-daemon"), "deps": [
-            dep(id("alpha", "0.9.0"), &normal),
-            dep(id("beta", "0.2.0"), &both),
-        ]},
-        {"id": ws_id("demo-wb"), "deps": [dep(id("gamma", "2.0.0"), &normal)]},
-        {"id": ws_id("demo-evals"), "deps": [dep(id("alpha", "0.10.0"), &normal)]},
-        {"id": ws_id("ws-core"), "deps": [dep(id("delta", "1.1.0"), &normal)]},
-        {"id": ws_id("demo-xtask"), "deps": [dep(id("tool-only", "1.0.0"), &normal)]},
-        {"id": id("delta", "1.1.0"), "deps": [dep(id("epsilon", "0.1.0"), &normal)]},
-        {"id": id("dev-only", "1.0.0"), "deps": [dep(id("dev-child", "1.0.0"), &normal)]},
-        {"id": id("alpha", "1.0.0"), "deps": []},
-        {"id": id("alpha", "0.9.0"), "deps": []},
-        {"id": id("alpha", "0.10.0"), "deps": []},
-        {"id": id("beta", "0.2.0"), "deps": []},
-        {"id": id("gamma", "2.0.0"), "deps": []},
-        {"id": id("epsilon", "0.1.0"), "deps": []},
-        {"id": id("dev-child", "1.0.0"), "deps": []},
-        {"id": id("build-only", "1.0.0"), "deps": []},
-        {"id": id("tool-only", "1.0.0"), "deps": []},
-    ]);
-
     json!({
         "packages": packages,
         "workspace_members": [
             ws_id("demo-cli"), ws_id("demo-daemon"), ws_id("demo-wb"), ws_id("demo-evals"),
             ws_id("ws-core"), ws_id("demo-xtask"),
         ],
-        "resolve": {"nodes": nodes, "root": null},
         "version": 1,
     })
 }
@@ -230,7 +224,8 @@ pub fn set_package_field(meta: &mut Value, name: &str, field: &str, value: Value
     }
 }
 
-/// Answer `rustc -vV` and `cargo metadata` the way the real tools do; `None` for anything else.
+/// Answer `rustc -vV`, `cargo metadata` and `cargo tree` the way the real tools do (`cargo tree`
+/// with [`FIXTURE_TREE`]); `None` for anything else.
 pub fn fake_toolchain_reply(spec: &CommandSpec, metadata_json: &str) -> Option<CommandOutput> {
     let ok = |stdout: String| CommandOutput {
         status_code: 0,
@@ -244,6 +239,9 @@ pub fn fake_toolchain_reply(spec: &CommandSpec, metadata_json: &str) -> Option<C
     }
     if spec.program == "cargo" && spec.args.first().map(String::as_str) == Some("metadata") {
         return Some(ok(metadata_json.to_string()));
+    }
+    if spec.program == "cargo" && spec.args.first().map(String::as_str) == Some("tree") {
+        return Some(ok(FIXTURE_TREE.to_string()));
     }
     None
 }
