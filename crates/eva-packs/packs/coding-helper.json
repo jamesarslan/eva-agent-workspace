@@ -1,0 +1,20 @@
+{
+  "id": "coding-helper",
+  "name": "Coding helper",
+  "summary": "Help with reading code, writing changes, and checking tests in your software projects. Eva sets up a local model suited to code along with web and Python starter helpers, and suggests optional developer connections.",
+  "needs": [
+    "About 6 GB of disk",
+    "A graphics card with 8 GB of memory or more",
+    "Node.js for the suggested plugins"
+  ],
+  "model_kind": "good_at_code",
+  "kits": [
+    "web",
+    "python-data"
+  ],
+  "suggested_plugins": [
+    "github",
+    "context7"
+  ],
+  "optional_services": []
+}

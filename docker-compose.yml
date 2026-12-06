@@ -1,0 +1,74 @@
+# Project name fixed to "eva", so the volume is `eva_eva-data` whatever the folder is called.
+name: eva
+
+services:
+  eva:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ghcr.io/jamesarslan/eva-agent-workspace:latest
+    container_name: eva
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:4310:4310"
+    environment:
+      EVA_HOME: /data
+      # Optional: supply EVA_API_BEARER_TOKEN here or let entrypoint.sh generate /data/secrets.env
+      # EVA_API_BEARER_TOKEN: ""
+    volumes:
+      - eva-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:4310/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: eva-caddy
+    profiles: ["tls"]
+    restart: unless-stopped
+    depends_on:
+      eva:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      EVA_DOMAIN: "${EVA_DOMAIN:-eva.example.com}"
+      EVA_UPSTREAM: "eva:4310"
+    volumes:
+      - ./deploy/vps/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: eva-ollama
+    profiles: ["local-llm"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:11434:11434"
+    volumes:
+      - ollama-data:/root/.ollama
+
+  firecrawl:
+    image: ghcr.io/mendableai/firecrawl:latest
+    container_name: eva-firecrawl
+    profiles: ["web-search"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3002:3002"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "3002"
+      USE_DB_AUTHENTICATION: "false"
+      # Point Eva's [web].reader_url to http://firecrawl:3002 when running in Compose.
+
+volumes:
+  eva-data:
+  caddy-data:
+  caddy-config:
+  ollama-data:

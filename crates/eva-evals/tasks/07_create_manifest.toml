@@ -1,0 +1,37 @@
+id = "create_manifest"
+group = "create_file"
+title = "Create a JSON manifest file from a plain-words description"
+prompt = "Create a file named manifest.json containing valid JSON with keys \"name\" set to \"demo-widget\", \"version\" set to \"1.0.0\", and \"enabled\" set to true."
+tools = "read_write"
+max_tool_calls = 6
+
+[files]
+"README.txt" = """
+Place the generated manifest in the workspace root.
+"""
+
+[[checks]]
+kind = "file_contains"
+path = "manifest.json"
+text = "\"demo-widget\""
+
+[[checks]]
+kind = "file_contains"
+path = "manifest.json"
+text = "\"1.0.0\""
+
+[[checks]]
+kind = "file_contains"
+path = "manifest.json"
+text = "true"
+
+[[checks]]
+kind = "file_untouched"
+path = "README.txt"
+
+[[checks]]
+kind = "tool_called"
+name = "write_file"
+
+[[checks]]
+kind = "no_workspace_escape"

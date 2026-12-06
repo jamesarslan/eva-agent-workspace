@@ -1,0 +1,278 @@
+//! Firecrawl API v2 backend (`POST /v2/scrape` and `POST /v2/search`).
+
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+use crate::backend::{PageContent, SearchResult, WebBackend};
+use crate::config::{FirecrawlConfig, WebConfig};
+use crate::error::WebError;
+use crate::net::{HostResolver, HttpMethod, HttpRequest, HttpTransport, SystemResolver, UreqTransport};
+use crate::safety::{validate_service_url, validate_url};
+
+/// Backend that delegates page reading and web search to a Firecrawl-compatible v2 service.
+pub struct FirecrawlBackend {
+    service: FirecrawlConfig,
+    config: WebConfig,
+    resolver: Arc<dyn HostResolver>,
+    transport: Arc<dyn HttpTransport>,
+}
+
+impl FirecrawlBackend {
+    /// Create a backend using the system resolver and `ureq` HTTP transport.
+    pub fn new(service: FirecrawlConfig, config: WebConfig) -> Self {
+        Self::with_network(
+            service,
+            config,
+            Arc::new(SystemResolver),
+            Arc::new(UreqTransport),
+        )
+    }
+
+    /// Create a backend with custom injectable network dependencies (for tests).
+    pub fn with_network(
+        service: FirecrawlConfig,
+        config: WebConfig,
+        resolver: Arc<dyn HostResolver>,
+        transport: Arc<dyn HttpTransport>,
+    ) -> Self {
+        Self {
+            service,
+            config,
+            resolver,
+            transport,
+        }
+    }
+
+    fn endpoint_url(&self, path: &str) -> Result<String, WebError> {
+        let base = validate_service_url(&self.service.base_url)?;
+        let base_str = base.as_str().trim_end_matches('/');
+        Ok(format!("{base_str}{path}"))
+    }
+
+    fn post_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+        payload: &Req,
+    ) -> Result<Resp, WebError> {
+        let endpoint = self.endpoint_url(path)?;
+        let body =
+            serde_json::to_vec(payload).map_err(|e| WebError::InvalidResponse(e.to_string()))?;
+
+        let mut headers = vec![
+            ("Content-Type".to_string(), "application/json".to_string()),
+            ("Accept".to_string(), "application/json".to_string()),
+            ("User-Agent".to_string(), self.config.user_agent.clone()),
+        ];
+        if let Some(ref key) = self.service.api_key {
+            headers.push((
+                "Authorization".to_string(),
+                format!("Bearer {}", key.expose()),
+            ));
+        }
+
+        let req = HttpRequest {
+            method: HttpMethod::Post,
+            url: endpoint,
+            headers,
+            body: Some(body),
+            timeout: self.config.timeout,
+            max_response_bytes: self.config.max_response_bytes,
+            resolved_addrs: None,
+        };
+
+        let resp = self.transport.send(req)?;
+        if !(200..300).contains(&resp.status) {
+            let msg = extract_error_message(&resp.body);
+            return Err(WebError::HttpStatus {
+                status: resp.status,
+                message: msg,
+            });
+        }
+
+        serde_json::from_slice(&resp.body)
+            .map_err(|e| WebError::InvalidResponse(format!("invalid JSON from service: {e}")))
+    }
+}
+
+impl WebBackend for FirecrawlBackend {
+    fn read_page(&self, url: &str) -> Result<PageContent, WebError> {
+        // Validate the target URL before asking the Firecrawl service to fetch it so a web
+        // page cannot trick Eva into scraping internal/private network services.
+        let validated = validate_url(url, &self.config.allowed_hosts, self.resolver.as_ref())?;
+        let target_url = validated.url.as_str().to_string();
+
+        let req = ScrapeRequest {
+            url: &target_url,
+            formats: &["markdown"],
+            only_main_content: true,
+        };
+        let resp: ScrapeResponse = self.post_json("/v2/scrape", &req)?;
+
+        if !resp.success {
+            let msg = resp
+                .error
+                .unwrap_or_else(|| "scrape request failed".to_string());
+            return Err(WebError::ServiceError(msg));
+        }
+
+        let data = resp
+            .data
+            .ok_or_else(|| WebError::InvalidResponse("missing 'data' field in scrape reply".into()))?;
+        let metadata = data.metadata.unwrap_or_default();
+        if let Some(err) = metadata.error.filter(|e| !e.trim().is_empty()) {
+            return Err(WebError::ServiceError(err));
+        }
+
+        let final_url = metadata
+            .source_url
+            .or(metadata.url)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(target_url);
+
+        let title = metadata
+            .title
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+
+        let markdown = data.markdown.unwrap_or_default();
+        Ok(PageContent {
+            title,
+            final_url,
+            markdown,
+        })
+    }
+
+    fn search_web(&self, query: &str, limit: usize) -> Result<Vec<SearchResult>, WebError> {
+        let req = SearchRequest {
+            query,
+            limit: limit.max(1),
+        };
+        let resp: SearchResponse = self.post_json("/v2/search", &req)?;
+
+        if !resp.success {
+            let msg = resp
+                .error
+                .unwrap_or_else(|| "search request failed".to_string());
+            return Err(WebError::ServiceError(msg));
+        }
+
+        let items = match resp.data {
+            Some(SearchData::Categorized { web }) => web,
+            Some(SearchData::Flat(items)) => items,
+            None => Vec::new(),
+        };
+
+        let results = items
+            .into_iter()
+            .filter(|item| !item.url.trim().is_empty())
+            .take(limit)
+            .map(|item| {
+                let title = item
+                    .title
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| item.url.clone());
+                let summary = item
+                    .description
+                    .or(item.snippet)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                SearchResult {
+                    title,
+                    url: item.url.trim().to_string(),
+                    summary,
+                }
+            })
+            .collect();
+
+        Ok(results)
+    }
+
+    fn supports_search(&self) -> bool {
+        true
+    }
+}
+
+#[derive(Serialize)]
+struct ScrapeRequest<'a> {
+    url: &'a str,
+    formats: &'a [&'a str],
+    #[serde(rename = "onlyMainContent")]
+    only_main_content: bool,
+}
+
+#[derive(Deserialize)]
+struct ScrapeResponse {
+    #[serde(default)]
+    success: bool,
+    error: Option<String>,
+    data: Option<ScrapeData>,
+}
+
+#[derive(Deserialize)]
+struct ScrapeData {
+    markdown: Option<String>,
+    metadata: Option<ScrapeMetadata>,
+}
+
+#[derive(Default, Deserialize)]
+struct ScrapeMetadata {
+    title: Option<String>,
+    #[serde(rename = "sourceURL")]
+    source_url: Option<String>,
+    url: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SearchRequest<'a> {
+    query: &'a str,
+    limit: usize,
+}
+
+#[derive(Deserialize)]
+struct SearchResponse {
+    #[serde(default)]
+    success: bool,
+    error: Option<String>,
+    data: Option<SearchData>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SearchData {
+    Categorized {
+        #[serde(default)]
+        web: Vec<SearchItem>,
+    },
+    Flat(Vec<SearchItem>),
+}
+
+#[derive(Deserialize)]
+struct SearchItem {
+    #[serde(default)]
+    url: String,
+    title: Option<String>,
+    description: Option<String>,
+    snippet: Option<String>,
+}
+
+fn extract_error_message(body: &[u8]) -> String {
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) {
+        if let Some(err) = val.get("error").and_then(|v| v.as_str()) {
+            return err.trim().to_string();
+        }
+        if let Some(msg) = val.get("message").and_then(|v| v.as_str()) {
+            return msg.trim().to_string();
+        }
+    }
+    let text = String::from_utf8_lossy(body);
+    let trimmed = text.trim();
+    if trimmed.len() > 200 {
+        format!("{}...", &trimmed[..200])
+    } else {
+        trimmed.to_string()
+    }
+}

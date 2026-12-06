@@ -1,0 +1,709 @@
+//! HTTP routes for projects (folders that chats belong to), the folder picker, and renaming or
+//! moving a chat.
+//!
+//! - `GET /api/local/projects`, `POST /api/local/projects`
+//! - `PATCH /api/local/projects/{id}`, `DELETE /api/local/projects/{id}`
+//! - `GET /api/local/folders?path=…` (folders only, inside the home folder)
+//! - `PATCH /api/dots/{id}/threads/{thread_id}` (rename a chat, move it to a project or to none)
+//!
+//! Over the network (the bearer-protected router) a project folder must be inside the home folder
+//! of the user Eva runs as. The same project routes are also mounted on Eva's owner-only local
+//! socket ([`computer_routes`]), where `eva project add` may add any folder on the computer.
+//! Errors are `{"error": "<plain sentence>", "code": "<snake_case>"}`.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use axum::body::Bytes;
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Json, Response};
+use axum::routing::{get, patch};
+use axum::Router;
+use eva_factory::store::FactoryStore;
+use eva_sessions::{recent_with_env, Env, OsEnv};
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+
+use crate::config::{expand_tilde, EvaConfig};
+use crate::db::EvaDb;
+use crate::projects::{self, AddOutcome, FolderError, Home, KnownFolders};
+
+/// Shared state for the project routes, with seams for isolated tests.
+#[derive(Clone)]
+pub struct ProjectsState {
+    cfg: Arc<EvaConfig>,
+    db: EvaDb,
+    /// True on the owner-only local socket: folders outside home may be added.
+    on_computer: bool,
+    home: Option<PathBuf>,
+    sessions_folder: Option<PathBuf>,
+    known: Option<KnownFolders>,
+    env: Arc<dyn Env + Send + Sync>,
+}
+
+impl ProjectsState {
+    pub fn new(cfg: Arc<EvaConfig>, db: EvaDb, on_computer: bool) -> Self {
+        Self {
+            cfg,
+            db,
+            on_computer,
+            home: None,
+            sessions_folder: None,
+            known: None,
+            env: Arc::new(OsEnv),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn for_test(
+        cfg: Arc<EvaConfig>,
+        db: EvaDb,
+        on_computer: bool,
+        home: PathBuf,
+        known: KnownFolders,
+    ) -> Self {
+        Self {
+            cfg,
+            db,
+            on_computer,
+            home: Some(home),
+            sessions_folder: None,
+            known: Some(known),
+            env: Arc::new(OsEnv),
+        }
+    }
+
+    fn home(&self) -> Home {
+        match &self.home {
+            Some(h) => Home::new(h.clone()),
+            None => Home::current(),
+        }
+    }
+}
+
+/// Mount the project, folder-picker and chat-edit routes for the bearer-protected router.
+pub fn routes<S: Clone + Send + Sync + 'static>(cfg: Arc<EvaConfig>, db: EvaDb) -> Router<S> {
+    routes_with_state(ProjectsState::new(cfg, db, false))
+}
+
+/// Mount only the project routes for Eva's owner-only local socket. Here, on the computer
+/// itself, any existing folder may be added (the CLI uses this for `eva project add`).
+pub fn computer_routes<S: Clone + Send + Sync + 'static>(cfg: Arc<EvaConfig>, db: EvaDb) -> Router<S> {
+    project_routes(ProjectsState::new(cfg, db, true))
+}
+
+pub fn routes_with_state<S: Clone + Send + Sync + 'static>(state: ProjectsState) -> Router<S> {
+    Router::new()
+        .route("/api/local/folders", get(api_folders))
+        .route("/api/dots/{id}/threads/{thread_id}", patch(api_patch_thread))
+        .with_state(state.clone())
+        .merge(project_routes(state))
+}
+
+fn project_routes<S: Clone + Send + Sync + 'static>(state: ProjectsState) -> Router<S> {
+    Router::new()
+        .route("/api/local/projects", get(api_list_projects).post(api_add_project))
+        .route(
+            "/api/local/projects/{id}",
+            patch(api_patch_project).delete(api_remove_project),
+        )
+        .with_state(state)
+}
+
+fn err(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+    (status, Json(json!({ "error": message.into(), "code": code }))).into_response()
+}
+
+fn folder_err(e: &FolderError) -> Response {
+    err(StatusCode::BAD_REQUEST, e.code(), e.message())
+}
+
+fn internal(e: impl Into<String>) -> Response {
+    err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e)
+}
+
+fn no_such_project() -> Response {
+    err(StatusCode::NOT_FOUND, "no_such_project", "There is no such project. It may have been removed.")
+}
+
+fn owner(cfg: &EvaConfig, headers: &HeaderMap) -> Result<String, Response> {
+    let allowed = &cfg.server.cf_access_allowed_emails;
+    if allowed.is_empty() {
+        return Ok("local-owner".into());
+    }
+    let email = headers
+        .get("cf-access-authenticated-user-email")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
+    if !email.is_empty() && allowed.iter().any(|a| a.eq_ignore_ascii_case(email)) {
+        Ok(email.to_string())
+    } else {
+        Err(err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Cloudflare Zero Trust Access header missing or email not allowlisted",
+        ))
+    }
+}
+
+fn json_object(body: &Bytes) -> Result<Map<String, Value>, Response> {
+    match serde_json::from_slice::<Value>(body) {
+        Ok(Value::Object(m)) => Ok(m),
+        _ => Err(err(StatusCode::BAD_REQUEST, "bad_request", "Send a JSON object.")),
+    }
+}
+
+/// Folders Eva already knows: factory folders, the folder coding sessions are read from, and
+/// agent folders set in `eva.toml`.
+pub fn gather_known(cfg: &EvaConfig, data_dir: &Path, sessions_folder: &Path, env: &dyn Env) -> KnownFolders {
+    let mut known = KnownFolders::default();
+    let store = FactoryStore::new(data_dir);
+    for name in store.list_names().unwrap_or_default() {
+        if let Ok((recipe, _)) = store.load(&name) {
+            if !recipe.folder.trim().is_empty() {
+                known.factory.push(expand_tilde(recipe.folder.trim()));
+            }
+        }
+    }
+    if let Ok(trust) = store.load_trust() {
+        known.factory.extend(trust.folders.keys().map(PathBuf::from));
+    }
+    if sessions_folder.is_dir()
+        && !recent_with_env(env, &sessions_folder.to_string_lossy(), None, Some(1)).is_empty()
+    {
+        known.sessions.push(sessions_folder.to_path_buf());
+    }
+    for agent in cfg.agents.values() {
+        if let Some(ws) = agent.workspace.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            known.agent.push(expand_tilde(ws));
+        }
+    }
+    known
+}
+
+async fn api_list_projects(State(st): State<ProjectsState>, headers: HeaderMap) -> Response {
+    if let Err(r) = owner(&st.cfg, &headers) {
+        return r;
+    }
+    let list = match projects::list_projects(&st.db) {
+        Ok(l) => l,
+        Err(e) => return internal(e),
+    };
+    let existing: std::collections::HashSet<PathBuf> =
+        list.iter().map(|p| PathBuf::from(&p.folder)).collect();
+    let st2 = st.clone();
+    let suggestions = tokio::task::spawn_blocking(move || {
+        let data_dir = st2.db.data_dir();
+        let known = match &st2.known {
+            Some(k) => k.clone(),
+            None => {
+                let folder = st2
+                    .sessions_folder
+                    .clone()
+                    .or_else(|| std::env::current_dir().ok())
+                    .unwrap_or_else(|| PathBuf::from("."));
+                gather_known(&st2.cfg, &data_dir, &folder, st2.env.as_ref())
+            }
+        };
+        projects::suggestions(&known, &existing, &st2.home(), &data_dir)
+    })
+    .await
+    .unwrap_or_default();
+    Json(json!({ "projects": list, "suggestions": suggestions })).into_response()
+}
+
+async fn api_add_project(State(st): State<ProjectsState>, headers: HeaderMap, body: Bytes) -> Response {
+    let actor = match owner(&st.cfg, &headers) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let obj = match json_object(&body) {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    let raw_folder = obj.get("folder").and_then(Value::as_str).unwrap_or("");
+    let name = obj.get("name").and_then(Value::as_str);
+    let home = st.home();
+    let resolved = if st.on_computer {
+        projects::resolve_anywhere(raw_folder, &home)
+    } else {
+        projects::resolve_in_home(raw_folder, &home)
+    };
+    let folder = match resolved {
+        Ok(f) => f,
+        Err(e) => return folder_err(&e),
+    };
+    if let Err(e) = projects::check_project_folder(&folder, &home, &st.db.data_dir()) {
+        return folder_err(&e);
+    }
+    match projects::add_project(&st.db, &folder, name) {
+        Ok(AddOutcome::Added(p)) => {
+            st.db.append_audit(&actor, "project_add", &format!("project={} folder={}", p.id, p.folder));
+            (StatusCode::CREATED, Json(json!({ "project": p }))).into_response()
+        }
+        Ok(AddOutcome::AlreadyAdded(p)) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": format!("This folder is already the project \"{}\".", p.name),
+                "code": "already_added",
+                "project": p,
+            })),
+        )
+            .into_response(),
+        Err(e) => internal(e),
+    }
+}
+
+async fn api_patch_project(
+    State(st): State<ProjectsState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    body: Bytes,
+) -> Response {
+    let actor = match owner(&st.cfg, &headers) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let obj = match json_object(&body) {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    let name = match obj.get("name") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => match projects::clean_name(s) {
+            Some(n) => Some(n),
+            None => return err(StatusCode::BAD_REQUEST, "empty_name", "A project needs a name."),
+        },
+        Some(_) => return err(StatusCode::BAD_REQUEST, "bad_request", "The name must be text."),
+    };
+    let shown = match obj.get("shown") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return err(StatusCode::BAD_REQUEST, "bad_request", "shown must be true or false."),
+    };
+    if name.is_none() && shown.is_none() {
+        return err(StatusCode::BAD_REQUEST, "bad_request", "Send a new name, or shown true or false.");
+    }
+    match projects::update_project(&st.db, &id, name.as_deref(), shown) {
+        Ok(Some(p)) => {
+            st.db.append_audit(
+                &actor,
+                "project_update",
+                &format!("project={} name_changed={} shown={:?}", p.id, name.is_some(), shown),
+            );
+            Json(json!({ "project": p })).into_response()
+        }
+        Ok(None) => no_such_project(),
+        Err(e) => internal(e),
+    }
+}
+
+async fn api_remove_project(
+    State(st): State<ProjectsState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let actor = match owner(&st.cfg, &headers) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match projects::remove_project(&st.db, &id) {
+        Ok(Some(chats)) => {
+            let data_dir = st.db.data_dir();
+            for (dot_id, thread_id) in &chats {
+                projects::forget_chat_session(&data_dir, dot_id, thread_id);
+            }
+            st.db.append_audit(&actor, "project_remove", &format!("project={id} chats_kept={}", chats.len()));
+            Json(json!({ "removed": true, "chats_kept": chats.len() })).into_response()
+        }
+        Ok(None) => no_such_project(),
+        Err(e) => internal(e),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct FoldersQuery {
+    #[serde(default)]
+    path: Option<String>,
+}
+
+async fn api_folders(
+    State(st): State<ProjectsState>,
+    headers: HeaderMap,
+    Query(q): Query<FoldersQuery>,
+) -> Response {
+    if let Err(r) = owner(&st.cfg, &headers) {
+        return r;
+    }
+    let existing = projects::project_folders(&st.db);
+    let home = st.home();
+    let res = tokio::task::spawn_blocking(move || projects::list_folders(q.path.as_deref(), &home, &existing)).await;
+    match res {
+        Ok(Ok(listing)) => Json(listing).into_response(),
+        Ok(Err(e)) => folder_err(&e),
+        Err(e) => internal(e.to_string()),
+    }
+}
+
+/// The thread item exactly as `GET /api/dots/{id}/threads` lists it.
+fn thread_item(t: &crate::db::ChatThread) -> Value {
+    serde_json::to_value(t).unwrap_or(Value::Null)
+}
+
+async fn api_patch_thread(
+    State(st): State<ProjectsState>,
+    headers: HeaderMap,
+    AxumPath((dot_id, thread_id)): AxumPath<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let actor = match owner(&st.cfg, &headers) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let obj = match json_object(&body) {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    let thread = match st.db.get_thread(&thread_id) {
+        Ok(Some(t)) if t.dot_id == dot_id => t,
+        Ok(_) => return err(StatusCode::NOT_FOUND, "no_such_thread", "There is no such chat. It may have been removed."),
+        Err(e) => return internal(e),
+    };
+    let title = match obj.get("title") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => match projects::clean_title(s) {
+            Some(t) => Some(t),
+            None => return err(StatusCode::BAD_REQUEST, "empty_title", "A chat needs a name."),
+        },
+        Some(_) => return err(StatusCode::BAD_REQUEST, "bad_request", "The title must be text."),
+    };
+    // `project_id` absent = leave as is; null = no project; text = that project.
+    let project_change: Option<Option<String>> = match obj.get("project_id") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(s)) if s.trim().is_empty() => Some(None),
+        Some(Value::String(s)) => match projects::get_project(&st.db, s.trim()) {
+            Ok(Some(p)) => Some(Some(p.id)),
+            Ok(None) => return no_such_project(),
+            Err(e) => return internal(e),
+        },
+        Some(_) => return err(StatusCode::BAD_REQUEST, "bad_request", "project_id must be a project id or null."),
+    };
+    if title.is_none() && project_change.is_none() {
+        return err(StatusCode::BAD_REQUEST, "bad_request", "Send a new title, or a project_id (null for no project).");
+    }
+    if let Some(t) = &title {
+        if let Err(e) = projects::rename_thread(&st.db, &thread_id, t) {
+            return internal(e);
+        }
+    }
+    if let Some(next) = &project_change {
+        if *next != thread.project_id {
+            if let Err(e) = projects::set_thread_project(&st.db, &thread_id, next.as_deref()) {
+                return internal(e);
+            }
+            // The next turn starts fresh from the saved messages, told about its new folder.
+            projects::forget_chat_session(&st.db.data_dir(), &dot_id, &thread_id);
+        }
+    }
+    st.db.append_audit(
+        &actor,
+        "thread_update",
+        &format!(
+            "dot={dot_id} thread={thread_id} renamed={} project={}",
+            title.is_some(),
+            match &project_change {
+                None => "unchanged".to_string(),
+                Some(None) => "none".to_string(),
+                Some(Some(p)) => p.clone(),
+            }
+        ),
+    );
+    let updated = match st.db.get_thread(&thread_id) {
+        Ok(Some(t)) => t,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "no_such_thread", "There is no such chat. It may have been removed."),
+        Err(e) => return internal(e),
+    };
+    // The item itself, plus the same item under "thread" (as creating a chat answers).
+    let item = thread_item(&updated);
+    let mut out = item.as_object().cloned().unwrap_or_default();
+    out.insert("thread".into(), item);
+    Json(Value::Object(out)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let p = std::env::temp_dir().join(format!("eva-projects-api-{tag}-{}", uuid::Uuid::new_v4().simple()));
+            fs::create_dir_all(&p).unwrap();
+            Self(projects::canonicalize_clean(&p).unwrap())
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    async fn spawn(state: ProjectsState, computer: bool) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app: Router = if computer { project_routes(state) } else { routes_with_state(state) };
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        base
+    }
+
+    fn http_req(method: &str, url: &str, body: Option<Value>) -> (u16, Value) {
+        let req = ureq::request(method, url);
+        let res = match body {
+            Some(v) => req.send_json(v),
+            None => req.call(),
+        };
+        match res {
+            Ok(r) => (r.status(), r.into_json().unwrap_or(Value::Null)),
+            Err(ureq::Error::Status(code, r)) => (code, r.into_json().unwrap_or(Value::Null)),
+            Err(e) => panic!("{method} {url} failed: {e}"),
+        }
+    }
+
+    async fn call(method: &'static str, url: String, body: Option<Value>) -> (u16, Value) {
+        tokio::task::spawn_blocking(move || http_req(method, &url, body)).await.unwrap()
+    }
+
+    fn enc(p: &Path) -> String {
+        let s = p.to_string_lossy();
+        let mut out = String::new();
+        for b in s.bytes() {
+            if b.is_ascii_alphanumeric() || b"-_.~/".contains(&b) {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    }
+
+    struct Fixture {
+        tmp: TempDir,
+        home: PathBuf,
+        db: EvaDb,
+    }
+
+    fn fixture(tag: &str) -> Fixture {
+        let tmp = TempDir::new(tag);
+        let home = tmp.0.join("home");
+        fs::create_dir_all(home.join("dev/web-app/.git")).unwrap();
+        fs::create_dir_all(home.join("dev/api-service")).unwrap();
+        fs::create_dir_all(home.join(".config/secret")).unwrap();
+        fs::write(home.join("dev/readme.txt"), "x").unwrap();
+        fs::create_dir_all(tmp.0.join("outside/elsewhere")).unwrap();
+        let db = EvaDb::open(tmp.0.join("eva-data").join("eva.db")).unwrap();
+        Fixture { tmp, home, db }
+    }
+
+    fn state(f: &Fixture, computer: bool) -> ProjectsState {
+        let known = KnownFolders {
+            factory: vec![f.home.join("dev/api-service")],
+            sessions: vec![],
+            agent: vec![f.home.join("dev/web-app")],
+        };
+        ProjectsState::for_test(Arc::new(EvaConfig::default()), f.db.clone(), computer, f.home.clone(), known)
+    }
+
+    #[tokio::test]
+    async fn projects_add_list_patch_remove_over_http() {
+        let f = fixture("crud");
+        let base = spawn(state(&f, false), false).await;
+
+        let (code, body) = call("GET", format!("{base}/api/local/projects"), None).await;
+        assert_eq!(code, 200);
+        assert_eq!(body["projects"], json!([]));
+        let sug: Vec<&str> = body["suggestions"].as_array().unwrap().iter().map(|s| s["why"].as_str().unwrap()).collect();
+        assert_eq!(sug, vec!["factory", "agent"]);
+
+        let web = f.home.join("dev").join("web-app");
+        let (code, body) = call("POST", format!("{base}/api/local/projects"), Some(json!({ "folder": web }))).await;
+        assert_eq!(code, 201, "{body}");
+        let p = body["project"].clone();
+        assert_eq!(p["name"], "web-app");
+        assert_eq!(p["folder"], web.to_string_lossy().as_ref());
+        assert_eq!(p["shown"], true);
+        assert_eq!(p["folder_exists"], true);
+        assert_eq!(p["chats"], 0);
+        assert!(p["last_chat_at"].is_null());
+        let id = p["id"].as_str().unwrap().to_string();
+
+        // Same folder again (written differently) -> 409 with the existing project.
+        let again = format!("{}/dev/../dev/web-app/", f.home.display());
+        let (code, body) = call("POST", format!("{base}/api/local/projects"), Some(json!({ "folder": again }))).await;
+        assert_eq!(code, 409, "{body}");
+        assert_eq!(body["code"], "already_added");
+        assert_eq!(body["project"]["id"], id.as_str());
+
+        // Suggestions no longer offer the added folder.
+        let (_, body) = call("GET", format!("{base}/api/local/projects"), None).await;
+        let sug: Vec<&str> = body["suggestions"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap()).collect();
+        assert_eq!(sug, vec!["api-service"]);
+
+        let (code, body) = call("PATCH", format!("{base}/api/local/projects/{id}"), Some(json!({ "name": "Web shop", "shown": false }))).await;
+        assert_eq!(code, 200, "{body}");
+        assert_eq!(body["project"]["name"], "Web shop");
+        assert_eq!(body["project"]["shown"], false);
+        let (code, body) = call("PATCH", format!("{base}/api/local/projects/{id}"), Some(json!({ "name": "  " }))).await;
+        assert_eq!((code, body["code"].as_str()), (400, Some("empty_name")));
+        let (code, body) = call("PATCH", format!("{base}/api/local/projects/p_000000"), Some(json!({ "shown": true }))).await;
+        assert_eq!((code, body["code"].as_str()), (404, Some("no_such_project")));
+
+        let t = f.db.create_thread_in_project("eva", "In project", Some(&id)).unwrap();
+        let (code, body) = call("DELETE", format!("{base}/api/local/projects/{id}"), None).await;
+        assert_eq!(code, 200);
+        assert_eq!(body, json!({ "removed": true, "chats_kept": 1 }));
+        assert!(web.is_dir(), "removing a project never touches the folder");
+        assert_eq!(f.db.get_thread(&t.id).unwrap().unwrap().project_id, None);
+        let (code, body) = call("DELETE", format!("{base}/api/local/projects/{id}"), None).await;
+        assert_eq!((code, body["code"].as_str()), (404, Some("no_such_project")));
+    }
+
+    #[tokio::test]
+    async fn adding_over_http_stays_in_home_but_the_computer_may_add_anywhere() {
+        let f = fixture("limits");
+        let base = spawn(state(&f, false), false).await;
+        let add = |folder: String| {
+            let url = format!("{base}/api/local/projects");
+            call("POST", url, Some(json!({ "folder": folder })))
+        };
+        let outside = f.tmp.0.join("outside/elsewhere");
+        let (code, body) = add(outside.to_string_lossy().into_owned()).await;
+        assert_eq!((code, body["code"].as_str()), (400, Some("outside_home")), "{body}");
+        assert!(body["error"].as_str().unwrap().contains("eva project add"));
+        let (code, body) = add(format!("{}/dev/../../outside/elsewhere", f.home.display())).await;
+        assert_eq!((code, body["code"].as_str()), (400, Some("outside_home")));
+        let (code, body) = add(format!("{}/dev/nope", f.home.display())).await;
+        assert_eq!((code, body["code"].as_str()), (400, Some("folder_missing")));
+        let (code, body) = add(format!("{}/dev/readme.txt", f.home.display())).await;
+        assert_eq!((code, body["code"].as_str()), (400, Some("not_a_folder")));
+        let (code, body) = add(format!("{}/.config/secret", f.home.display())).await;
+        assert_eq!((code, body["code"].as_str()), (400, Some("hidden_folder")));
+        let (code, body) = add(f.home.to_string_lossy().into_owned()).await;
+        assert_eq!((code, body["code"].as_str()), (400, Some("folder_not_allowed")));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(f.tmp.0.join("outside"), f.home.join("dev/escape")).unwrap();
+            let (code, body) = add(format!("{}/dev/escape/elsewhere", f.home.display())).await;
+            assert_eq!((code, body["code"].as_str()), (400, Some("outside_home")));
+        }
+
+        let computer = spawn(state(&f, true), true).await;
+        let (code, body) = call("POST", format!("{computer}/api/local/projects"), Some(json!({ "folder": outside, "name": "Elsewhere" }))).await;
+        assert_eq!(code, 201, "{body}");
+        assert_eq!(body["project"]["name"], "Elsewhere");
+        // Still never Eva's own data folder.
+        let (code, body) = call("POST", format!("{computer}/api/local/projects"), Some(json!({ "folder": f.tmp.0.join("eva-data") }))).await;
+        assert_eq!((code, body["code"].as_str()), (400, Some("folder_not_allowed")));
+        // The socket serves projects only, not the folder picker.
+        let (code, _) = call("GET", format!("{computer}/api/local/folders"), None).await;
+        assert_eq!(code, 404);
+    }
+
+    #[tokio::test]
+    async fn folder_picker_lists_folders_inside_home_only() {
+        let f = fixture("picker");
+        let web = f.home.join("dev").join("web-app");
+        projects::add_project(&f.db, &web, None).unwrap();
+        let base = spawn(state(&f, false), false).await;
+
+        let (code, body) = call("GET", format!("{base}/api/local/folders"), None).await;
+        assert_eq!(code, 200, "{body}");
+        assert_eq!(body["path"], f.home.to_string_lossy().as_ref());
+        assert!(body["parent"].is_null());
+        let names: Vec<&str> = body["folders"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["dev"], "hidden folders and files are left out");
+
+        let (code, body) = call("GET", format!("{base}/api/local/folders?path={}", enc(&f.home.join("dev"))), None).await;
+        assert_eq!(code, 200, "{body}");
+        assert_eq!(body["parent"], f.home.to_string_lossy().as_ref());
+        assert_eq!(body["truncated"], false);
+        let entries = body["folders"].as_array().unwrap();
+        assert_eq!(entries.len(), 2, "{body}");
+        assert_eq!(entries[0]["name"], "api-service");
+        assert_eq!(entries[1]["name"], "web-app");
+        assert_eq!(entries[1]["is_repo"], true);
+        assert_eq!(entries[1]["is_project"], true);
+        assert_eq!(entries[1]["path"], web.to_string_lossy().as_ref());
+
+        for (path, code_want) in [
+            (f.tmp.0.join("outside"), "outside_home"),
+            (PathBuf::from(format!("{}/dev/../..", f.home.display())), "outside_home"),
+            (f.home.join("dev/nope"), "folder_missing"),
+            (f.home.join("dev/readme.txt"), "not_a_folder"),
+            (f.home.join(".config"), "hidden_folder"),
+        ] {
+            let (code, body) = call("GET", format!("{base}/api/local/folders?path={}", enc(&path)), None).await;
+            assert_eq!((code, body["code"].as_str()), (400, Some(code_want)), "{}", path.display());
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(f.tmp.0.join("outside"), f.home.join("dev/escape")).unwrap();
+            let (code, body) = call("GET", format!("{base}/api/local/folders?path={}", enc(&f.home.join("dev/escape"))), None).await;
+            assert_eq!((code, body["code"].as_str()), (400, Some("outside_home")));
+            let (_, body) = call("GET", format!("{base}/api/local/folders?path={}", enc(&f.home.join("dev"))), None).await;
+            assert_eq!(body["folders"].as_array().unwrap().len(), 2, "a link leading outside is not listed");
+        }
+
+        let many = f.home.join("many");
+        for i in 0..510 {
+            fs::create_dir_all(many.join(format!("f{i:03}"))).unwrap();
+        }
+        let (code, body) = call("GET", format!("{base}/api/local/folders?path={}", enc(&many)), None).await;
+        assert_eq!(code, 200);
+        assert_eq!(body["folders"].as_array().unwrap().len(), 500);
+        assert_eq!(body["truncated"], true);
+    }
+
+    #[tokio::test]
+    async fn patch_thread_renames_and_moves_without_reordering() {
+        let f = fixture("thread");
+        let AddOutcome::Added(p) = projects::add_project(&f.db, &f.home.join("dev/web-app"), None).unwrap() else { panic!() };
+        let older = f.db.create_thread("eva", "Older").unwrap();
+        let base = spawn(state(&f, false), false).await;
+
+        // A saved chat-engine session is dropped when the chat moves.
+        let sessions = f.db.data_dir().join("harness-sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let session_file = sessions.join(format!("{}.jsonl", crate::harness_chat::session_id_for_thread("eva", &older.id)));
+        fs::write(&session_file, "{}\n").unwrap();
+
+        let url = format!("{base}/api/dots/eva/threads/{}", older.id);
+        let (code, body) = call("PATCH", url.clone(), Some(json!({ "title": " Renamed chat ", "project_id": p.id }))).await;
+        assert_eq!(code, 200, "{body}");
+        assert_eq!(body["title"], "Renamed chat");
+        assert_eq!(body["project_id"], p.id.as_str());
+        assert_eq!(body["thread"]["id"], older.id.as_str());
+        assert_eq!(body["thread"]["project_id"], p.id.as_str());
+        assert_eq!(body["updated_at"], older.updated_at.as_str(), "renaming or moving does not reorder");
+        assert!(!session_file.exists());
+
+        let (code, body) = call("PATCH", url.clone(), Some(json!({ "project_id": null }))).await;
+        assert_eq!(code, 200);
+        assert!(body["project_id"].is_null());
+        assert_eq!(body["title"], "Renamed chat");
+
+        let (code, body) = call("PATCH", url.clone(), Some(json!({ "project_id": "p_nope00" }))).await;
+        assert_eq!((code, body["code"].as_str()), (404, Some("no_such_project")));
+        let (code, body) = call("PATCH", url.clone(), Some(json!({ "title": "" }))).await;
+        assert_eq!((code, body["code"].as_str()), (400, Some("empty_title")));
+        let (code, body) = call("PATCH", format!("{base}/api/dots/forge/threads/{}", older.id), Some(json!({ "title": "x" }))).await;
+        assert_eq!((code, body["code"].as_str()), (404, Some("no_such_thread")));
+        let (code, body) = call("PATCH", format!("{base}/api/dots/eva/threads/nope"), Some(json!({ "title": "x" }))).await;
+        assert_eq!((code, body["code"].as_str()), (404, Some("no_such_thread")));
+    }
+}

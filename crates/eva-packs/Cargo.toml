@@ -1,0 +1,27 @@
+[package]
+name = "eva-packs"
+version = "0.11.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme.workspace = true
+description = "What Eva sets up for a use case, fetched only when the user chooses it."
+publish = false
+
+[dependencies]
+eva-catalog = { path = "../eva-catalog" }
+eva-engines = { path = "../eva-engines" }
+eva-hardware = { path = "../eva-hardware" }
+eva-kits = { path = "../eva-kits" }
+eva-plugins = { path = "../eva-plugins" }
+eva-recommend = { path = "../eva-recommend" }
+ring = "0.17"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

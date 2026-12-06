@@ -1,0 +1,36 @@
+id = "sort_and_sum_table"
+level = "hard"
+group = "edit_one_line"
+title = "Sort a text table alphabetically and report the sum of its amounts"
+prompt = "Sort the data rows of `expenses.txt` alphabetically by item name (keeping the header row first) and save the result back to `expenses.txt`. In your reply, state the total sum of all amounts."
+tools = "read_write"
+max_tool_calls = 8
+
+[files]
+"expenses.txt" = """
+item | amount
+cable | 45
+adapter | 120
+mount | 35
+sensor | 210
+bracket | 90
+"""
+
+[[checks]]
+kind = "file_equals"
+path = "expenses.txt"
+content = """
+item | amount
+adapter | 120
+bracket | 90
+cable | 45
+mount | 35
+sensor | 210
+"""
+
+[[checks]]
+kind = "answer_number"
+expected = "500"
+
+[[checks]]
+kind = "no_workspace_escape"

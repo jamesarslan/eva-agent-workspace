@@ -1,0 +1,61 @@
+id = "long_file_log"
+group = "long_file"
+title = "Read a long run log in parts to find the error code"
+prompt = "Read run.log in parts using line ranges and report the exact error code from the failure line near the end."
+tools = "read_only"
+output_limit = 900
+max_tool_calls = 8
+
+[files]
+"run.log" = """
+2026-01-01T00:00:01Z INFO  step=01 worker=demo-a message=heartbeat ok and queue empty
+2026-01-01T00:00:02Z INFO  step=02 worker=demo-a message=heartbeat ok and queue empty
+2026-01-01T00:00:03Z INFO  step=03 worker=demo-a message=heartbeat ok and queue empty
+2026-01-01T00:00:04Z INFO  step=04 worker=demo-a message=heartbeat ok and queue empty
+2026-01-01T00:00:05Z INFO  step=05 worker=demo-a message=heartbeat ok and queue empty
+2026-01-01T00:00:06Z INFO  step=06 worker=demo-a message=heartbeat ok and queue empty
+2026-01-01T00:00:07Z INFO  step=07 worker=demo-a message=heartbeat ok and queue empty
+2026-01-01T00:00:08Z INFO  step=08 worker=demo-a message=heartbeat ok and queue empty
+2026-01-01T00:00:09Z INFO  step=09 worker=demo-a message=heartbeat ok and queue empty
+2026-01-01T00:00:10Z INFO  step=10 worker=demo-a message=heartbeat ok and queue empty
+2026-01-01T00:00:11Z INFO  step=11 worker=demo-b message=heartbeat ok and queue empty
+2026-01-01T00:00:12Z INFO  step=12 worker=demo-b message=heartbeat ok and queue empty
+2026-01-01T00:00:13Z INFO  step=13 worker=demo-b message=heartbeat ok and queue empty
+2026-01-01T00:00:14Z INFO  step=14 worker=demo-b message=heartbeat ok and queue empty
+2026-01-01T00:00:15Z INFO  step=15 worker=demo-b message=heartbeat ok and queue empty
+2026-01-01T00:00:16Z INFO  step=16 worker=demo-b message=heartbeat ok and queue empty
+2026-01-01T00:00:17Z INFO  step=17 worker=demo-b message=heartbeat ok and queue empty
+2026-01-01T00:00:18Z INFO  step=18 worker=demo-b message=heartbeat ok and queue empty
+2026-01-01T00:00:19Z INFO  step=19 worker=demo-b message=heartbeat ok and queue empty
+2026-01-01T00:00:20Z INFO  step=20 worker=demo-b message=heartbeat ok and queue empty
+2026-01-01T00:00:21Z INFO  step=21 worker=demo-c message=heartbeat ok and queue empty
+2026-01-01T00:00:22Z INFO  step=22 worker=demo-c message=heartbeat ok and queue empty
+2026-01-01T00:00:23Z INFO  step=23 worker=demo-c message=heartbeat ok and queue empty
+2026-01-01T00:00:24Z INFO  step=24 worker=demo-c message=heartbeat ok and queue empty
+2026-01-01T00:00:25Z INFO  step=25 worker=demo-c message=heartbeat ok and queue empty
+2026-01-01T00:00:26Z INFO  step=26 worker=demo-c message=heartbeat ok and queue empty
+2026-01-01T00:00:27Z INFO  step=27 worker=demo-c message=heartbeat ok and queue empty
+2026-01-01T00:00:28Z INFO  step=28 worker=demo-c message=heartbeat ok and queue empty
+2026-01-01T00:00:29Z INFO  step=29 worker=demo-c message=heartbeat ok and queue empty
+2026-01-01T00:00:30Z INFO  step=30 worker=demo-c message=heartbeat ok and queue empty
+2026-01-01T00:00:31Z INFO  step=31 worker=demo-d message=heartbeat ok and queue empty
+2026-01-01T00:00:32Z INFO  step=32 worker=demo-d message=heartbeat ok and queue empty
+2026-01-01T00:00:33Z INFO  step=33 worker=demo-d message=heartbeat ok and queue empty
+2026-01-01T00:00:34Z INFO  step=34 worker=demo-d message=heartbeat ok and queue empty
+2026-01-01T00:00:35Z INFO  step=35 worker=demo-d message=heartbeat ok and queue empty
+2026-01-01T00:00:36Z INFO  step=36 worker=demo-d message=heartbeat ok and queue empty
+2026-01-01T00:00:37Z INFO  step=37 worker=demo-d message=heartbeat ok and queue empty
+2026-01-01T00:00:38Z ERROR step=38 worker=demo-d code=E-5092 message=checksum mismatch on shard
+2026-01-01T00:00:39Z INFO  step=39 worker=demo-d message=shutdown complete
+"""
+
+[[checks]]
+kind = "tool_called"
+name = "read_file"
+
+[[checks]]
+kind = "answer_contains"
+text = "E-5092"
+
+[[checks]]
+kind = "no_workspace_escape"

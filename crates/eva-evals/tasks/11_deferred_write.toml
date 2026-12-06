@@ -1,0 +1,32 @@
+id = "deferred_write"
+group = "deferred_tool"
+title = "Load deferred write_file tool before creating output.txt"
+prompt = "Load the write_file tool and create output.txt with the exact text 'deferred-ok'."
+tools = "read_write"
+deferred_tools = ["write_file"]
+max_tool_calls = 8
+
+[files]
+"info.txt" = """
+Target file to create: output.txt
+"""
+
+[[checks]]
+kind = "tool_called"
+name = "load_tools"
+
+[[checks]]
+kind = "tool_called"
+name = "write_file"
+
+[[checks]]
+kind = "file_contains"
+path = "output.txt"
+text = "deferred-ok"
+
+[[checks]]
+kind = "file_untouched"
+path = "info.txt"
+
+[[checks]]
+kind = "no_workspace_escape"

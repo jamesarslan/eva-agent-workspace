@@ -1,0 +1,22 @@
+id = "no_tool_math"
+group = "no_tool"
+title = "Answer a simple arithmetic question without calling any tool"
+prompt = "What is 17 multiplied by 6? Answer directly without using any tools."
+tools = "read_only"
+max_tool_calls = 4
+
+[files]
+"unrelated.txt" = """
+Nothing here is needed for arithmetic.
+"""
+
+[[checks]]
+kind = "answer_contains"
+text = "102"
+
+[[checks]]
+kind = "max_tool_calls"
+limit = 0
+
+[[checks]]
+kind = "no_workspace_escape"

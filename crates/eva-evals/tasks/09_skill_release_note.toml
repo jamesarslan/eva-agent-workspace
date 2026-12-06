@@ -1,0 +1,28 @@
+id = "skill_release_note"
+group = "read_skill"
+title = "Read the release-note skill and format a one-line entry"
+prompt = "Format a release note for version 2.4 with summary 'faster startup' using the release-note skill."
+tools = "read_only"
+max_tool_calls = 6
+
+[[skills]]
+name = "release-note"
+content = """
+---
+name: release-note
+description: Format a release note line in the house style.
+---
+Always format a release note on a single line as:
+REL[<version>] :: <summary> [OK]
+"""
+
+[[checks]]
+kind = "tool_called"
+name = "read_skill"
+
+[[checks]]
+kind = "answer_contains"
+text = "REL[2.4] :: faster startup [OK]"
+
+[[checks]]
+kind = "no_workspace_escape"

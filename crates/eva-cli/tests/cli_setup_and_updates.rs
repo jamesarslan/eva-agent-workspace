@@ -1,0 +1,1020 @@
+//! End-to-end tests for `eva setup`, `eva open`, updated `machines`/`plugins`/`settings`,
+//! grouped `--help`, `--json`, and broken-pipe handling.
+
+mod common;
+
+use common::{
+    accept_with_timeout, prepend_path, run_eva_cmd, wait_child_with_timeout, write_fake_executable,
+    DEFAULT_ACCEPT_TIMEOUT, DEFAULT_CMD_TIMEOUT,
+};
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::Value;
+
+struct ScratchDir {
+    path: PathBuf,
+}
+
+impl ScratchDir {
+    fn new(tag: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "eva-cli-setup-test-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).expect("create scratch dir");
+        fs::create_dir_all(path.join("home")).expect("create scratch home");
+        fs::create_dir_all(path.join("eva-home")).expect("create scratch eva home");
+        Self { path }
+    }
+
+    fn home(&self) -> PathBuf {
+        self.path.join("home")
+    }
+
+    fn eva_home(&self) -> PathBuf {
+        self.path.join("eva-home")
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn eva_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_eva")
+}
+
+fn eva_cmd(args: &[&str], scratch: &ScratchDir) -> Command {
+    let mut cmd = Command::new(eva_bin());
+    cmd.args(args)
+        .env("HOME", scratch.home())
+        .env("USERPROFILE", scratch.home())
+        .env("EVA_HOME", scratch.eva_home())
+        .env("EVA_NO_FIXED_PATHS", "1")
+        .env("NO_COLOR", "1")
+        // The suite itself may be run by a worker Eva started; the tests act as a person.
+        .env_remove("EVA_STARTED_BY_EVA");
+    cmd
+}
+
+fn run_eva(args: &[&str], scratch: &ScratchDir) -> Output {
+    run_eva_cmd(&mut eva_cmd(args, scratch))
+}
+
+#[cfg(unix)]
+fn write_executable(path: &Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, script).expect("write script");
+    let mut perms = fs::metadata(path).expect("stat script").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(path, perms).expect("chmod script");
+}
+
+fn write_fake_opener(bin_dir: &Path, opened_file: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        write_executable(
+            &bin_dir.join("open"),
+            &format!("#!/bin/sh\nprintf '%s' \"$1\" > \"{}\"\n", opened_file.display()),
+        );
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        write_executable(
+            &bin_dir.join("xdg-open"),
+            &format!("#!/bin/sh\nprintf '%s' \"$1\" > \"{}\"\n", opened_file.display()),
+        );
+    }
+    #[cfg(windows)]
+    {
+        fs::write(
+            bin_dir.join("cmd.target"),
+            opened_file.to_string_lossy().as_bytes(),
+        )
+        .expect("write fake cmd target");
+        common::write_rust_fake_exe(
+            bin_dir,
+            "cmd",
+            "fake-win-opener",
+            r#"
+fn main() {
+    let exe = std::env::current_exe().unwrap();
+    let dest = std::fs::read_to_string(exe.with_extension("target")).unwrap();
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(url) = args.last() {
+        std::fs::write(dest.trim(), url.as_bytes()).unwrap();
+    }
+}
+"#,
+        );
+    }
+}
+
+fn write_fake_app_browser(bin_dir: &Path, captured_args: &Path) {
+    #[cfg(unix)]
+    {
+        write_executable(
+            &bin_dir.join("chromium"),
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n",
+                captured_args.display()
+            ),
+        );
+    }
+    #[cfg(windows)]
+    {
+        fs::write(
+            bin_dir.join("chromium.target"),
+            captured_args.to_string_lossy().as_bytes(),
+        )
+        .expect("write fake chromium target");
+        common::write_rust_fake_exe(
+            bin_dir,
+            "chromium",
+            "fake-win-app-browser",
+            r#"
+fn main() {
+    let exe = std::env::current_exe().unwrap();
+    let dest = std::fs::read_to_string(exe.with_extension("target")).unwrap();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    std::fs::write(dest.trim(), format!("{}\n", args.join("\n"))).unwrap();
+}
+"#,
+        );
+    }
+}
+
+#[test]
+fn top_level_help_has_one_sentence_about_and_three_level_headings() {
+    let scratch = ScratchDir::new("help-grouped");
+    for flag in ["--help", "-h"] {
+        let out = run_eva(&[flag], &scratch);
+        assert!(
+            out.status.success(),
+            "{flag} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let first_line = stdout.lines().next().unwrap_or("");
+        assert!(
+            first_line.contains("Eva is") && first_line.ends_with('.'),
+            "first line should describe Eva in one sentence, got: {first_line}"
+        );
+
+        let chat_pos = stdout
+            .find("Chat (start here):")
+            .expect("Chat (start here): heading");
+        let more_pos = stdout
+            .find("More (work and automation):")
+            .expect("More (work and automation): heading");
+        let build_pos = stdout
+            .find("Build (tune and manage):")
+            .expect("Build (tune and manage): heading");
+        assert!(
+            chat_pos < more_pos && more_pos < build_pos,
+            "level headings should appear in Chat -> More -> Build order:\n{stdout}"
+        );
+
+        assert!(
+            stdout.contains("Run 'eva help all' for the complete command reference."),
+            "missing eva help all footer hint:\n{stdout}"
+        );
+
+        for sub in [
+            "chat", "setup", "open", "phone", "doctor", "templates", "packs", "plugins", "routines", "run",
+            "factory", "machines", "look", "kits", "sessions", "history", "import", "lanes",
+            "serve", "service", "settings", "models", "endpoints", "recommend", "engines",
+            "hardware", "update", "shortcut", "version", "help", "--json",
+        ] {
+            assert!(
+                stdout.contains(sub),
+                "missing subcommand '{sub}' in {flag} output:\n{stdout}"
+            );
+        }
+
+        let lower = stdout.to_ascii_lowercase();
+        for jargon in ["harness", "tier"] {
+            assert!(
+                !lower.contains(jargon),
+                "top-level {flag} output should not use '{jargon}' jargon:\n{stdout}"
+            );
+        }
+
+        // Exactly one empty line between Usage: and Chat (start here):
+        let lines: Vec<&str> = stdout.lines().collect();
+        let usage_idx = lines
+            .iter()
+            .position(|l| l.starts_with("Usage:"))
+            .expect("Usage: line");
+        let chat_idx = lines
+            .iter()
+            .position(|l| *l == "Chat (start here):")
+            .expect("Chat (start here): line");
+        assert_eq!(
+            chat_idx - usage_idx,
+            2,
+            "expected exactly one empty line between Usage: and Chat (start here):, got:\n{stdout}"
+        );
+        assert!(
+            lines[usage_idx + 1].is_empty(),
+            "expected blank separator line between Usage: and Chat (start here):"
+        );
+    }
+}
+
+#[test]
+fn help_all_lists_every_subcommand_across_three_groups() {
+    let scratch = ScratchDir::new("help-all");
+    let out = run_eva(&["help", "all"], &scratch);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+
+    let chat_pos = stdout
+        .find("Chat (start here):")
+        .expect("Chat (start here): heading");
+    let more_pos = stdout
+        .find("More (work and automation):")
+        .expect("More (work and automation): heading");
+    let build_pos = stdout
+        .find("Build (tune and manage):")
+        .expect("Build (tune and manage): heading");
+    assert!(
+        chat_pos < more_pos && more_pos < build_pos,
+        "level headings should appear in Chat -> More -> Build order:\n{stdout}"
+    );
+
+    for sub in [
+        "chat", "setup", "open", "doctor", "templates", "packs", "plugins", "routines", "run",
+        "factory", "machines", "look", "kits", "sessions", "history", "import", "lanes", "serve",
+        "service", "settings", "models", "endpoints", "recommend", "engines", "hardware",
+        "update", "shortcut", "version", "help",
+    ] {
+        assert!(
+            stdout.contains(&format!("  {sub} ")),
+            "missing subcommand '{sub}' in `eva help all`:\n{stdout}"
+        );
+    }
+}
+
+#[test]
+fn setup_dry_run_apply_token_copy_and_remove_second_prompt() {
+    let scratch = ScratchDir::new("setup-flow");
+
+    // 1. Dry run shows numbered plan in plain words and makes no changes.
+    let dry = run_eva(&["setup", "--dry-run", "--no-autostart"], &scratch);
+    assert!(
+        dry.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let dry_stdout = String::from_utf8_lossy(&dry.stdout);
+    assert!(dry_stdout.contains("1. "), "expected numbered plan:\n{dry_stdout}");
+    assert!(
+        dry_stdout.contains("[will do]"),
+        "expected [will do] marker:\n{dry_stdout}"
+    );
+    assert!(
+        dry_stdout.contains("[left out]"),
+        "expected [left out] marker for --no-autostart:\n{dry_stdout}"
+    );
+    assert!(
+        dry_stdout.contains("[note]"),
+        "expected [note] marker for informational local-model scan:\n{dry_stdout}"
+    );
+    assert!(!scratch.eva_home().join("eva.toml").exists());
+    assert!(!scratch.eva_home().join("secrets.env").exists());
+
+    // Dry run --json
+    let dry_json = run_eva(&["setup", "--dry-run", "--no-autostart", "--json"], &scratch);
+    assert!(dry_json.status.success());
+    let dry_doc: Value = serde_json::from_slice(&dry_json.stdout).expect("valid dry-run JSON");
+    assert_eq!(dry_doc["dry_run"], true);
+    assert_eq!(dry_doc["applied"], false);
+    assert_eq!(dry_doc["plan"]["steps"][4]["note"], true);
+    assert_eq!(dry_doc["plan"]["steps"][4]["done"], false);
+
+    // 2. Apply with --yes --no-autostart
+    let applied = run_eva(&["setup", "--yes", "--no-autostart"], &scratch);
+    assert!(
+        applied.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    let applied_stdout = String::from_utf8_lossy(&applied.stdout);
+    let cfg_path = scratch.eva_home().join("eva.toml");
+    let tok_path = scratch.eva_home().join("secrets.env");
+    assert!(cfg_path.is_file(), "eva.toml should be created");
+    assert!(tok_path.is_file(), "secrets.env should be created");
+
+    // Config uses [[lanes]], not old [models.tier...] sections.
+    let cfg_text = fs::read_to_string(&cfg_path).unwrap();
+    assert!(cfg_text.contains("[[lanes]]"), "cfg:\n{cfg_text}");
+    assert!(!cfg_text.contains("[models."), "cfg:\n{cfg_text}");
+
+    // Token is never printed; location and next commands are shown.
+    let tok_raw = fs::read_to_string(&tok_path).unwrap();
+    let token_val = tok_raw
+        .trim()
+        .strip_prefix("EVA_API_BEARER_TOKEN=")
+        .expect("EVA_API_BEARER_TOKEN= prefix");
+    assert_eq!(token_val.len(), 64);
+    assert!(
+        !applied_stdout.contains(token_val),
+        "sign-in token must never be printed"
+    );
+    assert!(
+        applied_stdout.contains("secrets.env"),
+        "expected token file path:\n{applied_stdout}"
+    );
+    assert!(
+        applied_stdout.contains("[note]"),
+        "expected [note] marker in applied output:\n{applied_stdout}"
+    );
+    assert!(
+        !applied_stdout.contains("eva service start"),
+        "closing list must not suggest `eva service start` under --no-autostart:\n{applied_stdout}"
+    );
+    assert!(
+        applied_stdout.contains("EVA_HOME=")
+            && applied_stdout.contains("eva-d")
+            && applied_stdout.contains("eva open")
+            && applied_stdout.contains("eva doctor")
+            && applied_stdout.contains("To register the start-up unit later, run:"),
+        "expected manual eva-d start command with EVA_HOME, eva open, eva doctor, and later-registration hint:\n{applied_stdout}"
+    );
+    let start_pos = applied_stdout.find("EVA_HOME=").unwrap();
+    let open_pos = applied_stdout.find("eva open").unwrap();
+    assert!(
+        start_pos < open_pos,
+        "expected manual start command before `eva open`:\n{applied_stdout}"
+    );
+
+    // Apply --json also reports "note" outcome for the informational step.
+    let applied_json = run_eva(&["setup", "--yes", "--no-autostart", "--json"], &scratch);
+    assert!(applied_json.status.success());
+    let applied_doc: Value =
+        serde_json::from_slice(&applied_json.stdout).expect("valid applied JSON");
+    assert_eq!(applied_doc["report"]["results"][4]["outcome"], "note");
+    let next_cmds = applied_doc["next_commands"]
+        .as_array()
+        .expect("next_commands array");
+    assert!(
+        next_cmds[0]
+            .as_str()
+            .unwrap_or("")
+            .contains("eva-d"),
+        "expected first next_command to run eva-d: {next_cmds:?}"
+    );
+    assert!(
+        next_cmds
+            .iter()
+            .all(|v| v.as_str() != Some("eva service start")),
+        "next_commands must not include eva service start: {next_cmds:?}"
+    );
+
+    // 3. `eva setup token --copy` with platform fake clipboard tool and with empty PATH.
+    {
+        let bin_dir = scratch.path.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let captured = scratch.path.join("clipboard.txt");
+        let fake_clip = common::install_fake_clipboard(&bin_dir, &captured);
+        let expected_tool = fake_clip.tool_name;
+
+        let mut cmd = eva_cmd(&["setup", "token", "--copy"], &scratch);
+        cmd.env("PATH", &bin_dir);
+        let copied = run_eva_cmd(&mut cmd);
+        assert!(
+            copied.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&copied.stderr)
+        );
+        let copy_stdout = String::from_utf8_lossy(&copied.stdout);
+        let copy_stderr = String::from_utf8_lossy(&copied.stderr);
+        assert!(!copy_stdout.contains(token_val));
+        assert!(!copy_stderr.contains(token_val));
+        assert_eq!(fs::read_to_string(&fake_clip.capture_path).unwrap().trim(), token_val);
+
+        let mut cmd_json = eva_cmd(&["setup", "token", "--copy", "--json"], &scratch);
+        cmd_json.env("PATH", &bin_dir);
+        let copied_json = run_eva_cmd(&mut cmd_json);
+        assert!(copied_json.status.success());
+        let copy_doc: Value =
+            serde_json::from_slice(&copied_json.stdout).expect("valid token copy JSON");
+        assert_eq!(copy_doc["copied"], true);
+        assert_eq!(copy_doc["tool"], expected_tool);
+        assert!(!String::from_utf8_lossy(&copied_json.stdout).contains(token_val));
+
+        // Empty PATH -> plain error, never leaks token.
+        let empty_bin = scratch.path.join("empty-bin");
+        fs::create_dir_all(&empty_bin).unwrap();
+        let mut no_tool_cmd = eva_cmd(&["setup", "token", "--copy"], &scratch);
+        no_tool_cmd.env("PATH", &empty_bin);
+        let no_tool = run_eva_cmd(&mut no_tool_cmd);
+        assert!(!no_tool.status.success());
+        let no_tool_err = String::from_utf8_lossy(&no_tool.stderr);
+        assert!(
+            no_tool_err.contains("No clipboard tool found"),
+            "stderr:\n{no_tool_err}"
+        );
+        assert!(!no_tool_err.contains(token_val));
+    }
+
+    // 4. `eva setup remove --yes --delete-data` asks a second explicit question naming the folder.
+    let mut decline_child = eva_cmd(&["setup", "remove", "--yes", "--delete-data"], &scratch)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn remove declined");
+    decline_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"no\n")
+        .unwrap();
+    let decline_out = wait_child_with_timeout(decline_child, DEFAULT_CMD_TIMEOUT);
+    assert!(decline_out.status.success());
+    let decline_err = String::from_utf8_lossy(&decline_out.stderr);
+    assert!(
+        decline_err.contains(&scratch.eva_home().display().to_string()),
+        "second prompt must name the data folder:\n{decline_err}"
+    );
+    assert!(
+        scratch.eva_home().exists(),
+        "data folder must survive declined second prompt"
+    );
+
+    let mut accept_child = eva_cmd(&["setup", "remove", "--yes", "--delete-data"], &scratch)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn remove accepted");
+    accept_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"yes\n")
+        .unwrap();
+    let accept_out = wait_child_with_timeout(accept_child, DEFAULT_CMD_TIMEOUT);
+    assert!(
+        accept_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&accept_out.stderr)
+    );
+    assert!(
+        !scratch.eva_home().exists(),
+        "data folder should be removed after explicit 'yes'"
+    );
+}
+
+#[test]
+fn open_print_unreachable_and_loopback_health_launch() {
+    let scratch = ScratchDir::new("open-flow");
+
+    // Pick a free loopback port and leave it closed first.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    fs::write(
+        scratch.eva_home().join("eva.toml"),
+        format!("[server]\nbind = \"127.0.0.1:{port}\"\n"),
+    )
+    .unwrap();
+    let expected_url = format!("http://127.0.0.1:{port}/app/");
+
+    // --print only prints the address.
+    let printed = run_eva(&["open", "--print"], &scratch);
+    assert!(printed.status.success());
+    assert_eq!(String::from_utf8_lossy(&printed.stdout).trim(), expected_url);
+
+    let printed_json = run_eva(&["open", "--print", "--json"], &scratch);
+    assert!(printed_json.status.success());
+    let doc: Value = serde_json::from_slice(&printed_json.stdout).expect("valid open --print JSON");
+    assert_eq!(doc["url"], expected_url);
+    assert_eq!(doc["opened"], false);
+
+    // Unreachable daemon gives plain start instructions.
+    let down = run_eva(&["open"], &scratch);
+    assert!(!down.status.success());
+    let down_err = String::from_utf8_lossy(&down.stderr);
+    assert!(
+        down_err.contains("eva-d") && down_err.contains(&expected_url),
+        "expected start instructions:\n{down_err}"
+    );
+
+    // Reachable loopback health endpoint + platform fake opener on PATH.
+    {
+        let server = TcpListener::bind(format!("127.0.0.1:{port}")).expect("rebind loopback");
+        let handle = thread::spawn(move || {
+            if let Some(mut sock) = accept_with_timeout(&server, DEFAULT_ACCEPT_TIMEOUT) {
+                let mut buf = [0u8; 256];
+                let _ = sock.read(&mut buf);
+                let _ = sock.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}",
+                );
+            }
+        });
+
+        let bin_dir = scratch.path.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let opened_file = scratch.path.join("opened-url.txt");
+        write_fake_opener(&bin_dir, &opened_file);
+
+        let mut open_cmd = eva_cmd(&["open", "--json"], &scratch);
+        open_cmd.env("PATH", &bin_dir);
+        let opened = run_eva_cmd(&mut open_cmd);
+        handle.join().unwrap();
+        assert!(
+            opened.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&opened.stderr)
+        );
+        let open_doc: Value = serde_json::from_slice(&opened.stdout).expect("valid open JSON");
+        assert_eq!(open_doc["url"], expected_url);
+        assert_eq!(open_doc["reachable"], true);
+        assert_eq!(open_doc["opened"], true);
+        assert_eq!(fs::read_to_string(&opened_file).unwrap().trim(), expected_url);
+    }
+}
+
+#[test]
+fn open_app_launches_app_browser_or_falls_back_to_default() {
+    let scratch = ScratchDir::new("open-app");
+    let server = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = server.local_addr().unwrap().port();
+    let expected_url = format!("http://127.0.0.1:{port}/app/");
+    fs::write(
+        scratch.eva_home().join("eva.toml"),
+        format!("[server]\nbind = \"127.0.0.1:{port}\"\n"),
+    )
+    .unwrap();
+
+    // Serve two health probes: one for app-mode browser present, one for fallback.
+    let handle = thread::spawn(move || {
+        for _ in 0..2 {
+            let Some(mut sock) = accept_with_timeout(&server, DEFAULT_ACCEPT_TIMEOUT) else {
+                break;
+            };
+            let mut buf = [0u8; 256];
+            let _ = sock.read(&mut buf);
+            let _ = sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}",
+            );
+        }
+    });
+
+    // 1. With fake chromium on PATH: passes single --app=<url> argument.
+    let app_bin = scratch.path.join("app-bin");
+    fs::create_dir_all(&app_bin).unwrap();
+    let captured_app = scratch.path.join("app-args.txt");
+    write_fake_app_browser(&app_bin, &captured_app);
+
+    let mut app_cmd = eva_cmd(&["open", "--app", "--json"], &scratch);
+    app_cmd.env("PATH", &app_bin);
+    let app_out = run_eva_cmd(&mut app_cmd);
+    assert!(
+        app_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&app_out.stderr)
+    );
+    let app_doc: Value = serde_json::from_slice(&app_out.stdout).expect("valid open --app JSON");
+    assert_eq!(app_doc["app_mode"], true);
+    assert_eq!(app_doc["opened"], true);
+    // Give detached fake script a moment to finish writing.
+    for _ in 0..20 {
+        if captured_app.is_file() {
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let args_text = fs::read_to_string(&captured_app).unwrap();
+    assert_eq!(args_text.trim(), format!("--app={expected_url}"));
+
+    // 2. Without any app-mode browser on PATH (only default opener): falls back and says so.
+    let fallback_bin = scratch.path.join("fallback-bin");
+    fs::create_dir_all(&fallback_bin).unwrap();
+    let opened_file = scratch.path.join("fallback-url.txt");
+    write_fake_opener(&fallback_bin, &opened_file);
+
+    let mut fb_cmd = eva_cmd(&["open", "--app"], &scratch);
+    fb_cmd.env("PATH", &fallback_bin);
+    let fb_out = run_eva_cmd(&mut fb_cmd);
+    handle.join().unwrap();
+    assert!(
+        fb_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&fb_out.stderr)
+    );
+    let fb_stdout = String::from_utf8_lossy(&fb_out.stdout);
+    assert!(
+        fb_stdout.contains("default browser"),
+        "expected fallback notice, got:\n{fb_stdout}"
+    );
+    assert_eq!(fs::read_to_string(&opened_file).unwrap().trim(), expected_url);
+}
+
+#[test]
+fn service_status_and_logs_report_health_and_tail_log_file() {
+    let scratch = ScratchDir::new("service-status");
+    let server = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = server.local_addr().unwrap().port();
+    fs::write(
+        scratch.eva_home().join("eva.toml"),
+        format!("[server]\nbind = \"127.0.0.1:{port}\"\n"),
+    )
+    .unwrap();
+    fs::write(
+        scratch.eva_home().join("eva-d.log"),
+        "first line\nsecond line\nthird line\n",
+    )
+    .unwrap();
+
+    let body = r#"{"service":"eva-d","version":"0.9.6","started_at":"2026-12-04T02:00:00Z","status":"ok"}"#;
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let handle = thread::spawn(move || {
+        for _ in 0..2 {
+            let Some(mut sock) = accept_with_timeout(&server, DEFAULT_ACCEPT_TIMEOUT) else {
+                break;
+            };
+            let mut buf = [0u8; 256];
+            let _ = sock.read(&mut buf);
+            let _ = sock.write_all(resp.as_bytes());
+        }
+    });
+
+    let plain = run_eva(&["service", "status"], &scratch);
+    assert!(
+        plain.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&plain.stderr)
+    );
+    let plain_stdout = String::from_utf8_lossy(&plain.stdout);
+    assert!(plain_stdout.contains("answering"), "stdout:\n{plain_stdout}");
+    assert!(plain_stdout.contains("0.9.6"), "stdout:\n{plain_stdout}");
+    assert!(
+        plain_stdout.contains("2026-12-04T02:00:00Z"),
+        "stdout:\n{plain_stdout}"
+    );
+    assert!(
+        plain_stdout.contains(&scratch.eva_home().display().to_string()),
+        "stdout:\n{plain_stdout}"
+    );
+
+    let json_out = run_eva(&["service", "status", "--json"], &scratch);
+    handle.join().unwrap();
+    assert!(json_out.status.success());
+    let doc: Value = serde_json::from_slice(&json_out.stdout).expect("valid status JSON");
+    assert_eq!(doc["running"], true);
+    assert_eq!(doc["version"], "0.9.6");
+    assert_eq!(doc["started_at"], "2026-12-04T02:00:00Z");
+    assert_eq!(doc["autostart"], false);
+
+    // Logs from eva-d.log (last 2 lines)
+    let logs = run_eva(&["service", "logs", "-n", "2"], &scratch);
+    assert!(logs.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&logs.stdout),
+        "second line\nthird line\n"
+    );
+
+    let logs_json = run_eva(&["service", "logs", "-n", "2", "--json"], &scratch);
+    assert!(logs_json.status.success());
+    let logs_doc: Value = serde_json::from_slice(&logs_json.stdout).expect("valid logs JSON");
+    assert_eq!(logs_doc["lines"], serde_json::json!(["second line", "third line"]));
+}
+
+#[test]
+fn machines_add_port_list_and_check_show_port_and_last_check() {
+    let scratch = ScratchDir::new("machines-port");
+    let bin_dir = scratch.path.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let seen_args = scratch.path.join("ssh-args.txt");
+
+    #[cfg(unix)]
+    write_fake_executable(
+        &bin_dir,
+        "ssh",
+        &format!(
+            r#"printf '%s\n' "$@" >> "{}"
+echo "debug1: kex: algorithm: mlkem768x25519-sha256" >&2
+for arg in "$@"; do
+  case "$arg" in
+    *"echo %OS%"*)
+      echo "posix"
+      exit 0
+      ;;
+  esac
+done
+echo '{{"hostname":"demo-box","arch":"x86_64","cpu":"Demo CPU","ram_gib":32}}'
+exit 0"#,
+            seen_args.display()
+        ),
+        "",
+    );
+    #[cfg(windows)]
+    {
+        fs::write(
+            bin_dir.join("ssh.logpath"),
+            seen_args.to_string_lossy().as_bytes(),
+        )
+        .expect("write fake ssh logpath");
+        common::write_rust_fake_exe(
+            &bin_dir,
+            "ssh",
+            "fake-ssh-port-log",
+            r##"
+use std::io::Write;
+fn main() {
+    let exe = std::env::current_exe().unwrap();
+    let log_path = std::fs::read_to_string(exe.with_extension("logpath")).unwrap();
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(log_path.trim()).unwrap();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    for a in &args {
+        let _ = writeln!(f, "{a}");
+    }
+    eprintln!("debug1: kex: algorithm: mlkem768x25519-sha256");
+    if args.iter().any(|a| a.contains("echo %OS%")) {
+        println!("posix");
+        return;
+    }
+    println!(r#"{{"hostname":"demo-box","arch":"x86_64","cpu":"Demo CPU","ram_gib":32}}"#);
+}
+"##,
+        );
+    }
+    let fake_path = prepend_path(&bin_dir);
+
+    // Add with --port 2222
+    let added = run_eva(
+        &["machines", "add", "demo-box", "user@192.0.2.10", "--port", "2222", "--json"],
+        &scratch,
+    );
+    assert!(
+        added.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+    let add_doc: Value = serde_json::from_slice(&added.stdout).expect("valid add JSON");
+    assert_eq!(add_doc["port"], 2222);
+
+    // Check machine using fake ssh
+    let mut check_cmd = eva_cmd(&["machines", "check", "demo-box"], &scratch);
+    check_cmd.env("PATH", &fake_path);
+    let checked = run_eva_cmd(&mut check_cmd);
+    assert!(
+        checked.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    let check_stdout = String::from_utf8_lossy(&checked.stdout);
+    assert!(check_stdout.contains("2222"), "check output:\n{check_stdout}");
+    assert!(
+        check_stdout.contains("reachable") && check_stdout.contains("post-quantum"),
+        "check output:\n{check_stdout}"
+    );
+    let ssh_args_text = fs::read_to_string(&seen_args).unwrap();
+    assert!(
+        ssh_args_text.contains("-p\n2222\n"),
+        "expected -p 2222 in ssh args:\n{ssh_args_text}"
+    );
+
+    // List machine (plain + JSON) shows port and stored last_check
+    let listed_plain = run_eva(&["machines"], &scratch);
+    assert!(listed_plain.status.success());
+    let list_stdout = String::from_utf8_lossy(&listed_plain.stdout);
+    assert!(list_stdout.contains("2222"), "list output:\n{list_stdout}");
+    assert!(
+        list_stdout.contains("reachable") && list_stdout.contains("post-quantum"),
+        "list output:\n{list_stdout}"
+    );
+
+    let listed_json = run_eva(&["machines", "--json"], &scratch);
+    assert!(listed_json.status.success());
+    let list_doc: Value = serde_json::from_slice(&listed_json.stdout).expect("valid list JSON");
+    let row = &list_doc["machines"][0];
+    assert_eq!(row["port"], 2222);
+    assert_eq!(row["last_check"]["reachable"], true);
+    assert_eq!(row["last_check"]["pq_kex"], true);
+    assert!(row["last_check"]["checked_when"].as_str().is_some());
+}
+
+#[test]
+fn plugins_list_shows_added_and_needs_key() {
+    let scratch = ScratchDir::new("plugins-summary");
+
+    let plain = run_eva(&["plugins"], &scratch);
+    assert!(plain.status.success());
+    let stdout = String::from_utf8_lossy(&plain.stdout);
+    assert!(
+        stdout.contains("No plugin accounts added yet"),
+        "stdout:\n{stdout}"
+    );
+
+    let json_out = run_eva(&["plugins", "--json"], &scratch);
+    assert!(json_out.status.success());
+    let doc: Value = serde_json::from_slice(&json_out.stdout).expect("valid plugins JSON");
+    assert_eq!(doc["accounts"].as_array().unwrap().len(), 0);
+    let gh = doc["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "github")
+        .expect("github plugin");
+    assert_eq!(gh["added"], false);
+    assert_eq!(gh["needs_key"], true);
+}
+
+#[test]
+fn settings_set_and_unset_validate_and_keep_comments() {
+    let scratch = ScratchDir::new("settings-edit");
+    let settings_path = scratch.eva_home().join("settings.toml");
+    fs::write(
+        &settings_path,
+        "# Keep this comment\n[model]\nprovider = \"local\"\n",
+    )
+    .unwrap();
+
+    let set_ok = run_eva(&["settings", "set", "model.provider", "vertex", "--json"], &scratch);
+    assert!(
+        set_ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&set_ok.stderr)
+    );
+    let set_doc: Value = serde_json::from_slice(&set_ok.stdout).expect("valid set JSON");
+    assert_eq!(set_doc["name"], "model.provider");
+    assert_eq!(set_doc["value"], "vertex");
+
+    let set_tokens = run_eva(
+        &["settings", "set", "vertex.thinking_room_tokens", "10000"],
+        &scratch,
+    );
+    assert!(set_tokens.status.success());
+
+    let raw = fs::read_to_string(&settings_path).unwrap();
+    assert!(raw.contains("# Keep this comment"), "comment lost:\n{raw}");
+
+    let bad = run_eva(&["settings", "set", "model.provider", "invalid"], &scratch);
+    assert!(!bad.status.success());
+    let bad_err = String::from_utf8_lossy(&bad.stderr);
+    assert!(bad_err.contains("local") && bad_err.contains("vertex"), "stderr:\n{bad_err}");
+
+    let unset_ok = run_eva(
+        &["settings", "unset", "vertex.thinking_room_tokens", "--json"],
+        &scratch,
+    );
+    assert!(unset_ok.status.success());
+    let unset_doc: Value = serde_json::from_slice(&unset_ok.stdout).expect("valid unset JSON");
+    assert_eq!(unset_doc["removed"], true);
+
+    let show = run_eva(&["settings", "show", "--json"], &scratch);
+    assert!(show.status.success());
+    let show_doc: Value = serde_json::from_slice(&show.stdout).expect("valid show JSON");
+    assert_eq!(show_doc["model"]["provider"]["value"], "vertex");
+    assert_eq!(show_doc["vertex"]["thinking_room_tokens"]["source"], "default");
+}
+
+#[cfg(unix)]
+#[test]
+fn updated_commands_stay_quiet_on_broken_pipe() {
+    let scratch = ScratchDir::new("broken-pipe");
+    let cases: &[&[&str]] = &[
+        &["setup", "--dry-run", "--no-autostart"],
+        &["service", "status"],
+        &["service", "logs"],
+        &["open", "--print"],
+        &["settings", "show"],
+        &["machines"],
+        &["plugins"],
+    ];
+    for args in cases {
+        let mut child = eva_cmd(args, &scratch)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn eva");
+        drop(child.stdout.take());
+        let out = wait_child_with_timeout(child, DEFAULT_CMD_TIMEOUT);
+        assert!(
+            out.status.success(),
+            "expected clean exit on broken pipe for {:?}, got {:?}, stderr: {}",
+            args,
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "expected empty stderr on broken pipe for {:?}, got: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn update_json_reports_version_platform_mode_and_rejects_http_source() {
+    let scratch = ScratchDir::new("update-cli");
+    let out = run_eva(&["update", "--json"], &scratch);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&out.stdout).expect("valid update JSON");
+    assert_eq!(doc["current_version"], env!("CARGO_PKG_VERSION"));
+    assert!(doc["platform"].as_str().unwrap_or("").contains('-'));
+    assert!(matches!(
+        doc["install_mode"].as_str(),
+        Some("bundle" | "cargo" | "source")
+    ));
+    assert_eq!(doc["checked"], false);
+    assert!(doc["rollback_note"]
+        .as_str()
+        .unwrap_or("")
+        .contains("*.previous"));
+
+    let bad = run_eva(
+        &[
+            "update",
+            "--check",
+            "--source",
+            "http://example.com/releases/latest",
+            "--json",
+        ],
+        &scratch,
+    );
+    assert!(!bad.status.success(), "http:// --source must be rejected");
+}
+
+#[test]
+fn shortcut_dry_run_create_and_remove_in_scratch_home() {
+    let scratch = ScratchDir::new("shortcut-cli");
+
+    // 1. Dry-run previews without creating anything.
+    let dry = run_eva(&["shortcut", "--dry-run", "--json"], &scratch);
+    assert!(
+        dry.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let dry_doc: Value = serde_json::from_slice(&dry.stdout).expect("valid shortcut dry-run JSON");
+    assert_eq!(dry_doc["action"], "create");
+    assert_eq!(dry_doc["dry_run"], true);
+    let shortcut_path = PathBuf::from(dry_doc["shortcut_path"].as_str().expect("shortcut_path"));
+    assert!(
+        shortcut_path.starts_with(&scratch.path),
+        "shortcut path must stay inside scratch dir: {}",
+        shortcut_path.display()
+    );
+    assert!(!shortcut_path.exists(), "dry-run must not write shortcut");
+
+    // 2. Remove --dry-run on non-existent shortcut reports changed = false.
+    let rm_dry = run_eva(&["shortcut", "--remove", "--dry-run", "--json"], &scratch);
+    assert!(rm_dry.status.success());
+    let rm_dry_doc: Value = serde_json::from_slice(&rm_dry.stdout).expect("valid remove dry-run JSON");
+    assert_eq!(rm_dry_doc["action"], "remove");
+    assert_eq!(rm_dry_doc["changed"], false);
+
+    // 3. Create & remove on Unix (Windows .lnk creation invokes PowerShell, tested via mock host in unit tests).
+    #[cfg(unix)]
+    {
+        let created = run_eva(&["shortcut", "--json"], &scratch);
+        assert!(
+            created.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&created.stderr)
+        );
+        assert!(shortcut_path.is_file(), "shortcut file must exist after create");
+
+        let removed = run_eva(&["shortcut", "--remove", "--json"], &scratch);
+        assert!(
+            removed.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&removed.stderr)
+        );
+        let rm_doc: Value = serde_json::from_slice(&removed.stdout).expect("valid remove JSON");
+        assert_eq!(rm_doc["changed"], true);
+        assert!(!shortcut_path.exists(), "shortcut file must be removed");
+    }
+}

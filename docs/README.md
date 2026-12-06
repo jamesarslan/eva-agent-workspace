@@ -1,0 +1,52 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../brand/eva-mark-light.svg">
+    <source media="(prefers-color-scheme: light)" srcset="../brand/eva-mark.svg">
+    <img alt="Eva" src="../brand/eva-mark.svg" width="48">
+  </picture>
+</p>
+
+# Eva documentation
+
+This index lists every documentation page in `docs/`. For an overview of the repository, see the [front page](../README.md).
+
+## Start here
+
+- [First steps](first-steps.md) — from the unpacked bundle to your first answer, plus installing beside another Eva.
+- [Getting started](getting-started.md) — install from a release bundle or build from source, run setup, open the web interface, pick a pack, and start a chat.
+- [Setup and service](setup-and-service.md) — what `eva setup` does, `eva service`, installing next to an existing Eva, and removing Eva.
+- [Packs](packs.md) — the five use-case packs, reusing a local model server, download sizes, stopping and resuming, and what "partly set up" means.
+- [Commands](commands.md) — every `eva` subcommand with options and examples.
+- [Hosting](hosting.md) — native packages, Docker & Compose, VPS (Caddy / Cloudflare Tunnel), Cloud PaaS (Fly.io, Railway, Render), backups, upgrades, and security checklist.
+- [Maintenance and operations](maintenance.md) — safe update checks (`eva update`), upgrades and instant rollback, `EVA_HOME` backup/migration, token rotation, and troubleshooting.
+
+## Using Eva
+
+- [Web interface](web.md) — every view, with desktop and phone-width screenshots.
+- [Connect the iPhone app](phone.md) — the app is not available yet (it is coming to TestFlight as a public beta); `eva phone` and a code to scan, the ways a phone can reach the computer (same Wi-Fi, VPN, public https, SSH tunnel), a headless server over SSH, and troubleshooting.
+- [Checking Eva on Windows](windows-validation.md) — what CI proves there, what to check by hand, and one known gap.
+- [Projects](projects.md) — folders that chats belong to: adding them, which folders are allowed, what a chat in a project does, switching off and removing.
+- [Routines](routines.md) — scheduled read-only tasks, draft sentence forms, unattended safety rules, outcomes, settings, and limits.
+- [Web reading](web-reading.md) — how Eva reads web pages, why private addresses are refused, and how to connect a page-reading service.
+- [Plugins](plugins.md) — the plugin catalogue, adding accounts, allowing tools, and using plugins in chat.
+- [Local models](local-models.md) — step-by-step path from checking hardware to running a local model server.
+- [Recommended local model](recommended-local-model.md) — the fine-tune we recommend for agent work on a computer with a 16 GB graphics card or more: which file fits, starting it with `llama-server`, and making it Eva's first model with a backup.
+- [Models and lanes](models-and-lanes.md) — `chat_engine` (`harness` vs `classic`), how `eva-router` and `eva-turns` choose model lanes, changing the order while Eva runs, read-only backup lanes, and fitting small models.
+- [Who does the work](who-does-the-work.md) — the run route (Eva chooses, or Antigravity only with your Gemini subscription), Eva's first pick, and where to change them.
+- [Machines](machines.md) — attaching, pairing, and checking remote computers over SSH.
+- [Bringing chats along](bringing-chats-along.md) — importing ChatGPT and Claude exports and reading earlier sessions from other tools.
+
+## Safety, security, and internals
+
+- [Safety](safety.md) — what Eva does on its own, how chat asks first, and what `eva doctor` checks.
+- [Measuring the harness](measuring.md) — running `eva-evals` against a local model server, reading reports, and comparing runs.
+- [Privacy and security](privacy-and-security.md) — where data lives, what leaves the computer, and how tokens and the vault work.
+- [Architecture](architecture.md) — crate map and how a chat turn flows.
+- [Release bundles](release-bundles.md) — building and checking deterministic archives with `xtask`.
+- [Brand and logo](brand.md) — logo files, colours, and usage rules.
+
+## For app and contributor work
+
+- [Newer daemon API routes](api-newer.md) — routes and feature flags for the safety level, code factories, projects, phone pairing, the model order and the run route, with request and response examples.
+- [Chat stream contract](stream-contract.md) — the events and fields of the streamed chat route that clients may rely on; a test checks the daemon against this page.
+- [Feature parity](parity.md) — the abilities carried over from the programs Eva replaced, each with the tests that prove it; a test checks this page against the workspace.

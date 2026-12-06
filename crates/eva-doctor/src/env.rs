@@ -1,0 +1,966 @@
+use std::env;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::{AgentEntry, Os, ProcessIdentity, VaultInfo};
+
+/// Default timeout for loopback HTTP probes.
+pub const LOCAL_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Outcome of running a subprocess with stdout discarded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandOutcome {
+    Exited { code: i32, stderr: String },
+    TimedOut,
+    NotFound,
+}
+
+/// Default agent CLI names inspected when using the local environment.
+pub const DEFAULT_AGENTS: &[(&str, &str)] = &[
+    ("OMP", "omp"),
+    ("Pi", "pi"),
+    ("Claude Code", "claude"),
+    ("Codex", "codex"),
+    ("Hermes", "hermes"),
+    ("opencode", "opencode"),
+    ("Antigravity", "agy"),
+];
+
+/// Abstraction over all host interactions so checks stay pure and testable.
+pub trait HostEnv {
+    /// Operating system family.
+    fn os(&self) -> Os;
+
+    /// CPU architecture name (e.g. `"arm64"`, `"x86_64"`).
+    fn arch(&self) -> &str;
+
+    /// Run a command with stdin closed and combined stdout+stderr output.
+    ///
+    /// Returns `(None, String::new())` when the command could not start or timed out.
+    fn run(&self, argv: &[&str], timeout: Duration) -> (Option<i32>, String);
+
+    /// Run a command with stdin closed and stdout discarded, capturing only stderr.
+    fn run_discard_stdout(&self, argv: &[&str], timeout: Duration) -> CommandOutcome {
+        match self.run(argv, timeout) {
+            (Some(code), text) => CommandOutcome::Exited { code, stderr: text },
+            (None, _) => CommandOutcome::TimedOut,
+        }
+    }
+
+    /// Locate an executable by name on `PATH`.
+    fn which(&self, name: &str) -> Option<String>;
+
+    /// Read a UTF-8 text file, trimming surrounding whitespace.
+    fn read_file(&self, path: &Path) -> Option<String>;
+
+    /// Read a UTF-8 text file without trimming surrounding whitespace.
+    fn read_raw_file(&self, path: &Path) -> Option<String> {
+        self.read_file(path)
+    }
+    /// Whether `path` exists and is a regular file.
+    fn is_file(&self, path: &Path) -> bool;
+
+    /// Whether something is accepting TCP connections on `127.0.0.1:<port>`.
+    fn listening(&self, port: u16) -> bool;
+
+    /// Fetch up to 4096 bytes of a loopback HTTP response body, ignoring proxies and redirects.
+    fn local_text(&self, port: u16, path: &str) -> String;
+
+    /// Read an environment variable.
+    fn env_var(&self, name: &str) -> Option<String>;
+
+    /// Current user's home directory, if known.
+    fn home_dir(&self) -> Option<PathBuf>;
+
+    /// Data directory to check (from `EVA_HOME` or a neutral default).
+    fn data_dir(&self) -> PathBuf;
+
+    /// Ensure `dir` exists (mode `0o700` on Unix) and can be written to, leaving no leftover file.
+    fn ensure_writable(&self, dir: &Path) -> bool;
+
+    /// Unix permission bits for `dir`, or `None` on non-Unix platforms or errors.
+    fn dir_mode(&self, dir: &Path) -> Option<u32>;
+
+    /// Unix permission bits for a regular file `path`, or `None` if missing, not a regular file,
+    /// or on non-Unix platforms. Never opens or reads the file contents.
+    fn file_mode(&self, path: &Path) -> Option<u32> {
+        let _ = path;
+        None
+    }
+
+    /// Free bytes on the filesystem holding `dir`.
+    fn free_bytes(&self, dir: &Path) -> Option<u64>;
+
+    /// Classify the OS credential vault without opening or reading any secret.
+    fn probe_vault(&self) -> VaultInfo {
+        default_probe_vault(self)
+    }
+
+    /// Check whether a named key exists in the OS credential vault without returning its value.
+    ///
+    /// Returns `None` when vault probing is unavailable.
+    fn vault_has_secret(&self, key: &str) -> Option<bool> {
+        let _ = key;
+        None
+    }
+
+    /// Whether Eva's local model server itself owns `port`.
+    fn model_port_owned(&self, _port: u16) -> bool {
+        false
+    }
+
+    /// Inspect a live process by PID so stale server records can be detected safely.
+    fn process_identity(&self, _pid: u32) -> Option<ProcessIdentity> {
+        None
+    }
+
+    /// Whether Docker is available inside the WSL distribution on Windows.
+    fn wsl_docker(&self) -> bool {
+        false
+    }
+
+    /// Inventory of known agent CLIs.
+    fn agent_inventory(&self) -> Vec<AgentEntry> {
+        default_agent_inventory(self)
+    }
+}
+
+/// Real host environment backed by the Rust standard library.
+#[derive(Debug, Default, Clone)]
+pub struct RealEnv;
+
+impl RealEnv {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl HostEnv for RealEnv {
+    fn os(&self) -> Os {
+        #[cfg(target_os = "macos")]
+        {
+            Os::Darwin
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Os::Windows
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            Os::Linux
+        }
+    }
+
+    fn arch(&self) -> &str {
+        #[cfg(target_arch = "aarch64")]
+        {
+            "arm64"
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            env::consts::ARCH
+        }
+    }
+
+    fn run(&self, argv: &[&str], timeout: Duration) -> (Option<i32>, String) {
+        run_command(argv, timeout)
+    }
+
+    fn run_discard_stdout(&self, argv: &[&str], timeout: Duration) -> CommandOutcome {
+        run_command_discard_stdout(argv, timeout)
+    }
+
+    fn which(&self, name: &str) -> Option<String> {
+        which_in_path(name)
+    }
+
+    fn read_file(&self, path: &Path) -> Option<String> {
+        let bytes = fs::read(path).ok()?;
+        Some(String::from_utf8_lossy(&bytes).trim().to_string())
+    }
+
+    fn read_raw_file(&self, path: &Path) -> Option<String> {
+        fs::read_to_string(path).ok()
+    }
+
+    fn is_file(&self, path: &Path) -> bool {
+        path.is_file()
+    }
+
+    fn listening(&self, port: u16) -> bool {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
+    }
+
+    fn local_text(&self, port: u16, path: &str) -> String {
+        local_text_with_timeout(port, path, LOCAL_TIMEOUT)
+    }
+
+    fn env_var(&self, name: &str) -> Option<String> {
+        env::var(name).ok()
+    }
+
+    fn home_dir(&self) -> Option<PathBuf> {
+        #[cfg(windows)]
+        {
+            env::var_os("USERPROFILE")
+                .filter(|v| !v.is_empty())
+                .or_else(|| env::var_os("HOME").filter(|v| !v.is_empty()))
+                .map(PathBuf::from)
+        }
+        #[cfg(not(windows))]
+        {
+            env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .or_else(|| env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+                .map(PathBuf::from)
+        }
+    }
+
+    fn data_dir(&self) -> PathBuf {
+        if let Some(raw) = env::var_os("EVA_HOME").filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(raw);
+            return strip_verbatim_path(p.canonicalize().unwrap_or(p));
+        }
+        if let Some(raw) = env::var_os("WORKBENCH_DATA").filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(raw);
+            return strip_verbatim_path(p.canonicalize().unwrap_or(p));
+        }
+        let base = self
+            .home_dir()
+            .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        base.join(".local")
+    }
+
+    fn ensure_writable(&self, dir: &Path) -> bool {
+        ensure_dir_writable(dir)
+    }
+
+    fn dir_mode(&self, dir: &Path) -> Option<u32> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::metadata(dir).ok().map(|m| m.permissions().mode())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = dir;
+            None
+        }
+    }
+
+    fn file_mode(&self, path: &Path) -> Option<u32> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::metadata(path)
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| m.permissions().mode())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            None
+        }
+    }
+
+    fn free_bytes(&self, dir: &Path) -> Option<u64> {
+        free_disk_bytes(dir)
+    }
+
+    fn process_identity(&self, pid: u32) -> Option<ProcessIdentity> {
+        real_process_identity(pid)
+    }
+}
+
+/// Strips the Windows extended-length verbatim path prefix (`\\?\` or `\\?\UNC\`).
+pub fn strip_verbatim_prefix(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\") {
+        if let Some(unc) = rest
+            .strip_prefix(r"UNC\")
+            .or_else(|| rest.strip_prefix(r"unc\"))
+        {
+            format!(r"\\{unc}")
+        } else {
+            rest.to_string()
+        }
+    } else {
+        path.to_string()
+    }
+}
+
+/// Strips the Windows extended-length verbatim path prefix from a `PathBuf`.
+pub fn strip_verbatim_path(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if raw.starts_with(r"\\?\") {
+        PathBuf::from(strip_verbatim_prefix(&raw))
+    } else {
+        path
+    }
+}
+
+/// First non-empty trimmed line of `text`, or `""`.
+pub fn first_line(text: &str) -> &str {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+}
+
+/// Quote a path as one shell word for a command the user copies into a terminal.
+pub fn quote_path(path: &str, os: Os) -> String {
+    if os == Os::Windows {
+        let escaped = path.replace('"', r#"\""#);
+        return format!("\"{escaped}\"");
+    }
+    let has_shell_meta = path
+        .chars()
+        .any(|c| matches!(c, '"' | '$' | '`' | '\\' | '!'));
+    if !has_shell_meta {
+        return format!("\"{path}\"");
+    }
+    posix_single_quote(path)
+}
+
+fn posix_single_quote(text: &str) -> String {
+    if text.is_empty() {
+        return "''".to_string();
+    }
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('\'');
+    for ch in text.chars() {
+        if ch == '\'' {
+            out.push_str("'\"'\"'");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Run a subprocess with stdin closed, combined output, and a deadline.
+pub fn run_command(argv: &[&str], timeout: Duration) -> (Option<i32>, String) {
+    let Some((program, args)) = argv.split_first() else {
+        return (None, String::new());
+    };
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => return (None, String::new()),
+    };
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let out_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return (None, String::new());
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return (None, String::new());
+            }
+        }
+    };
+
+    let mut combined = out_handle.join().unwrap_or_default();
+    let err_bytes = err_handle.join().unwrap_or_default();
+    if !err_bytes.is_empty() {
+        if !combined.is_empty() && !combined.ends_with(b"\n") {
+            combined.push(b'\n');
+        }
+        combined.extend_from_slice(&err_bytes);
+    }
+
+    let cleaned = String::from_utf8_lossy(&combined)
+        .replace('\0', "")
+        .trim()
+        .to_string();
+    let code = status.and_then(|s| s.code());
+    (code, cleaned)
+}
+
+/// Run a subprocess with stdin closed, stdout discarded (`Stdio::null()`), stderr captured,
+/// and a hard deadline. Never reads or retains stdout.
+pub fn run_command_discard_stdout(argv: &[&str], timeout: Duration) -> CommandOutcome {
+    const MAX_STDERR_BYTES: u64 = 64 * 1024;
+
+    let Some((program, args)) = argv.split_first() else {
+        return CommandOutcome::NotFound;
+    };
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return CommandOutcome::NotFound;
+        }
+        Err(err) => {
+            return CommandOutcome::Exited {
+                code: -1,
+                stderr: err.to_string(),
+            };
+        }
+    };
+
+    let stderr_pipe = child.stderr.take();
+    let err_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stderr_pipe {
+            let _ = pipe.take(MAX_STDERR_BYTES).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return CommandOutcome::TimedOut;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return CommandOutcome::TimedOut;
+            }
+        }
+    };
+
+    let err_bytes = err_handle.join().unwrap_or_default();
+    let stderr = String::from_utf8_lossy(&err_bytes)
+        .replace('\0', "")
+        .trim()
+        .to_string();
+    CommandOutcome::Exited {
+        code: status.code().unwrap_or(-1),
+        stderr,
+    }
+}
+
+fn which_in_path(name: &str) -> Option<String> {
+    if name.is_empty() {
+        return None;
+    }
+    let path_var = env::var_os("PATH")?;
+
+    #[cfg(windows)]
+    let exts: Vec<String> = env::var("PATHEXT")
+        .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string())
+        .split(';')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect();
+
+    for dir in env::split_paths(&path_var) {
+        let direct = dir.join(name);
+        if is_executable(&direct) {
+            return Some(direct.to_string_lossy().into_owned());
+        }
+        #[cfg(windows)]
+        {
+            if Path::new(name).extension().is_none() {
+                for ext in &exts {
+                    let candidate = dir.join(format!("{name}{ext}"));
+                    if is_executable(&candidate) {
+                        return Some(candidate.to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_executable(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Ensure `dir` exists and is writable by creating and deleting a temporary probe file.
+pub fn ensure_dir_writable(dir: &Path) -> bool {
+    if !dir.exists() {
+        if fs::create_dir_all(dir).is_err() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
+    } else if !dir.is_dir() {
+        return false;
+    }
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    for _ in 0..8 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let probe = dir.join(format!(".eva-doctor-probe-{pid}-{seq}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+        {
+            Ok(file) => {
+                drop(file);
+                let _ = fs::remove_file(&probe);
+                return true;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+fn free_disk_bytes(dir: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let target = dir.to_string_lossy();
+        let (code, text) = run_command(&["df", "-Pk", target.as_ref()], Duration::from_secs(3));
+        if code != Some(0) {
+            return None;
+        }
+        let line = text.lines().nth(1)?;
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 4 {
+            return None;
+        }
+        let avail_kib: u64 = cols[3].parse().ok()?;
+        avail_kib.checked_mul(1024)
+    }
+    #[cfg(windows)]
+    {
+        let abs = strip_verbatim_path(dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()));
+        let text = abs.to_string_lossy();
+        let drive = text.chars().next()?;
+        if !drive.is_ascii_alphabetic() {
+            return None;
+        }
+        let script = format!("(Get-PSDrive -Name '{drive}').Free");
+        let (code, out) = run_command(
+            &["powershell", "-NoProfile", "-Command", &script],
+            Duration::from_secs(5),
+        );
+        if code != Some(0) {
+            return None;
+        }
+        first_line(&out).parse::<u64>().ok()
+    }
+}
+
+/// Fetch up to 4096 bytes of an HTTP 2xx body from `127.0.0.1:<port><path>`.
+///
+/// Never uses proxies, never follows redirects, and stops within `timeout`.
+pub fn local_text_with_timeout(port: u16, path: &str, timeout: Duration) -> String {
+    const MAX_BODY: usize = 4096;
+    const MAX_HEADER: usize = 16 * 1024;
+
+    let deadline = Instant::now() + timeout;
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = match TcpStream::connect_timeout(&addr, timeout) {
+        Ok(s) => s,
+        Err(_) => return String::new(),
+    };
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let req_path = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    };
+    let req = format!(
+        "GET {req_path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return String::new();
+    }
+
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 1024];
+    let mut header_end: Option<usize> = None;
+
+    while header_end.is_none() {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return String::new();
+        };
+        if rem.is_zero() {
+            return String::new();
+        }
+        let _ = stream.set_read_timeout(Some(rem));
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = find_header_end(&raw) {
+                    header_end = Some(pos);
+                    break;
+                }
+                if raw.len() >= MAX_HEADER {
+                    return String::new();
+                }
+            }
+            Err(_) => return String::new(),
+        }
+    }
+
+    let Some(hdr_end) = header_end else {
+        return String::new();
+    };
+    let head_str = String::from_utf8_lossy(&raw[..hdr_end]);
+    let mut lines = head_str.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let Some(status_code) = parse_http_status(status_line) else {
+        return String::new();
+    };
+    // Refuse redirects and non-2xx responses.
+    if !(200..300).contains(&status_code) {
+        return String::new();
+    }
+
+    let mut chunked = false;
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+            {
+                chunked = true;
+            } else if key.eq_ignore_ascii_case("content-length") {
+                if let Ok(len) = val.parse::<usize>() {
+                    content_length = Some(len);
+                }
+            }
+        }
+    }
+
+    let mut body_raw = raw[hdr_end + 4..].to_vec();
+    let target_len = if chunked {
+        MAX_BODY + 512
+    } else {
+        content_length.map_or(MAX_BODY, |cl| cl.min(MAX_BODY))
+    };
+
+    while body_raw.len() < target_len {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if rem.is_zero() {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(rem));
+        let want = (target_len - body_raw.len()).min(buf.len());
+        match stream.read(&mut buf[..want]) {
+            Ok(0) => break,
+            Ok(n) => body_raw.extend_from_slice(&buf[..n]),
+            Err(_) => break,
+        }
+    }
+
+    let body = if chunked {
+        match decode_chunked(&body_raw, MAX_BODY) {
+            Some(decoded) => decoded,
+            None => return String::new(),
+        }
+    } else {
+        body_raw.truncate(MAX_BODY);
+        body_raw
+    };
+
+    String::from_utf8_lossy(&body).into_owned()
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn parse_http_status(line: &str) -> Option<u16> {
+    let mut parts = line.split_whitespace();
+    let version = parts.next()?;
+    if !version.starts_with("HTTP/1.") {
+        return None;
+    }
+    let code_str = parts.next()?;
+    if code_str.len() != 3 {
+        return None;
+    }
+    code_str.parse::<u16>().ok()
+}
+
+fn decode_chunked(input: &[u8], limit: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < input.len() && out.len() < limit {
+        let rel_end = input[pos..].windows(2).position(|w| w == b"\r\n")?;
+        let size_line = std::str::from_utf8(&input[pos..pos + rel_end]).ok()?;
+        let size_hex = size_line.split(';').next()?.trim();
+        let size = usize::from_str_radix(size_hex, 16).ok()?;
+        pos += rel_end + 2;
+        if size == 0 {
+            return Some(out);
+        }
+        let avail = input.len().saturating_sub(pos);
+        let take = size.min(avail).min(limit - out.len());
+        out.extend_from_slice(&input[pos..pos + take]);
+        if avail < size {
+            return Some(out);
+        }
+        pos += size;
+        if input.get(pos..pos + 2) == Some(b"\r\n") {
+            pos += 2;
+        }
+    }
+    Some(out)
+}
+
+fn default_probe_vault<E: HostEnv + ?Sized>(env: &E) -> VaultInfo {
+    match env.os() {
+        Os::Darwin => {
+            if env.is_file(Path::new("/usr/bin/security")) {
+                VaultInfo {
+                    kind: "macos.Keychain".to_string(),
+                    name: "macOS Keychain".to_string(),
+                }
+            } else {
+                VaultInfo {
+                    kind: "vault.fail.Keychain".to_string(),
+                    name: "macOS Keychain".to_string(),
+                }
+            }
+        }
+        Os::Windows => VaultInfo {
+            kind: "windows.CredentialManager".to_string(),
+            name: "Windows Credential Manager".to_string(),
+        },
+        Os::Linux => {
+            let has_dbus = env
+                .env_var("DBUS_SESSION_BUS_ADDRESS")
+                .is_some_and(|v| !v.is_empty());
+            if has_dbus
+                && (env.which("secret-tool").is_some()
+                    || env.which("gnome-keyring-daemon").is_some()
+                    || env.which("kwalletd6").is_some()
+                    || env.which("kwalletd5").is_some())
+            {
+                VaultInfo {
+                    kind: "linux.SecretService".to_string(),
+                    name: "Secret Service".to_string(),
+                }
+            } else {
+                VaultInfo {
+                    kind: "vault.fail.SecretService".to_string(),
+                    name: "Secret Service".to_string(),
+                }
+            }
+        }
+    }
+}
+
+fn default_agent_inventory<E: HostEnv + ?Sized>(env: &E) -> Vec<AgentEntry> {
+    DEFAULT_AGENTS
+        .iter()
+        .map(|&(name, bin)| {
+            if let Some(path) = env.which(bin) {
+                let (_, text) = env.run(&[&path, "--version"], Duration::from_secs(5));
+                let version = first_line(&text).to_string();
+                AgentEntry {
+                    name: name.to_string(),
+                    installed: true,
+                    path,
+                    on_path: true,
+                    version,
+                    hint: String::new(),
+                }
+            } else {
+                AgentEntry {
+                    name: name.to_string(),
+                    installed: false,
+                    path: String::new(),
+                    on_path: false,
+                    version: String::new(),
+                    hint: String::new(),
+                }
+            }
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn parse_linux_proc_stat(stat: &str) -> Option<(char, String)> {
+    let rparen = stat.rfind(')')?;
+    let rest = stat.get(rparen + 1..)?.trim_start();
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let starttime = fields.nth(18)?;
+    if starttime.is_empty() || !starttime.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((state, starttime.to_string()))
+}
+
+fn real_process_identity(pid: u32) -> Option<ProcessIdentity> {
+    #[cfg(target_os = "linux")]
+    {
+        let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+        let stat = fs::read_to_string(proc_dir.join("stat")).ok()?;
+        let (state, start_id) = parse_linux_proc_stat(&stat)?;
+        if matches!(state, 'Z' | 'X' | 'x') {
+            return None;
+        }
+        let program = fs::read_link(proc_dir.join("exe"))
+            .ok()
+            .map(|p| {
+                let s = p.to_string_lossy().into_owned();
+                s.strip_suffix(" (deleted)").unwrap_or(&s).to_string()
+            })
+            .or_else(|| {
+                let raw = fs::read(proc_dir.join("cmdline")).ok()?;
+                let first = raw.split(|&b| b == 0).next()?;
+                if first.is_empty() {
+                    None
+                } else {
+                    Some(String::from_utf8_lossy(first).into_owned())
+                }
+            })
+            .unwrap_or_default();
+        Some(ProcessIdentity {
+            pid,
+            start_id,
+            program,
+        })
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let pid_str = pid.to_string();
+        let (code, stdout) = run_command(
+            &["ps", "-o", "state=,lstart=,comm=", "-p", &pid_str],
+            Duration::from_secs(2),
+        );
+        if code != Some(0) {
+            return None;
+        }
+        let line = stdout.lines().find(|l| !l.trim().is_empty())?.trim();
+        let mut tokens = line.split_whitespace();
+        let state = tokens.next()?;
+        if state.starts_with('Z') || state.starts_with('X') {
+            return None;
+        }
+        let mut lstart_parts = Vec::with_capacity(5);
+        for _ in 0..5 {
+            lstart_parts.push(tokens.next()?);
+        }
+        let start_id = lstart_parts.join(" ");
+        let program = tokens.collect::<Vec<_>>().join(" ");
+        Some(ProcessIdentity {
+            pid,
+            start_id,
+            program,
+        })
+    }
+    #[cfg(windows)]
+    {
+        let script = format!(
+            "$p = Get-CimInstance Win32_Process -Filter 'ProcessId={pid}' -ErrorAction SilentlyContinue; \
+             if ($null -ne $p) {{ Write-Output \"$($p.CreationDate.ToFileTimeUtc())|$($p.ExecutablePath)\" }}"
+        );
+        let (code, stdout) = run_command(
+            &["powershell", "-NoProfile", "-NonInteractive", "-Command", &script],
+            Duration::from_secs(3),
+        );
+        if code != Some(0) {
+            return None;
+        }
+        let line = stdout.lines().find(|l| !l.trim().is_empty())?.trim();
+        let mut parts = line.splitn(2, '|');
+        let start_id = parts.next()?.trim().to_string();
+        if start_id.is_empty() {
+            return None;
+        }
+        let program = parts.next().unwrap_or("").trim().to_string();
+        Some(ProcessIdentity {
+            pid,
+            start_id,
+            program,
+        })
+    }
+}

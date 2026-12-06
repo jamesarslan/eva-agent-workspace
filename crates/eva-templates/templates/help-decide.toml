@@ -1,0 +1,22 @@
+id = "help-decide"
+title = "Help me decide between two things"
+description = "Weigh two options side by side against what matters most to you."
+kind = "chat"
+level = "chat"
+
+words = """
+Help me decide between {option_a} and {option_b}. What matters most to me is {priority}. Compare the two options honestly, point out the main trade-off or hidden risk in each, and ask me one sharp question that would settle the choice.
+"""
+
+[[blanks]]
+name = "option_a"
+question = "What is the first option?"
+
+[[blanks]]
+name = "option_b"
+question = "What is the second option?"
+
+[[blanks]]
+name = "priority"
+question = "What matters most to you in this decision?"
+default = "long-term value and simplicity"

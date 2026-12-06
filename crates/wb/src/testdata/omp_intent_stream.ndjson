@@ -1,0 +1,16 @@
+{"type":"agent_start"}
+{"type":"turn_start"}
+{"type":"message_end","message":{"role":"assistant","provider":"google-vertex","model":"gemini-4-neon","content":[],"usage":{"input":29490,"output":414,"cacheRead":0,"cacheWrite":0,"totalTokens":29904,"reasoningTokens":374,"cost":{"input":0.08847000000000001,"output":0.00621,"cacheRead":0,"cacheWrite":0,"total":0.09468000000000001}}}}
+{"type":"tool_execution_start","toolCallId":"call_1188","toolName":"write","args":{"path":"hello.txt","content":"hello from the intent lab\n"},"intent":"Creating hello.txt file"}
+{"type":"tool_execution_end","toolCallId":"call_1188","toolName":"write","isError":false}
+{"type":"turn_end","message":{"role":"assistant","content":[],"usage":{"input":29490,"output":414,"cacheRead":0,"cacheWrite":0,"totalTokens":29904,"reasoningTokens":374,"cost":{"input":0.08847000000000001,"output":0.00621,"cacheRead":0,"cacheWrite":0,"total":0.09468000000000001}}}}
+{"type":"turn_start"}
+{"type":"message_end","message":{"role":"assistant","provider":"google-vertex","model":"gemini-4-neon","content":[],"usage":{"input":2502,"output":162,"cacheRead":27441,"cacheWrite":0,"totalTokens":30105,"reasoningTokens":108,"cost":{"input":0.0075060000000000005,"output":0.00243,"cacheRead":0.00411615,"cacheWrite":0,"total":0.01405215}}}}
+{"type":"tool_execution_start","toolCallId":"call_6874","toolName":"read","args":{"path":"."},"intent":"Listing current folder files"}
+{"type":"tool_execution_start","toolCallId":"call_8751","toolName":"read","args":{"path":"hello.txt"},"intent":"Reading hello.txt content"}
+{"type":"tool_execution_end","toolCallId":"call_8751","toolName":"read","isError":false}
+{"type":"tool_execution_end","toolCallId":"call_6874","toolName":"read","isError":false}
+{"type":"turn_end","message":{"role":"assistant","content":[],"usage":{"input":2502,"output":162,"cacheRead":27441,"cacheWrite":0,"totalTokens":30105,"reasoningTokens":108,"cost":{"input":0.0075060000000000005,"output":0.00243,"cacheRead":0.00411615,"cacheWrite":0,"total":0.01405215}}}}
+{"type":"turn_start"}
+{"type":"message_end","message":{"role":"assistant","provider":"google-vertex","model":"gemini-4-neon","content":[],"usage":{"input":2341,"output":68,"cacheRead":27894,"cacheWrite":0,"totalTokens":30303,"reasoningTokens":27,"cost":{"input":0.007023000000000001,"output":0.00102,"cacheRead":0.0041841,"cacheWrite":0,"total":0.012227100000000001}}}}
+{"type":"turn_end","message":{"role":"assistant","content":[],"usage":{"input":2341,"output":68,"cacheRead":27894,"cacheWrite":0,"totalTokens":30303,"reasoningTokens":27,"cost":{"input":0.007023000000000001,"output":0.00102,"cacheRead":0.0041841,"cacheWrite":0,"total":0.012227100000000001}}}}

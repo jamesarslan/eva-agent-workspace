@@ -1,0 +1,18 @@
+[package]
+name = "eva-worklevel"
+version = "0.11.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme.workspace = true
+description = "The computer-wide safety level (Safe, Balanced, Turbo): its plain texts, the file it lives in, and its change history."
+publish = false
+
+[dependencies]
+chrono = { version = "0.4", features = ["clock"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[lints]
+workspace = true

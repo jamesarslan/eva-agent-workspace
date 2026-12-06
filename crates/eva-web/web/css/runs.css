@@ -1,0 +1,350 @@
+/* Styles for the Overview and Runs views. */
+
+.page-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-4);
+  margin-bottom: var(--space-6);
+}
+
+.page-head-main {
+  min-width: 0;
+  flex: 1;
+}
+
+.page-head .lede {
+  margin-bottom: 0;
+}
+
+.filter-bar {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  margin-bottom: var(--space-5);
+  max-width: 100%;
+  min-width: 0;
+}
+
+.filter-bar .segmented {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  max-width: 100%;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+}
+
+.filter-bar .segmented::-webkit-scrollbar {
+  display: none;
+}
+
+.filter-bar .segmented .seg-btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+/* Run row details */
+.run-row-title {
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+.run-row-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-4);
+  margin-top: 2px;
+  min-width: 0;
+}
+
+.run-repo,
+.run-time {
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  white-space: nowrap;
+}
+
+.run-time {
+  font-variant-numeric: tabular-nums;
+}
+
+.run-activity {
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+.run-reason {
+  color: var(--danger-text);
+  font-size: var(--text-sm);
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+/* Run detail header */
+.detail-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+  margin-top: var(--space-3);
+}
+
+.detail-progress {
+  margin-top: var(--space-5);
+  display: grid;
+  gap: var(--space-2);
+}
+
+.detail-progress-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-4);
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Stage timeline */
+.timeline {
+  display: grid;
+}
+
+.stage-item {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) auto;
+  column-gap: var(--space-4);
+  row-gap: var(--space-1);
+  padding: var(--space-4) 0;
+  border-top: 1px solid var(--border);
+  align-items: start;
+}
+
+.stage-item:first-child {
+  border-top: 0;
+  padding-top: 0;
+}
+
+.stage-item:last-child {
+  padding-bottom: 0;
+}
+
+.stage-mark-col {
+  display: flex;
+  justify-content: center;
+  padding-top: 5px;
+}
+
+.stage-title {
+  font-weight: var(--weight-medium);
+}
+
+.stage-state {
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+  margin-left: var(--space-3);
+}
+
+.stage-detail {
+  color: var(--text-muted);
+  font-size: var(--text-md);
+  overflow-wrap: anywhere;
+  margin-top: var(--space-1);
+}
+
+.stage-item.is-failed .stage-detail {
+  color: var(--danger-text);
+}
+
+.stage-meta {
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* Live steps */
+.live-current {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-3);
+  padding: var(--space-4) var(--space-5);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-control);
+  margin-bottom: var(--space-4);
+}
+
+.steps-list {
+  display: grid;
+}
+
+.step-item {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-4);
+  padding: var(--space-3) 0;
+  border-top: 1px solid var(--border);
+  font-size: var(--text-md);
+}
+
+.step-item:first-child {
+  border-top: 0;
+  padding-top: 0;
+}
+
+.step-line {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.step-time {
+  flex: none;
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* Task & Result text */
+.task-body {
+  font-size: var(--text-md);
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.task-body.is-clamped {
+  display: -webkit-box;
+  -webkit-line-clamp: 6;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.task-toggle {
+  margin-top: var(--space-3);
+}
+
+.result-body {
+  font-size: var(--text-md);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.result-links {
+  display: grid;
+  gap: var(--space-2);
+  margin-top: var(--space-5);
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--border);
+}
+
+.summary-counts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: var(--space-4);
+  margin-bottom: var(--space-5);
+}
+
+.stat-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  padding: var(--space-5);
+  display: grid;
+  gap: var(--space-1);
+}
+
+.stat-value {
+  font-size: var(--text-xl);
+  font-weight: var(--weight-strong);
+  font-variant-numeric: tabular-nums;
+}
+
+.stat-label {
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+}
+
+@media (max-width: 640px) {
+  .row {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .row-end {
+    grid-column: 2;
+    justify-content: flex-start;
+  }
+
+  .row.run-row {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    row-gap: var(--space-1);
+    column-gap: var(--space-3);
+  }
+
+  .row.run-row > .mark {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .run-row-main {
+    display: contents;
+  }
+
+  .run-row-title {
+    grid-column: 2 / -1;
+    grid-row: 1;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .run-row-meta {
+    grid-column: 2;
+    grid-row: 2;
+    margin-top: 0;
+    flex-wrap: nowrap;
+    gap: var(--space-2);
+    overflow: hidden;
+  }
+
+  .run-repo {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .run-time {
+    flex: none;
+  }
+
+  .run-repo + .run-time::before {
+    content: "·";
+    margin-right: var(--space-2);
+  }
+
+  .run-activity-desktop {
+    display: none;
+  }
+
+  .row.run-row > .run-row-state {
+    grid-column: 3;
+    grid-row: 2;
+    justify-self: end;
+    justify-content: flex-end;
+  }
+
+  .stage-item {
+    grid-template-columns: 18px minmax(0, 1fr);
+  }
+
+  .stage-meta {
+    grid-column: 2;
+  }
+}

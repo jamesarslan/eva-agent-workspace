@@ -1,0 +1,20 @@
+[package]
+name = "eva-turns"
+version = "0.11.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme.workspace = true
+description = "Runs one chat turn through the harness over the configured model lanes."
+publish = false
+
+[dependencies]
+eva-harness = { path = "../eva-harness" }
+eva-model-vertex = { path = "../eva-model-vertex" }
+eva-router = { path = "../eva-router" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[lints]
+workspace = true

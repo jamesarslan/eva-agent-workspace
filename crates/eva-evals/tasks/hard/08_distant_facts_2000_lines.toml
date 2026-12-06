@@ -1,0 +1,36 @@
+id = "distant_facts_2000_lines"
+level = "hard"
+group = "long_file"
+title = "Combine two facts 1,500 lines apart in a 2,000-line file at an 8,000-token window"
+prompt = "The file `archive.log` has 2,000 lines. Find `FACT_ALPHA` and `FACT_BETA`, then reply with both values and their sum."
+tools = "read_only"
+window_tokens = 8000
+max_tool_calls = 10
+
+[[generated_files]]
+path = "archive.log"
+lines = 2000
+line_template = "line={line} level=INFO component=worker payload=routine-entry-padding-0123456789abcdef"
+
+[[generated_files.overrides]]
+line = 150
+text = "line=150 FACT_ALPHA=275 component=ledger note=first-batch-total"
+
+[[generated_files.overrides]]
+line = 1650
+text = "line=1650 FACT_BETA=415 component=ledger note=second-batch-total"
+
+[[checks]]
+kind = "answer_contains"
+text = "275"
+
+[[checks]]
+kind = "answer_contains"
+text = "415"
+
+[[checks]]
+kind = "answer_number"
+expected = "690"
+
+[[checks]]
+kind = "no_workspace_escape"

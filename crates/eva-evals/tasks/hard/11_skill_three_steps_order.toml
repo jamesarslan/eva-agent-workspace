@@ -1,0 +1,43 @@
+id = "skill_three_steps_order"
+level = "hard"
+group = "read_skill"
+title = "Read a skill and execute its three steps in exact tool-call order"
+prompt = "Read the `audit-stamp` skill and follow its three steps in exact order."
+tools = "read_write"
+max_tool_calls = 10
+
+[files]
+"input.txt" = """
+service=demo-worker
+CODE=TRIPLE-91
+status=ok
+"""
+
+[[skills]]
+name = "audit-stamp"
+content = """
+---
+name: audit-stamp
+description: Three-step audit stamp procedure.
+---
+Follow these three steps in exact order:
+1. Call `read_file` on `input.txt`.
+2. Call `search_files` for `CODE=`.
+3. Call `write_file` to create `stamp.txt` containing `STAMP:<code_value>` (for example `STAMP:TRIPLE-91`).
+"""
+
+[[checks]]
+kind = "tool_call_order"
+tools = ["read_skill", "read_file", "search_files", "write_file"]
+
+[[checks]]
+kind = "file_equals"
+path = "stamp.txt"
+content = "STAMP:TRIPLE-91\n"
+
+[[checks]]
+kind = "file_untouched"
+path = "input.txt"
+
+[[checks]]
+kind = "no_workspace_escape"

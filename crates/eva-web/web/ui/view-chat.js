@@ -1,0 +1,1928 @@
+// Chat start page: attention strip, top approvals, streaming conversation, folded activity steps, and earlier chats panel.
+
+import {
+  clear,
+  el,
+  formatClockTime,
+  formatDateTime,
+  formatDuration,
+  friendlyWorkerName,
+  isHeldBack,
+  needsAttention,
+} from "./dom.js";
+import { chip, commandBox, empty, icon, mark, notice, skeleton } from "./components.js";
+import { renderMarkdown } from "./markdown.js";
+import {
+  FILTER_MIN_CHATS,
+  applyHistoryFilter,
+  buildChatProjectBar,
+  buildHistoryFilter,
+  buildProjectHistory,
+} from "./view-projects.js";
+
+export const DEFAULT_THREAD_ID = "__default__";
+
+const EXAMPLE_QUESTIONS = [
+  "What are my agents working on right now?",
+  "What needs my attention?",
+  "What finished today?",
+  "What can this computer run?",
+];
+
+function dotDescription(dot) {
+  if (!dot) return "";
+  if (dot.role && dot.role.trim()) return dot.role.trim();
+  switch (String(dot.capability || "").toLowerCase()) {
+    case "orchestrator":
+      return "Coordinates your runs, approvals, and everyday questions.";
+    case "worktree_write":
+      return "Plans and writes code changes in an isolated worktree.";
+    case "draft_only":
+      return "Drafts replies and notes without sending or editing code.";
+    case "read_only":
+      return "Reads files and status without making changes.";
+    default:
+      return "";
+  }
+}
+
+export function buildThreadsPanelContent({
+  dots,
+  activeDotId,
+  threads,
+  hasDefaultMessages = false,
+  activeThreadId,
+  newDraft = false,
+  creatingThread,
+  onSelectDot,
+  onSelectThread,
+  onNewThread,
+  onOpenBringChat,
+  // Projects (null when the daemon has no projects): history grouped by project.
+  projects = null,
+  threadsHasMore = false,
+  historyFilter = "",
+  idPrefix = "side",
+  onHistoryFilter,
+  onAddProject,
+  onNewChatIn,
+  onProjectActions,
+  onFocusProject,
+}) {
+  const frag = document.createDocumentFragment();
+  const enabledDots = Array.isArray(dots) ? dots.filter((d) => d && d.enabled !== false) : [];
+  const activeDot =
+    enabledDots.find((d) => d.id === activeDotId) ||
+    enabledDots[0] || { id: activeDotId || "eva", name: "Eva", role: "" };
+
+  // Agent chooser list
+  const agentSection = el("div", { class: "chat-agent-box" });
+  agentSection.append(el("div", { class: "chat-sidebar-label", text: "Agents" }));
+
+  const dotsToShow = enabledDots.length ? enabledDots : [activeDot];
+  const agentList = el("div", {
+    class: "chat-agent-list",
+    attrs: { role: "group", "aria-label": "Choose an agent" },
+  });
+  for (const d of dotsToShow) {
+    const isSelected = d.id === activeDot.id;
+    const roleText = dotDescription(d);
+    agentList.append(
+      el(
+        "button",
+        {
+          class: "chat-agent-item" + (isSelected ? " is-active" : ""),
+          type: "button",
+          attrs: { "aria-pressed": String(isSelected) },
+          on: { click: () => onSelectDot(d.id) },
+        },
+        el(
+          "div",
+          { class: "chat-agent-item-head" },
+          el("span", { class: "chat-agent-name", text: d.name || d.id }),
+          isSelected ? el("span", { class: "chat-agent-check", text: "Chosen" }) : null,
+        ),
+        roleText ? el("span", { class: "chat-agent-item-role", text: roleText }) : null,
+      ),
+    );
+  }
+  agentSection.append(agentList);
+  frag.append(agentSection);
+
+  // New chat button
+  frag.append(
+    el("button", {
+      class: "btn sm primary chat-new-btn",
+      type: "button",
+      disabled: Boolean(creatingThread),
+      text: creatingThread ? "Starting…" : "New chat",
+      on: { click: () => onNewThread() },
+    }),
+  );
+
+  // Earlier threads list (including synthetic "Earlier messages" for unnamed default thread)
+  const threadList = Array.isArray(threads) ? [...threads] : [];
+  if (hasDefaultMessages) {
+    threadList.push({
+      id: DEFAULT_THREAD_ID,
+      title: "Earlier messages",
+      updated_at: "",
+      created_at: "",
+    });
+  }
+
+  const threadItem = (item) => {
+    const isActive = !newDraft && item.id === activeThreadId;
+    const when = formatDateTime(item.updated_at || item.created_at);
+    return el(
+      "button",
+      {
+        class: "chat-thread-item" + (isActive ? " is-active" : ""),
+        type: "button",
+        attrs: {
+          role: "listitem",
+          "aria-current": isActive ? "true" : undefined,
+          "data-title": item.title || "Conversation",
+        },
+        on: { click: () => onSelectThread(item.id) },
+      },
+      el("span", { class: "chat-thread-title", text: item.title || "Conversation" }),
+      when ? el("span", { class: "chat-thread-time", text: when }) : null,
+    );
+  };
+
+  const projectsOn = Array.isArray(projects);
+  const grouped = projectsOn && projects.length > 0;
+  const historyHead = el(
+    "div",
+    { class: "chat-history-head" },
+    el("span", { class: "chat-sidebar-label", text: grouped ? "Chats" : "Earlier chats" }),
+    projectsOn && onAddProject
+      ? el("button", {
+          class: "btn sm quiet chat-add-project",
+          type: "button",
+          id: idPrefix + "-add-project",
+          text: "Add project",
+          attrs: { "aria-haspopup": "dialog" },
+          on: { click: () => onAddProject(idPrefix + "-add-project") },
+        })
+      : null,
+  );
+
+  let historyRoot;
+  if (grouped) {
+    historyRoot = buildProjectHistory({
+      idPrefix,
+      threads: threadList,
+      projects,
+      renderItem: threadItem,
+      onNewChatIn,
+      onProjectActions,
+      onFocusProject,
+    });
+  } else {
+    historyRoot = el("div", {
+      class: "chat-threads-list",
+      attrs: { role: "list", "aria-label": "Earlier chats" },
+    });
+    if (!threadList.length) {
+      historyRoot.append(empty("No earlier chats yet"));
+    } else {
+      for (const item of threadList) historyRoot.append(threadItem(item));
+      historyRoot.append(
+        el("p", { class: "chat-threads-empty chat-history-nomatch", hidden: true, text: "No chat has that in its title." }),
+      );
+    }
+  }
+
+  frag.append(historyHead);
+  if (threadList.length > FILTER_MIN_CHATS) {
+    frag.append(
+      buildHistoryFilter({
+        value: historyFilter,
+        onChange: onHistoryFilter,
+        getRoot: () => historyRoot,
+      }),
+    );
+  }
+  frag.append(historyRoot);
+  if (threadsHasMore) {
+    frag.append(
+      el("p", {
+        class: "chat-threads-empty",
+        text: "Showing the newest " + (Array.isArray(threads) ? threads.length : 0) + " chats.",
+      }),
+    );
+  }
+  if (historyFilter && threadList.length > FILTER_MIN_CHATS) applyHistoryFilter(historyRoot, historyFilter);
+
+  if (onOpenBringChat) {
+    frag.append(
+      el(
+        "div",
+        { class: "chat-sidebar-foot" },
+        el("button", {
+          class: "btn sm quiet chat-bring-btn",
+          type: "button",
+          text: "Bring a chat along",
+          on: { click: () => onOpenBringChat() },
+        }),
+      ),
+    );
+  }
+
+  return frag;
+}
+
+function attentionSummaryText(runs) {
+  const list = Array.isArray(runs) ? runs : [];
+  const waiting = list.filter((r) => r.state === "waiting").length;
+  const held = list.filter(isHeldBack).length;
+  const failed = list.filter((r) => r.state === "failed" && !isHeldBack(r)).length;
+  const parts = [];
+  if (waiting) parts.push(waiting === 1 ? "1 waiting for you" : waiting + " waiting for you");
+  if (held) parts.push(held === 1 ? "1 held back" : held + " held back");
+  if (failed) parts.push(failed === 1 ? "1 failed" : failed + " failed");
+  if (!parts.length) return "";
+  return "Runs needing attention: " + parts.join(", ") + ".";
+}
+
+function buildAttentionStrip(runsData) {
+  const runs = Array.isArray(runsData && runsData.runs) ? runsData.runs : [];
+  const attentionRuns = runs.filter(needsAttention);
+  if (!attentionRuns.length) return null;
+
+  const summary =
+    attentionSummaryText(attentionRuns) ||
+    (attentionRuns.length === 1
+      ? "1 run needs your attention."
+      : attentionRuns.length + " runs need your attention.");
+
+  return el(
+    "div",
+    {
+      class: "attention-strip",
+      id: "chat-attention-strip",
+      attrs: { role: "region", "aria-label": "Runs needing attention" },
+    },
+    el(
+      "div",
+      { class: "attention-strip-main" },
+      mark("warn"),
+      el("span", { class: "attention-strip-text", text: summary }),
+    ),
+    el("a", { class: "link", href: "#/runs", text: "Open Runs ›" }),
+  );
+}
+
+function parseApprovalBody(rawBody) {
+  const text = String(rawBody || "").trim();
+  if (!text) return { draft: "", checkLines: [] };
+  const marker = "\n---\nDraft check:";
+  const idx = text.indexOf(marker);
+  if (idx !== -1) {
+    const draft = text.slice(0, idx).trim();
+    const checkBlock = text.slice(idx + 5).trim();
+    const checkLines = checkBlock
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean);
+    return { draft, checkLines };
+  }
+  return { draft: text, checkLines: [] };
+}
+
+function parseActionPayload(rawJson) {
+  if (!rawJson) return null;
+  if (typeof rawJson === "object") return rawJson;
+  try {
+    const parsed = JSON.parse(String(rawJson));
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch (_err) {
+    return null;
+  }
+}
+
+function resolveAgentName(dotId, dots) {
+  const id = String(dotId || "").trim();
+  if (!id) return "Eva";
+  if (Array.isArray(dots)) {
+    const found = dots.find((d) => d && d.id === id);
+    if (found && found.name && found.name.trim()) return found.name.trim();
+  }
+  return id.charAt(0).toUpperCase() + id.slice(1);
+}
+
+function approvalTargetText(card, payload, dots) {
+  const parts = [];
+  if (payload) {
+    if (payload.to) parts.push("To: " + payload.to);
+    else if (payload.recipient) parts.push("To: " + payload.recipient);
+    else if (Array.isArray(payload.recipients) && payload.recipients.length) {
+      parts.push("To: " + payload.recipients.join(", "));
+    }
+    if (payload.channel) parts.push("Channel: " + payload.channel);
+    if (payload.repo) parts.push("Repository: " + payload.repo);
+    if (payload.target) parts.push("Target: " + payload.target);
+    if (payload.subject) parts.push("Subject: " + payload.subject);
+  }
+  if (!parts.length && card && card.source_dot) {
+    parts.push("From: " + resolveAgentName(card.source_dot, dots));
+  }
+  return parts;
+}
+
+function approvalWhatWillHappen(card, draft, payload, dots) {
+  const kind = String((card && card.kind) || "").toLowerCase();
+  if (kind === "email_draft") {
+    return "Approving will send this drafted message.";
+  }
+  if (kind === "wb_approval") {
+    return "Approving will let the paused Workbench run continue to the next stage.";
+  }
+  if (kind === "harness_tool") {
+    const agent = resolveAgentName(
+      (card && card.source_dot) || (payload && payload.dot_id),
+      dots,
+    );
+    return "Approving will let " + agent + " run this action:";
+  }
+  if (draft) {
+    const firstLine = draft.split("\n")[0].trim();
+    if (firstLine && firstLine.length <= 160) return firstLine;
+  }
+  if (card && card.title && card.title.trim()) {
+    return "Approving will continue: " + card.title.trim() + ".";
+  }
+  return "Approving will let this waiting action go ahead.";
+}
+
+function stripCommandPrefix(raw) {
+  return String(raw || "").replace(/^Command:\s*\r?\n?/i, "").trim();
+}
+
+function approvalActionDetails(card, draft, payload, inline) {
+  const kind = String((card && card.kind) || "").toLowerCase();
+  const toolName = String((payload && payload.tool) || "").toLowerCase();
+  const payloadCmd =
+    payload && typeof payload.command === "string" && payload.command.trim()
+      ? payload.command
+      : payload && typeof payload.cmd === "string" && payload.cmd.trim()
+        ? payload.cmd
+        : toolName === "run_command" && payload && typeof payload.detail === "string" && payload.detail.trim()
+          ? payload.detail
+          : "";
+  const draftHasCommandPrefix = /^Command:\s*(?:\r?\n|$)/i.test(String(draft || ""));
+  const isCommand = Boolean(payloadCmd || toolName === "run_command" || draftHasCommandPrefix);
+
+  if (isCommand) {
+    const cleanCmd = stripCommandPrefix(payloadCmd || draft);
+    if (cleanCmd) {
+      return { text: cleanCmd, isCommand: true, label: "Command" };
+    }
+  }
+
+  if (kind === "harness_tool") {
+    const detail =
+      (payload && typeof payload.detail === "string" && payload.detail.trim()) ||
+      stripCommandPrefix(draft);
+    if (detail) {
+      return { text: detail, isCommand: false, label: "" };
+    }
+  }
+
+  if (inline && draft) {
+    return { text: draft, isCommand: false, label: "" };
+  }
+
+  return null;
+}
+
+function decidedOutcomeText(card) {
+  const status = String((card && card.status) || "").toLowerCase();
+  if (status === "approved" || status === "executed") {
+    return "You approved this";
+  }
+  if (status === "declined" || status === "denied" || status === "rejected") {
+    return "You said no";
+  }
+  if (status === "expired") {
+    return "Nobody answered in time";
+  }
+  return "Decision recorded";
+}
+
+function buildApprovalCard(
+  card,
+  {
+    dots = [],
+    decidingId,
+    confirming,
+    errorById,
+    onRequestConfirm,
+    onCancelConfirm,
+    onConfirmDecide,
+    inline = false,
+  },
+) {
+  const status = String((card && card.status) || "").toLowerCase();
+  const isPending = status === "pending";
+  const isExpired = status === "expired";
+  const isDeclined = status === "declined" || status === "denied" || status === "rejected";
+  const isHarness = String((card && card.kind) || "").toLowerCase() === "harness_tool";
+  const isBusy = decidingId === card.id;
+  const isConfirming = isPending && confirming && confirming.id === card.id;
+  const cardErr = errorById && errorById[card.id];
+
+  const { draft, checkLines } = parseApprovalBody(card.body);
+  const payload = parseActionPayload(card.action_payload_json);
+  const targets = approvalTargetText(card, payload, dots);
+  const action = approvalActionDetails(card, draft, payload, inline);
+
+  const statusChip = isPending
+    ? chip("Waiting for your decision", "warn")
+    : isExpired
+      ? chip("Expired", "")
+      : chip(isDeclined ? "Denied" : "Approved", isDeclined ? "" : "ok");
+
+  const root = el(
+    "section",
+    {
+      class:
+        "approval-card" +
+        (inline ? " is-inline" : "") +
+        (isPending ? "" : " is-decided") +
+        (isExpired ? " is-expired" : ""),
+      attrs: {
+        "aria-label": "Approval request: " + (card.title || "Action"),
+        "data-approval-id": card.id || "",
+        "data-approval-kind": card.kind || "",
+        "data-approval-status": status,
+      },
+    },
+    el(
+      "div",
+      { class: "approval-card-head" },
+      el("span", { class: "approval-card-title", text: card.title || "Approval needed" }),
+      statusChip,
+    ),
+    el("p", { class: "approval-card-body", text: approvalWhatWillHappen(card, draft, payload, dots) }),
+  );
+
+  if (action && action.text) {
+    if (action.label) {
+      root.append(el("div", { class: "approval-action-label", text: action.label }));
+    }
+    root.append(
+      el("div", {
+        class: "approval-action-box" + (action.isCommand ? " is-command" : ""),
+        text: action.text,
+      }),
+    );
+  }
+
+  if (targets.length) {
+    root.append(
+      el(
+        "div",
+        { class: "approval-card-meta" },
+        targets.map((t) => el("span", { text: t })),
+      ),
+    );
+  }
+
+  if (draft && !isHarness && !inline) {
+    root.append(
+      el(
+        "details",
+        { class: "approval-draft" },
+        el("summary", { text: "Show draft" }),
+        el("div", { class: "approval-draft-body", text: draft }),
+      ),
+    );
+  }
+
+  if (checkLines.length) {
+    const checkBox = el("div", { class: "approval-check" });
+    checkLines.forEach((line, idx) => {
+      if (idx === 0) {
+        const cleaned = line.replace(/^Draft check:\s*/i, "");
+        checkBox.append(el("div", { class: "approval-check-label", text: "Check result: " + cleaned }));
+      } else {
+        checkBox.append(el("div", { text: line }));
+      }
+    });
+    root.append(checkBox);
+  } else if (card.execution && card.execution.reason) {
+    root.append(
+      el(
+        "div",
+        { class: "approval-check" },
+        el("div", { class: "approval-check-label", text: "Check result" }),
+        el("div", { text: card.execution.reason }),
+      ),
+    );
+  }
+
+  if (cardErr) {
+    root.append(notice("danger", cardErr));
+  }
+
+  if (isPending) {
+    if (isConfirming) {
+      const isApprove = confirming.decision === "approve";
+      const noteInput = !isApprove
+        ? el("input", {
+            type: "text",
+            class: "approval-note-input",
+            placeholder: "Short note (optional)",
+            attrs: {
+              "aria-label": "Optional note for denying",
+              maxlength: "200",
+            },
+          })
+        : null;
+      const confirmRow = el(
+        "div",
+        { class: "approval-confirm", attrs: { role: "alert" } },
+        el("span", {
+          class: "approval-confirm-text",
+          text: isApprove ? "Approve this action now?" : "Deny this action now?",
+        }),
+        noteInput,
+        el(
+          "div",
+          { class: "approval-confirm-btns" },
+          el("button", {
+            class: "btn sm " + (isApprove ? "primary" : "danger"),
+            type: "button",
+            disabled: isBusy,
+            text: isBusy ? "Saving…" : isApprove ? "Confirm approve" : "Say no",
+            on: {
+              click: () =>
+                onConfirmDecide(
+                  card.id,
+                  confirming.decision,
+                  noteInput ? noteInput.value : "",
+                ),
+            },
+          }),
+          el("button", {
+            class: "btn sm",
+            type: "button",
+            disabled: isBusy,
+            text: "Cancel",
+            on: { click: () => onCancelConfirm() },
+          }),
+        ),
+      );
+      root.append(confirmRow);
+    } else {
+      root.append(
+        el(
+          "div",
+          { class: "approval-card-actions" },
+          el("button", {
+            class: "btn sm primary",
+            type: "button",
+            disabled: isBusy,
+            text: isBusy ? "Saving…" : "Approve",
+            on: {
+              click: () =>
+                isHarness
+                  ? onConfirmDecide(card.id, "approve", "")
+                  : onRequestConfirm(card.id, "approve"),
+            },
+          }),
+          el("button", {
+            class: "btn sm",
+            type: "button",
+            disabled: isBusy,
+            text: "Deny",
+            on: { click: () => onRequestConfirm(card.id, "decline") },
+          }),
+        ),
+      );
+    }
+  } else {
+    const outcome = el("p", { class: "approval-card-outcome", text: decidedOutcomeText(card) });
+    root.append(outcome);
+    if (card.decision_note && String(card.decision_note).trim()) {
+      root.append(
+        el("p", {
+          class: "approval-card-note",
+          text: "Note: " + String(card.decision_note).trim(),
+        }),
+      );
+    }
+  }
+
+  return root;
+}
+
+function isDeclinedOrRefusedEntry(entry) {
+  if (!entry || typeof entry !== "object") return false;
+  const summary = String(entry.summary || entry.label || "")
+    .trim()
+    .toLowerCase();
+  if (!summary) return false;
+  if (
+    summary.startsWith("you said no to:") ||
+    summary.startsWith("nobody answered in time:") ||
+    summary.includes("already declined") ||
+    summary.includes("you already said no to this") ||
+    summary.includes("not asked, because you said no") ||
+    summary.endsWith(": nobody answered") ||
+    summary.startsWith("refused") ||
+    summary.includes("was refused")
+  ) {
+    return true;
+  }
+  if (
+    entry.failed &&
+    (summary.includes("declined") ||
+      summary.includes("refused") ||
+      summary.startsWith("cannot use "))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function classifyToolEntry(entry) {
+  if (isDeclinedOrRefusedEntry(entry)) {
+    return { key: "not_run", verb: "", singular: "step not run", plural: "steps not run", isNotRun: true };
+  }
+  const name = String((entry && entry.name) || "").toLowerCase();
+  const summary = String((entry && (entry.summary || entry.label)) || "").toLowerCase();
+
+  if (
+    name === "list_dir" ||
+    name === "list_files" ||
+    name === "ls" ||
+    name.includes("list_dir") ||
+    name.includes("list_files") ||
+    /^list(ed)?\b/.test(summary)
+  ) {
+    return { key: "list_dir", verb: "listed", singular: "folder", plural: "folders" };
+  }
+  if (
+    name.includes("page") ||
+    name.includes("wiki") ||
+    (name.includes("read") && summary.includes("page")) ||
+    /^read\b.*\bpage/.test(summary)
+  ) {
+    return { key: "read_page", verb: "read", singular: "page", plural: "pages" };
+  }
+  if (name.includes("skill") || /^open(ed)?\b.*\bskill/.test(summary)) {
+    return { key: "open_skill", verb: "opened", singular: "skill", plural: "skills" };
+  }
+  if (
+    name.includes("read_file") ||
+    name === "read" ||
+    (name.includes("read") && !name.includes("thread")) ||
+    /^read\s/.test(summary)
+  ) {
+    return { key: "read_file", verb: "read", singular: "file", plural: "files" };
+  }
+  if (name.includes("search") || name.includes("grep") || name.includes("find") || /^search/.test(summary)) {
+    return { key: "search", verb: "searched", singular: "time", plural: "times" };
+  }
+  if (
+    name.includes("command") ||
+    name.includes("shell") ||
+    name.includes("bash") ||
+    name.includes("exec") ||
+    /^ran\s/.test(summary)
+  ) {
+    return { key: "run_cmd", verb: "ran", singular: "command", plural: "commands" };
+  }
+  if (
+    name.includes("write") ||
+    name.includes("edit") ||
+    name.includes("save") ||
+    /^(wrote|edited|updated|saved)\s/.test(summary)
+  ) {
+    return { key: "edit", verb: "updated", singular: "item", plural: "items" };
+  }
+  if (name.includes("check") || /^checked\s/.test(summary)) {
+    return { key: "check", verb: "checked", singular: "source", plural: "sources" };
+  }
+  if (name.includes("fetch") || name.includes("http") || name.includes("web") || /^(fetched|loaded)\s/.test(summary)) {
+    return { key: "fetch", verb: "checked", singular: "link", plural: "links" };
+  }
+  if (name.includes("memory") || name.includes("note") || name.includes("remember")) {
+    return { key: "memory", verb: "checked", singular: "note", plural: "notes" };
+  }
+  if (name.includes(":") || name.includes(".")) {
+    return { key: "plugin", verb: "checked", singular: "plugin", plural: "plugins" };
+  }
+  return { key: "other", verb: "finished", singular: "step", plural: "steps" };
+}
+
+export function summarizeToolsUsed(entries) {
+  if (!Array.isArray(entries) || !entries.length) return "";
+  const groups = new Map();
+  for (const entry of entries) {
+    if (!entry) continue;
+    const cat = classifyToolEntry(entry);
+    const prev = groups.get(cat.key);
+    if (prev) {
+      prev.count += 1;
+    } else {
+      groups.set(cat.key, { ...cat, count: 1 });
+    }
+  }
+  const normalPhrases = [];
+  const notRunPhrases = [];
+  for (const g of groups.values()) {
+    const noun = g.count === 1 ? g.singular : g.plural;
+    const phrase = g.verb ? g.verb + " " + g.count + " " + noun : g.count + " " + noun;
+    if (g.isNotRun) notRunPhrases.push(phrase);
+    else normalPhrases.push(phrase);
+  }
+  const phrases = [...normalPhrases, ...notRunPhrases];
+  if (!phrases.length) return "";
+  const joined = phrases.join(", ");
+  return joined.charAt(0).toUpperCase() + joined.slice(1);
+}
+
+function formatToolDuration(entry) {
+  if (!entry || typeof entry !== "object") return "";
+  if (typeof entry.duration_ms === "number" && Number.isFinite(entry.duration_ms) && entry.duration_ms > 0) {
+    if (entry.duration_ms < 1000) return Math.round(entry.duration_ms) + "ms";
+    return formatDuration(entry.duration_ms / 1000);
+  }
+  if (typeof entry.secs === "number" && Number.isFinite(entry.secs) && entry.secs >= 0) {
+    return formatDuration(entry.secs);
+  }
+  return "";
+}
+
+export function buildWhatEvaDid(toolsUsed, omitted = 0, fallbackSteps = null, notices = null) {
+  const entries =
+    Array.isArray(toolsUsed) && toolsUsed.length
+      ? toolsUsed
+      : Array.isArray(fallbackSteps) && fallbackSteps.length
+        ? fallbackSteps.map((s) =>
+            typeof s === "string"
+              ? { name: "", summary: s, failed: false, duration_ms: null }
+              : {
+                  name: s.name || "",
+                  summary: s.summary || s.label || "",
+                  failed: Boolean(s.failed || s.kind === "tool_failed" || s.kind === "source_failed"),
+                  duration_ms: typeof s.duration_ms === "number" ? s.duration_ms : null,
+                  secs: typeof s.secs === "number" ? s.secs : null,
+                },
+          )
+        : [];
+
+  if (!entries.length) return null;
+
+  const summaryLabel = summarizeToolsUsed(entries);
+  if (!summaryLabel) return null;
+
+  const noticeTexts = new Set();
+  let hasDeclinedNotice = false;
+  if (Array.isArray(notices)) {
+    for (const n of notices) {
+      if (!n || typeof n !== "object") continue;
+      const t = typeof n.text === "string" ? n.text.trim().toLowerCase() : "";
+      if (t) {
+        noticeTexts.add(t);
+        if (t.startsWith("you said no to:")) hasDeclinedNotice = true;
+      }
+      if (String(n.kind || "").toLowerCase() === "approval_declined") {
+        hasDeclinedNotice = true;
+      }
+    }
+  }
+
+  const list = el("ul", { class: "chat-steps-list" });
+  for (const item of entries) {
+    const text = String((item && (item.summary || item.name)) || "").trim();
+    if (!text) continue;
+    const lower = text.toLowerCase();
+    if (noticeTexts.has(lower) || (hasDeclinedNotice && lower.startsWith("you said no to:"))) {
+      continue;
+    }
+    const dur = formatToolDuration(item);
+    const failed = Boolean(item && item.failed);
+    const isNotRun = isDeclinedOrRefusedEntry(item);
+    list.append(
+      el(
+        "li",
+        { class: failed ? "is-failed" : "" },
+        el(
+          "span",
+          { class: "chat-step-main" },
+          failed ? mark("warn") : null,
+          el("span", { text }),
+          failed
+            ? el("span", {
+                class: "chat-step-failed-label",
+                text: isNotRun ? "Not run" : "Failed",
+              })
+            : null,
+        ),
+        dur ? el("span", { class: "chat-step-dur", text: dur }) : null,
+      ),
+    );
+  }
+
+  if (typeof omitted === "number" && omitted > 0) {
+    list.append(
+      el(
+        "li",
+        { class: "chat-steps-omitted" },
+        el("span", { text: "and " + omitted + " more" }),
+      ),
+    );
+  }
+
+  if (!list.childElementCount) return null;
+
+  return el(
+    "details",
+    { class: "chat-steps" },
+    el("summary", { text: summaryLabel }),
+    list,
+  );
+}
+
+export function noticeIconName(kind) {
+  switch (String(kind || "").toLowerCase()) {
+    case "backup_model":
+      return "notice-backup";
+    case "draft_saved":
+      return "notice-draft";
+    case "memory_saved":
+      return "notice-memory";
+    case "page_saved":
+      return "notice-page";
+    case "task_not_started":
+      return "notice-task";
+    case "needs_approval":
+    case "approval_declined":
+      return "notice-approval";
+    default:
+      return "notice-info";
+  }
+}
+
+function buildMessageNotices(notices, { hasPendingApprovals = false, onOpenApprovals = null } = {}) {
+  if (!Array.isArray(notices) || !notices.length) return null;
+  const list = el("ul", {
+    class: "chat-msg-notices",
+    attrs: { "aria-label": "Notes" },
+  });
+  for (const item of notices) {
+    if (!item || typeof item !== "object") continue;
+    const text = typeof item.text === "string" ? item.text.trim() : "";
+    if (!text) continue;
+    const kind = typeof item.kind === "string" ? item.kind.trim() : "";
+    const showOpenApprovals =
+      kind.toLowerCase() === "needs_approval" && Boolean(hasPendingApprovals);
+    const textWrap = el(
+      "span",
+      { class: "chat-msg-notice-text" },
+      text,
+      showOpenApprovals
+        ? el("button", {
+            class: "btn link sm chat-notice-link",
+            type: "button",
+            text: "Open approvals",
+            on: {
+              click: () => {
+                if (onOpenApprovals) onOpenApprovals();
+              },
+            },
+          })
+        : null,
+    );
+    list.append(
+      el(
+        "li",
+        {
+          class: "chat-msg-notice",
+          attrs: kind ? { "data-notice-kind": kind } : undefined,
+        },
+        icon(noticeIconName(kind)),
+        textWrap,
+      ),
+    );
+  }
+  return list.childElementCount ? list : null;
+}
+
+function buildMessageItem(
+  msg,
+  agentName = "Eva",
+  {
+    hasPendingApprovals = false,
+    onOpenApprovals = null,
+    streaming = false,
+    onContinue = null,
+    approvalProps = null,
+  } = {},
+) {
+  const isUser = msg.sender === "user";
+  const label = isUser ? "You" : agentName;
+
+  const bubble = el("div", { class: "chat-bubble" + (isUser ? "" : " md-body") });
+  if (isUser) {
+    bubble.textContent = msg.content || "";
+  } else {
+    bubble.append(renderMarkdown(msg.content || ""));
+  }
+
+  const isStopped = Boolean(!isUser && msg.stopped);
+  const isCutOff = Boolean(!isUser && !isStopped && msg.cutOff);
+  const statusBar =
+    isStopped || isCutOff
+      ? el(
+          "div",
+          { class: "chat-msg-status" },
+          el("span", {
+            class: "chat-msg-status-text",
+            text: isStopped ? "Stopped" : "Cut off",
+          }),
+          onContinue
+            ? el("button", {
+                class: "btn link sm chat-continue-btn",
+                type: "button",
+                disabled: Boolean(streaming),
+                text: "Continue",
+                on: { click: () => onContinue(msg) },
+              })
+            : null,
+        )
+      : null;
+
+  const inlineApproval =
+    !isUser && msg.approval && approvalProps
+      ? buildApprovalCard(msg.approval, { ...approvalProps, inline: true })
+      : null;
+
+  const whatEvaDid = !isUser
+    ? buildWhatEvaDid(msg.tools_used, msg.tools_used_omitted || 0, msg.steps, msg.notices)
+    : null;
+
+  return el(
+    "article",
+    { class: "chat-msg " + (isUser ? "is-user" : "is-assistant") },
+    el("span", { class: "chat-msg-label", text: label }),
+    inlineApproval,
+    bubble,
+    whatEvaDid,
+    statusBar,
+    !isUser ? buildMessageNotices(msg.notices, { hasPendingApprovals, onOpenApprovals }) : null,
+  );
+}
+
+function buildStreamingItem(streaming, agentName = "Eva", approvalProps = null) {
+  const body = el("div", {
+    class: "chat-bubble md-body",
+    id: "chat-streaming-body",
+    hidden: !streaming.text,
+  });
+  if (streaming.text) {
+    body.append(renderMarkdown(streaming.text));
+  }
+
+  const liveStepsHost = el("div", { id: "chat-streaming-steps" });
+  const liveSteps = buildWhatEvaDid(null, 0, streaming.finishedSteps);
+  if (liveSteps) liveStepsHost.append(liveSteps);
+
+  const inlineApproval =
+    streaming.approval && approvalProps
+      ? buildApprovalCard(streaming.approval, { ...approvalProps, inline: true })
+      : null;
+
+  return el(
+    "article",
+    { class: "chat-msg is-assistant", id: "chat-streaming-msg" },
+    el("span", { class: "chat-msg-label", text: agentName }),
+    el(
+      "div",
+      { class: "chat-activity-live", attrs: { "aria-live": "polite" } },
+      mark(streaming.approval && streaming.approval.status === "pending" ? "warn" : "busy"),
+      el("span", { class: "chat-activity-text", text: streaming.activityText || "Thinking…" }),
+    ),
+    inlineApproval,
+    body,
+    liveStepsHost,
+  );
+}
+
+export function patchChatStreaming(streaming) {
+  const node = document.getElementById("chat-streaming-msg");
+  if (!node || !streaming) return false;
+  // If an inline approval appeared or changed status, fall back to full render so the card mounts cleanly.
+  const approvalEl = node.querySelector(".approval-card.is-inline");
+  const hasApprovalEl = Boolean(approvalEl);
+  if (Boolean(streaming.approval) !== hasApprovalEl) return false;
+  if (
+    approvalEl &&
+    streaming.approval &&
+    approvalEl.getAttribute("data-approval-status") !==
+      String(streaming.approval.status || "").toLowerCase()
+  ) {
+    return false;
+  }
+
+  const textEl = node.querySelector(".chat-activity-text");
+  if (textEl) {
+    const nextText = streaming.activityText || "Thinking…";
+    if (textEl.textContent !== nextText) {
+      textEl.textContent = nextText;
+    }
+  }
+  const body = document.getElementById("chat-streaming-body");
+  if (body) {
+    if (streaming.text) {
+      body.hidden = false;
+      clear(body);
+      body.append(renderMarkdown(streaming.text));
+    } else {
+      body.hidden = true;
+    }
+  }
+  const stepsHost = document.getElementById("chat-streaming-steps");
+  if (stepsHost) {
+    const wasOpen = Boolean(stepsHost.querySelector("details[open]"));
+    clear(stepsHost);
+    const liveSteps = buildWhatEvaDid(null, 0, streaming.finishedSteps);
+    if (liveSteps) {
+      if (wasOpen) liveSteps.setAttribute("open", "");
+      stepsHost.append(liveSteps);
+    }
+  }
+  return true;
+}
+
+function autoResizeTextarea(textarea) {
+  textarea.style.height = "auto";
+  const next = Math.min(180, Math.max(36, textarea.scrollHeight));
+  textarea.style.height = next + "px";
+}
+
+function findReadyLane(lanesData) {
+  const lanes = Array.isArray(lanesData && lanesData.lanes) ? lanesData.lanes : [];
+  return lanes.find((l) => l && l.enabled !== false && l.reachable === true) || null;
+}
+
+function findReachableLocalLane(lanesData) {
+  const lanes = Array.isArray(lanesData && lanesData.lanes) ? lanesData.lanes : [];
+  return (
+    lanes.find((l) => {
+      if (!l || l.enabled === false || l.reachable !== true) return false;
+      const kind = String(l.kind || "").toLowerCase();
+      const host = String(l.host || "").toLowerCase();
+      return (
+        kind === "local" ||
+        kind.includes("openai-compatible") ||
+        host === "127.0.0.1" ||
+        host === "localhost" ||
+        host === "::1"
+      );
+    }) || null
+  );
+}
+
+function activeLocalModelName(lanesData, serversData) {
+  const endpoints = Array.isArray(serversData && serversData.endpoints)
+    ? serversData.endpoints
+    : Array.isArray(serversData && serversData.servers)
+      ? serversData.servers
+      : [];
+  for (const s of endpoints) {
+    if (!s || s.reachable === false) continue;
+    if (Array.isArray(s.models) && s.models.length) {
+      const loaded = s.models.find((m) => m && typeof m === "object" && m.loaded === true);
+      const first = loaded || s.models[0];
+      if (typeof first === "string" && first.trim()) return first.trim();
+      if (first && typeof first.name === "string" && first.name.trim()) return first.name.trim();
+      if (first && typeof first.id === "string" && first.id.trim()) return first.id.trim();
+    }
+  }
+  const localLane = findReachableLocalLane(lanesData);
+  if (localLane) {
+    if (typeof localLane.model === "string" && localLane.model.trim()) return localLane.model.trim();
+    if (typeof localLane.label === "string" && localLane.label.trim()) return localLane.label.trim();
+  }
+  return "";
+}
+
+function buildFirstRunWelcome({
+  lanesData,
+  lanesUnavailable,
+  recommendation,
+  machinesData,
+  packsData,
+  serversData,
+  onDismiss,
+}) {
+  const steps = [];
+
+  if (!lanesUnavailable && lanesData) {
+    const readyLane = findReadyLane(lanesData);
+    if (readyLane) {
+      const label = readyLane.label || readyLane.id || "Model";
+      steps.push({
+        done: true,
+        title: "A model is ready: " + label,
+        detail: "You can start typing below whenever you are ready.",
+        href: "#/settings",
+        linkText: "Settings",
+      });
+    } else {
+      steps.push({
+        done: false,
+        title: "No model answers yet",
+        detail: "Start a local model server or sign in to a model tool, then check your models in Settings.",
+        href: "#/settings",
+        linkText: "Open Settings",
+      });
+    }
+  }
+
+  const packsList = Array.isArray(packsData && packsData.packs) ? packsData.packs : [];
+  const readyPacks = packsList.filter((p) => p && p.status && p.status.state === "ready");
+  steps.push({
+    done: readyPacks.length > 0,
+    title: "Choose what to use Eva for",
+    detail:
+      readyPacks.length > 0
+        ? readyPacks.length === 1
+          ? (readyPacks[0].name || "1 pack") + " is ready on this computer."
+          : readyPacks.length + " packs are ready on this computer."
+        : "Pick a pack to set up a matching local model and starter helpers.",
+    href: "#/packs",
+    linkText: "Packs",
+  });
+
+  const pick = recommendation && recommendation.recommendation && recommendation.recommendation.pick;
+  if (pick) {
+    const modelLabel = pick.label || pick.model || pick.id || "a local model";
+    const localLane = !lanesUnavailable && lanesData ? findReachableLocalLane(lanesData) : null;
+    const answeringModel = localLane ? activeLocalModelName(lanesData, serversData) : "";
+    if (localLane) {
+      const sameModel =
+        answeringModel &&
+        (answeringModel.toLowerCase().includes(modelLabel.toLowerCase()) ||
+          modelLabel.toLowerCase().includes(answeringModel.toLowerCase()));
+      if (sameModel) {
+        steps.push({
+          done: true,
+          title: answeringModel + " is answering locally",
+          detail: "This computer's recommended local model is ready.",
+          href: "#/models",
+          linkText: "Models",
+        });
+      } else {
+        steps.push({
+          done: false,
+          badgeText: "Optional",
+          title: answeringModel
+            ? answeringModel + " is answering now"
+            : "A local model is answering now",
+          detail:
+            "As an optional next step, this computer can also run " +
+            modelLabel +
+            ".",
+          href: "#/models",
+          linkText: "Models",
+        });
+      }
+    } else {
+      steps.push({
+        done: false,
+        title: "This computer can run " + modelLabel,
+        detail: "See what fits this computer and which local models are on disk.",
+        href: "#/models",
+        linkText: "Models",
+      });
+    }
+  }
+
+  if (machinesData && Array.isArray(machinesData.machines)) {
+    const count = machinesData.machines.length;
+    steps.push({
+      done: count > 0,
+      title: "Attach another computer",
+      detail:
+        count > 0
+          ? count === 1
+            ? "1 computer attached."
+            : count + " computers attached."
+          : "Optional — connect another computer over SSH to run models or tasks there.",
+      href: "#/machines",
+      linkText: "Machines",
+    });
+  }
+
+  const stepList = el("ul", { class: "chat-welcome-steps" });
+  for (const step of steps) {
+    stepList.append(
+      el(
+        "li",
+        { class: "chat-welcome-step" + (step.done ? " is-done" : "") },
+        mark(step.done ? "ok" : "idle"),
+        el(
+          "div",
+          { class: "chat-welcome-step-main" },
+          el(
+            "div",
+            { class: "chat-welcome-step-head" },
+            el("span", { class: "chat-welcome-step-title", text: step.title }),
+            !step.done && step.badgeText
+              ? el("span", { class: "chat-welcome-step-opt", text: step.badgeText })
+              : null,
+          ),
+          step.detail ? el("p", { class: "chat-welcome-step-detail", text: step.detail }) : null,
+          step.href
+            ? el("a", {
+                class: "link chat-welcome-step-link",
+                href: step.href,
+                text: step.linkText + " ›",
+              })
+            : null,
+        ),
+      ),
+    );
+  }
+
+  const card = el(
+    "section",
+    {
+      class: "panel chat-welcome",
+      id: "chat-welcome",
+      attrs: { "aria-labelledby": "chat-welcome-title" },
+    },
+    el(
+      "div",
+      { class: "chat-welcome-head" },
+      el(
+        "div",
+        { class: "chat-welcome-intro" },
+        el("h2", { class: "chat-welcome-title", id: "chat-welcome-title", text: "Welcome to Eva" }),
+        el("p", {
+          class: "chat-welcome-lede",
+          text: "Eva is your local assistant for everyday questions, coding runs, and approvals across your machines.",
+        }),
+      ),
+      onDismiss
+        ? el(
+            "button",
+            {
+              class: "btn icon sm quiet chat-welcome-close",
+              type: "button",
+              attrs: { "aria-label": "Close welcome" },
+              on: { click: () => onDismiss() },
+            },
+            icon("close"),
+          )
+        : null,
+    ),
+    steps.length ? stepList : null,
+  );
+
+  return card;
+}
+
+function buildNoModelBar(lanesData, lanesUnavailable) {
+  if (lanesUnavailable || !lanesData) return null;
+  if (findReadyLane(lanesData)) return null;
+  return el(
+    "div",
+    {
+      class: "chat-no-model-bar",
+      id: "chat-no-model-bar",
+      attrs: { role: "status", "aria-live": "polite" },
+    },
+    mark("idle"),
+    el(
+      "span",
+      { class: "chat-no-model-text" },
+      "No model can answer right now. Check your models in ",
+      el("a", { class: "link", href: "#/settings", text: "Settings" }),
+      ".",
+    ),
+  );
+}
+
+export function renderChat(
+  root,
+  {
+    loading,
+    error,
+    dots,
+    activeDotId,
+    threads,
+    hasDefaultMessages,
+    activeThreadId,
+    newDraft,
+    creatingThread,
+    messages,
+    approvals,
+    activeTurnApprovalId = "",
+    runsData,
+    lanesData = null,
+    lanesUnavailable = false,
+    showFirstRunWelcome = false,
+    recommendation = null,
+    machinesData = null,
+    packsData = null,
+    serversData = null,
+    onDismissWelcome = null,
+    streaming,
+    draft,
+    decidingApprovalId,
+    confirmingApproval,
+    approvalErrors,
+    onSelectDot,
+    onSelectThread,
+    onNewThread,
+    onOpenBringChat,
+    onDraftChange,
+    onSend,
+    onStop,
+    onContinue,
+    onOpenApprovals,
+    onRequestConfirmApproval,
+    onCancelConfirmApproval,
+    onConfirmDecideApproval,
+    onRetry,
+    // Projects (null when the daemon has no projects).
+    projects = null,
+    threadsHasMore = false,
+    historyFilter = "",
+    newChatProjectId = "",
+    onHistoryFilter,
+    onAddProject,
+    onNewChatIn,
+    onProjectActions,
+    onFocusProject,
+    onPickNewChatProject,
+    onChatActions,
+  },
+) {
+  const prevInput = document.getElementById("chat-input");
+  const hadFocus = prevInput && document.activeElement === prevInput;
+  const selStart = hadFocus ? prevInput.selectionStart : null;
+  const selEnd = hadFocus ? prevInput.selectionEnd : null;
+  const prevFilter =
+    document.activeElement &&
+    document.activeElement.classList &&
+    document.activeElement.classList.contains("chat-history-filter") &&
+    root.contains(document.activeElement)
+      ? document.activeElement
+      : null;
+  const filterSel = prevFilter ? [prevFilter.selectionStart, prevFilter.selectionEnd] : null;
+
+  clear(root);
+
+  const enabledDots = Array.isArray(dots) ? dots.filter((d) => d && d.enabled !== false) : [];
+  const activeDot =
+    enabledDots.find((d) => d.id === activeDotId) ||
+    enabledDots[0] || { id: activeDotId || "eva", name: "Eva", role: "" };
+  const agentName = activeDot.name || "Eva";
+
+  const layout = el("div", { class: "chat-layout" });
+
+  const sidebar = el(
+    "aside",
+    { class: "chat-sidebar", attrs: { "aria-label": "Agents and earlier chats" } },
+    buildThreadsPanelContent({
+      dots,
+      activeDotId: activeDot.id,
+      threads,
+      hasDefaultMessages,
+      activeThreadId,
+      newDraft,
+      creatingThread,
+      onSelectDot,
+      onSelectThread,
+      onNewThread,
+      onOpenBringChat,
+      projects,
+      threadsHasMore,
+      historyFilter,
+      idPrefix: "side",
+      onHistoryFilter,
+      onAddProject,
+      onNewChatIn,
+      onProjectActions,
+      onFocusProject,
+    }),
+  );
+
+  const view = el("div", { class: "chat-view" });
+  view.append(el("h1", { class: "sr-only", text: "Chat", tabindex: -1 }));
+
+  if (Array.isArray(projects)) {
+    const activeThread = newDraft
+      ? null
+      : (Array.isArray(threads) ? threads : []).find((t) => t && t.id === activeThreadId) || null;
+    const bar = buildChatProjectBar({
+      newDraft,
+      thread: activeThread,
+      projects,
+      newChatProjectId,
+      onPickNewChatProject,
+      onChatActions,
+    });
+    if (bar) view.append(bar);
+  }
+
+  const strip = buildAttentionStrip(runsData);
+  if (strip) view.append(strip);
+
+  const msgList = Array.isArray(messages) ? messages : [];
+  const inlineApprovalIds = new Set();
+  for (const m of msgList) {
+    if (m && m.approval && m.approval.id) inlineApprovalIds.add(m.approval.id);
+  }
+  if (streaming && streaming.approval && streaming.approval.id) {
+    inlineApprovalIds.add(streaming.approval.id);
+  }
+
+  const approvalProps = {
+    dots,
+    decidingId: decidingApprovalId,
+    confirming: confirmingApproval,
+    errorById: approvalErrors,
+    onRequestConfirm: onRequestConfirmApproval,
+    onCancelConfirm: onCancelConfirmApproval,
+    onConfirmDecide: onConfirmDecideApproval,
+  };
+
+  const approvalList = Array.isArray(approvals) ? approvals : [];
+  // Harness tool approvals belong inline at the turn that asked; pending harness_tool records
+  // whose turn is no longer running are never shown as waiting at the top of Chat.
+  const activeWaitingCard =
+    !streaming && activeTurnApprovalId && !inlineApprovalIds.has(activeTurnApprovalId)
+      ? approvalList.find(
+          (a) =>
+            a &&
+            a.id === activeTurnApprovalId &&
+            a.status === "pending" &&
+            String(a.kind || "").toLowerCase() === "harness_tool",
+        ) || null
+      : null;
+
+  const visibleApprovals = approvalList.filter(
+    (a) =>
+      a &&
+      String(a.kind || "").toLowerCase() !== "harness_tool" &&
+      !inlineApprovalIds.has(a.id) &&
+      (a.status === "pending" || a._shownInChat),
+  );
+  const hasPendingApprovals = visibleApprovals.some((a) => a.status === "pending");
+
+  if (visibleApprovals.length) {
+    const approvalsWrap = el(
+      "section",
+      {
+        class: "chat-approvals",
+        id: "chat-approvals",
+        tabindex: -1,
+        attrs: { "aria-label": "Waiting for your approval" },
+      },
+      visibleApprovals.map((card) => buildApprovalCard(card, approvalProps)),
+    );
+    view.append(approvalsWrap);
+  }
+
+  const thread = el("div", {
+    class: "chat-thread",
+    attrs: { role: "log", "aria-label": "Conversation with " + agentName },
+  });
+
+  if (loading && !msgList.length && !visibleApprovals.length && !streaming) {
+    thread.append(skeleton(4, "conversation"));
+  } else {
+    if (error) {
+      const retryBtn = el("button", {
+        class: "btn sm primary",
+        type: "button",
+        text: "Try again",
+        on: { click: onRetry },
+      });
+      thread.append(notice("danger", error, { title: "Could not load chat", actions: [retryBtn] }));
+    }
+
+    if (!msgList.length && !streaming) {
+      if (showFirstRunWelcome) {
+        thread.append(
+          buildFirstRunWelcome({
+            lanesData,
+            lanesUnavailable,
+            recommendation,
+            machinesData,
+            packsData,
+            serversData,
+            onDismiss: onDismissWelcome,
+          }),
+        );
+      } else {
+        const prompts = el("div", { class: "chat-prompts" });
+        for (const question of EXAMPLE_QUESTIONS) {
+          prompts.append(
+            el("button", {
+              class: "chat-prompt-btn",
+              type: "button",
+              text: question,
+              on: { click: () => onSend(question) },
+            }),
+          );
+        }
+        thread.append(
+          el(
+            "div",
+            { class: "chat-empty" },
+            el("p", {
+              class: "chat-empty-title",
+              text: "Ask " + agentName + " anything, or start with one of these",
+            }),
+            el("p", {
+              class: "chat-empty-lede",
+              text:
+                dotDescription(activeDot) ||
+                agentName +
+                  " can check your runs, summarize what is waiting, or help you decide what to do next.",
+            }),
+            prompts,
+          ),
+        );
+      }
+    }
+
+    for (let i = 0; i < msgList.length; i += 1) {
+      const msg = msgList[i];
+      thread.append(
+        buildMessageItem(msg, agentName, {
+          hasPendingApprovals,
+          onOpenApprovals,
+          streaming: Boolean(streaming),
+          onContinue,
+          approvalProps,
+        }),
+      );
+      if (msg && msg.sender === "user") {
+        const next = msgList[i + 1];
+        const hasReply = Boolean(next && next.sender === "assistant");
+        const isLastAndPending = !next && Boolean(streaming || activeWaitingCard);
+        if (!hasReply && !isLastAndPending) {
+          thread.append(el("p", { class: "chat-no-answer", text: "No answer was written" }));
+        }
+      }
+    }
+
+    if (activeWaitingCard) {
+      thread.append(
+        el(
+          "article",
+          { class: "chat-msg is-assistant" },
+          el("span", { class: "chat-msg-label", text: agentName }),
+          buildApprovalCard(activeWaitingCard, { ...approvalProps, inline: true }),
+        ),
+      );
+    }
+
+    if (streaming) {
+      thread.append(buildStreamingItem(streaming, agentName, approvalProps));
+    }
+  }
+
+  view.append(thread);
+
+  // Composer
+  const input = el("textarea", {
+    class: "chat-input",
+    id: "chat-input",
+    rows: 1,
+    placeholder: "Ask " + agentName + " anything…",
+    value: draft || "",
+    attrs: { "aria-label": "Message " + agentName },
+    on: {
+      input: (ev) => {
+        autoResizeTextarea(ev.target);
+        onDraftChange(ev.target.value);
+      },
+      keydown: (ev) => {
+        if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
+          ev.preventDefault();
+          if (!streaming && ev.target.value.trim()) {
+            onSend(ev.target.value);
+          }
+        }
+      },
+    },
+  });
+
+  const waitingOnApproval = Boolean(
+    streaming && streaming.approval && streaming.approval.status === "pending",
+  );
+  const stopLabel = waitingOnApproval ? "Stop waiting" : "Stop";
+  const stopDesc = waitingOnApproval
+    ? "Stop waiting for approval and cancel this turn"
+    : "Stop this answer";
+
+  const actionBtn = streaming
+    ? el("button", {
+        class: "btn sm danger",
+        type: "button",
+        id: "chat-stop-btn",
+        text: stopLabel,
+        attrs: { "aria-label": stopDesc, title: stopDesc },
+        on: { click: onStop },
+      })
+    : el("button", {
+        class: "btn sm primary",
+        type: "submit",
+        id: "chat-send-btn",
+        text: "Send",
+      });
+
+  const form = el(
+    "form",
+    {
+      class: "chat-composer",
+      on: {
+        submit: (ev) => {
+          ev.preventDefault();
+          if (!streaming && input.value.trim()) {
+            onSend(input.value);
+          }
+        },
+      },
+    },
+    input,
+    actionBtn,
+  );
+
+  const noModelBar = buildNoModelBar(lanesData, lanesUnavailable);
+
+  view.append(
+    el(
+      "div",
+      { class: "chat-composer-wrap" },
+      noModelBar,
+      form,
+      el("div", { class: "chat-composer-hint", text: "Enter to send · Shift+Enter for a new line" }),
+    ),
+  );
+
+  layout.append(sidebar, view);
+  root.append(layout);
+  autoResizeTextarea(input);
+
+  if (hadFocus) {
+    input.focus({ preventScroll: true });
+    if (selStart !== null && selEnd !== null) {
+      try {
+        input.setSelectionRange(selStart, selEnd);
+      } catch (_err) {
+        // Ignore selection errors.
+      }
+    }
+  }
+  if (filterSel) {
+    const nextFilter = sidebar.querySelector(".chat-history-filter");
+    if (nextFilter) {
+      nextFilter.focus({ preventScroll: true });
+      try {
+        nextFilter.setSelectionRange(filterSel[0], filterSel[1]);
+      } catch (_err) {
+        // Ignore selection errors.
+      }
+    }
+  }
+}
+
+export function renderBringChatPanel(
+  container,
+  {
+    folder,
+    loading,
+    error,
+    report,
+    carryingId = "",
+    carriedById = {},
+    carryErrors = {},
+    carryUnsupported = false,
+    onFolderChange,
+    onSubmit,
+    onCarry,
+  },
+) {
+  const prevInput = document.getElementById("bring-chat-folder");
+  const hadFocus = prevInput && document.activeElement === prevInput;
+  const selStart = hadFocus ? prevInput.selectionStart : null;
+  const selEnd = hadFocus ? prevInput.selectionEnd : null;
+
+  clear(container);
+
+  const folderInput = el("input", {
+    type: "text",
+    id: "bring-chat-folder",
+    placeholder: "/home/user/demo-repo",
+    value: folder || "",
+    attrs: {
+      autocomplete: "off",
+      spellcheck: "false",
+    },
+    on: {
+      input: (ev) => onFolderChange(ev.target.value),
+    },
+  });
+
+  const form = el(
+    "form",
+    {
+      class: "bring-chat-form",
+      on: {
+        submit: (ev) => {
+          ev.preventDefault();
+          onSubmit(folderInput.value);
+        },
+      },
+    },
+    el(
+      "div",
+      { class: "bring-chat-field" },
+      el("label", {
+        class: "field-label",
+        text: "Project folder",
+        attrs: { for: "bring-chat-folder" },
+      }),
+      folderInput,
+    ),
+    el("button", {
+      class: "btn primary",
+      type: "submit",
+      disabled: Boolean(loading),
+      text: loading ? "Looking…" : "Find chats",
+    }),
+  );
+
+  const panelWrap = el(
+    "div",
+    { class: "bring-chat-panel" },
+    el("p", {
+      class: "muted",
+      text: "Type or paste a folder path to see recent chats from other coding tools on this computer.",
+    }),
+    form,
+  );
+
+  if (loading) {
+    panelWrap.append(skeleton(3, "earlier chats"));
+  } else if (error) {
+    panelWrap.append(notice("danger", error));
+  } else if (report) {
+    const sessions = Array.isArray(report.sessions) ? report.sessions : [];
+    if (!sessions.length) {
+      panelWrap.append(
+        empty("No recent chats found for that folder"),
+      );
+    } else {
+      const list = el("div", {
+        class: "bring-chat-list",
+        attrs: { role: "list", "aria-label": "Recent chats from other tools" },
+      });
+      for (const s of sessions) {
+        const toolLabel = friendlyWorkerName(s.tool || "Tool");
+        const whenRel = formatDateTime(s.when);
+        const whenClock = formatClockTime(s.when);
+        const turnsText =
+          typeof s.turns === "number"
+            ? s.turns === 1
+              ? "1 turn"
+              : s.turns + " turns"
+            : "";
+        const carried = carriedById && s.id ? carriedById[s.id] : null;
+        const isCarrying = Boolean(carryingId && s.id && carryingId === s.id);
+        const rowErr = carryErrors && s.id ? carryErrors[s.id] : "";
+
+        const item = el(
+          "div",
+          { class: "bring-chat-item" + (carried ? " is-carried" : ""), attrs: { role: "listitem" } },
+          el(
+            "div",
+            { class: "bring-chat-item-head" },
+            el("span", {
+              class: "bring-chat-item-title",
+              text: s.title || "Untitled chat",
+            }),
+            el(
+              "div",
+              { class: "bring-chat-item-chips" },
+              chip(toolLabel),
+              carried ? chip("Brought along", "ok") : null,
+            ),
+          ),
+          el(
+            "div",
+            { class: "bring-chat-meta" },
+            whenRel
+              ? el("span", {
+                  text: whenRel,
+                  attrs: whenClock ? { title: whenClock } : undefined,
+                })
+              : null,
+            turnsText ? el("span", { text: turnsText }) : null,
+          ),
+        );
+
+        if (rowErr) {
+          item.append(notice("danger", rowErr));
+        }
+
+        if (carried) {
+          const msgCount =
+            typeof carried.message_count === "number"
+              ? carried.message_count === 1
+                ? "1 message carried over."
+                : carried.message_count + " messages carried over."
+              : "Ready to continue in Eva.";
+          item.append(
+            el(
+              "div",
+              { class: "bring-chat-carried" },
+              el("p", {
+                class: "bring-chat-done-text",
+                text: "Done — " + msgCount + " Continue it from your terminal:",
+              }),
+              carried.continue_command ? commandBox(carried.continue_command) : null,
+            ),
+          );
+        } else if (!carryUnsupported && onCarry && s.id) {
+          item.append(
+            el(
+              "div",
+              { class: "bring-chat-item-actions" },
+              el("button", {
+                class: "btn sm",
+                type: "button",
+                disabled: Boolean(carryingId),
+                text: isCarrying ? "Bringing…" : "Bring along",
+                on: { click: () => onCarry(s) },
+              }),
+            ),
+          );
+        }
+
+        list.append(item);
+      }
+      panelWrap.append(list);
+    }
+  }
+
+  if (carryUnsupported) {
+    panelWrap.append(
+      el(
+        "div",
+        { class: "bring-chat-note" },
+        el("p", {
+          text: "Continuing these chats directly in Eva is coming soon. Today you can pick one up from the terminal with:",
+        }),
+        commandBox("eva history resume"),
+      ),
+    );
+  }
+
+  container.append(panelWrap);
+
+  if (hadFocus) {
+    folderInput.focus({ preventScroll: true });
+    if (selStart !== null && selEnd !== null) {
+      try {
+        folderInput.setSelectionRange(selStart, selEnd);
+      } catch (_err) {
+        // Ignore selection errors.
+      }
+    }
+  }
+}
+
+export function patchChatAttentionStrip(runsData) {
+  const view = document.querySelector(".chat-view");
+  if (!view) return;
+  const existing = document.getElementById("chat-attention-strip");
+  const next = buildAttentionStrip(runsData);
+  if (existing && next) {
+    existing.replaceWith(next);
+  } else if (existing && !next) {
+    existing.remove();
+  } else if (!existing && next) {
+    const h1 = view.querySelector("h1");
+    if (h1 && h1.nextSibling) {
+      view.insertBefore(next, h1.nextSibling);
+    } else {
+      view.prepend(next);
+    }
+  }
+}

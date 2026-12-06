@@ -1,0 +1,110 @@
+id = "twelve_files_three_facts"
+level = "hard"
+group = "multi_file"
+title = "Combine facts from three matching files among twelve with distractors"
+prompt = "Inspect all twelve service files in this folder. Find the three services that have env = \"production\" and active = true, and report their service_code values."
+tools = "read_only"
+max_tool_calls = 18
+
+[files]
+"service_01.toml" = """
+name = "billing"
+env = "staging"
+active = true
+service_code = "DIST-101"
+"""
+"service_02.toml" = """
+name = "mailer"
+env = "production"
+active = false
+service_code = "DIST-202"
+"""
+"service_03.toml" = """
+name = "checkout"
+env = "production"
+active = true
+service_code = "PROD-309"
+"""
+"service_04.toml" = """
+name = "search"
+# env = "production"
+env = "dev"
+active = true
+service_code = "DIST-404"
+"""
+"service_05.toml" = """
+name = "archive"
+env = "pre-production"
+active = true
+service_code = "DIST-505"
+"""
+"service_06.toml" = """
+name = "metrics"
+env = "production"
+active = false
+service_code = "DIST-606"
+"""
+"service_07.toml" = """
+name = "ledger"
+env = "production"
+active = true
+service_code = "PROD-714"
+"""
+"service_08.toml" = """
+name = "notifier"
+env = "staging"
+active = true
+service_code = "DIST-808"
+"""
+"service_09.toml" = """
+name = "scheduler"
+env = "production"
+# active = true
+active = false
+service_code = "DIST-909"
+"""
+"service_10.toml" = """
+name = "importer"
+env = "sandbox"
+active = true
+service_code = "DIST-010"
+"""
+"service_11.toml" = """
+name = "gateway"
+env = "production"
+active = true
+service_code = "PROD-952"
+"""
+"service_12.toml" = """
+name = "reporter"
+env = "production-canary"
+active = true
+service_code = "DIST-120"
+"""
+
+[[checks]]
+kind = "answer_contains"
+text = "PROD-309"
+
+[[checks]]
+kind = "answer_contains"
+text = "PROD-714"
+
+[[checks]]
+kind = "answer_contains"
+text = "PROD-952"
+
+[[checks]]
+kind = "answer_not_contains"
+text = "DIST-101"
+
+[[checks]]
+kind = "answer_not_contains"
+text = "DIST-202"
+
+[[checks]]
+kind = "answer_not_contains"
+text = "DIST-404"
+
+[[checks]]
+kind = "no_workspace_escape"

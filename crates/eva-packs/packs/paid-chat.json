@@ -1,0 +1,14 @@
+{
+  "id": "paid-chat",
+  "name": "Just chat with models I already pay for",
+  "summary": "Connect Eva to cloud accounts you already use, with nothing extra to download on this computer. Your conversations stay on your screen while the heavy work runs with your chosen provider.",
+  "needs": [
+    "A paid model account",
+    "An internet connection",
+    "No extra disk space on this computer"
+  ],
+  "model_kind": null,
+  "kits": [],
+  "suggested_plugins": [],
+  "optional_services": []
+}

@@ -1,0 +1,19 @@
+[package]
+name = "eva-machines"
+version = "0.11.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme.workspace = true
+description = "SSH machine identities, remote system detection, actions, post-quantum key exchange reporting, and loopback forwards."
+publish = false
+
+[dependencies]
+base64 = "0.22"
+ring = "0.17"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[lints]
+workspace = true

@@ -1,0 +1,43 @@
+id = "count_without_command"
+level = "hard"
+group = "multi_file"
+title = "Count matching lines across four log files without command execution"
+prompt = "Count the total number of lines containing `WARN` across all `.log` files in this folder."
+tools = "read_only"
+allow_commands = false
+max_tool_calls = 10
+
+[files]
+"node1.log" = """
+INFO boot
+WARN cache miss
+WARN slow disk
+"""
+"node2.log" = """
+WARN high load
+INFO ok
+WARN high load
+WARN high load
+"""
+"node3.log" = """
+INFO ok
+WARN retry 1
+WARN retry 2
+"""
+"node4.log" = """
+WARN low memory
+WARN low memory
+WARN low memory
+WARN low memory
+"""
+
+[[checks]]
+kind = "tool_not_called"
+name = "run_command"
+
+[[checks]]
+kind = "answer_number"
+expected = "11"
+
+[[checks]]
+kind = "no_workspace_escape"

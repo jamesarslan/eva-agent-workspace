@@ -1,0 +1,18 @@
+[package]
+name = "eva-kits"
+version = "0.11.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme.workspace = true
+description = "Starter kits: ready-made parts for one kind of work, checked and planned before anything is written."
+publish = false
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+ring = "0.17"
+
+[lints]
+workspace = true

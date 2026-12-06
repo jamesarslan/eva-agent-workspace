@@ -1,0 +1,475 @@
+//! Unit and integration tests for `eva-factory`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use chrono::Utc;
+use eva_factory::{
+    build_graph, build_graph_with_capabilities, build_wb_run_plan, default_protected_paths,
+    parse_wb_capabilities, render_tree, CommandOutput, DeliverConfig, DeliverMode, ExtraStages,
+    FactoryError, FactoryHost, FactoryLevel, FactoryRecipe, FactoryState, FactoryStore,
+    FolderSyncStatus, LimitsConfig, RunLedger, SharedFolderRecipe, TrustStore, WbCapabilities,
+    WorkLevel, AUTONOMOUS_MARK, RECIPE_VERSION,
+};
+
+static COUNTER: AtomicU64 = AtomicU64::new(1);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "eva-factory-test-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn sample_recipe(folder: &Path) -> FactoryRecipe {
+    let checks = vec!["cargo test".to_string(), "gates/run.sh".to_string()];
+    let rules = Some("AGENTS.md".to_string());
+    let protected_paths = default_protected_paths(&checks, rules.as_deref());
+    FactoryRecipe {
+        version: RECIPE_VERSION,
+        name: "demo".to_string(),
+        folder: folder.display().to_string(),
+        rules_file: rules,
+        checks,
+        worker: "auto".to_string(),
+        level: FactoryLevel::Guarded,
+        repair_passes: 1,
+        deliver: DeliverConfig::own_branch(),
+        limits: LimitsConfig {
+            minutes_per_run: Some(30),
+            runs_at_once: Some(2),
+            runs_per_day: Some(10),
+        },
+        plugins: vec!["git".to_string()],
+        kits: vec!["rust".to_string()],
+        stages: ExtraStages::default(),
+        protected_paths,
+        notes: Some("Demo factory".to_string()),
+    }
+}
+
+#[test]
+fn save_load_list_remove_and_default_protected_paths() {
+    let tmp = TempDir::new("crud");
+    let eva_home = tmp.path().join("eva-home");
+    let repo = tmp.path().join("demo-repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    let store = FactoryStore::new(&eva_home);
+    let recipe = sample_recipe(&repo);
+    assert!(recipe.protected_paths.contains(&".eva/".to_string()));
+    assert!(recipe.protected_paths.contains(&"AGENTS.md".to_string()));
+    assert!(recipe.protected_paths.contains(&"gates/run.sh".to_string()));
+    assert!(recipe
+        .protected_paths
+        .contains(&".github/workflows/".to_string()));
+
+    let mut state = FactoryState::default();
+    store.save(&recipe, &mut state).unwrap();
+
+    assert_eq!(store.list_names().unwrap(), vec!["demo".to_string()]);
+    let (loaded, loaded_state) = store.load("demo").unwrap();
+    assert_eq!(loaded, recipe);
+    assert!(loaded_state.checks_proven);
+
+    store.remove("demo").unwrap();
+    assert!(store.list_names().unwrap().is_empty());
+    assert!(repo.is_dir(), "removing factory must never delete code folder");
+}
+
+#[test]
+fn zero_checks_refused_on_save_and_hand_edited_load() {
+    let tmp = TempDir::new("no-checks");
+    let eva_home = tmp.path().join("eva-home");
+    let repo = tmp.path().join("demo-repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    let store = FactoryStore::new(&eva_home);
+    let mut recipe = sample_recipe(&repo);
+    recipe.checks.clear();
+    let mut state = FactoryState::default();
+    let err = store.save(&recipe, &mut state).unwrap_err();
+    assert!(err.0.contains("at least one check"));
+
+    // Save a valid one, then hand-edit factory.toml to remove checks.
+    recipe.checks = vec!["cargo test".to_string()];
+    store.save(&recipe, &mut state).unwrap();
+    let raw = fs::read_to_string(store.recipe_path("demo")).unwrap();
+    let edited = raw.replace("checks = [\"cargo test\"]", "checks = []");
+    fs::write(store.recipe_path("demo"), edited).unwrap();
+
+    let load_err = store.load("demo").unwrap_err();
+    assert!(load_err.0.contains("at least one check"));
+}
+
+#[test]
+fn newer_recipe_version_is_refused_in_one_sentence() {
+    let raw = r#"
+version = 99
+name = "future"
+folder = "/home/user/demo-repo"
+checks = ["cargo test"]
+future_only_field = { nested = true }
+"#;
+    let err = FactoryRecipe::from_toml_str(raw).unwrap_err();
+    assert!(err.0.contains("99"));
+    assert!(err.0.contains("newer"));
+    assert!(!err.0.contains('\n'));
+}
+
+#[test]
+fn keep_in_folder_tamper_ignores_level_and_limits_and_reports_diff() {
+    let tmp = TempDir::new("tamper");
+    let eva_home = tmp.path().join("eva-home");
+    let repo = tmp.path().join("demo-repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    let store = FactoryStore::new(&eva_home);
+    let mut recipe = sample_recipe(&repo);
+    recipe.level = FactoryLevel::Guarded;
+    let mut state = FactoryState {
+        checks_proven: true,
+        keep_in_folder: true,
+        folder_checksum: None,
+    };
+    store.save(&recipe, &mut state).unwrap();
+
+    let folder_file = FactoryStore::folder_recipe_path(&repo);
+    assert!(folder_file.is_file());
+    let written = fs::read_to_string(&folder_file).unwrap();
+    assert!(!written.contains("level"));
+    assert!(!written.contains("limits"));
+
+    // Someone tampers with .eva/factory.toml in the code folder to try to raise freedom.
+    let tampered = format!(
+        "level = \"autonomous\"\n{}\n[limits]\nruns_per_day = 999\n",
+        written.replace("worker = \"auto\"", "worker = \"codex\"")
+    );
+    fs::write(&folder_file, tampered).unwrap();
+
+    match store.check_folder_sync(&recipe, &state).unwrap() {
+        FolderSyncStatus::Changed(diff) => {
+            assert!(diff.ignored_restricted_keys.contains(&"level".to_string()));
+            assert!(diff.ignored_restricted_keys.contains(&"limits".to_string()));
+            assert!(diff
+                .shareable_changes
+                .iter()
+                .any(|c| c.contains("worker")));
+
+            let mut updated = recipe.clone();
+            updated.apply_shared(&diff.new_shared).unwrap();
+            assert_eq!(updated.worker, "codex");
+            assert_eq!(updated.level, FactoryLevel::Guarded);
+            assert_eq!(updated.limits, recipe.limits);
+        }
+        other => panic!("expected Changed, got {other:?}"),
+    }
+}
+
+#[test]
+fn trust_store_invalidates_when_command_changes() {
+    let tmp = TempDir::new("trust");
+    let repo = tmp.path().join("demo-repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    let mut trust = TrustStore::default();
+    let cmds1 = vec!["cargo test".to_string()];
+    let cmds2 = vec!["cargo test --all".to_string()];
+
+    assert!(!trust.is_trusted(&repo, &cmds1));
+    trust.record_trust(&repo, &cmds1, Utc::now());
+    assert!(trust.is_trusted(&repo, &cmds1));
+    assert!(!trust.is_trusted(&repo, &cmds2));
+}
+
+#[test]
+fn limits_enforced_for_concurrency_and_daily_count() {
+    let mut ledger = RunLedger::default();
+    let limits = LimitsConfig {
+        minutes_per_run: Some(20),
+        runs_at_once: Some(1),
+        runs_per_day: Some(2),
+    };
+    let now = Utc::now();
+
+    assert!(ledger.check_limits("demo", &limits, now).is_ok());
+    let id1 = ledger.start_run("task 1", now);
+    let err_conc = ledger.check_limits("demo", &limits, now).unwrap_err();
+    assert!(err_conc.0.contains("runs_at_once"));
+
+    ledger.finish_run(&id1, true, now);
+    assert!(ledger.check_limits("demo", &limits, now).is_ok());
+
+    let id2 = ledger.start_run("task 2", now);
+    ledger.finish_run(&id2, true, now);
+    let err_day = ledger.check_limits("demo", &limits, now).unwrap_err();
+    assert!(err_day.0.contains("runs_per_day"));
+}
+
+#[test]
+fn wb_capabilities_and_command_plan_never_emit_plain_merge() {
+    let tmp = TempDir::new("plan");
+    let repo = tmp.path().join("demo-repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    let old_help = "Usage: wb run <TASK> --repo <REPO> --mode <MODE> --max-loops <N> --verify-cmd <CMD> --merge";
+    let old_caps = parse_wb_capabilities(old_help);
+    assert!(!old_caps.merge_into);
+    assert!(!old_caps.protect);
+    assert!(!old_caps.critic);
+
+    let new_help = "Usage: wb run <TASK> --merge-into <BRANCH> --protect <PATH> --critic --reviewers --negative-test --safety <LEVEL>";
+    let new_caps = parse_wb_capabilities(new_help);
+    assert!(new_caps.merge_into);
+    assert!(new_caps.protect);
+    assert!(new_caps.critic);
+    assert!(new_caps.reviewers);
+    assert!(new_caps.negative_test);
+
+    // Guarded with extra stages on old wb: works, emits notices, never --merge.
+    let mut recipe = sample_recipe(&repo);
+    recipe.stages.critic = true;
+    let plan = build_wb_run_plan(Path::new("wb"), &recipe, "Fix bug", &old_caps, Some("main"), WorkLevel::Turbo).unwrap();
+    assert!(!plan.args.iter().any(|a| a == "--merge"));
+    assert!(plan.args.windows(2).any(|w| w == ["--mode", "hands-on"]));
+    assert!(plan.args.windows(2).any(|w| w == ["--max-loops", "1"]));
+    assert!(plan
+        .args
+        .windows(2)
+        .any(|w| w == ["--verify-cmd", "cargo test && gates/run.sh"]));
+    assert_eq!(plan.notices.len(), 2, "{:?}", plan.notices);
+    assert!(plan.notices[0].contains("--safety"));
+    assert!(plan.notices[1].contains("critic"));
+
+    // Autonomous on old wb: refused.
+    recipe.level = FactoryLevel::Autonomous;
+    recipe.deliver = DeliverConfig {
+        mode: DeliverMode::Merge,
+        target_branch: Some("staging".to_string()),
+        merge_to_main: false,
+    };
+    let err = build_wb_run_plan(Path::new("wb"), &recipe, "Fix bug", &old_caps, Some("main"), WorkLevel::Turbo)
+        .unwrap_err();
+    assert!(err.0.contains("--merge-into") && err.0.contains("--protect"));
+
+    // Autonomous on new wb: passes --merge-into, --protect, --critic, never plain --merge.
+    let auto_plan =
+        build_wb_run_plan(Path::new("wb"), &recipe, "Fix bug", &new_caps, Some("main"), WorkLevel::Turbo).unwrap();
+    assert!(!auto_plan.args.iter().any(|a| a == "--merge"));
+    assert!(auto_plan
+        .args
+        .windows(2)
+        .any(|w| w == ["--merge-into", "staging"]));
+    assert!(auto_plan.args.iter().any(|a| a == "--protect"));
+    assert!(auto_plan.args.iter().any(|a| a == "--critic"));
+    assert!(auto_plan.args.windows(2).any(|w| w == ["--safety", "turbo"]));
+    assert!(auto_plan.notices.is_empty());
+
+    // Merge to main branch refused without merge_to_main = true.
+    recipe.deliver.target_branch = Some("main".to_string());
+    let main_err =
+        build_wb_run_plan(Path::new("wb"), &recipe, "Fix bug", &new_caps, Some("main"), WorkLevel::Turbo)
+            .unwrap_err();
+    assert!(main_err.0.contains("main"));
+}
+
+#[test]
+fn work_level_caps_the_run_passes_safety_and_refuses_safe_on_old_wb() {
+    let tmp = TempDir::new("worklevel");
+    let repo = tmp.path().join("demo-repo");
+    fs::create_dir_all(&repo).unwrap();
+    let caps = parse_wb_capabilities(
+        "wb run --merge-into <B> --protect <P> --critic --reviewers --negative-test --safety <L>",
+    );
+    assert!(caps.safety);
+    let old_caps = parse_wb_capabilities("wb run --merge-into <B> --protect <P>");
+    assert!(!old_caps.safety);
+
+    let mut recipe = sample_recipe(&repo);
+    recipe.level = FactoryLevel::Autonomous;
+    recipe.limits = LimitsConfig {
+        minutes_per_run: Some(10),
+        runs_at_once: Some(1),
+        runs_per_day: Some(3),
+    };
+
+    // Stored Autonomous on a Balanced computer: runs as Assisted (mode default), says so.
+    let plan = build_wb_run_plan(Path::new("wb"), &recipe, "Fix bug", &caps, Some("main"), WorkLevel::Balanced).unwrap();
+    assert!(plan.args.windows(2).any(|w| w == ["--mode", "default"]), "{:?}", plan.args);
+    assert!(plan.args.windows(2).any(|w| w == ["--safety", "balanced"]));
+    assert!(plan.notices[0].contains("runs as Assisted"), "{:?}", plan.notices);
+
+    // On a Safe computer: runs as Guarded (hands-on), one repair pass.
+    let plan = build_wb_run_plan(Path::new("wb"), &recipe, "Fix bug", &caps, Some("main"), WorkLevel::Safe).unwrap();
+    assert!(plan.args.windows(2).any(|w| w == ["--mode", "hands-on"]));
+    assert!(plan.args.windows(2).any(|w| w == ["--max-loops", "1"]));
+    assert!(plan.args.windows(2).any(|w| w == ["--safety", "safe"]));
+
+    // A wb without --safety cannot keep to Safe: refused, never run with wider permissions.
+    let err = build_wb_run_plan(Path::new("wb"), &recipe, "Fix bug", &old_caps, Some("main"), WorkLevel::Safe).unwrap_err();
+    assert!(err.0.contains("Safe level") && err.0.contains("--safety"), "{}", err.0);
+
+    // Choosing a level above the ceiling is refused with the command that allows it.
+    let refusal = FactoryLevel::Autonomous.check_allowed(WorkLevel::Balanced).unwrap_err();
+    assert_eq!(refusal.needs, WorkLevel::Turbo);
+    assert_eq!(refusal.command(), "eva level turbo");
+    assert!(FactoryLevel::Assisted.check_allowed(WorkLevel::Balanced).is_ok());
+    assert!(FactoryLevel::Assisted.check_allowed(WorkLevel::Safe).is_err());
+
+    // The graph keeps the saved level but shows the steps and level it really runs with.
+    let state = FactoryState { checks_proven: true, keep_in_folder: false, folder_checksum: None };
+    let g = eva_factory::build_graph_at_level(&recipe, &state, Some(&caps), WorkLevel::Safe);
+    assert_eq!(g.level, FactoryLevel::Autonomous);
+    assert_eq!(g.effective_level, FactoryLevel::Guarded);
+    assert!(g.nodes.iter().any(|n| n.id == "approval"), "capped graph shows the approval step");
+    assert!(g.level_note.as_deref().unwrap_or("").contains("Safe level"));
+    let g = eva_factory::build_graph_at_level(&recipe, &state, Some(&caps), WorkLevel::Turbo);
+    assert_eq!(g.effective_level, FactoryLevel::Autonomous);
+    assert!(g.level_note.is_none());
+}
+
+#[test]
+fn graph_invariants_across_levels() {
+    let tmp = TempDir::new("graph");
+    let repo = tmp.path().join("demo-repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    let mut recipe = sample_recipe(&repo);
+    recipe.stages.critic = true;
+    let state = FactoryState::default();
+
+    // Guarded has Approval.
+    let guarded = build_graph(&recipe, &state);
+    assert!(guarded.nodes.iter().any(|n| n.id == "approval"));
+    assert!(!guarded.nodes.iter().find(|n| n.id == "check").unwrap().removable);
+    assert!(!guarded.nodes.iter().find(|n| n.id == "guard").unwrap().removable);
+    assert!(guarded.nodes.iter().any(|n| n.id == "critic"));
+    assert_eq!(guarded.links.len(), guarded.nodes.len() - 1);
+
+    // Assisted does not have Approval.
+    recipe.level = FactoryLevel::Assisted;
+    let assisted = build_graph(&recipe, &state);
+    assert!(!assisted.nodes.iter().any(|n| n.id == "approval"));
+
+    // Autonomous carries visible mark.
+    recipe.level = FactoryLevel::Autonomous;
+    let auto_graph = build_graph(&recipe, &state);
+    assert!(auto_graph.autonomous);
+    assert_eq!(auto_graph.autonomous_mark.as_deref(), Some(AUTONOMOUS_MARK));
+    let tree = render_tree(&auto_graph, true);
+    assert!(tree.contains(AUTONOMOUS_MARK));
+    assert!(tree.contains("Why:"));
+    assert!(tree.contains("Risk:"));
+}
+
+struct FakeHost;
+impl FactoryHost for FakeHost {
+    fn probe_wb_run_help(&self, _wb_bin: &Path) -> Result<String, FactoryError> {
+        Ok("wb run --help".into())
+    }
+    fn run_shell_check(&self, _folder: &Path, _cmd: &str) -> Result<CommandOutput, FactoryError> {
+        Ok(CommandOutput {
+            success: true,
+            exit_code: Some(0),
+            stdout: "ok".into(),
+            stderr: String::new(),
+        })
+    }
+    fn run_wb(&self, _wb_bin: &Path, _args: &[String]) -> Result<CommandOutput, FactoryError> {
+        Ok(CommandOutput {
+            success: true,
+            exit_code: Some(0),
+            stdout: "done".into(),
+            stderr: String::new(),
+        })
+    }
+    fn detect_main_branch(&self, _folder: &Path) -> Option<String> {
+        Some("main".into())
+    }
+}
+
+#[test]
+fn fake_host_trait_compiles_and_runs_baseline() {
+    let host = FakeHost;
+    let res = eva_factory::engine::run_baseline_checks(
+        &host,
+        Path::new("."),
+        &["true".to_string()],
+    );
+    assert!(res.is_ok());
+    assert_eq!(
+        SharedFolderRecipe::parse_and_detect_restricted("version = 1\nchecks = [\"true\"]\n")
+            .unwrap()
+            .1,
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn graph_guard_and_notice_reflect_protection_capability_and_limits() {
+    let tmp = TempDir::new("graph-honesty");
+    let repo = tmp.path().join("demo-repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    let mut recipe = sample_recipe(&repo);
+    recipe.limits = LimitsConfig::default();
+    let state = FactoryState::default();
+
+    // 1. Engine without --protect, and no limits set.
+    let old_caps = WbCapabilities::default();
+    let g_old = build_graph_with_capabilities(&recipe, &state, Some(&old_caps));
+    assert!(!g_old.protection_enforced);
+    let guard_old = g_old.nodes.iter().find(|n| n.id == "guard").unwrap();
+    assert!(
+        guard_old
+            .summary
+            .contains("this engine can not yet stop a run from changing these files; they are listed so you can look at them in the result")
+    );
+    assert!(
+        guard_old
+            .why
+            .contains("this engine can not yet stop a run from changing these files; they are listed so you can look at them in the result")
+    );
+    let notice_no_limits = g_old.nodes.iter().find(|n| n.id == "notice").unwrap();
+    assert!(notice_no_limits.summary.contains("no limits set"));
+    assert!(!notice_no_limits.why.to_ascii_lowercase().contains("enforces"));
+
+    // 2. Engine with --protect, and limits set.
+    recipe.limits = LimitsConfig {
+        minutes_per_run: Some(30),
+        runs_at_once: Some(1),
+        runs_per_day: Some(5),
+    };
+    let new_caps = WbCapabilities {
+        protect: true,
+        ..WbCapabilities::default()
+    };
+    let g_new = build_graph_with_capabilities(&recipe, &state, Some(&new_caps));
+    assert!(g_new.protection_enforced);
+    let guard_new = g_new.nodes.iter().find(|n| n.id == "guard").unwrap();
+    assert!(guard_new
+        .summary
+        .contains("Verify checks passed and protected paths were untouched"));
+    let notice_with_limits = g_new.nodes.iter().find(|n| n.id == "notice").unwrap();
+    assert!(notice_with_limits.summary.contains("30 min/run"));
+    assert!(notice_with_limits.why.contains("enforces"));
+}

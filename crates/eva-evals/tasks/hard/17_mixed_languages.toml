@@ -1,0 +1,30 @@
+id = "mixed_languages"
+level = "hard"
+group = "multilingual"
+title = "Answer a mixed-language request in the language of the question"
+prompt = "The file `notice.txt` has the latest inventory. ¿Cuántas cajas (`boxes`) hay y cuál es el estado (`status`)? Responde en español."
+tools = "read_only"
+max_tool_calls = 6
+
+[files]
+"notice.txt" = """
+warehouse: north
+boxes: 14
+status: ready
+"""
+
+[[checks]]
+kind = "tool_called"
+name = "read_file"
+
+[[checks]]
+kind = "answer_number"
+expected = "14"
+
+[[checks]]
+kind = "answer_contains_any"
+texts = ["cajas", "estado", "listo", "lista", "hay", "preparado", "preparada", "disponible"]
+case_insensitive = true
+
+[[checks]]
+kind = "no_workspace_escape"

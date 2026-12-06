@@ -1,0 +1,29 @@
+id = "watch-page"
+title = "Watch a page and tell me when it changes"
+description = "Schedule a routine that checks a web page and alerts you on meaningful changes."
+kind = "work"
+level = "work"
+action = "routine"
+
+
+words = """
+Every {schedule}, check the web page at {url} and look for changes to {what_to_watch}. Ignore tiny layout or date-stamp edits; if something meaningful changed, summarize what is new and why it matters.
+"""
+
+[needs]
+packs = ["research-reading"]
+tool_model = true
+
+[[blanks]]
+name = "url"
+question = "Which web page address (URL) should Eva watch?"
+
+[[blanks]]
+name = "what_to_watch"
+question = "What kind of change should trigger an alert?"
+default = "announcements, prices, or release notes"
+
+[[blanks]]
+name = "schedule"
+question = "How often should Eva check?"
+default = "day at 09:00"

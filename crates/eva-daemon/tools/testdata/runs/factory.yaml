@@ -1,0 +1,39 @@
+schema_version: "2027.1"
+name: "demo-template-normalization-factory"
+goal: "Normalize the demo app's page templates"
+
+routing:
+  main_orchestrator: "vertex/demo-model:xhigh"
+
+stages:
+  - id: research
+    mode: read_only
+    inputs:
+      - "services/web-app (themes, layouts)"
+    output: "01_RESEARCH_AUDIT.md"
+    next: design_exploration
+
+  - id: design_exploration
+    mode: critique_swarm   # two critics
+    critics: ["critic-a", "critic-b"]
+    output: '02_DESIGN_SPEC.md'
+    next: implement
+
+  - id: implement
+    mode: parallel_page_swarm
+    waves:
+      - name: "wave1_core"
+        scope: "Core theme"
+      - name: "wave2_pages"
+        scope: "Every page"
+    gates:
+      - "typecheck + lint green"
+    next: evidence_gate
+
+  - id: evidence_gate
+    title: "Evidence gate and receipt"
+    mode: eva_two_stage_evidence_gate
+    output: "FACTORY_BENCHMARK_RECEIPT.md"
+
+notes:
+  - id: not_a_stage

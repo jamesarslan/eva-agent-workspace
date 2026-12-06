@@ -1,0 +1,760 @@
+{
+  "wb_version": "1.10.0",
+  "as_of": "2026-12-03T16:40:00Z",
+  "runs": [
+    {
+      "id": "run-20261203-160000-a1b2",
+      "title": "Fix the flaky login test in web-app",
+      "kind": "run",
+      "workflow": "sdlc",
+      "repo": "demo-repo",
+      "profile": "default-profile",
+      "harness": "agent",
+      "autonomy": "dark",
+      "status": "running",
+      "state": "running",
+      "state_label": "Running",
+      "verification": {
+        "state": "pending",
+        "label": "Not finished",
+        "detail": "The run has not finished yet, so there is nothing to verify."
+      },
+      "stage": {
+        "id": "build",
+        "title": "Build",
+        "index": 3,
+        "count": 6
+      },
+      "progress_pct": 55,
+      "started_at": "2026-12-03T16:00:00Z",
+      "updated_at": "2026-12-03T16:39:40Z",
+      "finished_at": null,
+      "elapsed_s": 2380,
+      "cost_usd": 0.21,
+      "tokens": {
+        "prompt": 5000,
+        "completion": 4000
+      },
+      "live": {
+        "line": "Running the login integration test suite",
+        "intent": "Running the login integration test suite",
+        "tool": "run_command",
+        "thinking": false,
+        "model": "agy/agy-default",
+        "harness": "agent",
+        "turn": 41,
+        "stage_elapsed_s": 1320,
+        "quiet_s": 20,
+        "stalled": false,
+        "recent": [
+          {
+            "line": "Edited web-app/tests/login.spec.ts to await session cookie flush",
+            "tool": "edit_file",
+            "at": "2026-12-03T16:38:10Z"
+          },
+          {
+            "line": "Read web-app/src/auth/session.ts",
+            "tool": "read_file",
+            "at": "2026-12-03T16:35:00Z"
+          },
+          {
+            "line": "Searched for login retry logic across web-app",
+            "tool": "grep_search",
+            "at": "2026-12-03T16:31:20Z"
+          }
+        ]
+      },
+      "needs": null,
+      "task": {
+        "text": "Fix the flaky login test in web-app.\nKeep the change small.",
+        "chars": 57,
+        "truncated": false
+      },
+      "timeline": [
+        {
+          "id": "intake",
+          "title": "Getting ready",
+          "state": "done",
+          "started_at": "2026-12-03T16:00:00Z",
+          "finished_at": "2026-12-03T16:00:30Z",
+          "seconds": 30,
+          "model": null,
+          "cost_usd": null,
+          "detail": "Workspace ready and checks configured."
+        },
+        {
+          "id": "spec",
+          "title": "Plan",
+          "state": "done",
+          "started_at": "2026-12-03T16:00:30Z",
+          "finished_at": "2026-12-03T16:17:40Z",
+          "seconds": 1030,
+          "model": "vertex/gemini-2.5-pro",
+          "cost_usd": 0.05,
+          "detail": "Identified race condition in session persistence during test teardown."
+        },
+        {
+          "id": "build",
+          "title": "Build",
+          "state": "running",
+          "started_at": "2026-12-03T16:17:40Z",
+          "finished_at": null,
+          "seconds": 1320,
+          "model": "agy/agy-default",
+          "cost_usd": 0.16,
+          "detail": null
+        },
+        {
+          "id": "gate",
+          "title": "Checks",
+          "state": "pending",
+          "started_at": null,
+          "finished_at": null,
+          "seconds": null,
+          "model": null,
+          "cost_usd": null,
+          "detail": null
+        },
+        {
+          "id": "guardrails",
+          "title": "Safety checks",
+          "state": "pending",
+          "started_at": null,
+          "finished_at": null,
+          "seconds": null,
+          "model": null,
+          "cost_usd": null,
+          "detail": null
+        },
+        {
+          "id": "distil",
+          "title": "Wrap-up",
+          "state": "pending",
+          "started_at": null,
+          "finished_at": null,
+          "seconds": null,
+          "model": null,
+          "cost_usd": null,
+          "detail": null
+        }
+      ],
+      "result": null,
+      "evidence": []
+    },
+    {
+      "id": "run-20261203-150000-c3d4",
+      "title": "Plan the settings page refactor",
+      "kind": "run",
+      "workflow": "explain-loop",
+      "repo": "demo-repo",
+      "profile": "default-profile",
+      "harness": "agent",
+      "autonomy": "default",
+      "status": "awaiting_approval",
+      "state": "waiting",
+      "state_label": "Waiting for you",
+      "verification": {
+        "state": "pending",
+        "label": "Not finished",
+        "detail": "The run has not finished yet, so there is nothing to verify."
+      },
+      "stage": {
+        "id": "spec_review",
+        "title": "Your approval",
+        "index": 3,
+        "count": 7
+      },
+      "progress_pct": 38,
+      "started_at": "2026-12-03T15:00:00Z",
+      "updated_at": "2026-12-03T15:07:00Z",
+      "finished_at": null,
+      "elapsed_s": 420,
+      "cost_usd": 0.05,
+      "tokens": {
+        "prompt": 2000,
+        "completion": 1500
+      },
+      "live": null,
+      "needs": {
+        "kind": "approval",
+        "summary": "The plan is ready and waiting for your approval or reply."
+      },
+      "task": {
+        "text": "Plan the settings page refactor.\nExplain first; wait for approval.",
+        "chars": 66,
+        "truncated": false
+      },
+      "timeline": [
+        {
+          "id": "intake",
+          "title": "Getting ready",
+          "state": "done",
+          "started_at": "2026-12-03T15:00:00Z",
+          "finished_at": "2026-12-03T15:00:20Z",
+          "seconds": 20,
+          "model": null,
+          "cost_usd": null,
+          "detail": null
+        },
+        {
+          "id": "spec",
+          "title": "Plan",
+          "state": "done",
+          "started_at": "2026-12-03T15:00:20Z",
+          "finished_at": "2026-12-03T15:07:00Z",
+          "seconds": 400,
+          "model": "claude-code",
+          "cost_usd": 0.05,
+          "detail": "Drafted a three-step refactor keeping existing preference keys."
+        },
+        {
+          "id": "spec_review",
+          "title": "Your approval",
+          "state": "waiting",
+          "started_at": "2026-12-03T15:07:00Z",
+          "finished_at": null,
+          "seconds": 1980,
+          "model": null,
+          "cost_usd": null,
+          "detail": "The plan is ready and waiting for your approval or reply."
+        },
+        {
+          "id": "build",
+          "title": "Build",
+          "state": "pending",
+          "started_at": null,
+          "finished_at": null,
+          "seconds": null,
+          "model": null,
+          "cost_usd": null,
+          "detail": null
+        },
+        {
+          "id": "gate",
+          "title": "Checks",
+          "state": "pending",
+          "started_at": null,
+          "finished_at": null,
+          "seconds": null,
+          "model": null,
+          "cost_usd": null,
+          "detail": null
+        },
+        {
+          "id": "guardrails",
+          "title": "Safety checks",
+          "state": "pending",
+          "started_at": null,
+          "finished_at": null,
+          "seconds": null,
+          "model": null,
+          "cost_usd": null,
+          "detail": null
+        },
+        {
+          "id": "distil",
+          "title": "Wrap-up",
+          "state": "pending",
+          "started_at": null,
+          "finished_at": null,
+          "seconds": null,
+          "model": null,
+          "cost_usd": null,
+          "detail": null
+        }
+      ],
+      "result": null,
+      "evidence": []
+    },
+    {
+      "id": "run-20261203-140000-b7c8",
+      "title": "Clean up unused database indexes",
+      "kind": "run",
+      "workflow": "sdlc",
+      "repo": "demo-repo",
+      "profile": "default-profile",
+      "harness": "agent",
+      "autonomy": "dark",
+      "status": "blocked",
+      "state": "failed",
+      "state_label": "Held back",
+      "verification": {
+        "state": "failed",
+        "label": "Checks failed",
+        "detail": "Safety checks held this run back before merging."
+      },
+      "stage": {
+        "id": "guardrails",
+        "title": "Safety checks",
+        "index": 5,
+        "count": 6
+      },
+      "progress_pct": 85,
+      "started_at": "2026-12-03T14:00:00Z",
+      "updated_at": "2026-12-03T14:22:10Z",
+      "finished_at": "2026-12-03T14:22:10Z",
+      "elapsed_s": 1330,
+      "cost_usd": 0.14,
+      "tokens": {
+        "prompt": 4100,
+        "completion": 2200
+      },
+      "live": null,
+      "needs": null,
+      "task": {
+        "text": "Remove unused indexes from the staging schema without touching production migrations.",
+        "chars": 85,
+        "truncated": false
+      },
+      "timeline": [
+        {
+          "id": "intake",
+          "title": "Getting ready",
+          "state": "done",
+          "started_at": "2026-12-03T14:00:00Z",
+          "finished_at": "2026-12-03T14:00:25Z",
+          "seconds": 25,
+          "model": null,
+          "cost_usd": null,
+          "detail": null
+        },
+        {
+          "id": "spec",
+          "title": "Plan",
+          "state": "done",
+          "started_at": "2026-12-03T14:00:25Z",
+          "finished_at": "2026-12-03T14:05:00Z",
+          "seconds": 275,
+          "model": "codex-cli",
+          "cost_usd": 0.04,
+          "detail": null
+        },
+        {
+          "id": "build",
+          "title": "Build",
+          "state": "done",
+          "started_at": "2026-12-03T14:05:00Z",
+          "finished_at": "2026-12-03T14:18:00Z",
+          "seconds": 780,
+          "model": "demo-model",
+          "cost_usd": 0.10,
+          "detail": null
+        },
+        {
+          "id": "gate",
+          "title": "Checks",
+          "state": "done",
+          "started_at": "2026-12-03T14:18:00Z",
+          "finished_at": "2026-12-03T14:21:30Z",
+          "seconds": 210,
+          "model": null,
+          "cost_usd": null,
+          "detail": "Unit tests passed (48/48)."
+        },
+        {
+          "id": "guardrails",
+          "title": "Safety checks",
+          "state": "failed",
+          "started_at": "2026-12-03T14:21:30Z",
+          "finished_at": "2026-12-03T14:22:10Z",
+          "seconds": 40,
+          "model": null,
+          "cost_usd": null,
+          "detail": "Held back by safety checks: the change edited a protected production migration file outside the requested scope."
+        },
+        {
+          "id": "distil",
+          "title": "Wrap-up",
+          "state": "skipped",
+          "started_at": null,
+          "finished_at": null,
+          "seconds": null,
+          "model": null,
+          "cost_usd": null,
+          "detail": null
+        }
+      ],
+      "result": null,
+      "evidence": [
+        {
+          "id": "ev-20261203-01",
+          "at": "2026-12-03T14:22:08Z",
+          "title": "Migration scope check",
+          "verdict": "hold",
+          "evidence_pct": 92,
+          "risk": 78,
+          "send_allowed": false,
+          "summary": "The diff drops an index in migrations/0004_prod_users.sql, which is marked protected.",
+          "hazards": [
+            "Protected production migration modified"
+          ],
+          "via": "guardrails",
+          "linked_by": "run_id"
+        }
+      ]
+    },
+    {
+      "id": "run-20261203-120550-6724",
+      "title": "Add a dark-mode toggle to the settings page, persist the user preference across reloads, apply safe patch updates, and write the release receipt. Keep all existing preference keys intact and verify every unit test passes.",
+      "kind": "run",
+      "workflow": "direct",
+      "repo": "demo-repo",
+      "profile": "default-profile",
+      "harness": "agent",
+      "autonomy": "dark",
+      "status": "completed",
+      "state": "done",
+      "state_label": "Finished",
+      "verification": {
+        "state": "verified",
+        "label": "Verified",
+        "detail": "Checks ran and passed."
+      },
+      "stage": {
+        "id": "distil",
+        "title": "Wrap-up",
+        "index": 6,
+        "count": 6
+      },
+      "progress_pct": 100,
+      "started_at": "2026-12-03T12:05:50Z",
+      "updated_at": "2026-12-03T13:15:01Z",
+      "finished_at": "2026-12-03T13:15:01Z",
+      "elapsed_s": 4151,
+      "cost_usd": 0.34,
+      "tokens": {
+        "prompt": 9505,
+        "completion": 12352
+      },
+      "live": null,
+      "needs": null,
+      "task": {
+        "text": "Add a dark-mode toggle to the settings page, apply safe patch updates, and write the release receipt.",
+        "chars": 101,
+        "truncated": false
+      },
+      "timeline": [
+        {
+          "id": "intake",
+          "title": "Getting ready",
+          "state": "done",
+          "started_at": "2026-12-03T12:05:50Z",
+          "finished_at": "2026-12-03T12:06:10Z",
+          "seconds": 20,
+          "model": null,
+          "cost_usd": null,
+          "detail": null
+        },
+        {
+          "id": "spec",
+          "title": "Plan",
+          "state": "done",
+          "started_at": "2026-12-03T12:06:10Z",
+          "finished_at": "2026-12-03T12:12:00Z",
+          "seconds": 350,
+          "model": "demo-model",
+          "cost_usd": 0.06,
+          "detail": null
+        },
+        {
+          "id": "build",
+          "title": "Build",
+          "state": "done",
+          "started_at": "2026-12-03T12:12:00Z",
+          "finished_at": "2026-12-03T13:02:00Z",
+          "seconds": 3000,
+          "model": "demo-model",
+          "cost_usd": 0.25,
+          "detail": null
+        },
+        {
+          "id": "gate",
+          "title": "Checks",
+          "state": "done",
+          "started_at": "2026-12-03T13:02:00Z",
+          "finished_at": "2026-12-03T13:10:00Z",
+          "seconds": 480,
+          "model": null,
+          "cost_usd": null,
+          "detail": "All 60 tests passed."
+        },
+        {
+          "id": "guardrails",
+          "title": "Safety checks",
+          "state": "done",
+          "started_at": "2026-12-03T13:10:00Z",
+          "finished_at": "2026-12-03T13:12:00Z",
+          "seconds": 120,
+          "model": null,
+          "cost_usd": null,
+          "detail": "No issues found."
+        },
+        {
+          "id": "distil",
+          "title": "Wrap-up",
+          "state": "done",
+          "started_at": "2026-12-03T13:12:00Z",
+          "finished_at": "2026-12-03T13:15:01Z",
+          "seconds": 181,
+          "model": "demo-model",
+          "cost_usd": 0.03,
+          "detail": "Release receipt saved."
+        }
+      ],
+      "result": {
+        "summary": "### Summary\n\nAdded the **dark-mode toggle** to the settings page, persisted the preference in the API, and verified all 60 tests pass.\n\n- Updated [settings.js](file:///home/user/demo-repo/web/ui/settings.js) with system, light, and dark options.\n- Saved the release receipt to [FINAL-FACTORY-RECEIPT.md](file:///home/user/demo-repo/reports/demo-factory-20261203/FINAL-FACTORY-RECEIPT.md).\n- Opened pull request [demo-org/demo-repo #42](https://example.com/demo-org/demo-repo/pull/42).",
+        "truncated": false,
+        "receipt_path": "reports/demo-factory-20261203/FINAL-FACTORY-RECEIPT.md",
+        "links": [
+          {
+            "kind": "pull_request",
+            "title": "demo-org/demo-repo #42",
+            "url": "https://example.com/demo-org/demo-repo/pull/42"
+          },
+          {
+            "kind": "url",
+            "title": "example.com/reports/demo-factory-20261203",
+            "url": "https://example.com/reports/demo-factory-20261203"
+          }
+        ]
+      },
+      "evidence": [
+        {
+          "id": "ev-20261203-02",
+          "at": "2026-12-03T13:14:50Z",
+          "title": "Release verification",
+          "verdict": "pass",
+          "evidence_pct": 98,
+          "risk": 8,
+          "send_allowed": true,
+          "summary": "All unit and integration tests passed and the receipt matches the changed files.",
+          "hazards": [],
+          "via": "evidence_gate",
+          "linked_by": "run_id"
+        }
+      ]
+    },
+    {
+      "id": "run-20261203-090000-e5f6",
+      "title": "Upgrade the build tooling",
+      "kind": "run",
+      "workflow": "sdlc",
+      "repo": "demo-repo",
+      "profile": "default-profile",
+      "harness": "agent",
+      "autonomy": "dark",
+      "status": "failed",
+      "state": "failed",
+      "state_label": "Failed",
+      "verification": {
+        "state": "unverified",
+        "label": "Not verified",
+        "detail": "The run stopped before it finished, so its result is not confirmed."
+      },
+      "stage": {
+        "id": "build",
+        "title": "Build",
+        "index": 3,
+        "count": 6
+      },
+      "progress_pct": 55,
+      "started_at": "2026-12-03T09:00:00Z",
+      "updated_at": "2026-12-03T09:26:40Z",
+      "finished_at": "2026-12-03T09:26:40Z",
+      "elapsed_s": 1600,
+      "cost_usd": 0.11,
+      "tokens": {
+        "prompt": 3000,
+        "completion": 1000
+      },
+      "live": null,
+      "needs": null,
+      "task": {
+        "text": "Upgrade the build tooling and save notes to the reports folder.",
+        "chars": 63,
+        "truncated": false
+      },
+      "timeline": [
+        {
+          "id": "intake",
+          "title": "Getting ready",
+          "state": "done",
+          "started_at": "2026-12-03T09:00:00Z",
+          "finished_at": "2026-12-03T09:00:30Z",
+          "seconds": 30,
+          "model": null,
+          "cost_usd": null,
+          "detail": null
+        },
+        {
+          "id": "spec",
+          "title": "Plan",
+          "state": "done",
+          "started_at": "2026-12-03T09:00:30Z",
+          "finished_at": "2026-12-03T09:08:00Z",
+          "seconds": 450,
+          "model": "demo-model",
+          "cost_usd": 0.04,
+          "detail": null
+        },
+        {
+          "id": "build",
+          "title": "Build",
+          "state": "failed",
+          "started_at": "2026-12-03T09:08:00Z",
+          "finished_at": "2026-12-03T09:26:40Z",
+          "seconds": 1120,
+          "model": "demo-model",
+          "cost_usd": 0.07,
+          "detail": "The run stopped here: build step timed out after 900s of inactivity."
+        },
+        {
+          "id": "gate",
+          "title": "Checks",
+          "state": "skipped",
+          "started_at": null,
+          "finished_at": null,
+          "seconds": null,
+          "model": null,
+          "cost_usd": null,
+          "detail": null
+        },
+        {
+          "id": "guardrails",
+          "title": "Safety checks",
+          "state": "skipped",
+          "started_at": null,
+          "finished_at": null,
+          "seconds": null,
+          "model": null,
+          "cost_usd": null,
+          "detail": null
+        },
+        {
+          "id": "distil",
+          "title": "Wrap-up",
+          "state": "skipped",
+          "started_at": null,
+          "finished_at": null,
+          "seconds": null,
+          "model": null,
+          "cost_usd": null,
+          "detail": null
+        }
+      ],
+      "result": null,
+      "evidence": []
+    },
+    {
+      "id": "run-20261202-173000-g7h8",
+      "title": "Tidy up README examples and remove stale flags",
+      "kind": "run",
+      "workflow": "direct",
+      "repo": "demo-repo",
+      "profile": "default-profile",
+      "harness": "agent",
+      "autonomy": "dark",
+      "status": "completed",
+      "state": "done",
+      "state_label": "Finished",
+      "verification": {
+        "state": "verified",
+        "label": "Verified",
+        "detail": "Checks ran and passed."
+      },
+      "stage": {
+        "id": "distil",
+        "title": "Wrap-up",
+        "index": 6,
+        "count": 6
+      },
+      "progress_pct": 100,
+      "started_at": "2026-12-02T17:30:00Z",
+      "updated_at": "2026-12-02T17:48:00Z",
+      "finished_at": "2026-12-02T17:48:00Z",
+      "elapsed_s": 1080,
+      "cost_usd": 0.08,
+      "tokens": { "prompt": 1800, "completion": 900 },
+      "live": null,
+      "needs": null,
+      "task": { "text": "Tidy up README examples and remove stale flags.", "chars": 47, "truncated": false },
+      "timeline": [],
+      "result": { "summary": "Updated the README examples.", "truncated": false, "receipt_path": null, "links": [] },
+      "evidence": []
+    },
+    {
+      "id": "run-20261202-151000-i9j0",
+      "title": "Add retry backoff to webhook delivery",
+      "kind": "run",
+      "workflow": "sdlc",
+      "repo": "demo-repo",
+      "profile": "default-profile",
+      "harness": "agent",
+      "autonomy": "dark",
+      "status": "completed",
+      "state": "done",
+      "state_label": "Finished",
+      "verification": {
+        "state": "verified",
+        "label": "Verified",
+        "detail": "Checks ran and passed."
+      },
+      "stage": {
+        "id": "distil",
+        "title": "Wrap-up",
+        "index": 6,
+        "count": 6
+      },
+      "progress_pct": 100,
+      "started_at": "2026-12-02T15:10:00Z",
+      "updated_at": "2026-12-02T15:35:00Z",
+      "finished_at": "2026-12-02T15:35:00Z",
+      "elapsed_s": 1500,
+      "cost_usd": 0.15,
+      "tokens": { "prompt": 3200, "completion": 1900 },
+      "live": null,
+      "needs": null,
+      "task": { "text": "Add retry backoff to webhook delivery.", "chars": 38, "truncated": false },
+      "timeline": [],
+      "result": { "summary": "Added exponential backoff with jitter.", "truncated": false, "receipt_path": null, "links": [] },
+      "evidence": []
+    },
+    {
+      "id": "run-20261201-112000-k1l2",
+      "title": "Check dependency licences before release",
+      "kind": "run",
+      "workflow": "direct",
+      "repo": "demo-repo",
+      "profile": "default-profile",
+      "harness": "agent",
+      "autonomy": "dark",
+      "status": "completed",
+      "state": "done",
+      "state_label": "Finished",
+      "verification": {
+        "state": "verified",
+        "label": "Verified",
+        "detail": "Checks ran and passed."
+      },
+      "stage": {
+        "id": "distil",
+        "title": "Wrap-up",
+        "index": 6,
+        "count": 6
+      },
+      "progress_pct": 100,
+      "started_at": "2026-12-01T11:20:00Z",
+      "updated_at": "2026-12-01T11:32:00Z",
+      "finished_at": "2026-12-01T11:32:00Z",
+      "elapsed_s": 720,
+      "cost_usd": 0.04,
+      "tokens": { "prompt": 1100, "completion": 600 },
+      "live": null,
+      "needs": null,
+      "task": { "text": "Check dependency licences before release.", "chars": 41, "truncated": false },
+      "timeline": [],
+      "result": { "summary": "All dependencies use approved open-source licences.", "truncated": false, "receipt_path": null, "links": [] },
+      "evidence": []
+    }
+  ]
+}

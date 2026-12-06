@@ -1,0 +1,19 @@
+id = "choose-story"
+title = "Short story game where I choose"
+description = "Play an interactive short story where each scene ends with choices."
+kind = "chat"
+level = "chat"
+
+words = """
+Let's play a short interactive story set in {setting}, with a {mood} mood. Write one short scene at a time (about one paragraph) and end each turn with three clear numbered choices for what I do next. Keep the whole story to about six turns so it reaches a satisfying ending. Start scene one now.
+"""
+
+[[blanks]]
+name = "setting"
+question = "Where should the story take place?"
+default = "a quiet coastal lighthouse"
+
+[[blanks]]
+name = "mood"
+question = "What mood should the story have?"
+default = "curious and cozy"

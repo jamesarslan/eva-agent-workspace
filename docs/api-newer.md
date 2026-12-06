@@ -1,0 +1,1523 @@
+# Newer Daemon API Routes and Feature Flags
+
+This page lists the daemon routes for the safety level, code factories, looking at a folder, the unified routines list, projects, phone pairing, the model order, the run route, and the feature flags apps read at start.
+
+Every route below except `GET /api/health` and `POST /api/pair/claim` requires the sign-in bearer token (`Authorization: Bearer <token>`) and enforces Cloudflare Zero Trust Access when configured.
+
+---
+
+## Feature flags (`GET /api/health`)
+
+Apps read `features` from `GET /api/health` at start to see what this daemon supports.
+
+Request:
+
+```http
+GET /api/health HTTP/1.1
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "service": "eva-d",
+  "version": "0.11.0",
+  "status": "ok",
+  "features": [
+    "chat_stream",
+    "bearer_auth",
+    "approvals_list",
+    "turn_activity",
+    "recordings",
+    "approval_execution",
+    "routine_runs",
+    "connectors",
+    "runs",
+    "run_route",
+    "factories",
+    "look",
+    "custom_routines",
+    "plugins",
+    "packs",
+    "machines",
+    "models",
+    "templates",
+    "sessions",
+    "custom_mcp",
+    "makers",
+    "projects",
+    "work_level",
+    "phone_pairing",
+    "model_order",
+    "run_route_first_pick"
+  ],
+  "templates": true,
+  "sessions": true,
+  "custom_mcp": true,
+  "makers": true
+}
+```
+
+Newer feature flags:
+
+- `factories` — code factory routes under `/api/local/factories`.
+- `look` — read-only folder inspection at `GET /api/local/look`.
+- `custom_routines` — routines made from plain words. Included only when `[routines] custom_enabled = true` (on by default).
+- `plugins` — plugin routes under `/api/local/plugins`.
+- `packs` — pack routes under `/api/local/packs`.
+- `machines` — other computers under `/api/local/machines`.
+- `models` — local and configured models under `/api/local/models`.
+- `templates` — template gallery routes under `/api/local/templates` (also advertised as `"templates": true` at the top level of `GET /api/health`).
+- `sessions` — coding session routes under `/api/local/sessions` (also advertised as `"sessions": true` at the top level of `GET /api/health`).
+- `custom_mcp` — custom MCP server registry and sandbox validation routes under `/api/local/mcp-servers` (also advertised as `"custom_mcp": true` at the top level of `GET /api/health`).
+- `projects` — projects (folders that chats belong to) under `/api/local/projects`, the folder picker at `GET /api/local/folders`, `project_id` on chats, and `PATCH /api/dots/{id}/threads/{thread_id}`. See [Projects](#projects).
+- `makers` — Stage 7 built-in Skill Maker and MCP Maker routes under `/api/local/makers` (also advertised as `"makers": true` at the top level of `GET /api/health`).
+- `phone_pairing` — connecting the iPhone app with a one-time code: `/api/local/phone/pair`, `/api/local/phone/addresses` and the token-free `POST /api/pair/claim`. See [Phone pairing](#phone-pairing). An app that does not find it tells the user this Eva is too old.
+- `run_route` — who does the work for new runs at `GET`/`PUT /api/workbench/route`. See [Run route](#run-route).
+- `run_route_first_pick` — `PUT /api/workbench/route` also accepts `default_profile` (Eva's first pick), and `GET` answers `default_profile_source` and `can_set_default_profile`. See [Run route](#run-route).
+- `model_order` — the order of the models Eva uses for chat, changeable while she runs, at `GET`/`PUT`/`DELETE /api/models/order`. See [Model order](#model-order).
+- `work_level` — the computer's safety level at `GET`/`PUT /api/local/work-level`, `effective_level` on factories, and `409 above_work_level` refusals.
+
+---
+
+## Safety level
+
+How much Eva may do on this computer without asking: `safe` (the default), `balanced` or `turbo`. See [the safety level](safety.md#the-safety-level) for what each level means. The daemon reads the level fresh from `<EVA_HOME>/work-level.json` on every request.
+
+### `GET /api/local/work-level`
+
+Request:
+
+```http
+GET /api/local/work-level HTTP/1.1
+Authorization: Bearer <token>
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "level": "balanced",
+  "set_at": "2026-12-04T21:14:03Z",
+  "set_from": "computer",
+  "levels": [
+    {
+      "id": "safe",
+      "title": "Safe",
+      "tagline": "Eva asks first.",
+      "summary": "Workers plan, then wait for your go-ahead. They may read and edit files inside the project's own work copy, and run only the project's own checks. Nothing is deleted, pushed, installed or sent anywhere without your approval.",
+      "without_asking": ["Read and edit files inside the project's work copy", "Run the project's own checks"],
+      "asks_first": ["Starting the work: the plan waits for your go-ahead", "Any other command", "Deleting, pushing, installing", "Changing protected files"],
+      "factory_levels": ["guarded"],
+      "limits": ["Workers that cannot be held to these rules are refused at this level.", "Eva has no operating-system jail: a worker runs as your user account."]
+    },
+    { "id": "balanced", "title": "Balanced", "tagline": "Eva works, and stops at risky steps.", "summary": "…", "without_asking": ["…"], "asks_first": ["…"], "factory_levels": ["guarded", "assisted"], "limits": ["…"] },
+    { "id": "turbo", "title": "Turbo", "tagline": "Eva never asks.", "summary": "…", "without_asking": ["…"], "asks_first": [], "factory_levels": ["guarded", "assisted", "autonomous"], "limits": ["…"] }
+  ],
+  "raise_commands": { "turbo": "eva level turbo" },
+  "history": [
+    { "at": "2026-12-04T21:14:03Z", "from": "safe", "to": "balanced", "set_from": "computer" }
+  ]
+}
+```
+
+- `set_from`: `"setup"` (`eva setup`), `"computer"` (`eva level`) or `"app"` (lowered over HTTP).
+- `set_at` and `set_from` are `null` when the level was never set; then `level` is `"safe"`.
+- `history`: newest first, at most 20.
+- `raise_commands` holds only the levels above the current one: the command to run at the computer.
+- `limits` (in each level) says plainly what the level cannot promise.
+
+### `PUT /api/local/work-level`
+
+Keep or lower the level. Raising is only possible at the computer.
+
+Request:
+
+```http
+PUT /api/local/work-level HTTP/1.1
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{ "level": "safe" }
+```
+
+- Same or lower level: `200 OK` with the `GET` body. A lower level is recorded in the history with `"set_from": "app"`.
+- Higher level: `403 Forbidden`:
+
+  ```json
+  {
+    "error": "A higher level can only be switched on at the computer Eva runs on. Run: eva level turbo",
+    "code": "raise_on_computer",
+    "command": "eva level turbo"
+  }
+  ```
+
+- Unknown or missing level: `400 Bad Request` with `"code": "unknown_level"`.
+
+### Refusals caused by the level
+
+Routes that would go above the level answer `409 Conflict`:
+
+```json
+{
+  "error": "An Autonomous factory needs the Turbo level, but this computer is at the Safe level. A higher level can only be switched on at the computer Eva runs on: eva level turbo",
+  "code": "above_work_level",
+  "work_level": "safe",
+  "needs": "turbo",
+  "command": "eva level turbo"
+}
+```
+
+- `POST /api/local/factories/prepare` and `POST /api/local/factories/confirm` with a factory level above the ceiling (confirm checks again, in case the level was lowered in between).
+- `PUT /api/local/factories/{name}/level` with a factory level above the ceiling.
+- `PUT /api/dots` changing an agent's capability to `worktree_write` or `orchestrator` at Safe (an unchanged capability is never refused).
+- `POST /api/wb/swarm` at Safe.
+
+The terminal's `eva chat --allow` / `eva run --allow` choices are checked by the `eva` command itself (there is no HTTP route for them): `files` needs Balanced and `all` needs Turbo.
+
+---
+
+## Look at a folder
+
+### `GET /api/local/look?folder=<path>`
+
+Read-only survey of a folder on this computer. Never runs folder scripts, never follows symlinks, and reports secret-looking files by path only.
+
+Request:
+
+```http
+GET /api/local/look?folder=/home/user/demo-repo HTTP/1.1
+Authorization: Bearer <token>
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "schema_version": 1,
+  "folder": "/home/user/demo-repo",
+  "languages": [
+    { "name": "Rust", "files": 12, "bytes": 48210 }
+  ],
+  "build_tools": [
+    { "name": "Cargo", "file": "Cargo.toml", "certainty": "found" }
+  ],
+  "ci_files": [],
+  "agent_rules": [
+    { "path": "AGENTS.md", "tool": "Generic", "bytes": 1420 }
+  ],
+  "size": {
+    "files": 18,
+    "bytes": 62400,
+    "largest": []
+  },
+  "git": {
+    "is_repo": true,
+    "branch": "main",
+    "dirty": false,
+    "remote_host": "example.com"
+  },
+  "risks": [
+    {
+      "kind": "secret_file",
+      "summary": "File name looks like a secret: .env",
+      "evidence": [".env"]
+    }
+  ],
+  "limits": [],
+  "proposed_check": {
+    "commands": [
+      { "command": "cargo test", "source": "Cargo.toml", "certainty": "guessed" }
+    ]
+  }
+}
+```
+
+---
+
+## Code factories
+
+### `GET /api/local/factories`
+
+List saved code factories on this computer. Never returns secrets.
+
+`effective_level` is the level a factory really runs at on this computer: never above the safety level. When it is lower than the saved `level`, `level_note` says so in one sentence, for example `Saved as Autonomous but runs as Guarded because this computer is at the Safe level.` Factories listed from another computer carry their saved level as `effective_level` (that computer's own safety level decides there).
+
+Request:
+
+```http
+GET /api/local/factories HTTP/1.1
+Authorization: Bearer <token>
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "factories": [
+    {
+      "name": "demo-app",
+      "folder": "/home/user/demo-repo",
+      "level": "guarded",
+      "effective_level": "guarded",
+      "autonomous": false,
+      "worker": "auto",
+      "checks": ["cargo test"],
+      "checks_proven": true,
+      "deliver": { "mode": "branch", "merge_to_main": false },
+      "limits": {}
+    }
+  ]
+}
+```
+
+---
+
+### `GET /api/local/factories/{name}`
+
+Read one saved factory recipe and its Eva-owned state. Never returns secrets.
+
+Request:
+
+```http
+GET /api/local/factories/demo-app HTTP/1.1
+Authorization: Bearer <token>
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "recipe": {
+    "version": 1,
+    "name": "demo-app",
+    "folder": "/home/user/demo-repo",
+    "checks": ["cargo test"],
+    "worker": "auto",
+    "level": "guarded",
+    "repair_passes": 1,
+    "deliver": { "mode": "branch", "merge_to_main": false },
+    "limits": {},
+    "plugins": [],
+    "kits": [],
+    "stages": { "critic": false, "reviewers": false, "negative_test": false },
+    "protected_paths": ["tests/**", "Cargo.toml", "Cargo.lock"]
+  },
+  "state": {
+    "checks_proven": true,
+    "keep_in_folder": false
+  },
+  "autonomous": false,
+  "effective_level": "guarded"
+}
+```
+
+`effective_level` and `level_note` work as in the list above.
+
+---
+
+### `GET /api/local/factories/{name}/graph`
+
+Return the ordered steps and links of a factory, identical to `eva factory show --json`, including the three guidance texts (`summary`, `why`, `risk`) on every node. The steps follow the level the factory really runs at (`effective_level`, with `level_note` when it is lower than the saved `level`). `protection_enforced` is `true` when the installed `wb` keeps protected paths (`wb run --help` lists `--protect`); the daemon asks `wb` like `eva factory show` does and remembers the answer for a minute.
+
+Request:
+
+```http
+GET /api/local/factories/demo-app/graph HTTP/1.1
+Authorization: Bearer <token>
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "name": "demo-app",
+  "level": "guarded",
+  "effective_level": "guarded",
+  "autonomous": false,
+  "checks_proven": true,
+  "protection_enforced": true,
+  "folder": "/home/user/demo-repo",
+  "worker": "auto",
+  "protected_paths": ["tests/**", "Cargo.toml", "Cargo.lock"],
+  "nodes": [
+    {
+      "id": "intake",
+      "kind": "intake",
+      "label": "Intake",
+      "summary": "Open an isolated worktree of /home/user/demo-repo.",
+      "why": "Keeps every run isolated from your working checkout and loads the folder's rules before work starts.",
+      "risk": "A missing rules file or dirty base state can steer the worker in the wrong direction.",
+      "removable": false
+    }
+  ],
+  "links": [
+    { "from": "intake", "to": "plan" }
+  ]
+}
+```
+
+---
+
+### `POST /api/local/factories/prepare` (Step 1 of creating a factory)
+
+Validate the inputs and return the exact recipe that would be saved, the exact check commands that would be run, and a short-lived one-time `confirm_id`. Never runs any folder command.
+
+Request:
+
+```http
+POST /api/local/factories/prepare HTTP/1.1
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{
+  "folder": "/home/user/demo-repo",
+  "name": "demo-app",
+  "checks": ["cargo test"],
+  "worker": "auto",
+  "level": "guarded"
+}
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "confirm_id": "550e8400-e29b-41d4-a716-446655440000",
+  "expires_in_secs": 300,
+  "folder": "/home/user/demo-repo",
+  "recipe": {
+    "version": 1,
+    "name": "demo-app",
+    "folder": "/home/user/demo-repo",
+    "checks": ["cargo test"],
+    "worker": "auto",
+    "level": "guarded",
+    "repair_passes": 1,
+    "deliver": { "mode": "branch", "merge_to_main": false },
+    "limits": {},
+    "plugins": [],
+    "kits": [],
+    "stages": { "critic": false, "reviewers": false, "negative_test": false },
+    "protected_paths": ["tests/**", "Cargo.toml", "Cargo.lock"]
+  },
+  "checks_to_run": ["cargo test"],
+  "keep_in_folder": false,
+  "trust_required": true,
+  "autonomous": false
+}
+```
+
+---
+
+### `POST /api/local/factories/confirm` (Step 2 of creating a factory)
+
+Consume the one-time `confirm_id`, record trust for the folder's exact check commands, run the baseline checks, and save the factory if every check passes. Refuses unless `"trust": true`. If `"level": "autonomous"` was prepared, `"confirm"` must repeat the factory's name.
+
+Request:
+
+```http
+POST /api/local/factories/confirm HTTP/1.1
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{
+  "confirm_id": "550e8400-e29b-41d4-a716-446655440000",
+  "trust": true
+}
+```
+
+Response (`201 Created`):
+
+```json
+{
+  "recipe": { "version": 1, "name": "demo-app", "folder": "/home/user/demo-repo", "checks": ["cargo test"], "worker": "auto", "level": "guarded", "repair_passes": 1, "deliver": { "mode": "branch", "merge_to_main": false }, "limits": {}, "plugins": [], "kits": [], "stages": { "critic": false, "reviewers": false, "negative_test": false }, "protected_paths": ["tests/**", "Cargo.toml", "Cargo.lock"] },
+  "state": { "checks_proven": true, "keep_in_folder": false },
+  "autonomous": false
+}
+```
+
+When a baseline check fails (`422 Unprocessable Entity`, factory is not saved):
+
+```json
+{
+  "error": "Baseline check failed: cargo test",
+  "code": "checks_failed",
+  "failed_command": "cargo test",
+  "output_tail": "test result: FAILED. 0 passed; 1 failed"
+}
+```
+
+Other errors: `400` (`trust_required`), `404` (`confirm_not_found`, including replay of a used id), `410` (`confirm_expired`).
+
+---
+
+### `PUT /api/local/factories/{name}/level` (also accepts `POST`)
+
+Change a factory's autonomy level (`guarded`, `assisted`, or `autonomous`) and optional limits or delivery settings. A level above the computer's safety level is refused with `409 above_work_level` (see [Safety level](#safety-level)). Setting `autonomous` requires proven checks, all three limits (`minutes_per_run`, `runs_at_once`, `runs_per_day`), a `wb` engine with `--merge-into` and `--protect`, and `"confirm"` repeating the factory's name. Refusals use the same sentences as `eva factory level`.
+
+Request:
+
+```http
+PUT /api/local/factories/demo-app/level HTTP/1.1
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{
+  "level": "autonomous",
+  "minutes_per_run": 20,
+  "runs_at_once": 1,
+  "runs_per_day": 5,
+  "confirm": "demo-app"
+}
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "name": "demo-app",
+  "level": "autonomous",
+  "autonomous": true,
+  "autonomous_mark": "[AUTONOMOUS]",
+  "limits": {
+    "minutes_per_run": 20,
+    "runs_at_once": 1,
+    "runs_per_day": 5
+  },
+  "deliver": { "mode": "branch", "merge_to_main": false },
+  "repair_passes": 3
+}
+```
+
+---
+
+### `POST /api/local/factories/{name}/run`
+
+Start a run from a task text, or return the exact `wb` command without starting it when `"dry_run": true`. Enforces the factory's `runs_at_once` and `runs_per_day` limits (`429 Too Many Requests` when reached). The run uses `effective_level` and passes `--safety <safety level>` to `wb`; at Safe a `wb` without `--safety` is refused (`400`).
+
+Request:
+
+```http
+POST /api/local/factories/demo-app/run HTTP/1.1
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{
+  "task": "Add a unit test for the parser",
+  "dry_run": true
+}
+```
+
+Response (`200 OK`, dry run):
+
+```json
+{
+  "name": "demo-app",
+  "level": "guarded",
+  "effective_level": "guarded",
+  "autonomous": false,
+  "dry_run": true,
+  "program": "wb",
+  "args": [
+    "run",
+    "Add a unit test for the parser",
+    "--repo",
+    "/home/user/demo-repo",
+    "--workflow",
+    "sdlc",
+    "--profile",
+    "auto",
+    "--mode",
+    "hands-on",
+    "--max-loops",
+    "1",
+    "--verify-cmd",
+    "cargo test",
+    "--safety",
+    "safe"
+  ],
+  "command_line": "wb run 'Add a unit test for the parser' --repo /home/user/demo-repo --workflow sdlc --profile auto --mode hands-on --max-loops 1 --verify-cmd 'cargo test' --safety safe",
+  "notices": []
+}
+```
+
+When `"dry_run": false`, the response also includes `exit_code`, `stdout`, and `stderr`.
+
+---
+
+### `DELETE /api/local/factories/{name}`
+
+Remove a saved factory recipe from Eva. Never touches the code folder or any git branch.
+
+Request:
+
+```http
+DELETE /api/local/factories/demo-app HTTP/1.1
+Authorization: Bearer <token>
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "removed": true,
+  "name": "demo-app"
+}
+```
+
+---
+
+## Unified routines list
+
+### `GET /api/routines`
+
+Returns built-in routines and, when `[routines] custom_enabled = true`, routines made from plain words in the same `routines` array. Every row carries `"kind": "builtin"` or `"kind": "custom"` alongside all legacy fields (`id`, `title`, `enabled`, `disabled_reason`, `schedule`, `running`, `current_run`, `last_run`, `last_problem`, `next_due_at`, `can_run_now`, `activity_thread`), so older apps that ignore `kind` still render a sensible row. The separate `/api/routines/custom/*` routes remain unchanged.
+
+Request:
+
+```http
+GET /api/routines HTTP/1.1
+Authorization: Bearer <token>
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "routines": [
+    {
+      "id": "morning_brief",
+      "kind": "builtin",
+      "title": "Morning Brief",
+      "enabled": true,
+      "disabled_reason": null,
+      "schedule": "daily 08:00 UTC",
+      "running": false,
+      "current_run": null,
+      "last_run": null,
+      "last_problem": null,
+      "next_due_at": "2026-12-05T08:00:00Z",
+      "can_run_now": true,
+      "activity_thread": { "dot_id": "routines", "thread_id": "morning_brief" }
+    },
+    {
+      "id": "cr_01example",
+      "kind": "custom",
+      "title": "Weekday check-in",
+      "enabled": true,
+      "disabled_reason": null,
+      "schedule": "Weekdays at 08:30",
+      "running": false,
+      "current_run": null,
+      "last_run": null,
+      "last_problem": null,
+      "next_due_at": "2026-12-07T08:30:00+00:00",
+      "can_run_now": true,
+      "activity_thread": { "dot_id": "eva", "thread_id": "cr_01example" },
+      "custom": {
+        "prompt": "Summarize open tasks",
+        "agent": "eva",
+        "plugins": [],
+        "schedule_spec": { "kind": "weekdays", "time": "08:30" },
+        "created_at": "2026-12-04T09:00:00Z",
+        "updated_at": "2026-12-04T09:00:00Z"
+      }
+    }
+  ]
+}
+```
+
+---
+
+## Templates gallery
+
+Read-only gallery of built-in and user TOML templates (`<EVA_HOME>/templates/*.toml`), prerequisite checks against this computer's packs, plugins, factories, and model lanes, and variable rendering.
+
+### `GET /api/local/templates`
+
+List available templates with prerequisite status. Optional query filters:
+
+- `level`: `chat`, `work`, or `build`
+- `kind`: `chat`, `work`, or `factory`
+- `ready`: `true` or `false`
+
+Returns `400 Bad Request` if any filter value is invalid.
+
+Request:
+
+```http
+GET /api/local/templates?level=chat&kind=chat HTTP/1.1
+Authorization: Bearer <token>
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "templates": [
+    {
+      "id": "explain-topic",
+      "title": "Explain a topic plainly",
+      "summary": "Break a concept down in plain words with concrete examples.",
+      "level": "chat",
+      "kind": "chat",
+      "source": "built_in",
+      "overrides_built_in": false,
+      "needs": {
+        "packs": [],
+        "plugins": [],
+        "code_folder": false,
+        "factory": false,
+        "tool_model": false
+      },
+      "needs_status": [],
+      "ready": true,
+      "inputs": [
+        {
+          "name": "topic",
+          "question": "What topic do you want explained?",
+          "required": true
+        }
+      ]
+    }
+  ]
+}
+```
+
+When a user template in `<EVA_HOME>/templates/` uses the same `id` as a built-in template, it replaces the built-in entry with `"source": "user"` and `"overrides_built_in": true`.
+
+---
+
+### `GET /api/local/templates/{id}`
+
+Return the full details of one template, including its `prompt` / `body`, input definitions, prerequisite status, and any unmet prerequisites (`missing_needs`). Returns `404 Not Found` if no template has that `id`.
+
+Request:
+
+```http
+GET /api/local/templates/explain-topic HTTP/1.1
+Authorization: Bearer <token>
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "id": "explain-topic",
+  "title": "Explain a topic plainly",
+  "summary": "Break a concept down in plain words with concrete examples.",
+  "level": "chat",
+  "kind": "chat",
+  "action": "chat",
+  "source": "built_in",
+  "overrides_built_in": false,
+  "prompt": "Explain {topic} in plain words with one small example.",
+  "body": "Explain {topic} in plain words with one small example.",
+  "inputs": [
+    {
+      "name": "topic",
+      "question": "What topic do you want explained?",
+      "required": true
+    }
+  ],
+  "needs": {
+    "packs": [],
+    "plugins": [],
+    "code_folder": false,
+    "factory": false,
+    "tool_model": false
+  },
+  "needs_status": [],
+  "missing_needs": [],
+  "ready": true
+}
+```
+
+---
+
+### `POST /api/local/templates/{id}/render`
+
+Substitute template inputs using the provided `values` map (and any default values defined on the template). Returns `400 Bad Request` with `"missing_inputs"` when one or more required inputs are omitted, and `404 Not Found` if the template does not exist.
+
+Request:
+
+```http
+POST /api/local/templates/explain-topic/render HTTP/1.1
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{
+  "values": {
+    "topic": "demo-repo build caching"
+  }
+}
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "id": "explain-topic",
+  "title": "Explain a topic plainly",
+  "kind": "chat",
+  "level": "chat",
+  "rendered": "Explain demo-repo build caching in plain words with one small example.",
+  "missing_inputs": [],
+  "needs_status": [],
+  "missing_needs": [],
+  "ready": true
+}
+```
+
+Missing required inputs (`400 Bad Request`):
+
+```json
+{
+  "error": "Missing required input(s): topic",
+  "code": "missing_inputs",
+  "id": "explain-topic",
+  "missing_inputs": ["topic"]
+}
+```
+
+---
+
+## Coding sessions
+
+Read-only discovery of earlier coding sessions via `eva-sessions`, plus daemon-tracked ended state in `<data_dir>/sessions-state.json`. Never spawns a shell on its own.
+
+### `GET /api/local/sessions`
+
+Lists discovered coding sessions for a folder (optional `?folder=<path>`, `?limit=<n>`, and `?harness=<name>`). Returns an empty `sessions` list when the folder is empty or missing. Never includes message text in the list response.
+
+Request:
+
+```http
+GET /api/local/sessions?folder=/home/user/demo-repo&limit=20 HTTP/1.1
+Authorization: Bearer <token>
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "checked_at": "2026-12-04T12:00:00Z",
+  "folder": "/home/user/demo-repo",
+  "sessions": [
+    {
+      "id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "tool": "Claude Code",
+      "harness": "Claude Code",
+      "store": "account",
+      "title": "Fix demo-repo build",
+      "when": "2026-12-04T10:01:00Z",
+      "date": "2026-12-04",
+      "updated": "2026-12-04T10:01:00Z",
+      "turns": 2,
+      "command": "claude --resume sess-alpha",
+      "ended": false,
+      "ended_at": null
+    }
+  ]
+}
+```
+
+### `GET /api/local/sessions/{id}`
+
+Returns session metadata and recent turns (optional `?folder=<path>` and `?limit=<n>`). Returns `404 Not Found` when the session ID does not exist in the folder.
+
+Request:
+
+```http
+GET /api/local/sessions/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef?folder=/home/user/demo-repo HTTP/1.1
+Authorization: Bearer <token>
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "tool": "Claude Code",
+  "harness": "Claude Code",
+  "store": "account",
+  "folder": "/home/user/demo-repo",
+  "title": "Fix demo-repo build",
+  "when": "2026-12-04T10:01:00Z",
+  "date": "2026-12-04",
+  "updated": "2026-12-04T10:01:00Z",
+  "command": "claude --resume sess-alpha",
+  "ended": false,
+  "ended_at": null,
+  "total_turns": 2,
+  "turns": [
+    { "speaker": "user", "text": "Fix demo-repo build", "timestamp": "2026-12-04T10:00:00Z" },
+    { "speaker": "assistant", "text": "Implemented the change safely.", "timestamp": "2026-12-04T10:01:00Z" }
+  ]
+}
+```
+
+### `POST /api/local/sessions/{id}/end`
+
+Records the session as ended in `<data_dir>/sessions-state.json` (optional `?folder=<path>` or JSON body `{ "folder": "<path>" }`). Returns `404 Not Found` if the session does not exist.
+
+Response (`200 OK`):
+
+```json
+{
+  "id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "ended": true,
+  "ended_at": "2026-12-04T12:05:00Z"
+}
+```
+
+### `POST /api/local/sessions/{id}/resume`
+
+Returns the safe resume command and arguments for the session (optional `?folder=<path>` or JSON body `{ "folder": "<path>" }`) and clears any persisted ended state without spawning a shell. Returns `404 Not Found` if the session does not exist.
+
+Response (`200 OK`):
+
+```json
+{
+  "id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "tool": "Claude Code",
+  "harness": "Claude Code",
+  "folder": "/home/user/demo-repo",
+  "title": "Fix demo-repo build",
+  "command": "claude --resume sess-alpha",
+  "args": ["--resume", "sess-alpha"],
+  "ended": false,
+  "ended_at": null,
+  "cleared_ended": true
+}
+```
+
+---
+
+## Projects
+
+A project is a folder that chats belong to; see [Projects](projects.md). Present when `features` contains `projects`. Errors are `{"error": "<plain sentence>", "code": "<code>"}`.
+
+Over HTTP (the web interface and the phone app) a project folder must be inside the home folder of the account `eva-d` runs as. The same project routes on the local socket (`<data_dir>/run/eva.sock`, used by `eva project`) accept any folder. On both, a project can never be the home folder itself, the top of a disk, or Eva's data folder (or a folder inside it or containing it).
+
+### `GET /api/local/projects`
+
+Lists projects and suggestions. Order: shown projects by latest chat first (never-used last, by name), then switched-off ones. `shown: false` means switched off. `chats` counts chats in the project; `last_chat_at` is the newest chat's last activity. `folder_exists` is checked on every call. Suggestions are folders Eva already knows that are not projects yet (at most 12); `why` is `factory` (a code factory uses it), `sessions` (it has coding sessions), or `agent` (an agent's own folder).
+
+```json
+{
+  "projects": [
+    {
+      "id": "p_81215b",
+      "name": "web-app",
+      "folder": "/home/dev/code/web-app",
+      "shown": true,
+      "folder_exists": true,
+      "chats": 4,
+      "last_chat_at": "2026-12-04T23:12:30Z",
+      "created_at": "2026-12-04T23:11:55Z"
+    },
+    {
+      "id": "p_672302",
+      "name": "API server",
+      "folder": "/home/dev/code/api-server",
+      "shown": false,
+      "folder_exists": true,
+      "chats": 1,
+      "last_chat_at": "2026-12-04T23:12:28Z",
+      "created_at": "2026-12-04T23:11:55Z"
+    }
+  ],
+  "suggestions": [
+    { "folder": "/home/dev/code/notes-app", "name": "notes-app", "why": "agent" }
+  ]
+}
+```
+
+### `POST /api/local/projects`
+
+Body: `{"folder": "/home/dev/code/web-app", "name": "optional"}`. `~` and paths relative to the home folder are accepted; links are resolved first. The name defaults to the folder's own name (at most 80 characters).
+
+- `201 Created`: `{"project": { …project… }}`
+- `409 Conflict` when the folder is already a project: `{"error": "This folder is already the project \"web-app\".", "code": "already_added", "project": { …existing project… }}`
+- `400 Bad Request` with `code`:
+  - `outside_home` — outside the home folder over HTTP: `"From here Eva can only use folders inside your home folder. To add a folder somewhere else, run this on the computer Eva runs on: eva project add <folder>"`
+  - `folder_missing` — no such folder (or an empty `folder`)
+  - `not_a_folder` — a file
+  - `hidden_folder` — a name starting with a dot, over HTTP
+  - `folder_not_allowed` — the home folder itself, the top of a disk, or Eva's data folder
+  - `bad_request` — the body is not a JSON object
+
+### `PATCH /api/local/projects/{id}`
+
+Body: `{"name": "…"}` and/or `{"shown": false}` (switch off) or `{"shown": true}` (switch on). Returns `200 OK` with `{"project": { … }}`. Errors: `404` `no_such_project`, `400` `empty_name`, `400` `bad_request`.
+
+### `DELETE /api/local/projects/{id}`
+
+Forgets the project. The folder is never touched; its chats are kept and lose their project.
+
+```json
+{ "removed": true, "chats_kept": 1 }
+```
+
+`404` `no_such_project` when it does not exist.
+
+### `GET /api/local/folders?path=<folder>`
+
+The folder picker. Lists the folders (never files) directly inside `path`, which defaults to the home folder. HTTP only, and always limited to the home folder: `..`, links that lead outside it, and hidden folders are refused with the same `400` codes as above. Folders are sorted by name, hidden folders are left out, and at most 500 are returned (`truncated: true` when there were more). `parent` is `null` at the home folder. `is_repo` marks a folder holding a Git repository; `is_project` marks one that is already a project.
+
+```json
+{
+  "path": "/home/dev/code",
+  "parent": "/home/dev",
+  "truncated": false,
+  "folders": [
+    { "name": "api-server", "path": "/home/dev/code/api-server", "is_repo": true, "is_project": true },
+    { "name": "notes-app", "path": "/home/dev/code/notes-app", "is_repo": false, "is_project": false },
+    { "name": "web-app", "path": "/home/dev/code/web-app", "is_repo": true, "is_project": true }
+  ]
+}
+```
+
+### Chats and projects
+
+- `GET /api/dots/{id}/threads?limit=<n>` — every chat has `project_id` (a project id or `null`). Newest first. `limit` defaults to 200 and is capped at 1000; `has_more: true` means older chats were left out.
+- `POST /api/dots/{id}/threads` — optional `"project_id"` starts the chat in a project; `404` `no_such_project` when it does not exist.
+- `PATCH /api/dots/{id}/threads/{thread_id}` — body `{"title": "…"}` and/or `{"project_id": "p_…"}` (`null` or `""` for no project). Renaming does not change the chat's place in the list. Moving a chat resets the chat engine's saved working state for it so the next answer starts in the new folder; messages are kept. Errors: `404` `no_such_thread`, `404` `no_such_project`, `400` `empty_title`, `400` `bad_request`.
+
+```json
+{
+  "id": "fbd95d0a-d2aa-454e-8ff6-f87ee6291482",
+  "dot_id": "eva",
+  "title": "Shopping list for the week",
+  "project_id": "p_81215b",
+  "created_at": "2026-12-04T23:12:30Z",
+  "updated_at": "2026-12-04T23:12:30Z",
+  "thread": { "…": "the same fields again" }
+}
+```
+
+---
+
+## Phone pairing
+
+Connects the iPhone app with a one-time code instead of typing the sign-in token; see [Connect the iPhone app](phone.md). Present when `features` contains `phone_pairing`. The `/api/local/phone/*` routes need the sign-in token (and Cloudflare Access when configured); `POST /api/pair/claim` needs no token. Errors are `{"error": "<plain sentence>"}`.
+
+At most one code waits at a time, kept in memory only (a restart of `eva-d` drops it). A code is 128 random bits from the operating system, written as 32 lowercase hex characters. It works once and for 10 minutes.
+
+### The pairing link
+
+The code the phone scans is this link:
+
+```text
+eva://pair?v=1&name=<server name>&u=<base URL>[&u=<base URL>…]&code=<one-time code>
+```
+
+- `name` and every `u` are percent-encoded. There are at most 8 `u`.
+- A base URL is `http(s)://host[:port]` with no trailing slash, path or query, for example `http://192.168.1.20:4310` or `https://eva.example.com`.
+- Order: same-network addresses first, then VPN addresses (`100.64.0.0/10` or `*.ts.net`), then public `https://` addresses. The phone tries them in this order.
+
+### `POST /api/local/phone/pair`
+
+Makes a new code (replacing one that is still waiting) and works out the addresses a phone can use:
+
+- from the address Eva listens on (`[server].bind`): when it is loopback only, no network address is offered; when it is one network address, that address is offered (`http://<ip>:<port>`); when it is `0.0.0.0` or `::`, the computer's home-network address is offered, plus its VPN address when it has one in `100.64.0.0/10`;
+- the addresses saved in `<data_dir>/phone-addresses.json` (`{"urls": [...]}`);
+- the `urls` in the body, which are checked and then saved to that file for next time.
+
+Body (optional): `{"urls": ["https://eva.example.com"], "name": "studio"}`. `name` defaults to the computer's host name (at most 40 characters), else `Eva`. An address must be `http` or `https` with a host and no user name, password, query or fragment; a trailing slash is removed. Plain `http://` is accepted only for private, loopback and VPN (`100.64.0.0/10`) addresses, `.local` and `.ts.net` names and bare host names; anything else must be `https://`.
+
+Response (`200 OK`):
+
+```json
+{
+  "code": "<32 hex characters>",
+  "link": "eva://pair?v=1&name=studio&u=http%3A%2F%2F192.168.1.20%3A4310&u=https%3A%2F%2Feva.example.com&code=<code>",
+  "urls": ["http://192.168.1.20:4310", "https://eva.example.com"],
+  "addresses": [
+    { "url": "http://192.168.1.20:4310", "kind": "same_network" },
+    { "url": "https://eva.example.com", "kind": "internet" }
+  ],
+  "name": "studio",
+  "expires_at": "2026-12-05T12:10:00Z",
+  "ttl_seconds": 600,
+  "qr_svg": "<svg …>…</svg>",
+  "listening": { "bind": "0.0.0.0:4310", "loopback_only": false },
+  "notes": []
+}
+```
+
+- `addresses` is `urls` with a `kind` each: `same_network`, `vpn` or `internet`.
+- `qr_svg` is the link drawn as a QR code: dark squares on white, with the margin included.
+- `notes` are plain sentences for the person at the computer, for example that Eva only listens on this computer and how to change that.
+- When there is not a single usable address the answer is still `200 OK`, with `urls: []`, `addresses: []`, and `code`, `link`, `qr_svg`, `expires_at` and `ttl_seconds` all `null`; `notes` then explain the three ways to make the computer reachable (same Wi-Fi with `eva serve lan --apply` and a restart, a VPN such as Tailscale, or a public `https://` address through a tunnel or reverse proxy followed by `eva phone --url https://…`).
+- `409 Conflict` when no sign-in token is set (the message says to run `eva setup`). Over the network every protected route already answers `401` then, so this answer comes from the local socket (`<data_dir>/run/eva.sock`), which serves the four `/api/local/phone/*` routes for `eva phone` on the computer itself. The claim route is not on the local socket.
+- `400 Bad Request` when an address in `urls` cannot be used, with a plain message saying why.
+
+### `GET /api/local/phone/pair`
+
+Whether a code is waiting, the last phone that connected, and the saved addresses. Never returns the code.
+
+```json
+{
+  "waiting": true,
+  "expires_at": "2026-12-05T12:10:00Z",
+  "last_claim": { "device_name": "iPhone", "at": "2026-12-05T12:01:12Z" },
+  "saved_urls": ["https://eva.example.com"]
+}
+```
+
+`expires_at` and `last_claim` are `null` when there is nothing to show.
+
+### `DELETE /api/local/phone/pair`
+
+Cancels the waiting code.
+
+```json
+{ "cancelled": true }
+```
+
+`cancelled` is `false` when no code was waiting.
+
+### `DELETE /api/local/phone/addresses`
+
+Body: `{"url": "https://eva.example.com"}`. Forgets a saved address.
+
+```json
+{ "removed": true, "saved_urls": [] }
+```
+
+### `POST /api/pair/claim`
+
+The phone hands over the code and gets the sign-in token. **No token is needed** for this route.
+
+Request:
+
+```json
+{ "code": "<32 hex characters>", "device_name": "iPhone" }
+```
+
+`device_name` is trimmed, control characters are removed, it is cut to 64 characters, and it defaults to `iPhone`. The body may be at most about 2 KB.
+
+Response (`200 OK`):
+
+```json
+{ "token": "<the sign-in token>", "server_name": "studio", "version": "0.11.0" }
+```
+
+This is the only answer from Eva that contains the sign-in token. The code is used up; Eva remembers the device name and time (shown by `GET /api/local/phone/pair`) and writes `phone_paired` with the device name to its audit trail, never the token or the code.
+
+Errors:
+
+- `403 Forbidden` — wrong code.
+- `410 Gone` — no code is waiting, it expired, or it was already used. Five wrong codes against one waiting code cancel it, so the next try also gets `410`.
+- `429 Too Many Requests` with `Retry-After` — 10 failed tries within 10 minutes from one address.
+- `400 Bad Request` — the body is not the JSON above, or is larger than about 2 KB.
+
+Wrong codes (`403`) and claims with no live code (`410`) count as failed tries; `400` does not. A successful claim clears the count for that address.
+
+---
+
+## Custom MCP servers
+
+Manage user-defined Model Context Protocol (MCP) servers saved in `<data_dir>/custom-mcp-servers.json`. New servers default to `"enabled": false` and cannot be executed for validation until the caller explicitly passes `"command_approved": true`.
+
+### `GET /api/local/mcp-servers`
+
+List all saved custom MCP servers.
+
+Request:
+
+```http
+GET /api/local/mcp-servers HTTP/1.1
+Authorization: Bearer <token>
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "servers": [
+    {
+      "id": "demo-server",
+      "name": "Demo MCP Server",
+      "transport": {
+        "kind": "stdio",
+        "command": "/home/user/demo-repo/bin/demo-mcp",
+        "args": ["--stdio"],
+        "env_keys": []
+      },
+      "enabled": false,
+      "approved_command": false,
+      "created_at": "2026-12-04T12:00:00Z",
+      "notes": "Local helper tools"
+    }
+  ]
+}
+```
+
+### `POST /api/local/mcp-servers`
+
+Add a new custom MCP server. Always saves with `"enabled": false` and `"approved_command": false`. Returns `201 Created` on success, or `400 Bad Request` on invalid input or duplicate `id`.
+
+Request:
+
+```http
+POST /api/local/mcp-servers HTTP/1.1
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{
+  "id": "demo-server",
+  "name": "Demo MCP Server",
+  "transport": {
+    "kind": "http",
+    "url": "https://example.com/mcp"
+  },
+  "notes": "Example endpoint"
+}
+```
+
+Response (`201 Created`): returns the saved server object.
+
+### `PUT /api/local/mcp-servers/{id}/enabled`
+
+Enable or disable a saved custom MCP server. Returns `200 OK` with the updated server object, or `404 Not Found` if unknown.
+
+Request:
+
+```http
+PUT /api/local/mcp-servers/demo-server/enabled HTTP/1.1
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{
+  "enabled": true
+}
+```
+
+### `POST /api/local/mcp-servers/{id}/validate`
+
+Validate a saved custom MCP server in an isolated sandbox (minimal environment, temporary working directory, bounded timeout). Refuses with `400 Bad Request` and `"code": "approval_required"` unless `"command_approved": true`. Returns `404 Not Found` if unknown, `502 Bad Gateway` if the MCP handshake or `tools/list` fails, or `200 OK` with a `ValidationReport`.
+
+Request:
+
+```http
+POST /api/local/mcp-servers/demo-server/validate HTTP/1.1
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{
+  "command_approved": true,
+  "timeout_ms": 5000
+}
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "ok": true,
+  "server_name": "demo-server",
+  "tools": [],
+  "elapsed_ms": 42,
+  "warnings": []
+}
+```
+
+### `DELETE /api/local/mcp-servers/{id}`
+
+Remove a saved custom MCP server. Returns `200 OK` with `{ "removed": { ... } }`, or `404 Not Found` if unknown.
+
+Request:
+
+```http
+DELETE /api/local/mcp-servers/demo-server HTTP/1.1
+Authorization: Bearer <token>
+```
+
+---
+
+## Built-in Makers
+
+Stage 7 built-in Guarded Makers let a person scaffold a local skill or a minimal stdio MCP server with strict validation before anything is offered. Nothing is switched on automatically (`enabled: false`).
+
+### `GET /api/local/makers`
+
+Return metadata for the built-in makers (`skill` and `mcp`), their `guarded` autonomy level, and their validation rules.
+
+Request:
+
+```http
+GET /api/local/makers HTTP/1.1
+Authorization: Bearer <token>
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "makers": [
+    {
+      "id": "skill",
+      "kind": "skill_maker",
+      "name": "Skill Maker",
+      "level": "guarded",
+      "description": "Builds a staged skill folder with SKILL.md, validates frontmatter and scans for leaked secrets, and leaves it disabled until approved.",
+      "validation_rules": [
+        "Name must be a lowercase slug (ASCII letters, digits, hyphens; no '..' or path separators).",
+        "SKILL.md must have valid YAML frontmatter with name and a description of at least 10 characters.",
+        "Instructions must be non-empty and must not contain leaked secrets or tokens.",
+        "Failed validations delete the staged folder immediately; valid skills start disabled (enabled: false)."
+      ],
+      "auto_enable": false
+    },
+    {
+      "id": "mcp",
+      "kind": "mcp_maker",
+      "name": "MCP Maker",
+      "level": "guarded",
+      "description": "Scaffolds a minimal local stdio MCP server with zero network calls and registers it disabled until explicitly approved.",
+      "validation_rules": [
+        "Server id must be a lowercase slug (ASCII letters, digits, hyphens; no '..' or path separators).",
+        "Tool name must be a lowercase identifier (ASCII letters, digits, hyphens, underscores).",
+        "Generated script is never executed during scaffolding; sandbox validation requires explicit command_approved: true.",
+        "Registered servers always start disabled (enabled: false)."
+      ],
+      "auto_enable": false
+    }
+  ]
+}
+```
+
+### `POST /api/local/makers/skill`
+
+Scaffold and immediately validate a skill under `<data_dir>/skills-staged/<name>/SKILL.md`. If validation fails (bad slug, short description, empty instructions, or a detected secret), the staged folder is deleted and `400 Bad Request` (`"code": "invalid_skill"`) is returned. Valid skills return `201 Created` with `enabled: false` and the validation report.
+
+Request:
+
+```http
+POST /api/local/makers/skill HTTP/1.1
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{
+  "name": "release-notes",
+  "description": "Summarizes merged pull requests into plain release notes.",
+  "instructions": "Group commit titles into Fixes and Changes."
+}
+```
+
+Response (`201 Created`):
+
+```json
+{
+  "name": "release-notes",
+  "dir": "/home/user/.eva/skills-staged/release-notes",
+  "enabled": false,
+  "validation": {
+    "valid": true,
+    "name": "release-notes",
+    "description": "Summarizes merged pull requests into plain release notes.",
+    "file_count": 1,
+    "errors": [],
+    "warnings": []
+  }
+}
+```
+
+### `POST /api/local/makers/mcp`
+
+Scaffold a minimal, zero-network local stdio MCP server under `<data_dir>/mcp-staged/<id>/server.py` and register it in `custom-mcp-servers.json` with `enabled: false`. When `validate` is `true`, sandboxed validation runs in a scrubbed environment and requires `command_approved: true` (otherwise returns `400 Bad Request` with `"code": "approval_required"` and removes the staged folder).
+
+Request:
+
+```http
+POST /api/local/makers/mcp HTTP/1.1
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{
+  "id": "demo-echo",
+  "name": "Demo Echo MCP",
+  "tool_name": "echo_text",
+  "tool_description": "Echoes the provided input string back to the caller.",
+  "validate": true,
+  "command_approved": true
+}
+```
+
+Response (`201 Created`): returns `{ "server": { "enabled": false, ... }, "scaffold": { "enabled": false, ... }, "validation": { "ok": true, ... } }`.
+
+---
+
+## Model order
+
+The order of the models Eva uses for chat, and which of them are switched on, while she runs. The file (`[[lanes]]` in `<EVA_HOME>/eva.toml`, or the older `[models]` tiers) is the base; the owner's choice is stored by the daemon (setting `models.order`) and laid over it. A change counts from the next chat turn, routine and note summary, without a restart; a turn that is already running keeps the models it started with. `GET /api/overview` (`models`) and `GET /api/local/lanes` follow the new order, and a model the owner switched off shows `enabled: false` there.
+
+The same three routes also exist on the local socket (no token), so the command line works on the computer itself. Each change writes one audit line `model_order_changed`. Feature flag: `model_order`.
+
+Not covered: the fixed preset order of the live lookup helper (`omp_subagent.rs`).
+
+### `GET /api/models/order`
+
+Answers at once (it does not ask the models anything).
+
+```http
+GET /api/models/order HTTP/1.1
+Authorization: Bearer <token>
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "source": "owner",
+  "changed_at": "2026-12-06T09:12:00Z",
+  "changed_by": "app",
+  "answers_first": "backup",
+  "lanes": [
+    {
+      "id": "backup",
+      "label": "Backup model",
+      "kind": "openai",
+      "kind_label": "OpenAI-compatible server",
+      "model": "demo-4b",
+      "fast_model": null,
+      "host": "127.0.0.1:8082",
+      "on": true,
+      "off_by": null,
+      "ready": true,
+      "not_ready_reason": null,
+      "read_only": false,
+      "purposes": ["reasoning"]
+    },
+    {
+      "id": "local-gpu",
+      "label": "Local model",
+      "kind": "openai",
+      "kind_label": "OpenAI-compatible server",
+      "model": "demo-9b",
+      "fast_model": null,
+      "host": "127.0.0.1:8081",
+      "on": true,
+      "off_by": null,
+      "ready": true,
+      "not_ready_reason": null,
+      "read_only": false,
+      "purposes": ["reasoning", "fast_tool", "compaction"]
+    }
+  ],
+  "config_order": ["local-gpu", "backup"],
+  "notes": []
+}
+```
+
+- `source`: `"owner"` when a stored choice exists, else `"config"` (then `changed_at` and `changed_by` are `null`).
+- `changed_by`: `"app"` when the change came with the sign-in token (web interface, iPhone app), `"computer"` when it came over the local socket (command line).
+- `answers_first`: the first model that is switched on and ready; `null` when none is.
+- `lanes`: in the order Eva tries them now. `kind` is `"vertex"`, `"openai"` or `"cli"`; `host` is set for `"openai"` models only. `on` is `false` when the model is switched off, and `off_by` says by whom (`"owner"` or `"config"`). `ready` is `false` when the model's key could not be found at start. An empty `purposes` list in the file is shown as all three.
+- `config_order`: the order in the file.
+- `notes`: plain sentences worth showing; may be empty.
+
+### `PUT /api/models/order`
+
+A JSON object with at least one of these keys:
+
+- `"order": ["id", ...]`: these models come first, in this order; the others keep the file's order after them. Replaces the stored order.
+- `"off": ["id", ...]`: the complete set of models the owner switched off. Replaces the stored set; `[]` switches them all back on. A model that is off in the file stays off whatever is sent.
+- `"first": "id"`: use this model now: it moves to the front and is taken out of the owner's off set. Applied after `order` and `off` when sent together.
+
+```http
+PUT /api/models/order HTTP/1.1
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{ "first": "backup" }
+```
+
+Response (`200 OK`): the same body as `GET`, after the change.
+
+Refusals (nothing is changed; `error` is a full sentence to show as is):
+
+| Status | `code` | When |
+|---|---|---|
+| `400` | `bad_request` | Not JSON, no known key, or wrong types. |
+| `422` | `unknown_lane` | An id that is not in the file (`lane` names it). |
+| `422` | `duplicate_lane` | An id given twice (`lane` names it). |
+| `422` | `nothing_left_on` | The change would leave no model switched on. |
+| `409` | `off_in_file` | `first` names a model that is off in the file (`lane` names it); the sentence says to switch it on with `eva lanes on <id>` and restart Eva. |
+| `500` | `storage_error` | The choice could not be saved. |
+
+```json
+{ "error": "Spare model is switched off in Eva's settings file. Switch it on with `eva lanes on spare` and restart Eva, then try again.", "code": "off_in_file", "lane": "spare" }
+```
+
+A stored id that is no longer in the file is ignored, and dropped at the next change.
+
+### `DELETE /api/models/order`
+
+Forgets the owner's choice. Response (`200 OK`): the `GET` body, with `source` `"config"`.
+
+---
+
+## Run route
+
+Who does the work when Eva starts a Workbench run: `default` (Eva picks the agent for each run) or `agy-only` (every run uses the Antigravity command line with the owner's Gemini subscription; nothing falls back to another provider). Under `default`, Eva's first pick is the agent she uses when nothing else names one. See [Who does the work](who-does-the-work.md).
+
+Both routes also exist on the local socket (no token). Feature flags: `run_route`, and `run_route_first_pick` for the first pick.
+
+### `GET /api/workbench/route`
+
+Response (`200 OK`, shortened):
+
+```json
+{
+  "policy": "default",
+  "policy_label": "Eva chooses",
+  "source": "config",
+  "changed_at": null,
+  "detail": "Eva picks the agent for each task from the ones installed on your server.",
+  "default_profile": "claude-cli",
+  "default_profile_source": "owner",
+  "can_set_default_profile": true,
+  "agy": { "installed": false, "version": null, "enforced_by_wb": false },
+  "profiles": [
+    { "id": "claude-cli", "label": "Claude subscription", "installed": true, "allowed": true },
+    { "id": "agy-cli", "label": "Antigravity (Gemini subscription)", "installed": false, "allowed": true }
+  ],
+  "workflows": [
+    { "id": "explain-loop", "label": "Plan first, then build", "detail": "..." }
+  ]
+}
+```
+
+- `default_profile`: Eva's first pick now. `default_profile_source` is `"owner"` when the owner chose it (stored as the setting `workbench.default_profile`), else `"config"` (`[workbench] default_profile` in the file, or `omp-gemini` when the file names none).
+
+### `PUT /api/workbench/route`
+
+A JSON object with `policy` and/or `default_profile`:
+
+```http
+PUT /api/workbench/route HTTP/1.1
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{ "default_profile": "claude-cli" }
+```
+
+- `"policy"`: `"default"` or `"agy-only"`.
+- `"default_profile"`: one of the profile ids, or `null` / `""` to go back to the file's value. Under `agy-only` it is kept but not used.
+
+Response (`200 OK`): the `GET` body after the change. Everything is checked before anything is stored.
+
+| Status | `code` | When |
+|---|---|---|
+| `422` | `invalid_policy` | Not JSON, neither key sent, or a policy that is not `default` or `agy-only`. |
+| `422` | `unknown_profile` | `default_profile` is not one of the known profiles. |
+| `409` | `agy_missing` | `agy-only` while Antigravity (`agy`) is not installed on the server. |
+| `409` | `profile_missing` | `default_profile` is known, but its program is not installed on the server. |
+| `500` | `storage_error` | The choice could not be saved. |
+
+Each change writes an audit line: `workbench_route_changed from=… to=…` for the policy, `workbench_first_pick_changed from=… to=…` for the first pick.

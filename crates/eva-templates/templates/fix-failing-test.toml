@@ -1,0 +1,24 @@
+id = "fix-failing-test"
+title = "Fix a failing test"
+description = "Find the root cause of a failing test, fix it cleanly, and prove the suite passes."
+kind = "factory"
+level = "build"
+action = "factory"
+
+
+words = """
+Reproduce and fix the failing test `{test_name}` (notes: {symptom}). Fix the root cause rather than weakening the assertion, add a regression check if helpful, and run the project checks to prove everything passes.
+"""
+
+[needs]
+code_folder = true
+factory = true
+
+[[blanks]]
+name = "test_name"
+question = "Which test is failing?"
+
+[[blanks]]
+name = "symptom"
+question = "What error or unexpected behaviour are you seeing?"
+default = "fails on the current branch"

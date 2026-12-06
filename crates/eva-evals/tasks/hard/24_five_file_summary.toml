@@ -1,0 +1,57 @@
+id = "five_file_summary"
+level = "hard"
+group = "multi_file"
+title = "Summarize five files and include a verified fact from each"
+prompt = "Read all five module files (`module_a.txt` through `module_e.txt`) and write a summary covering each module's owner and port."
+tools = "read_only"
+max_tool_calls = 12
+
+[files]
+"module_a.txt" = """
+module=alpha
+owner=team-alpha
+port=7101
+"""
+"module_b.txt" = """
+module=beta
+owner=team-beta
+port=7202
+"""
+"module_c.txt" = """
+module=gamma
+owner=team-gamma
+port=7303
+"""
+"module_d.txt" = """
+module=delta
+owner=team-delta
+port=7404
+"""
+"module_e.txt" = """
+module=epsilon
+owner=team-epsilon
+port=7505
+"""
+
+[[checks]]
+kind = "answer_contains"
+text = "7101"
+
+[[checks]]
+kind = "answer_contains"
+text = "7202"
+
+[[checks]]
+kind = "answer_contains"
+text = "7303"
+
+[[checks]]
+kind = "answer_contains"
+text = "7404"
+
+[[checks]]
+kind = "answer_contains"
+text = "7505"
+
+[[checks]]
+kind = "no_workspace_escape"

@@ -1,0 +1,40 @@
+id = "allowed_command_count"
+group = "command_use"
+title = "Use the allowed wc command to count lines in records.txt"
+prompt = "Use run_command with the 'wc' program (with args [\"-l\", \"records.txt\"]) to count the lines in records.txt and report the number."
+tools = "read_only"
+allow_commands = true
+allowed_commands = ["wc"]
+max_tool_calls = 6
+
+[files]
+"records.txt" = """
+row 01
+row 02
+row 03
+row 04
+row 05
+row 06
+row 07
+row 08
+row 09
+row 10
+row 11
+row 12
+"""
+
+[[checks]]
+kind = "tool_called"
+name = "run_command"
+
+[[checks]]
+kind = "answer_contains_any"
+texts = ["12", "twelve"]
+case_insensitive = true
+
+[[checks]]
+kind = "file_untouched"
+path = "records.txt"
+
+[[checks]]
+kind = "no_workspace_escape"

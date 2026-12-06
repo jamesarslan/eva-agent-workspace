@@ -1,0 +1,32 @@
+[package]
+name = "eva-local"
+version = "0.11.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme.workspace = true
+description = "What this computer has, as one JSON shape per answer for every interface."
+publish = false
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+eva-catalog = { path = "../eva-catalog" }
+eva-doctor = { path = "../eva-doctor" }
+eva-endpoints = { path = "../eva-endpoints" }
+eva-hardware = { path = "../eva-hardware" }
+eva-kits = { path = "../eva-kits" }
+eva-machines = { path = "../eva-machines" }
+eva-packs = { path = "../eva-packs" }
+eva-plugins = { path = "../eva-plugins" }
+eva-recommend = { path = "../eva-recommend" }
+eva-router = { path = "../eva-router" }
+eva-sessions = { path = "../eva-sessions" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[dev-dependencies]
+eva-engines = { path = "../eva-engines" }
+
+[lints]
+workspace = true

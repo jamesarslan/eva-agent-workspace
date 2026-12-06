@@ -1,0 +1,6827 @@
+//! Loopback HTTP preview server with canned daemon responses for development and tests.
+
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use crate::{asset, CSP};
+
+const FIXTURE_JSON: &str = include_str!("../testdata/runs.json");
+
+struct FixtureData {
+    wb_version: String,
+    as_of: String,
+    runs: Vec<Value>,
+}
+
+impl FixtureData {
+    fn load() -> Self {
+        let parsed: Value =
+            serde_json::from_str(FIXTURE_JSON).expect("embedded runs fixture must be valid JSON");
+        let wb_version = parsed["wb_version"]
+            .as_str()
+            .unwrap_or("1.10.0")
+            .to_string();
+        let as_of = parsed["as_of"]
+            .as_str()
+            .unwrap_or("2026-12-03T16:40:00Z")
+            .to_string();
+        let mut runs = parsed["runs"].as_array().cloned().unwrap_or_default();
+        runs.push(json!({
+            "id": "run-20261203-153000-r9a0",
+            "title": "Benchmark inference batch size on remote worker",
+            "kind": "run",
+            "workflow": "sdlc",
+            "repo": "demo-worker",
+            "profile": "default-profile",
+            "harness": "agent",
+            "autonomy": "guarded",
+            "machine": "gpu-box",
+            "status": "done",
+            "state": "done",
+            "state_label": "Finished",
+            "verification": {
+                "state": "passed",
+                "label": "Verified",
+                "detail": "All remote checks passed on gpu-box."
+            },
+            "stage": {
+                "id": "verify",
+                "title": "Verify",
+                "index": 6,
+                "count": 6
+            },
+            "progress_pct": 100,
+            "started_at": "2026-12-03T15:10:00Z",
+            "updated_at": "2026-12-03T15:30:00Z",
+            "finished_at": "2026-12-03T15:30:00Z",
+            "elapsed_s": 1200,
+            "cost_usd": 0.08,
+            "tokens": {
+                "prompt": 2400,
+                "completion": 1600
+            },
+            "live": null,
+            "needs": null,
+            "task": {
+                "text": "Benchmark inference batch size on gpu-box and record throughput.",
+                "chars": 64,
+                "truncated": false
+            },
+            "timeline": [
+                {
+                    "id": "verify",
+                    "title": "Verify",
+                    "state": "done",
+                    "started_at": "2026-12-03T15:25:00Z",
+                    "finished_at": "2026-12-03T15:30:00Z",
+                    "seconds": 300,
+                    "model": null,
+                    "cost_usd": null,
+                    "detail": "Remote cargo test --workspace passed."
+                }
+            ],
+            "result": {
+                "summary": "Batch size 8 improved throughput by 22% with zero test regressions."
+            }
+        }));
+        Self {
+            wb_version,
+            as_of,
+            runs,
+        }
+    }
+}
+
+struct PreviewPackJob {
+    job_id: String,
+    pack_id: String,
+    pack_name: String,
+    state: String,
+    cancel_requested: bool,
+    download_own_model: bool,
+    polls: u32,
+    overall_total_bytes: u64,
+}
+
+struct PreviewState {
+    next_msg_id: i64,
+    next_thread_id: u64,
+    next_pack_job_id: u64,
+    next_routine_id: u64,
+    next_routine_run_id: u64,
+    threads: Vec<Value>,
+    messages: Vec<Value>,
+    approvals: Vec<Value>,
+    machines: Vec<Value>,
+    pack_states: std::collections::HashMap<String, Value>,
+    active_pack_job: Option<PreviewPackJob>,
+    plugin_tools_allowed: std::collections::HashMap<String, Vec<String>>,
+    routines: Vec<Value>,
+    routine_runs: std::collections::HashMap<String, Vec<Value>>,
+    factories: Vec<Value>,
+    pending_factory_confirms: std::collections::HashMap<String, Value>,
+    next_factory_confirm_id: u64,
+    local_checks: u64,
+    route_policy: String,
+    route_source: String,
+    route_changed_at: Option<String>,
+    /// The owner's first pick for runs under `default` (`None`: the file's value).
+    route_first_pick: Option<String>,
+    /// Whether the Antigravity command line is installed (switched off to show `agy_missing`).
+    route_agy_installed: bool,
+    models: PreviewModelOrder,
+    ended_sessions: std::collections::HashMap<String, String>,
+    custom_mcp_servers: Vec<Value>,
+    work_level: String,
+    work_level_set_at: Option<String>,
+    work_level_set_from: Option<String>,
+    work_level_history: Vec<Value>,
+    next_work_level_change: u64,
+    phone: PreviewPhone,
+}
+
+/// Phone pairing as the preview plays it: one waiting code at most, and the last phone that connected.
+struct PreviewPhone {
+    /// Whether `/api/health` lists `phone_pairing` (switched off to show an older Eva).
+    feature: bool,
+    /// Whether a phone could reach this computer; when not, a start answers with notes and no code.
+    reachable: bool,
+    /// Unix seconds when the waiting code runs out.
+    waiting_until: Option<u64>,
+    last_claim: Option<Value>,
+}
+
+/// The model order as the preview plays it (`/api/models/order`): the file order is the scenario's
+/// sample models; the owner's choice is laid over it here, as the daemon does.
+struct PreviewModelOrder {
+    /// Whether `/api/health` lists `model_order` (switched off to show an older Eva).
+    feature: bool,
+    /// Whether `/api/health` lists `run_route_first_pick` (switched off to show an older Eva).
+    first_pick_feature: bool,
+    /// Whether the owner stored a choice (`source` is `owner`).
+    stored: bool,
+    order: Vec<String>,
+    off: Vec<String>,
+    changed_at: Option<String>,
+    /// Models whose key could not be found at start, with the reason (preview toggle).
+    not_ready: Vec<(String, String)>,
+    /// Makes every change fail with `storage_error` (preview toggle).
+    fail_storage: bool,
+}
+
+impl PreviewModelOrder {
+    fn initial() -> Self {
+        Self {
+            feature: true,
+            first_pick_feature: true,
+            stored: false,
+            order: Vec::new(),
+            off: Vec::new(),
+            changed_at: None,
+            not_ready: Vec::new(),
+            fail_storage: false,
+        }
+    }
+}
+
+impl PreviewState {
+    fn initial(scenario: PreviewScenario) -> Self {
+        let mut pack_states = std::collections::HashMap::new();
+        match scenario {
+            PreviewScenario::NothingSetUp | PreviewScenario::ModelFoundNoLane => {
+                pack_states.insert("coding-helper".into(), json!({ "state": "not_set_up" }));
+                pack_states.insert("writing-research".into(), json!({ "state": "not_set_up" }));
+                pack_states.insert("cloud-assistant".into(), json!({ "state": "not_set_up" }));
+                pack_states.insert("heavy-vision".into(), json!({ "state": "not_set_up" }));
+                pack_states.insert("daily-helper".into(), json!({ "state": "not_set_up" }));
+            }
+            PreviewScenario::Default | PreviewScenario::AllDone => {
+                pack_states.insert("coding-helper".into(), json!({ "state": "not_set_up" }));
+                pack_states.insert(
+                    "writing-research".into(),
+                    json!({
+                        "state": "partly_set_up",
+                        "missing": ["Local model file is still missing."]
+                    }),
+                );
+                pack_states.insert("cloud-assistant".into(), json!({ "state": "ready" }));
+                pack_states.insert("heavy-vision".into(), json!({ "state": "not_set_up" }));
+                pack_states.insert("daily-helper".into(), json!({ "state": "not_set_up" }));
+            }
+        }
+        let mut plugin_tools_allowed = std::collections::HashMap::new();
+        plugin_tools_allowed.insert("github".into(), vec!["read_pr".into()]);
+
+        let morning_last_run = json!({
+            "id": "run-rt-101",
+            "routine_id": "rt-morning",
+            "scheduled_for": "2026-12-03T07:30:00Z",
+            "started_at": "2026-12-03T07:30:02Z",
+            "finished_at": "2026-12-03T07:30:18Z",
+            "outcome": "done",
+            "summary": "Two runs finished cleanly overnight in demo-repo and one item is waiting for your approval.",
+            "thread_id": "th-morning",
+            "tools_used": [
+                {
+                    "name": "read_page",
+                    "summary": "Read overnight runs summary page",
+                    "failed": false,
+                    "duration_ms": 210
+                },
+                {
+                    "name": "list_dir",
+                    "summary": "Listed files in /home/user/demo-repo",
+                    "failed": false,
+                    "duration_ms": 45
+                }
+            ],
+            "refused": []
+        });
+        let morning_older_run = json!({
+            "id": "run-rt-100",
+            "routine_id": "rt-morning",
+            "scheduled_for": "2026-12-02T07:30:00Z",
+            "started_at": "2026-12-02T07:30:01Z",
+            "finished_at": "2026-12-02T07:30:14Z",
+            "outcome": "done",
+            "summary": "Checked demo-repo status. No failed runs.",
+            "thread_id": "th-morning",
+            "tools_used": [
+                {
+                    "name": "list_dir",
+                    "summary": "Listed files in /home/user/demo-repo",
+                    "failed": false,
+                    "duration_ms": 38
+                }
+            ],
+            "refused": [
+                "Did not run a shell command because routines only read."
+            ]
+        });
+        let morning_missed_run = json!({
+            "id": "run-rt-099",
+            "routine_id": "rt-morning",
+            "scheduled_for": "2026-12-01T07:30:00Z",
+            "started_at": "2026-12-01T07:30:00Z",
+            "finished_at": "2026-12-01T07:30:00Z",
+            "outcome": "missed",
+            "summary": "Eva was not running at 07:30.",
+            "thread_id": "",
+            "tools_used": [],
+            "refused": []
+        });
+
+        let pr_last_run = json!({
+            "id": "run-rt-201",
+            "routine_id": "rt-pr-watch",
+            "scheduled_for": "2026-12-03T12:00:00Z",
+            "started_at": "2026-12-03T12:00:01Z",
+            "finished_at": "2026-12-03T12:00:09Z",
+            "outcome": "failed",
+            "summary": "Could not reach GitHub before the timeout.",
+            "thread_id": "th-scout-1",
+            "tools_used": [
+                {
+                    "name": "github:read_pr",
+                    "summary": "Checked open pull requests in demo-repo",
+                    "failed": true,
+                    "duration_ms": 8000
+                }
+            ],
+            "refused": []
+        });
+        let pr_skipped_run = json!({
+            "id": "run-rt-200",
+            "routine_id": "rt-pr-watch",
+            "scheduled_for": "2026-12-03T06:00:00Z",
+            "started_at": "2026-12-03T06:00:00Z",
+            "finished_at": "2026-12-03T06:00:00Z",
+            "outcome": "skipped",
+            "summary": "Skipped because the previous run was still going.",
+            "thread_id": "",
+            "tools_used": [],
+            "refused": []
+        });
+
+        let release_last_run = json!({
+            "id": "run-rt-301",
+            "routine_id": "rt-release-notes",
+            "started_at": "2026-12-02T16:00:00Z",
+            "finished_at": "2026-12-02T16:00:05Z",
+            "outcome": "stopped",
+            "summary": "Stopped before finishing.",
+            "thread_id": "th-main",
+            "tools_used": [],
+            "refused": []
+        });
+
+        let failure_watch_last_run = json!({
+            "id": "run-rt-401",
+            "routine_id": "rt-run-failure-watch",
+            "trigger": {
+                "kind": "run",
+                "run_id": "run-20261203-140000-b7c8",
+                "outcome": "failed"
+            },
+            "started_at": "2026-12-03T14:22:15Z",
+            "finished_at": "2026-12-03T14:22:28Z",
+            "outcome": "done",
+            "summary": "The safety check held back **Clean up unused database indexes**.\n\nTo inspect the failing check locally, run:\n\n```bash\nwb inspect run-20261203-140000-b7c8\n```\n\n- Found `migration_guard` flagged a staging index drop.\n- No files were changed.",
+            "thread_id": "th-morning",
+            "tools_used": [
+                {
+                    "name": "read_page",
+                    "summary": "Read failure report for run-20261203-140000-b7c8",
+                    "failed": false,
+                    "duration_ms": 140
+                }
+            ],
+            "refused": []
+        });
+
+        let daily_digest_last_run = json!({
+            "id": "run-rt-501",
+            "routine_id": "rt-daily-digest",
+            "trigger": { "kind": "schedule" },
+            "started_at": "2026-12-03T18:00:02Z",
+            "finished_at": "2026-12-03T18:00:14Z",
+            "outcome": "done",
+            "summary": "Daily digest for demo-repo: 2 merged changes, 1 waiting approval, and all local checks passed.",
+            "thread_id": "th-main",
+            "tools_used": [
+                {
+                    "name": "read_page",
+                    "summary": "Read daily activity in /home/user/demo-repo",
+                    "failed": false,
+                    "duration_ms": 180
+                }
+            ],
+            "refused": []
+        });
+
+        let routines = vec![
+            json!({
+                "id": "rt-morning",
+                "name": "Morning briefing",
+                "prompt": "Check overnight runs in demo-repo and list anything waiting for me.",
+                "agent": "eva",
+                "schedule": { "kind": "weekdays", "time": "07:30" },
+                "enabled": true,
+                "plugins": ["github"],
+                "created_at": "2026-11-28T09:00:00Z",
+                "updated_at": "2026-12-03T07:30:18Z",
+                "next_run_at": "2026-12-04T07:30:00Z",
+                "last_run": morning_last_run
+            }),
+            json!({
+                "id": "rt-daily-digest",
+                "name": "Daily workspace digest",
+                "prompt": "At the end of each day, summarize finished runs and open notes in demo-repo.",
+                "agent": "eva",
+                "schedule": { "kind": "daily", "time": "18:00" },
+                "enabled": true,
+                "plugins": [],
+                "created_at": "2026-11-29T18:00:00Z",
+                "updated_at": "2026-12-03T18:00:14Z",
+                "next_run_at": "2026-12-04T18:00:00Z",
+                "last_run": daily_digest_last_run
+            }),
+            json!({
+                "id": "rt-pr-watch",
+                "name": "Open pull request check",
+                "prompt": "Summarize open pull requests and recent build failures in demo-repo.",
+                "agent": "scout",
+                "schedule": { "kind": "every_hours", "hours": 6 },
+                "enabled": true,
+                "plugins": ["github"],
+                "created_at": "2026-11-30T10:00:00Z",
+                "updated_at": "2026-12-03T12:00:09Z",
+                "next_run_at": "2026-12-04T12:00:00Z",
+                "last_run": pr_last_run
+            }),
+            json!({
+                "id": "rt-run-failure-watch",
+                "name": "Failed run summary",
+                "prompt": "When a run fails, read its report and tell me what went wrong.",
+                "agent": "eva",
+                "schedule": { "kind": "after_run", "when": "failed" },
+                "enabled": true,
+                "plugins": [],
+                "created_at": "2026-12-01T11:00:00Z",
+                "updated_at": "2026-12-03T14:22:28Z",
+                "last_run": failure_watch_last_run
+            }),
+            json!({
+                "id": "rt-release-notes",
+                "name": "Weekly release notes draft",
+                "prompt": "Summarize merged changes in demo-repo for the weekly release notes.",
+                "agent": "eva",
+                "schedule": { "kind": "manual" },
+                "enabled": false,
+                "plugins": [],
+                "created_at": "2026-11-25T15:00:00Z",
+                "updated_at": "2026-12-02T16:00:05Z",
+                "last_run": release_last_run
+            }),
+        ];
+
+        let mut routine_runs = std::collections::HashMap::new();
+        routine_runs.insert(
+            "rt-morning".into(),
+            vec![morning_last_run, morning_older_run, morning_missed_run],
+        );
+        routine_runs.insert("rt-daily-digest".into(), vec![daily_digest_last_run]);
+        routine_runs.insert(
+            "rt-pr-watch".into(),
+            vec![pr_last_run, pr_skipped_run],
+        );
+        routine_runs.insert(
+            "rt-run-failure-watch".into(),
+            vec![failure_watch_last_run],
+        );
+        routine_runs.insert("rt-release-notes".into(), vec![release_last_run]);
+
+        Self {
+            next_msg_id: 10,
+            next_thread_id: 5,
+            next_pack_job_id: 1,
+            next_routine_id: 6,
+            next_routine_run_id: 502,
+            pack_states,
+            active_pack_job: None,
+            plugin_tools_allowed,
+            routines,
+            routine_runs,
+            threads: vec![
+                json!({
+                    "id": "th-main",
+                    "dot_id": "eva",
+                    "title": "General",
+                    "created_at": "2026-12-03T09:00:00Z",
+                    "updated_at": "2026-12-03T16:35:00Z"
+                }),
+                json!({
+                    "id": "th-morning",
+                    "dot_id": "eva",
+                    "title": "Morning check-in",
+                    "created_at": "2026-12-03T08:15:00Z",
+                    "updated_at": "2026-12-03T08:22:00Z"
+                }),
+                json!({
+                    "id": "th-scout-1",
+                    "dot_id": "scout",
+                    "title": "Repository health",
+                    "created_at": "2026-12-02T14:00:00Z",
+                    "updated_at": "2026-12-02T14:12:00Z"
+                }),
+                json!({
+                    "id": "th-builder-1",
+                    "dot_id": "builder",
+                    "title": "Settings page refactor",
+                    "created_at": "2026-12-03T11:00:00Z",
+                    "updated_at": "2026-12-03T11:30:00Z"
+                }),
+                json!({
+                    "id": "th-forge-1",
+                    "dot_id": "forge",
+                    "title": "Build checks",
+                    "created_at": "2026-12-03T13:00:00Z",
+                    "updated_at": "2026-12-03T13:05:00Z"
+                }),
+            ],
+            messages: vec![
+                json!({
+                    "id": 1,
+                    "dot_id": "eva",
+                    "thread_id": "th-morning",
+                    "sender": "user",
+                    "model_used": "",
+                    "content": "What finished overnight?",
+                    "created_at": "2026-12-03T08:15:00Z"
+                }),
+                json!({
+                    "id": 2,
+                    "dot_id": "eva",
+                    "thread_id": "th-morning",
+                    "sender": "assistant",
+                    "model_used": "demo-model",
+                    "content": "Two runs finished cleanly: **Add retry backoff to webhook delivery** and **Tidy up README examples**.",
+                    "tools_used": [
+                        {
+                            "name": "read_page",
+                            "summary": "Read overnight runs summary page",
+                            "failed": false,
+                            "duration_ms": 210
+                        },
+                        {
+                            "name": "read_page",
+                            "summary": "Read demo-repo status page",
+                            "failed": false,
+                            "duration_ms": 180
+                        },
+                        {
+                            "name": "open_skill",
+                            "summary": "Opened morning-briefing skill",
+                            "failed": false,
+                            "duration_ms": 95
+                        }
+                    ],
+                    "tools_used_omitted": 1,
+                    "notices": [
+                        {
+                            "kind": "memory_saved",
+                            "text": "Saved a morning summary note to memory."
+                        }
+                    ],
+                    "created_at": "2026-12-03T08:15:04Z"
+                }),
+                json!({
+                    "id": 3,
+                    "dot_id": "scout",
+                    "thread_id": "th-scout-1",
+                    "sender": "user",
+                    "model_used": "",
+                    "content": "Are there any failing checks in demo-repo?",
+                    "created_at": "2026-12-02T14:00:00Z"
+                }),
+                json!({
+                    "id": 4,
+                    "dot_id": "scout",
+                    "thread_id": "th-scout-1",
+                    "sender": "assistant",
+                    "model_used": "demo-model",
+                    "content": "All unit tests on `main` are passing. One flaky login test is currently being investigated.",
+                    "created_at": "2026-12-02T14:00:03Z"
+                }),
+                json!({
+                    "id": 5,
+                    "dot_id": "eva",
+                    "thread_id": "",
+                    "sender": "user",
+                    "model_used": "",
+                    "content": "Keep an eye on the overnight runs in demo-repo.",
+                    "created_at": "2026-12-02T22:10:00Z"
+                }),
+                json!({
+                    "id": 6,
+                    "dot_id": "eva",
+                    "thread_id": "",
+                    "sender": "assistant",
+                    "model_used": "demo-model",
+                    "content": "Will do. I will flag anything that waits for your approval or gets held back.",
+                    "created_at": "2026-12-02T22:10:03Z"
+                }),
+                json!({
+                    "id": 7,
+                    "dot_id": "builder",
+                    "thread_id": "th-builder-1",
+                    "sender": "user",
+                    "model_used": "",
+                    "content": "Check if the settings page builds cleanly.",
+                    "created_at": "2026-12-03T11:30:00Z"
+                }),
+            ],
+            approvals: vec![
+                json!({
+                    "id": "apr-20261203-01",
+                    "dedupe_key": "wb-approval:run-20261203-150000-c3d4",
+                    "source_dot": "eva",
+                    "kind": "wb_approval",
+                    "title": "Continue settings page refactor",
+                    "body": "Approve the proposed plan for demo-repo so the build stage can start.\n\n1. Move theme and route controls into clear cards.\n2. Keep existing keyboard shortcuts and focus outlines.\n3. Run the full test suite before finishing.\n\n---\nDraft check: Passed automatic check and is ready for your approval. (94% evidence)\nNo issues found.\nSummary: Plan stays inside demo-repo and matches the requested scope.",
+                    "action_payload_json": "{\"run_id\":\"run-20261203-150000-c3d4\",\"repo\":\"demo-repo\"}",
+                    "status": "pending",
+                    "created_at": "2026-12-03T15:18:00Z",
+                    "decided_at": null,
+                    "decision_note": null,
+                    "decided_by": null,
+                    "decided_via": null,
+                    "execution": {
+                        "state": "pending",
+                        "label": "Not started",
+                        "decision": null,
+                        "command": null,
+                        "argv": null,
+                        "planned": {
+                            "approve": "wb approve run-20261203-150000-c3d4",
+                            "decline": "wb reject run-20261203-150000-c3d4"
+                        },
+                        "attempt": 0,
+                        "decided_by": null,
+                        "decided_via": null,
+                        "decided_at": null,
+                        "started_at": null,
+                        "finished_at": null,
+                        "exit_code": null,
+                        "output_excerpt": null,
+                        "reason": null,
+                        "resolved_by": null,
+                        "resolved_at": null,
+                        "can_check": false,
+                        "can_retry": false,
+                        "can_mark_done": false
+                    }
+                }),
+                json!({
+                    "id": "apr-expired-01",
+                    "dedupe_key": "harness-tool:turn-preview-expired",
+                    "source_dot": "forge",
+                    "kind": "harness_tool",
+                    "title": "Run a command in demo-repo",
+                    "body": "Command:\ncargo clean --package demo-app",
+                    "action_payload_json": "{\"tool\":\"run_command\",\"summary\":\"Run a command in demo-repo\",\"detail\":\"cargo clean --package demo-app\",\"workspace\":\"/home/user/demo-repo\",\"dot_id\":\"forge\",\"thread_id\":\"th-forge-1\",\"turn_id\":\"turn-preview-expired\"}",
+                    "status": "expired",
+                    "created_at": "2026-12-03T12:00:00Z",
+                    "decided_at": null,
+                    "decision_note": null,
+                    "decided_by": null,
+                    "decided_via": null,
+                    "execution": null
+                }),
+            ],
+            machines: vec![
+                json!({
+                    "name": "gpu-box",
+                    "target": "user@192.0.2.10",
+                    "address": "192.0.2.10",
+                    "user": "user",
+                    "require_pq_kex": true,
+                    "pair_command": "eva machines pair gpu-box",
+                    "last_check": {
+                        "checked_at": "2026-12-03T16:20:00Z",
+                        "reachable": true,
+                        "kex_algorithm": "mlkem768x25519-sha256",
+                        "pq_kex": true
+                    }
+                }),
+                json!({
+                    "name": "build-node",
+                    "target": "user@192.0.2.20",
+                    "address": "192.0.2.20",
+                    "user": "user",
+                    "require_pq_kex": false,
+                    "pair_command": "eva machines pair build-node",
+                    "last_check": null
+                }),
+            ],
+            factories: match scenario {
+                PreviewScenario::NothingSetUp => vec![],
+                _ => vec![
+                    json!({
+                        "name": "demo-app",
+                        "folder": "/home/user/demo-repo",
+                        "level": "guarded",
+                        "autonomous": false,
+                        "worker": "auto",
+                        "rules_file": "AGENTS.md",
+                        "checks": ["cargo test"],
+                        "checks_proven": true,
+                        "deliver": { "mode": "branch", "merge_to_main": false },
+                        "limits": {}
+                    }),
+                    json!({
+                        "name": "demo-worker",
+                        "folder": "/home/user/demo-worker",
+                        "level": "guarded",
+                        "autonomous": false,
+                        "worker": "auto",
+                        "rules_file": "AGENTS.md",
+                        "checks": ["cargo test --workspace"],
+                        "checks_proven": true,
+                        "deliver": { "mode": "branch", "merge_to_main": false },
+                        "limits": {},
+                        "machine": "gpu-box",
+                        "source": "remote"
+                    }),
+                ],
+            },
+            pending_factory_confirms: std::collections::HashMap::new(),
+            next_factory_confirm_id: 1,
+            local_checks: 1,
+            route_policy: "default".to_string(),
+            route_source: "config".to_string(),
+            route_changed_at: None,
+            route_first_pick: None,
+            route_agy_installed: true,
+            models: PreviewModelOrder::initial(),
+            ended_sessions: std::collections::HashMap::new(),
+            work_level: "balanced".to_string(),
+            work_level_set_at: Some("2026-12-03T09:00:00Z".to_string()),
+            work_level_set_from: Some("setup".to_string()),
+            work_level_history: vec![json!({
+                "at": "2026-12-03T09:00:00Z",
+                "from": "safe",
+                "to": "balanced",
+                "set_from": "setup"
+            })],
+            next_work_level_change: 1,
+            phone: PreviewPhone {
+                feature: true,
+                reachable: true,
+                waiting_until: None,
+                last_claim: Some(json!({
+                    "device_name": "Demo iPhone",
+                    "at": "2026-12-03T08:30:00Z"
+                })),
+            },
+            custom_mcp_servers: vec![json!({
+                "id": "demo-fs",
+                "name": "Demo file helper",
+                "transport": {
+                    "kind": "stdio",
+                    "command": "/usr/local/bin/mcp-demo-fs",
+                    "args": ["--root", "/home/user/demo-repo"],
+                    "env_keys": []
+                },
+                "enabled": false,
+                "approved_command": false,
+                "created_at": "2026-12-03T14:00:00Z",
+                "notes": ""
+            })],
+        }
+    }
+}
+
+/// Canned setup state served by [`PreviewServer`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PreviewScenario {
+    /// Standard demo state with a ready lane, installed agents, and sample data.
+    #[default]
+    Default,
+    /// Fresh install: no model lane, no running local server, no working cloud sign-in, no agents, no ready pack.
+    NothingSetUp,
+    /// Model server and cloud sign-in detected, at least one agent installed, but no model lane is enabled and answering.
+    ModelFoundNoLane,
+    /// All five First steps complete.
+    AllDone,
+}
+
+struct ServerContext {
+    fixture: FixtureData,
+    scenario: PreviewScenario,
+    state: Mutex<PreviewState>,
+}
+
+impl ServerContext {
+    fn new(scenario: PreviewScenario) -> Self {
+        Self {
+            fixture: FixtureData::load(),
+            scenario,
+            state: Mutex::new(PreviewState::initial(scenario)),
+        }
+    }
+}
+
+/// Loopback preview server for `eva-web`.
+pub struct PreviewServer {
+    listener: TcpListener,
+    addr: SocketAddr,
+    scenario: PreviewScenario,
+}
+
+/// Background handle that shuts down the preview server when dropped or stopped.
+pub struct PreviewHandle {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl PreviewHandle {
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn stop(mut self) {
+        self.shutdown();
+    }
+
+    fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for PreviewHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+impl PreviewServer {
+    /// Bind the preview server to a loopback address (e.g. `"127.0.0.1:8787"` or `"127.0.0.1:0"`).
+    pub fn bind(addr: &str) -> io::Result<Self> {
+        Self::bind_with_scenario(addr, PreviewScenario::Default)
+    }
+
+    /// Bind the preview server with an explicit [`PreviewScenario`].
+    pub fn bind_with_scenario(addr: &str, scenario: PreviewScenario) -> io::Result<Self> {
+        let listener = TcpListener::bind(addr)?;
+        let local = listener.local_addr()?;
+        Ok(Self {
+            listener,
+            addr: local,
+            scenario,
+        })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Run the server until the process exits.
+    pub fn serve_forever(self) -> io::Result<()> {
+        let ctx = Arc::new(ServerContext::new(self.scenario));
+        for stream in self.listener.incoming() {
+            match stream {
+                Ok(stream) => {
+                    let ctx = Arc::clone(&ctx);
+                    thread::spawn(move || {
+                        let _ = handle_connection(stream, &ctx);
+                    });
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+
+    /// Start serving on a background thread (useful for automated tests).
+    pub fn spawn(self) -> PreviewHandle {
+        let addr = self.addr;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let ctx = Arc::new(ServerContext::new(self.scenario));
+        let join = thread::spawn(move || {
+            for stream in self.listener.incoming() {
+                if stop_flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                if let Ok(stream) = stream {
+                    let ctx = Arc::clone(&ctx);
+                    thread::spawn(move || {
+                        let _ = handle_connection(stream, &ctx);
+                    });
+                }
+            }
+        });
+
+        PreviewHandle {
+            addr,
+            stop,
+            join: Some(join),
+        }
+    }
+}
+
+fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<()> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line)? == 0 {
+        return Ok(());
+    }
+
+    let mut content_length: usize = 0;
+    let mut header_line = String::new();
+    loop {
+        header_line.clear();
+        let n = reader.read_line(&mut header_line)?;
+        if n == 0 || header_line == "\r\n" || header_line == "\n" {
+            break;
+        }
+        if let Some((name, val)) = header_line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                if let Ok(len) = val.trim().parse::<usize>() {
+                    content_length = len.min(256 * 1024);
+                }
+            }
+        }
+    }
+
+    let mut req_body = vec![0u8; content_length];
+    if content_length > 0 {
+        reader.read_exact(&mut req_body)?;
+    }
+
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("/");
+
+    if method != "GET"
+        && method != "HEAD"
+        && method != "POST"
+        && method != "PUT"
+        && method != "DELETE"
+    {
+        return write_json(
+            &mut stream,
+            "405 Method Not Allowed",
+            &json!({"error": "Method not allowed"}),
+            false,
+        );
+    }
+
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (target, ""),
+    };
+
+    let head_only = method == "HEAD";
+    let is_get = method == "GET" || method == "HEAD";
+
+    // --- Health ---
+    if path == "/api/health" && is_get {
+        let (phone_feature, order_feature, first_pick_feature) = {
+            let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            (st.phone.feature, st.models.feature, st.models.first_pick_feature)
+        };
+        let mut features = vec![
+            "chat_stream",
+            "approvals_list",
+            "routine_runs",
+            "runs",
+            "run_route",
+            "factories",
+            "look",
+            "custom_routines",
+            "plugins",
+            "packs",
+            "machines",
+            "models",
+            "templates",
+            "makers",
+            "work_level",
+        ];
+        if phone_feature {
+            features.push("phone_pairing");
+        }
+        if order_feature {
+            features.push("model_order");
+        }
+        if first_pick_feature {
+            features.push("run_route_first_pick");
+        }
+        return write_json(
+            &mut stream,
+            "200 OK",
+            &json!({
+                "service": "eva-web-preview",
+                "version": env!("CARGO_PKG_VERSION"),
+                "bearer_auth_enforced": false,
+                "status": "ok",
+                "features": features
+            }),
+            head_only,
+        );
+    }
+
+    // --- Runs & Overview ---
+    if path == "/api/runs" && is_get {
+        let machines: Vec<String> = {
+            let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.machines
+                .iter()
+                .filter_map(|m| m["name"].as_str().map(str::to_string))
+                .collect()
+        };
+        return write_json(
+            &mut stream,
+            "200 OK",
+            &runs_list_json(&ctx.fixture, query, &machines),
+            head_only,
+        );
+    }
+
+    if path == "/api/overview" && (method == "GET" || method == "HEAD") {
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        return write_json(
+            &mut stream,
+            "200 OK",
+            &overview_json(&ctx.fixture, &st),
+            head_only,
+        );
+    }
+
+    // --- Workbench route (/api/workbench/route) ---
+    if path == "/api/workbench/route" {
+        if method == "GET" || method == "HEAD" {
+            let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            return write_json(&mut stream, "200 OK", &workbench_route_json(&st), head_only);
+        }
+        if method == "PUT" {
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            let (status, body) = match put_workbench_route(&mut st, &req_body) {
+                Ok(()) => ("200 OK", workbench_route_json(&st)),
+                Err(refusal) => refusal,
+            };
+            return write_json(&mut stream, status, &body, false);
+        }
+    }
+
+    // --- Model order (/api/models/order): the owner's order laid over the file's, changed while Eva runs ---
+    if path == "/api/models/order" {
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.models.feature {
+            return write_json(&mut stream, "404 Not Found", &json!({ "error": "Not found" }), head_only);
+        }
+        if is_get {
+            return write_json(&mut stream, "200 OK", &model_order_json(ctx.scenario, &st.models), head_only);
+        }
+        if method == "PUT" {
+            let (status, body) = match put_model_order(ctx.scenario, &mut st.models, &req_body) {
+                Ok(()) => ("200 OK", model_order_json(ctx.scenario, &st.models)),
+                Err(refusal) => refusal,
+            };
+            return write_json(&mut stream, status, &body, false);
+        }
+        if method == "DELETE" {
+            if st.models.fail_storage {
+                return write_json(&mut stream, "500 Internal Server Error", &order_storage_error(), false);
+            }
+            st.models.stored = false;
+            st.models.order.clear();
+            st.models.off.clear();
+            st.models.changed_at = None;
+            return write_json(&mut stream, "200 OK", &model_order_json(ctx.scenario, &st.models), false);
+        }
+    }
+
+    // Preview only: stands in for an older Eva without the model order or the first pick (`feature`,
+    // `first_pick_feature`), a model whose key is missing (`not_ready`), a full disk
+    // (`fail_storage`) and a server without Antigravity (`agy_installed`).
+    if path == "/api/preview/model-order" && method == "POST" {
+        let parsed: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(on) = parsed["feature"].as_bool() {
+            st.models.feature = on;
+        }
+        if let Some(on) = parsed["first_pick_feature"].as_bool() {
+            st.models.first_pick_feature = on;
+        }
+        if let Some(on) = parsed["fail_storage"].as_bool() {
+            st.models.fail_storage = on;
+        }
+        if let Some(on) = parsed["agy_installed"].as_bool() {
+            st.route_agy_installed = on;
+        }
+        if let Some(map) = parsed["not_ready"].as_object() {
+            st.models.not_ready = map
+                .iter()
+                .filter_map(|(id, why)| why.as_str().map(|w| (id.clone(), w.to_string())))
+                .collect();
+        }
+        return write_json(&mut stream, "200 OK", &json!({ "ok": true }), false);
+    }
+
+    // --- Safety level (/api/local/work-level): lowering works from here, raising only at the computer ---
+    if path == "/api/local/work-level" {
+        if is_get {
+            let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            return write_json(&mut stream, "200 OK", &work_level_json(&st), head_only);
+        }
+        if method == "PUT" {
+            let parsed: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+            let wanted = parsed["level"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+            let Some(wanted_rank) = work_level_rank(&wanted) else {
+                return write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({
+                        "error": "Choose one of these levels: safe, balanced, turbo.",
+                        "code": "unknown_level"
+                    }),
+                    false,
+                );
+            };
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            let current_rank = work_level_rank(&st.work_level).unwrap_or(0);
+            if wanted_rank > current_rank {
+                let command = format!("eva level {wanted}");
+                return write_json(
+                    &mut stream,
+                    "403 Forbidden",
+                    &json!({
+                        "error": format!("A higher level can only be switched on at the computer Eva runs on. Run: {command}"),
+                        "code": "raise_on_computer",
+                        "command": command
+                    }),
+                    false,
+                );
+            }
+            set_preview_work_level(&mut st, &wanted, "app");
+            return write_json(&mut stream, "200 OK", &work_level_json(&st), false);
+        }
+    }
+
+    // --- Phone pairing (/api/local/phone/pair): a one-time code the iPhone app scans ---
+    if path == "/api/local/phone/pair" {
+        let now = unix_now();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.phone.waiting_until.is_some_and(|until| until <= now) {
+            st.phone.waiting_until = None;
+        }
+        if is_get {
+            return write_json(&mut stream, "200 OK", &phone_status_json(&st.phone), head_only);
+        }
+        if method == "POST" {
+            if !st.phone.reachable {
+                st.phone.waiting_until = None;
+                return write_json(&mut stream, "200 OK", &phone_unreachable_json(), false);
+            }
+            let until = now + PHONE_CODE_SECONDS;
+            st.phone.waiting_until = Some(until);
+            return write_json(&mut stream, "200 OK", &phone_start_json(until), false);
+        }
+        if method == "DELETE" {
+            let cancelled = st.phone.waiting_until.take().is_some();
+            return write_json(&mut stream, "200 OK", &json!({ "cancelled": cancelled }), false);
+        }
+    }
+
+    // Preview only: stands in for the iPhone app scanning the code (`device_name`), or for an older
+    // or unreachable Eva (`feature`, `reachable`), so tests can drive the Phone panel.
+    if path == "/api/preview/phone" && method == "POST" {
+        let parsed: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(on) = parsed["feature"].as_bool() {
+            st.phone.feature = on;
+        }
+        if let Some(on) = parsed["reachable"].as_bool() {
+            st.phone.reachable = on;
+        }
+        if let Some(device) = parsed["device_name"].as_str() {
+            if st.phone.waiting_until.take().is_none() {
+                return write_json(
+                    &mut stream,
+                    "410 Gone",
+                    &json!({ "error": "No code is waiting, or it ran out. Show a new code at the computer." }),
+                    false,
+                );
+            }
+            st.phone.last_claim = Some(json!({
+                "device_name": device,
+                "at": rfc3339_utc(unix_now())
+            }));
+        }
+        return write_json(&mut stream, "200 OK", &phone_status_json(&st.phone), false);
+    }
+
+    // Preview only: stands in for running `eva level <name>` at the computer, so tests can raise the level.
+    if path == "/api/preview/work-level" && method == "POST" {
+        let parsed: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+        let wanted = parsed["level"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+        if work_level_rank(&wanted).is_none() {
+            return write_json(
+                &mut stream,
+                "400 Bad Request",
+                &json!({ "error": "Choose one of these levels: safe, balanced, turbo.", "code": "unknown_level" }),
+                false,
+            );
+        }
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        set_preview_work_level(&mut st, &wanted, "computer");
+        return write_json(&mut stream, "200 OK", &work_level_json(&st), false);
+    }
+
+    if let Some(id) = path.strip_prefix("/api/runs/") {
+        if is_get {
+            if !id.is_empty() && !id.contains('/') {
+                if let Some(run) = ctx
+                    .fixture
+                    .runs
+                    .iter()
+                    .find(|r| r["id"].as_str() == Some(id))
+                {
+                    return write_json(&mut stream, "200 OK", &json!({ "run": run }), head_only);
+                }
+            }
+            return write_json(
+                &mut stream,
+                "404 Not Found",
+                &json!({"error": "There is no run with that id."}),
+                head_only,
+            );
+        }
+    }
+
+    // --- Dots chat routes (/api/dots/{id}/...) ---
+    if let Some(rest) = path.strip_prefix("/api/dots/") {
+        if let Some((dot_id, sub)) = rest.split_once('/') {
+            match (method, sub) {
+                ("GET" | "HEAD", "threads") => {
+                    let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut threads: Vec<Value> = st
+                        .threads
+                        .iter()
+                        .filter(|t| t["dot_id"].as_str() == Some(dot_id))
+                        .cloned()
+                        .collect();
+                    threads.sort_by(|a, b| {
+                        let bt = b["updated_at"].as_str().unwrap_or("");
+                        let at = a["updated_at"].as_str().unwrap_or("");
+                        bt.cmp(at)
+                    });
+                    return write_json(
+                        &mut stream,
+                        "200 OK",
+                        &json!({ "dot_id": dot_id, "threads": threads }),
+                        head_only,
+                    );
+                }
+                ("POST", "threads") => {
+                    let input: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+                    let title = input["title"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("New conversation")
+                        .to_string();
+                    let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let id = format!("th-{}", st.next_thread_id);
+                    let secs = (st.next_thread_id % 60) as u64;
+                    st.next_thread_id += 1;
+                    let ts = format!("2026-12-03T16:41:{secs:02}Z");
+                    let thread = json!({
+                        "id": id,
+                        "dot_id": dot_id,
+                        "title": title,
+                        "created_at": ts,
+                        "updated_at": ts
+                    });
+                    st.threads.push(thread.clone());
+                    return write_json(&mut stream, "200 OK", &json!({ "thread": thread }), false);
+                }
+                ("GET" | "HEAD", "messages") => {
+                    let thread_id = query_param(query, "thread_id").unwrap_or_default();
+                    let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let msgs: Vec<Value> = st
+                        .messages
+                        .iter()
+                        .filter(|m| {
+                            m["dot_id"].as_str() == Some(dot_id)
+                                && m["thread_id"].as_str() == Some(thread_id.as_str())
+                        })
+                        .cloned()
+                        .collect();
+                    return write_json(
+                        &mut stream,
+                        "200 OK",
+                        &json!({
+                            "dot_id": dot_id,
+                            "thread_id": thread_id,
+                            "messages": msgs
+                        }),
+                        head_only,
+                    );
+                }
+                ("GET" | "HEAD", "activity") => {
+                    let thread_id = query_param(query, "thread_id").unwrap_or_default();
+                    return write_json(
+                        &mut stream,
+                        "200 OK",
+                        &json!({
+                            "dot_id": dot_id,
+                            "thread_id": thread_id,
+                            "running": false,
+                            "activity": null
+                        }),
+                        head_only,
+                    );
+                }
+                ("POST", "chat") => {
+                    let input: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+                    let user_text = input["message"].as_str().unwrap_or("").trim().to_string();
+                    if user_text.is_empty() {
+                        return write_json(
+                            &mut stream,
+                            "400 Bad Request",
+                            &json!({"error": "Empty message"}),
+                            false,
+                        );
+                    }
+                    let thread_id = input["thread_id"].as_str().unwrap_or("th-main").to_string();
+                    let separate_notices = input["notices"].as_str() == Some("separate");
+                    let saved = record_canned_turn(ctx, dot_id, &thread_id, &user_text, separate_notices);
+                    return write_json(
+                        &mut stream,
+                        "200 OK",
+                        &json!({ "reply": saved, "adc_needs_reauth": false }),
+                        false,
+                    );
+                }
+                ("POST", "chat/stream") => {
+                    let input: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+                    let user_text = input["message"].as_str().unwrap_or("").trim().to_string();
+                    if user_text.is_empty() {
+                        return write_json(
+                            &mut stream,
+                            "400 Bad Request",
+                            &json!({"error": "Empty message"}),
+                            false,
+                        );
+                    }
+                    let thread_id = input["thread_id"].as_str().unwrap_or("th-main").to_string();
+                    let separate_notices = input["notices"].as_str() == Some("separate");
+                    return stream_canned_chat(&mut stream, ctx, dot_id, &thread_id, &user_text, separate_notices);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // --- Approvals ---
+    if path == "/api/approvals" && is_get {
+        let status_filter = query_param(query, "status").unwrap_or_else(|| "pending".to_string());
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        let cards: Vec<Value> = match status_filter.to_ascii_lowercase().as_str() {
+            "" | "pending" => st
+                .approvals
+                .iter()
+                .filter(|a| a["status"].as_str() == Some("pending"))
+                .cloned()
+                .collect(),
+            "all" => st.approvals.clone(),
+            other => {
+                return write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({"error": format!("Unknown status `{other}` (expected pending|all)")}),
+                    head_only,
+                );
+            }
+        };
+        let pending = cards
+            .iter()
+            .filter(|a| a["status"].as_str() == Some("pending"))
+            .count();
+        return write_json(
+            &mut stream,
+            "200 OK",
+            &json!({ "approvals": cards, "pending": pending }),
+            head_only,
+        );
+    }
+
+    if let Some(rest) = path.strip_prefix("/api/approvals/") {
+        if is_get && !rest.is_empty() && !rest.contains('/') {
+            let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(card) = st.approvals.iter().find(|a| a["id"].as_str() == Some(rest)) {
+                return write_json(
+                    &mut stream,
+                    "200 OK",
+                    &json!({ "approval": card }),
+                    head_only,
+                );
+            }
+            return write_json(
+                &mut stream,
+                "404 Not Found",
+                &json!({"error": "Approval card not found"}),
+                head_only,
+            );
+        }
+        if let Some(card_id) = rest.strip_suffix("/decide") {
+            if method == "POST" && !card_id.is_empty() && !card_id.contains('/') {
+                let input: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+                let decision = input["decision"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let note = input["note"]
+                    .as_str()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let approve = match decision.as_str() {
+                    "approve" => true,
+                    "decline" | "reject" => false,
+                    other => {
+                        return write_json(
+                            &mut stream,
+                            "400 Bad Request",
+                            &json!({"error": format!("decision must be approve or decline (got `{other}`)")}),
+                            false,
+                        );
+                    }
+                };
+                let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(card) = st
+                    .approvals
+                    .iter_mut()
+                    .find(|a| a["id"].as_str() == Some(card_id))
+                else {
+                    return write_json(
+                        &mut stream,
+                        "404 Not Found",
+                        &json!({"error": "Approval card not found"}),
+                        false,
+                    );
+                };
+                let new_status = if approve { "approved" } else { "declined" };
+                let decision_word = if approve { "approve" } else { "decline" };
+                card["status"] = json!(new_status);
+                card["decided_at"] = json!("2026-12-03T16:41:00Z");
+                card["decision_note"] = match note {
+                    Some(n) => json!(n),
+                    None => Value::Null,
+                };
+                card["decided_by"] = json!("local-owner");
+                card["decided_via"] = json!("web");
+                if let Some(exec) = card.get_mut("execution").and_then(Value::as_object_mut) {
+                    exec.insert("state".into(), json!("done"));
+                    exec.insert("label".into(), json!("Done"));
+                    exec.insert("decision".into(), json!(decision_word));
+                    exec.insert("decided_by".into(), json!("local-owner"));
+                    exec.insert("decided_via".into(), json!("web"));
+                    exec.insert("decided_at".into(), json!("2026-12-03T16:41:00Z"));
+                }
+                let updated = card.clone();
+                return write_json(
+                    &mut stream,
+                    "200 OK",
+                    &json!({
+                        "ok": true,
+                        "status": new_status,
+                        "card": updated,
+                        "execution": updated["execution"].clone(),
+                    }),
+                    false,
+                );
+            }
+        }
+    }
+
+    // --- Carry a chat over (POST /api/local/sessions/carry) ---
+    if method == "POST" && path == "/api/local/sessions/carry" {
+        let input: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+        let folder = input["folder"].as_str().unwrap_or("").trim();
+        let id = input["id"].as_str().unwrap_or("").trim();
+        if folder.is_empty()
+            || folder.contains("does-not-exist")
+            || folder.contains("nonexistent")
+            || folder.contains("missing")
+        {
+            return write_json(
+                &mut stream,
+                "400 Bad Request",
+                &json!({
+                    "error": "Choose an existing folder.",
+                    "code": "bad_request"
+                }),
+                false,
+            );
+        }
+        if id.is_empty() {
+            return write_json(
+                &mut stream,
+                "400 Bad Request",
+                &json!({
+                    "error": "Choose a chat to bring along.",
+                    "code": "bad_request"
+                }),
+                false,
+            );
+        }
+        let sessions = preview_sessions_list();
+        let Some(found) = sessions.iter().find(|s| s["id"].as_str() == Some(id)) else {
+            return write_json(
+                &mut stream,
+                "404 Not Found",
+                &json!({
+                    "error": "That chat could not be found in this folder.",
+                    "code": "not_found"
+                }),
+                false,
+            );
+        };
+        let short_id = &id[..id.len().min(12)];
+        let turns = found["turns"].as_u64().unwrap_or(2);
+        return write_json(
+            &mut stream,
+            "200 OK",
+            &json!({
+                "id": format!("carry-{short_id}"),
+                "source_tool": found["tool"],
+                "source_title": found["title"],
+                "message_count": turns * 2,
+                "continue_command": format!("eva history resume carry-{short_id}")
+            }),
+            false,
+        );
+    }
+
+    // --- Coding sessions detail, end, resume (/api/local/sessions/{id}*) ---
+    if let Some(rest) = path.strip_prefix("/api/local/sessions/") {
+        if rest != "carry" {
+            if let Some(raw_id) = rest.strip_suffix("/end") {
+                if method == "POST" && !raw_id.is_empty() && !raw_id.contains('/') {
+                    let id = percent_decode(raw_id);
+                    let sessions = preview_sessions_list();
+                    if !sessions.iter().any(|s| s["id"].as_str() == Some(id.as_str())) {
+                        return write_json(
+                            &mut stream,
+                            "404 Not Found",
+                            &json!({
+                                "error": format!("No coding session with id '{id}'."),
+                                "code": "not_found"
+                            }),
+                            false,
+                        );
+                    }
+                    let ended_at = "2026-12-03T16:45:00Z".to_string();
+                    let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.ended_sessions.insert(id.clone(), ended_at.clone());
+                    return write_json(
+                        &mut stream,
+                        "200 OK",
+                        &json!({
+                            "id": id,
+                            "ended": true,
+                            "ended_at": ended_at
+                        }),
+                        false,
+                    );
+                }
+            } else if let Some(raw_id) = rest.strip_suffix("/resume") {
+                if method == "POST" && !raw_id.is_empty() && !raw_id.contains('/') {
+                    let id = percent_decode(raw_id);
+                    let input: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+                    let folder = input["folder"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("/home/user/demo-repo")
+                        .to_string();
+                    let sessions = preview_sessions_list();
+                    let Some(found) = sessions.iter().find(|s| s["id"].as_str() == Some(id.as_str())) else {
+                        return write_json(
+                            &mut stream,
+                            "404 Not Found",
+                            &json!({
+                                "error": format!("No coding session with id '{id}'."),
+                                "code": "not_found"
+                            }),
+                            false,
+                        );
+                    };
+                    let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let cleared_ended = st.ended_sessions.remove(&id).is_some();
+                    let tool = found["tool"].as_str().unwrap_or("claude-code");
+                    let command = found["command"]
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("{tool} --resume {id}"));
+                    let args: Vec<String> = command.split_whitespace().map(str::to_string).collect();
+                    return write_json(
+                        &mut stream,
+                        "200 OK",
+                        &json!({
+                            "id": id,
+                            "tool": tool,
+                            "harness": tool,
+                            "folder": folder,
+                            "title": found["title"],
+                            "command": command,
+                            "args": args,
+                            "ended": false,
+                            "ended_at": null,
+                            "cleared_ended": cleared_ended
+                        }),
+                        false,
+                    );
+                }
+            } else if is_get && !rest.is_empty() && !rest.contains('/') {
+                let id = percent_decode(rest);
+                let folder = query_param(query, "folder")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "/home/user/demo-repo".to_string());
+                let sessions = preview_sessions_list();
+                let Some(found) = sessions.iter().find(|s| s["id"].as_str() == Some(id.as_str())) else {
+                    return write_json(
+                        &mut stream,
+                        "404 Not Found",
+                        &json!({
+                            "error": format!("No coding session with id '{id}'."),
+                            "code": "not_found"
+                        }),
+                        head_only,
+                    );
+                };
+                let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                let ended_at = st.ended_sessions.get(&id).cloned();
+                let turns = preview_session_turns(&id);
+                return write_json(
+                    &mut stream,
+                    "200 OK",
+                    &json!({
+                        "id": found["id"],
+                        "tool": found["tool"],
+                        "harness": found["harness"],
+                        "store": found["store"],
+                        "folder": folder,
+                        "title": found["title"],
+                        "when": found["when"],
+                        "date": found["date"],
+                        "updated": found["updated"],
+                        "command": found["command"],
+                        "ended": ended_at.is_some(),
+                        "ended_at": ended_at,
+                        "total_turns": turns.len(),
+                        "turns": turns
+                    }),
+                    head_only,
+                );
+            }
+        }
+    }
+
+    // --- Custom MCP servers (/api/local/mcp-servers*) ---
+    if path == "/api/local/mcp-servers" {
+        if is_get {
+            let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            let checked_at = format!("2026-12-03T16:40:{:02}Z", (st.local_checks % 60));
+            return write_json(
+                &mut stream,
+                "200 OK",
+                &json!({
+                    "checked_at": checked_at,
+                    "servers": st.custom_mcp_servers
+                }),
+                head_only,
+            );
+        }
+        if method == "POST" {
+            let input: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+            let id = input["id"].as_str().unwrap_or("").trim().to_string();
+            let name = input["name"].as_str().unwrap_or("").trim().to_string();
+            let transport = input.get("transport").cloned().unwrap_or(Value::Null);
+            if id.is_empty() || name.is_empty() || !transport.is_object() {
+                return write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({
+                        "error": "Provide id, name, and transport.",
+                        "code": "bad_request"
+                    }),
+                    false,
+                );
+            }
+            let kind = transport["kind"].as_str().unwrap_or("");
+            let valid_transport = match kind {
+                "stdio" => transport["command"]
+                    .as_str()
+                    .map(str::trim)
+                    .is_some_and(|c| !c.is_empty()),
+                "http" => transport["url"]
+                    .as_str()
+                    .map(str::trim)
+                    .is_some_and(|u| u.starts_with("http://") || u.starts_with("https://")),
+                _ => false,
+            };
+            if !valid_transport {
+                return write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({
+                        "error": "Provide a valid stdio command or http(s) URL.",
+                        "code": "bad_request"
+                    }),
+                    false,
+                );
+            }
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st
+                .custom_mcp_servers
+                .iter()
+                .any(|s| s["id"].as_str() == Some(id.as_str()))
+            {
+                return write_json(
+                    &mut stream,
+                    "409 Conflict",
+                    &json!({
+                        "error": format!("A custom MCP server with id '{id}' already exists."),
+                        "code": "conflict"
+                    }),
+                    false,
+                );
+            }
+            let server = json!({
+                "id": id,
+                "name": name,
+                "transport": transport,
+                "enabled": false,
+                "approved_command": false,
+                "created_at": "2026-12-03T16:45:00Z",
+                "notes": input["notes"].as_str().unwrap_or("")
+            });
+            st.custom_mcp_servers.push(server.clone());
+            return write_json(&mut stream, "201 Created", &server, false);
+        }
+    }
+    if let Some(rest) = path.strip_prefix("/api/local/mcp-servers/") {
+        if let Some(raw_id) = rest.strip_suffix("/enabled") {
+            if method == "PUT" && !raw_id.is_empty() && !raw_id.contains('/') {
+                let id = percent_decode(raw_id);
+                let input: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+                let Some(enabled) = input["enabled"].as_bool() else {
+                    return write_json(
+                        &mut stream,
+                        "400 Bad Request",
+                        &json!({
+                            "error": "Provide a boolean 'enabled' field.",
+                            "code": "bad_request"
+                        }),
+                        false,
+                    );
+                };
+                let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(server) = st
+                    .custom_mcp_servers
+                    .iter_mut()
+                    .find(|s| s["id"].as_str() == Some(id.as_str()))
+                else {
+                    return write_json(
+                        &mut stream,
+                        "404 Not Found",
+                        &json!({
+                            "error": format!("No custom MCP server with id '{id}'."),
+                            "code": "not_found"
+                        }),
+                        false,
+                    );
+                };
+                server["enabled"] = json!(enabled);
+                let updated = server.clone();
+                return write_json(&mut stream, "200 OK", &updated, false);
+            }
+        } else if let Some(raw_id) = rest.strip_suffix("/validate") {
+            if method == "POST" && !raw_id.is_empty() && !raw_id.contains('/') {
+                let id = percent_decode(raw_id);
+                let input: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+                let approved = input["command_approved"].as_bool().unwrap_or(false);
+                let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(server) = st
+                    .custom_mcp_servers
+                    .iter_mut()
+                    .find(|s| s["id"].as_str() == Some(id.as_str()))
+                else {
+                    return write_json(
+                        &mut stream,
+                        "404 Not Found",
+                        &json!({
+                            "error": format!("No custom MCP server with id '{id}'."),
+                            "code": "not_found"
+                        }),
+                        false,
+                    );
+                };
+                if !approved {
+                    return write_json(
+                        &mut stream,
+                        "400 Bad Request",
+                        &json!({
+                            "error": "Command execution must be explicitly approved before sandbox validation.",
+                            "code": "approval_required"
+                        }),
+                        false,
+                    );
+                }
+                server["approved_command"] = json!(true);
+                let server_name = server["name"].as_str().unwrap_or(&id).to_string();
+                return write_json(
+                    &mut stream,
+                    "200 OK",
+                    &json!({
+                        "ok": true,
+                        "server_name": server_name,
+                        "tools": [
+                            {
+                                "name": "list_files",
+                                "description": "List files in the configured project folder"
+                            },
+                            {
+                                "name": "read_file",
+                                "description": "Read a file inside the configured project folder"
+                            }
+                        ],
+                        "elapsed_ms": 42,
+                        "warnings": []
+                    }),
+                    false,
+                );
+            }
+        } else if method == "DELETE" && !rest.is_empty() && !rest.contains('/') {
+            let id = percent_decode(rest);
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            let before = st.custom_mcp_servers.len();
+            st.custom_mcp_servers
+                .retain(|s| s["id"].as_str() != Some(id.as_str()));
+            if st.custom_mcp_servers.len() == before {
+                return write_json(
+                    &mut stream,
+                    "404 Not Found",
+                    &json!({
+                        "error": format!("No custom MCP server with id '{id}'."),
+                        "code": "not_found"
+                    }),
+                    false,
+                );
+            }
+            return write_json(
+                &mut stream,
+                "200 OK",
+                &json!({ "deleted": true, "id": id }),
+                false,
+            );
+        }
+    }
+
+    // --- Local machine check (POST /api/local/machines/{name}/check) ---
+    if method == "POST" {
+        if let Some(rest) = path.strip_prefix("/api/local/machines/") {
+            if let Some(raw_name) = rest.strip_suffix("/check") {
+                if !raw_name.is_empty() && !raw_name.contains('/') {
+                    let name = percent_decode(raw_name);
+                    let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.local_checks += 1;
+                    let checked_at = format!("2026-12-03T16:40:{:02}Z", (st.local_checks % 60));
+                    let Some(machine) = st
+                        .machines
+                        .iter_mut()
+                        .find(|m| m["name"].as_str() == Some(name.as_str()))
+                    else {
+                        return write_json(
+                            &mut stream,
+                            "404 Not Found",
+                            &json!({
+                                "error": format!("No attached machine named '{name}'."),
+                                "code": "not_found"
+                            }),
+                            false,
+                        );
+                    };
+                    let require_pq = machine["require_pq_kex"].as_bool().unwrap_or(false);
+                    let (kex_alg, pq_kex) = if require_pq {
+                        ("mlkem768x25519-sha256", true)
+                    } else {
+                        ("curve25519-sha256", false)
+                    };
+                    machine["last_check"] = json!({
+                        "checked_at": checked_at,
+                        "reachable": true,
+                        "kex_algorithm": kex_alg,
+                        "pq_kex": pq_kex
+                    });
+                    let updated = machine.clone();
+                    return write_json(
+                        &mut stream,
+                        "200 OK",
+                        &json!({
+                            "checked_at": checked_at,
+                            "machine": updated
+                        }),
+                        false,
+                    );
+                }
+            }
+        }
+    }
+
+    // --- Local packs (POST /api/local/packs/... & DELETE /api/local/packs/{id}) ---
+    if let Some(rest) = path.strip_prefix("/api/local/packs/") {
+        if method == "POST" {
+            if let Some(pack_id) = rest.strip_suffix("/setup") {
+                if !pack_id.is_empty() && !pack_id.contains('/') {
+                    let input: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+                    let without_local_model = input["without_local_model"].as_bool().unwrap_or(false);
+                    let download_own_model = input["download_own_model"].as_bool().unwrap_or(false);
+                    let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if !st.pack_states.contains_key(pack_id) {
+                        return write_json(
+                            &mut stream,
+                            "404 Not Found",
+                            &json!({ "error": format!("Unknown pack '{pack_id}'.") }),
+                            false,
+                        );
+                    }
+                    if let Some(job) = &st.active_pack_job {
+                        if matches!(job.state.as_str(), "waiting" | "running") {
+                            return write_json(
+                                &mut stream,
+                                "409 Conflict",
+                                &json!({ "error": "Another pack setup is already running." }),
+                                false,
+                            );
+                        }
+                    }
+                    if pack_id == "heavy-vision" && !without_local_model {
+                        return write_json(
+                            &mut stream,
+                            "400 Bad Request",
+                            &json!({ "error": "No local model fits this computer for Vision studio. Choose setup without a local model to continue." }),
+                            false,
+                        );
+                    }
+                    let job_id = format!("pack-job-{}", st.next_pack_job_id);
+                    st.next_pack_job_id += 1;
+                    let (pack_name, total_bytes) =
+                        preview_pack_meta(pack_id, without_local_model, download_own_model);
+                    let job = PreviewPackJob {
+                        job_id,
+                        pack_id: pack_id.to_string(),
+                        pack_name: pack_name.to_string(),
+                        state: "running".to_string(),
+                        cancel_requested: false,
+                        download_own_model,
+                        polls: 0,
+                        overall_total_bytes: total_bytes,
+                    };
+                    let report = preview_pack_job_json(&job, "2026-12-03T16:40:01Z");
+                    st.active_pack_job = Some(job);
+                    return write_json(&mut stream, "202 Accepted", &report, false);
+                }
+            }
+            if let Some(job_rest) = rest.strip_prefix("jobs/") {
+                if let Some(job_id) = job_rest.strip_suffix("/stop") {
+                    if !job_id.is_empty() && !job_id.contains('/') {
+                        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                        let matches_job = st
+                            .active_pack_job
+                            .as_ref()
+                            .is_some_and(|j| j.job_id == job_id);
+                        if !matches_job {
+                            return write_json(
+                                &mut stream,
+                                "404 Not Found",
+                                &json!({ "error": format!("Setup job '{job_id}' was not found.") }),
+                                false,
+                            );
+                        }
+                        let (pack_id, report) = {
+                            let job = st.active_pack_job.as_mut().unwrap();
+                            job.cancel_requested = true;
+                            job.state = "stopped".to_string();
+                            let rep = preview_pack_job_json(job, "2026-12-03T16:40:05Z");
+                            (job.pack_id.clone(), rep)
+                        };
+                        st.pack_states.insert(
+                            pack_id,
+                            json!({
+                                "state": "partly_set_up",
+                                "missing": ["Setup was stopped before finishing."]
+                            }),
+                        );
+                        return write_json(&mut stream, "200 OK", &report, false);
+                    }
+                }
+            }
+        }
+        if method == "DELETE" && !rest.is_empty() && !rest.contains('/') {
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.pack_states.contains_key(rest) {
+                return write_json(
+                    &mut stream,
+                    "404 Not Found",
+                    &json!({ "error": format!("Unknown pack '{rest}'.") }),
+                    false,
+                );
+            }
+            let was_installed = st.pack_states.get(rest).and_then(|v| v["state"].as_str()) != Some("not_set_up");
+            st.pack_states.insert(rest.to_string(), json!({ "state": "not_set_up" }));
+            return write_json(
+                &mut stream,
+                "200 OK",
+                &json!({
+                    "checked_at": "2026-12-03T16:40:10Z",
+                    "pack_id": rest,
+                    "was_installed": was_installed,
+                    "removed_files": [format!("/home/user/.eva/packs/{rest}/AGENTS.md")],
+                    "kept_shared_files": ["/home/user/.eva/models/qwen2.5-coder-7b-q4.gguf"]
+                }),
+                false,
+            );
+        }
+    }
+
+    // --- Custom routines (/api/routines/custom*) ---
+    if path == "/api/routines/custom" && is_get {
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        return write_json(
+            &mut stream,
+            "200 OK",
+            &json!({
+                "checked_at": "2026-12-04T07:00:00Z",
+                "timezone": "UTC",
+                "limit": 50,
+                "routines": st.routines
+            }),
+            head_only,
+        );
+    }
+
+    if path == "/api/routines/custom/draft" && method == "POST" {
+        let input: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+        let text = input["text"].as_str().unwrap_or("").trim();
+        if text.is_empty() {
+            return write_json(
+                &mut stream,
+                "400 Bad Request",
+                &json!({ "error": "Tell Eva what to do and when.", "field": "text" }),
+                false,
+            );
+        }
+        let drafted = preview_draft_routine(text);
+        return write_json(&mut stream, "200 OK", &drafted, false);
+    }
+
+    if path == "/api/routines/custom" && method == "POST" {
+        let input: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+        if let Err((msg, field)) = validate_routine_input(&input) {
+            return write_json(
+                &mut stream,
+                "400 Bad Request",
+                &json!({ "error": msg, "field": field }),
+                false,
+            );
+        }
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.routines.len() >= 50 {
+            return write_json(
+                &mut stream,
+                "409 Conflict",
+                &json!({ "error": "You already have 50 routines, which is the limit." }),
+                false,
+            );
+        }
+        let id = format!("rt-{}", st.next_routine_id);
+        st.next_routine_id += 1;
+        let routine = build_preview_routine(&id, &input, "2026-12-04T07:05:00Z", None);
+        st.routines.insert(0, routine.clone());
+        st.routine_runs.insert(id, Vec::new());
+        return write_json(&mut stream, "201 Created", &routine, false);
+    }
+
+    if let Some(rest) = path.strip_prefix("/api/routines/custom/") {
+        if let Some(raw_id) = rest.strip_suffix("/runs") {
+            if is_get && !raw_id.is_empty() && !raw_id.contains('/') {
+                let id = percent_decode(raw_id);
+                let limit = query_param(query, "limit")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(20)
+                    .clamp(1, 50);
+                let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                let exists = st.routines.iter().any(|r| r["id"].as_str() == Some(id.as_str()));
+                if !exists {
+                    return write_json(
+                        &mut stream,
+                        "404 Not Found",
+                        &json!({ "error": "Routine not found." }),
+                        head_only,
+                    );
+                }
+                let runs: Vec<Value> = st
+                    .routine_runs
+                    .get(&id)
+                    .map(|list| list.iter().take(limit).cloned().collect())
+                    .unwrap_or_default();
+                return write_json(&mut stream, "200 OK", &json!({ "runs": runs }), head_only);
+            }
+        } else if let Some(raw_id) = rest.strip_suffix("/run") {
+            if method == "POST" && !raw_id.is_empty() && !raw_id.contains('/') {
+                let id = percent_decode(raw_id);
+                let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(idx) = st.routines.iter().position(|r| r["id"].as_str() == Some(id.as_str()))
+                else {
+                    return write_json(
+                        &mut stream,
+                        "404 Not Found",
+                        &json!({ "error": "Routine not found." }),
+                        false,
+                    );
+                };
+                if st.routines[idx]["last_run"]["outcome"].as_str() == Some("running") {
+                    return write_json(
+                        &mut stream,
+                        "409 Conflict",
+                        &json!({ "error": "This routine is already running." }),
+                        false,
+                    );
+                }
+                let run_id = format!("run-rt-{}", st.next_routine_run_id);
+                st.next_routine_run_id += 1;
+                let run = json!({
+                    "id": run_id,
+                    "routine_id": id,
+                    "started_at": "2026-12-04T07:10:00Z",
+                    "outcome": "running",
+                    "summary": "Working on this routine…",
+                    "thread_id": "th-main",
+                    "tools_used": [],
+                    "refused": []
+                });
+                st.routines[idx]["last_run"] = run.clone();
+                st.routine_runs.entry(id).or_default().insert(0, run.clone());
+                return write_json(&mut stream, "202 Accepted", &json!({ "run": run }), false);
+            }
+        } else if let Some(raw_id) = rest.strip_suffix("/stop") {
+            if method == "POST" && !raw_id.is_empty() && !raw_id.contains('/') {
+                let id = percent_decode(raw_id);
+                let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(idx) = st.routines.iter().position(|r| r["id"].as_str() == Some(id.as_str()))
+                else {
+                    return write_json(
+                        &mut stream,
+                        "404 Not Found",
+                        &json!({ "error": "Routine not found." }),
+                        false,
+                    );
+                };
+                let mut stopped_run = st.routines[idx]["last_run"].clone();
+                if stopped_run.is_object() {
+                    stopped_run["outcome"] = json!("stopped");
+                    stopped_run["finished_at"] = json!("2026-12-04T07:10:04Z");
+                    stopped_run["summary"] = json!("Stopped before finishing.");
+                    st.routines[idx]["last_run"] = stopped_run.clone();
+                    if let Some(runs) = st.routine_runs.get_mut(&id) {
+                        if let Some(first) = runs.first_mut() {
+                            if first["id"] == stopped_run["id"] {
+                                *first = stopped_run.clone();
+                            }
+                        }
+                    }
+                }
+                return write_json(
+                    &mut stream,
+                    "200 OK",
+                    &json!({ "ok": true, "run": stopped_run }),
+                    false,
+                );
+            }
+        } else if !rest.is_empty() && !rest.contains('/') {
+            let id = percent_decode(rest);
+            if method == "PUT" {
+                let input: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+                if let Err((msg, field)) = validate_routine_input(&input) {
+                    return write_json(
+                        &mut stream,
+                        "400 Bad Request",
+                        &json!({ "error": msg, "field": field }),
+                        false,
+                    );
+                }
+                let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(idx) = st.routines.iter().position(|r| r["id"].as_str() == Some(id.as_str()))
+                else {
+                    return write_json(
+                        &mut stream,
+                        "404 Not Found",
+                        &json!({ "error": "Routine not found." }),
+                        false,
+                    );
+                };
+                let created_at = st.routines[idx]["created_at"]
+                    .as_str()
+                    .unwrap_or("2026-12-04T07:05:00Z")
+                    .to_string();
+                let last_run = st.routines[idx].get("last_run").cloned();
+                let updated = build_preview_routine(&id, &input, &created_at, last_run);
+                st.routines[idx] = updated.clone();
+                return write_json(&mut stream, "200 OK", &updated, false);
+            }
+            if method == "DELETE" {
+                let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(idx) = st.routines.iter().position(|r| r["id"].as_str() == Some(id.as_str()))
+                else {
+                    return write_json(
+                        &mut stream,
+                        "404 Not Found",
+                        &json!({ "error": "Routine not found." }),
+                        false,
+                    );
+                };
+                st.routines.remove(idx);
+                st.routine_runs.remove(&id);
+                return write_json(&mut stream, "200 OK", &json!({ "ok": true }), false);
+            }
+        }
+    }
+
+    // --- Plugin tools (GET/POST /api/local/plugins/{account}/tools) ---
+    if let Some(rest) = path.strip_prefix("/api/local/plugins/") {
+        if let Some(raw_account) = rest.strip_suffix("/tools") {
+            if !raw_account.is_empty() && !raw_account.contains('/') {
+                let account = percent_decode(raw_account);
+                if is_get {
+                    let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if account == "github" {
+                        let allowed = st
+                            .plugin_tools_allowed
+                            .get("github")
+                            .cloned()
+                            .unwrap_or_default();
+                        return write_json(
+                            &mut stream,
+                            "200 OK",
+                            &preview_plugin_tools_json("github", &allowed),
+                            head_only,
+                        );
+                    }
+                    if account == "linear" {
+                        return write_json(
+                            &mut stream,
+                            "200 OK",
+                            &json!({
+                                "account_id": "linear",
+                                "plugin_name": "Linear",
+                                "reachable": false,
+                                "error": "Linear is not reachable until its API key is stored.",
+                                "tools": []
+                            }),
+                            head_only,
+                        );
+                    }
+                    return write_json(
+                        &mut stream,
+                        "404 Not Found",
+                        &json!({ "error": "Tool settings are not available for this plugin." }),
+                        head_only,
+                    );
+                }
+                if method == "POST" {
+                    let input: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+                    let allowed: Vec<String> = input["allowed"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if account != "github" {
+                        return write_json(
+                            &mut stream,
+                            "404 Not Found",
+                            &json!({ "error": "Tool settings are not available for this plugin." }),
+                            false,
+                        );
+                    }
+                    st.plugin_tools_allowed.insert(account.clone(), allowed.clone());
+                    return write_json(
+                        &mut stream,
+                        "200 OK",
+                        &json!({
+                            "account_id": account,
+                            "allowed": allowed
+                        }),
+                        false,
+                    );
+                }
+            }
+        }
+    }
+
+    // --- Look at a folder (GET /api/local/look?folder=...) ---
+    if path == "/api/local/look" && is_get {
+        let folder = query_param(query, "folder")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        if folder.is_empty()
+            || folder.contains("does-not-exist")
+            || folder.contains("nonexistent")
+            || folder.contains("missing")
+        {
+            return write_json(
+                &mut stream,
+                "404 Not Found",
+                &json!({ "error": "Folder does not exist on this computer." }),
+                head_only,
+            );
+        }
+        return write_json(
+            &mut stream,
+            "200 OK",
+            &local_look_json(&folder),
+            head_only,
+        );
+    }
+
+    // --- Templates gallery (/api/local/templates...) ---
+    if path == "/api/local/templates" && is_get {
+        let level_filter = query_param(query, "level").map(|s| s.trim().to_lowercase());
+        if let Some(lvl) = &level_filter {
+            if !matches!(lvl.as_str(), "chat" | "work" | "build") {
+                return write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({ "error": format!("Invalid level filter: {lvl}") }),
+                    head_only,
+                );
+            }
+        }
+        let kind_filter = query_param(query, "kind").map(|s| s.trim().to_lowercase());
+        if let Some(k) = &kind_filter {
+            if !matches!(k.as_str(), "chat" | "work" | "factory") {
+                return write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({ "error": format!("Invalid kind filter: {k}") }),
+                    head_only,
+                );
+            }
+        }
+        let ready_filter = match query_param(query, "ready").as_deref() {
+            None => None,
+            Some("true") => Some(true),
+            Some("false") => Some(false),
+            Some(other) => {
+                return write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({ "error": format!("Invalid ready filter: {other}") }),
+                    head_only,
+                );
+            }
+        };
+        let items: Vec<Value> = preview_templates()
+            .into_iter()
+            .filter(|t| {
+                if let Some(lvl) = &level_filter {
+                    if t["level"].as_str() != Some(lvl.as_str()) {
+                        return false;
+                    }
+                }
+                if let Some(k) = &kind_filter {
+                    if t["kind"].as_str() != Some(k.as_str()) {
+                        return false;
+                    }
+                }
+                if let Some(r) = ready_filter {
+                    if t["ready"].as_bool() != Some(r) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .map(|t| {
+                json!({
+                    "id": t["id"],
+                    "title": t["title"],
+                    "summary": t["summary"],
+                    "level": t["level"],
+                    "kind": t["kind"],
+                    "source": t["source"],
+                    "overrides_built_in": t["overrides_built_in"],
+                    "needs": t["needs"],
+                    "needs_status": t["needs_status"],
+                    "ready": t["ready"],
+                    "inputs": t["inputs"],
+                })
+            })
+            .collect();
+        return write_json(
+            &mut stream,
+            "200 OK",
+            &json!({ "templates": items }),
+            head_only,
+        );
+    }
+
+    if let Some(rest) = path.strip_prefix("/api/local/templates/") {
+        if let Some(raw_id) = rest.strip_suffix("/render") {
+            if method == "POST" {
+                let id = percent_decode(raw_id);
+                let Some(tpl) = preview_templates()
+                    .into_iter()
+                    .find(|t| t["id"].as_str() == Some(id.as_str()))
+                else {
+                    return write_json(
+                        &mut stream,
+                        "404 Not Found",
+                        &json!({ "error": format!("Template not found: {id}") }),
+                        false,
+                    );
+                };
+                let parsed: Value =
+                    serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+                let values_obj = parsed["values"].as_object();
+                let mut missing_inputs: Vec<String> = Vec::new();
+                let mut rendered = tpl["prompt"].as_str().unwrap_or("").to_string();
+                if let Some(inputs) = tpl["inputs"].as_array() {
+                    for inp in inputs {
+                        let name = inp["name"].as_str().unwrap_or("");
+                        let required = inp["required"].as_bool().unwrap_or(false);
+                        let provided = values_obj
+                            .and_then(|m| m.get(name))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let default_val = inp["default"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let final_val = provided.or(default_val);
+                        if let Some(val) = final_val {
+                            rendered = rendered.replace(&format!("{{{name}}}"), val);
+                        } else if required {
+                            missing_inputs.push(name.to_string());
+                        } else {
+                            rendered = rendered.replace(&format!("{{{name}}}"), "");
+                        }
+                    }
+                }
+                if !missing_inputs.is_empty() {
+                    return write_json(
+                        &mut stream,
+                        "400 Bad Request",
+                        &json!({
+                            "error": format!("Missing required input(s): {}", missing_inputs.join(", ")),
+                            "code": "missing_inputs",
+                            "id": id,
+                            "missing_inputs": missing_inputs,
+                        }),
+                        false,
+                    );
+                }
+                return write_json(
+                    &mut stream,
+                    "200 OK",
+                    &json!({
+                        "id": tpl["id"],
+                        "title": tpl["title"],
+                        "kind": tpl["kind"],
+                        "level": tpl["level"],
+                        "rendered": rendered,
+                        "missing_inputs": [],
+                        "needs_status": tpl["needs_status"],
+                        "missing_needs": tpl["missing_needs"],
+                        "ready": tpl["ready"],
+                    }),
+                    false,
+                );
+            }
+        } else if !rest.contains('/') && is_get {
+            let id = percent_decode(rest);
+            let Some(tpl) = preview_templates()
+                .into_iter()
+                .find(|t| t["id"].as_str() == Some(id.as_str()))
+            else {
+                return write_json(
+                    &mut stream,
+                    "404 Not Found",
+                    &json!({ "error": format!("Template not found: {id}") }),
+                    head_only,
+                );
+            };
+            return write_json(&mut stream, "200 OK", &tpl, head_only);
+        }
+    }
+
+    // --- Makers (/api/local/makers...) ---
+    if path == "/api/local/makers" && is_get {
+        return write_json(
+            &mut stream,
+            "200 OK",
+            &json!({
+                "makers": [
+                    {
+                        "id": "skill",
+                        "title": "Skill Maker",
+                        "level": "Guarded",
+                        "description": "Stage a reusable skill folder and validate its structure and safety checks before turning it on."
+                    },
+                    {
+                        "id": "mcp",
+                        "title": "MCP Maker",
+                        "level": "Guarded",
+                        "description": "Generate a local MCP server, test its tools in a scrubbed sandbox, and keep it disabled until reviewed."
+                    }
+                ],
+                "validation_rules": [
+                    "New items stay disabled until reviewed",
+                    "Secret scan runs before staging",
+                    "MCP sandbox check requires explicit approval"
+                ]
+            }),
+            head_only,
+        );
+    }
+
+    if path == "/api/local/makers/skill" && method == "POST" {
+        let parsed: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+        let name = parsed["name"].as_str().unwrap_or("").trim().to_string();
+        let description = parsed["description"].as_str().unwrap_or("").trim().to_string();
+        let instructions = parsed["instructions"].as_str().unwrap_or("").trim().to_string();
+        let valid_slug = !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+            && name
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+        if !valid_slug {
+            return write_json(
+                &mut stream,
+                "400 Bad Request",
+                &json!({
+                    "error": "Use a lowercase name with letters, numbers, dashes, or underscores (for example: release-notes).",
+                    "code": "invalid_name",
+                    "validation": {
+                        "valid": false,
+                        "errors": ["Skill name must be a lowercase slug."],
+                        "warnings": []
+                    }
+                }),
+                false,
+            );
+        }
+        if description.is_empty() || instructions.is_empty() {
+            return write_json(
+                &mut stream,
+                "400 Bad Request",
+                &json!({
+                    "error": "Provide a description and instructions for the skill.",
+                    "code": "bad_request",
+                    "validation": {
+                        "valid": false,
+                        "errors": ["Description and instructions are required."],
+                        "warnings": []
+                    }
+                }),
+                false,
+            );
+        }
+        let combined = format!("{description}\n{instructions}");
+        if combined.contains("BEGIN PRIVATE KEY")
+            || combined.contains("sk-live-")
+            || combined.contains("ghp_")
+        {
+            return write_json(
+                &mut stream,
+                "400 Bad Request",
+                &json!({
+                    "error": "Possible secret detected in skill text. Remove credentials before staging.",
+                    "code": "secret_detected",
+                    "validation": {
+                        "valid": false,
+                        "errors": ["Secret-like token found in skill instructions."],
+                        "warnings": []
+                    }
+                }),
+                false,
+            );
+        }
+        return write_json(
+            &mut stream,
+            "201 Created",
+            &json!({
+                "name": name,
+                "description": description,
+                "dir": format!("/home/user/.eva/skills-staged/{name}"),
+                "enabled": false,
+                "notice": "Not enabled yet — review before turning on",
+                "validation": {
+                    "valid": true,
+                    "errors": [],
+                    "warnings": []
+                }
+            }),
+            false,
+        );
+    }
+
+    if path == "/api/local/makers/mcp" && method == "POST" {
+        let parsed: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+        let id = parsed["id"].as_str().unwrap_or("").trim().to_string();
+        let name = parsed["name"].as_str().unwrap_or("").trim().to_string();
+        let tool_name = parsed["tool_name"].as_str().unwrap_or("").trim().to_string();
+        let tool_description = parsed["tool_description"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let validate = parsed["validate"].as_bool().unwrap_or(true);
+        let command_approved = parsed["command_approved"].as_bool().unwrap_or(false);
+
+        let valid_id = !id.is_empty()
+            && id
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+            && id
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+        if !valid_id || name.is_empty() || tool_name.is_empty() {
+            return write_json(
+                &mut stream,
+                "400 Bad Request",
+                &json!({
+                    "error": "Provide a lowercase server ID, name, and tool name.",
+                    "code": "bad_request"
+                }),
+                false,
+            );
+        }
+        if validate && !command_approved {
+            return write_json(
+                &mut stream,
+                "400 Bad Request",
+                &json!({
+                    "error": "Approve running the generated server in a scrubbed sandbox to test its tools.",
+                    "code": "approval_required"
+                }),
+                false,
+            );
+        }
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st
+            .custom_mcp_servers
+            .iter()
+            .any(|s| s["id"].as_str() == Some(id.as_str()))
+        {
+            return write_json(
+                &mut stream,
+                "409 Conflict",
+                &json!({
+                    "error": format!("A custom MCP server with id '{id}' already exists."),
+                    "code": "conflict"
+                }),
+                false,
+            );
+        }
+        let server = json!({
+            "id": id,
+            "name": name,
+            "transport": {
+                "kind": "stdio",
+                "command": format!("/home/user/.eva/mcp-generated/{id}/server"),
+                "args": []
+            },
+            "enabled": false,
+            "approved_command": command_approved,
+            "created_at": "2026-12-04T18:58:00Z",
+            "notes": format!("Generated by MCP Maker with tool {tool_name}")
+        });
+        st.custom_mcp_servers.push(server.clone());
+        let desc = if tool_description.is_empty() {
+            format!("Run {tool_name}")
+        } else {
+            tool_description
+        };
+        return write_json(
+            &mut stream,
+            "201 Created",
+            &json!({
+                "server": server,
+                "enabled": false,
+                "notice": "Not enabled yet — review before turning on",
+                "validation": {
+                    "ok": true,
+                    "sandboxed": validate,
+                    "tools": [
+                        {
+                            "name": tool_name,
+                            "description": desc
+                        }
+                    ]
+                }
+            }),
+            false,
+        );
+    }
+
+    // --- Code factories (/api/local/factories...) ---
+    if path == "/api/local/factories" && is_get {
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        let machine_param = query_param(query, "machine")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let machines: Vec<String> = st
+            .machines
+            .iter()
+            .filter_map(|m| m["name"].as_str().map(str::to_string))
+            .collect();
+        let factories: Vec<Value> = st
+            .factories
+            .iter()
+            .filter(|f| match machine_param.as_deref() {
+                None | Some("all") => true,
+                Some("local") => f.get("machine").and_then(Value::as_str).is_none(),
+                Some(target) => f
+                    .get("machine")
+                    .and_then(Value::as_str)
+                    .is_some_and(|m| m.eq_ignore_ascii_case(target)),
+            })
+            .map(|f| {
+                let mut item = f.clone();
+                add_effective_level(&mut item, &st.work_level);
+                item
+            })
+            .collect();
+        let selected = machine_param.as_deref().unwrap_or("all");
+        return write_json(
+            &mut stream,
+            "200 OK",
+            &json!({
+                "factories": factories,
+                "machine": selected,
+                "machines": machines,
+                "warnings": []
+            }),
+            head_only,
+        );
+    }
+
+    if path == "/api/local/factories/prepare" && method == "POST" {
+        let parsed: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+        let folder = parsed["folder"].as_str().unwrap_or("").trim().to_string();
+        let name = parsed["name"].as_str().unwrap_or("").trim().to_string();
+        if folder.is_empty() || name.is_empty() {
+            return write_json(
+                &mut stream,
+                "400 Bad Request",
+                &json!({ "error": "Folder and factory name are required." }),
+                false,
+            );
+        }
+        let checks: Vec<String> = parsed["checks"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_else(|| vec!["cargo test".to_string()]);
+        let worker = parsed["worker"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("auto")
+            .to_string();
+        let level = parsed["level"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("guarded")
+            .to_lowercase();
+        let rules_file = parsed["rules_file"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        {
+            let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(refusal) = above_work_level_refusal(&level, &st.work_level) {
+                drop(st);
+                return write_json(&mut stream, "409 Conflict", &refusal, false);
+            }
+        }
+        let autonomous = level == "autonomous";
+        let recipe = json!({
+            "version": 1,
+            "name": name,
+            "folder": folder,
+            "checks": checks,
+            "worker": worker,
+            "rules_file": rules_file,
+            "level": level,
+            "repair_passes": if autonomous { 3 } else { 1 },
+            "deliver": { "mode": "branch", "merge_to_main": false },
+            "limits": {},
+            "plugins": [],
+            "kits": [],
+            "stages": { "critic": false, "reviewers": false, "negative_test": false },
+            "protected_paths": ["tests/**", "Cargo.toml", "Cargo.lock"]
+        });
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        let confirm_id = format!("confirm-preview-{}", st.next_factory_confirm_id);
+        st.next_factory_confirm_id += 1;
+        st.pending_factory_confirms
+            .insert(confirm_id.clone(), recipe.clone());
+        return write_json(
+            &mut stream,
+            "200 OK",
+            &json!({
+                "confirm_id": confirm_id,
+                "expires_in_secs": 300,
+                "folder": folder,
+                "recipe": recipe,
+                "checks_to_run": checks,
+                "keep_in_folder": false,
+                "trust_required": true,
+                "autonomous": autonomous
+            }),
+            false,
+        );
+    }
+
+    if path == "/api/local/factories/confirm" && method == "POST" {
+        let parsed: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+        let confirm_id = parsed["confirm_id"].as_str().unwrap_or("").trim().to_string();
+        let trust = parsed["trust"].as_bool().unwrap_or(false);
+        if !trust {
+            return write_json(
+                &mut stream,
+                "400 Bad Request",
+                &json!({ "error": "Folder trust is required before running checks.", "code": "trust_required" }),
+                false,
+            );
+        }
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(recipe) = st.pending_factory_confirms.remove(&confirm_id) else {
+            return write_json(
+                &mut stream,
+                "404 Not Found",
+                &json!({ "error": "Confirmation id was not found or already used.", "code": "confirm_not_found" }),
+                false,
+            );
+        };
+        let checks: Vec<String> = recipe["checks"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        if let Some(bad) = checks.iter().find(|c| c.contains("fail-check") || c.trim() == "false") {
+            return write_json(
+                &mut stream,
+                "422 Unprocessable Entity",
+                &json!({
+                    "error": format!("Baseline check failed: {bad}"),
+                    "code": "checks_failed",
+                    "failed_command": bad,
+                    "output_tail": "test result: FAILED. 0 passed; 1 failed"
+                }),
+                false,
+            );
+        }
+        let name = recipe["name"].as_str().unwrap_or("demo-app").to_string();
+        let level = recipe["level"].as_str().unwrap_or("guarded").to_string();
+        let autonomous = level == "autonomous";
+        let summary = json!({
+            "name": name,
+            "folder": recipe["folder"],
+            "level": level,
+            "autonomous": autonomous,
+            "worker": recipe["worker"],
+            "rules_file": recipe["rules_file"],
+            "checks": recipe["checks"],
+            "checks_proven": true,
+            "deliver": recipe["deliver"],
+            "limits": recipe["limits"]
+        });
+        st.factories.retain(|f| f["name"].as_str() != Some(name.as_str()));
+        st.factories.push(summary);
+        return write_json(
+            &mut stream,
+            "201 Created",
+            &json!({
+                "recipe": recipe,
+                "state": { "checks_proven": true, "keep_in_folder": false },
+                "autonomous": autonomous
+            }),
+            false,
+        );
+    }
+
+    if let Some(rest) = path.strip_prefix("/api/local/factories/") {
+        if let Some(raw_name) = rest.strip_suffix("/graph") {
+            if is_get && !raw_name.is_empty() && !raw_name.contains('/') {
+                let name = percent_decode(raw_name);
+                let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(factory) = st.factories.iter().find(|f| f["name"].as_str() == Some(name.as_str())) {
+                    let mut graph = local_factory_graph_json(factory);
+                    add_effective_level(&mut graph, &st.work_level);
+                    return write_json(&mut stream, "200 OK", &graph, head_only);
+                }
+                return write_json(
+                    &mut stream,
+                    "404 Not Found",
+                    &json!({ "error": format!("Code factory '{name}' was not found.") }),
+                    head_only,
+                );
+            }
+        } else if let Some(raw_name) = rest.strip_suffix("/level") {
+            if (method == "PUT" || method == "POST") && !raw_name.is_empty() && !raw_name.contains('/') {
+                let name = percent_decode(raw_name);
+                let parsed: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+                let level = parsed["level"].as_str().unwrap_or("guarded").trim().to_lowercase();
+                let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(refusal) = above_work_level_refusal(&level, &st.work_level) {
+                    drop(st);
+                    return write_json(&mut stream, "409 Conflict", &refusal, false);
+                }
+                let work_level = st.work_level.clone();
+                let Some(factory) = st.factories.iter_mut().find(|f| f["name"].as_str() == Some(name.as_str())) else {
+                    return write_json(
+                        &mut stream,
+                        "404 Not Found",
+                        &json!({ "error": format!("Code factory '{name}' was not found.") }),
+                        false,
+                    );
+                };
+                if level == "autonomous" {
+                    let confirm = parsed["confirm"].as_str().unwrap_or("").trim();
+                    let minutes = parsed["minutes_per_run"].as_u64().unwrap_or(0);
+                    let at_once = parsed["runs_at_once"].as_u64().unwrap_or(0);
+                    let per_day = parsed["runs_per_day"].as_u64().unwrap_or(0);
+                    if confirm != name {
+                        return write_json(
+                            &mut stream,
+                            "400 Bad Request",
+                            &json!({ "error": "Repeat the factory name to confirm Autonomous mode." }),
+                            false,
+                        );
+                    }
+                    if minutes == 0 || at_once == 0 || per_day == 0 {
+                        return write_json(
+                            &mut stream,
+                            "400 Bad Request",
+                            &json!({ "error": "Autonomous mode requires minutes_per_run, runs_at_once, and runs_per_day." }),
+                            false,
+                        );
+                    }
+                    factory["limits"] = json!({
+                        "minutes_per_run": minutes,
+                        "runs_at_once": at_once,
+                        "runs_per_day": per_day
+                    });
+                }
+                let autonomous = level == "autonomous";
+                factory["level"] = json!(level);
+                factory["autonomous"] = json!(autonomous);
+                let mut resp = json!({
+                    "name": name,
+                    "level": factory["level"],
+                    "autonomous": autonomous,
+                    "autonomous_mark": if autonomous { Some("[AUTONOMOUS]") } else { None },
+                    "limits": factory["limits"],
+                    "deliver": factory["deliver"],
+                    "repair_passes": if autonomous { 3 } else { 1 }
+                });
+                add_effective_level(&mut resp, &work_level);
+                return write_json(&mut stream, "200 OK", &resp, false);
+            }
+        } else if let Some(raw_name) = rest.strip_suffix("/run") {
+            if method == "POST" && !raw_name.is_empty() && !raw_name.contains('/') {
+                let name = percent_decode(raw_name);
+                let parsed: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+                let task = parsed["task"].as_str().unwrap_or("").trim().to_string();
+                let dry_run = parsed["dry_run"].as_bool().unwrap_or(false);
+                let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(factory) = st.factories.iter().find(|f| f["name"].as_str() == Some(name.as_str())) else {
+                    return write_json(
+                        &mut stream,
+                        "404 Not Found",
+                        &json!({ "error": format!("Code factory '{name}' was not found.") }),
+                        false,
+                    );
+                };
+                let folder = factory["folder"].as_str().unwrap_or("/home/user/demo-repo");
+                let worker = factory["worker"].as_str().unwrap_or("auto");
+                let level = factory["level"].as_str().unwrap_or("guarded");
+                let autonomous = factory["autonomous"].as_bool().unwrap_or(false);
+                let cmd_line = format!(
+                    "wb run '{task}' --repo {folder} --workflow sdlc --profile {worker}"
+                );
+                let mut resp = json!({
+                    "name": name,
+                    "level": level,
+                    "autonomous": autonomous,
+                    "dry_run": dry_run,
+                    "program": "wb",
+                    "args": ["run", task, "--repo", folder, "--workflow", "sdlc", "--profile", worker],
+                    "command_line": cmd_line,
+                    "notices": []
+                });
+                if !dry_run {
+                    resp["exit_code"] = json!(0);
+                    resp["stdout"] = json!("Run finished cleanly.");
+                    resp["stderr"] = json!("");
+                }
+                return write_json(&mut stream, "200 OK", &resp, false);
+            }
+        } else if !rest.is_empty() && !rest.contains('/') {
+            let name = percent_decode(rest);
+            if is_get {
+                let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(factory) = st.factories.iter().find(|f| f["name"].as_str() == Some(name.as_str())) {
+                    let mut detail = json!({
+                            "recipe": {
+                                "version": 1,
+                                "name": factory["name"],
+                                "folder": factory["folder"],
+                                "checks": factory["checks"],
+                                "worker": factory["worker"],
+                                "rules_file": factory["rules_file"],
+                                "level": factory["level"],
+                                "repair_passes": 1,
+                                "deliver": factory["deliver"],
+                                "limits": factory["limits"],
+                                "plugins": [],
+                                "kits": [],
+                                "stages": { "critic": false, "reviewers": false, "negative_test": false },
+                                "protected_paths": ["tests/**", "Cargo.toml", "Cargo.lock"]
+                            },
+                            "state": {
+                                "checks_proven": factory["checks_proven"],
+                                "keep_in_folder": false
+                            },
+                            "autonomous": factory["autonomous"],
+                            "level": factory["level"]
+                        });
+                    add_effective_level(&mut detail, &st.work_level);
+                    return write_json(&mut stream, "200 OK", &detail, head_only);
+                }
+                return write_json(
+                    &mut stream,
+                    "404 Not Found",
+                    &json!({ "error": format!("Code factory '{name}' was not found.") }),
+                    head_only,
+                );
+            }
+            if method == "DELETE" {
+                let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                let before = st.factories.len();
+                st.factories.retain(|f| f["name"].as_str() != Some(name.as_str()));
+                if st.factories.len() == before {
+                    return write_json(
+                        &mut stream,
+                        "404 Not Found",
+                        &json!({ "error": format!("Code factory '{name}' was not found.") }),
+                        false,
+                    );
+                }
+                return write_json(
+                    &mut stream,
+                    "200 OK",
+                    &json!({ "removed": true, "name": name }),
+                    false,
+                );
+            }
+        }
+    }
+
+    // --- Local machine & models (/api/local/*) ---
+    if path.starts_with("/api/local/") && is_get {
+        let fresh = matches!(
+            query_param(query, "fresh")
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("1" | "true" | "yes")
+        );
+        let checked_at = {
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            if fresh {
+                st.local_checks += 1;
+            }
+            format!("2026-12-03T16:40:{:02}Z", (st.local_checks % 60))
+        };
+
+        match path {
+            "/api/local/hardware" => {
+                return write_json(&mut stream, "200 OK", &local_hardware_json(&checked_at), head_only);
+            }
+            "/api/local/doctor" => {
+                return write_json(&mut stream, "200 OK", &local_doctor_json(&checked_at, ctx.scenario), head_only);
+            }
+            "/api/local/servers" => {
+                return write_json(&mut stream, "200 OK", &local_servers_json(&checked_at, ctx.scenario), head_only);
+            }
+            "/api/local/recommendation" => {
+                return write_json(
+                    &mut stream,
+                    "200 OK",
+                    &local_recommendation_json(&checked_at),
+                    head_only,
+                );
+            }
+            "/api/local/models" => {
+                return write_json(&mut stream, "200 OK", &local_models_json(&checked_at), head_only);
+            }
+            "/api/local/machines" => {
+                let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                return write_json(
+                    &mut stream,
+                    "200 OK",
+                    &json!({
+                        "checked_at": checked_at,
+                        "add_command": "eva machines add <name> <user@host>",
+                        "machines": st.machines
+                    }),
+                    head_only,
+                );
+            }
+            "/api/local/plugins" => {
+                return write_json(&mut stream, "200 OK", &local_plugins_json(&checked_at), head_only);
+            }
+            "/api/local/kits" => {
+                return write_json(&mut stream, "200 OK", &local_kits_json(&checked_at), head_only);
+            }
+            "/api/local/lanes" => {
+                let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut lanes = local_lanes_json(&checked_at, ctx.scenario);
+                follow_model_order(&mut lanes, ctx.scenario, &st.models);
+                return write_json(&mut stream, "200 OK", &lanes, head_only);
+            }
+            "/api/local/packs" => {
+                let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                return write_json(
+                    &mut stream,
+                    "200 OK",
+                    &local_packs_json(&checked_at, &st.pack_states, ctx.scenario),
+                    head_only,
+                );
+            }
+            "/api/local/sessions" => {
+                let raw_folder = query_param(query, "folder");
+                let folder = match raw_folder {
+                    Some(raw) => raw.trim().to_string(),
+                    None => "/home/user/demo-repo".to_string(),
+                };
+                if folder.is_empty()
+                    || folder.contains("does-not-exist")
+                    || folder.contains("nonexistent")
+                    || folder.contains("missing")
+                {
+                    return write_json(
+                        &mut stream,
+                        "400 Bad Request",
+                        &json!({
+                            "error": "Choose an existing folder.",
+                            "code": "bad_request"
+                        }),
+                        head_only,
+                    );
+                }
+                let limit = query_param(query, "limit")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .map(|n| n.clamp(1, 100))
+                    .unwrap_or(20);
+                let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                return write_json(
+                    &mut stream,
+                    "200 OK",
+                    &local_sessions_json(&checked_at, &folder, limit, &st.ended_sessions),
+                    head_only,
+                );
+            }
+            "/api/local/update-status" => {
+                return write_json(
+                    &mut stream,
+                    "200 OK",
+                    &local_update_status_json(),
+                    head_only,
+                );
+            }
+            _ => {
+                if let Some(rest) = path.strip_prefix("/api/local/packs/") {
+                    if let Some(pack_id) = rest.strip_suffix("/plan") {
+                        if !pack_id.is_empty() && !pack_id.contains('/') {
+                            let without_local = matches!(
+                                query_param(query, "without_local_model")
+                                    .as_deref()
+                                    .map(str::to_ascii_lowercase)
+                                    .as_deref(),
+                                Some("1" | "true" | "yes")
+                            );
+                            let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(plan) =
+                                local_pack_plan_json(&checked_at, pack_id, without_local, &st.pack_states)
+                            {
+                                return write_json(&mut stream, "200 OK", &plan, head_only);
+                            }
+                            return write_json(
+                                &mut stream,
+                                "404 Not Found",
+                                &json!({ "error": format!("Unknown pack '{pack_id}'.") }),
+                                head_only,
+                            );
+                        }
+                    }
+                    if let Some(job_id) = rest.strip_prefix("jobs/") {
+                        if !job_id.is_empty() && !job_id.contains('/') {
+                            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                            let matches_job = st
+                                .active_pack_job
+                                .as_ref()
+                                .is_some_and(|j| j.job_id == job_id);
+                            if !matches_job {
+                                return write_json(
+                                    &mut stream,
+                                    "404 Not Found",
+                                    &json!({ "error": format!("Setup job '{job_id}' was not found.") }),
+                                    head_only,
+                                );
+                            }
+                            let (finished_pack, report) = {
+                                let job = st.active_pack_job.as_mut().unwrap();
+                                if job.state == "running" {
+                                    job.polls += 1;
+                                    if job.polls >= 4 {
+                                        job.state = "done".to_string();
+                                    }
+                                }
+                                let rep = preview_pack_job_json(job, &checked_at);
+                                let fin = if job.state == "done" {
+                                    Some(job.pack_id.clone())
+                                } else {
+                                    None
+                                };
+                                (fin, rep)
+                            };
+                            if let Some(pid) = finished_pack {
+                                st.pack_states.insert(pid, json!({ "state": "ready" }));
+                            }
+                            return write_json(&mut stream, "200 OK", &report, head_only);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // --- Static web assets ---
+    if is_get {
+        if path == "/favicon.ico" {
+            return write_response(&mut stream, "204 No Content", "image/x-icon", b"", true);
+        }
+        if let Some(item) = asset(path) {
+            return write_response(&mut stream, "200 OK", item.content_type, item.bytes, head_only);
+        }
+    }
+
+    write_response(
+        &mut stream,
+        "404 Not Found",
+        "text/plain; charset=utf-8",
+        b"Not found",
+        head_only,
+    )
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn query_param(query: &str, name: &str) -> Option<String> {
+    for pair in query.split('&').filter(|s| !s.is_empty()) {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == name {
+                return Some(percent_decode(v));
+            }
+        }
+    }
+    None
+}
+
+fn canned_reply_markdown(user_text: &str) -> String {
+    format!(
+        "Here is a quick summary for **\"{user_text}\"**.\n\n\
+         ### Current status\n\n\
+         - **Active run:** `Fix the flaky login test in web-app` is in the Build stage.\n\
+         - **Waiting for you:** `Plan the settings page refactor` needs your approval to continue.\n\
+         - **Held back:** `Clean up unused database indexes` stopped during safety checks.\n\n\
+         ### Suggested next steps\n\n\
+         1. Review the waiting settings page refactor plan.\n\
+         2. Check the held-back database migration guardrail.\n\n\
+         | Run | Status | What happened |\n\
+         | --- | --- | --- |\n\
+         | Fix the flaky login test in web-app | Running | Running the login integration test suite in demo-repo. |\n\
+         | Plan the settings page refactor | Waiting for you | Proposed plan is ready for review before editing files. |\n\
+         | Clean up unused database indexes | Held back | Touched a protected production migration file outside scope. |\n\n\
+         You can inspect the full timeline on the [Runs page](#/runs), or run:\n\n\
+         ```bash\n\
+         wb status\n\
+         ```\n"
+    )
+}
+
+fn record_canned_turn(
+    ctx: &ServerContext,
+    dot_id: &str,
+    thread_id: &str,
+    user_text: &str,
+    separate_notices: bool,
+) -> Value {
+    let reply_text = canned_reply_markdown(user_text);
+    let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+    let user_id = st.next_msg_id;
+    st.next_msg_id += 1;
+    let reply_id = st.next_msg_id;
+    st.next_msg_id += 1;
+
+    st.messages.push(json!({
+        "id": user_id,
+        "dot_id": dot_id,
+        "thread_id": thread_id,
+        "sender": "user",
+        "model_used": "",
+        "content": user_text,
+        "created_at": "2026-12-03T16:40:01Z"
+    }));
+    let mut saved = json!({
+        "id": reply_id,
+        "dot_id": dot_id,
+        "thread_id": thread_id,
+        "sender": "assistant",
+        "model_used": "demo-model",
+        "content": reply_text,
+        "tools_used": [
+            {
+                "name": "read_page",
+                "summary": "Read Workbench runs overview page",
+                "failed": false,
+                "duration_ms": 340
+            },
+            {
+                "name": "read_page",
+                "summary": "Read waiting approvals page",
+                "failed": true,
+                "duration_ms": 120
+            },
+            {
+                "name": "open_skill",
+                "summary": "Opened daily-status skill",
+                "failed": false,
+                "duration_ms": 85
+            }
+        ],
+        "tools_used_omitted": 2,
+        "created_at": "2026-12-03T16:40:03Z"
+    });
+    if separate_notices {
+        if let Some(obj) = saved.as_object_mut() {
+            obj.insert(
+                "notices".into(),
+                json!([
+                    {
+                        "kind": "backup_model",
+                        "text": "Answered with the backup model while the primary model was busy."
+                    },
+                    {
+                        "kind": "draft_saved",
+                        "text": "Saved a draft summary for your review."
+                    },
+                    {
+                        "kind": "needs_approval",
+                        "text": "Asked for your approval before continuing the paused run."
+                    }
+                ]),
+            );
+        }
+    }
+    st.messages.push(saved.clone());
+    if let Some(thread) = st
+        .threads
+        .iter_mut()
+        .find(|t| t["id"].as_str() == Some(thread_id) && t["dot_id"].as_str() == Some(dot_id))
+    {
+        thread["updated_at"] = json!("2026-12-03T16:40:03Z");
+    }
+    saved
+}
+
+fn stream_canned_chat(
+    stream: &mut TcpStream,
+    ctx: &ServerContext,
+    dot_id: &str,
+    thread_id: &str,
+    user_text: &str,
+    separate_notices: bool,
+) -> io::Result<()> {
+    let header = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: text/event-stream; charset=utf-8\r\n\
+         Content-Security-Policy: {CSP}\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Cache-Control: no-store\r\n\
+         Connection: close\r\n\r\n"
+    );
+    stream.write_all(header.as_bytes())?;
+    stream.flush()?;
+
+    let turn_id = "turn-preview-1";
+    let steps = [
+        (
+            1,
+            "tool",
+            "Checking Workbench runs",
+            vec![],
+        ),
+        (
+            2,
+            "tool",
+            "Checking waiting approvals",
+            vec![json!({ "label": "Checked Workbench runs", "kind": "source_done", "secs": 1 })],
+        ),
+        (
+            3,
+            "model",
+            "Writing answer",
+            vec![
+                json!({ "label": "Checked waiting approvals", "kind": "source_done", "secs": 1 }),
+                json!({ "label": "Checked Workbench runs", "kind": "source_done", "secs": 1 }),
+            ],
+        ),
+    ];
+
+    for (seq, state_name, step_label, recent) in steps {
+        let payload = json!({
+            "turn_id": turn_id,
+            "dot_id": dot_id,
+            "thread_id": thread_id,
+            "seq": seq,
+            "state": state_name,
+            "running": true,
+            "outcome": null,
+            "step": step_label,
+            "tool": if state_name == "tool" { json!("Workbench") } else { Value::Null },
+            "model": "demo-model",
+            "source": "Workbench",
+            "started_at": "2026-12-03T16:40:01.000Z",
+            "quiet_since": "2026-12-03T16:40:01.000Z",
+            "recent": recent,
+        });
+        write_sse_event(stream, "activity", &payload)?;
+        thread::sleep(Duration::from_millis(80));
+    }
+
+    let lower_text = user_text.to_ascii_lowercase();
+    if lower_text.contains("approval") {
+        let should_wait = lower_text.contains("wait");
+        let card_id = if should_wait {
+            "apr-harness-wait-01"
+        } else {
+            "apr-harness-01"
+        };
+        let cmd = "cargo test --workspace -- --nocapture --test-threads=1";
+        let payload_json = json!({
+            "tool": "run_command",
+            "summary": "Run a command in demo-repo",
+            "detail": cmd,
+            "workspace": "/home/user/demo-repo",
+            "dot_id": dot_id,
+            "thread_id": thread_id,
+            "turn_id": turn_id,
+        })
+        .to_string();
+        {
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = st
+                .approvals
+                .iter_mut()
+                .find(|a| a["id"].as_str() == Some(card_id))
+            {
+                if should_wait {
+                    existing["status"] = json!("pending");
+                    existing["source_dot"] = json!(dot_id);
+                    existing["action_payload_json"] = json!(payload_json);
+                    existing["decided_at"] = Value::Null;
+                    existing["decision_note"] = Value::Null;
+                }
+            } else {
+                st.approvals.push(json!({
+                    "id": card_id,
+                    "dedupe_key": format!("harness-tool:{card_id}"),
+                    "source_dot": dot_id,
+                    "kind": "harness_tool",
+                    "title": "Run a command in demo-repo",
+                    "body": format!("Command:\n{cmd}"),
+                    "action_payload_json": payload_json,
+                    "status": "pending",
+                    "created_at": "2026-12-03T16:39:00Z",
+                    "decided_at": null,
+                    "decision_note": null,
+                    "decided_by": null,
+                    "decided_via": null,
+                    "execution": null
+                }));
+            }
+        }
+        let approval_activity = json!({
+            "turn_id": turn_id,
+            "dot_id": dot_id,
+            "thread_id": thread_id,
+            "seq": 3,
+            "state": "approval",
+            "approval_id": card_id,
+            "running": true,
+            "outcome": null,
+            "step": "Waiting for your approval",
+            "tool": "run_command",
+            "model": "demo-model",
+            "source": null,
+            "started_at": "2026-12-03T16:40:01.000Z",
+            "quiet_since": "2026-12-03T16:40:02.000Z",
+            "recent": [
+                { "label": "Checked Workbench runs", "kind": "source_done", "secs": 1 }
+            ]
+        });
+        write_sse_event(stream, "activity", &approval_activity)?;
+        if should_wait {
+            for _ in 0..80 {
+                let decided = {
+                    let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.approvals
+                        .iter()
+                        .find(|a| a["id"].as_str() == Some(card_id))
+                        .and_then(|a| a["status"].as_str())
+                        .is_some_and(|s| s != "pending")
+                };
+                if decided {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(30));
+            }
+        } else {
+            thread::sleep(Duration::from_millis(120));
+        }
+    }
+
+    let saved = record_canned_turn(ctx, dot_id, thread_id, user_text, separate_notices);
+    let full_text = saved["content"].as_str().unwrap_or("");
+    let chunks: Vec<&str> = full_text.split("\n\n").collect();
+    for (idx, part) in chunks.iter().enumerate() {
+        let piece = if idx + 1 < chunks.len() {
+            format!("{part}\n\n")
+        } else {
+            (*part).to_string()
+        };
+        write_sse_event(stream, "chunk", &json!({ "delta": piece }))?;
+        thread::sleep(Duration::from_millis(45));
+    }
+
+    let final_activity = json!({
+        "turn_id": turn_id,
+        "dot_id": dot_id,
+        "thread_id": thread_id,
+        "seq": 4,
+        "state": "done",
+        "running": false,
+        "outcome": "done",
+        "step": "Answered",
+        "tool": null,
+        "model": "demo-model",
+        "source": null,
+        "started_at": "2026-12-03T16:40:01.000Z",
+        "quiet_since": "2026-12-03T16:40:03.000Z",
+        "recent": [
+            { "label": "Drafted summary with demo-model", "kind": "model", "secs": 1 },
+            { "label": "Checked waiting approvals", "kind": "source_done", "secs": 1 },
+            { "label": "Checked Workbench runs", "kind": "source_done", "secs": 1 }
+        ]
+    });
+    write_sse_event(stream, "activity", &final_activity)?;
+    write_sse_event(
+        stream,
+        "reply",
+        &json!({
+            "reply": saved,
+            "tools_used": saved["tools_used"],
+            "tools_used_omitted": saved["tools_used_omitted"],
+            "adc_needs_reauth": false
+        }),
+    )
+}
+
+fn write_sse_event(stream: &mut TcpStream, name: &str, payload: &Value) -> io::Result<()> {
+    let line = format!("event: {name}\ndata: {payload}\n\n");
+    stream.write_all(line.as_bytes())?;
+    stream.flush()
+}
+
+fn local_hardware_json(checked_at: &str) -> Value {
+    json!({
+        "checked_at": checked_at,
+        "hardware": {
+            "schema": 1,
+            "os": "linux",
+            "arch": "x86_64",
+            "cpu": "Demo 8-Core Processor",
+            "cpu_cores": 8,
+            "ram_gib": 32.0,
+            "ram_free_gib": 21.4,
+            "unified": false,
+            "gpus": [
+                {
+                    "name": "Demo Graphics 16 GB",
+                    "vendor": "amd",
+                    "vram_gib": 16.0,
+                    "free_gib": 14.2,
+                    "backend": "vulkan",
+                    "unified": false,
+                    "discrete": true
+                }
+            ],
+            "primary": 0,
+            "gpu_vendor": "amd",
+            "backend": "vulkan",
+            "memory_kind": "vram",
+            "memory_gib": 16.0,
+            "free_gib": 14.2,
+            "working_set_gib": null,
+            "working_set_source": null,
+            "label": "Demo Graphics 16 GB · 16.0 GiB VRAM (Vulkan)",
+            "unknown": [],
+            "notes": ["Vulkan compute driver detected and ready for local models."]
+        }
+    })
+}
+
+fn local_doctor_json(checked_at: &str, scenario: PreviewScenario) -> Value {
+    match scenario {
+        PreviewScenario::NothingSetUp => json!({
+            "checked_at": checked_at,
+            "rows": [
+                {
+                    "id": "git",
+                    "title": "Git",
+                    "status": "ok",
+                    "detail": "git 2.47.0 is installed and ready.",
+                    "fix": ""
+                },
+                {
+                    "id": "storage",
+                    "title": "Disk space",
+                    "status": "ok",
+                    "detail": "118 GiB free on the local models volume.",
+                    "fix": ""
+                },
+                {
+                    "id": "gpu",
+                    "title": "Graphics acceleration",
+                    "status": "ok",
+                    "detail": "Vulkan device Demo Graphics 16 GB (16.0 GiB VRAM) is available.",
+                    "fix": ""
+                },
+                {
+                    "id": "cli-omp",
+                    "title": "OMP",
+                    "status": "skip",
+                    "detail": "Not installed.",
+                    "fix": "Install OMP from its vendor install page."
+                },
+                {
+                    "id": "cli-claude-code",
+                    "title": "Claude Code",
+                    "status": "skip",
+                    "detail": "Not installed.",
+                    "fix": "Install Claude Code from its vendor install page."
+                },
+                {
+                    "id": "cli-codex",
+                    "title": "Codex",
+                    "status": "skip",
+                    "detail": "Not installed.",
+                    "fix": "Install Codex from its vendor install page."
+                },
+                {
+                    "id": "agents",
+                    "title": "Agent CLIs",
+                    "status": "fail",
+                    "detail": "No agent CLI is installed.",
+                    "fix": "Install at least one agent CLI (such as OMP, Claude Code, or Codex) from its vendor's install page, or run: eva setup"
+                },
+                {
+                    "id": "google-signin",
+                    "title": "Google sign-in",
+                    "status": "warn",
+                    "detail": "No Google sign-in is saved on this computer.",
+                    "fix": "Run: gcloud auth application-default login"
+                }
+            ],
+            "counts": {
+                "ok": 3,
+                "warn": 1,
+                "fail": 1,
+                "skip": 3
+            }
+        }),
+        PreviewScenario::ModelFoundNoLane => json!({
+            "checked_at": checked_at,
+            "rows": [
+                {
+                    "id": "git",
+                    "title": "Git",
+                    "status": "ok",
+                    "detail": "git 2.47.0 is installed and ready.",
+                    "fix": ""
+                },
+                {
+                    "id": "storage",
+                    "title": "Disk space",
+                    "status": "ok",
+                    "detail": "118 GiB free on the local models volume.",
+                    "fix": ""
+                },
+                {
+                    "id": "gpu",
+                    "title": "Graphics acceleration",
+                    "status": "ok",
+                    "detail": "Vulkan device Demo Graphics 16 GB (16.0 GiB VRAM) is available.",
+                    "fix": ""
+                },
+                {
+                    "id": "cli-omp",
+                    "title": "OMP",
+                    "status": "ok",
+                    "detail": "19.1.0 at /usr/local/bin/omp",
+                    "fix": ""
+                },
+                {
+                    "id": "cli-claude-code",
+                    "title": "Claude Code",
+                    "status": "skip",
+                    "detail": "Not installed.",
+                    "fix": "Install Claude Code from its vendor install page."
+                },
+                {
+                    "id": "cli-codex",
+                    "title": "Codex",
+                    "status": "skip",
+                    "detail": "Not installed.",
+                    "fix": "Install Codex from its vendor install page."
+                },
+                {
+                    "id": "agents",
+                    "title": "Agent CLIs",
+                    "status": "ok",
+                    "detail": "1 of 3 installed.",
+                    "fix": ""
+                },
+                {
+                    "id": "google-signin",
+                    "title": "Google sign-in",
+                    "status": "ok",
+                    "detail": "Working.",
+                    "fix": ""
+                }
+            ],
+            "counts": {
+                "ok": 6,
+                "warn": 0,
+                "fail": 0,
+                "skip": 2
+            }
+        }),
+        PreviewScenario::Default | PreviewScenario::AllDone => json!({
+            "checked_at": checked_at,
+            "rows": [
+                {
+                    "id": "git",
+                    "title": "Git",
+                    "status": "ok",
+                    "detail": "git 2.47.0 is installed and ready.",
+                    "fix": ""
+                },
+                {
+                    "id": "storage",
+                    "title": "Disk space",
+                    "status": "ok",
+                    "detail": "118 GiB free on the local models volume.",
+                    "fix": ""
+                },
+                {
+                    "id": "gpu",
+                    "title": "Graphics acceleration",
+                    "status": "ok",
+                    "detail": "Vulkan device Demo Graphics 16 GB (16.0 GiB VRAM) is available.",
+                    "fix": ""
+                },
+                {
+                    "id": "vault",
+                    "title": "Credential vault",
+                    "status": "warn",
+                    "detail": "System keyring is locked; vendor tools will prompt when needed.",
+                    "fix": "Unlock your desktop keyring or sign in to each vendor CLI directly."
+                },
+                {
+                    "id": "state_dir_perms",
+                    "title": "Eva folder permissions",
+                    "status": "warn",
+                    "detail": "/home/user/.eva is readable by other users on this computer.",
+                    "fix": "Run: chmod 700 /home/user/.eva"
+                },
+                {
+                    "id": "model_server",
+                    "title": "Local model server",
+                    "status": "ok",
+                    "detail": "Found 1 running server on localhost.",
+                    "fix": ""
+                },
+                {
+                    "id": "cli-omp",
+                    "title": "OMP",
+                    "status": "ok",
+                    "detail": "19.1.0 at /usr/local/bin/omp",
+                    "fix": ""
+                },
+                {
+                    "id": "cli-claude-code",
+                    "title": "Claude Code",
+                    "status": "ok",
+                    "detail": "1.0.12 at /usr/local/bin/claude",
+                    "fix": ""
+                },
+                {
+                    "id": "cli-codex",
+                    "title": "Codex",
+                    "status": "skip",
+                    "detail": "Not installed.",
+                    "fix": "Install Codex from its vendor install page."
+                },
+                {
+                    "id": "agents",
+                    "title": "Agent CLIs",
+                    "status": "ok",
+                    "detail": "2 of 3 installed.",
+                    "fix": ""
+                },
+                {
+                    "id": "google-signin",
+                    "title": "Google sign-in",
+                    "status": "ok",
+                    "detail": "Working.",
+                    "fix": ""
+                }
+            ],
+            "counts": {
+                "ok": 8,
+                "warn": 2,
+                "fail": 0,
+                "skip": 1
+            }
+        }),
+    }
+}
+
+fn local_servers_json(checked_at: &str, scenario: PreviewScenario) -> Value {
+    if scenario == PreviewScenario::NothingSetUp {
+        return json!({
+            "checked_at": checked_at,
+            "endpoints": [],
+            "hints": [
+                {
+                    "id": "local_only",
+                    "text": "Only servers listening on this computer (127.0.0.1) are checked here."
+                }
+            ]
+        });
+    }
+    json!({
+        "checked_at": checked_at,
+        "endpoints": [
+            {
+                "base": "http://127.0.0.1:11434",
+                "port": 11434,
+                "kind": "ollama",
+                "label": "Ollama (127.0.0.1:11434)",
+                "auth": "none",
+                "models": [
+                    {
+                        "id": "qwen2.5-coder:14b",
+                        "context": 32768,
+                        "loaded": true
+                    },
+                    {
+                        "id": "llama3.2:3b",
+                        "context": 16384,
+                        "loaded": false
+                    }
+                ],
+                "protocols": {
+                    "openai": true,
+                    "anthropic": false,
+                    "ollama": true
+                },
+                "compat": {},
+                "warnings": [],
+                "connection_id": ""
+            }
+        ],
+        "hints": [
+            {
+                "id": "local_only",
+                "text": "Only servers listening on this computer (127.0.0.1) are checked here."
+            }
+        ]
+    })
+}
+
+fn local_recommendation_json(checked_at: &str) -> Value {
+    json!({
+        "checked_at": checked_at,
+        "hardware": {
+            "backend": "vulkan",
+            "ram_gib": 32.0,
+            "memory_gib": 16.0,
+            "free_gib": 14.2,
+            "working_set_gib": null,
+            "gpu_vendor": "amd",
+            "unknown": [],
+            "notes": []
+        },
+        "recommendation": {
+            "pick": {
+                "id": "qwen2.5-coder-14b-q4",
+                "model": "qwen2.5-coder:14b",
+                "label": "Qwen 2.5 Coder 14B (Q4)",
+                "engine": "llama.cpp",
+                "licence_note": "Apache-2.0",
+                "backends": ["cuda", "vulkan", "metal"],
+                "min_memory_gib": 12,
+                "rank": 1,
+                "status": "measured",
+                "settings": {
+                    "context": 32768
+                },
+                "sizing": {
+                    "fit": "comfortable",
+                    "need_gib": 10.4,
+                    "budget_gib": 14.2,
+                    "headroom_gib": 3.8,
+                    "context": 32768
+                }
+            },
+            "alternatives": [
+                {
+                    "id": "llama-3.2-3b-q8",
+                    "model": "llama3.2:3b",
+                    "label": "Llama 3.2 3B (Fast)",
+                    "engine": "llama.cpp",
+                    "licence_note": "Llama 3.2 Community",
+                    "backends": ["cuda", "vulkan", "metal", "cpu"],
+                    "min_memory_gib": 4,
+                    "rank": 2,
+                    "status": "measured",
+                    "settings": {
+                        "context": 16384
+                    },
+                    "sizing": {
+                        "fit": "comfortable",
+                        "need_gib": 3.6,
+                        "budget_gib": 14.2,
+                        "headroom_gib": 10.6,
+                        "context": 16384
+                    }
+                }
+            ],
+            "backend": "vulkan",
+            "sizing_backend": "vulkan",
+            "budget": {
+                "kind": "vram",
+                "total_gib": 16.0,
+                "usable_gib": 14.2,
+                "rule": "Leaves headroom for the desktop and display.",
+                "overhead_gib": 1.8
+            },
+            "reason": "Fits comfortably in your 16.0 GiB Vulkan GPU with 3.8 GiB to spare at 32k context, and has reliable tool calling.",
+            "warnings": []
+        }
+    })
+}
+
+fn local_models_json(checked_at: &str) -> Value {
+    json!({
+        "checked_at": checked_at,
+        "library": "/home/user/.eva/models",
+        "meta": {
+            "schema": 1,
+            "updated": "2026-12-01",
+            "engine_build": "preview"
+        },
+        "models": [
+            {
+                "id": "qwen2.5-coder-32b-q4-cuda",
+                "model": "qwen2.5-coder:32b",
+                "label": "Qwen 2.5 Coder 32B (Q4)",
+                "repo": "demo-org/qwen2.5-coder-32b-gguf",
+                "revision": "main",
+                "engine": "llama.cpp",
+                "licence": "Apache-2.0",
+                "licence_note": "Open licence",
+                "backends": ["cuda"],
+                "min_memory_gib": 24.0,
+                "rank": 3,
+                "status": "measured",
+                "tool_calling": "strong",
+                "why": "Higher accuracy for large repositories when 24 GiB+ memory is available.",
+                "settings": { "context": 32768 },
+                "kv": "q8_0",
+                "extras": [],
+                "files": [],
+                "installed": false,
+                "model_path": "/home/user/.eva/models/qwen2.5-coder-32b-q4.gguf",
+                "have_bytes": 0_u64,
+                "total_bytes": 19_864_223_744_u64
+            },
+            {
+                "id": "qwen2.5-coder-32b-q4-vulkan",
+                "model": "qwen2.5-coder:32b",
+                "label": "Qwen 2.5 Coder 32B (Q4)",
+                "repo": "demo-org/qwen2.5-coder-32b-gguf",
+                "revision": "main",
+                "engine": "llama.cpp",
+                "licence": "Apache-2.0",
+                "licence_note": "Open licence",
+                "backends": ["vulkan"],
+                "min_memory_gib": 24.0,
+                "rank": 3,
+                "status": "measured",
+                "tool_calling": "strong",
+                "why": "Higher accuracy for large repositories when 24 GiB+ memory is available.",
+                "settings": { "context": 32768 },
+                "kv": "q8_0",
+                "extras": [],
+                "files": [],
+                "installed": false,
+                "model_path": "/home/user/.eva/models/qwen2.5-coder-32b-q4.gguf",
+                "have_bytes": 0_u64,
+                "total_bytes": 19_864_223_744_u64
+            },
+            {
+                "id": "qwen2.5-coder-14b-q4-cuda",
+                "model": "qwen2.5-coder:14b",
+                "label": "Qwen 2.5 Coder 14B (Q4)",
+                "repo": "demo-org/qwen2.5-coder-14b-gguf",
+                "revision": "main",
+                "engine": "llama.cpp",
+                "licence": "Apache-2.0",
+                "licence_note": "Open licence",
+                "backends": ["cuda"],
+                "min_memory_gib": 12.0,
+                "rank": 1,
+                "status": "measured",
+                "tool_calling": "strong",
+                "why": "Strong coding and tool calling for mid-size GPUs.",
+                "settings": { "context": 32768 },
+                "kv": "q8_0",
+                "extras": [],
+                "files": [],
+                "installed": true,
+                "model_path": "/home/user/.eva/models/qwen2.5-coder-14b-q4.gguf",
+                "have_bytes": 9_126_805_504_u64,
+                "total_bytes": 9_126_805_504_u64
+            },
+            {
+                "id": "qwen2.5-coder-14b-q4",
+                "model": "qwen2.5-coder:14b",
+                "label": "Qwen 2.5 Coder 14B (Q4)",
+                "repo": "demo-org/qwen2.5-coder-14b-gguf",
+                "revision": "main",
+                "engine": "llama.cpp",
+                "licence": "Apache-2.0",
+                "licence_note": "Open licence",
+                "backends": ["vulkan"],
+                "min_memory_gib": 12.0,
+                "rank": 1,
+                "status": "measured",
+                "tool_calling": "strong",
+                "why": "Strong coding and tool calling for mid-size GPUs.",
+                "settings": { "context": 32768 },
+                "kv": "q8_0",
+                "extras": [],
+                "files": [],
+                "installed": true,
+                "model_path": "/home/user/.eva/models/qwen2.5-coder-14b-q4.gguf",
+                "have_bytes": 9_126_805_504_u64,
+                "total_bytes": 9_126_805_504_u64
+            },
+            {
+                "id": "qwen2.5-coder-14b-q4-metal",
+                "model": "qwen2.5-coder:14b",
+                "label": "Qwen 2.5 Coder 14B (Q4)",
+                "repo": "demo-org/qwen2.5-coder-14b-gguf",
+                "revision": "main",
+                "engine": "llama.cpp",
+                "licence": "Apache-2.0",
+                "licence_note": "Open licence",
+                "backends": ["metal"],
+                "min_memory_gib": 12.0,
+                "rank": 1,
+                "status": "measured",
+                "tool_calling": "strong",
+                "why": "Strong coding and tool calling for mid-size GPUs.",
+                "settings": { "context": 32768 },
+                "kv": "q8_0",
+                "extras": [],
+                "files": [],
+                "installed": true,
+                "model_path": "/home/user/.eva/models/qwen2.5-coder-14b-q4.gguf",
+                "have_bytes": 9_126_805_504_u64,
+                "total_bytes": 9_126_805_504_u64
+            },
+            {
+                "id": "llama-3.2-3b-q8",
+                "model": "llama3.2:3b",
+                "label": "Llama 3.2 3B (Fast)",
+                "repo": "demo-org/llama-3.2-3b-gguf",
+                "revision": "main",
+                "engine": "llama.cpp",
+                "licence": "Llama-3.2",
+                "licence_note": "Community licence",
+                "backends": ["vulkan"],
+                "min_memory_gib": 4.0,
+                "rank": 2,
+                "status": "measured",
+                "tool_calling": "good",
+                "why": "Quick answers on almost any machine, including CPU-only setups.",
+                "settings": { "context": 16384 },
+                "kv": "f16",
+                "extras": [],
+                "files": [],
+                "installed": true,
+                "model_path": "/home/user/.eva/models/llama-3.2-3b-q8.gguf",
+                "have_bytes": 3_435_973_836_u64,
+                "total_bytes": 3_435_973_836_u64
+            },
+            {
+                "id": "llama-3.2-3b-q8-cpu",
+                "model": "llama3.2:3b",
+                "label": "Llama 3.2 3B (Fast)",
+                "repo": "demo-org/llama-3.2-3b-gguf",
+                "revision": "main",
+                "engine": "llama.cpp",
+                "licence": "Llama-3.2",
+                "licence_note": "Community licence",
+                "backends": ["cpu"],
+                "min_memory_gib": 4.0,
+                "rank": 2,
+                "status": "measured",
+                "tool_calling": "good",
+                "why": "Quick answers on almost any machine, including CPU-only setups.",
+                "settings": { "context": 16384 },
+                "kv": "f16",
+                "extras": [],
+                "files": [],
+                "installed": true,
+                "model_path": "/home/user/.eva/models/llama-3.2-3b-q8.gguf",
+                "have_bytes": 3_435_973_836_u64,
+                "total_bytes": 3_435_973_836_u64
+            },
+            {
+                "id": "llama-3.2-3b-q8-metal",
+                "model": "llama3.2:3b",
+                "label": "Llama 3.2 3B (Fast)",
+                "repo": "demo-org/llama-3.2-3b-gguf",
+                "revision": "main",
+                "engine": "llama.cpp",
+                "licence": "Llama-3.2",
+                "licence_note": "Community licence",
+                "backends": ["metal"],
+                "min_memory_gib": 4.0,
+                "rank": 2,
+                "status": "measured",
+                "tool_calling": "good",
+                "why": "Quick answers on almost any machine, including CPU-only setups.",
+                "settings": { "context": 16384 },
+                "kv": "f16",
+                "extras": [],
+                "files": [],
+                "installed": false,
+                "model_path": "/home/user/.eva/models/llama-3.2-3b-q8.gguf",
+                "have_bytes": 0_u64,
+                "total_bytes": 3_435_973_836_u64
+            }
+        ]
+    })
+}
+
+fn local_plugins_json(checked_at: &str) -> Value {
+    json!({
+        "checked_at": checked_at,
+        "plugins": [
+            {
+                "id": "github",
+                "label": "GitHub",
+                "category": "Code",
+                "summary": "Read and work with repositories, issues and pull requests.",
+                "added": true,
+                "needs_key": false
+            },
+            {
+                "id": "linear",
+                "label": "Linear",
+                "category": "Code",
+                "summary": "Read and update project issues and sprint cycles.",
+                "added": true,
+                "needs_key": true
+            },
+            {
+                "id": "slack",
+                "label": "Slack",
+                "category": "Communication",
+                "summary": "Check channel updates and prepare status messages.",
+                "added": true,
+                "needs_key": false
+            },
+            {
+                "id": "gmail",
+                "label": "Gmail",
+                "category": "Communication",
+                "summary": "Read inbox threads and draft replies for your approval.",
+                "added": false,
+                "needs_key": false
+            },
+            {
+                "id": "calendar",
+                "label": "Calendar",
+                "category": "Planning",
+                "summary": "Check upcoming meetings and find open time blocks.",
+                "added": false,
+                "needs_key": false
+            }
+        ]
+    })
+}
+
+fn local_kits_json(checked_at: &str) -> Value {
+    json!({
+        "checked_at": checked_at,
+        "kits": [
+            {
+                "id": "general",
+                "name": "General",
+                "summary": "A plain starting setup for everyday coding.",
+                "skills": [
+                    {
+                        "name": "review",
+                        "description": "Review a change before it lands."
+                    },
+                    {
+                        "name": "triage",
+                        "description": "Sort open issues and flag what needs attention first."
+                    },
+                    {
+                        "name": "summarize",
+                        "description": "Turn long threads and logs into a short status note."
+                    }
+                ]
+            },
+            {
+                "id": "web",
+                "name": "Web",
+                "summary": "Tools for frontend apps, layout checks, and accessibility.",
+                "skills": [
+                    {
+                        "name": "accessibility-check",
+                        "description": "Check headings, labels, focus order, and contrast."
+                    },
+                    {
+                        "name": "layout-review",
+                        "description": "Check desktop and phone layouts for overflow and clipping."
+                    }
+                ]
+            },
+            {
+                "id": "ops",
+                "name": "Operations",
+                "summary": "Checks for releases, logs, and server health.",
+                "skills": [
+                    {
+                        "name": "release-notes",
+                        "description": "Draft plain-language release notes from recent commits."
+                    },
+                    {
+                        "name": "incident-summary",
+                        "description": "Collect timeline, cause, and next steps after an outage."
+                    }
+                ]
+            }
+        ]
+    })
+}
+
+fn local_lanes_json(checked_at: &str, scenario: PreviewScenario) -> Value {
+    match scenario {
+        PreviewScenario::NothingSetUp => json!({
+            "checked_at": checked_at,
+            "lanes": []
+        }),
+        PreviewScenario::ModelFoundNoLane => json!({
+            "checked_at": checked_at,
+            "lanes": [
+                {
+                    "id": "local-gpu",
+                    "label": "Local GPU (Qwen 2.5 Coder 14B)",
+                    "kind": "OpenAI-compatible server",
+                    "host": "127.0.0.1",
+                    "enabled": false,
+                    "read_only": false,
+                    "reachable": false,
+                    "needs_reauth": false,
+                    "detail": "Lane is turned off.",
+                    "checked_at": checked_at
+                },
+                {
+                    "id": "vertex-main",
+                    "label": "Google Vertex (Gemini)",
+                    "kind": "Google Vertex",
+                    "enabled": false,
+                    "read_only": false,
+                    "reachable": false,
+                    "needs_reauth": false,
+                    "detail": "Lane is turned off.",
+                    "checked_at": checked_at
+                }
+            ]
+        }),
+        PreviewScenario::Default | PreviewScenario::AllDone => json!({
+            "checked_at": checked_at,
+            "lanes": [
+                {
+                    "id": "local-gpu",
+                    "label": "Local GPU (Qwen 2.5 Coder 14B)",
+                    "kind": "OpenAI-compatible server",
+                    "host": "127.0.0.1",
+                    "enabled": true,
+                    "read_only": false,
+                    "reachable": true,
+                    "needs_reauth": false,
+                    "detail": "",
+                    "checked_at": checked_at
+                },
+                {
+                    "id": "vertex-main",
+                    "label": "Google Vertex (Gemini)",
+                    "kind": "Google Vertex",
+                    "enabled": true,
+                    "read_only": false,
+                    "reachable": false,
+                    "needs_reauth": true,
+                    "detail": "Run gcloud auth application-default login to sign in again.",
+                    "checked_at": checked_at
+                },
+                {
+                    "id": "cli-backup",
+                    "label": "Command-line backup",
+                    "kind": "Command-line tool",
+                    "enabled": true,
+                    "read_only": true,
+                    "reachable": true,
+                    "needs_reauth": false,
+                    "detail": "",
+                    "checked_at": checked_at
+                },
+                {
+                    "id": "remote-off",
+                    "label": "gpu-box (Qwen 2.5 Coder 32B)",
+                    "kind": "OpenAI-compatible server",
+                    "host": "gpu-box.example.com",
+                    "enabled": false,
+                    "read_only": false,
+                    "reachable": false,
+                    "needs_reauth": false,
+                    "detail": "",
+                    "checked_at": checked_at
+                }
+            ]
+        }),
+    }
+}
+
+fn preview_sessions_list() -> Vec<Value> {
+    vec![
+        json!({
+            "id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "tool": "claude-code",
+            "harness": "claude-code",
+            "store": "claude",
+            "title": "Fix build script and retry backoff",
+            "when": "2026-12-03T15:40:00Z",
+            "date": "2026-12-03T15:10:00Z",
+            "updated": "2026-12-03T15:40:00Z",
+            "turns": 8,
+            "command": "claude --resume 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        }),
+        json!({
+            "id": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+            "tool": "codex-cli",
+            "harness": "codex-cli",
+            "store": "codex",
+            "title": "Audit database migration guardrails",
+            "when": "2026-12-03T11:15:00Z",
+            "date": "2026-12-03T10:45:00Z",
+            "updated": "2026-12-03T11:15:00Z",
+            "turns": 5,
+            "command": "codex resume fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+        }),
+        json!({
+            "id": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+            "tool": "agy/agy-default",
+            "harness": "agy/agy-default",
+            "store": "agy",
+            "title": "Tidy up README examples",
+            "when": "2026-12-02T17:05:00Z",
+            "date": "2026-12-02T16:50:00Z",
+            "updated": "2026-12-02T17:05:00Z",
+            "turns": 3,
+            "command": "agy --resume abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+        }),
+    ]
+}
+
+fn preview_session_turns(id: &str) -> Vec<Value> {
+    if id.starts_with("fedcba") {
+        return vec![
+            json!({
+                "speaker": "user",
+                "text": "Check the migration scripts for any destructive table drops.",
+                "timestamp": "2026-12-03T10:46:00Z"
+            }),
+            json!({
+                "speaker": "assistant",
+                "text": "Reviewed all four migration files; added a check that blocks DROP TABLE without an explicit review flag.",
+                "timestamp": "2026-12-03T11:15:00Z"
+            }),
+        ];
+    }
+    vec![
+        json!({
+            "speaker": "user",
+            "text": "Fix the build script retry backoff so transient network errors do not fail the release.",
+            "timestamp": "2026-12-03T15:12:00Z"
+        }),
+        json!({
+            "speaker": "assistant",
+            "text": "Added exponential backoff with jitter capped at 30 seconds and verified the retry unit tests pass.",
+            "timestamp": "2026-12-03T15:40:00Z"
+        }),
+    ]
+}
+
+fn preview_pack_meta(
+    pack_id: &str,
+    without_local_model: bool,
+    download_own_model: bool,
+) -> (&'static str, u64) {
+    match pack_id {
+        "coding-helper" => ("Coding helper", if without_local_model { 0 } else { 7_000_000_000 }),
+        "writing-research" => ("Writing and research", if without_local_model { 0 } else { 4_500_000_000 }),
+        "cloud-assistant" => ("Cloud assistant", 0),
+        "heavy-vision" => ("Vision studio", 0),
+        "daily-helper" => (
+            "Daily helper",
+            if download_own_model { 3_400_000_000 } else { 0 },
+        ),
+        _ => ("Pack", 0),
+    }
+}
+
+fn preview_pack_job_json(job: &PreviewPackJob, checked_at: &str) -> Value {
+    let total = job.overall_total_bytes;
+    let done = if job.state == "done" {
+        total
+    } else if total > 0 {
+        ((total as f64) * ((job.polls as f64 + 1.0) / 5.0)).min(total as f64) as u64
+    } else {
+        0
+    };
+    let step_index = (job.polls as usize + 1).min(3);
+    let current_step = match job.state.as_str() {
+        "done" => "Finished setting up pack.",
+        "stopped" => "Setup stopped before finishing.",
+        _ => match step_index {
+            1 => "Prepare starter helpers for this computer.",
+            2 => "Download local model and verify its files.",
+            _ => "Finish registering pack settings.",
+        },
+    };
+    let mut payload = json!({
+        "checked_at": checked_at,
+        "job_id": job.job_id,
+        "pack_id": job.pack_id,
+        "pack_name": job.pack_name,
+        "state": job.state,
+        "cancel_requested": job.cancel_requested,
+        "download_own_model": job.download_own_model,
+        "current_step": current_step,
+        "step_index": step_index,
+        "step_count": 3,
+        "phase": if job.state == "running" { "downloading" } else { job.state.as_str() },
+        "message": current_step,
+        "current_done_bytes": done,
+        "current_total_bytes": total,
+        "overall_done_bytes": done,
+        "overall_total_bytes": total
+    });
+    if job.state == "running" && total > 0 {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert(
+                "progress_text".into(),
+                json!(format!(
+                    "{:.1} GB of {:.1} GB",
+                    done as f64 / 1_000_000_000.0,
+                    total as f64 / 1_000_000_000.0
+                )),
+            );
+            obj.insert("eta_seconds".into(), json!(45));
+        }
+    }
+    payload
+}
+
+fn local_packs_json(
+    checked_at: &str,
+    pack_states: &std::collections::HashMap<String, Value>,
+    scenario: PreviewScenario,
+) -> Value {
+    let status_for = |id: &str| {
+        pack_states
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| json!({ "state": "not_set_up" }))
+    };
+    let daily_helper_model = if scenario == PreviewScenario::NothingSetUp {
+        json!({
+            "status": "no_fit",
+            "reason": "No local model server is running on this computer yet.",
+            "can_run_without_local_model": true,
+            "offer": "Start a local model server or use a cloud account."
+        })
+    } else {
+        json!({
+            "status": "existing_server",
+            "label": "Ollama · qwen2.5-coder:14b",
+            "address": "http://127.0.0.1:11434",
+            "model": "qwen2.5-coder:14b",
+            "note": "Using the model server already running on this computer."
+        })
+    };
+    json!({
+        "checked_at": checked_at,
+        "packs": [
+            {
+                "id": "coding-helper",
+                "name": "Coding helper",
+                "summary": "Help with reading code, writing changes, and checking tests in your software projects. Eva sets up a local model suited to code along with starter helpers.",
+                "needs": [
+                    "About 5 GB of disk",
+                    "A graphics card with 8 GB of memory or more",
+                    "Starter kit: Web.",
+                    "Optional connections: GitHub."
+                ],
+                "status": status_for("coding-helper"),
+                "download_bytes": 7_000_000_000_u64,
+                "disk_bytes": 7_200_000_000_u64,
+                "local_model": {
+                    "status": "selected",
+                    "pick_id": "qwen2.5-coder-14b-q4",
+                    "label": "Qwen 2.5 Coder 14B (Q4)",
+                    "reason": "Fits comfortably in this computer's 16.0 GiB VRAM."
+                }
+            },
+            {
+                "id": "writing-research",
+                "name": "Writing and research",
+                "summary": "Summarize notes, draft documents, and organize research on this computer.",
+                "needs": [
+                    "A local model (everyday writing) and the local model runner.",
+                    "Starter kit: General."
+                ],
+                "status": status_for("writing-research"),
+                "download_bytes": 4_500_000_000_u64,
+                "disk_bytes": 4_700_000_000_u64,
+                "local_model": {
+                    "status": "selected",
+                    "pick_id": "llama-3.2-3b-q8",
+                    "label": "Llama 3.2 3B (Fast)",
+                    "reason": "Fast local responses for notes and summaries."
+                }
+            },
+            {
+                "id": "cloud-assistant",
+                "name": "Cloud assistant",
+                "summary": "Use Eva with your existing cloud model accounts without downloading local model weights.",
+                "needs": [
+                    "A cloud model account you already pay for (nothing to download).",
+                    "Starter kit: General."
+                ],
+                "status": status_for("cloud-assistant"),
+                "download_bytes": 0_u64,
+                "disk_bytes": 0_u64,
+                "local_model": {
+                    "status": "not_needed"
+                }
+            },
+            {
+                "id": "heavy-vision",
+                "name": "Vision studio",
+                "summary": "Inspect diagrams, screenshots, and large documents with a high-memory model.",
+                "needs": [
+                    "A large local vision model (needs at least 24 GiB VRAM).",
+                    "Starter kit: General."
+                ],
+                "status": status_for("heavy-vision"),
+                "download_bytes": 18_000_000_000_u64,
+                "disk_bytes": 19_000_000_000_u64,
+                "local_model": {
+                    "status": "no_fit",
+                    "reason": "This computer has 16.0 GiB VRAM, but Vision studio needs at least 24.0 GiB for a local model.",
+                    "can_run_without_local_model": true,
+                    "offer": "You can still set up Vision studio without a local model and use a cloud or remote lane."
+                }
+            },
+            {
+                "id": "daily-helper",
+                "name": "Daily helper",
+                "summary": "Answer everyday questions and organize notes using a model already running on this computer.",
+                "needs": [
+                    "A running local model server",
+                    "Starter kit: General"
+                ],
+                "status": status_for("daily-helper"),
+                "download_bytes": 0_u64,
+                "disk_bytes": 0_u64,
+                "local_model": daily_helper_model
+            }
+        ]
+    })
+}
+
+fn local_pack_plan_json(
+    checked_at: &str,
+    pack_id: &str,
+    without_local_model: bool,
+    pack_states: &std::collections::HashMap<String, Value>,
+) -> Option<Value> {
+    let state = pack_states
+        .get(pack_id)
+        .and_then(|v| v["state"].as_str())
+        .unwrap_or("not_set_up");
+    let is_ready = state == "ready";
+
+    match pack_id {
+        "coding-helper" => Some(json!({
+            "checked_at": checked_at,
+            "pack_id": "coding-helper",
+            "pack_name": "Coding helper",
+            "steps": [
+                {
+                    "id": "engine",
+                    "description": "Install the local model runner for this computer.",
+                    "download_bytes": 45_000_000_u64,
+                    "disk_bytes": 135_000_000_u64,
+                    "done": true
+                },
+                {
+                    "id": "model:qwen2.5-coder-14b-q4",
+                    "description": "Download local model Qwen 2.5 Coder 14B (Q4) and verify its files.",
+                    "download_bytes": 6_955_000_000_u64,
+                    "disk_bytes": 7_065_000_000_u64,
+                    "done": is_ready
+                },
+                {
+                    "id": "kit:web",
+                    "description": "Install starter kit: Web.",
+                    "download_bytes": 0_u64,
+                    "disk_bytes": 0_u64,
+                    "done": is_ready
+                }
+            ],
+            "total_download_bytes": if is_ready { 0_u64 } else { 7_000_000_000_u64 },
+            "total_disk_bytes": if is_ready { 0_u64 } else { 7_200_000_000_u64 },
+            "free_disk_bytes": 120_000_000_000_u64,
+            "local_model": {
+                "status": "selected",
+                "pick_id": "qwen2.5-coder-14b-q4",
+                "label": "Qwen 2.5 Coder 14B (Q4)",
+                "reason": "Fits comfortably in this computer's 16.0 GiB VRAM."
+            },
+            "can_apply": true,
+            "suggested_plugins": ["github"],
+            "optional_services": []
+        })),
+        "writing-research" => Some(json!({
+            "checked_at": checked_at,
+            "pack_id": "writing-research",
+            "pack_name": "Writing and research",
+            "steps": [
+                {
+                    "id": "kit:general",
+                    "description": "Install starter kit: General.",
+                    "download_bytes": 0_u64,
+                    "disk_bytes": 0_u64,
+                    "done": true
+                },
+                {
+                    "id": "model:llama-3.2-3b-q8",
+                    "description": "Download local model Llama 3.2 3B (Fast) and verify its files.",
+                    "download_bytes": 4_500_000_000_u64,
+                    "disk_bytes": 4_700_000_000_u64,
+                    "done": is_ready
+                }
+            ],
+            "total_download_bytes": if is_ready { 0_u64 } else { 4_500_000_000_u64 },
+            "total_disk_bytes": if is_ready { 0_u64 } else { 4_700_000_000_u64 },
+            "free_disk_bytes": 120_000_000_000_u64,
+            "local_model": {
+                "status": "selected",
+                "pick_id": "llama-3.2-3b-q8",
+                "label": "Llama 3.2 3B (Fast)",
+                "reason": "Fast local responses for notes and summaries."
+            },
+            "can_apply": true,
+            "suggested_plugins": [],
+            "optional_services": []
+        })),
+        "cloud-assistant" => Some(json!({
+            "checked_at": checked_at,
+            "pack_id": "cloud-assistant",
+            "pack_name": "Cloud assistant",
+            "steps": [
+                {
+                    "id": "kit:general",
+                    "description": "Install starter kit: General.",
+                    "download_bytes": 0_u64,
+                    "disk_bytes": 0_u64,
+                    "done": is_ready
+                }
+            ],
+            "total_download_bytes": 0_u64,
+            "total_disk_bytes": 0_u64,
+            "free_disk_bytes": 120_000_000_000_u64,
+            "local_model": {
+                "status": "not_needed"
+            },
+            "can_apply": true,
+            "suggested_plugins": [],
+            "optional_services": []
+        })),
+        "heavy-vision" => {
+            if without_local_model {
+                Some(json!({
+                    "checked_at": checked_at,
+                    "pack_id": "heavy-vision",
+                    "pack_name": "Vision studio",
+                    "steps": [
+                        {
+                            "id": "kit:general",
+                            "description": "Install starter kit: General.",
+                            "download_bytes": 0_u64,
+                            "disk_bytes": 0_u64,
+                            "done": is_ready
+                        }
+                    ],
+                    "total_download_bytes": 0_u64,
+                    "total_disk_bytes": 0_u64,
+                    "free_disk_bytes": 120_000_000_000_u64,
+                    "local_model": {
+                        "status": "skipped_by_choice"
+                    },
+                    "can_apply": true,
+                    "suggested_plugins": [],
+                    "optional_services": []
+                }))
+            } else {
+                Some(json!({
+                    "checked_at": checked_at,
+                    "pack_id": "heavy-vision",
+                    "pack_name": "Vision studio",
+                    "steps": [
+                        {
+                            "id": "kit:general",
+                            "description": "Install starter kit: General.",
+                            "download_bytes": 0_u64,
+                            "disk_bytes": 0_u64,
+                            "done": false
+                        }
+                    ],
+                    "total_download_bytes": 0_u64,
+                    "total_disk_bytes": 0_u64,
+                    "free_disk_bytes": 120_000_000_000_u64,
+                    "local_model": {
+                        "status": "no_fit",
+                        "reason": "This computer has 16.0 GiB VRAM, but Vision studio needs at least 24.0 GiB for a local model.",
+                        "can_run_without_local_model": true,
+                        "offer": "You can still set up Vision studio without a local model and use a cloud or remote lane."
+                    },
+                    "can_apply": false,
+                    "refusal": "Choose setup without a local model to install Vision studio on this computer.",
+                    "suggested_plugins": [],
+                    "optional_services": []
+                }))
+            }
+        }
+        "daily-helper" => Some(json!({
+            "checked_at": checked_at,
+            "pack_id": "daily-helper",
+            "pack_name": "Daily helper",
+            "steps": [
+                {
+                    "id": "kit:general",
+                    "description": "Install starter kit: General.",
+                    "download_bytes": 0_u64,
+                    "disk_bytes": 0_u64,
+                    "done": is_ready
+                }
+            ],
+            "total_download_bytes": 0_u64,
+            "total_disk_bytes": 0_u64,
+            "free_disk_bytes": 120_000_000_000_u64,
+            "local_model": {
+                "status": "existing_server",
+                "label": "Ollama · qwen2.5-coder:14b",
+                "address": "http://127.0.0.1:11434",
+                "model": "qwen2.5-coder:14b",
+                "note": "Using the model server already running on this computer."
+            },
+            "can_apply": true,
+            "suggested_plugins": [],
+            "optional_services": []
+        })),
+        _ => None,
+    }
+}
+
+fn preview_plugin_tools_json(account: &str, allowed: &[String]) -> Value {
+    let has = |name: &str| allowed.iter().any(|a| a == name);
+    json!({
+        "account_id": account,
+        "plugin_name": "GitHub",
+        "reachable": true,
+        "tools": [
+            {
+                "name": "list_issues",
+                "title": "List issues",
+                "summary": "Read open issues in a repository.",
+                "reads_only": true,
+                "allowed": has("list_issues")
+            },
+            {
+                "name": "read_pr",
+                "title": "Read pull request",
+                "summary": "Inspect pull request diffs and comments.",
+                "reads_only": true,
+                "allowed": has("read_pr")
+            },
+            {
+                "name": "create_issue",
+                "title": "Create issue",
+                "summary": "Open a new issue in a repository.",
+                "reads_only": false,
+                "allowed": has("create_issue")
+            }
+        ]
+    })
+}
+
+fn local_sessions_json(
+    checked_at: &str,
+    folder: &str,
+    limit: usize,
+    ended_sessions: &std::collections::HashMap<String, String>,
+) -> Value {
+    let mut sessions: Vec<Value> = preview_sessions_list()
+        .into_iter()
+        .map(|mut s| {
+            let id = s["id"].as_str().unwrap_or("").to_string();
+            let ended_at = ended_sessions.get(&id).cloned();
+            s["ended"] = json!(ended_at.is_some());
+            s["ended_at"] = json!(ended_at);
+            s
+        })
+        .collect();
+    sessions.truncate(limit);
+    json!({
+        "checked_at": checked_at,
+        "folder": folder,
+        "sessions": sessions
+    })
+}
+
+fn strip_run_detail_fields(run: &Value) -> Value {
+    let mut copy = run.clone();
+    if let Some(obj) = copy.as_object_mut() {
+        for key in [
+            "task",
+            "timeline",
+            "phases",
+            "workspace",
+            "result",
+            "evidence",
+            "steps_total",
+        ] {
+            obj.remove(key);
+        }
+        if let Some(live) = obj.get_mut("live").and_then(Value::as_object_mut) {
+            live.remove("recent");
+        }
+    }
+    copy
+}
+
+fn local_update_status_json() -> Value {
+    let backup_hint = if cfg!(windows) {
+        "Run 'eva update --check' for the latest release. install.ps1 keeps *.previous backups beside each binary for instant rollback."
+    } else {
+        "Run 'eva update --check' for the latest release. install.sh keeps *.previous backups beside each binary for instant rollback."
+    };
+    json!({
+        "current_version": env!("CARGO_PKG_VERSION"),
+        "platform": format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+        "install_mode": "bundle",
+        "data_dir": "/home/user/.eva-runtime",
+        "config_path": "/home/user/.eva-runtime/eva.toml",
+        "backup_hint": backup_hint
+    })
+}
+
+fn runs_list_json(fixture: &FixtureData, query: &str, machines: &[String]) -> Value {
+    let mut scope = "all";
+    let mut limit: usize = 100;
+    let mut machine_filter: Option<&str> = None;
+    for pair in query.split('&').filter(|s| !s.is_empty()) {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "scope" {
+                scope = v;
+            } else if k == "limit" {
+                if let Ok(parsed) = v.parse::<usize>() {
+                    limit = parsed.clamp(1, 100);
+                }
+            } else if k == "machine" && !v.trim().is_empty() {
+                machine_filter = Some(v.trim());
+            }
+        }
+    }
+
+    let mut runs: Vec<Value> = fixture
+        .runs
+        .iter()
+        .filter(|r| {
+            let state = r["state"].as_str().unwrap_or("");
+            let scope_ok = match scope {
+                "active" => matches!(state, "running" | "waiting"),
+                "recent" => matches!(state, "done" | "failed" | "stopped"),
+                _ => true,
+            };
+            let machine_ok = match machine_filter {
+                None | Some("all") => true,
+                Some("local") => r.get("machine").and_then(Value::as_str).is_none(),
+                Some(target) => r
+                    .get("machine")
+                    .and_then(Value::as_str)
+                    .is_some_and(|m| m.eq_ignore_ascii_case(target)),
+            };
+            scope_ok && machine_ok
+        })
+        .map(strip_run_detail_fields)
+        .collect();
+    runs.truncate(limit);
+
+    json!({
+        "available": true,
+        "error": null,
+        "wb_version": fixture.wb_version,
+        "as_of": fixture.as_of,
+        "runs": runs,
+        "machine": machine_filter.unwrap_or("all"),
+        "machines": machines,
+        "warnings": [],
+    })
+}
+
+fn preview_dots_json() -> Value {
+    json!([
+        {
+            "id": "eva",
+            "name": "Eva",
+            "role": "Coordinates your runs, approvals, and everyday questions.",
+            "capability": "orchestrator",
+            "model_tier": "tier0_local_gpu",
+            "instructions": "Help the owner keep track of runs and decisions.",
+            "schedule_cron": "",
+            "enabled": true,
+            "updated_at": "2026-12-03T09:00:00Z"
+        },
+        {
+            "id": "scout",
+            "name": "Scout",
+            "role": "Reads repositories and reports on tests, logs, and status without making edits.",
+            "capability": "read_only",
+            "model_tier": "tier0_local_gpu",
+            "instructions": "Inspect repositories and answer read-only questions.",
+            "schedule_cron": "",
+            "enabled": true,
+            "updated_at": "2026-12-02T14:00:00Z"
+        },
+        {
+            "id": "builder",
+            "name": "Builder",
+            "role": "Plans and writes code changes inside an isolated worktree.",
+            "capability": "worktree_write",
+            "model_tier": "wb_omp",
+            "instructions": "Implement small, verified changes in demo-repo.",
+            "schedule_cron": "",
+            "enabled": true,
+            "updated_at": "2026-12-03T11:00:00Z"
+        },
+        {
+            "id": "forge",
+            "name": "Forge",
+            "role": "Runs repository checks and command-line tasks with your approval.",
+            "capability": "worktree_write",
+            "model_tier": "tier0_local_gpu",
+            "instructions": "Ask before running commands in demo-repo.",
+            "schedule_cron": "",
+            "enabled": true,
+            "updated_at": "2026-12-03T13:00:00Z"
+        }
+    ])
+}
+
+fn policy_label(policy: &str) -> &'static str {
+    if policy == "agy-only" {
+        "Antigravity only"
+    } else {
+        "Eva chooses"
+    }
+}
+
+/// The agents the preview offers for runs: id, label, whether its program is installed.
+const PREVIEW_PROFILES: [(&str, &str, bool); 7] = [
+    ("omp-gemini", "Gemini on Vertex", true),
+    ("omp-claude", "Claude subscription (omp)", true),
+    ("omp-codex", "Codex (omp)", true),
+    ("claude-cli", "Claude subscription", true),
+    ("codex-cli", "Codex", false),
+    ("pi", "Pi", false),
+    ("agy-cli", "Antigravity (Gemini subscription)", true),
+];
+/// `[workbench] default_profile` in the preview's settings file.
+const PREVIEW_FILE_PROFILE: &str = "omp-gemini";
+
+fn preview_profile_installed(st: &PreviewState, id: &str) -> bool {
+    if id == "agy-cli" {
+        return st.route_agy_installed;
+    }
+    PREVIEW_PROFILES.iter().any(|(p, _, installed)| *p == id && *installed)
+}
+
+fn preview_profile_label(id: &str) -> &str {
+    PREVIEW_PROFILES
+        .iter()
+        .find(|(p, _, _)| *p == id)
+        .map(|(_, label, _)| *label)
+        .unwrap_or(id)
+}
+
+fn workbench_route_json(st: &PreviewState) -> Value {
+    let policy = st.route_policy.as_str();
+    let detail = if policy == "agy-only" {
+        "Every run uses the Antigravity command line on your server with your Gemini subscription. Nothing falls back to another provider."
+    } else {
+        "Eva picks the agent for each task from the ones installed on your server."
+    };
+    let profiles: Vec<Value> = PREVIEW_PROFILES
+        .iter()
+        .map(|(id, label, _)| {
+            json!({
+                "id": id,
+                "label": label,
+                "installed": preview_profile_installed(st, id),
+                "allowed": policy != "agy-only" || *id == "agy-cli"
+            })
+        })
+        .collect();
+    let mut body = json!({
+        "policy": policy,
+        "policy_label": policy_label(policy),
+        "source": st.route_source,
+        "changed_at": st.route_changed_at,
+        "detail": detail,
+        "agy": {
+            "installed": st.route_agy_installed,
+            "version": if st.route_agy_installed { Some("1.0.0") } else { None },
+            "enforced_by_wb": true
+        },
+        "default_profile": st.route_first_pick.as_deref().unwrap_or(PREVIEW_FILE_PROFILE),
+        "profiles": profiles,
+        "workflows": [
+            { "id": "explain-loop", "label": "Plan first, then build", "detail": "Writes a plan, waits for your approval, then builds and checks." },
+            { "id": "sdlc", "label": "Plan and build", "detail": "Writes a plan, then builds and checks without stopping for approval." },
+            { "id": "direct", "label": "Straight through", "detail": "Runs the same stages without stopping for approval." }
+        ]
+    });
+    if st.models.first_pick_feature {
+        body["default_profile_source"] = json!(if st.route_first_pick.is_some() { "owner" } else { "config" });
+        body["can_set_default_profile"] = json!(true);
+    }
+    body
+}
+
+type Refusal = (&'static str, Value);
+
+fn refusal(status: &'static str, code: &str, error: String) -> Refusal {
+    (status, json!({ "error": error, "code": code }))
+}
+
+/// `PUT /api/workbench/route`: `policy` and/or `default_profile`; nothing is stored unless all of it is accepted.
+fn put_workbench_route(st: &mut PreviewState, body: &[u8]) -> Result<(), Refusal> {
+    let Ok(input) = serde_json::from_slice::<Value>(body) else {
+        return Err(refusal(
+            "422 Unprocessable Entity",
+            "invalid_policy",
+            "The body must be JSON like {\"policy\": \"agy-only\"}.".into(),
+        ));
+    };
+    let has_policy = input.get("policy").is_some();
+    let has_profile = st.models.first_pick_feature && input.get("default_profile").is_some();
+    if !has_policy && !has_profile {
+        return Err(refusal(
+            "422 Unprocessable Entity",
+            "invalid_policy",
+            "policy must be \"default\" or \"agy-only\".".into(),
+        ));
+    }
+    let mut policy = None;
+    if has_policy {
+        let normalized = input["policy"]
+            .as_str()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .and_then(|s| match s.as_str() {
+                "default" => Some("default"),
+                "agy-only" => Some("agy-only"),
+                _ => None,
+            });
+        let Some(p) = normalized else {
+            return Err(refusal(
+                "422 Unprocessable Entity",
+                "invalid_policy",
+                "policy must be \"default\" or \"agy-only\".".into(),
+            ));
+        };
+        if p == "agy-only" && !st.route_agy_installed {
+            return Err(refusal(
+                "409 Conflict",
+                "agy_missing",
+                "Antigravity (agy) is not installed on the server, so runs cannot be limited to it. The route was not changed.".into(),
+            ));
+        }
+        policy = Some(p);
+    }
+    let mut first_pick = st.route_first_pick.clone();
+    if has_profile {
+        first_pick = match &input["default_profile"] {
+            Value::Null => None,
+            Value::String(raw) if raw.trim().is_empty() => None,
+            Value::String(raw) => {
+                let id = raw.trim();
+                if !PREVIEW_PROFILES.iter().any(|(p, _, _)| *p == id) {
+                    return Err(refusal(
+                        "422 Unprocessable Entity",
+                        "unknown_profile",
+                        format!("Eva does not know an agent called \u{201c}{id}\u{201d}, so the first pick was not changed."),
+                    ));
+                }
+                if !preview_profile_installed(st, id) {
+                    return Err(refusal(
+                        "409 Conflict",
+                        "profile_missing",
+                        format!(
+                            "{} is not installed on the server, so Eva cannot pick it first. The first pick was not changed.",
+                            preview_profile_label(id)
+                        ),
+                    ));
+                }
+                Some(id.to_string())
+            }
+            _ => {
+                return Err(refusal(
+                    "422 Unprocessable Entity",
+                    "unknown_profile",
+                    "The first pick must be the name of an agent, so it was not changed.".into(),
+                ))
+            }
+        };
+    }
+    if let Some(p) = policy {
+        st.route_policy = p.to_string();
+    }
+    st.route_first_pick = first_pick;
+    st.route_source = "owner".to_string();
+    st.route_changed_at = Some("2026-12-03T16:42:00Z".to_string());
+    Ok(())
+}
+
+/// One sample model in the preview's settings file, in file order.
+struct SampleLane {
+    id: &'static str,
+    label: &'static str,
+    kind: &'static str,
+    kind_label: &'static str,
+    model: Option<&'static str>,
+    fast_model: Option<&'static str>,
+    host: Option<&'static str>,
+    off_in_file: bool,
+    read_only: bool,
+    purposes: &'static [&'static str],
+}
+
+const ALL_PURPOSES: &[&str] = &["reasoning", "fast_tool", "compaction"];
+
+/// The models of the scenario's settings file, in file order (the same ones `/api/local/lanes` lists).
+fn sample_lanes(scenario: PreviewScenario) -> Vec<SampleLane> {
+    let local = SampleLane {
+        id: "local-gpu",
+        label: "Local GPU (Qwen 2.5 Coder 14B)",
+        kind: "openai",
+        kind_label: "OpenAI-compatible server",
+        model: Some("qwen2.5-coder-14b"),
+        fast_model: None,
+        host: Some("127.0.0.1"),
+        off_in_file: false,
+        read_only: false,
+        purposes: ALL_PURPOSES,
+    };
+    let vertex = SampleLane {
+        id: "vertex-main",
+        label: "Google Vertex (Gemini)",
+        kind: "vertex",
+        kind_label: "Google Vertex",
+        model: Some("gemini-pro"),
+        fast_model: Some("gemini-flash"),
+        host: None,
+        off_in_file: false,
+        read_only: false,
+        purposes: ALL_PURPOSES,
+    };
+    match scenario {
+        PreviewScenario::NothingSetUp => Vec::new(),
+        PreviewScenario::ModelFoundNoLane => vec![
+            SampleLane { off_in_file: true, ..local },
+            SampleLane { off_in_file: true, ..vertex },
+        ],
+        PreviewScenario::Default | PreviewScenario::AllDone => vec![
+            local,
+            vertex,
+            SampleLane {
+                id: "cli-backup",
+                label: "Command-line backup",
+                kind: "cli",
+                kind_label: "Command-line tool",
+                model: None,
+                fast_model: None,
+                host: None,
+                off_in_file: false,
+                read_only: true,
+                purposes: &["reasoning"],
+            },
+            SampleLane {
+                id: "remote-off",
+                label: "gpu-box (Qwen 2.5 Coder 32B)",
+                kind: "openai",
+                kind_label: "OpenAI-compatible server",
+                model: Some("qwen2.5-coder-32b"),
+                fast_model: None,
+                host: Some("gpu-box.example.com"),
+                off_in_file: true,
+                read_only: false,
+                purposes: ALL_PURPOSES,
+            },
+        ],
+    }
+}
+
+/// Indexes into `lanes` in the order Eva tries them: the owner's order first, then the file order.
+fn effective_lane_order(lanes: &[SampleLane], order: &[String]) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::with_capacity(lanes.len());
+    for id in order {
+        if let Some(i) = lanes.iter().position(|l| l.id == id) {
+            if !out.contains(&i) {
+                out.push(i);
+            }
+        }
+    }
+    for i in 0..lanes.len() {
+        if !out.contains(&i) {
+            out.push(i);
+        }
+    }
+    out
+}
+
+fn lane_off_by(lane: &SampleLane, off: &[String]) -> Option<&'static str> {
+    if lane.off_in_file {
+        Some("config")
+    } else if off.iter().any(|id| id == lane.id) {
+        Some("owner")
+    } else {
+        None
+    }
+}
+
+fn lane_not_ready<'a>(mo: &'a PreviewModelOrder, id: &str) -> Option<&'a str> {
+    mo.not_ready.iter().find(|(lane, _)| lane == id).map(|(_, why)| why.as_str())
+}
+
+fn model_order_json(scenario: PreviewScenario, mo: &PreviewModelOrder) -> Value {
+    let lanes = sample_lanes(scenario);
+    let order = effective_lane_order(&lanes, if mo.stored { &mo.order } else { &[] });
+    let off: &[String] = if mo.stored { &mo.off } else { &[] };
+    let mut answers_first: Option<&str> = None;
+    let rows: Vec<Value> = order
+        .iter()
+        .map(|&i| {
+            let lane = &lanes[i];
+            let off_by = lane_off_by(lane, off);
+            let not_ready = lane_not_ready(mo, lane.id);
+            if answers_first.is_none() && off_by.is_none() && not_ready.is_none() {
+                answers_first = Some(lane.id);
+            }
+            json!({
+                "id": lane.id,
+                "label": lane.label,
+                "kind": lane.kind,
+                "kind_label": lane.kind_label,
+                "model": lane.model,
+                "fast_model": lane.fast_model,
+                "host": lane.host,
+                "on": off_by.is_none(),
+                "off_by": off_by,
+                "ready": not_ready.is_none(),
+                "not_ready_reason": not_ready,
+                "read_only": lane.read_only,
+                "purposes": lane.purposes,
+            })
+        })
+        .collect();
+    let mut notes: Vec<&str> = Vec::new();
+    if mo.stored {
+        notes.push("A reply that is already being written keeps the models it started with.");
+    }
+    json!({
+        "source": if mo.stored { "owner" } else { "config" },
+        "changed_at": if mo.stored { mo.changed_at.clone() } else { None },
+        "changed_by": if mo.stored { Some("app") } else { None },
+        "answers_first": answers_first,
+        "lanes": rows,
+        "config_order": lanes.iter().map(|l| l.id).collect::<Vec<_>>(),
+        "notes": notes,
+    })
+}
+
+fn order_storage_error() -> Value {
+    json!({
+        "error": "Eva could not save the new order, so nothing was changed. Try again in a moment.",
+        "code": "storage_error"
+    })
+}
+
+/// Reads a list of model ids from a `PUT` body; every id must be in the file, and only once.
+fn order_id_list(
+    lanes: &[SampleLane],
+    value: &Value,
+    what: &str,
+) -> Result<Vec<String>, Refusal> {
+    let Some(items) = value.as_array() else {
+        return Err(refusal(
+            "400 Bad Request",
+            "bad_request",
+            format!("{what} must be a list of model names, so nothing was changed."),
+        ));
+    };
+    let mut ids: Vec<String> = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(id) = item.as_str() else {
+            return Err(refusal(
+                "400 Bad Request",
+                "bad_request",
+                format!("{what} must be a list of model names, so nothing was changed."),
+            ));
+        };
+        let id = id.trim().to_string();
+        ids.push(id);
+    }
+    for id in &ids {
+        if !lanes.iter().any(|l| l.id == id) {
+            let (status, mut body) = refusal(
+                "422 Unprocessable Entity",
+                "unknown_lane",
+                format!("There is no model called \u{201c}{id}\u{201d} in Eva\u{2019}s settings file, so nothing was changed."),
+            );
+            body["lane"] = json!(id);
+            return Err((status, body));
+        }
+    }
+    for (i, id) in ids.iter().enumerate() {
+        if ids[..i].contains(id) {
+            let label = lanes.iter().find(|l| l.id == id).map(|l| l.label).unwrap_or(id);
+            let (status, mut body) = refusal(
+                "422 Unprocessable Entity",
+                "duplicate_lane",
+                format!("{label} is listed twice. Name each model once; nothing was changed."),
+            );
+            body["lane"] = json!(id);
+            return Err((status, body));
+        }
+    }
+    Ok(ids)
+}
+
+/// `PUT /api/models/order`: `order`, `off` and `first`, checked in full before anything is stored.
+fn put_model_order(scenario: PreviewScenario, mo: &mut PreviewModelOrder, body: &[u8]) -> Result<(), Refusal> {
+    let lanes = sample_lanes(scenario);
+    let input: Value = match serde_json::from_slice(body) {
+        Ok(v @ Value::Object(_)) => v,
+        _ => {
+            return Err(refusal(
+                "400 Bad Request",
+                "bad_request",
+                "Eva could not read that change. Send the new order, the models to leave out, or the one to use first.".into(),
+            ))
+        }
+    };
+    let has = |k: &str| input.get(k).is_some();
+    if !has("order") && !has("off") && !has("first") {
+        return Err(refusal(
+            "400 Bad Request",
+            "bad_request",
+            "Eva could not read that change. Send the new order, the models to leave out, or the one to use first.".into(),
+        ));
+    }
+    let mut order = if mo.stored { mo.order.clone() } else { Vec::new() };
+    let mut off = if mo.stored { mo.off.clone() } else { Vec::new() };
+    if has("order") {
+        order = order_id_list(&lanes, &input["order"], "The new order")?;
+    }
+    if has("off") {
+        off = order_id_list(&lanes, &input["off"], "The models to leave out")?;
+    }
+    if has("first") {
+        let Some(first) = input["first"].as_str().map(str::trim) else {
+            return Err(refusal(
+                "400 Bad Request",
+                "bad_request",
+                "The model to use first must be one name, so nothing was changed.".into(),
+            ));
+        };
+        let Some(lane) = lanes.iter().find(|l| l.id == first) else {
+            let (status, mut body) = refusal(
+                "422 Unprocessable Entity",
+                "unknown_lane",
+                format!("There is no model called \u{201c}{first}\u{201d} in Eva\u{2019}s settings file, so nothing was changed."),
+            );
+            body["lane"] = json!(first);
+            return Err((status, body));
+        };
+        if lane.off_in_file {
+            let (status, mut body) = refusal(
+                "409 Conflict",
+                "off_in_file",
+                format!(
+                    "{} is switched off in Eva\u{2019}s settings file. Switch it on at the computer with `eva lanes on {}` and restart Eva.",
+                    lane.label, lane.id
+                ),
+            );
+            body["lane"] = json!(lane.id);
+            return Err((status, body));
+        }
+        let effective: Vec<String> = effective_lane_order(&lanes, &order)
+            .into_iter()
+            .map(|i| lanes[i].id.to_string())
+            .collect();
+        order = std::iter::once(first.to_string())
+            .chain(effective.into_iter().filter(|id| id != first))
+            .collect();
+        off.retain(|id| id != first);
+    }
+    let any_on = lanes.iter().any(|l| lane_off_by(l, &off).is_none());
+    if !lanes.is_empty() && !any_on && !off.is_empty() {
+        return Err(refusal(
+            "422 Unprocessable Entity",
+            "nothing_left_on",
+            "At least one model has to stay switched on, so this change was not made.".into(),
+        ));
+    }
+    if mo.fail_storage {
+        return Err(("500 Internal Server Error", order_storage_error()));
+    }
+    mo.stored = true;
+    mo.order = order;
+    mo.off = off;
+    mo.changed_at = Some(rfc3339_utc(unix_now()));
+    Ok(())
+}
+
+/// `/api/local/lanes` follows the order Eva uses now; a model the owner left out shows `enabled: false`.
+fn follow_model_order(lanes_json: &mut Value, scenario: PreviewScenario, mo: &PreviewModelOrder) {
+    if !mo.stored {
+        return;
+    }
+    let lanes = sample_lanes(scenario);
+    let order = effective_lane_order(&lanes, &mo.order);
+    let Some(list) = lanes_json["lanes"].as_array_mut() else {
+        return;
+    };
+    let rank = |id: &str| {
+        lanes
+            .iter()
+            .position(|l| l.id == id)
+            .and_then(|i| order.iter().position(|&o| o == i))
+            .unwrap_or(usize::MAX)
+    };
+    list.sort_by_key(|lane| rank(lane["id"].as_str().unwrap_or("")));
+    for lane in list.iter_mut() {
+        let id = lane["id"].as_str().unwrap_or("").to_string();
+        if mo.off.iter().any(|o| *o == id) {
+            lane["enabled"] = json!(false);
+        }
+    }
+}
+
+const WORK_LEVELS: [&str; 3] = ["safe", "balanced", "turbo"];
+const FACTORY_LEVELS: [&str; 3] = ["guarded", "assisted", "autonomous"];
+
+fn work_level_rank(id: &str) -> Option<usize> {
+    WORK_LEVELS.iter().position(|l| *l == id)
+}
+
+fn work_level_title(id: &str) -> &'static str {
+    match id {
+        "safe" => "Safe",
+        "turbo" => "Turbo",
+        _ => "Balanced",
+    }
+}
+
+fn factory_level_title(id: &str) -> &'static str {
+    match id {
+        "assisted" => "Assisted",
+        "autonomous" => "Autonomous",
+        _ => "Guarded",
+    }
+}
+
+/// Highest factory level each safety level allows: safe → guarded, balanced → assisted, turbo → autonomous.
+fn factory_level_ceiling(work_level: &str) -> usize {
+    work_level_rank(work_level).unwrap_or(0)
+}
+
+fn add_effective_level(item: &mut Value, work_level: &str) {
+    let own = item["level"].as_str().unwrap_or("guarded").to_ascii_lowercase();
+    let own_rank = FACTORY_LEVELS.iter().position(|l| *l == own).unwrap_or(0);
+    let ceiling = factory_level_ceiling(work_level);
+    let effective = FACTORY_LEVELS[own_rank.min(ceiling)];
+    item["effective_level"] = json!(effective);
+    if own_rank > ceiling {
+        item["level_note"] = json!(format!(
+            "Runs as {} because this computer is at the {} level.",
+            factory_level_title(effective),
+            work_level_title(work_level)
+        ));
+    }
+}
+
+fn above_work_level_refusal(factory_level: &str, work_level: &str) -> Option<Value> {
+    let rank = FACTORY_LEVELS.iter().position(|l| *l == factory_level)?;
+    if rank <= factory_level_ceiling(work_level) {
+        return None;
+    }
+    let needs = WORK_LEVELS[rank];
+    let command = format!("eva level {needs}");
+    Some(json!({
+        "error": format!(
+            "{} needs the {} safety level, and this computer is at {}. Switch it on at the computer Eva runs on: {command}",
+            factory_level_title(factory_level),
+            work_level_title(needs),
+            work_level_title(work_level)
+        ),
+        "code": "above_work_level",
+        "work_level": work_level,
+        "needs": needs,
+        "command": command
+    }))
+}
+
+fn set_preview_work_level(st: &mut PreviewState, level: &str, set_from: &str) {
+    if st.work_level == level {
+        return;
+    }
+    let at = format!("2026-12-04T10:{:02}:00Z", st.next_work_level_change % 60);
+    st.next_work_level_change += 1;
+    let previous = std::mem::replace(&mut st.work_level, level.to_string());
+    st.work_level_history.insert(
+        0,
+        json!({ "at": at, "from": previous, "to": level, "set_from": set_from }),
+    );
+    st.work_level_history.truncate(20);
+    st.work_level_set_at = Some(at);
+    st.work_level_set_from = Some(set_from.to_string());
+}
+
+const PHONE_CODE_SECONDS: u64 = 600;
+const PHONE_PREVIEW_CODE: &str = "0f3c9a6e5b7d41c2a8e9f0b1c2d3e4f5";
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// `2026-12-05T10:15:00Z` for Unix seconds (UTC), without a date crate.
+fn rfc3339_utc(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rem / 3_600,
+        (rem % 3_600) / 60,
+        rem % 60
+    )
+}
+
+/// A stand-in code picture: three corner squares and a fixed pattern, dark on white, quiet zone included.
+fn phone_preview_qr_svg() -> String {
+    const SIZE: usize = 21;
+    const QUIET: usize = 4;
+    let finder = |x: usize, y: usize| -> Option<bool> {
+        for (ox, oy) in [(0, 0), (SIZE - 7, 0), (0, SIZE - 7)] {
+            if (ox..ox + 7).contains(&x) && (oy..oy + 7).contains(&y) {
+                let (dx, dy) = (x - ox, y - oy);
+                let ring = dx == 0 || dy == 0 || dx == 6 || dy == 6;
+                let core = (2..=4).contains(&dx) && (2..=4).contains(&dy);
+                return Some(ring || core);
+            }
+        }
+        None
+    };
+    let mut path = String::new();
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let dark = finder(x, y).unwrap_or((x * 7 + y * 13 + x * y) % 3 == 0);
+            if dark {
+                path.push_str(&format!("M{} {}h1v1h-1z", x + QUIET, y + QUIET));
+            }
+        }
+    }
+    let full = SIZE + 2 * QUIET;
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {full} {full}\" shape-rendering=\"crispEdges\"><rect width=\"{full}\" height=\"{full}\" fill=\"#ffffff\"/><path fill=\"#000000\" d=\"{path}\"/></svg>"
+    )
+}
+
+fn phone_status_json(phone: &PreviewPhone) -> Value {
+    json!({
+        "waiting": phone.waiting_until.is_some(),
+        "expires_at": phone.waiting_until.map(rfc3339_utc),
+        "last_claim": phone.last_claim,
+        "saved_urls": ["https://eva.example.com"]
+    })
+}
+
+fn phone_start_json(until: u64) -> Value {
+    let urls = [
+        ("http://192.168.1.20:4310", "same_network"),
+        ("http://studio.tail1234.ts.net:4310", "vpn"),
+        ("https://eva.example.com", "internet"),
+    ];
+    let link = format!(
+        "eva://pair?v=1&name=studio&u=http%3A%2F%2F192.168.1.20%3A4310&u=http%3A%2F%2Fstudio.tail1234.ts.net%3A4310&u=https%3A%2F%2Feva.example.com&code={PHONE_PREVIEW_CODE}"
+    );
+    json!({
+        "code": PHONE_PREVIEW_CODE,
+        "link": link,
+        "urls": urls.iter().map(|(u, _)| *u).collect::<Vec<_>>(),
+        "addresses": urls.iter().map(|(u, k)| json!({ "url": u, "kind": k })).collect::<Vec<_>>(),
+        "name": "studio",
+        "expires_at": rfc3339_utc(until),
+        "ttl_seconds": PHONE_CODE_SECONDS,
+        "qr_svg": phone_preview_qr_svg(),
+        "listening": { "bind": "0.0.0.0:4310", "loopback_only": false },
+        "notes": [
+            "Plain http on a home network is not encrypted. Use it only on a network you trust."
+        ]
+    })
+}
+
+fn phone_unreachable_json() -> Value {
+    json!({
+        "code": null,
+        "link": null,
+        "urls": [],
+        "addresses": [],
+        "name": "studio",
+        "expires_at": null,
+        "ttl_seconds": null,
+        "qr_svg": null,
+        "listening": { "bind": "127.0.0.1:4310", "loopback_only": true },
+        "notes": [
+            "Eva only listens on this computer, so a phone cannot reach it yet.",
+            "Same Wi-Fi: run eva serve lan --apply, then restart Eva.",
+            "Anywhere: put this computer on a VPN such as Tailscale and run eva phone again.",
+            "Public address: set up an https address through a tunnel or reverse proxy, then run eva phone --url https://eva.example.com."
+        ]
+    })
+}
+
+fn work_level_json(st: &PreviewState) -> Value {
+    let current_rank = work_level_rank(&st.work_level).unwrap_or(0);
+    let mut raise_commands = serde_json::Map::new();
+    for (rank, id) in WORK_LEVELS.iter().enumerate() {
+        if rank > current_rank {
+            raise_commands.insert((*id).to_string(), json!(format!("eva level {id}")));
+        }
+    }
+    json!({
+        "level": st.work_level,
+        "set_at": st.work_level_set_at,
+        "set_from": st.work_level_set_from,
+        "levels": [
+            {
+                "id": "safe",
+                "title": "Safe",
+                "tagline": "Eva asks first.",
+                "summary": "Workers plan, then wait for your go-ahead. They may read and edit files inside the project's own work copy, and run only the project's own checks. Nothing is deleted, pushed, installed or sent anywhere without your approval.",
+                "without_asking": [
+                    "Read and edit files inside the project's own work copy",
+                    "Run the project's own checks"
+                ],
+                "asks_first": [
+                    "Starting work on a plan",
+                    "Deleting, pushing or installing anything",
+                    "Sending anything off this computer"
+                ],
+                "factory_levels": ["guarded"]
+            },
+            {
+                "id": "balanced",
+                "title": "Balanced",
+                "tagline": "Eva works, and stops at risky steps.",
+                "summary": "Workers edit files and run commands inside the work copy without asking. A run stops and asks when it meets a risky step: deleting outside the work copy, force-pushing, installing software, changing protected files, running as administrator.",
+                "without_asking": [
+                    "Edit files inside the work copy",
+                    "Run commands inside the work copy"
+                ],
+                "asks_first": [
+                    "Deleting outside the work copy",
+                    "Force-pushing",
+                    "Installing software",
+                    "Changing protected files",
+                    "Running as administrator"
+                ],
+                "factory_levels": ["guarded", "assisted"]
+            },
+            {
+                "id": "turbo",
+                "title": "Turbo",
+                "tagline": "Eva never asks.",
+                "summary": "Workers run any command your user account can run, including deleting files anywhere you can. No approval, no stop. For a computer you can afford to lose (a spare machine, a virtual machine, a container).",
+                "without_asking": [
+                    "Any command your user account can run",
+                    "Deleting files anywhere you can"
+                ],
+                "asks_first": [],
+                "factory_levels": ["guarded", "assisted", "autonomous"],
+                "limits": [
+                    "Eva can not undo what a worker deletes or changes at this level."
+                ]
+            }
+        ],
+        "raise_commands": raise_commands,
+        "history": st.work_level_history
+    })
+}
+
+fn local_look_json(folder: &str) -> Value {
+    json!({
+        "schema_version": 1,
+        "folder": folder,
+        "languages": [
+            { "name": "Rust", "files": 12, "bytes": 48210 }
+        ],
+        "build_tools": [
+            { "name": "Cargo", "file": "Cargo.toml", "certainty": "found" }
+        ],
+        "ci_files": [],
+        "agent_rules": [
+            { "path": "AGENTS.md", "tool": "Generic", "bytes": 1420 }
+        ],
+        "size": {
+            "files": 18,
+            "bytes": 62400,
+            "largest": []
+        },
+        "git": {
+            "is_repo": true,
+            "branch": "main",
+            "dirty": false,
+            "remote_host": "example.com"
+        },
+        "risks": [],
+        "limits": [],
+        "proposed_check": {
+            "commands": [
+                { "command": "cargo test", "source": "Cargo.toml", "certainty": "guessed" }
+            ]
+        }
+    })
+}
+
+fn local_factory_graph_json(factory: &Value) -> Value {
+    let name = factory["name"].as_str().unwrap_or("demo-app");
+    let folder = factory["folder"].as_str().unwrap_or("/home/user/demo-repo");
+    let level = factory["level"].as_str().unwrap_or("guarded");
+    let autonomous = factory["autonomous"].as_bool().unwrap_or(false);
+    let checks_proven = factory["checks_proven"].as_bool().unwrap_or(true);
+    let worker = factory["worker"].as_str().unwrap_or("auto");
+    let mut nodes = vec![
+        json!({
+            "id": "intake",
+            "kind": "intake",
+            "label": "Intake",
+            "summary": format!("Open an isolated worktree of {folder}."),
+            "why": "Keeps every run isolated from your working checkout and loads the folder's rules before work starts.",
+            "risk": "A missing rules file or dirty base state can steer the worker in the wrong direction.",
+            "removable": false
+        }),
+        json!({
+            "id": "plan",
+            "kind": "plan",
+            "label": "Plan",
+            "summary": format!("Worker '{worker}' plans the change before editing any file."),
+            "why": "Forces the worker to map affected files and steps before touching code.",
+            "risk": "An under-specified task can produce a plan that solves the wrong problem.",
+            "removable": true
+        }),
+    ];
+    if level == "guarded" {
+        nodes.push(json!({
+            "id": "approval",
+            "kind": "approval",
+            "label": "Approval",
+            "summary": "Pause after planning and wait for a person to approve before any file changes.",
+            "why": "Gives a human a clear checkpoint before the worker writes to the repository.",
+            "risk": "Runs stay paused until someone reviews and approves the plan.",
+            "removable": true
+        }));
+    }
+    nodes.extend([
+        json!({
+            "id": "build",
+            "kind": "build",
+            "label": "Build",
+            "summary": format!("Worker '{worker}' edits code inside the isolated worktree."),
+            "why": "Applies the planned changes without touching your main working tree.",
+            "risk": "A large or ambiguous task can cause broad edits that are harder to review.",
+            "removable": false
+        }),
+        json!({
+            "id": "check",
+            "kind": "check",
+            "label": "Check",
+            "summary": "Run the proven check commands against the changed files.",
+            "why": "Verifies the build and tests pass before anything is delivered.",
+            "risk": "Weak or skipped tests can let a broken change look green.",
+            "removable": false
+        }),
+        json!({
+            "id": "repair",
+            "kind": "repair",
+            "label": "Repair",
+            "summary": "If checks fail, feed the error output back to the worker for another pass.",
+            "why": "Fixes routine compiler and test errors automatically within the retry cap.",
+            "risk": "Repeated retries can burn time if the root cause needs a different approach.",
+            "removable": true
+        }),
+        json!({
+            "id": "guard",
+            "kind": "guard",
+            "label": "Guard",
+            "summary": "Check that protected paths were not modified without permission.",
+            "why": "Prevents automated edits from weakening tests or build configuration.",
+            "risk": "If the worker engine does not enforce protected paths, rely on human review.",
+            "removable": false
+        }),
+        json!({
+            "id": "deliver",
+            "kind": "deliver",
+            "label": "Deliver",
+            "summary": "Save the verified result onto a branch for review.",
+            "why": "Keeps your main branch untouched until you decide to merge.",
+            "risk": "Unreviewed branches can pile up if nobody merges or cleans them up.",
+            "removable": false
+        }),
+        json!({
+            "id": "notice",
+            "kind": "notice",
+            "label": "Notice",
+            "summary": "Record the run outcome and notify you when it finishes or needs input.",
+            "why": "Gives a clear audit trail of what ran and what changed.",
+            "risk": "Ignored notices can leave paused runs waiting.",
+            "removable": true
+        }),
+    ]);
+    let mut links = Vec::new();
+    for pair in nodes.windows(2) {
+        if let (Some(a), Some(b)) = (pair[0]["id"].as_str(), pair[1]["id"].as_str()) {
+            links.push(json!({ "from": a, "to": b }));
+        }
+    }
+    links.push(json!({ "from": "repair", "to": "build" }));
+    json!({
+        "name": name,
+        "level": level,
+        "autonomous": autonomous,
+        "autonomous_mark": if autonomous { Some("[AUTONOMOUS]") } else { None },
+        "checks_proven": checks_proven,
+        "folder": folder,
+        "worker": worker,
+        "protected_paths": ["tests/**", "Cargo.toml", "Cargo.lock"],
+        "protection_enforced": false,
+        "nodes": nodes,
+        "links": links
+    })
+}
+
+fn overview_json(fixture: &FixtureData, st: &PreviewState) -> Value {
+    let active: Vec<Value> = fixture
+        .runs
+        .iter()
+        .filter(|r| matches!(r["state"].as_str(), Some("running" | "waiting")))
+        .take(5)
+        .map(strip_run_detail_fields)
+        .collect();
+    let waiting = fixture
+        .runs
+        .iter()
+        .filter(|r| r["state"].as_str() == Some("waiting"))
+        .count();
+    let running = fixture
+        .runs
+        .iter()
+        .filter(|r| r["state"].as_str() == Some("running"))
+        .count();
+    let mut recent: Vec<Value> = fixture
+        .runs
+        .iter()
+        .filter(|r| matches!(r["state"].as_str(), Some("done" | "failed" | "stopped")))
+        .map(strip_run_detail_fields)
+        .collect();
+    recent.sort_by(|a, b| {
+        let bf = b["finished_at"].as_str().unwrap_or("");
+        let af = a["finished_at"].as_str().unwrap_or("");
+        bf.cmp(af)
+    });
+    recent.truncate(5);
+
+    let pending_approvals = st
+        .approvals
+        .iter()
+        .filter(|a| a["status"].as_str() == Some("pending"))
+        .count();
+
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "pending_approvals": pending_approvals,
+        "dots": preview_dots_json(),
+        "runs": {
+            "available": true,
+            "active": active,
+            "waiting": waiting,
+            "running": running,
+            "recent": recent,
+            "route": {
+                "policy": st.route_policy,
+                "policy_label": policy_label(&st.route_policy),
+            }
+        }
+    })
+}
+
+fn extract_hh_mm(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    for i in 0..bytes.len() {
+        if i + 4 < bytes.len()
+            && bytes[i].is_ascii_digit()
+            && bytes[i + 1].is_ascii_digit()
+            && bytes[i + 2] == b':'
+            && bytes[i + 3].is_ascii_digit()
+            && bytes[i + 4].is_ascii_digit()
+        {
+            let hh: u8 = text[i..i + 2].parse().ok()?;
+            let mm: u8 = text[i + 3..i + 5].parse().ok()?;
+            if hh < 24 && mm < 60 {
+                return Some(format!("{hh:02}:{mm:02}"));
+            }
+        }
+    }
+    None
+}
+
+fn extract_every_hours(lower: &str) -> Option<u64> {
+    let idx = lower.find("every ")?;
+    let rest = &lower[idx + 6..];
+    let first = rest.split_whitespace().next()?;
+    let n: u64 = first.parse().ok()?;
+    if (1..=168).contains(&n) && rest.contains("hour") {
+        return Some(n);
+    }
+    None
+}
+
+fn preview_draft_routine(text: &str) -> Value {
+    let lower = text.to_ascii_lowercase();
+    let (schedule, understood, unsure) = if lower.contains("when a run fails")
+        || lower.contains("whenever a run fails")
+        || lower.contains("after a run fails")
+    {
+        (
+            json!({ "kind": "after_run", "when": "failed" }),
+            "After a run fails".to_string(),
+            false,
+        )
+    } else if lower.contains("when a run succeeds")
+        || lower.contains("whenever a run succeeds")
+        || lower.contains("after a run succeeds")
+    {
+        (
+            json!({ "kind": "after_run", "when": "done" }),
+            "After a run succeeds".to_string(),
+            false,
+        )
+    } else if lower.contains("after every run")
+        || lower.contains("after each run")
+        || lower.contains("after a run")
+    {
+        (
+            json!({ "kind": "after_run", "when": "any" }),
+            "After each run".to_string(),
+            false,
+        )
+    } else if lower.contains("weekday") {
+        let time = extract_hh_mm(text).unwrap_or_else(|| "07:30".to_string());
+        (
+            json!({ "kind": "weekdays", "time": time }),
+            format!("Weekdays at {time}"),
+            false,
+        )
+    } else if lower.contains("every day") || lower.contains("daily") {
+        let time = extract_hh_mm(text).unwrap_or_else(|| "08:00".to_string());
+        (
+            json!({ "kind": "daily", "time": time }),
+            format!("Every day at {time}"),
+            false,
+        )
+    } else if let Some(hours) = extract_every_hours(&lower) {
+        let label = if hours == 1 {
+            "Every hour".to_string()
+        } else {
+            format!("Every {hours} hours")
+        };
+        (json!({ "kind": "every_hours", "hours": hours }), label, false)
+    } else {
+        (json!({ "kind": "manual" }), "By hand".to_string(), true)
+    };
+
+    let name_words: Vec<&str> = text.split_whitespace().take(5).collect();
+    let raw_name = name_words.join(" ");
+    let name = if raw_name.is_empty() {
+        "New routine".to_string()
+    } else {
+        raw_name.trim_end_matches([',', '.', ';', ':']).to_string()
+    };
+
+    json!({
+        "routine": {
+            "name": name,
+            "prompt": text,
+            "agent": "eva",
+            "schedule": schedule,
+            "enabled": true,
+            "plugins": []
+        },
+        "understood": understood,
+        "unsure": unsure
+    })
+}
+
+fn is_valid_hh_mm(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 5 || bytes[2] != b':' {
+        return false;
+    }
+    if !bytes[0].is_ascii_digit()
+        || !bytes[1].is_ascii_digit()
+        || !bytes[3].is_ascii_digit()
+        || !bytes[4].is_ascii_digit()
+    {
+        return false;
+    }
+    let hh: u8 = raw[0..2].parse().unwrap_or(99);
+    let mm: u8 = raw[3..5].parse().unwrap_or(99);
+    hh < 24 && mm < 60
+}
+
+fn validate_routine_input(input: &Value) -> Result<(), (&'static str, &'static str)> {
+    let name = input["name"].as_str().unwrap_or("").trim();
+    if name.is_empty() {
+        return Err(("Give this routine a name.", "name"));
+    }
+    let prompt = input["prompt"].as_str().unwrap_or("").trim();
+    if prompt.is_empty() {
+        return Err(("Write what Eva should do.", "prompt"));
+    }
+    let schedule = &input["schedule"];
+    let kind = schedule["kind"].as_str().unwrap_or("");
+    match kind {
+        "manual" => {}
+        "daily" | "weekdays" => {
+            let time = schedule["time"].as_str().unwrap_or("").trim();
+            if !is_valid_hh_mm(time) {
+                return Err(("Enter a time in 24-hour format, such as 08:00.", "schedule"));
+            }
+        }
+        "every_hours" => {
+            let hours = schedule["hours"].as_u64().unwrap_or(0);
+            if !(1..=168).contains(&hours) {
+                return Err(("Choose between 1 and 168 hours.", "schedule"));
+            }
+        }
+        "after_run" => {
+            let when = schedule["when"].as_str().unwrap_or("").trim();
+            if !matches!(when, "any" | "failed" | "done") {
+                return Err(("Choose which finished runs should start this routine.", "schedule"));
+            }
+        }
+        _ => {
+            return Err(("Choose how often this routine should run.", "schedule"));
+        }
+    }
+    Ok(())
+}
+
+fn build_preview_routine(
+    id: &str,
+    input: &Value,
+    created_at: &str,
+    last_run: Option<Value>,
+) -> Value {
+    let name = input["name"].as_str().unwrap_or("").trim();
+    let prompt = input["prompt"].as_str().unwrap_or("").trim();
+    let agent = input["agent"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("eva");
+    let enabled = input["enabled"].as_bool().unwrap_or(true);
+    let plugins: Vec<String> = input["plugins"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim))
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let kind = input["schedule"]["kind"].as_str().unwrap_or("manual");
+    let schedule = match kind {
+        "daily" | "weekdays" => {
+            let time = input["schedule"]["time"].as_str().unwrap_or("08:00").trim();
+            json!({ "kind": kind, "time": time })
+        }
+        "every_hours" => {
+            let hours = input["schedule"]["hours"].as_u64().unwrap_or(6);
+            json!({ "kind": "every_hours", "hours": hours })
+        }
+        "after_run" => {
+            let when = match input["schedule"]["when"].as_str().unwrap_or("any").trim() {
+                "failed" => "failed",
+                "done" => "done",
+                _ => "any",
+            };
+            json!({ "kind": "after_run", "when": when })
+        }
+        _ => json!({ "kind": "manual" }),
+    };
+
+    let mut obj = serde_json::Map::new();
+    obj.insert("id".into(), json!(id));
+    obj.insert("name".into(), json!(name));
+    obj.insert("prompt".into(), json!(prompt));
+    obj.insert("agent".into(), json!(agent));
+    obj.insert("schedule".into(), schedule);
+    obj.insert("enabled".into(), json!(enabled));
+    obj.insert("plugins".into(), json!(plugins));
+    obj.insert("created_at".into(), json!(created_at));
+    obj.insert("updated_at".into(), json!("2026-12-04T07:05:00Z"));
+    if enabled && kind != "manual" && kind != "after_run" {
+        obj.insert("next_run_at".into(), json!("2026-12-05T07:30:00Z"));
+    }
+    if let Some(run) = last_run {
+        if !run.is_null() {
+            obj.insert("last_run".into(), run);
+        }
+    }
+    Value::Object(obj)
+}
+
+fn write_json(
+    stream: &mut TcpStream,
+    status: &str,
+    value: &Value,
+    head_only: bool,
+) -> io::Result<()> {
+    let body = serde_json::to_vec(value).unwrap_or_default();
+    write_response(
+        stream,
+        status,
+        "application/json; charset=utf-8",
+        &body,
+        head_only,
+    )
+}
+
+fn write_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+    head_only: bool,
+) -> io::Result<()> {
+    let header = format!(
+        "HTTP/1.1 {status}\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {}\r\n\
+         Content-Security-Policy: {CSP}\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Cache-Control: no-store\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    if !head_only {
+        stream.write_all(body)?;
+    }
+    stream.flush()?;
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    Ok(())
+}
+
+fn preview_templates() -> Vec<Value> {
+    vec![
+        json!({
+            "id": "explain-topic",
+            "title": "Explain a topic plainly",
+            "summary": "Break a concept down in plain words with one small example.",
+            "level": "chat",
+            "kind": "chat",
+            "action": "chat",
+            "source": "built_in",
+            "overrides_built_in": false,
+            "prompt": "Explain {topic} in plain words with one small example.",
+            "body": "Explain {topic} in plain words with one small example.",
+            "inputs": [
+                {
+                    "name": "topic",
+                    "question": "What topic do you want explained?",
+                    "required": true
+                }
+            ],
+            "needs": {
+                "packs": [],
+                "plugins": [],
+                "code_folder": false,
+                "factory": false,
+                "tool_model": false
+            },
+            "needs_status": [],
+            "missing_needs": [],
+            "ready": true
+        }),
+        json!({
+            "id": "summarize-notes",
+            "title": "Summarize meeting notes",
+            "summary": "Turn rough notes into key decisions and clear next steps.",
+            "level": "chat",
+            "kind": "chat",
+            "action": "chat",
+            "source": "built_in",
+            "overrides_built_in": false,
+            "prompt": "Summarize these notes in a {tone} tone and list the next steps:\n\n{notes}",
+            "body": "Summarize these notes in a {tone} tone and list the next steps:\n\n{notes}",
+            "inputs": [
+                {
+                    "name": "notes",
+                    "question": "Paste the notes to summarize",
+                    "required": true
+                },
+                {
+                    "name": "tone",
+                    "question": "Preferred tone",
+                    "required": false,
+                    "default": "plain and brief"
+                }
+            ],
+            "needs": {
+                "packs": [],
+                "plugins": [],
+                "code_folder": false,
+                "factory": false,
+                "tool_model": false
+            },
+            "needs_status": [],
+            "missing_needs": [],
+            "ready": true
+        }),
+        json!({
+            "id": "daily-digest",
+            "title": "Daily project digest",
+            "summary": "Collect recent changes and open tasks into a short morning brief.",
+            "level": "work",
+            "kind": "work",
+            "action": "work",
+            "source": "built_in",
+            "overrides_built_in": false,
+            "prompt": "Prepare a short daily digest focused on {focus}.",
+            "body": "Prepare a short daily digest focused on {focus}.",
+            "inputs": [
+                {
+                    "name": "focus",
+                    "question": "Which project or area should the digest cover?",
+                    "required": true
+                }
+            ],
+            "needs": {
+                "packs": ["starter-pack"],
+                "plugins": [],
+                "code_folder": false,
+                "factory": false,
+                "tool_model": false
+            },
+            "needs_status": [
+                { "kind": "pack", "name": "starter-pack", "label": "Pack: starter-pack", "met": true }
+            ],
+            "missing_needs": [],
+            "ready": true
+        }),
+        json!({
+            "id": "inbox-triage",
+            "title": "Inbox triage helper",
+            "summary": "Sort recent messages into urgent replies, reading, and archive.",
+            "level": "work",
+            "kind": "work",
+            "action": "work",
+            "source": "built_in",
+            "overrides_built_in": false,
+            "prompt": "Triage unread messages in {mailbox} and group them by urgency.",
+            "body": "Triage unread messages in {mailbox} and group them by urgency.",
+            "inputs": [
+                {
+                    "name": "mailbox",
+                    "question": "Which mailbox should be checked?",
+                    "required": true,
+                    "default": "Primary"
+                }
+            ],
+            "needs": {
+                "packs": [],
+                "plugins": ["mail-bridge"],
+                "code_folder": false,
+                "factory": false,
+                "tool_model": true
+            },
+            "needs_status": [
+                { "kind": "plugin", "name": "mail-bridge", "label": "Plugin: mail-bridge", "met": false, "reason": "Not connected yet" }
+            ],
+            "missing_needs": [
+                { "kind": "plugin", "name": "mail-bridge", "label": "Plugin: mail-bridge", "reason": "Not connected yet" }
+            ],
+            "ready": false
+        }),
+        json!({
+            "id": "fix-failing-test",
+            "title": "Fix a failing test",
+            "summary": "Reproduce a failing test in a code factory and propose a minimal fix.",
+            "level": "work",
+            "kind": "factory",
+            "action": "factory",
+            "source": "built_in",
+            "overrides_built_in": false,
+            "prompt": "In {repo}, reproduce and fix the failing test {test_name}, then run the check suite.",
+            "body": "In {repo}, reproduce and fix the failing test {test_name}, then run the check suite.",
+            "inputs": [
+                {
+                    "name": "repo",
+                    "question": "Which repository folder?",
+                    "required": true,
+                    "default": "demo-repo"
+                },
+                {
+                    "name": "test_name",
+                    "question": "Which test is failing?",
+                    "required": true
+                }
+            ],
+            "needs": {
+                "packs": [],
+                "plugins": [],
+                "code_folder": true,
+                "factory": true,
+                "tool_model": true
+            },
+            "needs_status": [
+                { "kind": "factory", "label": "Code factory", "met": true }
+            ],
+            "missing_needs": [],
+            "ready": true
+        }),
+        json!({
+            "id": "release-check",
+            "title": "Release readiness check",
+            "summary": "Verify changelog entries, version bumps, and tests before tagging a release.",
+            "level": "build",
+            "kind": "factory",
+            "action": "factory",
+            "source": "built_in",
+            "overrides_built_in": false,
+            "prompt": "Run the release checklist for version {version} and report any blockers.",
+            "body": "Run the release checklist for version {version} and report any blockers.",
+            "inputs": [
+                {
+                    "name": "version",
+                    "question": "Target release version",
+                    "required": true
+                }
+            ],
+            "needs": {
+                "packs": [],
+                "plugins": [],
+                "code_folder": true,
+                "factory": true,
+                "tool_model": true
+            },
+            "needs_status": [
+                { "kind": "factory", "label": "Code factory", "met": false, "reason": "Create a factory first" }
+            ],
+            "missing_needs": [
+                { "kind": "factory", "label": "Code factory", "reason": "Create a factory first" }
+            ],
+            "ready": false
+        }),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::docs_shots::{DOC_SHOTS, MAX_DOC_IMAGE_BYTES};
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    fn repo_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("crates/eva-web must sit two levels below repo root")
+            .to_path_buf()
+    }
+
+    fn http_get_json(addr: SocketAddr, path: &str) -> Value {
+        let mut stream = TcpStream::connect(addr).expect("connect to preview server");
+        let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).expect("write request");
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).expect("read response");
+        let (_, body) = raw
+            .split_once("\r\n\r\n")
+            .expect("HTTP response must have header/body separator");
+        serde_json::from_str(body).expect("response body must be valid JSON")
+    }
+
+    fn extract_sidebar_routes(index_html: &str) -> BTreeSet<String> {
+        let mut routes = BTreeSet::new();
+        let mut rest = index_html;
+        while let Some(idx) = rest.find("data-route=\"") {
+            rest = &rest[idx + "data-route=\"".len()..];
+            if let Some(end) = rest.find('"') {
+                let route = &rest[..end];
+                if !route.is_empty() {
+                    routes.insert(route.to_string());
+                }
+                rest = &rest[end + 1..];
+            } else {
+                break;
+            }
+        }
+        routes
+    }
+
+    fn is_external_or_anchor(target: &str) -> bool {
+        target.is_empty()
+            || target.starts_with('#')
+            || target.starts_with("http://")
+            || target.starts_with("https://")
+            || target.starts_with("mailto:")
+            || target.starts_with("data:")
+    }
+
+    fn clean_relative_target(raw: &str) -> Option<&str> {
+        let trimmed = raw.trim().trim_matches(|c| c == '<' || c == '>');
+        let path_part = trimmed
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .split('?')
+            .next()
+            .unwrap_or("");
+        if is_external_or_anchor(path_part) {
+            None
+        } else {
+            Some(path_part)
+        }
+    }
+
+    fn extract_markdown_and_html_targets(markdown: &str) -> Vec<String> {
+        let mut targets = Vec::new();
+        let mut in_fence = false;
+        let mut fence_char = '\0';
+
+        for line in markdown.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                let ch = trimmed.chars().next().unwrap();
+                if !in_fence {
+                    in_fence = true;
+                    fence_char = ch;
+                } else if ch == fence_char {
+                    in_fence = false;
+                }
+                continue;
+            }
+            if in_fence {
+                continue;
+            }
+
+            // Strip inline code spans (`...`) so code examples are not parsed as links.
+            let mut stripped = String::with_capacity(line.len());
+            let mut in_code = false;
+            for ch in line.chars() {
+                if ch == '`' {
+                    in_code = !in_code;
+                } else if !in_code {
+                    stripped.push(ch);
+                }
+            }
+
+            // 1. Markdown links and images: [...](target)
+            let bytes = stripped.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b']' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+                    let start = i + 2;
+                    let mut depth = 1usize;
+                    let mut j = start;
+                    while j < bytes.len() && depth > 0 {
+                        if bytes[j] == b'(' {
+                            depth += 1;
+                        } else if bytes[j] == b')' {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        j += 1;
+                    }
+                    if depth == 0 {
+                        if let Some(target) = clean_relative_target(&stripped[start..j]) {
+                            targets.push(target.to_string());
+                        }
+                        i = j + 1;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+
+            // 2. HTML attributes: href="...", src="...", srcset="..."
+            for attr in ["href=\"", "src=\"", "srcset=\""] {
+                let mut rest = stripped.as_str();
+                while let Some(idx) = rest.find(attr) {
+                    rest = &rest[idx + attr.len()..];
+                    if let Some(end) = rest.find('"') {
+                        let val = &rest[..end];
+                        if attr == "srcset=\"" {
+                            for entry in val.split(',') {
+                                if let Some(target) = clean_relative_target(entry) {
+                                    targets.push(target.to_string());
+                                }
+                            }
+                        } else if let Some(target) = clean_relative_target(val) {
+                            targets.push(target.to_string());
+                        }
+                        rest = &rest[end + 1..];
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        targets
+    }
+
+    #[test]
+    fn first_steps_shots_and_sidebar_views_are_covered() {
+        let index = asset("index.html").expect("embedded index.html");
+        let html = std::str::from_utf8(index.bytes).expect("index.html must be UTF-8");
+        let routes = extract_sidebar_routes(html);
+        assert!(
+            routes.contains("first-steps"),
+            "index.html must include the first-steps sidebar route"
+        );
+        for view in &routes {
+            assert!(
+                DOC_SHOTS
+                    .iter()
+                    .any(|s| s.view == Some(view.as_str()) && !s.dark),
+                "sidebar view `{view}` has no desktop light picture in DOC_SHOTS"
+            );
+        }
+        assert!(
+            DOC_SHOTS
+                .iter()
+                .any(|s| s.file == "first-steps.png" && s.view == Some("first-steps") && !s.dark),
+            "DOC_SHOTS must include first-steps.png"
+        );
+
+        let root = repo_root();
+        for img in ["docs/images/first-steps.png", "docs/images/first-steps-phone.png"] {
+            let path = root.join(img);
+            let meta = fs::metadata(&path)
+                .unwrap_or_else(|e| panic!("missing screenshot {}: {e}", path.display()));
+            assert!(
+                meta.len() > 0 && meta.len() <= MAX_DOC_IMAGE_BYTES,
+                "{} size {} must be within 1..={MAX_DOC_IMAGE_BYTES} bytes",
+                path.display(),
+                meta.len()
+            );
+        }
+
+        // Fresh-state preview data shows nothing done yet (no lanes, no local servers,
+        // agents check failing, no ready packs).
+        let server = PreviewServer::bind_with_scenario("127.0.0.1:0", PreviewScenario::NothingSetUp)
+            .expect("bind NothingSetUp preview server")
+            .spawn();
+        let lanes = http_get_json(server.addr(), "/api/local/lanes");
+        assert!(lanes["lanes"].as_array().unwrap().is_empty());
+        let servers = http_get_json(server.addr(), "/api/local/servers");
+        assert!(servers["endpoints"].as_array().unwrap().is_empty());
+        let doctor = http_get_json(server.addr(), "/api/local/doctor");
+        assert!(doctor["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == "agents" && r["status"] == "fail"));
+        let packs = http_get_json(server.addr(), "/api/local/packs");
+        assert!(packs["packs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["status"]["state"] != "ready"));
+        server.stop();
+    }
+
+    #[test]
+    fn markdown_relative_links_and_images_exist() {
+        let root = repo_root();
+        let mut md_files = vec![root.join("README.md")];
+        let docs_dir = root.join("docs");
+        for entry in fs::read_dir(&docs_dir).expect("read docs/") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().and_then(|e| e.to_str()) == Some("md") {
+                md_files.push(path);
+            }
+        }
+        md_files.sort();
+        assert!(
+            md_files.iter().any(|p| p.ends_with("docs/first-steps.md")),
+            "docs/first-steps.md must exist"
+        );
+
+        let mut broken = Vec::new();
+        let mut checked = 0usize;
+        for md in &md_files {
+            let content = fs::read_to_string(md)
+                .unwrap_or_else(|e| panic!("read {} failed: {e}", md.display()));
+            let base = md.parent().expect("markdown file has parent dir");
+            for target in extract_markdown_and_html_targets(&content) {
+                checked += 1;
+                let resolved = base.join(&target);
+                if !resolved.exists() {
+                    broken.push(format!(
+                        "{} -> {} (resolved: {})",
+                        md.strip_prefix(&root).unwrap_or(md).display(),
+                        target,
+                        resolved.display()
+                    ));
+                }
+            }
+        }
+        assert!(checked > 0, "expected to check at least one relative link");
+        assert!(
+            broken.is_empty(),
+            "broken relative links/images found:\n{}",
+            broken.join("\n")
+        );
+    }
+
+    #[test]
+    fn preview_serves_update_status_and_remote_machine_badges() {
+        let server = PreviewServer::bind("127.0.0.1:0")
+            .expect("bind default preview server")
+            .spawn();
+
+        let status = http_get_json(server.addr(), "/api/local/update-status");
+        assert_eq!(status["current_version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(status["install_mode"], "bundle");
+        assert_eq!(status["data_dir"], "/home/user/.eva-runtime");
+        assert_eq!(status["config_path"], "/home/user/.eva-runtime/eva.toml");
+        assert!(status["platform"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(status["backup_hint"].as_str().is_some_and(|s| s.contains("eva update --check")));
+
+        let factories = http_get_json(server.addr(), "/api/local/factories");
+        let factory_machines = factories["machines"].as_array().expect("factories machines array");
+        assert!(factory_machines.iter().any(|m| m == "gpu-box"));
+        let factory_list = factories["factories"].as_array().expect("factories array");
+        assert!(factory_list.iter().any(|f| f["name"] == "demo-app" && f.get("machine").is_none()));
+        assert!(factory_list.iter().any(|f| f["name"] == "demo-worker" && f["machine"] == "gpu-box"));
+
+        let remote_only = http_get_json(server.addr(), "/api/local/factories?machine=gpu-box");
+        let remote_list = remote_only["factories"].as_array().expect("remote factories array");
+        assert_eq!(remote_list.len(), 1);
+        assert_eq!(remote_list[0]["machine"], "gpu-box");
+
+        let runs = http_get_json(server.addr(), "/api/runs?scope=all&limit=100");
+        let run_machines = runs["machines"].as_array().expect("runs machines array");
+        assert!(run_machines.iter().any(|m| m == "gpu-box"));
+        let run_list = runs["runs"].as_array().expect("runs array");
+        let remote_run = run_list
+            .iter()
+            .find(|r| r["machine"] == "gpu-box")
+            .expect("expected a remote run on gpu-box");
+        assert!(remote_run.get("task").is_none(), "remote run summary must omit task");
+        assert!(remote_run.get("timeline").is_none(), "remote run summary must omit timeline");
+        assert!(remote_run.get("result").is_none(), "remote run summary must omit result");
+
+        let local_runs = http_get_json(server.addr(), "/api/runs?scope=all&machine=local");
+        assert!(local_runs["runs"]
+            .as_array()
+            .expect("local runs array")
+            .iter()
+            .all(|r| r.get("machine").is_none()));
+
+        server.stop();
+    }
+}

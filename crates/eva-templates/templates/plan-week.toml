@@ -1,0 +1,18 @@
+id = "plan-week"
+title = "Plan my week from a list"
+description = "Turn a messy list of tasks into a calm, realistic plan for the week."
+kind = "chat"
+level = "chat"
+
+words = """
+Here is everything on my plate for this week: {tasks}. I have about {hours} hours of focused time available. Please sort these into a simple day-by-day plan from Monday to Friday, flag anything that will not fit, and pick the one thing to start with first.
+"""
+
+[[blanks]]
+name = "tasks"
+question = "Paste or list the tasks you want to fit into the week"
+
+[[blanks]]
+name = "hours"
+question = "About how many focused hours do you have this week?"
+default = "20"

@@ -1,0 +1,44 @@
+# Who does the work
+
+When you ask Eva for a bigger piece of work, such as a change in a code folder, she does not do it inside the chat. She starts a **run**: an agent (a coding tool such as Claude Code, Codex, Antigravity or Pi) does the work on your server through the Workbench (`wb`), in its own copy of the folder, and your project's checks decide whether it passed.
+
+The **run route** decides which agent does that work. You can see and change it while Eva runs, without a restart.
+
+## The two routes
+
+- **Default** ("Eva chooses"): Eva picks the agent for each run from the ones installed on your server. If your message names an agent that is installed, she uses it. Otherwise she uses her **first pick** (see below). If you ask for an agent that is not installed, she uses her first pick and says so in the chat.
+- **Antigravity only** (`agy-only`): every run uses the Antigravity command line (`agy`) on your server, with your own Gemini subscription. Eva runs the unmodified `agy` program with the task, the same way you would run it yourself. Nothing falls back to another provider: when `agy` is not installed, Eva does not start the run and says why, and nothing else is launched.
+
+Under **Default**, one message can still ask for Antigravity only for its own run ("use only Antigravity for this"). The other way round is not possible: once you choose **Antigravity only**, nothing in a message, and nothing the model decides, can switch it back to **Default**. Only you can, in one of the places listed below.
+
+## Eva's first pick
+
+Under **Default**, the first pick is the agent Eva uses when your message does not name one. It starts as `default_profile` under `[workbench]` in Eva's settings file (`<EVA_HOME>/eva.toml`); when the file names none, it is `omp-gemini` (Gemini on Vertex).
+
+You can choose another first pick among the agents installed on your server. Eva refuses an agent she does not know, or one that is not installed; nothing is changed then. "Go back to the settings file" forgets your choice. Under **Antigravity only** your first pick is kept, but not used until you switch back to **Default**.
+
+## Where to change it
+
+All four change the same setting, and the change counts from the next run:
+
+- **Web interface**: Settings, "Who does the work for new runs" (see [Web interface](web.md)).
+- **iPhone app**: the "Who does the work" screen.
+- **Command line, `eva`**: on the computer Eva runs on (see [Commands](commands.md#eva-route)).
+
+  ```sh
+  eva route                          # show the route, Eva's first pick, and the agents installed
+  eva route default
+  eva route agy-only
+  eva route --first-pick claude-cli
+  eva route --first-pick file        # back to the settings file's first pick
+  ```
+
+- **Command line, `wb`**: `wb route`, with the same words (`wb route agy-only`, `wb route --first-pick codex-cli`, and so on).
+
+A command that Eva or one of her workers started can show the route but cannot change it: changing who does the work needs a person at the computer. Every change is written to Eva's audit log.
+
+## Sign-ins stay with each tool
+
+Eva never reads Antigravity's or Gemini's sign-in files, and never copies, stores or passes on your subscription sign-in. Antigravity uses the sign-in you made in Antigravity itself; Eva only starts the `agy` program with a task. The same holds for the other agents: each one keeps its own sign-in (see [Privacy and security](privacy-and-security.md)).
+
+The run route only decides who does runs. The models Eva uses for chat are set apart, in [Models and lanes](models-and-lanes.md); chat never goes through Antigravity.

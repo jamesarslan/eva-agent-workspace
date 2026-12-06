@@ -1,0 +1,537 @@
+//! Native cross-OS System RAM, GPU VRAM, loopback LLM endpoint probe, and RAM Admission Guard.
+
+use std::net::{SocketAddr, TcpStream};
+use std::path::Path;
+use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MemorySnapshot {
+    pub total_ram_gb: f64,
+    pub available_ram_gb: f64,
+    pub used_ram_gb: f64,
+    pub used_pct: f64,
+    pub gpu_name: String,
+    pub vram_total_gb: f64,
+    pub vram_free_gb: f64,
+    pub vram_used_gb: f64,
+    pub cpu_cores: usize,
+    pub os: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct EndpointInfo {
+    pub url: String,
+    pub port: u16,
+    pub kind: String,
+    pub models: Vec<String>,
+    pub latency_ms: u64,
+}
+
+pub const LOOPBACK_PORTS: [(u16, &str); 14] = [
+    (8080, "llama.cpp"),
+    (8081, "llama.cpp / secondary"),
+    (10521, "Qwen3.8 Pi LoRA"),
+    (10532, "Strata / Workbench"),
+    (11434, "Ollama"),
+    (1234, "LM Studio"),
+    (8000, "vLLM / SGLang"),
+    (8001, "vLLM alt"),
+    (5000, "TabbyAPI"),
+    (18080, "Workbench CLI llama.cpp"),
+    (30000, "SGLang"),
+    (8888, "MLX / custom"),
+    (9292, "llama-swap"),
+    (7860, "Local API"),
+];
+
+pub fn snapshot_memory() -> MemorySnapshot {
+    let (total_gb, avail_gb) = read_os_ram_gb();
+    let used_gb = (total_gb - avail_gb).max(0.0);
+    let used_pct = if total_gb > 0.0 {
+        ((used_gb / total_gb) * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let (gpu_name, vram_total, vram_used, vram_free) = detect_gpu();
+    let cpu_cores = thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    MemorySnapshot {
+        total_ram_gb: (total_gb * 10.0).round() / 10.0,
+        available_ram_gb: (avail_gb * 10.0).round() / 10.0,
+        used_ram_gb: (used_gb * 10.0).round() / 10.0,
+        used_pct: (used_pct * 10.0).round() / 10.0,
+        gpu_name,
+        vram_total_gb: (vram_total * 10.0).round() / 10.0,
+        vram_free_gb: (vram_free * 10.0).round() / 10.0,
+        vram_used_gb: (vram_used * 10.0).round() / 10.0,
+        cpu_cores,
+        os: format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn read_os_ram_gb() -> (f64, f64) {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut st = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    let ok = unsafe { GlobalMemoryStatusEx(&mut st) };
+    if ok != 0 && st.ull_total_phys > 0 {
+        let gib = 1024.0 * 1024.0 * 1024.0;
+        return (st.ull_total_phys as f64 / gib, st.ull_avail_phys as f64 / gib);
+    }
+    (32.0, 16.0)
+}
+
+#[cfg(target_os = "linux")]
+fn read_os_ram_gb() -> (f64, f64) {
+    if let Ok(txt) = std::fs::read_to_string("/proc/meminfo") {
+        let mut total_kb: f64 = 0.0;
+        let mut avail_kb: f64 = 0.0;
+        for line in txt.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                total_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+            } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                avail_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+            }
+        }
+        if total_kb > 0.0 {
+            return (total_kb / (1024.0 * 1024.0), avail_kb / (1024.0 * 1024.0));
+        }
+    }
+    (16.0, 8.0)
+}
+
+#[cfg(target_os = "macos")]
+fn read_os_ram_gb() -> (f64, f64) {
+    let total_bytes: u64 = Command::new("sysctl")
+        .args(["-n", "hw.memsize"])
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
+        .unwrap_or(16 * 1024 * 1024 * 1024);
+    let total_gb = total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    // Parse vm_stat free + inactive pages for realistic macOS available RAM
+    let avail_gb = Command::new("vm_stat")
+        .output()
+        .ok()
+        .map(|o| {
+            let s = String::from_utf8_lossy(&o.stdout);
+            let mut page_size: f64 = 16384.0;
+            let mut pages: f64 = 0.0;
+            for line in s.lines() {
+                if let Some(idx) = line.find("page size of ") {
+                    let tail = &line[idx + 13..];
+                    if let Some(ps) = tail.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()) {
+                        page_size = ps;
+                    }
+                }
+                if line.starts_with("Pages free:") || line.starts_with("Pages inactive:") || line.starts_with("Pages speculative:") {
+                    if let Some(num) = line.split(':').nth(1) {
+                        let cleaned = num.trim().trim_end_matches('.');
+                        if let Ok(v) = cleaned.parse::<f64>() {
+                            pages += v;
+                        }
+                    }
+                }
+            }
+            (pages * page_size) / (1024.0 * 1024.0 * 1024.0)
+        })
+        .unwrap_or(total_gb * 0.5);
+    (total_gb, avail_gb.min(total_gb))
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+fn read_os_ram_gb() -> (f64, f64) {
+    (16.0, 8.0)
+}
+
+fn detect_gpu() -> (String, f64, f64, f64) {
+    if let Ok(out) = Command::new("nvidia-smi")
+        .args(["--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"])
+        .output()
+    {
+        if out.status.success() {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            if let Some(first) = txt.lines().next() {
+                let parts: Vec<&str> = first.split(',').map(|s| s.trim()).collect();
+                if parts.len() >= 3 {
+                    let tot = parts[1].parse::<f64>().unwrap_or(0.0) / 1024.0;
+                    let free = parts[2].parse::<f64>().unwrap_or(0.0) / 1024.0;
+                    let used = (tot - free).max(0.0);
+                    return (parts[0].to_string(), tot, used, free);
+                }
+            }
+        }
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let (tot, avail) = read_os_ram_gb();
+        let used = (tot - avail).max(0.0);
+        ("Apple GPU (shared memory)".into(), tot, used, avail)
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some((name, tot, used)) = detect_linux_drm_gpu(Path::new("/sys/class/drm")) {
+                return (name, tot, used, (tot - used).max(0.0));
+            }
+        }
+        ("CPU / Integrated".into(), 0.0, 0.0, 0.0)
+    }
+}
+
+// Called only on Linux; its tests run on every system, so it is compiled everywhere.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn detect_linux_drm_gpu(drm_dir: &Path) -> Option<(String, f64, f64)> {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let entries = std::fs::read_dir(drm_dir).ok()?;
+    let mut best: Option<(u64, String, f64, f64)> = None;
+
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        let Some(suffix) = name_str.strip_prefix("card") else {
+            continue;
+        };
+        if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+
+        let dev_dir = entry.path().join("device");
+        let Ok(tot_s) = std::fs::read_to_string(dev_dir.join("mem_info_vram_total")) else {
+            continue;
+        };
+        let Ok(total_bytes) = tot_s.trim().parse::<u64>() else {
+            continue;
+        };
+        let total_gb = total_bytes as f64 / GIB;
+        if total_gb <= 0.5 {
+            continue;
+        }
+
+        let used_bytes = std::fs::read_to_string(dev_dir.join("mem_info_vram_used"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let used_gb = (used_bytes as f64 / GIB).min(total_gb);
+
+        let vendor_id = std::fs::read_to_string(dev_dir.join("vendor"))
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let (vendor_prefix, fallback_name) = match vendor_id.as_str() {
+            "0x1002" => (Some("AMD"), "AMD Radeon"),
+            "0x8086" => (Some("Intel"), "Intel GPU"),
+            "0x10de" => (Some("NVIDIA"), "NVIDIA GPU"),
+            _ => (None, "Discrete GPU"),
+        };
+        let product = std::fs::read_to_string(dev_dir.join("product_name"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let gpu_name = match (vendor_prefix, product) {
+            (Some(v), Some(p)) => {
+                if p.to_ascii_lowercase().contains(&v.to_ascii_lowercase()) {
+                    p
+                } else {
+                    format!("{v} {p}")
+                }
+            }
+            (None, Some(p)) => p,
+            (_, None) => fallback_name.to_string(),
+        };
+
+        if best.as_ref().map_or(true, |(best_bytes, ..)| total_bytes > *best_bytes) {
+            best = Some((total_bytes, gpu_name, total_gb, used_gb));
+        }
+    }
+
+    best.map(|(_, name, tot, used)| (name, tot, used))
+}
+
+/// System RAM Admission Guard: prevents parallel agent launches from OOM-crashing active sessions.
+/// Waits up to `max_wait_secs` if available RAM is below `min_free_ram_gb`.
+pub fn wait_for_ram_headroom(min_free_ram_gb: f64, max_wait_secs: u64) -> Result<MemorySnapshot, String> {
+    if min_free_ram_gb <= 0.0 {
+        return Ok(snapshot_memory());
+    }
+    let start = Instant::now();
+    loop {
+        let snap = snapshot_memory();
+        if snap.available_ram_gb >= min_free_ram_gb {
+            return Ok(snap);
+        }
+        if start.elapsed() >= Duration::from_secs(max_wait_secs) {
+            return Err(format!(
+                "RAM guard blocked launch: only {:.1} GB free (threshold {:.1} GB, {:.0}% of {:.1} GB used)",
+                snap.available_ram_gb, min_free_ram_gb, snap.used_pct, snap.total_ram_gb
+            ));
+        }
+        thread::sleep(Duration::from_millis(750));
+    }
+}
+
+pub fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::c_void;
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
+        extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+            fn GetExitCodeProcess(handle: *mut c_void, exit_code: *mut u32) -> i32;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return false;
+            }
+            let mut code: u32 = 0;
+            let ok = GetExitCodeProcess(h, &mut code);
+            CloseHandle(h);
+            ok != 0 && code == STILL_ACTIVE
+        }
+    }
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        let rc = unsafe { kill(pid as i32, 0) };
+        if rc == 0 {
+            return true;
+        }
+        // EPERM (1) means the process exists but belongs to another user
+        std::io::Error::last_os_error().raw_os_error() == Some(1)
+    }
+}
+
+fn probe_one_loopback_port(port: u16, kind: &str) -> Option<EndpointInfo> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let t0 = Instant::now();
+    if TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_err() {
+        return None;
+    }
+    let url = format!("http://127.0.0.1:{port}/v1/models");
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_millis(800)).build();
+    let resp = agent.get(&url).call().ok()?;
+    let val = resp.into_json::<serde_json::Value>().ok()?;
+    let mut models = Vec::new();
+    if let Some(arr) = val.get("data").and_then(|d| d.as_array()) {
+        for item in arr {
+            if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                models.push(id.to_string());
+            }
+        }
+    }
+    Some(EndpointInfo {
+        url: format!("http://127.0.0.1:{port}/v1"),
+        port,
+        kind: kind.to_string(),
+        models,
+        latency_ms: t0.elapsed().as_millis() as u64,
+    })
+}
+
+pub fn probe_loopback_ports(ports: &[(u16, &str)]) -> Vec<EndpointInfo> {
+    let mut found = Vec::new();
+    for &(port, kind) in ports {
+        if let Some(ep) = probe_one_loopback_port(port, kind) {
+            found.push(ep);
+        }
+    }
+    found
+}
+
+pub fn probe_loopback_endpoints() -> Vec<EndpointInfo> {
+    probe_loopback_ports(&LOOPBACK_PORTS)
+}
+
+pub fn default_local_auto_ports() -> Vec<u16> {
+    if let Ok(raw) = std::env::var("WB_LOCAL_PORTS") {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+            return Vec::new();
+        }
+        return trimmed
+            .split(',')
+            .filter_map(|s| s.trim().parse::<u16>().ok())
+            .collect();
+    }
+    LOOPBACK_PORTS.iter().map(|(p, _)| *p).collect()
+}
+
+pub fn resolve_local_auto_endpoint(ports: &[u16]) -> Result<EndpointInfo, String> {
+    if ports.is_empty() {
+        return Err(
+            "No running local OpenAI-compatible model server found (no candidate ports configured). Start a local server or pass --local-url."
+                .into(),
+        );
+    }
+    for &port in ports {
+        let kind = LOOPBACK_PORTS
+            .iter()
+            .find(|(p, _)| *p == port)
+            .map(|(_, k)| *k)
+            .unwrap_or("Local API");
+        if let Some(ep) = probe_one_loopback_port(port, kind) {
+            return Ok(ep);
+        }
+    }
+    let port_list = ports
+        .iter()
+        .map(|p| p.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(format!(
+        "No running local OpenAI-compatible model server found on loopback ports [{port_list}]. Start a local server (e.g. llama.cpp, Ollama, LM Studio, vLLM) or pass --local-url."
+    ))
+}
+
+pub fn resolve_default_local_auto_endpoint() -> Result<EndpointInfo, String> {
+    let ports = default_local_auto_ports();
+    resolve_local_auto_endpoint(&ports)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_positive_os_memory_and_passes_guard() {
+        let snap = snapshot_memory();
+        assert!(snap.total_ram_gb > 0.5);
+        assert!(snap.cpu_cores >= 1);
+        assert!(wait_for_ram_headroom(0.05, 1).is_ok());
+    }
+
+    #[test]
+    fn ram_guard_rejects_impossible_threshold() {
+        let res = wait_for_ram_headroom(999999.0, 0);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn pid_liveness_check_works() {
+        assert!(is_pid_alive(std::process::id()));
+        assert!(!is_pid_alive(0));
+    }
+
+    fn make_temp_drm_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "wb-drm-test-{label}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn drm_detects_single_amd_card() {
+        let dir = make_temp_drm_dir("single-amd");
+        let dev = dir.join("card1").join("device");
+        std::fs::create_dir_all(&dev).unwrap();
+        std::fs::write(dev.join("vendor"), "0x1002\n").unwrap();
+        std::fs::write(dev.join("mem_info_vram_total"), format!("{}\n", 16u64 * 1024 * 1024 * 1024)).unwrap();
+        std::fs::write(dev.join("mem_info_vram_used"), format!("{}\n", 2u64 * 1024 * 1024 * 1024)).unwrap();
+
+        let got = detect_linux_drm_gpu(&dir).expect("should detect AMD card");
+        assert_eq!(got.0, "AMD Radeon");
+        assert!((got.1 - 16.0).abs() < 0.01);
+        assert!((got.2 - 2.0).abs() < 0.01);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drm_picks_amd_over_intel() {
+        let dir = make_temp_drm_dir("intel-and-amd");
+        let intel = dir.join("card0").join("device");
+        std::fs::create_dir_all(&intel).unwrap();
+        std::fs::write(intel.join("vendor"), "0x8086\n").unwrap();
+        std::fs::write(intel.join("mem_info_vram_total"), format!("{}\n", 1u64 * 1024 * 1024 * 1024)).unwrap();
+        std::fs::write(intel.join("mem_info_vram_used"), format!("{}\n", 256u64 * 1024 * 1024)).unwrap();
+
+        let amd = dir.join("card1").join("device");
+        std::fs::create_dir_all(&amd).unwrap();
+        std::fs::write(amd.join("vendor"), "0x1002\n").unwrap();
+        std::fs::write(amd.join("product_name"), "Radeon RX 9070 XT\n").unwrap();
+        std::fs::write(amd.join("mem_info_vram_total"), format!("{}\n", 16u64 * 1024 * 1024 * 1024)).unwrap();
+        std::fs::write(amd.join("mem_info_vram_used"), format!("{}\n", 2u64 * 1024 * 1024 * 1024)).unwrap();
+
+        let got = detect_linux_drm_gpu(&dir).expect("AMD card should win");
+        assert_eq!(got.0, "AMD Radeon RX 9070 XT");
+        assert!((got.1 - 16.0).abs() < 0.01);
+        assert!((got.2 - 2.0).abs() < 0.01);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drm_skips_connector_only_tree() {
+        let dir = make_temp_drm_dir("connectors-only");
+        for conn in ["card1-DP-1", "card1-HDMI-A-1", "renderD128"] {
+            let dev = dir.join(conn).join("device");
+            std::fs::create_dir_all(&dev).unwrap();
+            std::fs::write(dev.join("vendor"), "0x1002\n").unwrap();
+            std::fs::write(dev.join("mem_info_vram_total"), format!("{}\n", 16u64 * 1024 * 1024 * 1024)).unwrap();
+        }
+        assert!(detect_linux_drm_gpu(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drm_handles_unreadable_files_without_panic() {
+        let dir = make_temp_drm_dir("unreadable");
+        // card0: mem_info_vram_total is a directory (unreadable as file)
+        let c0 = dir.join("card0").join("device");
+        std::fs::create_dir_all(c0.join("mem_info_vram_total")).unwrap();
+        // card1: non-numeric content
+        let c1 = dir.join("card1").join("device");
+        std::fs::create_dir_all(&c1).unwrap();
+        std::fs::write(c1.join("vendor"), "0x1002\n").unwrap();
+        std::fs::write(c1.join("mem_info_vram_total"), "not-a-number\n").unwrap();
+        // card2: tiny integrated carveout (<= 0.5 GiB)
+        let c2 = dir.join("card2").join("device");
+        std::fs::create_dir_all(&c2).unwrap();
+        std::fs::write(c2.join("vendor"), "0x1002\n").unwrap();
+        std::fs::write(c2.join("mem_info_vram_total"), format!("{}\n", 256u64 * 1024 * 1024)).unwrap();
+
+        assert!(detect_linux_drm_gpu(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

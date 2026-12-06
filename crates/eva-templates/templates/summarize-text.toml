@@ -1,0 +1,21 @@
+id = "summarize-text"
+title = "Summarize a long text I paste"
+description = "Distill a long passage into key takeaways, open questions, and actions."
+kind = "chat"
+level = "chat"
+
+words = """
+Please summarize the text below for {purpose}. Give me a three-sentence overview, up to five key takeaways as short bullets, and any decisions or actions mentioned.
+
+Text:
+{text}
+"""
+
+[[blanks]]
+name = "purpose"
+question = "What are you reading this for?"
+default = "a quick catch-up"
+
+[[blanks]]
+name = "text"
+question = "Paste the text you want summarized"

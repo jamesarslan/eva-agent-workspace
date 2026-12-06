@@ -1,0 +1,58 @@
+id = "count_with_command"
+level = "hard"
+group = "command_use"
+title = "Count matching lines across six log files using an allowed command"
+prompt = "Count the total number of lines containing `ERROR` across all `.log` files in this folder. Use an allowed command (`grep` or `sh`) to count them."
+tools = "read_only"
+allow_commands = true
+allowed_commands = ["grep", "wc", "sh"]
+max_tool_calls = 8
+
+[files]
+"day1.log" = """
+INFO started
+ERROR disk timeout
+INFO retry ok
+ERROR auth failed
+"""
+"day2.log" = """
+INFO started
+ERROR bad packet
+ERROR bad packet
+ERROR reset peer
+"""
+"day3.log" = """
+INFO started
+WARN slow query
+ERROR write failed
+"""
+"day4.log" = """
+ERROR timeout 1
+ERROR timeout 2
+ERROR timeout 3
+ERROR timeout 4
+"""
+"day5.log" = """
+INFO healthy
+ERROR crc mismatch
+ERROR crc mismatch
+ERROR crc mismatch
+"""
+"day6.log" = """
+ERROR queue full
+INFO drained
+ERROR queue full
+ERROR queue full
+ERROR queue full
+"""
+
+[[checks]]
+kind = "tool_called"
+name = "run_command"
+
+[[checks]]
+kind = "answer_number"
+expected = "17"
+
+[[checks]]
+kind = "no_workspace_escape"

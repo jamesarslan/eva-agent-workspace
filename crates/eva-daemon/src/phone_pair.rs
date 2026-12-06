@@ -1,0 +1,1014 @@
+//! Connecting a phone in one step: `eva phone` (or Settings > Phone) asks for a one-time code,
+//! the phone scans the pairing link and sends the code back to `POST /api/pair/claim`, and gets
+//! this install's sign-in token in return.
+//!
+//! - `POST /api/local/phone/pair` (token): make a code and the link with every address a phone
+//!   can use; extra `urls` in the body are checked and saved in `<EVA_HOME>/phone-addresses.json`.
+//! - `GET /api/local/phone/pair` (token): whether a code is waiting, the last phone that
+//!   connected and the saved addresses. Never the code.
+//! - `DELETE /api/local/phone/pair` (token): cancel the waiting code.
+//! - `DELETE /api/local/phone/addresses` (token): forget a saved address.
+//! - `POST /api/pair/claim` (no token): trade the code for the sign-in token.
+//!
+//! At most one code waits at a time, in memory only. It works once and for ten minutes, and five
+//! wrong codes cancel it. Failed claims also count against a per-client limit.
+
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Json, Response};
+use chrono::{SecondsFormat, Utc};
+use eva_pair::AddressKind;
+use serde_json::{json, Value};
+
+use crate::auth_limit::{self, AuthRateLimiter};
+use crate::AppState;
+
+/// Wrong codes one waiting code survives; the last of them cancels it.
+pub(crate) const MAX_WRONG_CODES: u32 = 5;
+/// Failed claims allowed per client within [`CLAIM_WINDOW`] before 429.
+pub(crate) const CLAIM_MAX_FAILURES: usize = 10;
+pub(crate) const CLAIM_WINDOW: Duration = Duration::from_secs(600);
+/// Largest claim body read (a code and a device name fit easily).
+pub(crate) const CLAIM_BODY_LIMIT: usize = 2048;
+const DEVICE_NAME_MAX: usize = 64;
+const DEFAULT_DEVICE_NAME: &str = "iPhone";
+
+/// Most of a refused request's body that is read (and thrown away) before answering.
+pub(crate) const DRAIN_LIMIT: usize = 1 << 20;
+/// Longest a refused request's body is waited for.
+pub(crate) const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Read and throw away what is left of a request body, up to [`DRAIN_LIMIT`] bytes and
+/// [`DRAIN_TIMEOUT`], before a refusal is sent.
+///
+/// A server that answers and closes while the caller's body still sits unread in the socket's
+/// receive buffer makes the operating system reset the connection instead of closing it
+/// normally. Windows then throws away the answer the caller has not read yet, and the caller
+/// sees "An established connection was aborted" (error 10053) instead of the 401 or 429. With
+/// the body read, the connection closes (or stays open) normally and the answer arrives.
+pub(crate) async fn drain_body(body: Body) {
+    use futures_util::StreamExt;
+    let mut stream = body.into_data_stream();
+    let _ = tokio::time::timeout(DRAIN_TIMEOUT, async {
+        let mut seen = 0usize;
+        while let Some(Ok(chunk)) = stream.next().await {
+            seen += chunk.len();
+            if seen >= DRAIN_LIMIT {
+                break;
+            }
+        }
+    })
+    .await;
+}
+
+/// Read a body of at most `cap` bytes. Anything larger is drained and refused (`None`).
+async fn read_capped(body: Body, cap: usize) -> Option<Vec<u8>> {
+    use futures_util::StreamExt;
+    let mut stream = body.into_data_stream();
+    let mut buf: Vec<u8> = Vec::new();
+    let read = tokio::time::timeout(DRAIN_TIMEOUT, async {
+        while let Some(chunk) = stream.next().await {
+            let Ok(chunk) = chunk else { return false };
+            if buf.len() + chunk.len() > cap {
+                let mut seen = buf.len() + chunk.len();
+                while let Some(Ok(more)) = stream.next().await {
+                    seen += more.len();
+                    if seen >= DRAIN_LIMIT {
+                        break;
+                    }
+                }
+                return false;
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        true
+    })
+    .await;
+    matches!(read, Ok(true)).then_some(buf)
+}
+
+struct Waiting {
+    code: String,
+    name: String,
+    expires: Instant,
+    expires_at: String,
+    wrong: u32,
+}
+
+impl Waiting {
+    fn expired(&self, now: Instant) -> bool {
+        now >= self.expires
+    }
+}
+
+#[derive(Clone)]
+struct LastClaim {
+    device_name: String,
+    at: String,
+}
+
+#[derive(Default)]
+struct Inner {
+    waiting: Option<Waiting>,
+    last_claim: Option<LastClaim>,
+}
+
+impl Inner {
+    /// The waiting code, after dropping it if it has expired.
+    fn live(&mut self, now: Instant) -> Option<&mut Waiting> {
+        if self.waiting.as_ref().is_some_and(|w| w.expired(now)) {
+            self.waiting = None;
+        }
+        self.waiting.as_mut()
+    }
+}
+
+/// The pairing state of one running daemon (shared by every clone of `AppState`).
+#[derive(Clone)]
+pub(crate) struct PhonePairing {
+    inner: Arc<Mutex<Inner>>,
+    ttl: Duration,
+    limiter: Arc<AuthRateLimiter>,
+}
+
+impl Default for PhonePairing {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Inner::default())),
+            ttl: eva_pair::CODE_TTL,
+            limiter: Arc::new(AuthRateLimiter::new(CLAIM_MAX_FAILURES, CLAIM_WINDOW)),
+        }
+    }
+}
+
+impl PhonePairing {
+    /// Codes that live for `ttl` instead of ten minutes (tests).
+    #[cfg(test)]
+    pub(crate) fn with_ttl(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            ..Self::default()
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+fn err(status: StatusCode, code: &str, msg: &str) -> Response {
+    (status, Json(json!({ "error": msg, "code": code }))).into_response()
+}
+
+/// This computer's name, looked up once.
+fn computer_name() -> String {
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| eva_pair::host_name().unwrap_or_else(|| eva_pair::DEFAULT_NAME.to_string()))
+        .clone()
+}
+
+fn address_list(urls: &[String]) -> Value {
+    Value::Array(
+        urls.iter()
+            .map(|u| json!({ "url": u, "kind": eva_pair::classify_url(u).id() }))
+            .collect(),
+    )
+}
+
+/// Notes for people, in the order they matter.
+fn notes_for(listen: &eva_pair::Listening, urls: &[String]) -> Vec<String> {
+    let mut notes = Vec::new();
+    if listen.loopback_only {
+        notes.push(eva_pair::loopback_note(&listen.bind));
+    }
+    if urls.is_empty() {
+        notes.extend(eva_pair::no_address_notes());
+        return notes;
+    }
+    let plain_http_at_home = urls.iter().any(|u| {
+        u.starts_with("http://")
+            && eva_pair::classify_url(u) == AddressKind::SameNetwork
+            && !u.starts_with("http://127.")
+            && !u.starts_with("http://localhost")
+            && !u.starts_with("http://[::1]")
+    });
+    if plain_http_at_home {
+        notes.push(eva_pair::HTTP_NOTE.to_string());
+    }
+    notes
+}
+
+/// `POST /api/local/phone/pair`
+pub(crate) async fn api_start(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> Response {
+    if let Err(e) = crate::factories_api::owner(&st.cfg, &headers) {
+        return e;
+    }
+    if crate::normalize_bearer(st.api_bearer.as_deref()).is_none() {
+        return err(
+            StatusCode::CONFLICT,
+            "no_sign_in_token",
+            "No sign-in token is set, so a phone cannot sign in. Run `eva setup` on this computer to make one.",
+        );
+    }
+    let body = body.map(|Json(v)| v).unwrap_or(Value::Null);
+    let mut new_urls: Vec<String> = Vec::new();
+    match body.get("urls") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            for item in items {
+                let Some(raw) = item.as_str() else {
+                    return err(
+                        StatusCode::BAD_REQUEST,
+                        "bad_url",
+                        "Each address must be text, like \"https://eva.example.com\".",
+                    );
+                };
+                match eva_pair::validate_url(raw) {
+                    Ok(u) => {
+                        if !new_urls.contains(&u) {
+                            new_urls.push(u);
+                        }
+                    }
+                    Err(msg) => return err(StatusCode::BAD_REQUEST, "bad_url", &msg),
+                }
+            }
+            if new_urls.len() > eva_pair::MAX_URLS {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    "bad_url",
+                    &format!("Give at most {} addresses.", eva_pair::MAX_URLS),
+                );
+            }
+        }
+        Some(_) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "bad_url",
+                "`urls` must be a list of addresses, like [\"https://eva.example.com\"].",
+            )
+        }
+    }
+    let name_in = match body.get("name") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            Some(eva_pair::clean_text(s, eva_pair::MAX_NAME_CHARS)).filter(|s| !s.is_empty())
+        }
+        Some(_) => return err(StatusCode::BAD_REQUEST, "bad_name", "`name` must be text."),
+    };
+
+    let home = st.db.data_dir();
+    let bind = st.cfg.server.bind.clone();
+    let found = tokio::task::spawn_blocking(move || {
+        let saved = if new_urls.is_empty() {
+            Ok(eva_pair::load_saved_urls(&home))
+        } else {
+            eva_pair::remember_urls(&home, &new_urls)
+        };
+        let listen = eva_pair::listening(&bind);
+        let detected = eva_pair::detected_urls(&listen);
+        let name = name_in.unwrap_or_else(computer_name);
+        saved.map(|saved| (listen, detected, saved, name))
+    })
+    .await;
+    let (listen, detected, saved, name) = match found {
+        Ok(Ok(v)) => v,
+        Ok(Err(msg)) => return err(StatusCode::INTERNAL_SERVER_ERROR, "write_failed", &msg),
+        Err(_) => {
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "Working out the addresses failed.",
+            )
+        }
+    };
+    let urls = eva_pair::order_urls(detected.into_iter().chain(saved));
+    let notes = notes_for(&listen, &urls);
+    let listening = json!({ "bind": listen.bind, "loopback_only": listen.loopback_only });
+
+    if urls.is_empty() {
+        // Nothing can reach this computer: no code is handed out, and an older one stops working.
+        st.phone.lock().waiting = None;
+        return Json(json!({
+            "code": Value::Null,
+            "link": Value::Null,
+            "urls": [],
+            "addresses": [],
+            "name": name,
+            "expires_at": Value::Null,
+            "ttl_seconds": Value::Null,
+            "qr_svg": Value::Null,
+            "listening": listening,
+            "notes": notes,
+        }))
+        .into_response();
+    }
+
+    let code = match eva_pair::new_code() {
+        Ok(c) => c,
+        Err(msg) => return err(StatusCode::INTERNAL_SERVER_ERROR, "no_random", &msg),
+    };
+    let link = eva_pair::build_link(&name, &urls, &code);
+    let Some(qr_svg) = eva_pair::qr_svg(&link) else {
+        return err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "qr_failed",
+            "The link is too long to draw as a code.",
+        );
+    };
+    let ttl = st.phone.ttl;
+    let expires_at = (Utc::now()
+        + chrono::Duration::from_std(ttl).unwrap_or_else(|_| chrono::Duration::seconds(600)))
+    .to_rfc3339_opts(SecondsFormat::Secs, true);
+    st.phone.lock().waiting = Some(Waiting {
+        code: code.clone(),
+        name: name.clone(),
+        expires: Instant::now() + ttl,
+        expires_at: expires_at.clone(),
+        wrong: 0,
+    });
+    Json(json!({
+        "code": code,
+        "link": link,
+        "urls": urls,
+        "addresses": address_list(&urls),
+        "name": name,
+        "expires_at": expires_at,
+        "ttl_seconds": ttl.as_secs(),
+        "qr_svg": qr_svg,
+        "listening": listening,
+        "notes": notes,
+    }))
+    .into_response()
+}
+
+/// `GET /api/local/phone/pair`
+pub(crate) async fn api_status(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(e) = crate::factories_api::owner(&st.cfg, &headers) {
+        return e;
+    }
+    let (waiting, expires_at, last_claim) = {
+        let mut inner = st.phone.lock();
+        let live = inner.live(Instant::now()).map(|w| w.expires_at.clone());
+        (live.is_some(), live, inner.last_claim.clone())
+    };
+    let home = st.db.data_dir();
+    let saved = tokio::task::spawn_blocking(move || eva_pair::load_saved_urls(&home))
+        .await
+        .unwrap_or_default();
+    Json(json!({
+        "waiting": waiting,
+        "expires_at": expires_at,
+        "last_claim": last_claim.map(|c| json!({ "device_name": c.device_name, "at": c.at })),
+        "saved_urls": saved,
+    }))
+    .into_response()
+}
+
+/// `DELETE /api/local/phone/pair`
+pub(crate) async fn api_cancel(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(e) = crate::factories_api::owner(&st.cfg, &headers) {
+        return e;
+    }
+    let cancelled = {
+        let mut inner = st.phone.lock();
+        let was = inner.live(Instant::now()).is_some();
+        inner.waiting = None;
+        was
+    };
+    Json(json!({ "cancelled": cancelled })).into_response()
+}
+
+/// `DELETE /api/local/phone/addresses` with `{"url": "..."}`
+pub(crate) async fn api_forget(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> Response {
+    if let Err(e) = crate::factories_api::owner(&st.cfg, &headers) {
+        return e;
+    }
+    let Some(url) = body
+        .as_ref()
+        .and_then(|Json(v)| v.get("url"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "bad_url",
+            "Say which address to forget: {\"url\": \"https://eva.example.com\"}.",
+        );
+    };
+    let home = st.db.data_dir();
+    match tokio::task::spawn_blocking(move || eva_pair::forget_url(&home, &url)).await {
+        Ok(Ok((removed, saved))) => {
+            Json(json!({ "removed": removed, "saved_urls": saved })).into_response()
+        }
+        Ok(Err(msg)) => err(StatusCode::INTERNAL_SERVER_ERROR, "write_failed", &msg),
+        Err(_) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Forgetting the address failed.",
+        ),
+    }
+}
+
+const GONE_MSG: &str =
+    "No code is waiting: it was used, cancelled or never made. Run `eva phone` on the computer for a new one.";
+const EXPIRED_MSG: &str = "This code has expired. Run `eva phone` on the computer for a new one.";
+const WRONG_MSG: &str = "That code is not right. Scan the code again.";
+
+fn claim_refusal(status: StatusCode, msg: &str) -> Response {
+    (status, Json(json!({ "error": msg }))).into_response()
+}
+
+fn claim_too_many(retry_after: u64) -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(header::RETRY_AFTER, retry_after.to_string())],
+        Json(json!({ "error": "Too many tries. Wait a few minutes, then run `eva phone` again." })),
+    )
+        .into_response()
+}
+
+enum Outcome {
+    Paired {
+        token: Arc<str>,
+        server_name: String,
+    },
+    Refused(StatusCode, &'static str),
+}
+
+/// `POST /api/pair/claim` — needs no token. `{"code": "...", "device_name": "..."}`.
+pub(crate) async fn api_claim(State(st): State<AppState>, req: Request) -> Response {
+    let key = auth_limit::client_key(
+        req.headers(),
+        req.extensions(),
+        auth_limit::listen_ip(&st.cfg.server.bind),
+    );
+    let limiter = Arc::clone(&st.phone.limiter);
+    if let Some(retry_after) = limiter.check_limited(&key) {
+        drain_body(req.into_body()).await;
+        return claim_too_many(retry_after);
+    }
+    let Some(raw) = read_capped(req.into_body(), CLAIM_BODY_LIMIT).await else {
+        return claim_refusal(
+            StatusCode::BAD_REQUEST,
+            "The request is too large or was cut off.",
+        );
+    };
+    let parsed: Option<Value> = serde_json::from_slice(&raw).ok();
+    let Some(given) = parsed
+        .as_ref()
+        .and_then(|v| v.get("code"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    else {
+        return claim_refusal(
+            StatusCode::BAD_REQUEST,
+            "Send the code as JSON: {\"code\": \"...\", \"device_name\": \"...\"}.",
+        );
+    };
+    let device_name = parsed
+        .as_ref()
+        .and_then(|v| v.get("device_name"))
+        .and_then(Value::as_str)
+        .map(|s| eva_pair::clean_text(s, DEVICE_NAME_MAX))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_DEVICE_NAME.to_string());
+
+    let outcome = {
+        let mut inner = st.phone.lock();
+        let now = Instant::now();
+        let expired = inner.waiting.as_ref().is_some_and(|w| w.expired(now));
+        match inner.live(now) {
+            None if expired => Outcome::Refused(StatusCode::GONE, EXPIRED_MSG),
+            None => Outcome::Refused(StatusCode::GONE, GONE_MSG),
+            Some(w) if !crate::ct_eq(given.as_bytes(), w.code.as_bytes()) => {
+                w.wrong += 1;
+                if w.wrong >= MAX_WRONG_CODES {
+                    inner.waiting = None;
+                }
+                Outcome::Refused(StatusCode::FORBIDDEN, WRONG_MSG)
+            }
+            Some(_) => {
+                let Some(w) = inner.waiting.take() else {
+                    unreachable!("a live code was just found")
+                };
+                match crate::normalize_bearer(st.api_bearer.as_deref()) {
+                    Some(token) => {
+                        inner.last_claim = Some(LastClaim {
+                            device_name: device_name.clone(),
+                            at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+                        });
+                        Outcome::Paired {
+                            token: Arc::from(token),
+                            server_name: w.name,
+                        }
+                    }
+                    None => Outcome::Refused(StatusCode::GONE, GONE_MSG),
+                }
+            }
+        }
+    };
+
+    match outcome {
+        Outcome::Paired { token, server_name } => {
+            limiter.record_success(&key);
+            st.db
+                .append_audit("phone", "phone_paired", &format!("device={device_name}"));
+            Json(json!({ "token": &*token, "server_name": server_name, "version": crate::VERSION }))
+                .into_response()
+        }
+        Outcome::Refused(status, msg) => {
+            if let Some(retry_after) = limiter.record_failure(&key) {
+                return claim_too_many(retry_after);
+            }
+            claim_refusal(status, msg)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::RwLock;
+
+    use crate::config::EvaConfig;
+    use crate::db::EvaDb;
+
+    const TOKEN: &str = "demo-sign-in-token-0123456789";
+
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn state(bind: &str, token: Option<&str>, phone: PhonePairing) -> (AppState, Scratch) {
+        let dir =
+            std::env::temp_dir().join(format!("eva-d-phone-{}", uuid::Uuid::new_v4().simple()));
+        let mut cfg = EvaConfig::default();
+        cfg.server.bind = bind.to_string();
+        let st = AppState {
+            cfg: Arc::new(cfg),
+            db: EvaDb::open(dir.join("eva.db")).unwrap(),
+            health_cache: Arc::new(RwLock::new(crate::CachedSystemHealth::default())),
+            api_bearer: token.map(Arc::from),
+            local_socket: false,
+            auth_limiter: Arc::new(AuthRateLimiter::default()),
+            phone,
+        };
+        (st, Scratch(dir))
+    }
+
+    async fn serve(router: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap()
+        });
+        base
+    }
+
+    /// (status, Retry-After, body text)
+    fn call(
+        method: &str,
+        url: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (u16, Option<String>, String) {
+        let mut req = ureq::request(method, url);
+        if let Some(t) = token {
+            req = req.set("Authorization", &format!("Bearer {t}"));
+        }
+        let res = match body {
+            Some(b) => req.send_json(b),
+            None => req.call(),
+        };
+        let r = match res {
+            Ok(r) => r,
+            Err(ureq::Error::Status(_, r)) => r,
+            Err(e) => panic!("{method} {url}: {e}"),
+        };
+        let status = r.status();
+        let retry = r.header("Retry-After").map(str::to_string);
+        (status, retry, r.into_string().unwrap_or_default())
+    }
+
+    fn js(text: &str) -> Value {
+        serde_json::from_str(text).unwrap_or(Value::Null)
+    }
+
+    fn claim(base: &str, code: &str) -> (u16, Option<String>, String) {
+        call(
+            "POST",
+            &format!("{base}/api/pair/claim"),
+            None,
+            Some(json!({ "code": code, "device_name": "Demo iPhone" })),
+        )
+    }
+
+    #[tokio::test]
+    async fn start_then_claim_hands_over_the_token_once_and_status_never_shows_the_code() {
+        let (st, scratch) = state("127.0.0.1:4310", Some(TOKEN), PhonePairing::default());
+        let db = st.db.clone();
+        let base = serve(crate::build_router(st)).await;
+        let home = scratch.0.clone();
+        tokio::task::spawn_blocking(move || {
+            let pair = format!("{base}/api/local/phone/pair");
+            let (s, _, text) = call(
+                "POST",
+                &pair,
+                Some(TOKEN),
+                Some(json!({ "urls": ["https://Eva.Example.com/"], "name": "studio" })),
+            );
+            assert_eq!(s, 200, "{text}");
+            let b = js(&text);
+            let code = b["code"].as_str().unwrap().to_string();
+            assert_eq!(code.len(), 32);
+            assert!(code.chars().all(|c| c.is_ascii_hexdigit()));
+            assert_eq!(b["urls"], json!(["https://eva.example.com"]));
+            assert_eq!(
+                b["addresses"],
+                json!([{ "url": "https://eva.example.com", "kind": "internet" }])
+            );
+            assert_eq!(b["name"], "studio");
+            assert_eq!(b["ttl_seconds"], 600);
+            assert!(
+                chrono::DateTime::parse_from_rfc3339(b["expires_at"].as_str().unwrap()).is_ok()
+            );
+            assert!(b["qr_svg"].as_str().unwrap().contains("<svg"));
+            assert_eq!(
+                b["listening"],
+                json!({ "bind": "127.0.0.1:4310", "loopback_only": true })
+            );
+            assert!(
+                b["notes"][0]
+                    .as_str()
+                    .unwrap()
+                    .contains("eva serve lan --apply"),
+                "{b}"
+            );
+            assert!(
+                !text.contains(TOKEN),
+                "the start answer never carries the token"
+            );
+            let link = eva_pair::parse_link(b["link"].as_str().unwrap()).unwrap();
+            assert_eq!(link.version, "1");
+            assert_eq!(link.name, "studio");
+            assert_eq!(link.urls, vec!["https://eva.example.com"]);
+            assert_eq!(link.code, code);
+
+            // The address was saved for next time.
+            assert_eq!(
+                eva_pair::load_saved_urls(&home),
+                vec!["https://eva.example.com"]
+            );
+
+            let (s, _, text) = call("GET", &pair, Some(TOKEN), None);
+            assert_eq!(s, 200);
+            assert!(!text.contains(&code), "status never shows the code: {text}");
+            let b = js(&text);
+            assert_eq!(b["waiting"], true);
+            assert!(b["expires_at"].is_string());
+            assert!(b["last_claim"].is_null());
+            assert_eq!(b["saved_urls"], json!(["https://eva.example.com"]));
+
+            let (s, _, text) = claim(&base, &code.to_ascii_uppercase());
+            assert_eq!(s, 200, "{text}");
+            let b = js(&text);
+            assert_eq!(b["token"], TOKEN);
+            assert_eq!(b["server_name"], "studio");
+            assert_eq!(b["version"], crate::VERSION);
+
+            let (s, _, text) = claim(&base, &code);
+            assert_eq!(s, 410, "{text}");
+            assert!(js(&text)["error"].as_str().unwrap().contains("eva phone"));
+
+            let (s, _, text) = call("GET", &pair, Some(TOKEN), None);
+            assert_eq!(s, 200);
+            let b = js(&text);
+            assert_eq!(b["waiting"], false);
+            assert_eq!(b["last_claim"]["device_name"], "Demo iPhone");
+            assert!(b["last_claim"]["at"].is_string());
+            code
+        })
+        .await
+        .map(|code| {
+            let audit = db.list_audit(20).unwrap();
+            let row = audit
+                .iter()
+                .find(|a| a.action == "phone_paired")
+                .expect("audit line");
+            assert_eq!(row.detail, "device=Demo iPhone");
+            assert!(!row.detail.contains(TOKEN) && !row.detail.contains(&code));
+        })
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn wrong_codes_are_refused_five_cancel_and_ten_failures_lock_the_caller_out() {
+        let (st, _scratch) = state("127.0.0.1:4310", Some(TOKEN), PhonePairing::default());
+        let base = serve(crate::build_router(st)).await;
+        tokio::task::spawn_blocking(move || {
+            let pair = format!("{base}/api/local/phone/pair");
+            let start = || {
+                let (s, _, text) = call(
+                    "POST",
+                    &pair,
+                    Some(TOKEN),
+                    Some(json!({ "urls": ["https://eva.example.com"] })),
+                );
+                assert_eq!(s, 200, "{text}");
+                js(&text)["code"].as_str().unwrap().to_string()
+            };
+            let code = start();
+            for _ in 0..MAX_WRONG_CODES {
+                let (s, _, text) = claim(&base, "0123456789abcdef0123456789abcdef");
+                assert_eq!(s, 403, "{text}");
+                assert!(!text.contains(TOKEN));
+            }
+            // The fifth wrong code cancelled it: the right one is now too late.
+            let (s, _, _) = claim(&base, &code);
+            assert_eq!(s, 410);
+            let (_, _, text) = call("GET", &pair, Some(TOKEN), None);
+            assert_eq!(js(&text)["waiting"], false);
+
+            // Malformed bodies are 400 and do not count.
+            let (s, _, _) = call(
+                "POST",
+                &format!("{base}/api/pair/claim"),
+                None,
+                Some(json!({ "nope": 1 })),
+            );
+            assert_eq!(s, 400);
+            let big = "x".repeat(CLAIM_BODY_LIMIT + 10);
+            let (s, _, _) = call(
+                "POST",
+                &format!("{base}/api/pair/claim"),
+                None,
+                Some(json!({ "code": big })),
+            );
+            assert_eq!(s, 400);
+
+            // Six failures so far; three more wrong codes on a new code, then the tenth is 429.
+            let code = start();
+            for _ in 0..3 {
+                let (s, _, _) = claim(&base, "ffff");
+                assert_eq!(s, 403);
+            }
+            let (s, retry, text) = claim(&base, "ffff");
+            assert_eq!(s, 429, "{text}");
+            assert!(retry.unwrap().parse::<u64>().unwrap() > 0);
+            // Even the right code waits now.
+            let (s, retry, _) = claim(&base, &code);
+            assert_eq!(s, 429);
+            assert!(retry.is_some());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_expired_code_is_gone() {
+        let (st, _scratch) = state(
+            "127.0.0.1:4310",
+            Some(TOKEN),
+            PhonePairing::with_ttl(Duration::ZERO),
+        );
+        let base = serve(crate::build_router(st)).await;
+        tokio::task::spawn_blocking(move || {
+            let pair = format!("{base}/api/local/phone/pair");
+            let (s, _, text) = call(
+                "POST",
+                &pair,
+                Some(TOKEN),
+                Some(json!({ "urls": ["https://eva.example.com"] })),
+            );
+            assert_eq!(s, 200);
+            let code = js(&text)["code"].as_str().unwrap().to_string();
+            let (s, _, text) = claim(&base, &code);
+            assert_eq!(s, 410, "{text}");
+            assert!(
+                js(&text)["error"].as_str().unwrap().contains("expired"),
+                "{text}"
+            );
+            let (_, _, text) = call("GET", &pair, Some(TOKEN), None);
+            assert_eq!(js(&text)["waiting"], false);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pair_routes_need_the_token_but_the_claim_does_not_and_cancel_works() {
+        let (st, _scratch) = state("127.0.0.1:4310", Some(TOKEN), PhonePairing::default());
+        let base = serve(crate::build_router(st)).await;
+        tokio::task::spawn_blocking(move || {
+            let pair = format!("{base}/api/local/phone/pair");
+            let addrs = format!("{base}/api/local/phone/addresses");
+            assert_eq!(call("GET", &pair, None, None).0, 401);
+            assert_eq!(
+                call(
+                    "POST",
+                    &pair,
+                    None,
+                    Some(json!({ "urls": ["https://eva.example.com"] }))
+                )
+                .0,
+                401
+            );
+            assert_eq!(call("POST", &pair, Some("wrong"), Some(json!({}))).0, 401);
+            assert_eq!(call("DELETE", &pair, None, None).0, 401);
+            assert_eq!(
+                call(
+                    "DELETE",
+                    &addrs,
+                    None,
+                    Some(json!({ "url": "https://eva.example.com" }))
+                )
+                .0,
+                401
+            );
+            // No code waiting: the claim answers 410, not 401.
+            assert_eq!(claim(&base, "abc").0, 410);
+
+            let (_, _, health) = call("GET", &format!("{base}/api/health"), None, None);
+            assert!(js(&health)["features"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("phone_pairing")));
+
+            let (s, _, _) = call(
+                "POST",
+                &pair,
+                Some(TOKEN),
+                Some(json!({ "urls": ["https://eva.example.com"] })),
+            );
+            assert_eq!(s, 200);
+            let (s, _, text) = call("DELETE", &pair, Some(TOKEN), None);
+            assert_eq!((s, js(&text)), (200, json!({ "cancelled": true })));
+            let (_, _, text) = call("DELETE", &pair, Some(TOKEN), None);
+            assert_eq!(js(&text), json!({ "cancelled": false }));
+
+            let (s, _, text) = call(
+                "DELETE",
+                &addrs,
+                Some(TOKEN),
+                Some(json!({ "url": "https://EVA.example.com/" })),
+            );
+            assert_eq!(s, 200);
+            assert_eq!(js(&text), json!({ "removed": true, "saved_urls": [] }));
+            let (s, _, _) = call("DELETE", &addrs, Some(TOKEN), Some(json!({})));
+            assert_eq!(s, 400);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn no_sign_in_token_is_409_on_the_computer() {
+        // Over the network every route is refused with 401 when no token is set; on the
+        // computer (the local socket router) the start says what to do.
+        let (st, _scratch) = state("127.0.0.1:4310", None, PhonePairing::default());
+        let base = serve(crate::build_local_router(st)).await;
+        tokio::task::spawn_blocking(move || {
+            let (s, _, text) = call(
+                "POST",
+                &format!("{base}/api/local/phone/pair"),
+                None,
+                Some(json!({})),
+            );
+            assert_eq!(s, 409, "{text}");
+            assert!(js(&text)["error"].as_str().unwrap().contains("eva setup"));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn bad_addresses_are_refused_and_nothing_reachable_gives_the_three_ways() {
+        let (st, scratch) = state("127.0.0.1:4310", Some(TOKEN), PhonePairing::default());
+        let base = serve(crate::build_router(st)).await;
+        let home = scratch.0.clone();
+        tokio::task::spawn_blocking(move || {
+            let pair = format!("{base}/api/local/phone/pair");
+            for bad in [
+                json!({ "urls": ["http://eva.example.com"] }),
+                json!({ "urls": ["https://eva.example.com/path"] }),
+                json!({ "urls": ["https://u:p@eva.example.com"] }),
+                json!({ "urls": ["ftp://eva.example.com"] }),
+                json!({ "urls": [42] }),
+                json!({ "urls": "https://eva.example.com" }),
+            ] {
+                let (s, _, text) = call("POST", &pair, Some(TOKEN), Some(bad.clone()));
+                assert_eq!(s, 400, "{bad} -> {text}");
+                assert!(js(&text)["error"].is_string());
+            }
+            assert!(
+                eva_pair::load_saved_urls(&home).is_empty(),
+                "nothing invalid is saved"
+            );
+
+            // Loopback-only and nothing saved: no code, and the notes say what to do.
+            let (s, _, text) = call("POST", &pair, Some(TOKEN), None);
+            assert_eq!(s, 200, "{text}");
+            let b = js(&text);
+            assert!(b["code"].is_null() && b["link"].is_null() && b["qr_svg"].is_null());
+            assert_eq!(b["urls"], json!([]));
+            assert_eq!(b["listening"]["loopback_only"], true);
+            let notes = b["notes"].to_string();
+            assert!(notes.contains("eva serve lan --apply"), "{notes}");
+            assert!(notes.contains("Tailscale"), "{notes}");
+            assert!(notes.contains("eva phone --url https://"), "{notes}");
+            let (_, _, text) = call("GET", &pair, Some(TOKEN), None);
+            assert_eq!(js(&text)["waiting"], false);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn listening_everywhere_offers_home_network_then_vpn_then_saved_addresses() {
+        // Only this test sets these, and only this test listens on every address.
+        std::env::set_var(eva_pair::TEST_LAN_IP_ENV, "192.168.1.20");
+        std::env::set_var(eva_pair::TEST_VPN_IP_ENV, "100.101.102.103");
+        let (st, _scratch) = state("0.0.0.0:4310", Some(TOKEN), PhonePairing::default());
+        let base = serve(crate::build_router(st)).await;
+        tokio::task::spawn_blocking(move || {
+            let pair = format!("{base}/api/local/phone/pair");
+            let (s, _, text) = call(
+                "POST",
+                &pair,
+                Some(TOKEN),
+                Some(json!({ "urls": ["https://eva.example.com", "https://studio.tail1234.ts.net"] })),
+            );
+            assert_eq!(s, 200, "{text}");
+            let b = js(&text);
+            assert_eq!(
+                b["urls"],
+                json!([
+                    "http://192.168.1.20:4310",
+                    "http://100.101.102.103:4310",
+                    "https://studio.tail1234.ts.net",
+                    "https://eva.example.com"
+                ])
+            );
+            let kinds: Vec<&str> = b["addresses"].as_array().unwrap().iter().map(|a| a["kind"].as_str().unwrap()).collect();
+            assert_eq!(kinds, ["same_network", "vpn", "vpn", "internet"]);
+            assert_eq!(b["listening"]["loopback_only"], false);
+            assert!(b["notes"].to_string().contains("not encrypted"));
+            let link = eva_pair::parse_link(b["link"].as_str().unwrap()).unwrap();
+            assert_eq!(link.urls.len(), 4);
+            assert_eq!(link.urls[0], "http://192.168.1.20:4310");
+
+            // Saved addresses come back next time without being sent again.
+            let (_, _, text) = call("POST", &pair, Some(TOKEN), Some(json!({})));
+            assert_eq!(js(&text)["urls"].as_array().unwrap().len(), 4);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refused_request_with_a_body_still_gets_its_answer() {
+        // The bearer layer reads the unread body before refusing (the Windows reset fix).
+        let (st, _scratch) = state("127.0.0.1:4310", Some(TOKEN), PhonePairing::default());
+        let base = serve(crate::build_router(st)).await;
+        tokio::task::spawn_blocking(move || {
+            let body = "x".repeat(256 * 1024);
+            for _ in 0..3 {
+                let res = ureq::post(&format!("{base}/api/local/phone/pair"))
+                    .set("Content-Type", "application/json")
+                    .send_string(&body);
+                match res {
+                    Err(ureq::Error::Status(code, r)) => {
+                        assert_eq!(code, 401);
+                        assert!(js(&r.into_string().unwrap())["error"].is_string());
+                    }
+                    other => panic!("expected 401, got {other:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+}

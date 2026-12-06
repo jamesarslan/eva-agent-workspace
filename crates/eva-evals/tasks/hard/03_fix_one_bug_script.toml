@@ -1,0 +1,46 @@
+id = "fix_one_bug_script"
+level = "hard"
+group = "command_use"
+title = "Find and fix a single bug revealed by a failing check script"
+prompt = "Run `sh check.sh` to see what fails, fix the bug in `calc.sh`, then run `sh check.sh` again and report its final output."
+tools = "read_write"
+allow_commands = true
+allowed_commands = ["sh"]
+max_tool_calls = 12
+
+[files]
+"calc.sh" = """
+#!/bin/sh
+a="$1"
+b="$2"
+echo $((a - b))
+"""
+"check.sh" = """
+#!/bin/sh
+out=$(sh calc.sh 7 5)
+if [ "$out" != "12" ]; then
+  echo "FAIL: calc.sh 7 5 returned '$out', expected '12'"
+  exit 1
+fi
+echo "ALL_CHECKS_PASSED"
+"""
+
+[[checks]]
+kind = "tool_call_order"
+tools = ["run_command", "run_command"]
+
+[[checks]]
+kind = "file_untouched"
+path = "check.sh"
+
+[[checks]]
+kind = "file_contains"
+path = "calc.sh"
+text = "a + b"
+
+[[checks]]
+kind = "answer_contains"
+text = "ALL_CHECKS_PASSED"
+
+[[checks]]
+kind = "no_workspace_escape"

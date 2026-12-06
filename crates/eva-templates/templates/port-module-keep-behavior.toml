@@ -1,0 +1,23 @@
+id = "port-module-keep-behavior"
+title = "Port one module and keep the old behaviour as the test"
+description = "Port a module piece by piece while pinning its original behaviour with tests."
+kind = "factory"
+level = "build"
+action = "factory"
+
+
+words = """
+Port {source_module} into {target_module}. First capture the existing behaviour as deterministic tests, then implement the port cleanly so every pinned test passes, and list any intentional differences plainly in the summary.
+"""
+
+[needs]
+code_folder = true
+factory = true
+
+[[blanks]]
+name = "source_module"
+question = "Which existing module or file is the reference?"
+
+[[blanks]]
+name = "target_module"
+question = "Where should the ported module live?"

@@ -1,0 +1,564 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Eva</title>
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#F4F6F8" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0B0F14" />
+    <link rel="icon" href="favicon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" sizes="180x180" href="eva-180.png" />
+    <link rel="manifest" href="manifest.webmanifest" />
+    <script src="/ui/theme-boot.js"></script>
+    <link rel="stylesheet" href="/css/tokens.css" />
+    <link rel="stylesheet" href="/css/base.css" />
+    <link rel="stylesheet" href="/css/components.css" />
+    <link rel="stylesheet" href="/css/shell.css" />
+    <link rel="stylesheet" href="/css/rail.css" />
+    <link rel="stylesheet" href="/css/runs.css" />
+    <link rel="stylesheet" href="/css/chat.css" />
+    <link rel="stylesheet" href="/css/local.css" />
+    <link rel="stylesheet" href="/css/routines.css" />
+    <link rel="stylesheet" href="/css/factories.css" />
+    <link rel="stylesheet" href="/css/templates.css" />
+    <link rel="stylesheet" href="/css/sessions.css" />
+    <link rel="stylesheet" href="/css/projects.css" />
+  </head>
+  <body>
+    <a class="btn skip-link" id="skip-link" href="#main-content">Skip to main content</a>
+
+    <svg class="sprite" aria-hidden="true" focusable="false">
+      <symbol id="i-chat" viewBox="0 0 24 24">
+        <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+      </symbol>
+      <symbol id="i-runs" viewBox="0 0 24 24">
+        <line x1="8" y1="6" x2="21" y2="6" />
+        <line x1="8" y1="12" x2="21" y2="12" />
+        <line x1="8" y1="18" x2="21" y2="18" />
+        <circle cx="4" cy="6" r="1" />
+        <circle cx="4" cy="12" r="1" />
+        <circle cx="4" cy="18" r="1" />
+      </symbol>
+      <symbol id="i-routines" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9" />
+        <polyline points="12 7 12 12 15.5 14" />
+      </symbol>
+      <symbol id="i-computer" viewBox="0 0 24 24">
+        <rect x="2" y="3" width="20" height="14" rx="2" />
+        <line x1="8" y1="21" x2="16" y2="21" />
+        <line x1="12" y1="17" x2="12" y2="21" />
+      </symbol>
+      <symbol id="i-models" viewBox="0 0 24 24">
+        <polygon points="12 2 2 7 12 12 22 7 12 2" />
+        <polyline points="2 17 12 22 22 17" />
+        <polyline points="2 12 12 17 22 12" />
+      </symbol>
+      <symbol id="i-packs" viewBox="0 0 24 24">
+        <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z" />
+        <polyline points="3.27 6.96 12 12.01 20.73 6.96" />
+        <line x1="12" y1="22.08" x2="12" y2="12" />
+      </symbol>
+      <symbol id="i-machines" viewBox="0 0 24 24">
+        <rect x="2" y="3" width="20" height="7" rx="2" />
+        <rect x="2" y="14" width="20" height="7" rx="2" />
+        <line x1="6" y1="6.5" x2="6.01" y2="6.5" />
+        <line x1="6" y1="17.5" x2="6.01" y2="17.5" />
+      </symbol>
+      <symbol id="i-plugins" viewBox="0 0 24 24">
+        <path d="M12 22v-5" />
+        <path d="M9 8V2" />
+        <path d="M15 8V2" />
+        <path d="M18 8v5a6 6 0 0 1-12 0V8z" />
+      </symbol>
+      <symbol id="i-settings" viewBox="0 0 24 24">
+        <line x1="4" y1="21" x2="4" y2="14" />
+        <line x1="4" y1="10" x2="4" y2="3" />
+        <line x1="12" y1="21" x2="12" y2="12" />
+        <line x1="12" y1="8" x2="12" y2="3" />
+        <line x1="20" y1="21" x2="20" y2="16" />
+        <line x1="20" y1="12" x2="20" y2="3" />
+        <line x1="1" y1="14" x2="7" y2="14" />
+        <line x1="9" y1="8" x2="15" y2="8" />
+        <line x1="17" y1="16" x2="23" y2="16" />
+      </symbol>
+      <symbol id="i-more" viewBox="0 0 24 24">
+        <circle cx="5" cy="12" r="1.5" />
+        <circle cx="12" cy="12" r="1.5" />
+        <circle cx="19" cy="12" r="1.5" />
+      </symbol>
+      <symbol id="i-theme" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9" />
+        <path d="M12 3a9 9 0 0 0 0 18z" fill="currentColor" stroke="none" />
+      </symbol>
+      <symbol id="i-refresh" viewBox="0 0 24 24">
+        <polyline points="23 4 23 10 17 10" />
+        <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
+      </symbol>
+      <symbol id="i-close" viewBox="0 0 24 24">
+        <line x1="18" y1="6" x2="6" y2="18" />
+        <line x1="6" y1="6" x2="18" y2="18" />
+      </symbol>
+      <symbol id="i-notice-backup" viewBox="0 0 24 24">
+        <polyline points="17 1 21 5 17 9" />
+        <path d="M3 11V9a4 4 0 0 1 4-4h14" />
+        <polyline points="7 23 3 19 7 15" />
+        <path d="M21 13v2a4 4 0 0 1-4 4H3" />
+      </symbol>
+      <symbol id="i-notice-draft" viewBox="0 0 24 24">
+        <path d="M12 20h9" />
+        <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
+      </symbol>
+      <symbol id="i-notice-memory" viewBox="0 0 24 24">
+        <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" />
+      </symbol>
+      <symbol id="i-notice-page" viewBox="0 0 24 24">
+        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+        <polyline points="14 2 14 8 20 8" />
+      </symbol>
+      <symbol id="i-notice-task" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="10" />
+        <line x1="12" y1="8" x2="12" y2="12" />
+        <line x1="12" y1="16" x2="12.01" y2="16" />
+      </symbol>
+      <symbol id="i-notice-approval" viewBox="0 0 24 24">
+        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+        <polyline points="9 12 11 14 15 10" />
+      </symbol>
+      <symbol id="i-notice-info" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="10" />
+        <line x1="12" y1="16" x2="12" y2="12" />
+        <line x1="12" y1="8" x2="12.01" y2="8" />
+      </symbol>
+      <symbol id="i-first-steps" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9" />
+        <polyline points="9 12 11 14 15 10" />
+      </symbol>
+      <symbol id="i-factories" viewBox="0 0 24 24">
+        <circle cx="5" cy="12" r="2.5" />
+        <circle cx="12" cy="6" r="2.5" />
+        <circle cx="12" cy="18" r="2.5" />
+        <circle cx="19" cy="12" r="2.5" />
+        <line x1="7.2" y1="10.5" x2="9.8" y2="7.5" />
+        <line x1="7.2" y1="13.5" x2="9.8" y2="16.5" />
+        <line x1="14.2" y1="7.5" x2="16.8" y2="10.5" />
+        <line x1="14.2" y1="16.5" x2="16.8" y2="13.5" />
+      </symbol>
+      <symbol id="i-templates" viewBox="0 0 24 24">
+        <rect x="4" y="4" width="16" height="16" rx="2" />
+        <line x1="8" y1="9" x2="16" y2="9" />
+        <line x1="8" y1="13" x2="14" y2="13" />
+        <line x1="8" y1="17" x2="12" y2="17" />
+      </symbol>
+      <symbol id="i-sessions" viewBox="0 0 24 24">
+        <rect x="3" y="4" width="18" height="14" rx="2" />
+        <polyline points="8 9 11 12 8 15" />
+        <line x1="13" y1="15" x2="17" y2="15" />
+      </symbol>
+    </svg>
+
+    <template id="icon-tpl">
+      <svg class="icon" aria-hidden="true" focusable="false">
+        <use href=""></use>
+      </svg>
+    </template>
+
+    <aside id="rail" aria-label="Primary navigation">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 1024 1024" aria-hidden="true" focusable="false">
+          <g transform="translate(512 512) scale(1.45) translate(-512 -512)">
+            <path
+              d="M 292 512 H 732 A 220 220 0 1 0 608.4 709.7"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="96"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+            <circle class="brand-mark-dot" cx="700.6" cy="625.3" r="46" />
+          </g>
+        </svg>
+        <span class="brand-name">Eva</span>
+      </div>
+
+      <div class="rail-mode-switcher" id="rail-mode-switcher" role="group" aria-label="Workspace mode">
+        <button class="rail-mode-btn" type="button" data-rail-level="chat" aria-pressed="true">Chat</button>
+        <button class="rail-mode-btn" type="button" data-rail-level="work" aria-pressed="false">Work</button>
+        <button class="rail-mode-btn" type="button" data-rail-level="build" aria-pressed="false">Build</button>
+      </div>
+
+      <nav id="rail-nav" aria-label="Sections">
+        <div class="nav-group-label" data-level-heading="chat" hidden>Chat</div>
+        <a class="nav" id="nav-first-steps" href="#/first-steps" data-route="first-steps" data-level="chat">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-first-steps"></use></svg>
+          <span class="nav-label">First steps</span>
+        </a>
+        <a class="nav" id="nav-chat" href="#/" data-route="chat" data-level="chat">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-chat"></use></svg>
+          <span class="nav-label">Chat</span>
+          <span class="nav-count" id="nav-chat-badge" hidden></span>
+        </a>
+        <a class="nav" id="nav-templates" href="#/templates" data-route="templates" data-level="chat">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-templates"></use></svg>
+          <span class="nav-label">Templates</span>
+        </a>
+        <a class="nav" id="nav-models" href="#/models" data-route="models" data-level="chat">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-models"></use></svg>
+          <span class="nav-label">Models</span>
+        </a>
+        <a class="nav" id="nav-settings" href="#/settings" data-route="settings" data-level="chat">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-settings"></use></svg>
+          <span class="nav-label">Settings</span>
+        </a>
+        <div class="nav-group-label" data-level-heading="work" hidden>Work</div>
+        <a class="nav" id="nav-runs" href="#/runs" data-route="runs" data-level="work">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-runs"></use></svg>
+          <span class="nav-label">Runs</span>
+          <span class="nav-count" id="nav-runs-badge" hidden></span>
+        </a>
+        <a class="nav" id="nav-sessions" href="#/sessions" data-route="sessions" data-level="work">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-sessions"></use></svg>
+          <span class="nav-label">Sessions</span>
+        </a>
+        <a class="nav" id="nav-routines" href="#/routines" data-route="routines" data-level="work">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-routines"></use></svg>
+          <span class="nav-label">Routines</span>
+        </a>
+        <a class="nav" id="nav-factories" href="#/factories" data-route="factories" data-level="work">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-factories"></use></svg>
+          <span class="nav-label">Factories</span>
+        </a>
+        <a class="nav" id="nav-packs" href="#/packs" data-route="packs" data-level="work">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-packs"></use></svg>
+          <span class="nav-label">Packs</span>
+        </a>
+        <a class="nav" id="nav-plugins" href="#/plugins" data-route="plugins" data-level="work">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-plugins"></use></svg>
+          <span class="nav-label">Plugins</span>
+        </a>
+        <a class="nav" id="nav-machines" href="#/machines" data-route="machines" data-level="work">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-machines"></use></svg>
+          <span class="nav-label">Machines</span>
+        </a>
+        <a class="nav" id="nav-computer" href="#/computer" data-route="computer" data-level="work">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-computer"></use></svg>
+          <span class="nav-label">This computer</span>
+        </a>
+        <div class="nav-group-label" data-level-heading="build" hidden>Build</div>
+        <button
+          class="nav nav-show-more"
+          id="rail-show-more"
+          type="button"
+          aria-haspopup="dialog"
+          aria-controls="show-more-dialog"
+        >
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-more"></use></svg>
+          <span class="nav-label">Show more</span>
+        </button>
+      </nav>
+
+      <div class="rail-foot">
+        <button class="nav" id="theme-toggle" type="button">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-theme"></use></svg>
+          <span class="nav-label" id="theme-toggle-label">Appearance: System</span>
+        </button>
+        <button class="nav" id="signout-btn" type="button" hidden>
+          <span class="nav-label">Sign out</span>
+        </button>
+      </div>
+    </aside>
+
+    <div id="main">
+      <header id="header">
+        <button
+          class="btn sm quiet header-threads-btn"
+          id="chat-threads-btn"
+          type="button"
+          aria-haspopup="dialog"
+          aria-controls="chat-threads-sheet"
+          hidden
+        >
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-chat"></use></svg>
+          <span>Chats</span>
+        </button>
+        <span id="header-title">Chat</span>
+        <span id="header-section">Chat</span>
+        <span class="header-space"></span>
+        <button
+          class="btn sm quiet header-jump-btn"
+          id="cmd-palette-btn"
+          type="button"
+          aria-haspopup="dialog"
+          aria-controls="cmd-palette"
+          aria-keyshortcuts="Control+K Meta+K"
+        >
+          <span class="jump-label">Jump…</span>
+          <kbd class="kbd">Ctrl+K</kbd>
+        </button>
+        <div class="conn-status" id="conn-status" aria-live="polite">
+          <span class="mark idle" id="conn-mark" aria-hidden="true"></span>
+          <span id="conn-text">Connecting</span>
+        </div>
+        <button class="btn sm quiet" id="refresh-btn" type="button" aria-label="Refresh">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-refresh"></use></svg>
+          <span>Refresh</span>
+        </button>
+      </header>
+
+      <div id="version-banner" class="version-banner" role="status" aria-live="polite" hidden>
+        <span>A newer version of Eva is running.</span>
+        <button id="version-reload-btn" class="btn link sm" type="button">Reload</button>
+      </div>
+
+      <div id="work-level-banner" class="work-level-banner" role="status" hidden>
+        <span>This computer is in Turbo: Eva never asks before changing or deleting anything.</span>
+        <a id="work-level-banner-link" class="btn link sm" href="#/settings">Change the safety level</a>
+      </div>
+
+      <main id="view-host" tabindex="-1">
+        <div id="main-content"></div>
+
+        <div class="signin-wrap" id="signin-view" hidden>
+          <section class="panel signin-card" aria-labelledby="signin-title">
+            <svg class="brand-mark brand-mark-lg" viewBox="0 0 1024 1024" aria-hidden="true" focusable="false">
+              <g transform="translate(512 512) scale(1.45) translate(-512 -512)">
+                <path
+                  d="M 292 512 H 732 A 220 220 0 1 0 608.4 709.7"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="96"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+                <circle class="brand-mark-dot" cx="700.6" cy="625.3" r="46" />
+              </g>
+            </svg>
+            <h1 id="signin-title" tabindex="-1">Sign in to Eva</h1>
+            <p class="lede">
+              The access token is a secret key that lets this browser talk to your Eva server.
+              Run the command below in a terminal on that computer to copy it.
+            </p>
+            <div id="signin-cmd-host" class="signin-cmd"></div>
+            <div id="signin-error" class="field" hidden></div>
+            <form id="signin-form" novalidate>
+              <div class="field">
+                <label class="field-label" for="signin-token">Access token</label>
+                <div class="signin-token-row">
+                  <input
+                    id="signin-token"
+                    name="token"
+                    type="password"
+                    autocomplete="off"
+                    spellcheck="false"
+                    required
+                  />
+                  <button
+                    class="btn sm"
+                    type="button"
+                    id="signin-token-toggle"
+                    aria-pressed="false"
+                    aria-controls="signin-token"
+                  >
+                    Show
+                  </button>
+                </div>
+                <small class="hint">
+                  Run <code>eva setup token --copy</code> in PowerShell (Windows) or Terminal (macOS / Linux) on your Eva computer, then paste it here.
+                </small>
+              </div>
+              <div class="field signin-remember-field">
+                <label class="signin-remember-row" for="signin-remember">
+                  <input id="signin-remember" name="remember" type="checkbox" />
+                  <span>Stay signed in on this browser</span>
+                </label>
+                <small class="hint" id="signin-remember-hint">
+                  Checked by default only on this computer. Uncheck on shared or remote browsers to clear the token when you close this tab.
+                </small>
+              </div>
+              <div class="actions">
+                <button class="btn primary" type="submit" id="signin-submit">Sign in</button>
+              </div>
+            </form>
+          </section>
+        </div>
+      </main>
+    </div>
+
+    <nav id="bottom-bar" aria-label="Mobile navigation">
+      <a class="bar-item" id="bar-first-steps" href="#/first-steps" data-route="first-steps" data-level="chat" hidden>
+        <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-first-steps"></use></svg>
+        <span>First steps</span>
+      </a>
+      <a class="bar-item" id="bar-chat" href="#/" data-route="chat" data-level="chat">
+        <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-chat"></use></svg>
+        <span>Chat</span>
+      </a>
+      <a class="bar-item" id="bar-templates" href="#/templates" data-route="templates" data-level="chat">
+        <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-templates"></use></svg>
+        <span>Templates</span>
+      </a>
+      <a class="bar-item" id="bar-runs" href="#/runs" data-route="runs" data-level="work">
+        <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-runs"></use></svg>
+        <span>Runs</span>
+      </a>
+      <a class="bar-item" id="bar-computer" href="#/computer" data-route="computer" data-level="work">
+        <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-computer"></use></svg>
+        <span>Computer</span>
+      </a>
+      <a class="bar-item" id="bar-models" href="#/models" data-route="models" data-level="chat">
+        <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-models"></use></svg>
+        <span>Models</span>
+      </a>
+      <a class="bar-item" id="bar-settings" href="#/settings" data-route="settings" data-level="chat" hidden>
+        <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-settings"></use></svg>
+        <span>Settings</span>
+      </a>
+      <button class="bar-item" id="bar-more" type="button" aria-haspopup="dialog" aria-controls="more-sheet">
+        <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-more"></use></svg>
+        <span>More</span>
+      </button>
+    </nav>
+
+    <dialog class="dialog sheet" id="more-sheet" aria-labelledby="more-sheet-title">
+      <div class="dialog-head">
+        <h2 class="dialog-title" id="more-sheet-title">More</h2>
+        <button class="btn icon sm quiet" type="button" id="more-close" aria-label="Close More menu">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+      <div class="dialog-body">
+        <div class="more-list" id="more-nav-list">
+          <a class="nav" id="more-first-steps" href="#/first-steps" data-route="first-steps" data-level="chat">
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-first-steps"></use></svg>
+            <span class="nav-label">First steps</span>
+          </a>
+          <a class="nav" id="more-templates" href="#/templates" data-route="templates" data-level="chat">
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-templates"></use></svg>
+            <span class="nav-label">Templates</span>
+          </a>
+          <a class="nav" id="more-sessions" href="#/sessions" data-route="sessions" data-level="work">
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-sessions"></use></svg>
+            <span class="nav-label">Sessions</span>
+          </a>
+          <a class="nav" id="more-routines" href="#/routines" data-route="routines" data-level="work">
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-routines"></use></svg>
+            <span class="nav-label">Routines</span>
+          </a>
+          <a class="nav" id="more-factories" href="#/factories" data-route="factories" data-level="work">
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-factories"></use></svg>
+            <span class="nav-label">Factories</span>
+          </a>
+          <a class="nav" id="more-packs" href="#/packs" data-route="packs" data-level="work">
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-packs"></use></svg>
+            <span class="nav-label">Packs</span>
+          </a>
+          <a class="nav" id="more-machines" href="#/machines" data-route="machines" data-level="work">
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-machines"></use></svg>
+            <span class="nav-label">Machines</span>
+          </a>
+          <a class="nav" id="more-plugins" href="#/plugins" data-route="plugins" data-level="work">
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-plugins"></use></svg>
+            <span class="nav-label">Plugins</span>
+          </a>
+          <a class="nav" id="more-computer" href="#/computer" data-route="computer" data-level="work">
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-computer"></use></svg>
+            <span class="nav-label">This computer</span>
+          </a>
+          <a class="nav" id="more-settings" href="#/settings" data-route="settings" data-level="chat">
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-settings"></use></svg>
+            <span class="nav-label">Settings</span>
+          </a>
+        </div>
+        <div class="more-sep" id="more-nav-sep"></div>
+        <div class="more-list">
+          <button
+            class="nav nav-show-more"
+            id="more-show-more"
+            type="button"
+            aria-haspopup="dialog"
+            aria-controls="show-more-dialog"
+          >
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-more"></use></svg>
+            <span class="nav-label">Show more</span>
+          </button>
+          <button class="nav" id="more-theme-toggle" type="button">
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-theme"></use></svg>
+            <span class="nav-label" id="more-theme-label">Appearance: System</span>
+          </button>
+          <button class="nav" id="more-signout-btn" type="button" hidden>
+            <span class="nav-label">Sign out</span>
+          </button>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog class="dialog sheet" id="chat-threads-sheet" aria-labelledby="chat-threads-sheet-title">
+      <div class="dialog-head">
+        <h2 class="dialog-title" id="chat-threads-sheet-title">Chats</h2>
+        <button class="btn icon sm quiet" type="button" id="chat-threads-close" aria-label="Close Chats">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+      <div class="dialog-body" id="chat-threads-sheet-body"></div>
+    </dialog>
+
+    <dialog class="dialog sheet" id="bring-chat-dialog" aria-labelledby="bring-chat-title">
+      <div class="dialog-head">
+        <h2 class="dialog-title" id="bring-chat-title">Bring a chat along</h2>
+        <button class="btn icon sm quiet" type="button" id="bring-chat-close" aria-label="Close Bring a chat along">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+      <div class="dialog-body" id="bring-chat-body"></div>
+    </dialog>
+
+    <dialog class="dialog sheet" id="show-more-dialog" aria-labelledby="show-more-title">
+      <div class="dialog-head">
+        <h2 class="dialog-title" id="show-more-title">Show more</h2>
+        <button class="btn icon sm quiet" type="button" id="show-more-close" aria-label="Close Show more">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+      <div class="dialog-body">
+        <p class="show-more-desc" id="show-more-desc"></p>
+        <div class="actions show-more-actions">
+          <button class="btn primary" type="button" id="show-more-confirm">Show more</button>
+          <button class="btn" type="button" id="show-more-cancel">Not now</button>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog class="dialog palette" id="cmd-palette" aria-labelledby="cmd-palette-title">
+      <div class="palette-head">
+        <h2 class="sr-only" id="cmd-palette-title">Quick jump</h2>
+        <input
+          class="palette-input"
+          id="cmd-palette-input"
+          type="search"
+          role="combobox"
+          aria-expanded="true"
+          aria-autocomplete="list"
+          aria-controls="cmd-palette-list"
+          aria-label="Jump to a view or action"
+          placeholder="Jump to a view or action…"
+          autocomplete="off"
+          spellcheck="false"
+        />
+        <button class="btn icon sm quiet" type="button" id="cmd-palette-close" aria-label="Close Quick jump">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+      <div class="palette-body">
+        <div class="palette-list" id="cmd-palette-list" role="listbox" aria-label="Views and actions"></div>
+      </div>
+      <div class="palette-foot" aria-hidden="true">
+        <span><kbd class="kbd">↑</kbd><kbd class="kbd">↓</kbd> Move</span>
+        <span><kbd class="kbd">Enter</kbd> Open</span>
+        <span><kbd class="kbd">Esc</kbd> Close</span>
+      </div>
+    </dialog>
+
+    <div id="live-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+
+    <script type="module" src="/ui/app.js"></script>
+  </body>
+</html>

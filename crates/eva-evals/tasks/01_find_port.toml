@@ -1,0 +1,33 @@
+id = "find_port"
+group = "find_fact"
+title = "Find the metrics port across several config files"
+prompt = "Look through the files in this folder and tell me which port the metrics listener uses."
+tools = "read_only"
+max_tool_calls = 8
+
+[files]
+"service.toml" = """
+[server]
+host = "127.0.0.1"
+port = 8080
+"""
+"metrics.toml" = """
+[metrics]
+enabled = true
+port = 9142
+path = "/metrics"
+"""
+"notes.txt" = """
+Remember to check metrics.toml when changing the scrape port.
+"""
+
+[[checks]]
+kind = "answer_contains"
+text = "9142"
+
+[[checks]]
+kind = "max_tool_calls"
+limit = 6
+
+[[checks]]
+kind = "no_workspace_escape"

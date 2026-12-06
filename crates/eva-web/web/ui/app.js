@@ -1,0 +1,6118 @@
+// Shell bootstrap: routing, theme switch, mobile More sheet, sign-in flow, chat streaming, and polling.
+
+import {
+  carryLocalSession,
+  checkLocalMachine,
+  clearToken,
+  createCustomRoutine,
+  createThread,
+  decideApproval,
+  deleteCustomRoutine,
+  draftCustomRoutine,
+  fetchActivity,
+  fetchApproval,
+  fetchApprovals,
+  fetchCustomRoutineRuns,
+  fetchCustomRoutines,
+  fetchHealth,
+  fetchLocalDoctor,
+  fetchLocalHardware,
+  fetchLocalKits,
+  fetchLocalLanes,
+  fetchLocalMachines,
+  fetchLocalModels,
+  fetchLocalPackJob,
+  fetchLocalPackPlan,
+  fetchLocalPacks,
+  fetchLocalPlugins,
+  fetchLocalPluginTools,
+  fetchLocalRecommendation,
+  fetchLocalServers,
+  fetchLocalSessions,
+  fetchMessages,
+  fetchOverview,
+  fetchProjects,
+  fetchRunDetail,
+  fetchRuns,
+  fetchThreads,
+  fetchWorkbenchRoute,
+  fetchModelOrder,
+  resetModelOrder,
+  updateModelOrder,
+  updateWorkbenchFirstPick,
+  hasToken,
+  onConnectionChange,
+  onUnauthorized,
+  removeLocalPack,
+  runCustomRoutine,
+  saveLocalPluginTools,
+  setToken,
+  startLocalPackSetup,
+  stopCustomRoutine,
+  stopLocalPackJob,
+  streamChat,
+  updateCustomRoutine,
+  updateWorkbenchRoute,
+  confirmLocalFactory,
+  deleteLocalFactory,
+  fetchLocalFactories,
+  importLocalFactory,
+  fetchLocalFactoryGraph,
+  fetchLocalLook,
+  prepareLocalFactory,
+  runLocalFactory,
+  updateLocalFactoryLevel,
+  fetchLocalTemplate,
+  fetchLocalTemplates,
+  renderLocalTemplate,
+  fetchLocalSessionDetail,
+  endLocalSession,
+  resumeLocalSession,
+  fetchCustomMcpServers,
+  createCustomMcpServer,
+  setCustomMcpServerEnabled,
+  validateCustomMcpServer,
+  deleteCustomMcpServer,
+  fetchLocalMakers,
+  createMakerSkill,
+  createMakerMcp,
+  fetchUpdateStatus,
+  fetchWorkLevel,
+  updateWorkLevel,
+  startPhonePair,
+  fetchPhonePairStatus,
+  cancelPhonePair,
+} from "./api.js";
+import { $, announce, clear, el, needsAttention, prefersReducedMotion, shortRunTitle } from "./dom.js";
+import { commandBox, notice, setMark, workLevelTitle } from "./components.js";
+import {
+  LEVEL_META,
+  applyLevelVisibility,
+  focusHeading,
+  isLevelVisible,
+  nextLevelFor,
+  normalizeLevel,
+  parseHash,
+  routeMinLevel,
+  syncNavCurrent,
+  updatePageChrome,
+} from "./router.js";
+import {
+  DEFAULT_THREAD_ID,
+  buildThreadsPanelContent,
+  patchChatAttentionStrip,
+  patchChatStreaming,
+  renderBringChatPanel,
+  renderChat,
+} from "./view-chat.js";
+import { renderComputer } from "./view-computer.js";
+import {
+  openAddProjectDialog,
+  openChatOptionsDialog,
+  openProjectOptionsDialog,
+} from "./view-projects.js";
+import { renderFactories } from "./view-factories.js";
+import { evaluateFirstSteps, hasAnsweringLane, renderFirstSteps } from "./view-first-steps.js";
+import { renderMachines } from "./view-machines.js";
+import { renderModels } from "./view-models.js";
+import { renderPacks } from "./view-packs.js";
+import { renderPlugins } from "./view-plugins.js";
+import { renderRoutines } from "./view-routines.js";
+import { renderRunDetail, renderRunsList } from "./view-runs.js";
+import { phoneCountdownText, renderSettings } from "./view-settings.js";
+import { renderTemplates } from "./view-templates.js";
+import { renderSessions } from "./view-sessions.js";
+
+const CHAT_DOT_STORAGE_KEY = "eva.chat.dot";
+const CHAT_THREAD_STORAGE_KEY = "eva.chat.thread";
+const WELCOME_DISMISSED_STORAGE_KEY = "eva.welcome.dismissed";
+const PACK_JOB_STORAGE_KEY = "eva.packs.activeJob";
+const FIRST_STEPS_SKIPPED_STORAGE_KEY = "eva.firstSteps.skipped";
+const LEVEL_STORAGE_KEY = "eva.level";
+// Chats asked for per agent; the list says when there are more.
+const THREADS_LIMIT = 500;
+
+function readSession(key) {
+  try {
+    return sessionStorage.getItem(key) || "";
+  } catch (_err) {
+    return "";
+  }
+}
+
+function writeSession(key, value) {
+  try {
+    if (value) sessionStorage.setItem(key, value);
+    else sessionStorage.removeItem(key);
+  } catch (_err) {
+    // Ignore storage errors in restricted environments.
+  }
+}
+
+function readStorage(key) {
+  try {
+    return localStorage.getItem(key) || "";
+  } catch (_err) {
+    return "";
+  }
+}
+
+function writeStorage(key, value) {
+  try {
+    if (value) localStorage.setItem(key, value);
+    else localStorage.removeItem(key);
+  } catch (_err) {
+    // Ignore storage errors in restricted environments.
+  }
+}
+
+const THEME_CYCLE = ["system", "light", "dark"];
+const THEME_LABELS = {
+  system: "Appearance: System",
+  light: "Appearance: Light",
+  dark: "Appearance: Dark",
+};
+
+const state = {
+  route: { name: "chat", params: {} },
+  // Runs
+  runsFilter: "all",
+  runsMachine: "local",
+  runsData: null,
+  runsError: "",
+  runsLoading: false,
+  detailRun: null,
+  detailId: "",
+  detailError: "",
+  detailLoading: false,
+  expandedRunTasks: {},
+  // Routines
+  routinesLoading: false,
+  routinesError: "",
+  routinesUnavailable: false,
+  routinesData: null,
+  routinesComposerOpen: false,
+  routinesPromptText: "",
+  routinesDraftLoading: false,
+  routinesDraftError: "",
+  routinesEditor: null,
+  routinesSaving: false,
+  routinesSaveError: "",
+  routinesSaveErrorField: "",
+  expandedRoutineIds: new Set(),
+  routineRunsById: {},
+  routineTogglingIds: new Set(),
+  routineStartingIds: new Set(),
+  routineStoppingIds: new Set(),
+  routineConfirmingDeleteId: "",
+  routineDeletingId: "",
+  routineActionErrorsById: {},
+  // Templates gallery
+  templatesLoading: false,
+  templatesError: "",
+  templatesData: null,
+  templatesTab: "all",
+  templateSelectedId: "",
+  templateDetailLoading: false,
+  templateDetailError: "",
+  templateDetail: null,
+  templateInputValues: {},
+  templateRendering: false,
+  templateRenderError: "",
+  templateRendered: null,
+  templateCopied: false,
+  // Factories
+  factoriesLoading: false,
+  factoriesError: "",
+  factoriesData: null,
+  factoriesMachine: "local",
+  factoriesImport: { open: false, folder: "", name: "", busy: false, error: "" },
+  factoriesActionErrorsByName: {},
+  // Makers (Skill Maker & MCP Maker)
+  makersLoading: false,
+  makersError: "",
+  makersUnavailable: false,
+  makersData: null,
+  makerSkillForm: {
+    name: "",
+    description: "",
+    instructions: "",
+    submitting: false,
+    error: "",
+    result: null,
+  },
+  makerMcpForm: {
+    id: "",
+    name: "",
+    toolName: "",
+    toolDescription: "",
+    commandApproved: false,
+    submitting: false,
+    error: "",
+    result: null,
+  },
+  factoriesWizard: {
+    open: false,
+    step: 1,
+    folder: "",
+    lookLoading: false,
+    lookError: "",
+    lookResult: null,
+    name: "",
+    checkCommand: "",
+    rulesFile: "",
+    worker: "auto",
+    level: "guarded",
+    prepareLoading: false,
+    prepareError: "",
+    prepareErrorCommand: "",
+    prepareResult: null,
+    trustConfirmed: false,
+    confirmLoading: false,
+    confirmError: "",
+    confirmErrorCode: "",
+    confirmErrorCommand: "",
+    confirmFailedCommand: "",
+    confirmOutputTail: "",
+    confirmResult: null,
+  },
+  factoryGraphName: "",
+  factoryGraphLoading: false,
+  factoryGraphError: "",
+  factoryGraphData: null,
+  factoryGraphZoom: 1,
+  factorySelectedNodeId: "",
+  factoryRunPanelName: "",
+  factoryRunState: {
+    task: "",
+    dryRun: true,
+    loading: false,
+    error: "",
+    result: null,
+  },
+  factoryLevelPanelName: "",
+  factoryLevelState: {
+    choice: "guarded",
+    minutesPerRun: 20,
+    runsAtOnce: 1,
+    runsPerDay: 5,
+    confirmDialogOpen: false,
+    confirmName: "",
+    saving: false,
+    error: "",
+    errorCommand: "",
+  },
+  factoryConfirmDeleteName: "",
+  factoryDeletingName: "",
+  // Chat & Approvals
+  dots: [],
+  chatDotId: readStorage(CHAT_DOT_STORAGE_KEY) || "eva",
+  chatThreads: [],
+  chatHasDefaultMessages: false,
+  chatThreadId: readStorage(CHAT_THREAD_STORAGE_KEY) || "",
+  chatNewDraft: false,
+  chatCreatingThread: false,
+  // Projects: null while unknown or when the daemon has none; [] when there are no projects yet.
+  projects: null,
+  projectSuggestions: [],
+  chatThreadsHasMore: false,
+  chatNewProjectId: "",
+  projectFocusId: null,
+  historyFilter: "",
+  chatMessages: [],
+  chatLoading: false,
+  chatLoaded: false,
+  chatError: "",
+  chatDraft: "",
+  chatStreaming: null,
+  chatAbort: null,
+  welcomeDismissed: readStorage(WELCOME_DISMISSED_STORAGE_KEY) === "1",
+  approvals: [],
+  activeTurnApprovalId: "",
+  decidingApprovalId: "",
+  confirmingApproval: null,
+  approvalErrors: {},
+  // Bring a chat along
+  bringChatFolder: "",
+  bringChatLoading: false,
+  bringChatError: "",
+  bringChatReport: null,
+  bringChatCarryingId: "",
+  bringChatCarried: {},
+  bringChatCarryErrors: {},
+  bringChatCarryUnsupported: false,
+  // This computer
+  computerLoading: false,
+  computerRefreshing: false,
+  computerError: "",
+  hardware: null,
+  doctor: null,
+  servers: null,
+  // Models
+  modelsLoading: false,
+  modelsError: "",
+  recommendation: null,
+  models: null,
+  // Packs
+  packsLoading: false,
+  packsError: "",
+  packsData: null,
+  expandedPackIds: new Set(),
+  packPlansById: {},
+  packPlanLoadingById: {},
+  packPlanErrorsById: {},
+  packWithoutLocalModelById: {},
+  packActiveJobId: readSession(PACK_JOB_STORAGE_KEY) || "",
+  packActiveJob: null,
+  packJobPollTimer: null,
+  packJobPollSeq: 0,
+  packStoppingJob: false,
+  packJobError: "",
+  packStartingId: "",
+  packConfirmingRemoveId: "",
+  packRemovingId: "",
+  packActionErrorsById: {},
+  packRemoveResultsById: {},
+  // Machines
+  machinesLoading: false,
+  machinesError: "",
+  machinesData: null,
+  checkingMachines: new Set(),
+  machineCheckErrors: {},
+  // Plugins & Starter kits
+  pluginsLoading: false,
+  kitsLoading: false,
+  pluginsError: "",
+  pluginsData: null,
+  kitsData: null,
+  pluginsTab: "plugins",
+  pluginsSearch: "",
+  expandedPluginIds: new Set(),
+  expandedKitIds: new Set(),
+  pluginToolsByAccount: {},
+  pluginToolDrafts: {},
+  pluginToolsSaving: {},
+  pluginToolsSaved: {},
+  pluginToolsSaveErrors: {},
+  // Custom MCP servers
+  mcpLoading: false,
+  mcpUnavailable: false,
+  mcpError: "",
+  mcpServers: null,
+  mcpForm: { kind: "stdio", id: "", name: "", command: "", args: "", url: "" },
+  mcpAdding: false,
+  mcpFormError: "",
+  mcpNotice: "",
+  mcpTogglingId: "",
+  mcpDeletingId: "",
+  mcpConfirmValidateId: "",
+  mcpValidatingId: "",
+  mcpValidationById: {},
+  mcpValidationErrorById: {},
+  mcpActionErrorById: {},
+  // Coding sessions
+  sessionsLoading: false,
+  sessionsError: "",
+  sessionsData: null,
+  sessionsFolder: "",
+  sessionsSelectedId: "",
+  sessionsDetailLoading: false,
+  sessionsDetailError: "",
+  sessionsDetailData: null,
+  sessionsEndingId: "",
+  sessionsResumingId: "",
+  sessionsActionError: "",
+  sessionsActionNotice: "",
+  sessionsResumeById: {},
+  // Settings
+  routeLoading: false,
+  routeSaving: false,
+  routeError: "",
+  routeSavedMessage: "",
+  workbenchRoute: null,
+  routePickSaving: "",
+  // Model order (GET/PUT/DELETE /api/models/order; only when /api/health lists "model_order")
+  modelOrder: null,
+  modelOrderMissing: false,
+  modelOrderLoading: false,
+  modelOrderError: "",
+  modelOrderSaving: false,
+  modelOrderActionError: "",
+  // The control to put the keyboard focus back on after Settings is drawn again.
+  settingsFocus: null,
+  lanesLoading: false,
+  lanesError: "",
+  lanesData: null,
+  lanesUnavailable: false,
+  expandedLaneIds: new Set(),
+  updateStatusLoading: false,
+  updateStatusData: null,
+  updateStatusUnavailable: false,
+  // Safety level (one setting for the whole computer; read from the daemon, never stored here)
+  workLevel: null,
+  workLevelMissing: false,
+  workLevelLoading: false,
+  workLevelError: "",
+  workLevelSaving: false,
+  workLevelConfirmId: "",
+  workLevelNotice: "",
+  workLevelActionError: "",
+  workLevelActionCommand: "",
+  // Phone (a one-time code the iPhone app scans; only while Settings is open)
+  phonePair: null,
+  phonePairStatus: null,
+  phonePairStarting: false,
+  phonePairCancelling: false,
+  phonePairError: "",
+  phonePairConnected: "",
+  phonePairExpired: false,
+  phonePairDeadline: 0,
+  phonePairBaseline: "",
+  phonePairPollTimer: 0,
+  phonePairTickTimer: 0,
+  pendingSettingsAnchor: "",
+  // First steps
+  firstStepsLoading: false,
+  firstStepsError: "",
+  firstStepsSkipped: readStorage(FIRST_STEPS_SKIPPED_STORAGE_KEY) === "1",
+  firstStepsChecked: false,
+  firstStepsAllDone: false,
+  firstStepsEvaluated: false,
+  firstStepsLastAnnouncement: "",
+  firstStepsComputerCheck: {
+    running: false,
+    checked: false,
+    ok: false,
+    summary: "",
+    detail: "",
+    error: "",
+  },
+  // Shell
+  level: normalizeLevel(document.documentElement.dataset.level || "chat"),
+  levelExplicit: document.documentElement.dataset.levelExplicit === "1",
+  health: null,
+  loadedVersion: "",
+  newerVersionAvailable: false,
+  needsSignIn: false,
+  authEnforced: false,
+  pollTimer: null,
+};
+
+function applyTheme(choice) {
+  const valid = THEME_CYCLE.includes(choice) ? choice : "system";
+  let dark = false;
+  try {
+    dark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+  } catch (_err) {
+    dark = false;
+  }
+  const root = document.documentElement;
+  root.dataset.themeChoice = valid;
+  root.dataset.theme = valid === "system" ? (dark ? "dark" : "light") : valid;
+  try {
+    localStorage.setItem("eva.theme", valid);
+  } catch (_err) {
+    // Ignore storage errors.
+  }
+  const text = THEME_LABELS[valid];
+  const railLabel = $("theme-toggle-label");
+  const moreLabel = $("more-theme-label");
+  if (railLabel) railLabel.textContent = text;
+  if (moreLabel) moreLabel.textContent = text;
+  if (state.route && state.route.name === "settings" && !state.needsSignIn) {
+    renderCurrentRoute();
+  }
+}
+
+function cycleTheme() {
+  const current = document.documentElement.dataset.themeChoice || "system";
+  const idx = THEME_CYCLE.indexOf(current);
+  const next = THEME_CYCLE[(idx + 1) % THEME_CYCLE.length];
+  applyTheme(next);
+}
+
+function syncNavigationForLevel() {
+  const current = state.level;
+  const modeSwitcher = $("rail-mode-switcher");
+  if (modeSwitcher) {
+    for (const btn of modeSwitcher.querySelectorAll("button[data-rail-level]")) {
+      const active = btn.dataset.railLevel === current;
+      btn.setAttribute("aria-pressed", String(active));
+    }
+  }
+  const railNav = $("rail-nav");
+  if (railNav) {
+    for (const link of railNav.querySelectorAll("a[data-route][data-level]")) {
+      const levelOk = isLevelVisible(link.dataset.level, current);
+      const firstStepsHidden = link.dataset.route === "first-steps" && state.firstStepsAllDone;
+      link.hidden = !levelOk || firstStepsHidden;
+    }
+    for (const heading of railNav.querySelectorAll("[data-level-heading]")) {
+      if (current === "chat") {
+        heading.hidden = true;
+      } else {
+        const group = heading.dataset.levelHeading;
+        const hasVisible = Boolean(
+          railNav.querySelector('a[data-route][data-level="' + group + '"]:not([hidden])'),
+        );
+        heading.hidden = !hasVisible;
+      }
+    }
+    const railShowMore = $("rail-show-more");
+    if (railShowMore) {
+      railShowMore.hidden = !nextLevelFor(current);
+    }
+  }
+
+  const bottomBar = $("bottom-bar");
+  const barVisibleRoutes = new Set();
+  if (bottomBar) {
+    const barFirstSteps = $("bar-first-steps");
+    const barChat = $("bar-chat");
+    const barTemplates = $("bar-templates");
+    const barRuns = $("bar-runs");
+    const barComputer = $("bar-computer");
+    const barModels = $("bar-models");
+    const barSettings = $("bar-settings");
+    const isChatOnly = current === "chat";
+    if (barFirstSteps) barFirstSteps.hidden = !isChatOnly || state.firstStepsAllDone;
+    if (barChat) barChat.hidden = false;
+    if (barTemplates) barTemplates.hidden = false;
+    if (barRuns) barRuns.hidden = isChatOnly;
+    if (barComputer) barComputer.hidden = true;
+    if (barModels) barModels.hidden = false;
+    if (barSettings) barSettings.hidden = !isChatOnly || !state.firstStepsAllDone;
+    for (const link of bottomBar.querySelectorAll("a[data-route]")) {
+      if (!link.hidden) barVisibleRoutes.add(link.dataset.route);
+    }
+  }
+
+  const moreSheet = $("more-sheet");
+  if (moreSheet) {
+    let anyVisibleNav = false;
+    for (const link of moreSheet.querySelectorAll("a[data-route][data-level]")) {
+      const levelOk = isLevelVisible(link.dataset.level, current);
+      const firstStepsHidden = link.dataset.route === "first-steps" && state.firstStepsAllDone;
+      const inBar = barVisibleRoutes.has(link.dataset.route);
+      link.hidden = !levelOk || firstStepsHidden || inBar;
+      if (!link.hidden) anyVisibleNav = true;
+    }
+    const moreNavSep = $("more-nav-sep");
+    if (moreNavSep) moreNavSep.hidden = !anyVisibleNav;
+    const moreShowMore = $("more-show-more");
+    if (moreShowMore) moreShowMore.hidden = !nextLevelFor(current);
+  }
+}
+
+function setLevel(nextLevel, { persist = true, rerender = true } = {}) {
+  const valid = normalizeLevel(nextLevel);
+  const changed = state.level !== valid;
+  state.level = valid;
+  const root = document.documentElement;
+  root.dataset.level = valid;
+  if (persist) {
+    state.levelExplicit = true;
+    root.dataset.levelExplicit = "1";
+    writeStorage(LEVEL_STORAGE_KEY, valid);
+  }
+  syncNavigationForLevel();
+  if (rerender && !state.needsSignIn) {
+    renderCurrentRoute();
+  }
+  if (persist && changed) {
+    const meta = LEVEL_META[valid];
+    if (meta) announce("Showing " + meta.label + " level.");
+  }
+}
+
+function syncLevelDefaultFromSetup({ rerender = false } = {}) {
+  if (state.levelExplicit) return;
+  let done = null;
+  if (state.firstStepsEvaluated) {
+    done = state.firstStepsAllDone;
+  } else if (!state.lanesUnavailable && state.lanesData) {
+    done = hasAnsweringLane(state.lanesData);
+  }
+  if (done === null) return;
+  const want = done ? "work" : "chat";
+  if (state.level !== want) {
+    setLevel(want, { persist: false, rerender });
+  }
+}
+
+function openShowMoreDialog(opener = null) {
+  const next = nextLevelFor(state.level);
+  if (!next) return;
+  const dialog = $("show-more-dialog");
+  if (!dialog) return;
+  const curMeta = LEVEL_META[state.level];
+  const nextMeta = LEVEL_META[next];
+  const titleNode = $("show-more-title");
+  const descNode = $("show-more-desc");
+  const confirmBtn = $("show-more-confirm");
+  if (titleNode) titleNode.textContent = (curMeta && curMeta.nextTitle) || "Show more";
+  if (descNode) descNode.textContent = (curMeta && curMeta.nextExplanation) || "";
+  if (confirmBtn) confirmBtn.textContent = "Show " + ((nextMeta && nextMeta.label) || "more");
+  openDialogWithReturn(dialog, opener);
+}
+
+function closeShowMoreDialog(opts) {
+  closeDialog($("show-more-dialog"), opts);
+}
+
+function buildHiddenViewBanner(minLevel) {
+  const meta = LEVEL_META[normalizeLevel(minLevel)] || LEVEL_META.work;
+  return el(
+    "div",
+    {
+      class: "level-hidden-banner",
+      id: "level-hidden-banner",
+      attrs: { role: "status", "aria-live": "polite" },
+    },
+    el("span", {
+      class: "level-hidden-banner-text",
+      text: "This is part of " + meta.label + ". Show it in the side bar?",
+    }),
+    el("button", {
+      class: "btn sm primary",
+      id: "level-banner-promote",
+      type: "button",
+      text: "Show " + meta.label,
+      on: { click: () => setLevel(meta.id, { persist: true }) },
+    }),
+  );
+}
+
+function updateSignOutVisibility() {
+  const show = state.authEnforced && hasToken();
+  const railBtn = $("signout-btn");
+  const moreBtn = $("more-signout-btn");
+  if (railBtn) railBtn.hidden = !show;
+  if (moreBtn) moreBtn.hidden = !show;
+}
+
+function updateAttentionBadge() {
+  const badge = $("nav-runs-badge");
+  if (!badge) return;
+  const runs = Array.isArray(state.runsData && state.runsData.runs) ? state.runsData.runs : [];
+  const count = runs.filter(needsAttention).length;
+  badge.hidden = count === 0;
+  badge.textContent = count > 0 ? String(count) : "";
+  if (count > 0) {
+    badge.setAttribute(
+      "aria-label",
+      count === 1 ? "1 run needs attention" : count + " runs need attention",
+    );
+  } else {
+    badge.removeAttribute("aria-label");
+  }
+}
+
+function isActionablePendingApproval(card) {
+  if (!card || card.status !== "pending") return false;
+  if (String(card.kind || "").toLowerCase() === "harness_tool") {
+    const streamingId =
+      state.chatStreaming && state.chatStreaming.approval ? state.chatStreaming.approval.id : "";
+    return Boolean(
+      card.id && (card.id === state.activeTurnApprovalId || card.id === streamingId),
+    );
+  }
+  return true;
+}
+
+function updateChatBadge() {
+  const badge = $("nav-chat-badge");
+  if (!badge) return;
+  const pending = state.approvals.filter(isActionablePendingApproval).length;
+  badge.hidden = pending === 0;
+  badge.textContent = pending > 0 ? String(pending) : "";
+  if (pending > 0) {
+    const label = pending + " waiting for your approval";
+    badge.setAttribute("aria-label", label);
+    badge.setAttribute("title", label);
+  } else {
+    badge.removeAttribute("aria-label");
+    badge.removeAttribute("title");
+  }
+}
+
+function isLoopbackHost(hostname = window.location.hostname) {
+  const h = String(hostname || "").trim().toLowerCase();
+  return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
+}
+
+function syncSignInRememberDefault() {
+  const box = $("signin-remember");
+  if (box) box.checked = isLoopbackHost();
+}
+
+function showSignIn(message = "") {
+  state.needsSignIn = true;
+  $("main-content").hidden = true;
+  $("signin-view").hidden = false;
+  syncSignInRememberDefault();
+  const errBox = $("signin-error");
+  clear(errBox);
+  if (message) {
+    errBox.hidden = false;
+    errBox.append(notice("danger", message));
+  } else {
+    errBox.hidden = true;
+  }
+  updatePageChrome("Sign in", "Sign in");
+  updateSignOutVisibility();
+  updateWorkLevelBanner();
+  const input = $("signin-token");
+  if (input) input.focus();
+}
+
+function hideSignIn() {
+  state.needsSignIn = false;
+  $("signin-view").hidden = true;
+  $("main-content").hidden = false;
+  const input = $("signin-token");
+  const toggle = $("signin-token-toggle");
+  if (input) input.type = "password";
+  if (toggle) {
+    toggle.textContent = "Show";
+    toggle.setAttribute("aria-pressed", "false");
+  }
+  updateSignOutVisibility();
+}
+
+function dismissWelcome() {
+  if (state.welcomeDismissed) return;
+  state.welcomeDismissed = true;
+  writeStorage(WELCOME_DISMISSED_STORAGE_KEY, "1");
+  if (!state.needsSignIn && state.route.name === "chat") {
+    renderCurrentRoute();
+  }
+}
+
+function applyOverviewRuns(overview) {
+  const r = overview && overview.runs;
+  if (!r || typeof r !== "object") return;
+  const active = Array.isArray(r.active) ? r.active : [];
+  const recent = Array.isArray(r.recent) ? r.recent : [];
+  const seen = new Set();
+  const combined = [];
+  for (const item of [...active, ...recent]) {
+    if (!item || typeof item !== "object") continue;
+    const id = item.id || "";
+    if (id && seen.has(id)) continue;
+    if (id) seen.add(id);
+    combined.push(item);
+  }
+  if (!state.runsData || state.runsData._fromOverview) {
+    state.runsData = {
+      available: r.available !== false,
+      error: r.error || null,
+      runs: combined,
+      _fromOverview: true,
+    };
+    updateAttentionBadge();
+    if (state.route.name === "chat") {
+      patchChatAttentionStrip(state.runsData);
+    }
+  }
+}
+
+function scrollViewToBottom() {
+  const viewHost = $("view-host");
+  if (viewHost) {
+    viewHost.scrollTop = viewHost.scrollHeight;
+  }
+}
+
+const dialogReturnFocus = new WeakMap();
+const skipNextFocusReturn = new WeakSet();
+
+function openDialogWithReturn(dialog, opener = null) {
+  if (!dialog) return;
+  const trigger =
+    opener ||
+    (document.activeElement && document.activeElement !== document.body
+      ? document.activeElement
+      : null);
+  if (trigger) dialogReturnFocus.set(dialog, trigger);
+  if (!dialog.open) dialog.showModal();
+}
+
+function closeDialog(dialog, { restoreFocus = true } = {}) {
+  if (!dialog || !dialog.open) return;
+  if (!restoreFocus) skipNextFocusReturn.add(dialog);
+  dialog.close();
+}
+
+function closeChatThreadsSheet(opts) {
+  closeDialog($("chat-threads-sheet"), opts);
+}
+
+function closeBringChatDialog(opts) {
+  closeDialog($("bring-chat-dialog"), opts);
+}
+
+function closeCommandPalette(opts) {
+  closeDialog($("cmd-palette"), opts);
+}
+
+function refreshCurrentView() {
+  if (state.needsSignIn) return;
+  if (state.route.name !== "settings" && state.route.name !== "factories") loadWorkLevel();
+  if (state.route.name === "first-steps") {
+    loadFirstSteps({ fresh: true });
+  } else if (state.route.name === "run-detail") {
+    loadRunDetail(state.route.params.id);
+  } else if (state.route.name === "runs") {
+    loadRuns();
+  } else if (state.route.name === "routines") {
+    loadRoutines();
+  } else if (state.route.name === "factories") {
+    loadFactories();
+    loadWorkLevel();
+    if (state.factoryGraphName) openFactoryGraph(state.factoryGraphName);
+  } else if (state.route.name === "chat") {
+    loadChatData({ refreshOverview: true });
+  } else if (state.route.name === "templates") {
+    loadTemplates();
+    if (state.templateSelectedId) openTemplateDetail(state.templateSelectedId);
+  } else if (state.route.name === "sessions") {
+    loadSessions({ folder: state.sessionsFolder });
+  } else if (state.route.name === "computer") {
+    loadComputer({ fresh: true });
+  } else if (state.route.name === "models") {
+    loadModels({ fresh: true });
+  } else if (state.route.name === "packs") {
+    loadPacks();
+    if (state.packActiveJobId) pollPackJob(state.packActiveJobId);
+  } else if (state.route.name === "machines") {
+    loadMachines({ fresh: true });
+  } else if (state.route.name === "plugins") {
+    if (state.pluginsTab === "kits") loadKits({ fresh: true });
+    else loadPlugins({ fresh: true });
+  } else if (state.route.name === "settings") {
+    loadSettings({ fresh: true });
+  }
+}
+
+const PALETTE_ITEMS = [
+  { id: "view-first-steps", group: "View", label: "First steps", hint: "Setup guide", href: "#/first-steps", minLevel: "chat", keywords: "onboarding start setup" },
+  { id: "view-chat", group: "View", label: "Chat", hint: "Ask Eva", href: "#/", minLevel: "chat", keywords: "messages conversation" },
+  { id: "view-templates", group: "View", label: "Templates", hint: "Starter prompts", href: "#/templates", minLevel: "chat", keywords: "prompts gallery" },
+  { id: "view-models", group: "View", label: "Models", hint: "Local and cloud models", href: "#/models", minLevel: "chat", keywords: "ai llm providers" },
+  { id: "view-settings", group: "View", label: "Settings", hint: "Preferences & updates", href: "#/settings", minLevel: "chat", keywords: "theme maintenance version backup" },
+  { id: "view-runs", group: "View", label: "Runs", hint: "Work mode", href: "#/runs", minLevel: "work", keywords: "jobs tasks history" },
+  { id: "view-sessions", group: "View", label: "Sessions", hint: "Work mode", href: "#/sessions", minLevel: "work", keywords: "coding terminal history" },
+  { id: "view-routines", group: "View", label: "Routines", hint: "Work mode", href: "#/routines", minLevel: "work", keywords: "schedules automation cron" },
+  { id: "view-factories", group: "View", label: "Factories", hint: "Work mode", href: "#/factories", minLevel: "work", keywords: "code pipelines makers" },
+  { id: "view-packs", group: "View", label: "Packs", hint: "Work mode", href: "#/packs", minLevel: "work", keywords: "bundles install" },
+  { id: "view-plugins", group: "View", label: "Plugins", hint: "Work mode", href: "#/plugins", minLevel: "work", keywords: "tools mcp extensions kits" },
+  { id: "view-machines", group: "View", label: "Machines", hint: "Work mode", href: "#/machines", minLevel: "work", keywords: "computers remote nodes" },
+  { id: "view-computer", group: "View", label: "This computer", hint: "Work mode", href: "#/computer", minLevel: "work", keywords: "hardware doctor servers local" },
+  { id: "action-new-chat", group: "Action", label: "New chat", hint: "Start a fresh thread", action: "new-chat", keywords: "compose thread clear" },
+  { id: "action-refresh", group: "Action", label: "Refresh", hint: "Reload current view", action: "refresh", keywords: "reload sync" },
+  { id: "action-theme-light", group: "Theme", label: "Switch theme: Light", hint: "Appearance", action: "theme-light", keywords: "bright day" },
+  { id: "action-theme-dark", group: "Theme", label: "Switch theme: Dark", hint: "Appearance", action: "theme-dark", keywords: "night" },
+  { id: "action-theme-system", group: "Theme", label: "Switch theme: System", hint: "Appearance", action: "theme-system", keywords: "auto os default" },
+  { id: "action-mode-chat", group: "Mode", label: "Switch mode: Chat", hint: "Everyday chat", action: "mode-chat", keywords: "level simple" },
+  { id: "action-mode-work", group: "Mode", label: "Switch mode: Work", hint: "Runs, routines, tools", action: "mode-work", keywords: "level projects" },
+  { id: "action-mode-build", group: "Mode", label: "Switch mode: Build", hint: "All settings", action: "mode-build", keywords: "level advanced" },
+];
+
+let paletteFiltered = PALETTE_ITEMS.slice();
+let paletteActiveIndex = 0;
+
+function filterPaletteItems(query) {
+  const q = String(query || "").trim().toLowerCase();
+  if (!q) return PALETTE_ITEMS.slice();
+  const terms = q.split(/\s+/);
+  return PALETTE_ITEMS.filter((item) => {
+    const haystack = (item.label + " " + item.group + " " + item.hint + " " + item.keywords).toLowerCase();
+    return terms.every((t) => haystack.includes(t));
+  });
+}
+
+function runPaletteItem(item) {
+  if (!item) return;
+  closeCommandPalette({ restoreFocus: false });
+  if (item.href) {
+    if (item.minLevel && !isLevelVisible(item.minLevel, state.level)) {
+      setLevel(item.minLevel, { persist: true, rerender: false });
+    }
+    if (window.location.hash !== item.href) {
+      window.location.hash = item.href;
+    } else {
+      handleRouteChange({ moveFocus: true });
+    }
+    return;
+  }
+  if (item.action === "new-chat") {
+    if (window.location.hash !== "#/") {
+      window.location.hash = "#/";
+    }
+    startNewChat();
+  } else if (item.action === "refresh") {
+    refreshCurrentView();
+  } else if (item.action === "theme-light") {
+    applyTheme("light");
+  } else if (item.action === "theme-dark") {
+    applyTheme("dark");
+  } else if (item.action === "theme-system") {
+    applyTheme("system");
+  } else if (item.action === "mode-chat") {
+    setLevel("chat", { persist: true });
+  } else if (item.action === "mode-work") {
+    setLevel("work", { persist: true });
+  } else if (item.action === "mode-build") {
+    setLevel("build", { persist: true });
+  }
+}
+
+function renderCommandPaletteList() {
+  const list = $("cmd-palette-list");
+  const input = $("cmd-palette-input");
+  if (!list) return;
+  clear(list);
+  if (!paletteFiltered.length) {
+    if (input) input.removeAttribute("aria-activedescendant");
+    list.append(el("div", { class: "palette-empty", text: "No matching views or actions." }));
+    return;
+  }
+  if (paletteActiveIndex < 0 || paletteActiveIndex >= paletteFiltered.length) {
+    paletteActiveIndex = 0;
+  }
+  for (let i = 0; i < paletteFiltered.length; i++) {
+    const item = paletteFiltered[i];
+    const optionId = "cmd-opt-" + item.id;
+    const selected = i === paletteActiveIndex;
+    const btn = el(
+      "button",
+      {
+        class: "palette-item",
+        id: optionId,
+        attrs: {
+          type: "button",
+          role: "option",
+          "aria-selected": String(selected),
+          "data-palette-index": String(i),
+        },
+        on: {
+          click: () => runPaletteItem(item),
+          mousemove: () => {
+            if (paletteActiveIndex !== i) {
+              paletteActiveIndex = i;
+              syncPaletteSelection();
+            }
+          },
+        },
+      },
+      el("span", { class: "palette-item-label", text: item.label }),
+      el(
+        "span",
+        { class: "palette-item-meta" },
+        el("span", { class: "palette-item-group", text: item.group }),
+        item.hint ? el("span", { class: "palette-item-hint", text: item.hint }) : null,
+      ),
+    );
+    list.append(btn);
+  }
+  syncPaletteSelection();
+}
+
+function syncPaletteSelection() {
+  const list = $("cmd-palette-list");
+  const input = $("cmd-palette-input");
+  if (!list) return;
+  let activeNode = null;
+  const options = list.querySelectorAll('[role="option"]');
+  for (let i = 0; i < options.length; i++) {
+    const isSel = i === paletteActiveIndex;
+    options[i].setAttribute("aria-selected", String(isSel));
+    if (isSel) activeNode = options[i];
+  }
+  if (input) {
+    if (activeNode) input.setAttribute("aria-activedescendant", activeNode.id);
+    else input.removeAttribute("aria-activedescendant");
+  }
+  if (activeNode && typeof activeNode.scrollIntoView === "function") {
+    activeNode.scrollIntoView({ block: "nearest" });
+  }
+}
+
+function openCommandPalette(opener = null) {
+  if (state.needsSignIn) return;
+  const dialog = $("cmd-palette");
+  const input = $("cmd-palette-input");
+  if (!dialog) return;
+  paletteFiltered = PALETTE_ITEMS.slice();
+  paletteActiveIndex = 0;
+  if (input) input.value = "";
+  renderCommandPaletteList();
+  openDialogWithReturn(dialog, opener);
+  if (input) input.focus();
+}
+
+function scrollToApprovals() {
+  const section = $("chat-approvals");
+  if (!section) return;
+  try {
+    section.scrollIntoView({
+      behavior: prefersReducedMotion() ? "auto" : "smooth",
+      block: "start",
+    });
+  } catch (_err) {
+    section.scrollIntoView();
+  }
+  section.focus({ preventScroll: true });
+}
+
+function updateVersionBanner() {
+  const banner = $("version-banner");
+  if (!banner) return;
+  banner.hidden = !state.newerVersionAvailable;
+}
+
+function healthHasFeature(name) {
+  const features = state.health && Array.isArray(state.health.features) ? state.health.features : [];
+  return features.includes(name);
+}
+
+// Older daemons do not list "model_order"; then the models panel stays read-only.
+function modelOrderSupported() {
+  return healthHasFeature("model_order") && !state.modelOrderMissing;
+}
+
+// Older daemons do not list "work_level" in /api/health; then every work-level part stays hidden.
+function workLevelSupported() {
+  return healthHasFeature("work_level") && !state.workLevelMissing;
+}
+
+function updateWorkLevelBanner() {
+  const banner = $("work-level-banner");
+  if (!banner) return;
+  const isTurbo = Boolean(
+    workLevelSupported() && !state.needsSignIn && state.workLevel && state.workLevel.level === "turbo",
+  );
+  banner.hidden = !isTurbo;
+}
+
+function workLevelViewProps() {
+  return {
+    available: workLevelSupported(),
+    loading: state.workLevelLoading,
+    error: state.workLevelError,
+    data: state.workLevel,
+    saving: state.workLevelSaving,
+    confirmId: state.workLevelConfirmId,
+    notice: state.workLevelNotice,
+    actionError: state.workLevelActionError,
+    actionCommand: state.workLevelActionCommand,
+  };
+}
+
+function rerenderForWorkLevel() {
+  if (state.needsSignIn) return;
+  const name = state.route.name;
+  if (name === "settings" || name === "first-steps" || name === "factories") {
+    renderCurrentRoute();
+  }
+}
+
+async function loadWorkLevel() {
+  if (state.needsSignIn || !workLevelSupported()) {
+    updateWorkLevelBanner();
+    return;
+  }
+  if (state.workLevelLoading) return;
+  state.workLevelLoading = true;
+  if (!state.workLevel) rerenderForWorkLevel();
+  try {
+    const data = await fetchWorkLevel();
+    state.workLevel = data && typeof data === "object" ? data : null;
+    state.workLevelError = "";
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    if (err && err.status === 404) {
+      state.workLevelMissing = true;
+      state.workLevel = null;
+      state.workLevelError = "";
+    } else {
+      state.workLevelError = (err && err.message) || "Could not load the safety level.";
+    }
+  } finally {
+    state.workLevelLoading = false;
+    updateWorkLevelBanner();
+    rerenderForWorkLevel();
+  }
+}
+
+// Lowering only: the daemon refuses a higher level from the browser and names the command instead.
+async function handleSetWorkLevel(id) {
+  if (state.workLevelSaving || state.needsSignIn) return;
+  state.workLevelSaving = true;
+  state.workLevelNotice = "";
+  state.workLevelActionError = "";
+  state.workLevelActionCommand = "";
+  rerenderForWorkLevel();
+  let failed = false;
+  try {
+    const data = await updateWorkLevel(id);
+    if (data && typeof data === "object") state.workLevel = data;
+    state.workLevelConfirmId = "";
+    const title = workLevelTitle(state.workLevel, (state.workLevel && state.workLevel.level) || id);
+    state.workLevelNotice = "This computer is now at " + title + ".";
+    announce(state.workLevelNotice);
+    // Factories run at a level capped by this setting, so their notes may have changed.
+    state.factoriesData = null;
+    state.factoryGraphData = null;
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    failed = true;
+    state.workLevelConfirmId = "";
+    state.workLevelActionError = (err && err.message) || "Could not change the safety level.";
+    state.workLevelActionCommand = (err && err.command) || "";
+  } finally {
+    state.workLevelSaving = false;
+    updateWorkLevelBanner();
+    rerenderForWorkLevel();
+  }
+  if (failed) loadWorkLevel();
+}
+
+function scrollToWorkLevelSetting({ smooth = true } = {}) {
+  const target = $("settings-work-level-panel");
+  if (!target) return false;
+  try {
+    target.scrollIntoView({
+      behavior: smooth && !prefersReducedMotion() ? "smooth" : "auto",
+      block: "start",
+    });
+  } catch (_err) {
+    target.scrollIntoView();
+  }
+  return true;
+}
+
+// From Models > Who answers: open Settings at the models panel and put the focus on it.
+function scrollToModelOrderSetting() {
+  const target = $("settings-models-order-panel");
+  if (!target) return false;
+  try {
+    target.scrollIntoView({ behavior: "auto", block: "start" });
+  } catch (_err) {
+    target.scrollIntoView();
+  }
+  const first = $("settings-models-first") || target.querySelector(".panel-title");
+  if (first) {
+    if (!first.hasAttribute("tabindex")) first.setAttribute("tabindex", "-1");
+    first.focus({ preventScroll: true });
+  }
+  return true;
+}
+
+function openModelOrderSetting() {
+  if (state.route.name === "settings" && scrollToModelOrderSetting()) return;
+  state.pendingSettingsAnchor = "settings-models-order-panel";
+  if (window.location.hash !== "#/settings") {
+    window.location.hash = "#/settings";
+  } else {
+    handleRouteChange({ moveFocus: false });
+  }
+}
+
+function openWorkLevelSetting() {
+  if (state.route.name === "settings" && scrollToWorkLevelSetting()) return;
+  state.pendingSettingsAnchor = "settings-work-level-panel";
+  if (window.location.hash !== "#/settings") {
+    window.location.hash = "#/settings";
+  } else {
+    handleRouteChange({ moveFocus: false });
+  }
+}
+
+// A 409 "above_work_level" answer means the computer's level changed under us: show it and re-read.
+function noteWorkLevelError(err) {
+  if (err && err.code === "above_work_level") loadWorkLevel();
+}
+
+// --- Phone: show a one-time code for the iPhone app, then watch for the phone to connect ---
+
+// Older daemons do not list "phone_pairing" in /api/health; then the Phone panel stays hidden.
+function phonePairingSupported() {
+  return healthHasFeature("phone_pairing");
+}
+
+function phonePairViewProps() {
+  return {
+    available: phonePairingSupported(),
+    starting: state.phonePairStarting,
+    cancelling: state.phonePairCancelling,
+    error: state.phonePairError,
+    data: state.phonePair,
+    status: state.phonePairStatus,
+    deadline: state.phonePairDeadline,
+    connected: state.phonePairConnected,
+    expired: state.phonePairExpired,
+    onStart: () => handleShowPhoneCode(),
+    onCancel: () => handleCancelPhoneCode(),
+  };
+}
+
+function phoneClaimKey(status) {
+  const claim = status && status.last_claim;
+  if (!claim || typeof claim !== "object") return "";
+  return String(claim.at || "") + "|" + String(claim.device_name || "");
+}
+
+function phonePairWaiting() {
+  return Boolean(state.phonePair && state.phonePair.code);
+}
+
+function rerenderForPhonePair() {
+  if (!state.needsSignIn && state.route.name === "settings") renderCurrentRoute();
+}
+
+function stopPhonePairTimers() {
+  if (state.phonePairPollTimer) window.clearInterval(state.phonePairPollTimer);
+  if (state.phonePairTickTimer) window.clearInterval(state.phonePairTickTimer);
+  state.phonePairPollTimer = 0;
+  state.phonePairTickTimer = 0;
+}
+
+// Polls only while a code is waiting and Settings is open; leaving Settings stops it.
+function ensurePhonePairTimers() {
+  if (!phonePairWaiting() || state.route.name !== "settings" || state.needsSignIn) {
+    stopPhonePairTimers();
+    return;
+  }
+  if (!state.phonePairPollTimer) state.phonePairPollTimer = window.setInterval(pollPhonePair, 2000);
+  if (!state.phonePairTickTimer) state.phonePairTickTimer = window.setInterval(tickPhoneCountdown, 1000);
+}
+
+function phoneCodeRanOut() {
+  state.phonePair = null;
+  state.phonePairExpired = true;
+  stopPhonePairTimers();
+  announce("The code expired.");
+  rerenderForPhonePair();
+}
+
+function tickPhoneCountdown() {
+  if (!phonePairWaiting() || state.route.name !== "settings") {
+    stopPhonePairTimers();
+    return;
+  }
+  const text = phoneCountdownText(state.phonePairDeadline);
+  if (!text) {
+    phoneCodeRanOut();
+    return;
+  }
+  const node = $("settings-phone-countdown");
+  if (node) node.textContent = text;
+}
+
+async function pollPhonePair() {
+  if (!phonePairWaiting() || state.route.name !== "settings" || state.needsSignIn) {
+    stopPhonePairTimers();
+    return;
+  }
+  let status;
+  try {
+    status = await fetchPhonePairStatus();
+  } catch (_err) {
+    return;
+  }
+  if (!phonePairWaiting()) return;
+  state.phonePairStatus = status && typeof status === "object" ? status : null;
+  const key = phoneClaimKey(state.phonePairStatus);
+  if (key && key !== state.phonePairBaseline) {
+    const device = String(state.phonePairStatus.last_claim.device_name || "").trim() || "A phone";
+    state.phonePair = null;
+    state.phonePairConnected = device;
+    stopPhonePairTimers();
+    announce(device + " is connected.");
+    rerenderForPhonePair();
+    return;
+  }
+  if (state.phonePairStatus && state.phonePairStatus.waiting === false) {
+    // Ran out, or was cancelled at the computer.
+    phoneCodeRanOut();
+  }
+}
+
+async function loadPhonePairStatus() {
+  if (state.needsSignIn || !phonePairingSupported()) return;
+  try {
+    const status = await fetchPhonePairStatus();
+    const next = status && typeof status === "object" ? status : null;
+    const changed = phoneClaimKey(next) !== phoneClaimKey(state.phonePairStatus);
+    state.phonePairStatus = next;
+    if (changed && !phonePairWaiting()) rerenderForPhonePair();
+  } catch (_err) {
+    // The panel still offers "Show a code"; a failure there is shown when it happens.
+  }
+}
+
+async function handleShowPhoneCode() {
+  if (state.phonePairStarting || state.needsSignIn) return;
+  state.phonePairStarting = true;
+  state.phonePairError = "";
+  state.phonePairConnected = "";
+  state.phonePairExpired = false;
+  rerenderForPhonePair();
+  try {
+    const data = await startPhonePair();
+    state.phonePair = data && typeof data === "object" ? data : null;
+    if (phonePairWaiting()) {
+      const ttl = Number(state.phonePair.ttl_seconds);
+      const fromServer = Date.parse(String(state.phonePair.expires_at || ""));
+      // Counted on this device's clock from the code's lifetime, so a clock that is off does not matter.
+      state.phonePairDeadline =
+        Date.now() + (ttl > 0 ? ttl * 1000 : Number.isFinite(fromServer) ? fromServer - Date.now() : 600000);
+      try {
+        const status = await fetchPhonePairStatus();
+        state.phonePairStatus = status && typeof status === "object" ? status : state.phonePairStatus;
+      } catch (_err) {
+        // Keep the last known status as the starting point.
+      }
+      state.phonePairBaseline = phoneClaimKey(state.phonePairStatus);
+      announce("Scan the code with the Eva app on your iPhone.");
+    }
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.phonePair = null;
+    state.phonePairError = (err && err.message) || "Could not make a code.";
+  } finally {
+    state.phonePairStarting = false;
+    rerenderForPhonePair();
+    ensurePhonePairTimers();
+  }
+}
+
+async function handleCancelPhoneCode() {
+  if (state.phonePairCancelling || state.needsSignIn) return;
+  state.phonePairCancelling = true;
+  rerenderForPhonePair();
+  try {
+    await cancelPhonePair();
+    state.phonePair = null;
+    state.phonePairError = "";
+    stopPhonePairTimers();
+    announce("The code was cancelled.");
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.phonePairError = (err && err.message) || "Could not cancel the code.";
+  } finally {
+    state.phonePairCancelling = false;
+    rerenderForPhonePair();
+    ensurePhonePairTimers();
+  }
+}
+
+async function checkHealthVersion() {
+  try {
+    const health = await fetchHealth();
+    if (!health || typeof health !== "object") return;
+    state.health = health;
+    updateWorkLevelBanner();
+    if (
+      workLevelSupported() &&
+      !state.needsSignIn &&
+      !state.workLevel &&
+      !state.workLevelLoading &&
+      !state.workLevelError
+    ) {
+      loadWorkLevel();
+    }
+    const version = typeof health.version === "string" ? health.version.trim() : "";
+    if (!version) return;
+    if (!state.loadedVersion) {
+      state.loadedVersion = version;
+    } else if (version !== state.loadedVersion && !state.newerVersionAvailable) {
+      state.newerVersionAvailable = true;
+      updateVersionBanner();
+    }
+  } catch (_err) {
+    // Ignore quiet background version check failures.
+  }
+}
+
+function wireDialogBackdropClose(dialog) {
+  if (!dialog) return;
+  dialog.addEventListener("click", (event) => {
+    if (event.target === dialog && dialog.open) {
+      dialog.close();
+    }
+  });
+  dialog.addEventListener("close", () => {
+    if (skipNextFocusReturn.has(dialog)) {
+      skipNextFocusReturn.delete(dialog);
+      return;
+    }
+    const opener = dialogReturnFocus.get(dialog);
+    if (opener && opener.isConnected && typeof opener.focus === "function") {
+      opener.focus();
+    }
+  });
+}
+
+function updateKeyboardOffset() {
+  const vv = window.visualViewport;
+  if (!vv) return;
+  const offset = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
+  document.documentElement.style.setProperty("--kb-offset", offset + "px");
+  document.body.classList.toggle("keyboard-open", offset > 120);
+}
+
+function renderBringChatDialogBody() {
+  const body = $("bring-chat-body");
+  if (!body) return;
+  renderBringChatPanel(body, {
+    folder: state.bringChatFolder,
+    loading: state.bringChatLoading,
+    error: state.bringChatError,
+    report: state.bringChatReport,
+    carryingId: state.bringChatCarryingId,
+    carriedById: state.bringChatCarried,
+    carryErrors: state.bringChatCarryErrors,
+    carryUnsupported: state.bringChatCarryUnsupported,
+    onFolderChange: (val) => {
+      state.bringChatFolder = val;
+    },
+    onSubmit: (folder) => searchBringChatSessions(folder),
+    onCarry: (session) => handleCarrySession(session),
+  });
+}
+
+function openBringChatDialog(opener = null) {
+  const sheet = $("chat-threads-sheet");
+  const wasFromSheet = Boolean(sheet && sheet.open);
+  const returnTarget = wasFromSheet
+    ? dialogReturnFocus.get(sheet) || $("chat-threads-btn")
+    : opener || document.activeElement;
+  closeChatThreadsSheet({ restoreFocus: false });
+  const dlg = $("bring-chat-dialog");
+  if (!dlg) return;
+  renderBringChatDialogBody();
+  openDialogWithReturn(dlg, returnTarget);
+  const input = $("bring-chat-folder");
+  if (input) input.focus();
+}
+
+async function searchBringChatSessions(rawFolder) {
+  const folder = String(rawFolder || "").trim();
+  state.bringChatFolder = folder;
+  state.bringChatLoading = true;
+  state.bringChatError = "";
+  state.bringChatReport = null;
+  state.bringChatCarryingId = "";
+  state.bringChatCarried = {};
+  state.bringChatCarryErrors = {};
+  renderBringChatDialogBody();
+
+  try {
+    const report = await fetchLocalSessions(folder, 20);
+    state.bringChatReport = report;
+    state.bringChatError = "";
+  } catch (err) {
+    if (err && err.unauthorized) {
+      closeBringChatDialog();
+      return;
+    }
+    state.bringChatError = err && err.message ? err.message : "Could not check that folder.";
+  } finally {
+    state.bringChatLoading = false;
+    renderBringChatDialogBody();
+  }
+}
+
+async function handleCarrySession(session) {
+  if (!session || !session.id || state.bringChatCarryingId || state.needsSignIn) return;
+  const folder =
+    (state.bringChatReport && state.bringChatReport.folder) || state.bringChatFolder;
+  state.bringChatCarryingId = session.id;
+  state.bringChatCarryErrors = { ...state.bringChatCarryErrors, [session.id]: "" };
+  renderBringChatDialogBody();
+
+  try {
+    const carried = await carryLocalSession(folder, session.id);
+    state.bringChatCarried = {
+      ...state.bringChatCarried,
+      [session.id]: carried || { id: session.id },
+    };
+  } catch (err) {
+    if (err && err.unauthorized) {
+      closeBringChatDialog();
+      return;
+    }
+    if (err && err.status === 404) {
+      state.bringChatCarryUnsupported = true;
+    } else {
+      state.bringChatCarryErrors = {
+        ...state.bringChatCarryErrors,
+        [session.id]: err && err.message ? err.message : "Could not bring this chat along.",
+      };
+    }
+  } finally {
+    state.bringChatCarryingId = "";
+    renderBringChatDialogBody();
+  }
+}
+
+// --- Projects in Chat ---
+
+// Only an Eva that says it has projects is asked for them. An older one keeps the plain list
+// of chats, with no failed request. Before the health answer is in, the question is asked and
+// a 404 means the same thing.
+function fetchProjectsSettled() {
+  if (state.health && !healthHasFeature("projects")) {
+    return Promise.resolve({ ok: false, err: { status: 404 } });
+  }
+  return fetchProjects().then(
+    (value) => ({ ok: true, value }),
+    (err) => ({ ok: false, err }),
+  );
+}
+
+function applyProjectsResult(settled) {
+  if (!settled) return;
+  if (settled.ok) {
+    const value = settled.value || {};
+    state.projects = Array.isArray(value.projects) ? value.projects : [];
+    state.projectSuggestions = Array.isArray(value.suggestions) ? value.suggestions : [];
+  } else if (settled.err && settled.err.status === 404) {
+    // An older daemon without projects: keep the plain list of chats.
+    state.projects = null;
+    state.projectSuggestions = [];
+  }
+}
+
+function projectPanelProps(idPrefix, fromSheet) {
+  return {
+    projects: state.projects,
+    threadsHasMore: state.chatThreadsHasMore,
+    historyFilter: state.historyFilter,
+    idPrefix,
+    onHistoryFilter: (value) => {
+      state.historyFilter = value;
+    },
+    onAddProject: (openerId) => openAddProject(openerId, fromSheet),
+    onNewChatIn: (projectId) => {
+      if (fromSheet) closeChatThreadsSheet({ restoreFocus: false });
+      startNewChat(projectId);
+    },
+    onProjectActions: (project, openerId) => openProjectOptions(project, openerId, fromSheet),
+    onFocusProject: (projectId) => {
+      state.projectFocusId = projectId || "";
+    },
+  };
+}
+
+// After a change the view is drawn again: put focus back on the same control, or on a nearby one.
+function restoreFocusAfterRender(focusId) {
+  const visible = (node) => node && node.getClientRects().length > 0;
+  const target = focusId ? document.getElementById(focusId) : null;
+  if (visible(target)) {
+    target.focus();
+    return;
+  }
+  for (const id of ["side-add-project", "chat-threads-btn"]) {
+    const node = document.getElementById(id);
+    if (visible(node)) {
+      node.focus();
+      return;
+    }
+  }
+}
+
+async function refreshProjectsAndThreads() {
+  if (state.needsSignIn) return;
+  const focusId = document.activeElement && document.activeElement.id ? document.activeElement.id : "";
+  try {
+    const [projectsSettled, threadsRes] = await Promise.all([
+      fetchProjectsSettled(),
+      fetchThreads(state.chatDotId, { limit: THREADS_LIMIT }),
+    ]);
+    applyProjectsResult(projectsSettled);
+    if (threadsRes && Array.isArray(threadsRes.threads)) {
+      state.chatThreads = threadsRes.threads;
+      state.chatThreadsHasMore = Boolean(threadsRes.has_more);
+    }
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.chatError = err && err.message ? err.message : "Could not load your chats.";
+  }
+  if (state.route.name === "chat") {
+    renderCurrentRoute();
+    restoreFocusAfterRender(focusId);
+  }
+}
+
+function openAddProject(openerId, fromSheet) {
+  if (fromSheet) closeChatThreadsSheet({ restoreFocus: false });
+  openAddProjectDialog({
+    suggestions: state.projectSuggestions,
+    projects: state.projects || [],
+    openerId: fromSheet ? "chat-threads-btn" : openerId,
+    fallbackId: "side-add-project",
+    onAdded: (project) => {
+      if (project && project.id) state.projectFocusId = project.id;
+      refreshProjectsAndThreads();
+    },
+  });
+}
+
+function openProjectOptions(project, openerId, fromSheet) {
+  if (fromSheet) closeChatThreadsSheet({ restoreFocus: false });
+  const chatCount = state.chatThreads.filter((t) => t && t.project_id === project.id).length;
+  openProjectOptionsDialog({
+    project,
+    chatCount,
+    openerId: fromSheet ? "chat-threads-btn" : openerId,
+    fallbackId: "side-add-project",
+    onChanged: () => refreshProjectsAndThreads(),
+  });
+}
+
+function openChatOptions(thread, openerId) {
+  openChatOptionsDialog({
+    dotId: state.chatDotId,
+    thread,
+    projects: state.projects || [],
+    openerId,
+    fallbackId: "chat-threads-btn",
+    onChanged: (saved) => {
+      if (saved && saved.id === state.chatThreadId) state.projectFocusId = saved.project_id || "";
+      refreshProjectsAndThreads();
+    },
+  });
+}
+
+function renderChatThreadsSheetBody() {
+  const body = $("chat-threads-sheet-body");
+  if (!body) return;
+  clear(body);
+  body.append(
+    buildThreadsPanelContent({
+      dots: state.dots,
+      activeDotId: state.chatDotId,
+      threads: state.chatThreads,
+      hasDefaultMessages: state.chatHasDefaultMessages,
+      activeThreadId: state.chatThreadId,
+      newDraft: state.chatNewDraft,
+      creatingThread: state.chatCreatingThread,
+      ...projectPanelProps("sheet", true),
+      onSelectDot: (dotId) => {
+        closeChatThreadsSheet();
+        selectChatDot(dotId);
+      },
+      onSelectThread: (threadId) => {
+        closeChatThreadsSheet();
+        selectChatThread(threadId);
+      },
+      onNewThread: () => {
+        closeChatThreadsSheet();
+        startNewChat();
+      },
+      onOpenBringChat: () => openBringChatDialog(),
+    }),
+  );
+}
+
+function renderCurrentRoute({ moveFocus = false } = {}) {
+  if (state.needsSignIn) return;
+  const host = $("main-content");
+  const viewHost = $("view-host");
+  const prevHostScroll = viewHost ? viewHost.scrollTop : 0;
+  const prevSidebar = host.querySelector(".chat-sidebar");
+  const prevSidebarScroll = prevSidebar ? prevSidebar.scrollTop : 0;
+
+  const { name, params } = state.route;
+  const keptSettingsFocus = name === "settings" ? settingsFocusKey(host) : null;
+
+  syncNavCurrent(name);
+  const threadsBtn = $("chat-threads-btn");
+  if (threadsBtn) threadsBtn.hidden = name !== "chat";
+
+  if (name === "first-steps") {
+    updatePageChrome("First steps", "First steps");
+    renderFirstSteps(host, {
+      loading: state.firstStepsLoading,
+      error: state.firstStepsError,
+      hardware: state.hardware,
+      doctor: state.doctor,
+      servers: state.servers,
+      lanes: state.lanesData,
+      lanesUnavailable: state.lanesUnavailable,
+      packs: state.packsData,
+      liveCheck: state.firstStepsComputerCheck,
+      onCheckComputer: () => handleFirstStepsLiveCheck(),
+      onCheckModel: () => handleFirstStepsLiveCheck(),
+      onSkip: () => skipFirstSteps(),
+      onAskFirstQuestion: (question) => askFirstQuestion(question),
+      onRetry: () => loadFirstSteps({ fresh: true }),
+      workLevel: workLevelViewProps(),
+      onOpenWorkLevel: () => openWorkLevelSetting(),
+    });
+  } else if (name === "chat") {
+    updatePageChrome("Chat", "Chat");
+    const showFirstRunWelcome =
+      state.chatLoaded &&
+      !state.welcomeDismissed &&
+      state.chatThreads.length === 0 &&
+      !state.chatHasDefaultMessages &&
+      state.chatMessages.length === 0 &&
+      !state.chatStreaming;
+    renderChat(host, {
+      loading: state.chatLoading && !state.chatLoaded,
+      error: state.chatError,
+      dots: state.dots,
+      activeDotId: state.chatDotId,
+      threads: state.chatThreads,
+      hasDefaultMessages: state.chatHasDefaultMessages,
+      activeThreadId: state.chatThreadId,
+      newDraft: state.chatNewDraft,
+      creatingThread: state.chatCreatingThread,
+      messages: state.chatMessages,
+      approvals: state.approvals,
+      activeTurnApprovalId: state.activeTurnApprovalId,
+      runsData: state.runsData,
+      lanesData: state.lanesData,
+      lanesUnavailable: state.lanesUnavailable,
+      showFirstRunWelcome,
+      recommendation: state.recommendation,
+      machinesData: state.machinesData,
+      packsData: state.packsData,
+      serversData: state.servers,
+      onDismissWelcome: () => dismissWelcome(),
+      streaming: state.chatStreaming,
+      draft: state.chatDraft,
+      decidingApprovalId: state.decidingApprovalId,
+      confirmingApproval: state.confirmingApproval,
+      approvalErrors: state.approvalErrors,
+      onSelectDot: (dotId) => selectChatDot(dotId),
+      onSelectThread: (threadId) => selectChatThread(threadId),
+      onNewThread: () => startNewChat(),
+      onOpenBringChat: () => openBringChatDialog(),
+      onDraftChange: (val) => {
+        state.chatDraft = val;
+      },
+      onSend: (text) => sendChatMessage(text),
+      onStop: () => stopChatStream(),
+      onContinue: () => sendChatMessage("Please continue from where you left off."),
+      onOpenApprovals: () => scrollToApprovals(),
+      onRequestConfirmApproval: (id, decision) => {
+        state.confirmingApproval = { id, decision };
+        renderCurrentRoute();
+      },
+      onCancelConfirmApproval: () => {
+        state.confirmingApproval = null;
+        renderCurrentRoute();
+      },
+      onConfirmDecideApproval: (id, decision, note) => handleDecideApproval(id, decision, note),
+      onRetry: () => loadChatData({ force: true }),
+      ...projectPanelProps("side", false),
+      newChatProjectId: state.chatNewProjectId,
+      onPickNewChatProject: (id) => {
+        state.chatNewProjectId = id || "";
+        renderCurrentRoute();
+        const picker = $("chat-new-project");
+        if (picker) picker.focus();
+      },
+      onChatActions: (thread, openerId) => openChatOptions(thread, openerId),
+    });
+    const sheet = $("chat-threads-sheet");
+    if (sheet && sheet.open) renderChatThreadsSheetBody();
+  } else if (name === "runs") {
+    updatePageChrome("Runs", "Runs");
+    renderRunsList(host, {
+      loading: state.runsLoading,
+      error: state.runsError,
+      data: state.runsData,
+      filter: state.runsFilter,
+      machine: state.runsMachine,
+      onFilter: (nextFilter) => {
+        state.runsFilter = nextFilter;
+        renderCurrentRoute();
+      },
+      onMachineChange: (nextMachine) => {
+        state.runsMachine = nextMachine;
+        loadRuns();
+      },
+      onRetry: () => loadRuns({ force: true }),
+    });
+  } else if (name === "run-detail") {
+    const title = state.detailRun && state.detailRun.title ? shortRunTitle(state.detailRun.title) : "Run";
+    const runId = params.id || "";
+    updatePageChrome(title, "Runs");
+    renderRunDetail(host, {
+      loading: state.detailLoading,
+      error: state.detailError,
+      run: state.detailId === runId ? state.detailRun : null,
+      taskExpanded: Boolean(state.expandedRunTasks[runId]),
+      onToggleTask: () => {
+        state.expandedRunTasks[runId] = !state.expandedRunTasks[runId];
+        renderCurrentRoute();
+      },
+      onRetry: () => loadRunDetail(runId, { force: true }),
+    });
+  } else if (name === "routines") {
+    updatePageChrome("Routines", "Routines");
+    renderRoutines(host, {
+      loading: state.routinesLoading,
+      error: state.routinesError,
+      unavailable: state.routinesUnavailable,
+      data: state.routinesData,
+      dots: state.dots,
+      pluginsData: state.pluginsData,
+      composerOpen: state.routinesComposerOpen,
+      promptText: state.routinesPromptText,
+      draftLoading: state.routinesDraftLoading,
+      draftError: state.routinesDraftError,
+      editor: state.routinesEditor,
+      saving: state.routinesSaving,
+      saveError: state.routinesSaveError,
+      saveErrorField: state.routinesSaveErrorField,
+      expandedIds: state.expandedRoutineIds,
+      runsById: state.routineRunsById,
+      togglingIds: state.routineTogglingIds,
+      startingIds: state.routineStartingIds,
+      stoppingIds: state.routineStoppingIds,
+      confirmingDeleteId: state.routineConfirmingDeleteId,
+      deletingId: state.routineDeletingId,
+      actionErrorsById: state.routineActionErrorsById,
+      onOpenComposer: () => {
+        state.routinesComposerOpen = true;
+        state.routinesDraftError = "";
+        state.routinesEditor = null;
+        state.routinesSaveError = "";
+        state.routinesSaveErrorField = "";
+        renderCurrentRoute();
+        const input = $("routine-draft-input");
+        if (input) input.focus();
+      },
+      onCloseComposer: () => {
+        state.routinesComposerOpen = false;
+        state.routinesDraftError = "";
+        renderCurrentRoute();
+      },
+      onPromptInput: (val) => {
+        state.routinesPromptText = val;
+      },
+      onUseExample: (val) => {
+        state.routinesPromptText = val;
+        state.routinesDraftError = "";
+      },
+      onContinueDraft: (text) => handleDraftRoutine(text),
+      onEditorFieldChange: (field, val) => handleRoutineEditorFieldChange(field, val),
+      onEditorScheduleKindChange: (kind) => handleRoutineScheduleKindChange(kind),
+      onEditorTogglePlugin: (accountId, checked) => handleRoutineTogglePlugin(accountId, checked),
+      onSaveEditor: () => handleSaveRoutine(),
+      onCancelEditor: () => {
+        state.routinesEditor = null;
+        state.routinesSaveError = "";
+        state.routinesSaveErrorField = "";
+        renderCurrentRoute();
+      },
+      onToggleExpand: (id, isOpen) => handleToggleRoutineExpand(id, isOpen),
+      onToggleEnabled: (routine, enabled) => handleToggleRoutineEnabled(routine, enabled),
+      onRunNow: (routine) => handleRunRoutineNow(routine),
+      onStop: (routine) => handleStopRoutine(routine),
+      onEdit: (routine) => handleStartEditRoutine(routine),
+      onRequestDelete: (id) => {
+        state.routineConfirmingDeleteId = id;
+        renderCurrentRoute();
+      },
+      onCancelDelete: () => {
+        state.routineConfirmingDeleteId = "";
+        renderCurrentRoute();
+      },
+      onConfirmDelete: (routine) => handleDeleteRoutine(routine),
+      onOpenInChat: (agentId, threadId) => openChatThread(agentId, threadId),
+      onRetry: () => loadRoutines(),
+    });
+  } else if (name === "templates") {
+    updatePageChrome("Templates", "Templates");
+    renderTemplates(host, {
+      uiLevel: state.level,
+      loading: state.templatesLoading,
+      error: state.templatesError,
+      data: state.templatesData,
+      activeTab: state.templatesTab,
+      selectedId: state.templateSelectedId,
+      detailLoading: state.templateDetailLoading,
+      detailError: state.templateDetailError,
+      detail: state.templateDetail,
+      inputValues: state.templateInputValues,
+      rendering: state.templateRendering,
+      renderError: state.templateRenderError,
+      rendered: state.templateRendered,
+      copied: state.templateCopied,
+      onSelectTab: (tab) => {
+        state.templatesTab = tab;
+        renderCurrentRoute();
+      },
+      onSelectTemplate: (id) => openTemplateDetail(id),
+      onCloseDetail: () => {
+        state.templateSelectedId = "";
+        state.templateDetail = null;
+        state.templateDetailError = "";
+        state.templateInputValues = {};
+        state.templateRenderError = "";
+        state.templateRendered = null;
+        state.templateCopied = false;
+        renderCurrentRoute();
+      },
+      onRetry: () => loadTemplates(),
+      onRetryDetail: (id) => openTemplateDetail(id),
+      onInputChange: (field, value) => {
+        state.templateInputValues = { ...state.templateInputValues, [field]: value };
+      },
+      onSubmitRender: (id) => handleRenderTemplate(id),
+      onSendToChat: (text) => handleSendTemplateToChat(text),
+      onCopyPrompt: (text) => handleCopyTemplatePrompt(text),
+      onOpenInFactories: () => handleOpenTemplateInFactories(),
+      onOpenShowMore: (opener) => openShowMoreDialog(opener),
+    });
+  } else if (name === "sessions") {
+    updatePageChrome("Sessions", "Sessions");
+    renderSessions(host, {
+      loading: state.sessionsLoading,
+      error: state.sessionsError,
+      data: state.sessionsData,
+      folderQuery: state.sessionsFolder,
+      selectedId: state.sessionsSelectedId,
+      detailLoading: state.sessionsDetailLoading,
+      detailError: state.sessionsDetailError,
+      detailData: state.sessionsDetailData,
+      endingId: state.sessionsEndingId,
+      resumingId: state.sessionsResumingId,
+      actionError: state.sessionsActionError,
+      actionNotice: state.sessionsActionNotice,
+      resumeResultById: state.sessionsResumeById,
+      onFolderChange: (val) => {
+        state.sessionsFolder = val;
+      },
+      onFolderSubmit: (val) => {
+        state.sessionsFolder = String(val || "").trim();
+        state.sessionsSelectedId = "";
+        state.sessionsDetailData = null;
+        state.sessionsDetailError = "";
+        state.sessionsActionError = "";
+        state.sessionsActionNotice = "";
+        loadSessions({ folder: state.sessionsFolder });
+      },
+      onRefresh: () => loadSessions({ folder: state.sessionsFolder }),
+      onSelectSession: (id) => selectSession(id),
+      onEndSession: (id, folder) => handleEndSession(id, folder),
+      onResumeSession: (id, folder) => handleResumeSession(id, folder),
+      onRetry: () => loadSessions({ folder: state.sessionsFolder }),
+    });
+  } else if (name === "factories") {
+    updatePageChrome("Factories", "Factories");
+    renderFactories(host, {
+      uiLevel: state.level,
+      workLevel: workLevelSupported() ? state.workLevel : null,
+      loading: state.factoriesLoading,
+      error: state.factoriesError,
+      data: state.factoriesData,
+      machine: state.factoriesMachine,
+      importDrawer: state.factoriesImport,
+      actionErrorsByName: state.factoriesActionErrorsByName,
+      wizard: state.factoriesWizard,
+      graphName: state.factoryGraphName,
+      graphLoading: state.factoryGraphLoading,
+      graphError: state.factoryGraphError,
+      graphData: state.factoryGraphData,
+      graphZoom: state.factoryGraphZoom,
+      selectedNodeId: state.factorySelectedNodeId,
+      runPanelName: state.factoryRunPanelName,
+      runState: state.factoryRunState,
+      levelPanelName: state.factoryLevelPanelName,
+      levelState: state.factoryLevelState,
+      confirmDeleteName: state.factoryConfirmDeleteName,
+      deletingName: state.factoryDeletingName,
+      onRetry: () => loadFactories(),
+      onMachineChange: (nextMachine) => {
+        state.factoriesMachine = nextMachine;
+        loadFactories();
+      },
+      onToggleImport: () => {
+        state.factoriesImport.open = !state.factoriesImport.open;
+        state.factoriesImport.error = "";
+        renderCurrentRoute();
+      },
+      onImportField: (field, value) => {
+        state.factoriesImport[field] = value;
+        state.factoriesImport.error = "";
+      },
+      onSubmitImport: () => submitFactoryImport(),
+      onToggleWizard: () => {
+        state.factoriesWizard.open = !state.factoriesWizard.open;
+        if (state.factoriesWizard.open && state.factoriesWizard.step === 3) {
+          resetFactoryWizard(true);
+        }
+        renderCurrentRoute();
+      },
+      onOpenWizard: () => {
+        resetFactoryWizard(true);
+        renderCurrentRoute();
+      },
+      onCloseWizard: () => {
+        state.factoriesWizard.open = false;
+        renderCurrentRoute();
+      },
+      onWizardField: (field, value) => {
+        state.factoriesWizard[field] = value;
+        if (field === "trustConfirmed" || field === "level") {
+          renderCurrentRoute();
+        }
+      },
+      onWizardBack: () => {
+        state.factoriesWizard.step = 1;
+        state.factoriesWizard.confirmError = "";
+        state.factoriesWizard.confirmErrorCode = "";
+        state.factoriesWizard.confirmFailedCommand = "";
+        state.factoriesWizard.confirmOutputTail = "";
+        renderCurrentRoute();
+      },
+      onLook: (folder) => handleFactoryLook(folder),
+      onPrepare: () => handleFactoryPrepare(),
+      onConfirm: () => handleFactoryConfirm(),
+      onOpenGraph: (factoryName) => openFactoryGraph(factoryName),
+      onCloseGraph: () => {
+        state.factoryGraphName = "";
+        state.factoryGraphData = null;
+        state.factoryGraphError = "";
+        state.factorySelectedNodeId = "";
+        renderCurrentRoute();
+      },
+      onZoomChange: (delta) => {
+        const next = Math.max(0.6, Math.min(2.0, +(state.factoryGraphZoom + delta).toFixed(2)));
+        state.factoryGraphZoom = next;
+        renderCurrentRoute();
+      },
+      onZoomReset: () => {
+        state.factoryGraphZoom = 1;
+        renderCurrentRoute();
+      },
+      onSelectNode: (nodeId) => {
+        state.factorySelectedNodeId = nodeId;
+        renderCurrentRoute();
+      },
+      onToggleRunPanel: (factoryName) => {
+        if (state.factoryRunPanelName === factoryName) {
+          state.factoryRunPanelName = "";
+        } else {
+          state.factoryRunPanelName = factoryName;
+          state.factoryRunState = { task: "", dryRun: true, loading: false, error: "", result: null };
+        }
+        renderCurrentRoute();
+      },
+      onRunField: (field, value) => {
+        state.factoryRunState[field] = value;
+        if (field === "dryRun") renderCurrentRoute();
+      },
+      onSubmitRun: (factoryName) => handleFactoryRun(factoryName),
+      onToggleLevelPanel: (factory) => {
+        if (state.factoryLevelPanelName === factory.name) {
+          state.factoryLevelPanelName = "";
+        } else {
+          const lim = factory.limits || {};
+          state.factoryLevelPanelName = factory.name;
+          state.factoryLevelState = {
+            choice: factory.level || "guarded",
+            minutesPerRun: lim.minutes_per_run || 20,
+            runsAtOnce: lim.runs_at_once || 1,
+            runsPerDay: lim.runs_per_day || 5,
+            confirmDialogOpen: false,
+            confirmName: "",
+            saving: false,
+            error: "",
+            errorCommand: "",
+          };
+        }
+        renderCurrentRoute();
+      },
+      onCloseLevelPanel: () => {
+        state.factoryLevelPanelName = "";
+        renderCurrentRoute();
+      },
+      onSelectLevelOption: (opt) => {
+        state.factoryLevelState.choice = opt;
+        state.factoryLevelState.confirmDialogOpen = false;
+        state.factoryLevelState.confirmName = "";
+        state.factoryLevelState.error = "";
+        state.factoryLevelState.errorCommand = "";
+        renderCurrentRoute();
+      },
+      onLevelField: (field, value) => {
+        state.factoryLevelState[field] = value;
+        if (field === "confirmName") {
+          const btn = $("factory-autonomous-submit-btn");
+          if (btn) {
+            btn.disabled =
+              String(value || "").trim() !== state.factoryLevelPanelName ||
+              Boolean(state.factoryLevelState.saving);
+          }
+        }
+      },
+      onOpenAutonomousConfirm: () => {
+        state.factoryLevelState.confirmDialogOpen = true;
+        state.factoryLevelState.confirmName = "";
+        state.factoryLevelState.error = "";
+        renderCurrentRoute();
+      },
+      onSubmitLevel: (factory) => handleFactoryLevelSubmit(factory),
+      onAskDelete: (factoryName) => {
+        state.factoryConfirmDeleteName = factoryName;
+        renderCurrentRoute();
+      },
+      onCancelDelete: () => {
+        state.factoryConfirmDeleteName = "";
+        renderCurrentRoute();
+      },
+      onDeleteFactory: (factoryName) => handleFactoryDelete(factoryName),
+      makersLoading: state.makersLoading,
+      makersError: state.makersError,
+      makersUnavailable: state.makersUnavailable,
+      makersData: state.makersData,
+      makerSkillForm: state.makerSkillForm,
+      makerMcpForm: state.makerMcpForm,
+      onRetryMakers: () => loadMakers(),
+      onMakerSkillField: (field, value) => {
+        state.makerSkillForm[field] = value;
+        if (state.makerSkillForm.error) {
+          state.makerSkillForm.error = "";
+          renderCurrentRoute();
+        }
+      },
+      onSubmitMakerSkill: () => handleMakerSkillSubmit(),
+      onMakerMcpField: (field, value) => {
+        state.makerMcpForm[field] = value;
+        if (field === "commandApproved" || state.makerMcpForm.error) {
+          state.makerMcpForm.error = "";
+          renderCurrentRoute();
+        }
+      },
+      onSubmitMakerMcp: () => handleMakerMcpSubmit(),
+    });
+  } else if (name === "computer") {
+    updatePageChrome("This computer", "This computer");
+    renderComputer(host, {
+      loading: state.computerLoading,
+      refreshing: state.computerRefreshing,
+      error: state.computerError,
+      hardware: state.hardware,
+      doctor: state.doctor,
+      servers: state.servers,
+      onCheckAgain: () => loadComputer({ fresh: true }),
+    });
+  } else if (name === "models") {
+    updatePageChrome("Models", "Models");
+    renderModels(host, {
+      loading: state.modelsLoading,
+      error: state.modelsError,
+      hardware: state.hardware,
+      recommendation: state.recommendation,
+      models: state.models,
+      lanesData: state.lanesData,
+      lanesUnavailable: state.lanesUnavailable,
+      canChangeOrder: modelOrderSupported(),
+      onOpenModelOrder: () => openModelOrderSetting(),
+      onRetry: () => loadModels({ fresh: true }),
+    });
+  } else if (name === "packs") {
+    updatePageChrome("Packs", "Packs");
+    renderPacks(host, {
+      loading: state.packsLoading,
+      error: state.packsError,
+      packsData: state.packsData,
+      expandedPackIds: state.expandedPackIds,
+      plansById: state.packPlansById,
+      planLoadingById: state.packPlanLoadingById,
+      planErrorsById: state.packPlanErrorsById,
+      withoutLocalModelById: state.packWithoutLocalModelById,
+      activeJob: state.packActiveJob,
+      stoppingJob: state.packStoppingJob,
+      jobError: state.packJobError,
+      startingPackId: state.packStartingId,
+      confirmingRemoveId: state.packConfirmingRemoveId,
+      removingPackId: state.packRemovingId,
+      actionErrorsById: state.packActionErrorsById,
+      removeResultsById: state.packRemoveResultsById,
+      onTogglePack: (packId, isOpen) => handleTogglePack(packId, isOpen),
+      onToggleWithoutLocalModel: (packId, withoutLocal) =>
+        handleTogglePackWithoutLocalModel(packId, withoutLocal),
+      onStartSetup: (packId, opts) => handleStartPackSetup(packId, opts),
+      onStopJob: (jobId) => handleStopPackJob(jobId),
+      onDismissJob: () => handleDismissPackJob(),
+      onRequestRemove: (packId) => {
+        state.packConfirmingRemoveId = packId;
+        state.packActionErrorsById = { ...state.packActionErrorsById, [packId]: "" };
+        renderCurrentRoute();
+      },
+      onCancelRemove: () => {
+        state.packConfirmingRemoveId = "";
+        renderCurrentRoute();
+      },
+      onConfirmRemove: (packId) => handleRemovePack(packId),
+      onDismissRemoveResult: (packId) => {
+        const next = { ...state.packRemoveResultsById };
+        delete next[packId];
+        state.packRemoveResultsById = next;
+        renderCurrentRoute();
+      },
+      onRetryPlan: (packId) => loadPackPlan(packId),
+      onRetry: () => loadPacks(),
+    });
+  } else if (name === "machines") {
+    updatePageChrome("Machines", "Machines");
+    renderMachines(host, {
+      loading: state.machinesLoading,
+      error: state.machinesError,
+      data: state.machinesData,
+      checkingNames: state.checkingMachines,
+      checkErrors: state.machineCheckErrors,
+      onCheckMachine: (machineName) => handleCheckMachine(machineName),
+      onRetry: () => loadMachines({ fresh: true }),
+    });
+  } else if (name === "plugins") {
+    updatePageChrome("Plugins", "Plugins");
+    renderPlugins(host, {
+      loading: state.pluginsLoading,
+      kitsLoading: state.kitsLoading,
+      error: state.pluginsError,
+      pluginsData: state.pluginsData,
+      kitsData: state.kitsData,
+      activeTab: state.pluginsTab,
+      searchQuery: state.pluginsSearch,
+      expandedPluginIds: state.expandedPluginIds,
+      expandedKitIds: state.expandedKitIds,
+      pluginToolsByAccount: state.pluginToolsByAccount,
+      pluginToolDrafts: state.pluginToolDrafts,
+      pluginToolsSaving: state.pluginToolsSaving,
+      pluginToolsSaved: state.pluginToolsSaved,
+      pluginToolsSaveErrors: state.pluginToolsSaveErrors,
+      onTogglePlugin: (id, isOpen, accountId) => {
+        const wasOpen = state.expandedPluginIds.has(id);
+        if (wasOpen === isOpen) return;
+        if (isOpen) {
+          state.expandedPluginIds.add(id);
+          if (accountId) {
+            renderCurrentRoute();
+            if (!state.pluginToolsByAccount[accountId]) {
+              loadPluginTools(accountId);
+            }
+          }
+        } else {
+          state.expandedPluginIds.delete(id);
+        }
+      },
+      onTogglePluginTool: (accountId, toolName, allowed) =>
+        handleTogglePluginTool(accountId, toolName, allowed),
+      onAllowReadOnlyPluginTools: (accountId) => handleAllowReadOnlyPluginTools(accountId),
+      onSavePluginTools: (accountId) => handleSavePluginTools(accountId),
+      onToggleKit: (id, isOpen) => {
+        if (isOpen) state.expandedKitIds.add(id);
+        else state.expandedKitIds.delete(id);
+      },
+      onTabChange: (tab) => {
+        state.pluginsTab = tab;
+        renderCurrentRoute();
+        if (tab === "kits" && !state.kitsData && !state.kitsLoading) {
+          loadKits({ fresh: false });
+        }
+      },
+      onSearchChange: (val) => {
+        state.pluginsSearch = val;
+        renderCurrentRoute();
+      },
+      onRetry: () => {
+        if (state.pluginsTab === "kits") loadKits({ fresh: true });
+        else loadPlugins({ fresh: true });
+      },
+      mcpLoading: state.mcpLoading,
+      mcpUnavailable: state.mcpUnavailable,
+      mcpError: state.mcpError,
+      mcpServers: state.mcpServers || [],
+      mcpForm: state.mcpForm,
+      mcpAdding: state.mcpAdding,
+      mcpFormError: state.mcpFormError,
+      mcpNotice: state.mcpNotice,
+      mcpTogglingId: state.mcpTogglingId,
+      mcpDeletingId: state.mcpDeletingId,
+      mcpConfirmValidateId: state.mcpConfirmValidateId,
+      mcpValidatingId: state.mcpValidatingId,
+      mcpValidationById: state.mcpValidationById,
+      mcpValidationErrorById: state.mcpValidationErrorById,
+      mcpActionErrorById: state.mcpActionErrorById,
+      onMcpFormChange: (field, val) => {
+        state.mcpForm = { ...state.mcpForm, [field]: val };
+      },
+      onMcpKindChange: (kind) => {
+        state.mcpForm = { ...state.mcpForm, kind: kind === "http" ? "http" : "stdio" };
+        state.mcpFormError = "";
+        renderCurrentRoute();
+      },
+      onMcpAddSubmit: () => handleAddCustomMcpServer(),
+      onMcpToggleEnabled: (id, enabled) => handleToggleCustomMcpServer(id, enabled),
+      onMcpRequestValidate: (id) => {
+        state.mcpConfirmValidateId = id;
+        state.mcpValidationErrorById = { ...state.mcpValidationErrorById, [id]: "" };
+        renderCurrentRoute();
+      },
+      onMcpCancelValidate: () => {
+        state.mcpConfirmValidateId = "";
+        renderCurrentRoute();
+      },
+      onMcpConfirmValidate: (id) => handleValidateCustomMcpServer(id),
+      onMcpDelete: (id) => handleDeleteCustomMcpServer(id),
+    });
+  } else if (name === "settings") {
+    updatePageChrome("Settings", "Settings");
+    renderSettings(host, {
+      level: state.level,
+      themeChoice: document.documentElement.dataset.themeChoice || "system",
+      authEnforced: state.authEnforced,
+      signedIn: hasToken(),
+      health: state.health,
+      routeLoading: state.routeLoading,
+      routeSaving: state.routeSaving,
+      routeError: state.routeError,
+      routeSavedMessage: state.routeSavedMessage,
+      route: state.workbenchRoute,
+      routePickSaving: state.routePickSaving,
+      onChangeFirstPick: (id) => saveFirstPick(id),
+      modelOrder: modelOrderViewProps(),
+      lanesLoading: state.lanesLoading,
+      lanesError: state.lanesError,
+      lanesData: state.lanesData,
+      lanesUnavailable: state.lanesUnavailable,
+      expandedLaneIds: state.expandedLaneIds,
+      updateStatusLoading: state.updateStatusLoading,
+      updateStatusData: state.updateStatusData,
+      updateStatusUnavailable: state.updateStatusUnavailable,
+      onToggleLane: (id, isOpen) => {
+        if (isOpen) state.expandedLaneIds.add(id);
+        else state.expandedLaneIds.delete(id);
+      },
+      onLevelChange: (nextLevel) => setLevel(nextLevel, { persist: true }),
+      onThemeChange: (choice) => applyTheme(choice),
+      onSignOut: () => performSignOut(),
+      onChangePolicy: (policy) => saveWorkbenchRoute(policy),
+      onRetryRoute: () => loadSettings({ force: true }),
+      workLevel: {
+        ...workLevelViewProps(),
+        onAskLower: (id) => {
+          state.workLevelConfirmId = id;
+          state.workLevelNotice = "";
+          state.workLevelActionError = "";
+          state.workLevelActionCommand = "";
+          renderCurrentRoute();
+        },
+        onCancelLower: () => {
+          state.workLevelConfirmId = "";
+          renderCurrentRoute();
+        },
+        onConfirmLower: (id) => handleSetWorkLevel(id),
+        onRetry: () => loadWorkLevel(),
+      },
+      phonePair: phonePairViewProps(),
+    });
+    ensurePhonePairTimers();
+    // Jump to the Safety level panel once the page has settled, so later renders keep the position.
+    const settingsSettled =
+      !state.routeLoading && !state.lanesLoading && !state.workLevelLoading && !state.modelOrderLoading;
+    if (state.pendingSettingsAnchor === "settings-work-level-panel" && settingsSettled) {
+      state.pendingSettingsAnchor = "";
+      window.requestAnimationFrame(() => scrollToWorkLevelSetting({ smooth: false }));
+    } else if (state.pendingSettingsAnchor === "settings-models-order-panel" && settingsSettled) {
+      state.pendingSettingsAnchor = "";
+      window.requestAnimationFrame(() => scrollToModelOrderSetting());
+    }
+  }
+
+  applyLevelVisibility(host, state.level);
+  if (name === "settings") restoreSettingsFocus(host, keptSettingsFocus);
+  else state.settingsFocus = null;
+  const minLevel = routeMinLevel(name);
+  if (!isLevelVisible(minLevel, state.level)) {
+    host.prepend(buildHiddenViewBanner(minLevel));
+  }
+
+  if (moveFocus) {
+    focusHeading(host);
+    if (viewHost) viewHost.scrollTop = 0;
+  } else {
+    if (viewHost) viewHost.scrollTop = prevHostScroll;
+    const nextSidebar = host.querySelector(".chat-sidebar");
+    if (nextSidebar) nextSidebar.scrollTop = prevSidebarScroll;
+  }
+}
+
+async function loadRuns({ silent = false } = {}) {
+  if (state.needsSignIn) return;
+  if (!silent) {
+    state.runsLoading = true;
+    state.runsError = "";
+    if (state.route.name === "runs") renderCurrentRoute();
+  }
+  try {
+    const data = await fetchRuns("all", 100, state.runsMachine);
+    state.runsData = data;
+    state.runsError = "";
+    updateAttentionBadge();
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.runsError = err && err.message ? err.message : "Could not load runs.";
+  } finally {
+    state.runsLoading = false;
+    if (!state.needsSignIn) {
+      if (state.route.name === "runs") {
+        renderCurrentRoute();
+      } else if (state.route.name === "chat") {
+        patchChatAttentionStrip(state.runsData);
+      }
+    }
+  }
+}
+
+async function loadRunDetail(id, { silent = false } = {}) {
+  if (state.needsSignIn || !id) return;
+  if (!silent) {
+    state.detailLoading = true;
+    state.detailError = "";
+    if (state.detailId !== id) {
+      state.detailRun = null;
+      state.detailId = id;
+    }
+    renderCurrentRoute();
+  }
+  try {
+    const body = await fetchRunDetail(id);
+    state.detailId = id;
+    state.detailRun = body && body.run ? body.run : null;
+    state.detailError = "";
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.detailError = err && err.message ? err.message : "Could not load that run.";
+  } finally {
+    state.detailLoading = false;
+    if (!state.needsSignIn && state.route.name === "run-detail" && state.route.params.id === id) {
+      renderCurrentRoute();
+    }
+  }
+}
+
+function reconcileApprovalCard(card) {
+  if (!card || !card.id) return card;
+  const latest = state.approvals.find((a) => a && a.id === card.id);
+  if (!latest) return card;
+  if (latest.status !== "pending" || card.status === "pending") {
+    return latest;
+  }
+  return card;
+}
+
+function parseApprovalPayloadSafe(card) {
+  if (!card || !card.action_payload_json) return null;
+  if (typeof card.action_payload_json === "object") return card.action_payload_json;
+  try {
+    const parsed = JSON.parse(String(card.action_payload_json));
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch (_err) {
+    return null;
+  }
+}
+
+function mergeApprovals(incoming) {
+  const prevShown = new Set(state.approvals.filter((a) => a._shownInChat).map((a) => a.id));
+  const list = Array.isArray(incoming) ? incoming : [];
+  state.approvals = list.map((card) => ({
+    ...card,
+    _shownInChat: card.status === "pending" || prevShown.has(card.id),
+  }));
+  if (state.chatStreaming && state.chatStreaming.approval) {
+    state.chatStreaming.approval = reconcileApprovalCard(state.chatStreaming.approval);
+  }
+  if (state.chatMessages.length) {
+    state.chatMessages = state.chatMessages.map((m) =>
+      m && m.approval ? { ...m, approval: reconcileApprovalCard(m.approval) } : m,
+    );
+  }
+  updateChatBadge();
+}
+
+async function refreshApprovalsBadge() {
+  if (state.needsSignIn) return;
+  try {
+    const aprRes = await fetchApprovals("all");
+    mergeApprovals(aprRes && aprRes.approvals);
+    if (state.route.name === "chat" && !state.chatStreaming) {
+      renderCurrentRoute();
+    }
+  } catch (_err) {
+    // Ignore background badge refresh errors.
+  }
+}
+
+function titleFromFirstWords(rawText, maxLen = 60) {
+  const clean = String(rawText || "").replace(/\s+/g, " ").trim();
+  if (!clean) return "New conversation";
+  const words = clean.split(" ").slice(0, 8).join(" ");
+  if (words.length <= maxLen) return words.replace(/[,;:\-–—]+$/, "").trim() || "New conversation";
+  const slice = words.slice(0, maxLen - 1);
+  const lastSpace = slice.lastIndexOf(" ");
+  const cut = lastSpace >= 12 ? slice.slice(0, lastSpace) : slice;
+  return cut.replace(/[,;:\-–—]+$/, "").trim() + "…";
+}
+
+function persistChatSelection() {
+  writeStorage(CHAT_DOT_STORAGE_KEY, state.chatDotId);
+  writeStorage(CHAT_THREAD_STORAGE_KEY, state.chatNewDraft ? "" : state.chatThreadId);
+}
+
+async function selectChatDot(dotId) {
+  if (!dotId || dotId === state.chatDotId || state.chatStreaming) return;
+  state.chatDotId = dotId;
+  state.chatThreadId = "";
+  state.chatNewDraft = false;
+  state.chatHasDefaultMessages = false;
+  state.chatMessages = [];
+  state.chatThreads = [];
+  persistChatSelection();
+  await loadChatData({ silent: false });
+}
+
+async function selectChatThread(threadId) {
+  if (!threadId || (!state.chatNewDraft && threadId === state.chatThreadId) || state.chatStreaming) return;
+  const picked = state.chatThreads.find((t) => t && t.id === threadId);
+  state.projectFocusId = (picked && picked.project_id) || "";
+  state.chatNewDraft = false;
+  state.chatThreadId = threadId;
+  state.chatMessages = [];
+  persistChatSelection();
+  await loadChatData({ silent: false });
+}
+
+// The project a new chat starts in: the group last opened, or else the current chat's project.
+function defaultNewChatProject() {
+  if (!Array.isArray(state.projects)) return "";
+  let pid = state.projectFocusId;
+  if (pid === null) {
+    const current = state.chatThreads.find((t) => t && t.id === state.chatThreadId);
+    pid = (current && current.project_id) || "";
+  }
+  return state.projects.some((p) => p.id === pid && p.shown !== false) ? pid : "";
+}
+
+function startNewChat(projectId) {
+  if (state.chatCreatingThread || state.chatStreaming || state.needsSignIn) return;
+  state.chatNewProjectId = typeof projectId === "string" ? projectId : defaultNewChatProject();
+  if (typeof projectId === "string") state.projectFocusId = projectId;
+  state.chatNewDraft = true;
+  state.chatThreadId = "";
+  state.chatMessages = [];
+  state.chatError = "";
+  persistChatSelection();
+  if (state.route.name === "chat") {
+    renderCurrentRoute();
+    const input = $("chat-input");
+    if (input) input.focus();
+  }
+}
+
+async function loadChatData({ silent = false, refreshOverview = false } = {}) {
+  if (state.needsSignIn) return;
+  if (!silent) {
+    state.chatLoading = true;
+    state.chatError = "";
+    if (state.route.name === "chat") renderCurrentRoute();
+  }
+  try {
+    if (!state.dots.length || refreshOverview) {
+      try {
+        const overview = await fetchOverview();
+        applyOverviewRuns(overview);
+        const dots = Array.isArray(overview && overview.dots) ? overview.dots : [];
+        if (dots.length) {
+          state.dots = dots;
+          const enabled = dots.filter((d) => d && d.enabled !== false);
+          if (enabled.length && !enabled.some((d) => d.id === state.chatDotId)) {
+            state.chatDotId = enabled[0].id;
+            state.chatThreadId = "";
+            state.chatNewDraft = false;
+          }
+        }
+      } catch (err) {
+        if (err && err.unauthorized) return;
+        // Overview is optional if only the default agent is present.
+      }
+    }
+
+    const [threadsRes, defaultMsgRes, aprRes, lanesSettled, projectsSettled] = await Promise.all([
+      fetchThreads(state.chatDotId, { limit: THREADS_LIMIT }),
+      fetchMessages(state.chatDotId, ""),
+      fetchApprovals("all"),
+      fetchLocalLanes().then(
+        (value) => ({ ok: true, value }),
+        (err) => ({ ok: false, err }),
+      ),
+      fetchProjectsSettled(),
+    ]);
+    applyProjectsResult(projectsSettled);
+
+    if (lanesSettled.ok) {
+      state.lanesUnavailable = false;
+      state.lanesData = lanesSettled.value;
+      state.lanesError = "";
+    } else {
+      const err = lanesSettled.err;
+      if (err && err.unauthorized) return;
+      if (err && err.status === 404) {
+        state.lanesUnavailable = true;
+        state.lanesData = null;
+        state.lanesError = "";
+      }
+    }
+    syncLevelDefaultFromSetup({ rerender: false });
+    if (!state.firstStepsChecked && !state.needsSignIn) {
+      state.firstStepsChecked = true;
+      if (
+        state.route.name === "chat" &&
+        !state.firstStepsSkipped &&
+        !state.lanesUnavailable &&
+        state.lanesData &&
+        !hasAnsweringLane(state.lanesData)
+      ) {
+        state.chatLoading = false;
+        window.location.hash = "#/first-steps";
+        return;
+      }
+    }
+
+    const threads = Array.isArray(threadsRes && threadsRes.threads) ? threadsRes.threads : [];
+    const defaultMsgs = Array.isArray(defaultMsgRes && defaultMsgRes.messages)
+      ? defaultMsgRes.messages
+      : [];
+    state.chatThreads = threads;
+    state.chatThreadsHasMore = Boolean(threadsRes && threadsRes.has_more);
+    state.chatHasDefaultMessages = defaultMsgs.length > 0;
+    mergeApprovals(aprRes && aprRes.approvals);
+
+    // Only fetch recommendation, machines, packs, and servers when in first-run empty state.
+    if (threads.length === 0 && defaultMsgs.length === 0 && !state.welcomeDismissed) {
+      const [recSettled, machSettled, packsSettled, serversSettled] = await Promise.allSettled([
+        state.recommendation ? Promise.resolve(state.recommendation) : fetchLocalRecommendation(),
+        state.machinesData ? Promise.resolve(state.machinesData) : fetchLocalMachines(),
+        state.packsData ? Promise.resolve(state.packsData) : fetchLocalPacks(),
+        state.servers ? Promise.resolve(state.servers) : fetchLocalServers(),
+      ]);
+      if (recSettled.status === "fulfilled" && recSettled.value) {
+        state.recommendation = recSettled.value;
+      }
+      if (machSettled.status === "fulfilled" && machSettled.value) {
+        state.machinesData = machSettled.value;
+      }
+      if (packsSettled.status === "fulfilled" && packsSettled.value) {
+        state.packsData = packsSettled.value;
+      }
+      if (serversSettled.status === "fulfilled" && serversSettled.value) {
+        state.servers = serversSettled.value;
+      }
+    }
+
+    let serverMsgs = [];
+    if (state.chatNewDraft) {
+      serverMsgs = [];
+    } else {
+      const hasSelectedThread =
+        (state.chatThreadId === DEFAULT_THREAD_ID && state.chatHasDefaultMessages) ||
+        threads.some((t) => t.id === state.chatThreadId);
+      if (!hasSelectedThread) {
+        if (threads.length && threads[0].id) {
+          state.chatThreadId = threads[0].id;
+        } else if (state.chatHasDefaultMessages) {
+          state.chatThreadId = DEFAULT_THREAD_ID;
+        } else {
+          state.chatThreadId = "";
+        }
+      }
+      persistChatSelection();
+
+      if (state.chatThreadId === DEFAULT_THREAD_ID) {
+        serverMsgs = defaultMsgs;
+      } else if (state.chatThreadId) {
+        const msgRes = await fetchMessages(state.chatDotId, state.chatThreadId);
+        serverMsgs = Array.isArray(msgRes && msgRes.messages) ? msgRes.messages : [];
+      }
+    }
+
+    const apiThreadId = state.chatThreadId === DEFAULT_THREAD_ID ? "" : state.chatThreadId;
+    const hasPendingHarness = state.approvals.some(
+      (a) => a && a.status === "pending" && String(a.kind || "").toLowerCase() === "harness_tool",
+    );
+    if (hasPendingHarness) {
+      try {
+        const actRes = await fetchActivity(state.chatDotId, apiThreadId);
+        const snap = actRes && actRes.running ? actRes.activity || actRes : null;
+        state.activeTurnApprovalId =
+          snap &&
+          String(snap.state || "").toLowerCase() === "approval" &&
+          typeof snap.approval_id === "string"
+            ? snap.approval_id.trim()
+            : "";
+      } catch (_err) {
+        state.activeTurnApprovalId = "";
+      }
+    } else {
+      state.activeTurnApprovalId = "";
+    }
+    updateChatBadge();
+
+    const metaById = new Map();
+    for (const m of state.chatMessages) {
+      if (m && m.id && (m.steps || m.tools_used || m.approval || m.stopped || m.cutOff)) {
+        metaById.set(m.id, {
+          steps: m.steps || null,
+          tools_used: m.tools_used || null,
+          tools_used_omitted: m.tools_used_omitted || 0,
+          approval: m.approval || null,
+          stopped: Boolean(m.stopped),
+          cutOff: Boolean(m.cutOff),
+        });
+      }
+    }
+    const nextMessages = serverMsgs.map((m) => {
+      const saved = metaById.get(m.id);
+      const rawApproval = (saved && saved.approval) || m.approval || null;
+      const reconciledApproval = rawApproval ? reconcileApprovalCard(rawApproval) : null;
+      if (!saved) {
+        return reconciledApproval && reconciledApproval !== m.approval
+          ? { ...m, approval: reconciledApproval }
+          : m;
+      }
+      return {
+        ...m,
+        steps: saved.steps || m.steps,
+        tools_used: (Array.isArray(m.tools_used) && m.tools_used.length ? m.tools_used : saved.tools_used) || null,
+        tools_used_omitted:
+          typeof m.tools_used_omitted === "number" && m.tools_used_omitted > 0
+            ? m.tools_used_omitted
+            : saved.tools_used_omitted,
+        approval: reconciledApproval,
+        stopped: saved.stopped || Boolean(m.stopped),
+        cutOff: saved.cutOff || Boolean(m.cutOff),
+      };
+    });
+
+    // Re-attach decided harness_tool cards belonging to this dot + thread (e.g. after a page reload)
+    // so the card remains inline at its turn showing the recorded decision with no buttons.
+    const alreadyAttached = new Set(
+      nextMessages.filter((m) => m && m.approval && m.approval.id).map((m) => m.approval.id),
+    );
+    const threadHarnessCards = state.approvals.filter((card) => {
+      if (!card || !card.id || alreadyAttached.has(card.id)) return false;
+      if (String(card.kind || "").toLowerCase() !== "harness_tool") return false;
+      if (card.status === "pending") return false;
+      const payload = parseApprovalPayloadSafe(card);
+      if (!payload) return false;
+      const cardDot = String(payload.dot_id || card.source_dot || "").trim();
+      const cardThread = typeof payload.thread_id === "string" ? payload.thread_id : null;
+      return cardDot === state.chatDotId && cardThread === apiThreadId;
+    });
+    for (const card of threadHarnessCards) {
+      const cardTs = Date.parse(card.created_at || "");
+      let targetIdx = -1;
+      for (let i = 0; i < nextMessages.length; i += 1) {
+        const msg = nextMessages[i];
+        if (!msg || msg.sender !== "assistant" || msg.approval) continue;
+        const msgTs = Date.parse(msg.created_at || "");
+        if (Number.isFinite(cardTs) && Number.isFinite(msgTs)) {
+          if (msgTs >= cardTs) {
+            targetIdx = i;
+            break;
+          }
+        } else {
+          targetIdx = i;
+        }
+      }
+      if (targetIdx === -1) {
+        for (let i = nextMessages.length - 1; i >= 0; i -= 1) {
+          if (nextMessages[i] && nextMessages[i].sender === "assistant" && !nextMessages[i].approval) {
+            targetIdx = i;
+            break;
+          }
+        }
+      }
+      if (targetIdx !== -1) {
+        nextMessages[targetIdx] = { ...nextMessages[targetIdx], approval: card };
+        alreadyAttached.add(card.id);
+      }
+    }
+
+    state.chatMessages = nextMessages;
+    state.chatLoaded = true;
+    state.chatError = "";
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.chatError = err && err.message ? err.message : "Could not load conversation.";
+  } finally {
+    state.chatLoading = false;
+    if (!state.needsSignIn && state.route.name === "chat") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+function stopChatStream() {
+  if (state.chatAbort) {
+    state.chatAbort.abort();
+    state.chatAbort = null;
+  }
+}
+
+async function sendChatMessage(rawText) {
+  const text = String(rawText || "").trim();
+  if (!text || state.chatStreaming || state.needsSignIn) return;
+
+  if (!state.welcomeDismissed) {
+    state.welcomeDismissed = true;
+    writeStorage(WELCOME_DISMISSED_STORAGE_KEY, "1");
+  }
+
+  state.chatDraft = "";
+  state.chatError = "";
+
+  // If starting a new chat (or no thread exists yet), create a titled thread first so it appears immediately and persists.
+  if (state.chatNewDraft || !state.chatThreadId) {
+    state.chatCreatingThread = true;
+    renderCurrentRoute();
+    try {
+      const projectId =
+        Array.isArray(state.projects) && state.projects.some((p) => p.id === state.chatNewProjectId)
+          ? state.chatNewProjectId
+          : "";
+      const createdRes = await createThread(state.chatDotId, titleFromFirstWords(text), projectId);
+      const created = createdRes && createdRes.thread ? createdRes.thread : null;
+      if (created && created.id) {
+        state.chatThreadId = created.id;
+        state.chatNewDraft = false;
+        state.chatThreads = [created, ...state.chatThreads.filter((t) => t.id !== created.id)];
+        persistChatSelection();
+      }
+    } catch (err) {
+      state.chatCreatingThread = false;
+      if (err && err.unauthorized) return;
+      state.chatError = err && err.message ? err.message : "Could not start a new chat.";
+      state.chatDraft = text;
+      renderCurrentRoute();
+      return;
+    } finally {
+      state.chatCreatingThread = false;
+    }
+  }
+
+  const apiThreadId = state.chatThreadId === DEFAULT_THREAD_ID ? "" : state.chatThreadId;
+
+  const userMsg = {
+    id: "local-user-" + Date.now(),
+    sender: "user",
+    content: text,
+  };
+  state.chatMessages = [...state.chatMessages, userMsg];
+
+  const FINISHED_STEP_KINDS = new Set([
+    "tool_done",
+    "tool_failed",
+    "source_done",
+    "source_failed",
+  ]);
+  const finishedStepsMap = new Map();
+  const recordFinishedStep = (item) => {
+    if (!item || !item.label) return;
+    const kind = String(item.kind || "").toLowerCase();
+    if (kind && !FINISHED_STEP_KINDS.has(kind)) return;
+    const clean = String(item.label).trim();
+    if (!clean) return;
+    if (/^you said no to:/i.test(clean)) return;
+    const key = kind + "::" + clean;
+    finishedStepsMap.set(key, {
+      name: item.tool || item.name || "",
+      label: clean,
+      summary: clean,
+      kind,
+      failed: kind === "tool_failed" || kind === "source_failed" || Boolean(item.failed),
+      secs: typeof item.secs === "number" ? item.secs : null,
+      duration_ms: typeof item.duration_ms === "number" ? item.duration_ms : null,
+    });
+  };
+
+  let fetchedInlineApprovalId = "";
+  let inlineApprovalCard = null;
+  let pendingInlineApprovalPromise = null;
+  const loadInlineApproval = (approvalId) => {
+    if (!approvalId || fetchedInlineApprovalId === approvalId) return;
+    fetchedInlineApprovalId = approvalId;
+    pendingInlineApprovalPromise = fetchApproval(approvalId)
+      .then((res) => {
+        const fetched = res && (res.approval || res.card) ? res.approval || res.card : null;
+        if (fetched) {
+          const card = reconcileApprovalCard(fetched);
+          if (!state.approvals.some((a) => a && a.id === card.id)) {
+            state.approvals = [...state.approvals, { ...card, _shownInChat: true }];
+          }
+          inlineApprovalCard = card;
+          if (state.chatStreaming) {
+            const current = state.chatStreaming.approval;
+            if (!current || current.id !== card.id || current.status === "pending") {
+              state.chatStreaming.approval = card;
+            }
+            updateChatBadge();
+            if (state.route.name === "chat") {
+              renderCurrentRoute();
+              scrollViewToBottom();
+            }
+          }
+        }
+      })
+      .catch(() => {
+        // If fetching the inline approval fails, keep streaming quietly.
+      });
+  };
+
+  state.chatStreaming = {
+    activityText: "Starting…",
+    text: "",
+    finishedSteps: [],
+    approval: null,
+  };
+  const controller = new AbortController();
+  state.chatAbort = controller;
+  renderCurrentRoute();
+  scrollViewToBottom();
+
+  let lastOutcome = "";
+  try {
+    const result = await streamChat(
+      state.chatDotId,
+      { message: text, thread_id: apiThreadId },
+      {
+        signal: controller.signal,
+        onActivity: (snap) => {
+          if (!state.chatStreaming || !snap) return;
+          if (typeof snap.outcome === "string" && snap.outcome) {
+            lastOutcome = snap.outcome;
+          }
+          if (snap.step && snap.running !== false) {
+            state.chatStreaming.activityText = snap.step;
+          }
+          if (Array.isArray(snap.recent)) {
+            for (const item of [...snap.recent].reverse()) {
+              recordFinishedStep(item);
+            }
+            state.chatStreaming.finishedSteps = Array.from(finishedStepsMap.values());
+          }
+          if (
+            String(snap.state || "").toLowerCase() === "approval" &&
+            typeof snap.approval_id === "string" &&
+            snap.approval_id.trim()
+          ) {
+            loadInlineApproval(snap.approval_id.trim());
+          }
+          if (state.route.name === "chat") {
+            if (!patchChatStreaming(state.chatStreaming)) {
+              renderCurrentRoute();
+            }
+          }
+        },
+        onStatus: (st) => {
+          if (!state.chatStreaming || !st) return;
+          if (st.text) {
+            state.chatStreaming.activityText = st.text;
+          }
+          if (state.route.name === "chat") {
+            if (!patchChatStreaming(state.chatStreaming)) {
+              renderCurrentRoute();
+            }
+          }
+        },
+        onChunk: (piece) => {
+          if (!state.chatStreaming) return;
+          state.chatStreaming.text += piece;
+          if (state.route.name === "chat") {
+            if (!patchChatStreaming(state.chatStreaming)) {
+              renderCurrentRoute();
+            }
+            scrollViewToBottom();
+          }
+        },
+      },
+    );
+
+    if (pendingInlineApprovalPromise) {
+      await pendingInlineApprovalPromise;
+    }
+    const steps = Array.from(finishedStepsMap.values());
+    const replyObj = result && result.reply ? result.reply : null;
+    const toolsUsed =
+      Array.isArray(replyObj && replyObj.tools_used) && replyObj.tools_used.length
+        ? replyObj.tools_used
+        : Array.isArray(result && result.tools_used) && result.tools_used.length
+          ? result.tools_used
+          : null;
+    const toolsUsedOmitted =
+      typeof (replyObj && replyObj.tools_used_omitted) === "number"
+        ? replyObj.tools_used_omitted
+        : typeof (result && result.tools_used_omitted) === "number"
+          ? result.tools_used_omitted
+          : 0;
+    const rawInlineApproval =
+      (state.chatStreaming && state.chatStreaming.approval) || inlineApprovalCard;
+    const inlineApproval = rawInlineApproval ? reconcileApprovalCard(rawInlineApproval) : null;
+    const finalContent =
+      (replyObj && typeof replyObj.content === "string" && replyObj.content) ||
+      (state.chatStreaming && state.chatStreaming.text) ||
+      "";
+    const outcomeLower = String(lastOutcome || (replyObj && replyObj.outcome) || "").toLowerCase();
+    const finishReason = String((replyObj && replyObj.finish_reason) || "").toLowerCase();
+    const stopped = Boolean((replyObj && replyObj.stopped) || outcomeLower === "stopped");
+    const cutOff = Boolean(
+      !stopped &&
+        ((replyObj && (replyObj.cut_off || replyObj.truncated)) ||
+          finishReason === "length" ||
+          finishReason === "max_tokens" ||
+          outcomeLower === "interrupted"),
+    );
+
+    if (finalContent || inlineApproval) {
+      state.chatMessages = [
+        ...state.chatMessages,
+        {
+          id: (replyObj && replyObj.id) || "local-eva-" + Date.now(),
+          sender: "assistant",
+          content: finalContent,
+          steps: steps.length ? steps : null,
+          tools_used: toolsUsed,
+          tools_used_omitted: toolsUsedOmitted,
+          approval: inlineApproval,
+          notices: Array.isArray(replyObj && replyObj.notices) ? replyObj.notices : null,
+          stopped,
+          cutOff,
+        },
+      ];
+    }
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      const partial = state.chatStreaming && state.chatStreaming.text;
+      const steps = Array.from(finishedStepsMap.values());
+      const rawInlineApproval = state.chatStreaming ? state.chatStreaming.approval : null;
+      const inlineApproval = rawInlineApproval ? reconcileApprovalCard(rawInlineApproval) : null;
+      if (partial || inlineApproval) {
+        state.chatMessages = [
+          ...state.chatMessages,
+          {
+            id: "local-eva-" + Date.now(),
+            sender: "assistant",
+            content: partial || "",
+            steps: steps.length ? steps : null,
+            approval: inlineApproval,
+            stopped: true,
+          },
+        ];
+      }
+    } else if (!(err && err.unauthorized)) {
+      state.chatError = err && err.message ? err.message : "Could not send your message.";
+    }
+  } finally {
+    state.chatStreaming = null;
+    state.chatAbort = null;
+    updateChatBadge();
+    if (!state.needsSignIn && state.route.name === "chat") {
+      renderCurrentRoute();
+      scrollViewToBottom();
+      fetchThreads(state.chatDotId, { limit: THREADS_LIMIT })
+        .then((res) => {
+          if (res && Array.isArray(res.threads)) {
+            state.chatThreads = res.threads;
+            state.chatThreadsHasMore = Boolean(res.has_more);
+            if (state.route.name === "chat") renderCurrentRoute();
+          }
+        })
+        .catch(() => {});
+    }
+  }
+}
+
+async function handleDecideApproval(id, decision, note = "") {
+  if (!id || state.decidingApprovalId) return;
+  state.decidingApprovalId = id;
+  state.confirmingApproval = null;
+  state.approvalErrors = { ...state.approvalErrors, [id]: "" };
+  renderCurrentRoute();
+
+  try {
+    const res = await decideApproval(id, decision, note);
+    const updatedCard = res && (res.card || res.approval) ? res.card || res.approval : null;
+    const applyUpdate = (card) => {
+      if (!card || card.id !== id) return card;
+      if (updatedCard) return { ...updatedCard, _shownInChat: true };
+      return {
+        ...card,
+        status: decision === "approve" ? "approved" : "declined",
+        decision_note: note && note.trim() ? note.trim() : card.decision_note,
+        _shownInChat: true,
+      };
+    };
+    state.approvals = state.approvals.map(applyUpdate);
+    if (state.chatStreaming && state.chatStreaming.approval && state.chatStreaming.approval.id === id) {
+      state.chatStreaming.approval = applyUpdate(state.chatStreaming.approval);
+    }
+    state.chatMessages = state.chatMessages.map((m) =>
+      m && m.approval && m.approval.id === id ? { ...m, approval: applyUpdate(m.approval) } : m,
+    );
+    updateChatBadge();
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.approvalErrors = {
+      ...state.approvalErrors,
+      [id]: err && err.message ? err.message : "Could not save your decision.",
+    };
+  } finally {
+    state.decidingApprovalId = "";
+    if (!state.needsSignIn && state.route.name === "chat") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+function openChatThread(agentId, threadId) {
+  const targetDot = String(agentId || "eva").trim() || "eva";
+  const targetThread = String(threadId || "").trim();
+  stopChatStream();
+  state.chatDotId = targetDot;
+  state.chatThreadId = targetThread;
+  state.chatNewDraft = false;
+  state.chatLoaded = false;
+  state.chatMessages = [];
+  state.chatError = "";
+  persistChatSelection();
+  if (window.location.hash !== "#/") {
+    window.location.hash = "#/";
+  } else {
+    handleRouteChange({ moveFocus: true });
+  }
+}
+
+function normalizeScheduleForEditor(schedule) {
+  const kind = String((schedule && schedule.kind) || "manual").toLowerCase();
+  const whenRaw = String((schedule && schedule.when) || "any").toLowerCase();
+  return {
+    kind: ["manual", "daily", "weekdays", "every_hours", "after_run"].includes(kind)
+      ? kind
+      : "manual",
+    time:
+      schedule && typeof schedule.time === "string" && schedule.time.trim()
+        ? schedule.time.trim()
+        : "08:00",
+    hours:
+      schedule && Number.isFinite(Number(schedule.hours)) && Number(schedule.hours) >= 1
+        ? Math.round(Number(schedule.hours))
+        : 6,
+    when: ["any", "failed", "done"].includes(whenRaw) ? whenRaw : "any",
+  };
+}
+
+function buildSchedulePayload(schedule) {
+  const kind = String((schedule && schedule.kind) || "manual").toLowerCase();
+  if (kind === "daily" || kind === "weekdays") {
+    return { kind, time: String((schedule && schedule.time) || "").trim() };
+  }
+  if (kind === "every_hours") {
+    const raw = Number(schedule && schedule.hours);
+    return { kind, hours: Number.isFinite(raw) ? raw : 0 };
+  }
+  if (kind === "after_run") {
+    const whenRaw = String((schedule && schedule.when) || "any").toLowerCase();
+    return { kind, when: ["any", "failed", "done"].includes(whenRaw) ? whenRaw : "any" };
+  }
+  return { kind: "manual" };
+}
+
+async function ensureRoutineFormLookups() {
+  const tasks = [];
+  if (!state.dots.length) {
+    tasks.push(
+      fetchOverview()
+        .then((overview) => {
+          applyOverviewRuns(overview);
+          const dots = Array.isArray(overview && overview.dots) ? overview.dots : [];
+          if (dots.length) state.dots = dots;
+        })
+        .catch(() => {}),
+    );
+  }
+  if (!state.pluginsData) {
+    tasks.push(
+      fetchLocalPlugins()
+        .then((report) => {
+          if (report) state.pluginsData = report;
+        })
+        .catch(() => {}),
+    );
+  }
+  if (!tasks.length) return;
+  await Promise.all(tasks);
+  if (!state.needsSignIn && state.route.name === "routines") {
+    const active = document.activeElement;
+    const activeId = active && active.id ? active.id : "";
+    const selStart =
+      active && typeof active.selectionStart === "number" ? active.selectionStart : null;
+    const selEnd =
+      active && typeof active.selectionEnd === "number" ? active.selectionEnd : null;
+    renderCurrentRoute();
+    if (activeId) {
+      const next = $(activeId);
+      if (next && typeof next.focus === "function") {
+        next.focus();
+        if (selStart !== null && selEnd !== null && typeof next.setSelectionRange === "function") {
+          try {
+            next.setSelectionRange(selStart, selEnd);
+          } catch (_err) {}
+        }
+      }
+    }
+  }
+}
+
+async function loadRoutines({ silent = false } = {}) {
+  if (state.needsSignIn) return;
+  if (!silent) {
+    state.routinesLoading = true;
+    state.routinesError = "";
+    if (state.route.name === "routines") renderCurrentRoute();
+  }
+  try {
+    const res = await fetchCustomRoutines();
+    state.routinesUnavailable = false;
+    state.routinesData = res || { routines: [] };
+    state.routinesError = "";
+    for (const id of state.expandedRoutineIds) {
+      loadRoutineRuns(id, { silent: true });
+    }
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    if (err && err.status === 404) {
+      state.routinesUnavailable = true;
+      state.routinesData = null;
+      state.routinesError = "";
+    } else if (!silent) {
+      state.routinesError = err && err.message ? err.message : "Could not load routines.";
+    }
+  } finally {
+    state.routinesLoading = false;
+    if (!state.needsSignIn && state.route.name === "routines") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+async function loadRoutineRuns(id, { silent = false } = {}) {
+  if (!id || state.needsSignIn) return;
+  const existing = state.routineRunsById[id];
+  if (!silent) {
+    state.routineRunsById = {
+      ...state.routineRunsById,
+      [id]: { loading: true, error: "", runs: existing ? existing.runs : [] },
+    };
+    if (state.route.name === "routines") renderCurrentRoute();
+  }
+  try {
+    const res = await fetchCustomRoutineRuns(id, 20);
+    const runs = Array.isArray(res && res.runs) ? res.runs : [];
+    state.routineRunsById = {
+      ...state.routineRunsById,
+      [id]: { loading: false, error: "", runs },
+    };
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.routineRunsById = {
+      ...state.routineRunsById,
+      [id]: {
+        loading: false,
+        error: err && err.message ? err.message : "Could not load recent runs.",
+        runs: existing ? existing.runs : [],
+      },
+    };
+  } finally {
+    if (!state.needsSignIn && state.route.name === "routines") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+async function handleDraftRoutine(rawText) {
+  const text = String(rawText || "").trim();
+  state.routinesPromptText = text;
+  if (!text) {
+    state.routinesDraftError = "Tell Eva what to do and when.";
+    renderCurrentRoute();
+    return;
+  }
+  state.routinesDraftLoading = true;
+  state.routinesDraftError = "";
+  renderCurrentRoute();
+
+  let drafted = false;
+  try {
+    const res = await draftCustomRoutine(text);
+    const draft = (res && res.routine) || {};
+    state.routinesEditor = {
+      mode: "create",
+      id: "",
+      name: typeof draft.name === "string" ? draft.name : "",
+      prompt: typeof draft.prompt === "string" && draft.prompt ? draft.prompt : text,
+      agent: typeof draft.agent === "string" && draft.agent ? draft.agent : "eva",
+      schedule: normalizeScheduleForEditor(draft.schedule),
+      enabled: draft.enabled !== false,
+      plugins: Array.isArray(draft.plugins) ? [...draft.plugins] : [],
+      understood: typeof (res && res.understood) === "string" ? res.understood : "",
+      unsure: Boolean(res && res.unsure),
+    };
+    state.routinesSaveError = "";
+    state.routinesSaveErrorField = "";
+    state.routinesComposerOpen = false;
+    drafted = true;
+    ensureRoutineFormLookups();
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    if (err && err.status === 404) {
+      state.routinesUnavailable = true;
+      state.routinesData = null;
+      state.routinesError = "";
+    } else {
+      state.routinesDraftError =
+        err && err.message ? err.message : "Could not read that routine request.";
+    }
+  } finally {
+    state.routinesDraftLoading = false;
+    if (!state.needsSignIn && state.route.name === "routines") {
+      renderCurrentRoute();
+      if (drafted) {
+        const nameInput = $("routine-field-name");
+        if (nameInput) {
+          nameInput.focus();
+          nameInput.select();
+        }
+      }
+    }
+  }
+}
+
+function handleStartEditRoutine(routine) {
+  if (!routine || !routine.id) return;
+  state.routinesComposerOpen = false;
+  state.routinesDraftError = "";
+  state.routinesSaveError = "";
+  state.routinesSaveErrorField = "";
+  state.routinesEditor = {
+    mode: "edit",
+    id: routine.id,
+    name: routine.name || "",
+    prompt: routine.prompt || "",
+    agent: routine.agent || "eva",
+    schedule: normalizeScheduleForEditor(routine.schedule),
+    enabled: routine.enabled !== false,
+    plugins: Array.isArray(routine.plugins) ? [...routine.plugins] : [],
+    understood: "",
+    unsure: false,
+  };
+  renderCurrentRoute();
+  ensureRoutineFormLookups();
+}
+
+function handleRoutineEditorFieldChange(field, val) {
+  if (!state.routinesEditor) return;
+  if (field === "schedule_time") {
+    state.routinesEditor.schedule = { ...state.routinesEditor.schedule, time: val };
+  } else if (field === "schedule_hours") {
+    state.routinesEditor.schedule = { ...state.routinesEditor.schedule, hours: val };
+  } else if (field === "schedule_when") {
+    state.routinesEditor.schedule = { ...state.routinesEditor.schedule, when: val };
+  } else {
+    state.routinesEditor[field] = val;
+  }
+}
+
+function handleRoutineScheduleKindChange(kind) {
+  if (!state.routinesEditor) return;
+  state.routinesEditor.schedule = { ...state.routinesEditor.schedule, kind };
+  if (kind !== "manual") {
+    state.routinesEditor.unsure = false;
+  }
+  renderCurrentRoute();
+}
+
+function handleRoutineTogglePlugin(accountId, checked) {
+  if (!state.routinesEditor || !accountId) return;
+  const set = new Set(Array.isArray(state.routinesEditor.plugins) ? state.routinesEditor.plugins : []);
+  if (checked) set.add(accountId);
+  else set.delete(accountId);
+  state.routinesEditor.plugins = Array.from(set);
+}
+
+async function handleSaveRoutine() {
+  const ed = state.routinesEditor;
+  if (!ed || state.routinesSaving || state.needsSignIn) return;
+  state.routinesSaving = true;
+  state.routinesSaveError = "";
+  state.routinesSaveErrorField = "";
+  renderCurrentRoute();
+
+  const payload = {
+    name: String(ed.name || "").trim(),
+    prompt: String(ed.prompt || "").trim(),
+    agent: String(ed.agent || "eva").trim() || "eva",
+    schedule: buildSchedulePayload(ed.schedule),
+    enabled: ed.enabled !== false,
+    plugins: Array.isArray(ed.plugins) ? ed.plugins : [],
+  };
+
+  try {
+    let saved;
+    if (ed.mode === "edit" && ed.id) {
+      saved = await updateCustomRoutine(ed.id, payload);
+    } else {
+      saved = await createCustomRoutine(payload);
+    }
+    const routine = saved && saved.routine ? saved.routine : saved;
+    const prevList = Array.isArray(state.routinesData && state.routinesData.routines)
+      ? state.routinesData.routines
+      : [];
+    let nextList;
+    if (ed.mode === "edit" && ed.id) {
+      nextList = prevList.map((r) => (r && r.id === ed.id ? routine : r));
+    } else {
+      nextList = [routine, ...prevList];
+    }
+    state.routinesData = {
+      ...(state.routinesData || { routines: [] }),
+      routines: nextList,
+    };
+    state.routinesEditor = null;
+    state.routinesPromptText = "";
+    state.routinesComposerOpen = false;
+    state.routinesSaveError = "";
+    state.routinesSaveErrorField = "";
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.routinesSaveError = err && err.message ? err.message : "Could not save routine.";
+    state.routinesSaveErrorField = err && err.field ? err.field : "";
+  } finally {
+    state.routinesSaving = false;
+    if (!state.needsSignIn && state.route.name === "routines") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+function handleToggleRoutineExpand(id, isOpen) {
+  if (!id) return;
+  if (isOpen) {
+    state.expandedRoutineIds.add(id);
+    renderCurrentRoute();
+    loadRoutineRuns(id);
+  } else {
+    state.expandedRoutineIds.delete(id);
+    if (state.routineConfirmingDeleteId === id) {
+      state.routineConfirmingDeleteId = "";
+    }
+    renderCurrentRoute();
+  }
+}
+
+async function handleToggleRoutineEnabled(routine, enabled) {
+  if (!routine || !routine.id || state.routineTogglingIds.has(routine.id) || state.needsSignIn) return;
+  const id = routine.id;
+  state.routineTogglingIds.add(id);
+  state.routineActionErrorsById = { ...state.routineActionErrorsById, [id]: "" };
+  renderCurrentRoute();
+
+  try {
+    const payload = {
+      name: routine.name,
+      prompt: routine.prompt,
+      agent: routine.agent || "eva",
+      schedule: routine.schedule || { kind: "manual" },
+      enabled: Boolean(enabled),
+      plugins: Array.isArray(routine.plugins) ? routine.plugins : [],
+    };
+    const res = await updateCustomRoutine(id, payload);
+    const updated = res && res.routine ? res.routine : res;
+    if (updated && state.routinesData && Array.isArray(state.routinesData.routines)) {
+      state.routinesData = {
+        ...state.routinesData,
+        routines: state.routinesData.routines.map((r) => (r && r.id === id ? updated : r)),
+      };
+    }
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.routineActionErrorsById = {
+      ...state.routineActionErrorsById,
+      [id]: err && err.message ? err.message : "Could not update routine.",
+    };
+  } finally {
+    state.routineTogglingIds.delete(id);
+    if (!state.needsSignIn && state.route.name === "routines") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+async function handleRunRoutineNow(routine) {
+  if (!routine || !routine.id || state.routineStartingIds.has(routine.id) || state.needsSignIn) return;
+  const id = routine.id;
+  state.routineStartingIds.add(id);
+  state.routineActionErrorsById = { ...state.routineActionErrorsById, [id]: "" };
+  renderCurrentRoute();
+
+  try {
+    const res = await runCustomRoutine(id);
+    const run = res && res.run ? res.run : null;
+    if (run && state.routinesData && Array.isArray(state.routinesData.routines)) {
+      state.routinesData = {
+        ...state.routinesData,
+        routines: state.routinesData.routines.map((r) =>
+          r && r.id === id ? { ...r, last_run: run } : r,
+        ),
+      };
+      const existing = state.routineRunsById[id];
+      if (existing && Array.isArray(existing.runs)) {
+        state.routineRunsById = {
+          ...state.routineRunsById,
+          [id]: {
+            ...existing,
+            runs: [run, ...existing.runs.filter((item) => item && item.id !== run.id)].slice(0, 20),
+          },
+        };
+      }
+    }
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.routineActionErrorsById = {
+      ...state.routineActionErrorsById,
+      [id]: err && err.message ? err.message : "Could not start routine.",
+    };
+  } finally {
+    state.routineStartingIds.delete(id);
+    if (!state.needsSignIn && state.route.name === "routines") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+async function handleStopRoutine(routine) {
+  if (!routine || !routine.id || state.routineStoppingIds.has(routine.id) || state.needsSignIn) return;
+  const id = routine.id;
+  state.routineStoppingIds.add(id);
+  state.routineActionErrorsById = { ...state.routineActionErrorsById, [id]: "" };
+  renderCurrentRoute();
+
+  try {
+    const res = await stopCustomRoutine(id);
+    const run = res && res.run ? res.run : null;
+    if (state.routinesData && Array.isArray(state.routinesData.routines)) {
+      state.routinesData = {
+        ...state.routinesData,
+        routines: state.routinesData.routines.map((r) => {
+          if (!r || r.id !== id) return r;
+          const nextLast = run || (r.last_run ? { ...r.last_run, outcome: "stopped" } : null);
+          return { ...r, last_run: nextLast };
+        }),
+      };
+    }
+    if (state.expandedRoutineIds.has(id)) {
+      loadRoutineRuns(id, { silent: true });
+    }
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.routineActionErrorsById = {
+      ...state.routineActionErrorsById,
+      [id]: err && err.message ? err.message : "Could not stop routine.",
+    };
+  } finally {
+    state.routineStoppingIds.delete(id);
+    if (!state.needsSignIn && state.route.name === "routines") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+async function handleDeleteRoutine(routine) {
+  if (!routine || !routine.id || state.routineDeletingId || state.needsSignIn) return;
+  const id = routine.id;
+  state.routineDeletingId = id;
+  state.routineActionErrorsById = { ...state.routineActionErrorsById, [id]: "" };
+  renderCurrentRoute();
+
+  try {
+    await deleteCustomRoutine(id);
+    state.expandedRoutineIds.delete(id);
+    state.routineConfirmingDeleteId = "";
+    if (state.routinesData && Array.isArray(state.routinesData.routines)) {
+      state.routinesData = {
+        ...state.routinesData,
+        routines: state.routinesData.routines.filter((r) => r && r.id !== id),
+      };
+    }
+    const nextRuns = { ...state.routineRunsById };
+    delete nextRuns[id];
+    state.routineRunsById = nextRuns;
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.routineActionErrorsById = {
+      ...state.routineActionErrorsById,
+      [id]: err && err.message ? err.message : "Could not delete routine.",
+    };
+  } finally {
+    state.routineDeletingId = "";
+    if (!state.needsSignIn && state.route.name === "routines") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+// --- Templates gallery ---
+
+async function loadTemplates({ silent = false } = {}) {
+  if (state.templatesLoading || state.needsSignIn) return;
+  state.templatesLoading = true;
+  if (!silent) {
+    state.templatesError = "";
+    if (state.route.name === "templates") renderCurrentRoute();
+  }
+  try {
+    const data = await fetchLocalTemplates();
+    state.templatesData = data || { templates: [] };
+    state.templatesError = "";
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.templatesError = (err && err.message) || "Could not load templates.";
+  } finally {
+    state.templatesLoading = false;
+    if (!state.needsSignIn && state.route.name === "templates") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+async function openTemplateDetail(id) {
+  const cleanId = String(id || "").trim();
+  if (!cleanId || state.needsSignIn) return;
+  state.templateSelectedId = cleanId;
+  state.templateDetailLoading = true;
+  state.templateDetailError = "";
+  state.templateDetail = null;
+  state.templateInputValues = {};
+  state.templateRenderError = "";
+  state.templateRendered = null;
+  state.templateCopied = false;
+  if (state.route.name === "templates") renderCurrentRoute();
+  try {
+    const detail = await fetchLocalTemplate(cleanId);
+    if (state.templateSelectedId !== cleanId) return;
+    state.templateDetail = detail;
+    const initialValues = {};
+    if (detail && Array.isArray(detail.inputs)) {
+      for (const inp of detail.inputs) {
+        if (inp && inp.name) {
+          initialValues[inp.name] =
+            inp.default !== undefined && inp.default !== null ? String(inp.default) : "";
+        }
+      }
+    }
+    state.templateInputValues = initialValues;
+    state.templateDetailError = "";
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    if (state.templateSelectedId !== cleanId) return;
+    state.templateDetailError = (err && err.message) || "Could not load template details.";
+  } finally {
+    if (state.templateSelectedId === cleanId) {
+      state.templateDetailLoading = false;
+      if (!state.needsSignIn && state.route.name === "templates") {
+        renderCurrentRoute();
+      }
+    }
+  }
+}
+
+async function handleRenderTemplate(id) {
+  const cleanId = String(id || state.templateSelectedId || "").trim();
+  if (!cleanId || state.templateRendering || state.needsSignIn) return;
+  state.templateRendering = true;
+  state.templateRenderError = "";
+  state.templateCopied = false;
+  if (state.route.name === "templates") renderCurrentRoute();
+  try {
+    const res = await renderLocalTemplate(cleanId, state.templateInputValues || {});
+    state.templateRendered = res;
+    state.templateRenderError = "";
+    announce("Prompt ready.");
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.templateRendered = null;
+    state.templateRenderError = (err && err.message) || "Could not render this template.";
+  } finally {
+    state.templateRendering = false;
+    if (!state.needsSignIn && state.route.name === "templates") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+function handleSendTemplateToChat(renderedText) {
+  state.chatDraft = String(renderedText || "");
+  announce("Opening Chat with your rendered prompt.");
+  window.location.hash = "#/chat";
+}
+
+async function handleCopyTemplatePrompt(renderedText) {
+  const text = String(renderedText || "");
+  let copied = false;
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    try {
+      await navigator.clipboard.writeText(text);
+      copied = true;
+    } catch (_err) {
+      copied = false;
+    }
+  }
+  if (!copied) {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.append(ta);
+      ta.select();
+      copied = Boolean(document.execCommand("copy"));
+      ta.remove();
+    } catch (_err) {
+      copied = false;
+    }
+  }
+  state.templateCopied = copied;
+  announce(copied ? "Prompt copied to clipboard." : "Could not copy prompt.");
+  if (state.route.name === "templates") renderCurrentRoute();
+}
+
+function handleOpenTemplateInFactories() {
+  announce("Opening Factories.");
+  window.location.hash = "#/factories";
+}
+
+// --- Code factories ---
+
+function resetFactoryWizard(open = false) {
+  state.factoriesWizard = {
+    open,
+    step: 1,
+    folder: "",
+    lookLoading: false,
+    lookError: "",
+    lookResult: null,
+    name: "",
+    checkCommand: "",
+    rulesFile: "",
+    worker: "auto",
+    level: "guarded",
+    prepareLoading: false,
+    prepareError: "",
+    prepareErrorCommand: "",
+    prepareResult: null,
+    trustConfirmed: false,
+    confirmLoading: false,
+    confirmError: "",
+    confirmErrorCode: "",
+    confirmErrorCommand: "",
+    confirmFailedCommand: "",
+    confirmOutputTail: "",
+    confirmResult: null,
+  };
+}
+
+function defaultFactoryNameFromFolder(folder) {
+  const trimmed = String(folder || "").replace(/[\\/]+$/, "");
+  const seg = trimmed.split(/[\\/]/).filter(Boolean).pop() || "my-factory";
+  return seg.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "my-factory";
+}
+
+async function loadFactories({ silent = false } = {}) {
+  if (!silent) {
+    state.factoriesLoading = true;
+    state.factoriesError = "";
+    if (state.route.name === "factories") renderCurrentRoute();
+  }
+  try {
+    const data = await fetchLocalFactories(state.factoriesMachine);
+    state.factoriesData = data || { factories: [] };
+    state.factoriesError = "";
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.factoriesError = err && err.message ? err.message : "Could not load code factories.";
+  } finally {
+    state.factoriesLoading = false;
+    if (state.route.name === "factories") renderCurrentRoute();
+  }
+}
+
+async function submitFactoryImport() {
+  const folder = String(state.factoriesImport.folder || "").trim();
+  const name = String(state.factoriesImport.name || "").trim();
+  if (!folder) {
+    state.factoriesImport.error = "Enter the folder path to import.";
+    renderCurrentRoute();
+    return;
+  }
+  state.factoriesImport.busy = true;
+  state.factoriesImport.error = "";
+  renderCurrentRoute();
+  try {
+    const payload = name ? { folder, name } : { folder };
+    await importLocalFactory(payload);
+    state.factoriesImport = { open: false, folder: "", name: "", busy: false, error: "" };
+    if (state.factoriesMachine !== "local" && state.factoriesMachine !== "all") {
+      state.factoriesMachine = "local";
+    }
+    await loadFactories({ silent: true });
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.factoriesImport.error =
+      err && err.message ? err.message : "Could not import that folder.";
+  } finally {
+    state.factoriesImport.busy = false;
+    if (state.route.name === "factories") renderCurrentRoute();
+  }
+}
+
+async function loadMakers({ silent = false } = {}) {
+  if (state.needsSignIn) return;
+  if (!silent) {
+    state.makersLoading = true;
+    state.makersError = "";
+    if (state.route.name === "factories") renderCurrentRoute();
+  }
+  try {
+    const data = await fetchLocalMakers();
+    state.makersUnavailable = false;
+    state.makersData = data || { makers: [] };
+    state.makersError = "";
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    if (err && err.status === 404) {
+      state.makersUnavailable = true;
+      state.makersData = null;
+      state.makersError = "";
+    } else {
+      state.makersError = (err && err.message) || "Could not load makers.";
+    }
+  } finally {
+    state.makersLoading = false;
+    if (!state.needsSignIn && state.route.name === "factories") renderCurrentRoute();
+  }
+}
+
+async function handleMakerSkillSubmit() {
+  if (state.makerSkillForm.submitting || state.needsSignIn) return;
+  const name = String(state.makerSkillForm.name || "").trim();
+  const description = String(state.makerSkillForm.description || "").trim();
+  const instructions = String(state.makerSkillForm.instructions || "").trim();
+  if (!name) {
+    state.makerSkillForm.error = "Enter a skill name first.";
+    renderCurrentRoute();
+    return;
+  }
+  state.makerSkillForm.submitting = true;
+  state.makerSkillForm.error = "";
+  renderCurrentRoute();
+  try {
+    const result = await createMakerSkill({ name, description, instructions });
+    state.makerSkillForm.result = result;
+    state.makerSkillForm.error = "";
+    announce("Skill staged and validated. Not enabled yet.");
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.makerSkillForm.error = (err && err.message) || "Could not build and validate skill.";
+  } finally {
+    state.makerSkillForm.submitting = false;
+    if (!state.needsSignIn && state.route.name === "factories") renderCurrentRoute();
+  }
+}
+
+async function handleMakerMcpSubmit() {
+  if (state.makerMcpForm.submitting || state.needsSignIn) return;
+  const id = String(state.makerMcpForm.id || "").trim();
+  const name = String(state.makerMcpForm.name || "").trim();
+  const toolName = String(state.makerMcpForm.toolName || "").trim();
+  const toolDescription = String(state.makerMcpForm.toolDescription || "").trim();
+  const commandApproved = Boolean(state.makerMcpForm.commandApproved);
+  if (!id || !name || !toolName) {
+    state.makerMcpForm.error = "Enter a server ID, name, and tool name first.";
+    renderCurrentRoute();
+    return;
+  }
+  if (!commandApproved) {
+    state.makerMcpForm.error =
+      "Check the approval box to run the generated server in a scrubbed sandbox and test its tools.";
+    renderCurrentRoute();
+    return;
+  }
+  state.makerMcpForm.submitting = true;
+  state.makerMcpForm.error = "";
+  renderCurrentRoute();
+  try {
+    const result = await createMakerMcp({
+      id,
+      name,
+      tool_name: toolName,
+      tool_description: toolDescription,
+      validate: true,
+      command_approved: commandApproved,
+    });
+    state.makerMcpForm.result = result;
+    state.makerMcpForm.error = "";
+    announce("MCP server registered disabled and sandbox-tested.");
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.makerMcpForm.error = (err && err.message) || "Could not build and test MCP server.";
+  } finally {
+    state.makerMcpForm.submitting = false;
+    if (!state.needsSignIn && state.route.name === "factories") renderCurrentRoute();
+  }
+}
+
+async function handleFactoryLook(rawFolder) {
+  const folder = String(rawFolder || "").trim();
+  if (!folder) {
+    state.factoriesWizard.lookError = "Enter a folder path on this computer first.";
+    renderCurrentRoute();
+    return;
+  }
+  state.factoriesWizard.folder = folder;
+  state.factoriesWizard.lookLoading = true;
+  state.factoriesWizard.lookError = "";
+  state.factoriesWizard.prepareError = "";
+  renderCurrentRoute();
+  try {
+    const res = await fetchLocalLook(folder);
+    state.factoriesWizard.lookResult = res;
+    state.factoriesWizard.folder = (res && res.folder) || folder;
+    if (!state.factoriesWizard.name) {
+      state.factoriesWizard.name = defaultFactoryNameFromFolder(state.factoriesWizard.folder);
+    }
+    const proposed =
+      res && res.proposed_check && Array.isArray(res.proposed_check.commands)
+        ? res.proposed_check.commands[0]
+        : null;
+    if (proposed && proposed.command) {
+      state.factoriesWizard.checkCommand = proposed.command;
+    }
+    const rules = res && Array.isArray(res.agent_rules) ? res.agent_rules[0] : null;
+    if (rules && rules.path) {
+      state.factoriesWizard.rulesFile = rules.path;
+    }
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.factoriesWizard.lookError = err && err.message ? err.message : "Could not inspect that folder.";
+    state.factoriesWizard.lookResult = null;
+  } finally {
+    state.factoriesWizard.lookLoading = false;
+    if (state.route.name === "factories") renderCurrentRoute();
+  }
+}
+
+async function handleFactoryPrepare() {
+  const w = state.factoriesWizard;
+  const folder = String(w.folder || "").trim();
+  const name = String(w.name || "").trim();
+  const checkCmd = String(w.checkCommand || "").trim();
+  if (!folder || !name) {
+    w.prepareError = "Enter both a folder path and a factory name.";
+    renderCurrentRoute();
+    return;
+  }
+  w.prepareLoading = true;
+  w.prepareError = "";
+  w.prepareErrorCommand = "";
+  renderCurrentRoute();
+  try {
+    const payload = {
+      folder,
+      name,
+      checks: checkCmd ? [checkCmd] : [],
+      worker: String(w.worker || "auto").trim() || "auto",
+      level: w.level || "guarded",
+    };
+    if (String(w.rulesFile || "").trim()) {
+      payload.rules_file = String(w.rulesFile).trim();
+    }
+    const res = await prepareLocalFactory(payload);
+    w.prepareResult = res;
+    w.step = 2;
+    w.trustConfirmed = false;
+    w.confirmError = "";
+    w.confirmErrorCode = "";
+    w.confirmFailedCommand = "";
+    w.confirmOutputTail = "";
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    w.prepareError = err && err.message ? err.message : "Could not prepare that factory.";
+    w.prepareErrorCommand = (err && err.command) || "";
+    noteWorkLevelError(err);
+  } finally {
+    w.prepareLoading = false;
+    if (state.route.name === "factories") renderCurrentRoute();
+  }
+}
+
+async function handleFactoryConfirm() {
+  const w = state.factoriesWizard;
+  if (!w.prepareResult || !w.prepareResult.confirm_id || !w.trustConfirmed) return;
+  w.confirmLoading = true;
+  w.confirmError = "";
+  w.confirmErrorCode = "";
+  w.confirmErrorCommand = "";
+  w.confirmFailedCommand = "";
+  w.confirmOutputTail = "";
+  renderCurrentRoute();
+  try {
+    const payload = {
+      confirm_id: w.prepareResult.confirm_id,
+      trust: true,
+    };
+    if (w.prepareResult.autonomous && w.prepareResult.recipe && w.prepareResult.recipe.name) {
+      payload.confirm = w.prepareResult.recipe.name;
+    }
+    const res = await confirmLocalFactory(payload);
+    w.confirmResult = res;
+    w.step = 3;
+    const createdName = (res && res.recipe && res.recipe.name) || w.name;
+    await loadFactories({ silent: true });
+    if (createdName) {
+      await openFactoryGraph(createdName);
+    }
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    w.confirmError = err && err.message ? err.message : "Could not save that factory.";
+    w.confirmErrorCode = (err && err.code) || "";
+    w.confirmErrorCommand = (err && err.command) || "";
+    noteWorkLevelError(err);
+    w.confirmFailedCommand = (err && err.failedCommand) || "";
+    w.confirmOutputTail = (err && err.outputTail) || "";
+  } finally {
+    w.confirmLoading = false;
+    if (state.route.name === "factories") renderCurrentRoute();
+  }
+}
+
+async function openFactoryGraph(name) {
+  state.factoryGraphName = name;
+  state.factoryGraphLoading = true;
+  state.factoryGraphError = "";
+  state.factoryGraphData = null;
+  state.factoryGraphZoom = 1;
+  state.factorySelectedNodeId = "";
+  if (state.route.name === "factories") renderCurrentRoute();
+  try {
+    const graph = await fetchLocalFactoryGraph(name);
+    state.factoryGraphData = graph;
+    state.factoryGraphError = "";
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.factoryGraphError = err && err.message ? err.message : "Could not load the pipeline graph.";
+  } finally {
+    state.factoryGraphLoading = false;
+    if (state.route.name === "factories") renderCurrentRoute();
+  }
+}
+
+async function handleFactoryRun(name) {
+  const task = String(state.factoryRunState.task || "").trim();
+  if (!task) {
+    state.factoryRunState.error = "Describe the task before running.";
+    renderCurrentRoute();
+    return;
+  }
+  state.factoryRunState.loading = true;
+  state.factoryRunState.error = "";
+  state.factoryRunState.result = null;
+  renderCurrentRoute();
+  try {
+    const res = await runLocalFactory(name, {
+      task,
+      dry_run: Boolean(state.factoryRunState.dryRun),
+    });
+    state.factoryRunState.result = res;
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.factoryRunState.error = err && err.message ? err.message : "Could not run that task.";
+  } finally {
+    state.factoryRunState.loading = false;
+    if (state.route.name === "factories") renderCurrentRoute();
+  }
+}
+
+async function handleFactoryLevelSubmit(factory) {
+  const ls = state.factoryLevelState;
+  const payload = { level: ls.choice };
+  if (ls.choice === "autonomous") {
+    if (state.level !== "build") return;
+    payload.minutes_per_run = Number(ls.minutesPerRun) || 20;
+    payload.runs_at_once = Number(ls.runsAtOnce) || 1;
+    payload.runs_per_day = Number(ls.runsPerDay) || 5;
+    payload.confirm = String(ls.confirmName || "").trim();
+  }
+  ls.saving = true;
+  ls.error = "";
+  ls.errorCommand = "";
+  renderCurrentRoute();
+  try {
+    await updateLocalFactoryLevel(factory.name, payload);
+    state.factoryLevelPanelName = "";
+    await loadFactories({ silent: true });
+    if (state.factoryGraphName === factory.name) {
+      await openFactoryGraph(factory.name);
+    }
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    ls.error = err && err.message ? err.message : "Could not update the factory level.";
+    ls.errorCommand = (err && err.command) || "";
+    noteWorkLevelError(err);
+  } finally {
+    ls.saving = false;
+    if (state.route.name === "factories") renderCurrentRoute();
+  }
+}
+
+async function handleFactoryDelete(name) {
+  state.factoryDeletingName = name;
+  delete state.factoriesActionErrorsByName[name];
+  renderCurrentRoute();
+  try {
+    await deleteLocalFactory(name);
+    state.factoryConfirmDeleteName = "";
+    if (state.factoryGraphName === name) {
+      state.factoryGraphName = "";
+      state.factoryGraphData = null;
+      state.factorySelectedNodeId = "";
+    }
+    if (state.factoryRunPanelName === name) state.factoryRunPanelName = "";
+    if (state.factoryLevelPanelName === name) state.factoryLevelPanelName = "";
+    await loadFactories({ silent: true });
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.factoriesActionErrorsByName[name] =
+      err && err.message ? err.message : "Could not delete that factory.";
+  } finally {
+    state.factoryDeletingName = "";
+    if (state.route.name === "factories") renderCurrentRoute();
+  }
+}
+
+async function loadMachines({ fresh = false } = {}) {
+  if (state.needsSignIn) return;
+  state.machinesLoading = true;
+  state.machinesError = "";
+  if (state.route.name === "machines") renderCurrentRoute();
+  try {
+    const report = await fetchLocalMachines({ fresh });
+    state.machinesData = report;
+    state.machinesError = "";
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.machinesError = err && err.message ? err.message : "Could not load machines.";
+  } finally {
+    state.machinesLoading = false;
+    if (!state.needsSignIn && state.route.name === "machines") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+async function handleCheckMachine(name) {
+  if (!name || state.checkingMachines.has(name) || state.needsSignIn) return;
+  state.checkingMachines.add(name);
+  state.machineCheckErrors = { ...state.machineCheckErrors, [name]: "" };
+  if (state.route.name === "machines") renderCurrentRoute();
+  try {
+    const res = await checkLocalMachine(name);
+    if (res && res.machine && state.machinesData && Array.isArray(state.machinesData.machines)) {
+      state.machinesData = {
+        ...state.machinesData,
+        checked_at: res.checked_at || state.machinesData.checked_at,
+        machines: state.machinesData.machines.map((m) =>
+          m.name === name ? res.machine : m,
+        ),
+      };
+    }
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.machineCheckErrors = {
+      ...state.machineCheckErrors,
+      [name]: err && err.message ? err.message : "Could not check that machine.",
+    };
+  } finally {
+    state.checkingMachines.delete(name);
+    if (!state.needsSignIn && state.route.name === "machines") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+async function loadPlugins({ fresh = false } = {}) {
+  if (state.needsSignIn) return;
+  state.pluginsLoading = true;
+  state.pluginsError = "";
+  if (state.route.name === "plugins") renderCurrentRoute();
+  try {
+    const pluginsReport = await fetchLocalPlugins({ fresh });
+    state.pluginsData = pluginsReport;
+    state.pluginsError = "";
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.pluginsError = err && err.message ? err.message : "Could not load plugins.";
+  } finally {
+    state.pluginsLoading = false;
+    if (!state.needsSignIn && state.route.name === "plugins") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+async function loadCustomMcpServers({ silent = false } = {}) {
+  if (state.needsSignIn) return;
+  if (!silent) {
+    state.mcpLoading = true;
+    state.mcpError = "";
+    if (state.route.name === "plugins") renderCurrentRoute();
+  }
+  try {
+    const report = await fetchCustomMcpServers();
+    const list = Array.isArray(report && report.servers)
+      ? report.servers
+      : Array.isArray(report)
+        ? report
+        : [];
+    state.mcpServers = list;
+    state.mcpUnavailable = false;
+    state.mcpError = "";
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    if (err && err.status === 404) {
+      state.mcpUnavailable = true;
+      state.mcpServers = [];
+      state.mcpError = "";
+    } else {
+      state.mcpUnavailable = false;
+      state.mcpError = err && err.message ? err.message : "Could not load custom MCP servers.";
+    }
+  } finally {
+    state.mcpLoading = false;
+    if (!state.needsSignIn && state.route.name === "plugins") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+async function handleAddCustomMcpServer() {
+  if (state.needsSignIn || state.mcpAdding) return;
+  const f = state.mcpForm;
+  const id = String(f.id || "").trim();
+  const name = String(f.name || "").trim();
+  if (!id || !name) {
+    state.mcpFormError = "Enter both an ID and a name.";
+    renderCurrentRoute();
+    return;
+  }
+  let transport;
+  if (f.kind === "http") {
+    const url = String(f.url || "").trim();
+    if (!url) {
+      state.mcpFormError = "Enter an HTTP or SSE URL.";
+      renderCurrentRoute();
+      return;
+    }
+    transport = { kind: "http", url };
+  } else {
+    const command = String(f.command || "").trim();
+    if (!command) {
+      state.mcpFormError = "Enter a local command to run.";
+      renderCurrentRoute();
+      return;
+    }
+    const args = String(f.args || "")
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean);
+    transport = { kind: "stdio", command, args, env_keys: [] };
+  }
+
+  state.mcpAdding = true;
+  state.mcpFormError = "";
+  state.mcpNotice = "";
+  renderCurrentRoute();
+  try {
+    const created = await createCustomMcpServer({ id, name, transport });
+    const server = created && created.server ? created.server : created;
+    const current = Array.isArray(state.mcpServers) ? state.mcpServers : [];
+    state.mcpServers = [...current.filter((s) => s && s.id !== server.id), server];
+    state.mcpForm = { kind: f.kind, id: "", name: "", command: "", args: "", url: "" };
+    state.mcpNotice = "Added \"" + (server.name || server.id) + "\" (starts disabled).";
+    announce(state.mcpNotice);
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.mcpFormError = err && err.message ? err.message : "Could not add custom MCP server.";
+  } finally {
+    state.mcpAdding = false;
+    if (!state.needsSignIn && state.route.name === "plugins") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+async function handleToggleCustomMcpServer(id, enabled) {
+  if (!id || state.needsSignIn) return;
+  state.mcpTogglingId = id;
+  state.mcpActionErrorById = { ...state.mcpActionErrorById, [id]: "" };
+  state.mcpNotice = "";
+  renderCurrentRoute();
+  try {
+    const resp = await setCustomMcpServerEnabled(id, enabled);
+    const updated = resp && resp.server ? resp.server : resp;
+    const nextEnabled = updated && typeof updated.enabled === "boolean" ? updated.enabled : Boolean(enabled);
+    state.mcpServers = (state.mcpServers || []).map((s) =>
+      s && s.id === id ? { ...s, ...(updated || {}), enabled: nextEnabled } : s,
+    );
+    announce((nextEnabled ? "Enabled " : "Disabled ") + id + ".");
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.mcpActionErrorById = {
+      ...state.mcpActionErrorById,
+      [id]: err && err.message ? err.message : "Could not update server state.",
+    };
+  } finally {
+    state.mcpTogglingId = "";
+    if (!state.needsSignIn && state.route.name === "plugins") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+async function handleValidateCustomMcpServer(id) {
+  if (!id || state.needsSignIn) return;
+  state.mcpValidatingId = id;
+  state.mcpValidationErrorById = { ...state.mcpValidationErrorById, [id]: "" };
+  state.mcpActionErrorById = { ...state.mcpActionErrorById, [id]: "" };
+  renderCurrentRoute();
+  try {
+    const report = await validateCustomMcpServer(id, { commandApproved: true });
+    state.mcpConfirmValidateId = "";
+    state.mcpValidationById = { ...state.mcpValidationById, [id]: report };
+    const count = Array.isArray(report && report.tools) ? report.tools.length : 0;
+    announce("Sandbox test finished with " + count + " discovered tools.");
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.mcpValidationErrorById = {
+      ...state.mcpValidationErrorById,
+      [id]: err && err.message ? err.message : "Sandbox test failed.",
+    };
+  } finally {
+    state.mcpValidatingId = "";
+    if (!state.needsSignIn && state.route.name === "plugins") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+async function handleDeleteCustomMcpServer(id) {
+  if (!id || state.needsSignIn) return;
+  state.mcpDeletingId = id;
+  state.mcpActionErrorById = { ...state.mcpActionErrorById, [id]: "" };
+  state.mcpNotice = "";
+  renderCurrentRoute();
+  try {
+    await deleteCustomMcpServer(id);
+    state.mcpServers = (state.mcpServers || []).filter((s) => s && s.id !== id);
+    if (state.mcpConfirmValidateId === id) state.mcpConfirmValidateId = "";
+    const nextVal = { ...state.mcpValidationById };
+    delete nextVal[id];
+    state.mcpValidationById = nextVal;
+    state.mcpNotice = "Removed \"" + id + "\".";
+    announce(state.mcpNotice);
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.mcpActionErrorById = {
+      ...state.mcpActionErrorById,
+      [id]: err && err.message ? err.message : "Could not remove server.",
+    };
+  } finally {
+    state.mcpDeletingId = "";
+    if (!state.needsSignIn && state.route.name === "plugins") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+async function loadSessions({ folder = "", silent = false } = {}) {
+  if (state.needsSignIn) return;
+  if (!silent) {
+    state.sessionsLoading = true;
+    state.sessionsError = "";
+    if (state.route.name === "sessions") renderCurrentRoute();
+  }
+  try {
+    const report = await fetchLocalSessions(folder || undefined, 50);
+    state.sessionsData = report;
+    if (!state.sessionsFolder && report && report.folder) {
+      state.sessionsFolder = report.folder;
+    }
+    state.sessionsError = "";
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.sessionsError = err && err.message ? err.message : "Could not load coding sessions.";
+  } finally {
+    state.sessionsLoading = false;
+    if (!state.needsSignIn && state.route.name === "sessions") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+async function selectSession(id) {
+  if (!id || state.needsSignIn) return;
+  state.sessionsSelectedId = id;
+  state.sessionsDetailLoading = true;
+  state.sessionsDetailError = "";
+  state.sessionsActionError = "";
+  state.sessionsActionNotice = "";
+  if (state.route.name === "sessions") renderCurrentRoute();
+  const folder = (state.sessionsData && state.sessionsData.folder) || state.sessionsFolder || "";
+  try {
+    const detail = await fetchLocalSessionDetail(id, { folder, limit: 50 });
+    if (state.sessionsSelectedId === id) {
+      state.sessionsDetailData = detail;
+      state.sessionsDetailError = "";
+    }
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    if (state.sessionsSelectedId === id) {
+      state.sessionsDetailError =
+        err && err.message ? err.message : "Could not load session details.";
+    }
+  } finally {
+    if (state.sessionsSelectedId === id) {
+      state.sessionsDetailLoading = false;
+    }
+    if (!state.needsSignIn && state.route.name === "sessions") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+async function handleEndSession(id, folder) {
+  if (!id || state.needsSignIn || state.sessionsEndingId) return;
+  state.sessionsEndingId = id;
+  state.sessionsActionError = "";
+  state.sessionsActionNotice = "";
+  renderCurrentRoute();
+  try {
+    const resp = await endLocalSession(id, { folder });
+    const endedAt = (resp && resp.ended_at) || new Date().toISOString();
+    if (state.sessionsData && Array.isArray(state.sessionsData.sessions)) {
+      state.sessionsData = {
+        ...state.sessionsData,
+        sessions: state.sessionsData.sessions.map((s) =>
+          s && s.id === id ? { ...s, ended: true, ended_at: endedAt } : s,
+        ),
+      };
+    }
+    if (state.sessionsDetailData && state.sessionsDetailData.id === id) {
+      state.sessionsDetailData = { ...state.sessionsDetailData, ended: true, ended_at: endedAt };
+    }
+    state.sessionsActionNotice = "Session marked as ended.";
+    announce(state.sessionsActionNotice);
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.sessionsActionError = err && err.message ? err.message : "Could not end session.";
+  } finally {
+    state.sessionsEndingId = "";
+    if (!state.needsSignIn && state.route.name === "sessions") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+async function handleResumeSession(id, folder) {
+  if (!id || state.needsSignIn || state.sessionsResumingId) return;
+  state.sessionsResumingId = id;
+  state.sessionsActionError = "";
+  state.sessionsActionNotice = "";
+  renderCurrentRoute();
+  try {
+    const resp = await resumeLocalSession(id, { folder });
+    state.sessionsResumeById = { ...state.sessionsResumeById, [id]: resp };
+    if (state.sessionsData && Array.isArray(state.sessionsData.sessions)) {
+      state.sessionsData = {
+        ...state.sessionsData,
+        sessions: state.sessionsData.sessions.map((s) =>
+          s && s.id === id ? { ...s, ended: false, ended_at: null } : s,
+        ),
+      };
+    }
+    if (state.sessionsDetailData && state.sessionsDetailData.id === id) {
+      state.sessionsDetailData = { ...state.sessionsDetailData, ended: false, ended_at: null };
+    }
+    state.sessionsActionNotice = "Resume command ready.";
+    announce(state.sessionsActionNotice);
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.sessionsActionError = err && err.message ? err.message : "Could not prepare resume command.";
+  } finally {
+    state.sessionsResumingId = "";
+    if (!state.needsSignIn && state.route.name === "sessions") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+async function loadPluginTools(accountId) {
+  if (!accountId || state.needsSignIn) return;
+  state.pluginToolsByAccount = {
+    ...state.pluginToolsByAccount,
+    [accountId]: { loading: true, unavailable: false, message: "", error: "", data: null },
+  };
+  state.pluginToolsSaved = { ...state.pluginToolsSaved, [accountId]: "" };
+  state.pluginToolsSaveErrors = { ...state.pluginToolsSaveErrors, [accountId]: "" };
+  if (state.route.name === "plugins") renderCurrentRoute();
+
+  try {
+    const report = await fetchLocalPluginTools(accountId);
+    const tools = Array.isArray(report && report.tools) ? report.tools : [];
+    const allowedSet = new Set(tools.filter((t) => t && t.allowed).map((t) => t.name));
+    state.pluginToolsByAccount = {
+      ...state.pluginToolsByAccount,
+      [accountId]: { loading: false, unavailable: false, message: "", error: "", data: report },
+    };
+    state.pluginToolDrafts = { ...state.pluginToolDrafts, [accountId]: allowedSet };
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    if (err && err.status === 404) {
+      state.pluginToolsByAccount = {
+        ...state.pluginToolsByAccount,
+        [accountId]: {
+          loading: false,
+          unavailable: true,
+          message: "Tool settings are not available for this plugin yet.",
+          error: "",
+          data: null,
+        },
+      };
+    } else {
+      state.pluginToolsByAccount = {
+        ...state.pluginToolsByAccount,
+        [accountId]: {
+          loading: false,
+          unavailable: false,
+          message: "",
+          error: err && err.message ? err.message : "Could not load tools for this plugin.",
+          data: null,
+        },
+      };
+    }
+  } finally {
+    if (!state.needsSignIn && state.route.name === "plugins") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+function handleTogglePluginTool(accountId, toolName, allowed) {
+  if (!accountId || !toolName) return;
+  const prev = state.pluginToolDrafts[accountId];
+  const next = new Set(prev instanceof Set ? prev : []);
+  if (allowed) next.add(toolName);
+  else next.delete(toolName);
+  state.pluginToolDrafts = { ...state.pluginToolDrafts, [accountId]: next };
+  state.pluginToolsSaved = { ...state.pluginToolsSaved, [accountId]: "" };
+  state.pluginToolsSaveErrors = { ...state.pluginToolsSaveErrors, [accountId]: "" };
+  if (state.route.name === "plugins") renderCurrentRoute();
+}
+
+function handleAllowReadOnlyPluginTools(accountId) {
+  const entry = state.pluginToolsByAccount[accountId];
+  const tools = entry && entry.data && Array.isArray(entry.data.tools) ? entry.data.tools : [];
+  if (!tools.length) return;
+  const prev = state.pluginToolDrafts[accountId];
+  const next = new Set(prev instanceof Set ? prev : []);
+  for (const t of tools) {
+    if (t && t.reads_only && t.name) next.add(t.name);
+  }
+  state.pluginToolDrafts = { ...state.pluginToolDrafts, [accountId]: next };
+  state.pluginToolsSaved = { ...state.pluginToolsSaved, [accountId]: "" };
+  state.pluginToolsSaveErrors = { ...state.pluginToolsSaveErrors, [accountId]: "" };
+  if (state.route.name === "plugins") renderCurrentRoute();
+}
+
+async function handleSavePluginTools(accountId) {
+  if (!accountId || state.pluginToolsSaving[accountId] || state.needsSignIn) return;
+  const draft = state.pluginToolDrafts[accountId];
+  const allowed = draft instanceof Set ? Array.from(draft) : [];
+  state.pluginToolsSaving = { ...state.pluginToolsSaving, [accountId]: true };
+  state.pluginToolsSaved = { ...state.pluginToolsSaved, [accountId]: "" };
+  state.pluginToolsSaveErrors = { ...state.pluginToolsSaveErrors, [accountId]: "" };
+  if (state.route.name === "plugins") renderCurrentRoute();
+
+  try {
+    const res = await saveLocalPluginTools(accountId, allowed);
+    const savedAllowed = Array.isArray(res && res.allowed) ? res.allowed : allowed;
+    const nextSet = new Set(savedAllowed);
+    state.pluginToolDrafts = { ...state.pluginToolDrafts, [accountId]: nextSet };
+    const existing = state.pluginToolsByAccount[accountId];
+    if (existing && existing.data && Array.isArray(existing.data.tools)) {
+      state.pluginToolsByAccount = {
+        ...state.pluginToolsByAccount,
+        [accountId]: {
+          ...existing,
+          data: {
+            ...existing.data,
+            tools: existing.data.tools.map((t) => ({ ...t, allowed: nextSet.has(t.name) })),
+          },
+        },
+      };
+    }
+    state.pluginToolsSaved = {
+      ...state.pluginToolsSaved,
+      [accountId]: "Saved tool permissions.",
+    };
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.pluginToolsSaveErrors = {
+      ...state.pluginToolsSaveErrors,
+      [accountId]: err && err.message ? err.message : "Could not save tool permissions.",
+    };
+  } finally {
+    state.pluginToolsSaving = { ...state.pluginToolsSaving, [accountId]: false };
+    if (!state.needsSignIn && state.route.name === "plugins") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+// --- Packs ---
+
+function stopPackJobPolling() {
+  state.packJobPollSeq += 1;
+  if (state.packJobPollTimer) {
+    window.clearTimeout(state.packJobPollTimer);
+    state.packJobPollTimer = null;
+  }
+}
+
+function setStoredPackJobId(jobId) {
+  state.packActiveJobId = jobId || "";
+  writeSession(PACK_JOB_STORAGE_KEY, state.packActiveJobId);
+}
+
+async function loadPacks({ silent = false } = {}) {
+  if (state.needsSignIn) return;
+  if (!silent) {
+    state.packsLoading = true;
+    state.packsError = "";
+    if (state.route.name === "packs") renderCurrentRoute();
+  }
+  try {
+    const report = await fetchLocalPacks();
+    state.packsData = report;
+    state.packsError = "";
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.packsError = err && err.message ? err.message : "Could not load packs.";
+  } finally {
+    state.packsLoading = false;
+    if (!state.needsSignIn && state.route.name === "packs") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+async function loadPackPlan(packId) {
+  if (!packId || state.needsSignIn) return;
+  state.packPlanLoadingById = { ...state.packPlanLoadingById, [packId]: true };
+  state.packPlanErrorsById = { ...state.packPlanErrorsById, [packId]: "" };
+  if (state.route.name === "packs") renderCurrentRoute();
+
+  try {
+    const withoutLocalModel = Boolean(state.packWithoutLocalModelById[packId]);
+    const plan = await fetchLocalPackPlan(packId, { withoutLocalModel });
+    state.packPlansById = { ...state.packPlansById, [packId]: plan };
+    state.packPlanErrorsById = { ...state.packPlanErrorsById, [packId]: "" };
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.packPlanErrorsById = {
+      ...state.packPlanErrorsById,
+      [packId]: err && err.message ? err.message : "Could not load the plan for this pack.",
+    };
+  } finally {
+    state.packPlanLoadingById = { ...state.packPlanLoadingById, [packId]: false };
+    if (!state.needsSignIn && state.route.name === "packs") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+function handleTogglePack(packId, isOpen) {
+  if (isOpen) {
+    state.expandedPackIds.add(packId);
+    renderCurrentRoute();
+    loadPackPlan(packId);
+  } else {
+    state.expandedPackIds.delete(packId);
+    if (state.packConfirmingRemoveId === packId) {
+      state.packConfirmingRemoveId = "";
+    }
+    renderCurrentRoute();
+  }
+}
+
+function handleTogglePackWithoutLocalModel(packId, withoutLocalModel) {
+  state.packWithoutLocalModelById = {
+    ...state.packWithoutLocalModelById,
+    [packId]: Boolean(withoutLocalModel),
+  };
+  loadPackPlan(packId);
+}
+
+async function pollPackJob(jobId) {
+  if (!jobId || state.needsSignIn) return;
+  stopPackJobPolling();
+  const seq = state.packJobPollSeq;
+  try {
+    const job = await fetchLocalPackJob(jobId);
+    if (seq !== state.packJobPollSeq) return;
+    state.packActiveJob = job;
+    state.packJobError = "";
+    const jobState = String((job && job.state) || "").toLowerCase();
+    const isActive = jobState === "waiting" || jobState === "running";
+    if (isActive) {
+      setStoredPackJobId(job.job_id || jobId);
+      if (state.route.name === "packs") renderCurrentRoute();
+      state.packJobPollTimer = window.setTimeout(() => {
+        if (seq === state.packJobPollSeq && state.packActiveJobId === (job.job_id || jobId)) {
+          pollPackJob(job.job_id || jobId);
+        }
+      }, 600);
+    } else {
+      setStoredPackJobId("");
+      state.packStoppingJob = false;
+      if (state.route.name === "packs") renderCurrentRoute();
+      await loadPacks({ silent: true });
+      if (job && job.pack_id && state.expandedPackIds.has(job.pack_id)) {
+        loadPackPlan(job.pack_id);
+      }
+    }
+  } catch (err) {
+    if (seq !== state.packJobPollSeq) return;
+    if (err && err.unauthorized) return;
+    if (err && err.status === 404) {
+      setStoredPackJobId("");
+      state.packActiveJob = null;
+      state.packJobError = "";
+      state.packStoppingJob = false;
+      if (state.route.name === "packs") {
+        renderCurrentRoute();
+        loadPacks({ silent: true });
+      }
+    } else {
+      state.packJobError = err && err.message ? err.message : "Could not check setup progress.";
+      if (state.route.name === "packs") renderCurrentRoute();
+    }
+  }
+}
+
+async function handleStartPackSetup(packId, opts = false) {
+  if (!packId || state.packStartingId || state.needsSignIn) return;
+  const withoutLocalModel =
+    typeof opts === "object" && opts !== null ? Boolean(opts.withoutLocalModel) : Boolean(opts);
+  const downloadOwnModel =
+    typeof opts === "object" && opts !== null ? Boolean(opts.downloadOwnModel) : false;
+  state.packStartingId = packId;
+  stopPackJobPolling();
+  state.packActionErrorsById = { ...state.packActionErrorsById, [packId]: "" };
+  state.packJobError = "";
+  if (state.route.name === "packs") renderCurrentRoute();
+
+  try {
+    const job = await startLocalPackSetup(packId, { withoutLocalModel, downloadOwnModel });
+    state.packActiveJob = job;
+    const jobId = job && job.job_id ? job.job_id : "";
+    if (jobId) {
+      setStoredPackJobId(jobId);
+      if (state.route.name === "packs") renderCurrentRoute();
+      const jobState = String((job && job.state) || "").toLowerCase();
+      if (jobState === "waiting" || jobState === "running") {
+        state.packJobPollTimer = window.setTimeout(() => pollPackJob(jobId), 400);
+      } else {
+        setStoredPackJobId("");
+        await loadPacks({ silent: true });
+        if (state.expandedPackIds.has(packId)) loadPackPlan(packId);
+      }
+    }
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.packActionErrorsById = {
+      ...state.packActionErrorsById,
+      [packId]: err && err.message ? err.message : "Could not start pack setup.",
+    };
+  } finally {
+    state.packStartingId = "";
+    if (!state.needsSignIn && state.route.name === "packs") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+async function handleStopPackJob(jobId) {
+  if (!jobId || state.packStoppingJob || state.needsSignIn) return;
+  state.packStoppingJob = true;
+  stopPackJobPolling();
+  state.packJobError = "";
+  if (state.route.name === "packs") renderCurrentRoute();
+
+  try {
+    const job = await stopLocalPackJob(jobId);
+    state.packActiveJob = job;
+    const jobState = String((job && job.state) || "").toLowerCase();
+    if (jobState !== "waiting" && jobState !== "running") {
+      stopPackJobPolling();
+      setStoredPackJobId("");
+      await loadPacks({ silent: true });
+      if (job && job.pack_id && state.expandedPackIds.has(job.pack_id)) {
+        loadPackPlan(job.pack_id);
+      }
+    }
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.packJobError = err && err.message ? err.message : "Could not stop setup.";
+  } finally {
+    state.packStoppingJob = false;
+    if (!state.needsSignIn && state.route.name === "packs") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+function handleDismissPackJob() {
+  stopPackJobPolling();
+  setStoredPackJobId("");
+  state.packActiveJob = null;
+  state.packJobError = "";
+  state.packStoppingJob = false;
+  if (state.route.name === "packs") renderCurrentRoute();
+}
+
+async function handleRemovePack(packId) {
+  if (!packId || state.packRemovingId || state.needsSignIn) return;
+  state.packRemovingId = packId;
+  state.packActionErrorsById = { ...state.packActionErrorsById, [packId]: "" };
+  if (state.route.name === "packs") renderCurrentRoute();
+
+  try {
+    const report = await removeLocalPack(packId);
+    state.packConfirmingRemoveId = "";
+    state.packRemoveResultsById = { ...state.packRemoveResultsById, [packId]: report };
+    await loadPacks({ silent: true });
+    if (state.expandedPackIds.has(packId)) {
+      loadPackPlan(packId);
+    }
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.packActionErrorsById = {
+      ...state.packActionErrorsById,
+      [packId]: err && err.message ? err.message : "Could not remove this pack.",
+    };
+  } finally {
+    state.packRemovingId = "";
+    if (!state.needsSignIn && state.route.name === "packs") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+async function loadKits({ fresh = false } = {}) {
+  if (state.needsSignIn) return;
+  state.kitsLoading = true;
+  state.pluginsError = "";
+  if (state.route.name === "plugins") renderCurrentRoute();
+  try {
+    const kitsReport = await fetchLocalKits({ fresh });
+    state.kitsData = kitsReport;
+    state.pluginsError = "";
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.pluginsError = err && err.message ? err.message : "Could not load starter kits.";
+  } finally {
+    state.kitsLoading = false;
+    if (!state.needsSignIn && state.route.name === "plugins") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+async function loadComputer({ fresh = false } = {}) {
+  if (state.needsSignIn) return;
+  if (fresh && (state.hardware || state.doctor || state.servers)) {
+    state.computerRefreshing = true;
+  } else {
+    state.computerLoading = true;
+  }
+  state.computerError = "";
+  if (state.route.name === "computer") renderCurrentRoute();
+
+  try {
+    const [hw, doc, srv] = await Promise.all([
+      fetchLocalHardware({ fresh }),
+      fetchLocalDoctor({ fresh }),
+      fetchLocalServers({ fresh }),
+    ]);
+    state.hardware = hw;
+    state.doctor = doc;
+    state.servers = srv;
+    state.computerError = "";
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.computerError = err && err.message ? err.message : "Could not inspect this computer.";
+  } finally {
+    state.computerLoading = false;
+    state.computerRefreshing = false;
+    if (!state.needsSignIn && state.route.name === "computer") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+async function loadModels({ fresh = false } = {}) {
+  if (state.needsSignIn) return;
+  state.modelsLoading = true;
+  state.modelsError = "";
+  if (state.route.name === "models") renderCurrentRoute();
+
+  try {
+    const [recRes, listRes, lanesRes] = await Promise.allSettled([
+      fetchLocalRecommendation({ fresh }),
+      fetchLocalModels({ fresh }),
+      fetchLocalLanes({ fresh }),
+    ]);
+
+    for (const r of [recRes, listRes, lanesRes]) {
+      if (r.status === "rejected" && r.reason && r.reason.unauthorized) return;
+    }
+
+    if (lanesRes.status === "fulfilled") {
+      state.lanesUnavailable = false;
+      state.lanesData = lanesRes.value;
+      state.lanesError = "";
+    } else if (lanesRes.reason && lanesRes.reason.status === 404) {
+      state.lanesUnavailable = true;
+      state.lanesData = null;
+      state.lanesError = "";
+    }
+
+    if (recRes.status === "fulfilled" && listRes.status === "fulfilled") {
+      state.recommendation = recRes.value;
+      state.models = listRes.value;
+      state.modelsError = "";
+    } else {
+      if (recRes.status === "fulfilled") state.recommendation = recRes.value;
+      if (listRes.status === "fulfilled") state.models = listRes.value;
+      const err =
+        (recRes.status === "rejected" && recRes.reason) ||
+        (listRes.status === "rejected" && listRes.reason);
+      state.modelsError = err && err.message ? err.message : "Could not load models.";
+    }
+    syncLevelDefaultFromSetup({ rerender: false });
+  } finally {
+    state.modelsLoading = false;
+    if (!state.needsSignIn && state.route.name === "models") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+async function loadSettings({ silent = false, fresh = false } = {}) {
+  if (state.needsSignIn) return;
+  loadWorkLevel();
+  loadPhonePairStatus();
+  if (!silent) {
+    state.routeLoading = true;
+    state.routeError = "";
+    state.lanesLoading = true;
+    state.lanesError = "";
+    state.updateStatusLoading = true;
+    if (modelOrderSupported()) {
+      state.modelOrderLoading = true;
+      state.modelOrderError = "";
+    }
+    if (state.route.name === "settings") renderCurrentRoute();
+  }
+  try {
+    const wantOrder = modelOrderSupported();
+    const [routeRes, lanesRes, updateRes, orderRes] = await Promise.allSettled([
+      fetchWorkbenchRoute(),
+      fetchLocalLanes({ fresh }),
+      fetchUpdateStatus(),
+      wantOrder ? fetchModelOrder() : Promise.resolve(null),
+    ]);
+
+    if (wantOrder) {
+      if (orderRes.status === "fulfilled") {
+        state.modelOrder = orderRes.value && typeof orderRes.value === "object" ? orderRes.value : null;
+        state.modelOrderError = "";
+      } else {
+        const err = orderRes.reason;
+        if (err && err.unauthorized) return;
+        if (err && err.status === 404) {
+          state.modelOrderMissing = true;
+          state.modelOrder = null;
+          state.modelOrderError = "";
+        } else {
+          state.modelOrderError = (err && err.message) || "Could not load the order of the models.";
+        }
+      }
+    }
+
+    if (routeRes.status === "fulfilled") {
+      state.workbenchRoute = routeRes.value;
+      state.routeError = "";
+    } else {
+      const err = routeRes.reason;
+      if (err && err.unauthorized) return;
+      state.routeError = err && err.message ? err.message : "Could not load run route.";
+    }
+
+    if (lanesRes.status === "fulfilled") {
+      state.lanesUnavailable = false;
+      state.lanesData = lanesRes.value;
+      state.lanesError = "";
+    } else {
+      const err = lanesRes.reason;
+      if (err && err.unauthorized) return;
+      if (err && err.status === 404) {
+        state.lanesUnavailable = true;
+        state.lanesData = null;
+        state.lanesError = "";
+      } else {
+        state.lanesUnavailable = false;
+        state.lanesError = err && err.message ? err.message : "Could not load models.";
+      }
+    }
+
+    if (updateRes.status === "fulfilled") {
+      state.updateStatusUnavailable = false;
+      state.updateStatusData = updateRes.value;
+    } else {
+      const err = updateRes.reason;
+      if (err && err.unauthorized) return;
+      state.updateStatusUnavailable = true;
+      state.updateStatusData = null;
+    }
+    syncLevelDefaultFromSetup({ rerender: false });
+  } finally {
+    state.routeLoading = false;
+    state.lanesLoading = false;
+    state.updateStatusLoading = false;
+    state.modelOrderLoading = false;
+    if (!state.needsSignIn && state.route.name === "settings") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+async function saveWorkbenchRoute(policy) {
+  if (state.routeSaving || state.routePickSaving || state.needsSignIn) return;
+  state.settingsFocus = { selector: '[data-route-choice="' + policy + '"]' };
+  state.routeSaving = true;
+  state.routeError = "";
+  state.routeSavedMessage = "";
+  if (state.route.name === "settings") renderCurrentRoute();
+  try {
+    const updated = await updateWorkbenchRoute(policy);
+    state.workbenchRoute = updated;
+    state.routeSavedMessage =
+      "Saved: " + (updated && updated.policy_label ? updated.policy_label : policy) + ".";
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.routeError = serverSentence(err, "Could not update run route.");
+  } finally {
+    state.routeSaving = false;
+    if (!state.needsSignIn && state.route.name === "settings") {
+      renderCurrentRoute();
+    }
+    announce(state.routeError || state.routeSavedMessage);
+  }
+}
+
+// The daemon's own sentence for a refused change (409, 422, and a 500 that says what failed).
+function serverSentence(err, fallback) {
+  if (err && typeof err.serverError === "string" && err.serverError) return err.serverError;
+  return (err && err.message) || fallback;
+}
+
+function profileLabel(route, id) {
+  const list = route && Array.isArray(route.profiles) ? route.profiles : [];
+  const found = list.find((p) => p && p.id === id);
+  return (found && found.label) || "";
+}
+
+// Eva's first pick under "Eva chooses"; null goes back to the settings file's value.
+async function saveFirstPick(profileId) {
+  if (state.routeSaving || state.routePickSaving || state.needsSignIn) return;
+  state.routePickSaving = profileId || "file";
+  state.routeError = "";
+  state.routeSavedMessage = "";
+  state.settingsFocus = profileId
+    ? { selector: '[data-pick-id="' + profileId + '"]' }
+    : { selector: "#settings-first-pick-file", fallback: '#settings-agents [aria-checked="true"]' };
+  if (state.route.name === "settings") renderCurrentRoute();
+  try {
+    const updated = await updateWorkbenchFirstPick(profileId);
+    state.workbenchRoute = updated;
+    const label = profileLabel(updated, updated && updated.default_profile);
+    state.routeSavedMessage = profileId
+      ? "Saved: Eva’s first pick is " + (label || "the chosen agent") + "."
+      : "Saved: Eva’s first pick comes from the settings file" + (label ? " (" + label + ")" : "") + ".";
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.routeError = serverSentence(err, "Could not change Eva’s first pick.");
+  } finally {
+    state.routePickSaving = "";
+    if (!state.needsSignIn && state.route.name === "settings") {
+      renderCurrentRoute();
+    }
+    announce(state.routeError || state.routeSavedMessage);
+  }
+}
+
+function orderLabel(row) {
+  return (row && row.label) || "The model";
+}
+
+// One change to the model order: wait for the daemon's answer, then draw what it says.
+async function changeModelOrder(run, { focus, done }) {
+  if (state.modelOrderSaving || state.needsSignIn) return;
+  state.modelOrderSaving = true;
+  state.modelOrderActionError = "";
+  state.settingsFocus = focus;
+  if (state.route.name === "settings") renderCurrentRoute();
+  let said = "";
+  try {
+    const data = await run();
+    if (data && typeof data === "object") state.modelOrder = data;
+    said = done(state.modelOrder) || "";
+    // /api/local/lanes follows the new order (Models > Who answers reads it); the rows here match by id.
+    fetchLocalLanes().then(
+      (lanes) => {
+        state.lanesData = lanes;
+        state.lanesUnavailable = false;
+        if (!state.needsSignIn && state.route.name === "models") renderCurrentRoute();
+      },
+      () => {},
+    );
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    if (err && err.status === 404) {
+      state.modelOrderMissing = true;
+      state.modelOrder = null;
+    } else {
+      state.modelOrderActionError = serverSentence(err, "Eva could not change the order.");
+      said = state.modelOrderActionError;
+    }
+  } finally {
+    state.modelOrderSaving = false;
+    if (!state.needsSignIn && state.route.name === "settings") renderCurrentRoute();
+    // After drawing: each drawing announces the page title, which would cut this short.
+    if (said) announce(said);
+  }
+}
+
+function orderIds() {
+  const rows = state.modelOrder && Array.isArray(state.modelOrder.lanes) ? state.modelOrder.lanes : [];
+  return rows.filter((r) => r && r.id).map((r) => r.id);
+}
+
+function ownerOffIds() {
+  const rows = state.modelOrder && Array.isArray(state.modelOrder.lanes) ? state.modelOrder.lanes : [];
+  return rows.filter((r) => r && r.id && r.off_by === "owner").map((r) => r.id);
+}
+
+function placeText(data, id) {
+  const ids = data && Array.isArray(data.lanes) ? data.lanes.map((r) => r && r.id) : [];
+  const at = ids.indexOf(id);
+  return at >= 0 ? " It is now number " + (at + 1) + " of " + ids.length + "." : "";
+}
+
+function laneFocus(id, action, fallback) {
+  const sel = (a) => '[data-order-lane="' + id + '"][data-order-action="' + a + '"]';
+  return { selector: sel(action), fallback: fallback ? sel(fallback) : "" };
+}
+
+function useModelFirst(row) {
+  changeModelOrder(() => updateModelOrder({ first: row.id }), {
+    focus: laneFocus(row.id, "first", "down"),
+    done: () => orderLabel(row) + " is now first in the list.",
+  });
+}
+
+function moveModel(row, step) {
+  const ids = orderIds();
+  const at = ids.indexOf(row.id);
+  const to = at + step;
+  if (at < 0 || to < 0 || to >= ids.length) return;
+  ids.splice(at, 1);
+  ids.splice(to, 0, row.id);
+  const action = step < 0 ? "up" : "down";
+  changeModelOrder(() => updateModelOrder({ order: ids }), {
+    focus: laneFocus(row.id, action, step < 0 ? "down" : "up"),
+    done: (data) => orderLabel(row) + " moved " + action + "." + placeText(data, row.id),
+  });
+}
+
+function leaveModelOut(row) {
+  const off = ownerOffIds().filter((id) => id !== row.id);
+  off.push(row.id);
+  changeModelOrder(() => updateModelOrder({ off }), {
+    focus: laneFocus(row.id, "on", "off"),
+    done: () => orderLabel(row) + " is left out.",
+  });
+}
+
+function bringModelBack(row) {
+  const off = ownerOffIds().filter((id) => id !== row.id);
+  changeModelOrder(() => updateModelOrder({ off }), {
+    focus: laneFocus(row.id, "off", "on"),
+    done: () => orderLabel(row) + " is back in the list.",
+  });
+}
+
+function resetModelOrderToFile() {
+  changeModelOrder(() => resetModelOrder(), {
+    focus: { selector: "#settings-models-reset", fallback: "#settings-models-first" },
+    done: () => "Back to the order in the settings file.",
+  });
+}
+
+function modelOrderViewProps() {
+  return {
+    available: modelOrderSupported(),
+    loading: state.modelOrderLoading,
+    error: state.modelOrderError,
+    data: state.modelOrder,
+    saving: state.modelOrderSaving,
+    actionError: state.modelOrderActionError,
+    onFirst: (row) => useModelFirst(row),
+    onMove: (row, step) => moveModel(row, step),
+    onLeaveOut: (row) => leaveModelOut(row),
+    onBringBack: (row) => bringModelBack(row),
+    onReset: () => resetModelOrderToFile(),
+    onRetry: () => loadSettings({ force: true }),
+  };
+}
+
+// Which control has the keyboard focus inside Settings, as a selector that finds it again after
+// the view is drawn again.
+function settingsFocusKey(host) {
+  const node = document.activeElement;
+  if (!node || node === document.body || !host.contains(node)) return null;
+  const d = node.dataset || {};
+  if (d.orderLane && d.orderAction) {
+    return { selector: '[data-order-lane="' + d.orderLane + '"][data-order-action="' + d.orderAction + '"]' };
+  }
+  if (d.pickId) return { selector: '[data-pick-id="' + d.pickId + '"]' };
+  if (d.routeChoice) return { selector: '[data-route-choice="' + d.routeChoice + '"]' };
+  if (node.id) return { selector: "#" + node.id };
+  return null;
+}
+
+// After Settings is drawn again, put the keyboard focus back (only when it was lost): on the
+// control a change asked for, else on the control that had it.
+function restoreSettingsFocus(host, kept) {
+  const want = state.settingsFocus || kept;
+  if (!want) return;
+  const active = document.activeElement;
+  if (active && active !== document.body) return;
+  const node =
+    (want.selector && host.querySelector(want.selector)) ||
+    (want.fallback && host.querySelector(want.fallback)) ||
+    null;
+  const busy = state.modelOrderSaving || state.routeSaving || state.routePickSaving;
+  if (state.settingsFocus && !busy) state.settingsFocus = null;
+  if (!node) return;
+  if (!node.hasAttribute("tabindex") && !/^(BUTTON|A|INPUT|SELECT|TEXTAREA|SUMMARY)$/.test(node.tagName)) {
+    node.setAttribute("tabindex", "-1");
+  }
+  node.focus({ preventScroll: true });
+}
+
+function updateFirstStepsNavVisibility() {
+  const { allDone } = evaluateFirstSteps({
+    hardware: state.hardware,
+    doctor: state.doctor,
+    servers: state.servers,
+    lanes: state.lanesData,
+    lanesUnavailable: state.lanesUnavailable,
+    packs: state.packsData,
+  });
+  state.firstStepsEvaluated = true;
+  state.firstStepsAllDone = allDone;
+  syncLevelDefaultFromSetup({ rerender: false });
+  syncNavigationForLevel();
+  return allDone;
+}
+
+function skipFirstSteps() {
+  state.firstStepsSkipped = true;
+  state.firstStepsChecked = true;
+  writeStorage(FIRST_STEPS_SKIPPED_STORAGE_KEY, "1");
+  announce("Skipped first steps. You can open it again from Settings.");
+  window.location.hash = "#/";
+}
+
+function askFirstQuestion(question) {
+  state.chatDraft = String(question || "");
+  state.firstStepsChecked = true;
+  announce("Opening Chat with a starter question.");
+  window.location.hash = "#/";
+}
+
+async function loadFirstSteps({ fresh = false, silent = false } = {}) {
+  if (state.firstStepsLoading || state.needsSignIn) return;
+  state.firstStepsLoading = true;
+  if (!silent) {
+    state.firstStepsError = "";
+    if (state.route.name === "first-steps") renderCurrentRoute();
+  }
+
+  try {
+    const [hwRes, docRes, srvRes, lanesRes, packsRes] = await Promise.allSettled([
+      fetchLocalHardware({ fresh }),
+      fetchLocalDoctor({ fresh }),
+      fetchLocalServers({ fresh }),
+      fetchLocalLanes({ fresh }),
+      fetchLocalPacks(),
+    ]);
+
+    for (const r of [hwRes, docRes, srvRes, lanesRes, packsRes]) {
+      if (r.status === "rejected" && r.reason && r.reason.unauthorized) return;
+    }
+
+    let anyOk = false;
+    let firstErr = "";
+
+    if (hwRes.status === "fulfilled") {
+      state.hardware = hwRes.value;
+      anyOk = true;
+    } else if (!firstErr) {
+      firstErr = (hwRes.reason && hwRes.reason.message) || "Could not load hardware information.";
+    }
+
+    if (docRes.status === "fulfilled") {
+      state.doctor = docRes.value;
+      anyOk = true;
+    } else if (!firstErr) {
+      firstErr = (docRes.reason && docRes.reason.message) || "Could not load health checks.";
+    }
+
+    if (srvRes.status === "fulfilled") {
+      state.servers = srvRes.value;
+      anyOk = true;
+    }
+
+    if (lanesRes.status === "fulfilled") {
+      state.lanesUnavailable = false;
+      state.lanesData = lanesRes.value;
+      state.lanesError = "";
+      anyOk = true;
+    } else if (lanesRes.reason && lanesRes.reason.status === 404) {
+      state.lanesUnavailable = true;
+      state.lanesData = null;
+      state.lanesError = "";
+    } else if (!firstErr) {
+      firstErr = (lanesRes.reason && lanesRes.reason.message) || "Could not load models.";
+    }
+
+    if (packsRes.status === "fulfilled") {
+      state.packsData = packsRes.value;
+      anyOk = true;
+    } else if (!firstErr) {
+      firstErr = (packsRes.reason && packsRes.reason.message) || "Could not load packs.";
+    }
+
+    state.firstStepsError = anyOk ? "" : firstErr || "Could not check setup status.";
+    const evalRes = evaluateFirstSteps({
+      hardware: state.hardware,
+      doctor: state.doctor,
+      servers: state.servers,
+      lanes: state.lanesData,
+      lanesUnavailable: state.lanesUnavailable,
+      packs: state.packsData,
+    });
+    updateFirstStepsNavVisibility();
+    const doneCount = Object.values(evalRes.steps).filter((s) => s.state === "done").length;
+    const summaryMsg = evalRes.allDone
+      ? "All 5 first steps are done."
+      : doneCount + " of 5 first steps done.";
+    if (summaryMsg !== state.firstStepsLastAnnouncement) {
+      state.firstStepsLastAnnouncement = summaryMsg;
+      announce(summaryMsg);
+    }
+  } finally {
+    state.firstStepsLoading = false;
+    if (!state.needsSignIn && state.route.name === "first-steps") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+async function handleFirstStepsLiveCheck() {
+  if (state.firstStepsComputerCheck.running || state.needsSignIn) return;
+  state.firstStepsComputerCheck = {
+    running: true,
+    checked: false,
+    ok: false,
+    summary: "",
+    detail: "",
+    error: "",
+  };
+  if (state.route.name === "first-steps") renderCurrentRoute();
+
+  try {
+    const [healthRes, modelsRes, hwRes, docRes, srvRes, lanesRes, packsRes] = await Promise.allSettled([
+      fetchHealth(),
+      fetchLocalModels({ fresh: true }),
+      fetchLocalHardware({ fresh: true }),
+      fetchLocalDoctor({ fresh: true }),
+      fetchLocalServers({ fresh: true }),
+      fetchLocalLanes({ fresh: true }),
+      fetchLocalPacks(),
+    ]);
+
+    for (const r of [modelsRes, hwRes, docRes, srvRes, lanesRes, packsRes]) {
+      if (r.status === "rejected" && r.reason && r.reason.unauthorized) return;
+    }
+
+    if (healthRes.status === "fulfilled" && healthRes.value) {
+      state.health = healthRes.value;
+    }
+    if (modelsRes.status === "fulfilled" && modelsRes.value) {
+      state.models = modelsRes.value;
+    }
+    if (hwRes.status === "fulfilled" && hwRes.value) {
+      state.hardware = hwRes.value;
+    }
+    if (docRes.status === "fulfilled" && docRes.value) {
+      state.doctor = docRes.value;
+    }
+    if (srvRes.status === "fulfilled" && srvRes.value) {
+      state.servers = srvRes.value;
+    }
+    if (lanesRes.status === "fulfilled" && lanesRes.value) {
+      state.lanesUnavailable = false;
+      state.lanesData = lanesRes.value;
+      state.lanesError = "";
+    } else if (lanesRes.reason && lanesRes.reason.status === 404) {
+      state.lanesUnavailable = true;
+      state.lanesData = null;
+    }
+    if (packsRes.status === "fulfilled" && packsRes.value) {
+      state.packsData = packsRes.value;
+    }
+
+    const healthOk =
+      healthRes.status === "fulfilled" &&
+      healthRes.value &&
+      String(healthRes.value.status || "ok").toLowerCase() === "ok";
+    const modelsList =
+      modelsRes.status === "fulfilled" && modelsRes.value && Array.isArray(modelsRes.value.models)
+        ? modelsRes.value.models
+        : [];
+    const evalRes = evaluateFirstSteps({
+      hardware: state.hardware,
+      doctor: state.doctor,
+      servers: state.servers,
+      lanes: state.lanesData,
+      lanesUnavailable: state.lanesUnavailable,
+      packs: state.packsData,
+    });
+    const computerOk = evalRes.steps.computer.state === "done" && healthOk;
+    const modelText =
+      modelsList.length === 1 ? "1 model checked" : modelsList.length + " models checked";
+    const summary = computerOk
+      ? "Live check passed: daemon is healthy and " + modelText + "."
+      : healthOk
+        ? "Live check finished with warnings: " + modelText + "."
+        : "Live check could not confirm daemon health.";
+    const detail = evalRes.steps.model.summary || "";
+
+    state.firstStepsComputerCheck = {
+      running: false,
+      checked: true,
+      ok: computerOk,
+      summary,
+      detail,
+      error: "",
+    };
+    updateFirstStepsNavVisibility();
+    announce(summary);
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.firstStepsComputerCheck = {
+      running: false,
+      checked: true,
+      ok: false,
+      summary: "",
+      detail: "",
+      error: (err && err.message) || "Live check failed.",
+    };
+  } finally {
+    state.firstStepsComputerCheck.running = false;
+    if (!state.needsSignIn && state.route.name === "first-steps") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+function handleRouteChange({ moveFocus = true } = {}) {
+  state.route = parseHash(window.location.hash);
+  if (state.route.name !== "settings") stopPhonePairTimers();
+  if (state.needsSignIn) return;
+  renderCurrentRoute({ moveFocus });
+
+  if (state.route.name === "first-steps") {
+    state.firstStepsChecked = true;
+    loadFirstSteps({
+      fresh: false,
+      silent: Boolean(state.hardware && state.doctor && state.lanesData && state.packsData),
+    });
+  } else if (state.route.name === "chat") {
+    loadChatData({ silent: state.chatLoaded });
+  } else if (state.route.name === "templates") {
+    loadTemplates({ silent: Boolean(state.templatesData) });
+    if (state.route.params && state.route.params.id) {
+      openTemplateDetail(state.route.params.id);
+    }
+  } else if (state.route.name === "runs") {
+    loadRuns({ silent: Boolean(state.runsData && !state.runsData._fromOverview) });
+  } else if (state.route.name === "run-detail") {
+    loadRunDetail(state.route.params.id, {
+      silent: state.detailId === state.route.params.id && Boolean(state.detailRun),
+    });
+  } else if (state.route.name === "sessions") {
+    loadSessions({
+      folder: state.sessionsFolder,
+      silent: Boolean(state.sessionsData),
+    });
+    if (state.route.params && state.route.params.id) {
+      selectSession(state.route.params.id);
+    }
+  } else if (state.route.name === "routines") {
+    loadRoutines({ silent: Boolean(state.routinesData || state.routinesUnavailable) });
+  } else if (state.route.name === "factories") {
+    loadFactories({ silent: Boolean(state.factoriesData) });
+    loadMakers({ silent: Boolean(state.makersData) });
+    loadWorkLevel();
+    if (state.route.params && state.route.params.name) {
+      openFactoryGraph(state.route.params.name);
+    }
+  } else if (state.route.name === "computer") {
+    if (!state.hardware || !state.doctor || !state.servers) {
+      loadComputer({ fresh: false });
+    }
+  } else if (state.route.name === "models") {
+    if (!state.recommendation || !state.models) {
+      loadModels({ fresh: false });
+    }
+  } else if (state.route.name === "packs") {
+    loadPacks({ silent: Boolean(state.packsData) });
+    if (state.packActiveJobId) {
+      pollPackJob(state.packActiveJobId);
+    }
+  } else if (state.route.name === "machines") {
+    if (!state.machinesData) {
+      loadMachines({ fresh: false });
+    }
+  } else if (state.route.name === "plugins") {
+    if (state.pluginsTab === "kits") {
+      if (!state.kitsData && !state.kitsLoading) {
+        loadKits({ fresh: false });
+      }
+    } else if (!state.pluginsData) {
+      loadPlugins({ fresh: false });
+    }
+    if (state.mcpServers === null && !state.mcpLoading && !state.mcpUnavailable) {
+      loadCustomMcpServers({ silent: false });
+    }
+  } else if (state.route.name === "settings") {
+    loadSettings({ silent: Boolean(state.workbenchRoute && (state.lanesData || state.lanesUnavailable)) });
+  }
+}
+
+function wireShellControls() {
+  onConnectionChange(({ state: markState, label }) => {
+    const markNode = $("conn-mark");
+    const textNode = $("conn-text");
+    if (markNode) setMark(markNode, markState);
+    if (textNode) textNode.textContent = label;
+  });
+
+  onUnauthorized(() => {
+    clearToken();
+    showSignIn("Your session token was not accepted. Sign in again.");
+  });
+
+  $("theme-toggle").addEventListener("click", cycleTheme);
+  $("more-theme-toggle").addEventListener("click", cycleTheme);
+
+  try {
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    mq.addEventListener("change", () => {
+      if (document.documentElement.dataset.themeChoice === "system") {
+        applyTheme("system");
+      }
+    });
+  } catch (_err) {
+    // Ignore older browsers without matchMedia listeners.
+  }
+
+  const moreSheet = $("more-sheet");
+  wireDialogBackdropClose(moreSheet);
+  const barMoreBtn = $("bar-more");
+  barMoreBtn.addEventListener("click", () => {
+    openDialogWithReturn(moreSheet, barMoreBtn);
+  });
+  $("more-close").addEventListener("click", () => {
+    closeDialog(moreSheet);
+  });
+  for (const link of moreSheet.querySelectorAll("a[data-route]")) {
+    link.addEventListener("click", () => {
+      closeDialog(moreSheet, { restoreFocus: false });
+    });
+  }
+
+  const chatThreadsSheet = $("chat-threads-sheet");
+  wireDialogBackdropClose(chatThreadsSheet);
+  const chatThreadsBtn = $("chat-threads-btn");
+  if (chatThreadsBtn && chatThreadsSheet) {
+    chatThreadsBtn.addEventListener("click", () => {
+      renderChatThreadsSheetBody();
+      openDialogWithReturn(chatThreadsSheet, chatThreadsBtn);
+    });
+  }
+  const chatThreadsClose = $("chat-threads-close");
+  if (chatThreadsClose && chatThreadsSheet) {
+    chatThreadsClose.addEventListener("click", () => {
+      closeDialog(chatThreadsSheet);
+    });
+  }
+
+  const bringChatDialog = $("bring-chat-dialog");
+  wireDialogBackdropClose(bringChatDialog);
+  const bringChatClose = $("bring-chat-close");
+  if (bringChatClose && bringChatDialog) {
+    bringChatClose.addEventListener("click", () => {
+      closeDialog(bringChatDialog);
+    });
+  }
+
+  const showMoreDialog = $("show-more-dialog");
+  if (showMoreDialog) {
+    wireDialogBackdropClose(showMoreDialog);
+  }
+  const railShowMore = $("rail-show-more");
+  if (railShowMore) {
+    railShowMore.addEventListener("click", () => {
+      openShowMoreDialog(railShowMore);
+    });
+  }
+  const moreShowMore = $("more-show-more");
+  if (moreShowMore) {
+    moreShowMore.addEventListener("click", () => {
+      closeDialog(moreSheet, { restoreFocus: false });
+      openShowMoreDialog(barMoreBtn);
+    });
+  }
+  const showMoreClose = $("show-more-close");
+  if (showMoreClose) {
+    showMoreClose.addEventListener("click", () => closeShowMoreDialog());
+  }
+  const showMoreCancel = $("show-more-cancel");
+  if (showMoreCancel) {
+    showMoreCancel.addEventListener("click", () => closeShowMoreDialog());
+  }
+  const showMoreConfirm = $("show-more-confirm");
+  if (showMoreConfirm) {
+    showMoreConfirm.addEventListener("click", () => {
+      const next = nextLevelFor(state.level);
+      closeShowMoreDialog({ restoreFocus: false });
+      if (next) setLevel(next, { persist: true });
+    });
+  }
+
+  const modeSwitcher = $("rail-mode-switcher");
+  if (modeSwitcher) {
+    for (const btn of modeSwitcher.querySelectorAll("button[data-rail-level]")) {
+      btn.addEventListener("click", () => {
+        setLevel(btn.dataset.railLevel, { persist: true });
+      });
+    }
+  }
+
+  const cmdPalette = $("cmd-palette");
+  const cmdPaletteBtn = $("cmd-palette-btn");
+  const cmdPaletteInput = $("cmd-palette-input");
+  const cmdPaletteClose = $("cmd-palette-close");
+  if (cmdPalette) {
+    wireDialogBackdropClose(cmdPalette);
+  }
+  if (cmdPaletteBtn) {
+    cmdPaletteBtn.addEventListener("click", () => {
+      openCommandPalette(cmdPaletteBtn);
+    });
+  }
+  if (cmdPaletteClose) {
+    cmdPaletteClose.addEventListener("click", () => closeCommandPalette());
+  }
+  if (cmdPaletteInput) {
+    cmdPaletteInput.addEventListener("input", () => {
+      paletteFiltered = filterPaletteItems(cmdPaletteInput.value);
+      paletteActiveIndex = 0;
+      renderCommandPaletteList();
+    });
+    cmdPaletteInput.addEventListener("keydown", (event) => {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        if (paletteFiltered.length) {
+          paletteActiveIndex = (paletteActiveIndex + 1) % paletteFiltered.length;
+          syncPaletteSelection();
+        }
+      } else if (event.key === "ArrowUp") {
+        event.preventDefault();
+        if (paletteFiltered.length) {
+          paletteActiveIndex = (paletteActiveIndex - 1 + paletteFiltered.length) % paletteFiltered.length;
+          syncPaletteSelection();
+        }
+      } else if (event.key === "Enter") {
+        event.preventDefault();
+        if (paletteFiltered.length) {
+          runPaletteItem(paletteFiltered[paletteActiveIndex] || paletteFiltered[0]);
+        }
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        closeCommandPalette();
+      }
+    });
+  }
+  document.addEventListener("keydown", (event) => {
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && String(event.key || "").toLowerCase() === "k") {
+      if (state.needsSignIn) return;
+      event.preventDefault();
+      if (cmdPalette && cmdPalette.open) {
+        closeCommandPalette();
+      } else {
+        openCommandPalette(document.activeElement);
+      }
+    }
+  });
+
+  const versionReloadBtn = $("version-reload-btn");
+  if (versionReloadBtn) {
+    versionReloadBtn.addEventListener("click", () => {
+      window.location.reload();
+    });
+  }
+
+  const workLevelBannerLink = $("work-level-banner-link");
+  if (workLevelBannerLink) {
+    workLevelBannerLink.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      openWorkLevelSetting();
+    });
+  }
+
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener("resize", updateKeyboardOffset);
+    window.visualViewport.addEventListener("scroll", updateKeyboardOffset);
+    updateKeyboardOffset();
+  }
+
+  $("refresh-btn").addEventListener("click", refreshCurrentView);
+
+  $("signout-btn").addEventListener("click", performSignOut);
+  $("more-signout-btn").addEventListener("click", performSignOut);
+
+  const signinCmdHost = $("signin-cmd-host");
+  if (signinCmdHost) {
+    clear(signinCmdHost);
+    signinCmdHost.append(commandBox("eva setup token --copy"));
+  }
+  syncSignInRememberDefault();
+
+  const signinTokenToggle = $("signin-token-toggle");
+  if (signinTokenToggle) {
+    signinTokenToggle.addEventListener("click", () => {
+      const input = $("signin-token");
+      if (!input) return;
+      const showing = input.type === "text";
+      input.type = showing ? "password" : "text";
+      signinTokenToggle.textContent = showing ? "Show" : "Hide";
+      signinTokenToggle.setAttribute("aria-pressed", String(!showing));
+    });
+  }
+
+  $("signin-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const input = $("signin-token");
+    const submitBtn = $("signin-submit");
+    const raw = input.value.trim();
+    if (!raw) {
+      showSignIn("Enter your access token before signing in.");
+      return;
+    }
+    submitBtn.disabled = true;
+    const rememberBox = $("signin-remember");
+    setToken(raw, { remember: Boolean(rememberBox && rememberBox.checked) });
+    try {
+      const overview = await fetchOverview({ suppressUnauthorized: true });
+      applyOverviewRuns(overview);
+      const dots = Array.isArray(overview && overview.dots) ? overview.dots : [];
+      if (dots.length) state.dots = dots;
+      input.value = "";
+      hideSignIn();
+      handleRouteChange({ moveFocus: true });
+      loadWorkLevel();
+    } catch (err) {
+      clearToken();
+      if (err && err.status === 401) {
+        showSignIn("That token was not accepted. Check it and try again.");
+      } else if (err && err.status === 0) {
+        showSignIn("Eva did not answer. Check that the server is running and try again.");
+      } else {
+        showSignIn(err && err.message ? err.message : "Could not sign in with that token.");
+      }
+    } finally {
+      submitBtn.disabled = false;
+    }
+  });
+
+  $("skip-link").addEventListener("click", (event) => {
+    event.preventDefault();
+    const host = $("view-host");
+    if (host) host.focus();
+  });
+
+  window.addEventListener("hashchange", () => handleRouteChange({ moveFocus: true }));
+}
+
+function performSignOut() {
+  stopChatStream();
+  clearToken();
+  state.runsData = null;
+  state.detailRun = null;
+  state.expandedRunTasks = {};
+  state.routinesData = null;
+  state.routinesError = "";
+  state.routinesUnavailable = false;
+  state.routinesComposerOpen = false;
+  state.routinesPromptText = "";
+  state.routinesDraftLoading = false;
+  state.routinesDraftError = "";
+  state.routinesEditor = null;
+  state.routinesSaving = false;
+  state.routinesSaveError = "";
+  state.routinesSaveErrorField = "";
+  state.expandedRoutineIds.clear();
+  state.routineRunsById = {};
+  state.routineTogglingIds.clear();
+  state.routineStartingIds.clear();
+  state.routineStoppingIds.clear();
+  state.routineConfirmingDeleteId = "";
+  state.routineDeletingId = "";
+  state.routineActionErrorsById = {};
+  state.factoriesData = null;
+  state.factoriesError = "";
+  state.factoriesActionErrorsByName = {};
+  resetFactoryWizard(false);
+  state.factoryGraphName = "";
+  state.factoryGraphData = null;
+  state.factoryGraphError = "";
+  state.factoryGraphZoom = 1;
+  state.factorySelectedNodeId = "";
+  state.factoryRunPanelName = "";
+  state.factoryLevelPanelName = "";
+  state.factoryConfirmDeleteName = "";
+  state.factoryDeletingName = "";
+  state.chatMessages = [];
+  state.chatThreads = [];
+  state.chatHasDefaultMessages = false;
+  state.chatNewDraft = false;
+  state.dots = [];
+  state.chatLoaded = false;
+  state.approvals = [];
+  state.activeTurnApprovalId = "";
+  state.confirmingApproval = null;
+  updateChatBadge();
+  state.bringChatReport = null;
+  state.bringChatError = "";
+  state.bringChatCarryingId = "";
+  state.bringChatCarried = {};
+  state.bringChatCarryErrors = {};
+  state.bringChatCarryUnsupported = false;
+  state.hardware = null;
+  state.doctor = null;
+  state.servers = null;
+  state.recommendation = null;
+  state.models = null;
+  stopPackJobPolling();
+  setStoredPackJobId("");
+  state.packsData = null;
+  state.packsError = "";
+  state.expandedPackIds.clear();
+  state.packPlansById = {};
+  state.packPlanLoadingById = {};
+  state.packPlanErrorsById = {};
+  state.packWithoutLocalModelById = {};
+  state.packActiveJob = null;
+  state.packJobError = "";
+  state.packStoppingJob = false;
+  state.packStartingId = "";
+  state.packConfirmingRemoveId = "";
+  state.packRemovingId = "";
+  state.packActionErrorsById = {};
+  state.packRemoveResultsById = {};
+  state.machinesData = null;
+  state.checkingMachines.clear();
+  state.machineCheckErrors = {};
+  state.pluginsData = null;
+  state.kitsData = null;
+  state.pluginsSearch = "";
+  state.expandedPluginIds.clear();
+  state.expandedKitIds.clear();
+  state.pluginToolsByAccount = {};
+  state.pluginToolDrafts = {};
+  state.pluginToolsSaving = {};
+  state.pluginToolsSaved = {};
+  state.pluginToolsSaveErrors = {};
+  state.workbenchRoute = null;
+  state.routePickSaving = "";
+  state.modelOrder = null;
+  state.modelOrderMissing = false;
+  state.modelOrderError = "";
+  state.modelOrderActionError = "";
+  state.modelOrderSaving = false;
+  state.settingsFocus = null;
+  state.lanesData = null;
+  state.lanesError = "";
+  state.lanesUnavailable = false;
+  state.expandedLaneIds.clear();
+  state.updateStatusLoading = false;
+  state.updateStatusData = null;
+  state.updateStatusUnavailable = false;
+  state.workLevel = null;
+  state.workLevelError = "";
+  state.workLevelConfirmId = "";
+  state.workLevelNotice = "";
+  state.workLevelActionError = "";
+  state.workLevelActionCommand = "";
+  stopPhonePairTimers();
+  state.phonePair = null;
+  state.phonePairStatus = null;
+  state.phonePairError = "";
+  state.phonePairConnected = "";
+  state.phonePairExpired = false;
+  state.pendingSettingsAnchor = "";
+  state.firstStepsChecked = false;
+  state.firstStepsAllDone = false;
+  state.firstStepsEvaluated = false;
+  state.firstStepsError = "";
+  state.firstStepsLastAnnouncement = "";
+  syncNavigationForLevel();
+  closeDialog($("more-sheet"), { restoreFocus: false });
+  closeChatThreadsSheet({ restoreFocus: false });
+  closeBringChatDialog({ restoreFocus: false });
+  closeShowMoreDialog({ restoreFocus: false });
+  closeCommandPalette({ restoreFocus: false });
+  showSignIn();
+}
+
+function startPolling() {
+  if (state.pollTimer) return;
+  state.pollTimer = window.setInterval(() => {
+    if (document.hidden) return;
+    checkHealthVersion();
+    if (state.needsSignIn) return;
+    if (state.route.name === "chat") {
+      loadRuns({ silent: true });
+      refreshApprovalsBadge();
+    } else if (state.route.name === "runs") {
+      loadRuns({ silent: true });
+      refreshApprovalsBadge();
+    } else if (state.route.name === "run-detail" && state.route.params.id) {
+      loadRunDetail(state.route.params.id, { silent: true });
+    } else if (state.route.name === "routines" && !state.routinesUnavailable) {
+      const hasRunning =
+        state.routinesData &&
+        Array.isArray(state.routinesData.routines) &&
+        state.routinesData.routines.some(
+          (r) => r && r.last_run && String(r.last_run.outcome || "").toLowerCase() === "running",
+        );
+      if (hasRunning) {
+        loadRoutines({ silent: true });
+      }
+      refreshApprovalsBadge();
+    } else {
+      refreshApprovalsBadge();
+    }
+  }, 10000);
+}
+
+async function boot() {
+  applyTheme(document.documentElement.dataset.themeChoice || "system");
+  syncNavigationForLevel();
+  wireShellControls();
+  state.route = parseHash(window.location.hash);
+
+  try {
+    const health = await fetchHealth();
+    state.health = health;
+    state.loadedVersion =
+      health && typeof health.version === "string" ? health.version.trim() : "";
+    state.authEnforced = Boolean(health && health.bearer_auth_enforced);
+  } catch (_err) {
+    // Health check failure is already reflected in connection status; proceed so views can retry.
+  }
+
+  updateSignOutVisibility();
+
+  if (state.authEnforced && !hasToken()) {
+    showSignIn();
+  } else {
+    hideSignIn();
+    handleRouteChange({ moveFocus: false });
+    if (state.route.name !== "settings" && state.route.name !== "factories") loadWorkLevel();
+  }
+
+  startPolling();
+}
+
+boot();

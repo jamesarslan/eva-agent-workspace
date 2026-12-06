@@ -1,0 +1,26 @@
+id = "rough-notes-message"
+title = "Turn rough notes into a clear message"
+description = "Shape rough bullet points into a clear, polite message ready to send."
+kind = "chat"
+level = "chat"
+
+words = """
+Please turn these rough notes into a clear, {tone} message for {audience}. Keep the meaning faithful, leave out filler, and end with a clear next step if one is needed.
+
+Notes:
+{notes}
+"""
+
+[[blanks]]
+name = "notes"
+question = "Paste your rough notes"
+
+[[blanks]]
+name = "audience"
+question = "Who is this message for?"
+default = "a colleague"
+
+[[blanks]]
+name = "tone"
+question = "What tone should it have?"
+default = "warm and direct"

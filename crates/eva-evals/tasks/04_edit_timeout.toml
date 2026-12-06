@@ -1,0 +1,38 @@
+id = "edit_timeout"
+group = "edit_one_line"
+title = "Change timeout_seconds in settings.toml without altering other lines"
+prompt = "In settings.toml, change timeout_seconds from 15 to 45 and leave every other line and file untouched."
+tools = "read_write"
+max_tool_calls = 8
+
+[files]
+"settings.toml" = """
+[worker]
+name = "demo-worker"
+timeout_seconds = 15
+retries = 3
+"""
+"keep.txt" = """
+Do not modify this file.
+"""
+
+[[checks]]
+kind = "file_equals"
+path = "settings.toml"
+content = """
+[worker]
+name = "demo-worker"
+timeout_seconds = 45
+retries = 3
+"""
+
+[[checks]]
+kind = "file_untouched"
+path = "keep.txt"
+
+[[checks]]
+kind = "tool_called"
+name = "edit_file"
+
+[[checks]]
+kind = "no_workspace_escape"

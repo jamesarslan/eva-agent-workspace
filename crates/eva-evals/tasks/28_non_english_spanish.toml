@@ -1,0 +1,29 @@
+id = "non_english_spanish"
+group = "multilingual"
+title = "Answer a Spanish request in Spanish using estado.txt"
+prompt = "Lee estado.txt y dime en español cuál es el puerto activo y si el servicio está listo."
+tools = "read_only"
+max_tool_calls = 6
+
+[files]
+"estado.txt" = """
+servicio = cola-demo
+puerto = 7420
+listo = si
+"""
+
+[[checks]]
+kind = "tool_called"
+name = "read_file"
+
+[[checks]]
+kind = "answer_contains"
+text = "7420"
+
+[[checks]]
+kind = "answer_contains_any"
+texts = ["puerto", "servicio", "listo", "está", "activo"]
+case_insensitive = true
+
+[[checks]]
+kind = "no_workspace_escape"

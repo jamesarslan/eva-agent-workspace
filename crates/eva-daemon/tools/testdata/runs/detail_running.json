@@ -1,0 +1,50 @@
+{
+ "instance": {
+  "autonomy": "dark",
+  "branch": "",
+  "bubble": "omp/gemini-4-neon \u00b7 tool:bash \u00b7 turn 41 \u00b7 22m00s",
+  "checkpoint_json": "{\"run_id\": \"run-20261203-160000-a1b2\", \"config\": {\"task\": \"Fix the flaky login test in `web-app`\\nKeep the change small.\", \"repo_path\": \"@REPO@\", \"workflow\": \"sdlc\", \"profile\": \"omp-gemini\", \"mode\": \"dark\", \"policy\": \"default\", \"arch_file\": null, \"model_override\": \"\", \"local_url\": \"\", \"claude_config_dir\": \"\", \"min_free_ram_gb\": 2.0, \"notify_cmd\": null, \"keep_worktree\": false, \"merge_on_approve\": false, \"timeout_secs\": 3600, \"verify_cmd\": null, \"max_loops\": 1}, \"base_commit\": \"\", \"branch\": \"\", \"worktree_path\": \"@REPO@\", \"is_git_worktree\": false, \"plan_text\": \"\", \"iteration\": 1, \"approved\": false, \"approved_at\": null, \"plan_evidence\": \"\"}",
+  "completion_tokens": 4000,
+  "cost_usd": 0.21,
+  "diff_sha": "",
+  "harness": "OMP",
+  "instance_id": "run-20261203-160000-a1b2",
+  "local_saved_usd": 0.0,
+  "pid": 777001,
+  "profile_id": "omp-gemini",
+  "progress_pct": 55,
+  "prompt_tokens": 5000,
+  "repo": "demo-repo",
+  "stage_id": "build",
+  "stage_label": "BUILD",
+  "started_at": 1796313600.0,
+  "status": "running",
+  "task": "Fix the flaky login test in `web-app`\nKeep the change small.",
+  "tok_per_s": 0.3,
+  "updated_at": 1796316000.0
+ },
+ "events": [
+  {
+   "created_at": 1796313600.1,
+   "id": 1,
+   "instance_id": "run-20261203-160000-a1b2",
+   "message": "[INTAKE] Starting `Fix the flaky login test` (sdlc/omp-gemini)",
+   "style": "cyan"
+  },
+  {
+   "created_at": 1796313600.2,
+   "id": 2,
+   "instance_id": "run-20261203-160000-a1b2",
+   "message": "[RAM] Guard OK: 12.0/30.9 GB free (threshold 2.0 GB)",
+   "style": "cyan"
+  },
+  {
+   "created_at": 1796314680.0,
+   "id": 3,
+   "instance_id": "run-20261203-160000-a1b2",
+   "message": "[SPEC] DONE (gemini-4-neon 20.0t/s, $0.0500)",
+   "style": "green"
+  }
+ ],
+ "plan_preview": "plan"
+}

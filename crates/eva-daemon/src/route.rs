@@ -1,0 +1,1340 @@
+//! v0.9.4 run route: who does the work when Eva starts a Workbench (`wb`) run.
+//!
+//! Two policies: `default` (Eva picks the agent per task) and `agy-only` (every run uses the
+//! `agy-cli` profile, the owner's Gemini subscription through the unmodified Antigravity CLI; nothing
+//! else is launched). The config value (`[workbench] run_policy`) is the default; the owner's runtime
+//! choice is stored in the database (`settings`) and wins. One message can ask for `agy-only` for its
+//! own run; nothing in a message (or from the model) can turn a stored `agy-only` back to default.
+//!
+//! Eva and wb only ever *run the `agy` binary with a task*: nothing here reads Antigravity or Gemini
+//! credential files, and Eva's own chat/model lanes are never routed through agy.
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Json, Response};
+use axum::routing::get;
+use axum::Router;
+use serde_json::{json, Value};
+
+use crate::config::{expand_tilde, EvaConfig, WorkbenchPluginConfig};
+use crate::db::EvaDb;
+
+pub const POLICY_DEFAULT: &str = "default";
+pub const POLICY_AGY_ONLY: &str = "agy-only";
+pub const AGY_PROFILE: &str = "agy-cli";
+/// `settings` key of the owner's runtime choice.
+pub const SETTING_KEY: &str = "workbench.run_policy";
+/// `settings` key of the owner's first pick under `default` (wins over `[workbench] default_profile`).
+pub const FIRST_PICK_KEY: &str = "workbench.default_profile";
+/// The first pick when the file names none.
+pub const FALLBACK_PROFILE: &str = "omp-gemini";
+
+pub const AGY_MISSING: &str =
+    "Antigravity (agy) is not installed on the server, so Eva did not start the run. Nothing else was launched.";
+const AGY_ONLY_DETAIL: &str =
+    "Every run uses the Antigravity command line on your server with your Gemini subscription. Nothing falls back to another provider.";
+const DEFAULT_DETAIL: &str = "Eva picks the agent for each task from the ones installed on your server.";
+
+/// (id, label, detail) of the wb workflows, as wb 1.9.1's engine runs them.
+pub const WORKFLOWS: [(&str, &str, &str); 3] = [
+    (
+        "explain-loop",
+        "Plan first, then build",
+        "Writes a plan, waits for your approval, then builds and checks. Used for anything non-trivial or risky.",
+    ),
+    ("sdlc", "Plan and build", "Writes a plan, then builds and checks without stopping for approval. Used for clear, low-risk changes."),
+    ("direct", "Straight through", "Runs the same stages as plan and build (plan, build, checks) without stopping for approval."),
+];
+pub const DEFAULT_WORKFLOW: &str = "explain-loop";
+
+/// One wb profile Eva offers: id, the binary wb needs for it, label, one line for the orchestrator.
+pub struct ProfileInfo {
+    pub id: &'static str,
+    pub bin: &'static str,
+    pub label: &'static str,
+    pub when: &'static str,
+}
+
+pub const PROFILES: [ProfileInfo; 7] = [
+    ProfileInfo { id: "omp-gemini", bin: "omp", label: "Gemini on Vertex", when: "Gemini via Vertex, paid from GCP credit; falls over to Codex, then Claude" },
+    ProfileInfo { id: "omp-claude", bin: "omp", label: "Claude subscription (omp)", when: "Claude subscription via omp; falls over to Codex, then Gemini" },
+    ProfileInfo { id: "omp-codex", bin: "omp", label: "Codex (omp)", when: "Codex via omp; falls over to Gemini, then Claude" },
+    ProfileInfo { id: "claude-cli", bin: "claude", label: "Claude subscription", when: "Claude Code CLI on the Claude subscription; no failover" },
+    ProfileInfo { id: "codex-cli", bin: "codex", label: "Codex", when: "Codex CLI; no failover" },
+    ProfileInfo { id: "pi", bin: "pi", label: "Pi", when: "Pi coding agent" },
+    ProfileInfo { id: AGY_PROFILE, bin: "agy", label: "Antigravity (Gemini subscription)", when: "Antigravity CLI on the owner's Gemini subscription; no failover" },
+];
+
+pub fn profile_info(id: &str) -> Option<&'static ProfileInfo> {
+    PROFILES.iter().find(|p| p.id == id)
+}
+
+/// Plain words for a run's profile ("Gemini on Vertex"); an unknown profile keeps its id.
+pub fn profile_label(id: &str) -> Option<String> {
+    let id = id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    Some(profile_info(id).map(|p| p.label.to_string()).unwrap_or_else(|| id.to_string()))
+}
+
+pub fn policy_label(policy: &str) -> &'static str {
+    if policy == POLICY_AGY_ONLY { "Antigravity only" } else { "Eva chooses" }
+}
+
+/// `"default"` / `"agy-only"` (trimmed, any case); anything else is not a policy.
+pub fn normalize_policy(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "default" => Some(POLICY_DEFAULT),
+        "agy-only" => Some(POLICY_AGY_ONLY),
+        _ => None,
+    }
+}
+
+fn workflow_words(wf: &str) -> &'static str {
+    match wf {
+        "sdlc" => "plan and build without stopping",
+        "direct" => "straight through without stopping",
+        _ => "plan first then build",
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Message cues
+// ------------------------------------------------------------------------------------------------
+
+const MESSAGE_CUES: [&str; 5] = ["agy only", "use agy", "with agy", "antigravity only", "gemini subscription only"];
+
+/// True when the owner's own message asks for Antigravity only ("agy only", "agy-only", "use agy",
+/// "with agy", "antigravity only", "gemini subscription only"), matched case-insensitively on whole
+/// words (a hyphen counts as a space).
+pub fn message_asks_agy_only(user_text: &str) -> bool {
+    let low = user_text.to_lowercase();
+    let words: Vec<&str> = low.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let joined = format!(" {} ", words.join(" "));
+    MESSAGE_CUES.iter().any(|c| joined.contains(&format!(" {c} ")))
+}
+
+// ------------------------------------------------------------------------------------------------
+// What is installed (resolved the way wb resolves harness binaries)
+// ------------------------------------------------------------------------------------------------
+
+/// Where binaries are looked up: `WB_<BIN>_BIN`, then `PATH`, then `~/.local/bin`, `~/.cargo/bin`,
+/// `~/.pi/agent/bin`, `~/.bun/bin` (wb's `resolve_bin`).
+#[derive(Clone, Debug, Default)]
+pub struct BinEnv {
+    pub path: Option<OsString>,
+    pub home: Option<PathBuf>,
+    pub overrides: HashMap<String, String>,
+}
+
+impl BinEnv {
+    pub fn from_process() -> Self {
+        Self {
+            path: std::env::var_os("PATH"),
+            home: std::env::var_os("HOME").map(PathBuf::from),
+            overrides: std::env::vars().filter(|(k, _)| k.starts_with("WB_") && k.ends_with("_BIN")).collect(),
+        }
+    }
+
+    pub fn resolve(&self, bin: &str) -> Option<PathBuf> {
+        let key = format!("WB_{}_BIN", bin.to_ascii_uppercase().replace('-', "_"));
+        if let Some(custom) = self.overrides.get(&key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            let p = PathBuf::from(custom);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        if let Some(path) = &self.path {
+            for dir in std::env::split_paths(path) {
+                let p = dir.join(bin);
+                if is_executable(&p) {
+                    return Some(p);
+                }
+            }
+        }
+        let home = self.home.as_ref()?;
+        [".local/bin", ".cargo/bin", ".pi/agent/bin", ".bun/bin"].iter().map(|d| home.join(d).join(bin)).find(|p| p.is_file())
+    }
+}
+
+fn is_executable(p: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::metadata(p).map(|m| m.is_file()).unwrap_or(false)
+    }
+}
+
+/// The harness binaries that are present right now.
+#[derive(Clone, Debug, Default)]
+pub struct Installed {
+    found: HashMap<&'static str, PathBuf>,
+}
+
+impl Installed {
+    pub fn probe(env: &BinEnv) -> Self {
+        let mut found = HashMap::new();
+        for p in &PROFILES {
+            if found.contains_key(p.bin) {
+                continue;
+            }
+            if let Some(path) = env.resolve(p.bin) {
+                found.insert(p.bin, path);
+            }
+        }
+        Self { found }
+    }
+
+    #[cfg(test)]
+    pub fn with(bins: &[&'static str]) -> Self {
+        Self { found: bins.iter().map(|b| (*b, PathBuf::from(format!("/fake/{b}")))).collect() }
+    }
+
+    pub fn profile(&self, id: &str) -> bool {
+        profile_info(id).is_some_and(|p| self.found.contains_key(p.bin))
+    }
+
+    pub fn agy(&self) -> Option<&Path> {
+        self.found.get("agy").map(PathBuf::as_path)
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Bounded probes (cached): `agy --version`, `wb run --help`
+// ------------------------------------------------------------------------------------------------
+
+/// Runs `bin args` with a hard limit; `Some(stdout + stderr)` when it exited in time.
+fn run_bounded(bin: &Path, args: &[&str], limit: Duration) -> Option<(bool, String)> {
+    let mut child = Command::new(bin).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
+    let (tx, rx) = mpsc::channel();
+    for pipe in [child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>), child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>)] {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            if let Some(p) = pipe {
+                let _ = p.take(256 * 1024).read_to_string(&mut buf);
+            }
+            let _ = tx.send(buf);
+        });
+    }
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let mut out = String::new();
+    for _ in 0..2 {
+        if let Ok(b) = rx.recv_timeout(Duration::from_secs(1)) {
+            out.push_str(&b);
+            out.push('\n');
+        }
+    }
+    Some((status.success(), out))
+}
+
+const PROBE_LIMIT: Duration = Duration::from_secs(5);
+const WB_HELP_TTL: Duration = Duration::from_secs(120);
+const AGY_VERSION_TTL: Duration = Duration::from_secs(600);
+
+type ProbeCache<T> = Mutex<HashMap<String, (Instant, T)>>;
+
+fn cached<T: Clone>(cache: &'static std::sync::OnceLock<ProbeCache<T>>, key: &str, ttl: Duration, f: impl FnOnce() -> T) -> T {
+    let m = cache.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some((at, v)) = m.lock().unwrap_or_else(|p| p.into_inner()).get(key) {
+        if at.elapsed() < ttl {
+            return v.clone();
+        }
+    }
+    let v = f();
+    m.lock().unwrap_or_else(|p| p.into_inner()).insert(key.to_string(), (Instant::now(), v.clone()));
+    v
+}
+
+/// The installed wb knows the `agy-only` policy (`wb run --help` mentions it). Cached per wb binary.
+pub fn wb_knows_agy_only(wb_bin: &str) -> bool {
+    static CACHE: std::sync::OnceLock<ProbeCache<bool>> = std::sync::OnceLock::new();
+    cached(&CACHE, wb_bin, WB_HELP_TTL, || {
+        run_bounded(Path::new(wb_bin), &["run", "--help"], PROBE_LIMIT).is_some_and(|(_, out)| out.contains(POLICY_AGY_ONLY))
+    })
+}
+
+/// The installed wb knows `--safety` (`wb run --help` mentions it). Cached per wb binary.
+pub fn wb_knows_safety(wb_bin: &str) -> bool {
+    static CACHE: std::sync::OnceLock<ProbeCache<bool>> = std::sync::OnceLock::new();
+    cached(&CACHE, wb_bin, WB_HELP_TTL, || {
+        run_bounded(Path::new(wb_bin), &["run", "--help"], PROBE_LIMIT).is_some_and(|(_, out)| out.contains("--safety"))
+    })
+}
+
+/// `agy --version` (cached per binary path): the first version-looking word, else the first line.
+pub fn agy_version(agy: &Path) -> Option<String> {
+    static CACHE: std::sync::OnceLock<ProbeCache<Option<String>>> = std::sync::OnceLock::new();
+    cached(&CACHE, &agy.display().to_string(), AGY_VERSION_TTL, || {
+        let (ok, out) = run_bounded(agy, &["--version"], PROBE_LIMIT)?;
+        if !ok {
+            return None;
+        }
+        parse_version(&out)
+    })
+}
+
+fn parse_version(out: &str) -> Option<String> {
+    let first = out.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let word = first
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .map(|w| w.trim_start_matches(['v', 'V']))
+        .find(|w| w.split('.').count() >= 2 && w.split('.').all(|p| !p.is_empty() && p.chars().next().is_some_and(|c| c.is_ascii_digit())));
+    Some(word.unwrap_or(first).chars().take(40).collect())
+}
+
+// ------------------------------------------------------------------------------------------------
+// Policy (config default, owner's stored choice)
+// ------------------------------------------------------------------------------------------------
+
+pub fn init_schema(conn: &rusqlite::Connection) -> Result<(), String> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS run_launches (
+            id TEXT PRIMARY KEY,
+            created_at TEXT NOT NULL,
+            source TEXT NOT NULL,
+            actor TEXT NOT NULL DEFAULT '',
+            repo TEXT NOT NULL,
+            profile TEXT NOT NULL,
+            workflow TEXT NOT NULL DEFAULT '',
+            policy TEXT NOT NULL,
+            pid INTEGER,
+            task_chars INTEGER NOT NULL,
+            output TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS run_launches_created ON run_launches(created_at);",
+    )
+    .map_err(|e| format!("route schema init failed: {e}"))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicyState {
+    pub policy: &'static str,
+    /// `"owner"` (stored runtime choice) or `"config"`.
+    pub source: &'static str,
+    pub changed_at: Option<String>,
+}
+
+/// The owner's stored choice, when there is a valid one: (policy, changed_at).
+pub fn stored_policy(db: &EvaDb) -> Option<(&'static str, String)> {
+    let conn = db.open_conn().ok()?;
+    let (v, at): (String, String) =
+        conn.query_row("SELECT value, updated_at FROM settings WHERE key = ?1", [SETTING_KEY], |r| Ok((r.get(0)?, r.get(1)?))).ok()?;
+    normalize_policy(&v).map(|p| (p, at))
+}
+
+pub fn current_policy(cfg: &EvaConfig, db: &EvaDb) -> PolicyState {
+    match stored_policy(db) {
+        Some((p, at)) => PolicyState { policy: p, source: "owner", changed_at: Some(at) },
+        None => PolicyState { policy: normalize_policy(&cfg.workbench.run_policy).unwrap_or(POLICY_DEFAULT), source: "config", changed_at: None },
+    }
+}
+
+pub fn set_policy(db: &EvaDb, policy: &str, actor: &str) -> Result<(), String> {
+    let conn = db.open_conn()?;
+    conn.execute(
+        "INSERT INTO settings (key, value, updated_at, updated_by) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at, updated_by = excluded.updated_by",
+        rusqlite::params![SETTING_KEY, policy, crate::db::now_iso(), actor],
+    )
+    .map_err(|e| format!("Saving the run route failed: {e}"))?;
+    Ok(())
+}
+
+/// `[workbench] default_profile`, or [`FALLBACK_PROFILE`] when it is empty.
+pub fn file_first_pick(wb: &WorkbenchPluginConfig) -> String {
+    let t = wb.default_profile.trim();
+    if t.is_empty() { FALLBACK_PROFILE.to_string() } else { t.to_string() }
+}
+
+/// The owner's stored first pick, when there is a known one: (profile, changed_at).
+pub fn stored_first_pick(db: &EvaDb) -> Option<(String, String)> {
+    let conn = db.open_conn().ok()?;
+    let (v, at): (String, String) =
+        conn.query_row("SELECT value, updated_at FROM settings WHERE key = ?1", [FIRST_PICK_KEY], |r| Ok((r.get(0)?, r.get(1)?))).ok()?;
+    profile_info(v.trim()).map(|p| (p.id.to_string(), at))
+}
+
+/// Eva's first pick under `default` and where it comes from (`"owner"` or `"config"`).
+pub fn first_pick(cfg: &EvaConfig, db: &EvaDb) -> (String, &'static str) {
+    match stored_first_pick(db) {
+        Some((p, _)) => (p, "owner"),
+        None => (file_first_pick(&cfg.workbench), "config"),
+    }
+}
+
+/// `[workbench]` with the owner's first pick in `default_profile`: what every launch path hands to
+/// [`resolve_delegation`] / [`prompt_catalog`] / `wb run`, so the stored value is used everywhere the
+/// file value was. (Under `agy-only` the first pick is kept but not used.)
+pub fn effective_workbench(cfg: &EvaConfig, db: &EvaDb) -> WorkbenchPluginConfig {
+    let mut wb = cfg.workbench.clone();
+    if let Some((p, _)) = stored_first_pick(db) {
+        wb.default_profile = p;
+    }
+    wb
+}
+
+/// Store the owner's first pick (`None` forgets it: the file's value is used again).
+pub fn set_first_pick(db: &EvaDb, profile: Option<&str>, actor: &str) -> Result<(), String> {
+    let conn = db.open_conn()?;
+    match profile {
+        Some(p) => conn.execute(
+            "INSERT INTO settings (key, value, updated_at, updated_by) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at, updated_by = excluded.updated_by",
+            rusqlite::params![FIRST_PICK_KEY, p, crate::db::now_iso(), actor],
+        ),
+        None => conn.execute("DELETE FROM settings WHERE key = ?1", [FIRST_PICK_KEY]),
+    }
+    .map_err(|e| format!("Saving Eva's first pick failed: {e}"))?;
+    Ok(())
+}
+
+/// The policy one launch uses: the current policy, tightened to `agy-only` when `ask_text` (the
+/// owner's own words) asks for it. Never loosens.
+pub fn launch_policy(cfg: &EvaConfig, db: &EvaDb, ask_text: Option<&str>) -> &'static str {
+    let p = current_policy(cfg, db).policy;
+    if p == POLICY_AGY_ONLY || ask_text.is_some_and(message_asks_agy_only) { POLICY_AGY_ONLY } else { POLICY_DEFAULT }
+}
+
+/// `runs.route` of the overview.
+pub fn overview_route(cfg: &EvaConfig, db: &EvaDb) -> Value {
+    let p = current_policy(cfg, db).policy;
+    json!({ "policy": p, "policy_label": policy_label(p) })
+}
+
+// ------------------------------------------------------------------------------------------------
+// The decision (pure apart from checking that the repo folder exists)
+// ------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Delegation {
+    pub repo: String,
+    pub profile: String,
+    pub workflow: String,
+    pub policy: &'static str,
+    /// Why the policy is what it is: `"owner"`, `"config"`, `"message"` or `"model"`.
+    pub policy_from: &'static str,
+    /// Plain sentences about choices the server corrected.
+    pub notes: Vec<String>,
+    /// Set when nothing may be launched (the plain sentence says why).
+    pub refused: Option<String>,
+}
+
+/// Decides repo, profile, workflow and policy of a `delegate_forge` action.
+/// - policy: `stored` (owner) else the config value; a stored/configured `agy-only` is final. Under
+///   `default`, the owner's message cue or the model's `"policy":"agy-only"` tightens it.
+/// - workflow: one of [`WORKFLOWS`], else `explain-loop`.
+/// - profile: under `agy-only` always `agy-cli` (refused when agy is missing); otherwise a known
+///   and installed profile, else `wb.default_profile` (pass [`effective_workbench`] so the owner's
+///   first pick counts).
+/// - repo: an existing folder (absolute or `~/`), else `[workbench] default_repo`.
+pub fn resolve_delegation(wb: &WorkbenchPluginConfig, stored: Option<&str>, action: &Value, user_text: &str, installed: &Installed) -> Delegation {
+    let mut notes = Vec::new();
+    let (mut policy, mut policy_from) = match stored.and_then(normalize_policy) {
+        Some(p) => (p, "owner"),
+        None => (normalize_policy(&wb.run_policy).unwrap_or(POLICY_DEFAULT), "config"),
+    };
+    if policy == POLICY_DEFAULT {
+        if message_asks_agy_only(user_text) {
+            (policy, policy_from) = (POLICY_AGY_ONLY, "message");
+        } else if action["policy"].as_str().and_then(normalize_policy) == Some(POLICY_AGY_ONLY) {
+            (policy, policy_from) = (POLICY_AGY_ONLY, "model");
+        }
+    }
+
+    let asked_wf = action["workflow"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let workflow = match asked_wf {
+        Some(w) if WORKFLOWS.iter().any(|(id, _, _)| *id == w) => w.to_string(),
+        Some(w) => {
+            notes.push(format!("There is no workflow called {}, so Eva used plan first, then build.", clip(w, 40)));
+            DEFAULT_WORKFLOW.to_string()
+        }
+        None => DEFAULT_WORKFLOW.to_string(),
+    };
+
+    let asked_prof = action["profile"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let default_profile = file_first_pick(wb);
+    let mut refused = None;
+    let profile = if policy == POLICY_AGY_ONLY {
+        if installed.agy().is_none() {
+            refused = Some(AGY_MISSING.to_string());
+        }
+        AGY_PROFILE.to_string()
+    } else {
+        match asked_prof {
+            Some(p) if profile_info(p).is_some() && installed.profile(p) => p.to_string(),
+            Some(p) if profile_info(p).is_some() => {
+                notes.push(format!("{} is not installed on the server, so Eva used {}.", profile_label(p).unwrap_or_default(), profile_label(&default_profile).unwrap_or_default()));
+                default_profile
+            }
+            Some(p) => {
+                notes.push(format!("There is no agent called {}, so Eva used {}.", clip(p, 40), profile_label(&default_profile).unwrap_or_default()));
+                default_profile
+            }
+            None => default_profile,
+        }
+    };
+
+    let default_repo = wb.default_repo.trim().to_string();
+    let asked_repo = action["repo"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let repo = match asked_repo {
+        Some(r) if (std::path::Path::new(r).is_absolute() || r.starts_with("~/")) && expand_tilde(r).is_dir() => expand_tilde(r).display().to_string(),
+        Some(r) => {
+            notes.push(format!("The folder {} does not exist on the server, so Eva used {}.", clip(r, 80), repo_name(&default_repo)));
+            expand_tilde(&default_repo).display().to_string()
+        }
+        None => expand_tilde(&default_repo).display().to_string(),
+    };
+    if refused.is_none() && !Path::new(&repo).is_dir() {
+        refused = Some(format!("The repository folder {} does not exist on the server, so Eva did not start the run.", clip(&repo, 80)));
+    }
+    Delegation { repo, profile, workflow, policy, policy_from, notes, refused }
+}
+
+fn clip(s: &str, max: usize) -> String {
+    if s.chars().count() <= max { s.to_string() } else { format!("{}…", s.chars().take(max).collect::<String>()) }
+}
+
+/// "demo-repo" for "/home/user/demo-repo".
+pub fn repo_name(repo: &str) -> String {
+    let t = repo.trim().trim_end_matches('/');
+    Path::new(t).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| t.to_string())
+}
+
+/// The chat note of a started run: "Started a run in demo-repo with Antigravity (Gemini
+/// subscription), plan first then build."
+pub fn started_note(d: &Delegation) -> String {
+    format!(
+        "Started a run in {} with {}, {}.",
+        repo_name(&d.repo),
+        profile_label(&d.profile).unwrap_or_else(|| d.profile.clone()),
+        workflow_words(&d.workflow)
+    )
+}
+
+// ------------------------------------------------------------------------------------------------
+// Orchestrator catalog (replaces the hard-coded delegate_forge example)
+// ------------------------------------------------------------------------------------------------
+
+/// The compact block that tells the orchestrator how to hand work to wb. Under `agy-only` it lists
+/// only `agy-cli`.
+pub fn prompt_catalog(wb: &WorkbenchPluginConfig, policy: &str, installed: &Installed) -> String {
+    let mut s = String::from(
+        "- Hand off an engineering task to Workbench (wb): ```eva_action\n{\"action\":\"delegate_forge\",\"repo\":\"<absolute folder>\",\"profile\":\"<profile>\",\"workflow\":\"<workflow>\",\"task\":\"...\"}\n```\n",
+    );
+    s.push_str("  Workflows: explain-loop = plan, wait for owner approval, then build (default; non-trivial or risky work); sdlc = plan then build without stopping (clear, low-risk changes); direct = same stages as sdlc.\n");
+    let default_profile = file_first_pick(wb);
+    if policy == POLICY_AGY_ONLY {
+        s.push_str("  Route: Antigravity only. Every run uses profile agy-cli (owner's Gemini subscription; no failover); no other profile is allowed.\n");
+        if installed.agy().is_none() {
+            s.push_str("  agy is NOT installed on the server, so no run can start; tell the owner.\n");
+        }
+    } else {
+        let (inst, missing): (Vec<&ProfileInfo>, Vec<&ProfileInfo>) = PROFILES.iter().partition(|p| installed.profile(p.id));
+        s.push_str("  Route: Eva chooses. Profiles installed:\n");
+        for p in inst {
+            let dflt = if p.id == default_profile { " (default)" } else { "" };
+            s.push_str(&format!("  - {}{dflt}: {}\n", p.id, p.when));
+        }
+        if !missing.is_empty() {
+            s.push_str(&format!("  Not installed: {}.\n", missing.iter().map(|p| p.id).collect::<Vec<_>>().join(", ")));
+        }
+    }
+    s.push_str(&format!("  Default repo: {}", wb.default_repo.trim()));
+    s
+}
+
+// ------------------------------------------------------------------------------------------------
+// Launch records (which policy Eva launched a run with)
+// ------------------------------------------------------------------------------------------------
+
+/// The pid wb prints for a detached launch ("Detached background factory spawned (pid=242212, …)").
+pub fn pid_of(output: &str) -> Option<i64> {
+    output.split("pid=").nth(1).and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next()).and_then(|s| s.parse::<i64>().ok())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn record_launch(db: &EvaDb, source: &str, actor: &str, repo: &str, profile: &str, workflow: &str, policy: &str, task: &str, output: &str) {
+    let Ok(conn) = db.open_conn() else { return };
+    let _ = conn.execute(
+        "INSERT INTO run_launches (id, created_at, source, actor, repo, profile, workflow, policy, pid, task_chars, output)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        rusqlite::params![
+            uuid::Uuid::new_v4().to_string(),
+            crate::db::now_iso(),
+            source,
+            actor,
+            repo,
+            profile,
+            workflow,
+            policy,
+            pid_of(output),
+            task.chars().count() as i64,
+            output.chars().take(2000).collect::<String>()
+        ],
+    );
+}
+
+/// Launch records as `runs::Launch` rows (with `policy`), newest first.
+pub fn launches(db: &EvaDb) -> Vec<crate::runs::Launch> {
+    let Ok(conn) = db.open_conn() else { return Vec::new() };
+    let Ok(mut stmt) = conn.prepare("SELECT id, created_at, output, pid, task_chars, policy FROM run_launches ORDER BY created_at DESC LIMIT 300") else {
+        return Vec::new();
+    };
+    let rows = stmt.query_map([], |r| {
+        Ok(crate::runs::Launch {
+            id: r.get(0)?,
+            created: crate::runs::parse_iso(&r.get::<_, String>(1)?).unwrap_or(0.0),
+            output: r.get(2)?,
+            pid: r.get(3)?,
+            task_chars: r.get(4)?,
+            policy: Some(r.get(5)?),
+            ..Default::default()
+        })
+    });
+    match rows {
+        Ok(rows) => rows.flatten().collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Chat delegation
+// ------------------------------------------------------------------------------------------------
+
+/// Handles one `delegate_forge` action of an orchestrator turn: decide, launch (or refuse), record,
+/// audit. Returns a structured notice (`task_started` or `task_not_started`), or `None` for an action
+/// without a task.
+pub fn delegate_from_chat_notice(
+    cfg: &EvaConfig,
+    db: &EvaDb,
+    actor: &str,
+    action: &Value,
+    user_text: &str,
+    env: &BinEnv,
+) -> Option<crate::db::MessageNotice> {
+    let task = action["task"].as_str().unwrap_or("");
+    if task.trim().is_empty() {
+        return None;
+    }
+    let installed = Installed::probe(env);
+    let stored = stored_policy(db).map(|(p, _)| p);
+    let wb = effective_workbench(cfg, db);
+    let d = resolve_delegation(&wb, stored, action, user_text, &installed);
+    if let Some(why) = &d.refused {
+        db.append_audit(
+            actor,
+            "eva_delegate_forge_refused",
+            &format!("repo={} profile={} workflow={} policy={} reason={why}", d.repo, d.profile, d.workflow, d.policy),
+        );
+        return Some(crate::db::MessageNotice::new("task_not_started", why.clone()));
+    }
+    match crate::wb_plugin::launch_wb_task_with(&cfg.workbench, &d.repo, &d.profile, &d.workflow, task, d.policy, env, eva_worklevel::current_level(&db.data_dir())) {
+        Ok(out) => {
+            record_launch(db, "chat", actor, &d.repo, &d.profile, &d.workflow, d.policy, task, &out);
+            db.append_audit(
+                actor,
+                "eva_delegate_forge",
+                &format!("repo={} profile={} workflow={} policy={} task={task}", d.repo, d.profile, d.workflow, d.policy),
+            );
+            let mut note = started_note(&d);
+            for n in &d.notes {
+                note.push(' ');
+                note.push_str(n);
+            }
+            Some(crate::db::MessageNotice::new("task_started", note))
+        }
+        Err(e) => Some(crate::db::MessageNotice::new(
+            "task_not_started",
+            format!("The run did not start: {e}"),
+        )),
+    }
+}
+
+/// Handles one `delegate_forge` action of an orchestrator turn: decide, launch (or refuse), record,
+/// audit. Returns the chat note, `None` for an action without a task.
+#[allow(dead_code)]
+pub fn delegate_from_chat(cfg: &EvaConfig, db: &EvaDb, actor: &str, action: &Value, user_text: &str, env: &BinEnv) -> Option<String> {
+    delegate_from_chat_notice(cfg, db, actor, action, user_text, env).map(|n| n.text)
+}
+
+// ------------------------------------------------------------------------------------------------
+// HTTP: GET / PUT /api/workbench/route
+// ------------------------------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub struct RouteState {
+    pub cfg: Arc<EvaConfig>,
+    pub db: EvaDb,
+    pub env: Option<Arc<BinEnv>>,
+    /// Served on the local socket (no Cloudflare header there; the socket's permission is the check).
+    pub computer: bool,
+}
+
+impl RouteState {
+    fn env(&self) -> BinEnv {
+        self.env.as_deref().cloned().unwrap_or_else(BinEnv::from_process)
+    }
+}
+
+/// The body of `GET /api/workbench/route` (and of a successful `PUT`).
+pub fn route_json(cfg: &EvaConfig, db: &EvaDb, env: &BinEnv) -> Value {
+    let pol = current_policy(cfg, db);
+    let installed = Installed::probe(env);
+    let agy_path = installed.agy().map(Path::to_path_buf);
+    let (default_profile, default_profile_source) = first_pick(cfg, db);
+    let profiles: Vec<Value> = PROFILES
+        .iter()
+        .map(|p| {
+            json!({
+                "id": p.id,
+                "label": p.label,
+                "installed": installed.profile(p.id),
+                "allowed": pol.policy != POLICY_AGY_ONLY || p.id == AGY_PROFILE,
+            })
+        })
+        .collect();
+    let workflows: Vec<Value> = WORKFLOWS.iter().map(|(id, label, detail)| json!({ "id": id, "label": label, "detail": detail })).collect();
+    json!({
+        "policy": pol.policy,
+        "policy_label": policy_label(pol.policy),
+        "source": pol.source,
+        "changed_at": pol.changed_at,
+        "detail": if pol.policy == POLICY_AGY_ONLY { AGY_ONLY_DETAIL } else { DEFAULT_DETAIL },
+        "agy": {
+            "installed": agy_path.is_some(),
+            "version": agy_path.as_deref().and_then(agy_version),
+            "enforced_by_wb": wb_knows_agy_only(&cfg.workbench.wb_bin),
+        },
+        "default_profile": default_profile,
+        "default_profile_source": default_profile_source,
+        "can_set_default_profile": true,
+        "profiles": profiles,
+        "workflows": workflows,
+    })
+}
+
+fn err(status: StatusCode, code: &str, msg: impl Into<String>) -> Response {
+    (status, Json(json!({ "error": msg.into(), "code": code }))).into_response()
+}
+
+/// Same Cloudflare Access rule as `check_cf_access` in main.rs; returns the actor.
+fn owner(cfg: &EvaConfig, headers: &HeaderMap) -> Result<String, Response> {
+    let allowed = &cfg.server.cf_access_allowed_emails;
+    if allowed.is_empty() {
+        return Ok("local-owner".into());
+    }
+    let email = headers.get("cf-access-authenticated-user-email").and_then(|v| v.to_str().ok()).map(str::trim).unwrap_or("");
+    if !email.is_empty() && allowed.iter().any(|a| a.eq_ignore_ascii_case(email)) {
+        Ok(email.to_string())
+    } else {
+        Err(err(StatusCode::FORBIDDEN, "forbidden", "Cloudflare Zero Trust Access header missing or email not allowlisted"))
+    }
+}
+
+/// The audit actor: `local-socket` on the computer, else the Cloudflare rule of [`owner`].
+fn actor_for(s: &RouteState, headers: &HeaderMap) -> Result<String, Response> {
+    if s.computer { Ok("local-socket".into()) } else { owner(&s.cfg, headers) }
+}
+
+async fn api_get(State(s): State<RouteState>, headers: HeaderMap) -> Response {
+    if let Err(e) = actor_for(&s, &headers) {
+        return e;
+    }
+    let env = s.env();
+    match tokio::task::spawn_blocking(move || route_json(&s.cfg, &s.db, &env)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "internal", "Reading the run route failed."),
+    }
+}
+
+/// Outcome of a `PUT` body, decided before anything is stored.
+pub fn parse_put(body: &[u8]) -> Result<&'static str, String> {
+    let v: Value = serde_json::from_slice(body).map_err(|_| "The body must be JSON like {\"policy\": \"agy-only\"}.".to_string())?;
+    match v["policy"].as_str().and_then(normalize_policy) {
+        Some(p) => Ok(p),
+        None => Err("policy must be \"default\" or \"agy-only\".".into()),
+    }
+}
+
+/// A `PUT /api/workbench/route` body: `policy` and/or `default_profile`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoutePut {
+    pub policy: Option<&'static str>,
+    /// `Some(None)`: back to the file's value; `Some(Some(id))`: a known profile.
+    pub first_pick: Option<Option<String>>,
+}
+
+/// Checks a `PUT` body before anything is stored: (status, code, sentence) when refused.
+pub fn parse_route_put(body: &[u8]) -> Result<RoutePut, (StatusCode, &'static str, String)> {
+    let invalid = |m: &str| (StatusCode::UNPROCESSABLE_ENTITY, "invalid_policy", m.to_string());
+    let v: Value = serde_json::from_slice(body).map_err(|_| invalid("The body must be JSON like {\"policy\": \"agy-only\"}."))?;
+    let policy = match v.get("policy") {
+        None => None,
+        Some(_) => Some(parse_put(body).map_err(|m| invalid(&m))?),
+    };
+    let first_pick = match v.get("default_profile") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(p)) if p.trim().is_empty() => Some(None),
+        Some(Value::String(p)) => match profile_info(p.trim()) {
+            Some(info) => Some(Some(info.id.to_string())),
+            None => {
+                return Err((
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "unknown_profile",
+                    format!("There is no agent called {}, so Eva's first pick was not changed.", clip(p.trim(), 40)),
+                ))
+            }
+        },
+        Some(_) => {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "unknown_profile",
+                "default_profile must be the name of an agent, or null for the file's value.".to_string(),
+            ))
+        }
+    };
+    if policy.is_none() && first_pick.is_none() {
+        return Err(invalid("Send policy (\"default\" or \"agy-only\") or default_profile."));
+    }
+    Ok(RoutePut { policy, first_pick })
+}
+
+async fn api_put(State(s): State<RouteState>, headers: HeaderMap, body: Bytes) -> Response {
+    let actor = match actor_for(&s, &headers) {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    let put = match parse_route_put(&body) {
+        Ok(p) => p,
+        Err((status, code, msg)) => return err(status, code, msg),
+    };
+    let env = s.env();
+    let res = tokio::task::spawn_blocking(move || {
+        let installed = Installed::probe(&env);
+        // Everything is checked before anything is stored.
+        if put.policy == Some(POLICY_AGY_ONLY) && installed.agy().is_none() {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "agy_missing",
+                "Antigravity (agy) is not installed on the server, so runs cannot be limited to it. The route was not changed.",
+            ));
+        }
+        if let Some(Some(p)) = &put.first_pick {
+            if !installed.profile(p) {
+                return Err(err(
+                    StatusCode::CONFLICT,
+                    "profile_missing",
+                    format!("{} is not installed on the server, so Eva's first pick was not changed.", profile_label(p).unwrap_or_else(|| p.clone())),
+                ));
+            }
+        }
+        if let Some(policy) = put.policy {
+            let before = current_policy(&s.cfg, &s.db).policy;
+            set_policy(&s.db, policy, &actor).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, "storage_error", e))?;
+            s.db.append_audit(&actor, "workbench_route_changed", &format!("from={before} to={policy}"));
+        }
+        if let Some(pick) = &put.first_pick {
+            let (before, _) = first_pick(&s.cfg, &s.db);
+            set_first_pick(&s.db, pick.as_deref(), &actor).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, "storage_error", e))?;
+            let (after, _) = first_pick(&s.cfg, &s.db);
+            s.db.append_audit(&actor, "workbench_first_pick_changed", &format!("from={before} to={after}"));
+        }
+        Ok(route_json(&s.cfg, &s.db, &env))
+    })
+    .await;
+    match res {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(r)) => r,
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "internal", "Changing the run route failed."),
+    }
+}
+
+pub fn routes<S: Clone + Send + Sync + 'static>(cfg: Arc<EvaConfig>, db: EvaDb) -> Router<S> {
+    routes_with_env(cfg, db, None)
+}
+
+/// The same routes for the local socket router (no Cloudflare check; the audit actor is
+/// `local-socket`).
+pub fn computer_routes<S: Clone + Send + Sync + 'static>(cfg: Arc<EvaConfig>, db: EvaDb) -> Router<S> {
+    routes_for(cfg, db, None, true)
+}
+
+pub fn routes_with_env<S: Clone + Send + Sync + 'static>(cfg: Arc<EvaConfig>, db: EvaDb, env: Option<Arc<BinEnv>>) -> Router<S> {
+    routes_for(cfg, db, env, false)
+}
+
+pub fn routes_for<S: Clone + Send + Sync + 'static>(cfg: Arc<EvaConfig>, db: EvaDb, env: Option<Arc<BinEnv>>, computer: bool) -> Router<S> {
+    Router::new().route("/api/workbench/route", get(api_get).put(api_put)).with_state(RouteState { cfg, db, env, computer })
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub fn temp_dir() -> PathBuf {
+        let d = std::env::temp_dir().join(format!("eva-route-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn wb_cfg(repo: &Path) -> WorkbenchPluginConfig {
+        WorkbenchPluginConfig { default_repo: repo.display().to_string(), ..Default::default() }
+    }
+
+    /// A fake home whose `~/.local/bin` holds the given stub binaries (PATH empty).
+    #[cfg(unix)]
+    pub fn fake_env(dir: &Path, bins: &[&str]) -> BinEnv {
+        let bin = dir.join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for b in bins {
+            crate::omp_subagent::write_exec_script(&bin.join(b), "#!/bin/sh\necho \"Antigravity 1.5.23\"\n");
+        }
+        BinEnv { path: Some(OsString::new()), home: Some(dir.to_path_buf()), overrides: HashMap::new() }
+    }
+
+    #[test]
+    fn message_cues_are_whole_words_any_case() {
+        for yes in ["Fix the login bug, agy only", "AGY-ONLY please", "use agy for this", "do it with agy.", "Antigravity only!", "gemini subscription only"] {
+            assert!(message_asks_agy_only(yes), "{yes}");
+        }
+        for no in ["fix the agyle board", "using agy", "magy only", "antigravity is great", "gemini subscription"] {
+            assert!(!message_asks_agy_only(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn resolver_validates_and_forces() {
+        let dir = temp_dir();
+        let repo = dir.join("demo-repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let cfg = wb_cfg(&repo);
+        let all = Installed::with(&["omp", "claude", "agy"]);
+
+        // Model's valid choice is kept.
+        let a = json!({"repo": repo.display().to_string(), "profile": "claude-cli", "workflow": "sdlc", "task": "x"});
+        let d = resolve_delegation(&cfg, None, &a, "fix it", &all);
+        assert_eq!((d.profile.as_str(), d.workflow.as_str(), d.policy, d.policy_from), ("claude-cli", "sdlc", POLICY_DEFAULT, "config"));
+        assert!(d.notes.is_empty() && d.refused.is_none());
+
+        // Unknown workflow -> explain-loop; unknown or not-installed profile -> default; bad repo -> default repo.
+        let a = json!({"repo": "/no/such/folder", "profile": "codex-cli", "workflow": "yolo", "task": "x"});
+        let d = resolve_delegation(&cfg, None, &a, "fix it", &all);
+        assert_eq!((d.profile.as_str(), d.workflow.as_str()), ("omp-gemini", "explain-loop"));
+        assert_eq!(d.repo, repo.display().to_string());
+        assert_eq!(d.notes.len(), 3, "{:?}", d.notes);
+        let d = resolve_delegation(&cfg, None, &json!({"profile": "auto", "repo": "demo-repo"}), "", &all);
+        assert_eq!(d.profile, "omp-gemini");
+        assert_eq!(d.repo, repo.display().to_string(), "a relative repo is not trusted");
+
+        // agy-only from the message, from the model, from the owner: always agy-cli.
+        let a = json!({"profile": "omp-claude", "task": "x"});
+        let d = resolve_delegation(&cfg, None, &a, "Do this with agy", &all);
+        assert_eq!((d.profile.as_str(), d.policy, d.policy_from), (AGY_PROFILE, POLICY_AGY_ONLY, "message"));
+        let d = resolve_delegation(&cfg, None, &json!({"profile": "omp-claude", "policy": "agy-only"}), "", &all);
+        assert_eq!((d.profile.as_str(), d.policy, d.policy_from), (AGY_PROFILE, POLICY_AGY_ONLY, "model"));
+        let d = resolve_delegation(&cfg, Some("agy-only"), &a, "", &all);
+        assert_eq!((d.profile.as_str(), d.policy, d.policy_from), (AGY_PROFILE, POLICY_AGY_ONLY, "owner"));
+
+        // Config agy-only works without a stored value; a stored "default" wins over the config.
+        let mut c2 = cfg.clone();
+        c2.run_policy = "agy-only".into();
+        assert_eq!(resolve_delegation(&c2, None, &a, "", &all).policy, POLICY_AGY_ONLY);
+        assert_eq!(resolve_delegation(&c2, Some("default"), &a, "", &all).profile, "omp-claude");
+
+        // agy missing under agy-only: refused, never another profile.
+        let no_agy = Installed::with(&["omp", "claude"]);
+        let d = resolve_delegation(&cfg, Some("agy-only"), &a, "", &no_agy);
+        assert_eq!(d.refused.as_deref(), Some(AGY_MISSING));
+        assert_eq!(d.profile, AGY_PROFILE);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_message_or_the_model_cannot_loosen_a_stored_agy_only() {
+        let dir = temp_dir();
+        let cfg = wb_cfg(&dir);
+        let all = Installed::with(&["omp", "claude", "codex", "agy"]);
+        for (action, text) in [
+            (json!({"policy": "default", "profile": "omp-gemini"}), "use the default route, not agy only? no: Eva chooses"),
+            (json!({"policy": "DEFAULT", "profile": "claude-cli"}), "please use claude this time"),
+            (json!({"profile": "codex-cli"}), "policy default"),
+        ] {
+            let d = resolve_delegation(&cfg, Some("agy-only"), &action, text, &all);
+            assert_eq!((d.policy, d.profile.as_str(), d.policy_from), (POLICY_AGY_ONLY, AGY_PROFILE, "owner"), "{action} / {text}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catalog_under_both_policies() {
+        let cfg = WorkbenchPluginConfig { default_repo: "/home/x/demo-repo".into(), ..Default::default() };
+        let inst = Installed::with(&["omp", "agy"]);
+        let c = prompt_catalog(&cfg, POLICY_DEFAULT, &inst);
+        assert!(c.contains("delegate_forge") && c.contains("Route: Eva chooses"), "{c}");
+        assert!(c.contains("- omp-gemini (default):") && c.contains("- agy-cli:") && c.contains("- omp-claude:"), "{c}");
+        assert!(c.contains("Not installed: claude-cli, codex-cli, pi."), "{c}");
+        assert!(c.contains("Default repo: /home/x/demo-repo") && c.contains("explain-loop = plan"), "{c}");
+        assert!(!c.contains("/home/user/demo-repo"), "no hard-coded repo");
+        assert!(c.len() < 1400, "compact: {} chars", c.len());
+
+        let a = prompt_catalog(&cfg, POLICY_AGY_ONLY, &inst);
+        assert!(a.contains("Route: Antigravity only") && a.contains("agy-cli"), "{a}");
+        for other in ["omp-gemini", "omp-claude", "omp-codex", "claude-cli", "codex-cli", "- pi"] {
+            assert!(!a.contains(other), "{other} listed under agy-only: {a}");
+        }
+        assert!(!a.contains("NOT installed"));
+        assert!(prompt_catalog(&cfg, POLICY_AGY_ONLY, &Installed::with(&["omp"])).contains("agy is NOT installed"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bins_resolve_like_wb() {
+        let dir = temp_dir();
+        let env = fake_env(&dir, &["agy", "omp"]);
+        let inst = Installed::probe(&env);
+        assert!(inst.agy().is_some() && inst.profile("omp-gemini") && inst.profile("omp-codex"));
+        assert!(!inst.profile("claude-cli") && !inst.profile("nope"));
+        // Override wins; PATH needs the executable bit.
+        let other = dir.join("elsewhere");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("claude"), "x").unwrap();
+        let mut e2 = env.clone();
+        e2.path = Some(other.clone().into_os_string());
+        assert!(e2.resolve("claude").is_none(), "not executable on PATH");
+        e2.overrides.insert("WB_CLAUDE_BIN".into(), other.join("claude").display().to_string());
+        assert_eq!(e2.resolve("claude"), Some(other.join("claude")));
+        assert_eq!(agy_version(inst.agy().unwrap()).as_deref(), Some("1.5.23"));
+        assert_eq!(parse_version("agy version v2.0.1-beta (abc)\n"), Some("2.0.1-beta".into()));
+        assert_eq!(parse_version("antigravity\n"), Some("antigravity".into()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stored_policy_overrides_config() {
+        let dir = temp_dir();
+        let db = EvaDb::open(dir.join("eva.db")).unwrap();
+        let mut cfg = EvaConfig::default();
+        assert_eq!(current_policy(&cfg, &db), PolicyState { policy: POLICY_DEFAULT, source: "config", changed_at: None });
+        cfg.workbench.run_policy = "agy-only".into();
+        assert_eq!(current_policy(&cfg, &db).policy, POLICY_AGY_ONLY);
+        set_policy(&db, POLICY_DEFAULT, "owner").unwrap();
+        let p = current_policy(&cfg, &db);
+        assert_eq!((p.policy, p.source), (POLICY_DEFAULT, "owner"));
+        assert!(p.changed_at.is_some());
+        set_policy(&db, POLICY_AGY_ONLY, "owner").unwrap();
+        assert_eq!(current_policy(&cfg, &db).policy, POLICY_AGY_ONLY);
+        assert_eq!(launch_policy(&cfg, &db, Some("normal message")), POLICY_AGY_ONLY);
+        set_policy(&db, POLICY_DEFAULT, "owner").unwrap();
+        assert_eq!(launch_policy(&cfg, &db, Some("normal message")), POLICY_DEFAULT);
+        assert_eq!(launch_policy(&cfg, &db, Some("antigravity only")), POLICY_AGY_ONLY);
+        assert_eq!(overview_route(&cfg, &db), json!({"policy": "default", "policy_label": "Eva chooses"}));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn put_body_validation() {
+        assert_eq!(parse_put(br#"{"policy":"agy-only"}"#), Ok(POLICY_AGY_ONLY));
+        assert_eq!(parse_put(br#"{"policy":" Default "}"#), Ok(POLICY_DEFAULT));
+        for bad in [&br#"{"policy":"claude"}"#[..], br#"{"policy":null}"#, br#"{}"#, b"not json", br#"{"policy":1}"#] {
+            assert!(parse_put(bad).is_err(), "{}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    /// `GET`/`PUT /api/workbench/route` over a real socket: shape, 422 for anything but the two
+    /// policies, 409 when agy is missing (unchanged), audit line, stored override.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn route_endpoints_validate_and_store() {
+        let dir = temp_dir();
+        let db = EvaDb::open(dir.join("eva.db")).unwrap();
+        let mut cfg = EvaConfig::default();
+        cfg.workbench.wb_bin = dir.join("no-such-wb").display().to_string();
+        cfg.workbench.default_repo = "/home/x/demo-repo".into();
+        let cfg = Arc::new(cfg);
+        let with_agy = Arc::new(fake_env(&dir.join("h1"), &["agy", "omp"]));
+        let no_agy = Arc::new(fake_env(&dir.join("h2"), &["omp"]));
+        let mut bases = Vec::new();
+        for env in [with_agy, no_agy] {
+            let app: Router = routes_with_env(Arc::clone(&cfg), db.clone(), Some(env));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            bases.push(format!("http://{}/api/workbench/route", listener.local_addr().unwrap()));
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        }
+        let got = tokio::task::spawn_blocking(move || {
+            let call = |url: &str, body: Option<&str>| -> (u16, Value) {
+                let res = match body {
+                    Some(b) => ureq::put(url).set("Content-Type", "application/json").send_string(b),
+                    None => ureq::get(url).call(),
+                };
+                match res {
+                    Ok(r) => (r.status(), r.into_json().unwrap_or(Value::Null)),
+                    Err(ureq::Error::Status(c, r)) => (c, r.into_json().unwrap_or(Value::Null)),
+                    Err(e) => panic!("{e}"),
+                }
+            };
+            let (a, b) = (&bases[0], &bases[1]);
+            vec![
+                call(a, None),
+                call(b, Some(r#"{"policy":"agy-only"}"#)),
+                call(a, Some(r#"{"policy":"claude"}"#)),
+                call(a, Some("nope")),
+                call(a, Some(r#"{"policy":"agy-only"}"#)),
+                call(b, None),
+                call(a, Some(r#"{"policy":"default"}"#)),
+            ]
+        })
+        .await
+        .unwrap();
+        let codes: Vec<u16> = got.iter().map(|g| g.0).collect();
+        assert_eq!(codes, [200, 409, 422, 422, 200, 200, 200]);
+        let g = &got[0].1;
+        assert_eq!((g["policy"].as_str(), g["policy_label"].as_str(), g["source"].as_str()), (Some("default"), Some("Eva chooses"), Some("config")));
+        assert!(g["changed_at"].is_null());
+        assert_eq!(g["agy"], json!({"installed": true, "version": "1.5.23", "enforced_by_wb": false}));
+        assert_eq!(g["default_profile"], "omp-gemini");
+        assert_eq!(g["profiles"].as_array().unwrap().len(), PROFILES.len());
+        assert!(g["profiles"].as_array().unwrap().iter().all(|p| p["allowed"] == true));
+        assert_eq!(g["workflows"][0], json!({"id": "explain-loop", "label": "Plan first, then build", "detail": WORKFLOWS[0].2}));
+        assert_eq!((got[1].1["code"].as_str(), got[2].1["code"].as_str(), got[3].1["code"].as_str()), (Some("agy_missing"), Some("invalid_policy"), Some("invalid_policy")));
+        let put = &got[4].1;
+        assert_eq!((put["policy"].as_str(), put["policy_label"].as_str(), put["source"].as_str()), (Some("agy-only"), Some("Antigravity only"), Some("owner")));
+        assert_eq!(put["detail"], AGY_ONLY_DETAIL);
+        assert!(put["changed_at"].is_string());
+        let allowed: Vec<&str> = put["profiles"].as_array().unwrap().iter().filter(|p| p["allowed"] == true).map(|p| p["id"].as_str().unwrap()).collect();
+        assert_eq!(allowed, [AGY_PROFILE]);
+        assert_eq!(got[5].1["agy"]["installed"], false, "the second server sees no agy");
+        assert_eq!(got[5].1["policy"], "agy-only", "a stored policy is shown even when agy went missing");
+        assert_eq!((got[6].1["policy"].as_str(), got[6].1["source"].as_str()), (Some("default"), Some("owner")));
+        let audit = db.list_audit(10).unwrap();
+        let changes: Vec<&str> = audit.iter().filter(|a| a.action == "workbench_route_changed").map(|a| a.detail.as_str()).collect();
+        assert_eq!(changes, ["from=agy-only to=default", "from=default to=agy-only"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The chat launch path end to end with a stub wb: argv, forced profile, `--policy` only when wb
+    /// advertises it, the launch record, the audit line and the chat note; refusal launches nothing.
+    #[cfg(unix)]
+    #[test]
+    fn chat_delegation_launches_through_the_resolver() {
+        let dir = temp_dir();
+        let repo = dir.join("demo-repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let argv = dir.join("argv.log");
+        let wb = dir.join("wb");
+        let help = dir.join("help.txt");
+        std::fs::write(&help, "--policy <POLICY>  Data policy: default | strict-client-local-only\n").unwrap();
+        crate::omp_subagent::write_exec_script(
+            &wb,
+            &format!(
+                "#!/bin/sh\nif [ \"$1 $2\" = \"run --help\" ]; then cat '{}'; exit 0; fi\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{}'\necho 'Detached background factory spawned (pid=4242, workflow=x, profile=y, ram_guard>=2GB).'\n",
+                help.display(),
+                argv.display()
+            ),
+        );
+        let mut cfg = EvaConfig::default();
+        cfg.workbench.wb_bin = wb.display().to_string();
+        cfg.workbench.default_repo = repo.display().to_string();
+        let db = EvaDb::open(dir.join("eva.db")).unwrap();
+        // The fake wb below has no --safety, so this computer is at Balanced (today's behaviour).
+        eva_worklevel::set(&db.data_dir(), eva_worklevel::WorkLevel::Balanced, eva_worklevel::SetFrom::Computer).unwrap();
+        let env = fake_env(&dir, &["agy", "omp"]);
+
+        // Default policy, model asks for omp-claude + sdlc.
+        let act = json!({"action": "delegate_forge", "repo": repo.display().to_string(), "profile": "omp-claude", "workflow": "sdlc", "task": "Fix the login test"});
+        let note = delegate_from_chat(&cfg, &db, "owner", &act, "fix the login test", &env).unwrap();
+        assert_eq!(note, "Started a run in demo-repo with Claude subscription (omp), plan and build without stopping.");
+        let args = std::fs::read_to_string(&argv).unwrap();
+        assert!(args.contains("--profile\nomp-claude\n--workflow\nsdlc\n") && !args.contains("--policy"), "{args}");
+
+        // Owner stores agy-only; the model still asks for omp-claude; the wb here does not know agy-only.
+        set_policy(&db, POLICY_AGY_ONLY, "owner").unwrap();
+        let act = json!({"action": "delegate_forge", "profile": "omp-claude", "workflow": "explain-loop", "task": "Second task"});
+        let note = delegate_from_chat(&cfg, &db, "owner", &act, "use the default route please", &env).unwrap();
+        assert_eq!(note, "Started a run in demo-repo with Antigravity (Gemini subscription), plan first then build.");
+        let args = std::fs::read_to_string(&argv).unwrap();
+        assert!(args.contains("--profile\nagy-cli\n") && !args.contains("--policy"), "{args}");
+
+        // A wb that advertises agy-only gets `--policy agy-only` (new binary path = new cache key).
+        let wb2 = dir.join("wb2");
+        std::fs::copy(&wb, &wb2).unwrap();
+        std::fs::write(&help, "--policy <POLICY>  default | strict-client-local-only | agy-only\n").unwrap();
+        let mut cfg2 = cfg.clone();
+        cfg2.workbench.wb_bin = wb2.display().to_string();
+        delegate_from_chat(&cfg2, &db, "owner", &act, "", &env).unwrap();
+        let args = std::fs::read_to_string(&argv).unwrap();
+        assert!(args.contains("--profile\nagy-cli\n") && args.contains("--policy\nagy-only\n--bg\n"), "{args}");
+
+        // agy missing: refused, nothing launched.
+        std::fs::remove_file(&argv).unwrap();
+        let no_agy = fake_env(&temp_dir(), &["omp"]);
+        let note = delegate_from_chat(&cfg, &db, "owner", &act, "", &no_agy).unwrap();
+        assert_eq!(note, AGY_MISSING);
+        assert!(!argv.exists(), "nothing was launched");
+        assert!(delegate_from_chat(&cfg, &db, "owner", &json!({"task": "  "}), "", &env).is_none());
+
+        // Records and audit.
+        let ls = launches(&db);
+        assert_eq!(ls.len(), 3);
+        assert_eq!(ls.iter().filter(|l| l.policy.as_deref() == Some(POLICY_AGY_ONLY)).count(), 2);
+        assert!(ls.iter().all(|l| l.pid == Some(4242)));
+        let audit = db.list_audit(10).unwrap();
+        assert!(audit.iter().any(|a| a.action == "eva_delegate_forge" && a.detail.contains("profile=agy-cli workflow=explain-loop policy=agy-only")));
+        assert!(audit.iter().any(|a| a.action == "eva_delegate_forge_refused"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A fake home whose `~/.local/bin` holds plain files named like the given programs (found the
+    /// same way on every OS; not runnable).
+    fn plain_env(dir: &Path, bins: &[&str]) -> BinEnv {
+        let bin = dir.join(".local").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for b in bins {
+            std::fs::write(bin.join(b), "x").unwrap();
+        }
+        BinEnv { path: Some(OsString::new()), home: Some(dir.to_path_buf()), overrides: HashMap::new() }
+    }
+
+    #[test]
+    fn stored_first_pick_is_used_where_the_file_value_was() {
+        let dir = temp_dir();
+        let repo = dir.join("demo-repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let db = EvaDb::open(dir.join("eva.db")).unwrap();
+        let mut cfg = EvaConfig::default();
+        cfg.workbench.default_repo = repo.display().to_string();
+        assert_eq!(first_pick(&cfg, &db), ("omp-gemini".to_string(), "config"));
+        cfg.workbench.default_profile = "  ".into();
+        assert_eq!(first_pick(&cfg, &db).0, FALLBACK_PROFILE);
+        cfg.workbench.default_profile = "codex-cli".into();
+        assert_eq!(first_pick(&cfg, &db), ("codex-cli".to_string(), "config"));
+
+        set_first_pick(&db, Some("claude-cli"), "owner").unwrap();
+        assert_eq!(first_pick(&cfg, &db), ("claude-cli".to_string(), "owner"));
+        assert_eq!(effective_workbench(&cfg, &db).default_profile, "claude-cli");
+        let all = Installed::with(&["omp", "claude", "codex", "agy"]);
+        // The resolver and the catalog use it when the model names no (usable) profile.
+        let d = resolve_delegation(&effective_workbench(&cfg, &db), None, &json!({"task": "x"}), "", &all);
+        assert_eq!(d.profile, "claude-cli");
+        let c = prompt_catalog(&effective_workbench(&cfg, &db), POLICY_DEFAULT, &all);
+        assert!(c.contains("- claude-cli (default):"), "{c}");
+        // Under agy-only it is kept but not used.
+        let d = resolve_delegation(&effective_workbench(&cfg, &db), Some(POLICY_AGY_ONLY), &json!({"task": "x"}), "", &all);
+        assert_eq!(d.profile, AGY_PROFILE);
+        assert_eq!(first_pick(&cfg, &db).0, "claude-cli");
+        // A stored value that is no profile any more counts as none.
+        set_first_pick(&db, Some("retired-agent"), "owner").unwrap();
+        assert_eq!(first_pick(&cfg, &db), ("codex-cli".to_string(), "config"));
+        set_first_pick(&db, Some("pi"), "owner").unwrap();
+        set_first_pick(&db, None, "owner").unwrap();
+        assert_eq!(first_pick(&cfg, &db), ("codex-cli".to_string(), "config"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn route_put_body_validation() {
+        let ok = |b: &str| parse_route_put(b.as_bytes()).unwrap();
+        assert_eq!(ok(r#"{"policy":"agy-only"}"#), RoutePut { policy: Some(POLICY_AGY_ONLY), first_pick: None });
+        assert_eq!(ok(r#"{"default_profile":"claude-cli"}"#), RoutePut { policy: None, first_pick: Some(Some("claude-cli".into())) });
+        assert_eq!(ok(r#"{"default_profile":null,"policy":"default"}"#), RoutePut { policy: Some(POLICY_DEFAULT), first_pick: Some(None) });
+        assert_eq!(ok(r#"{"default_profile":" "}"#).first_pick, Some(None));
+        let code = |b: &str| parse_route_put(b.as_bytes()).unwrap_err().1;
+        for (b, c) in [
+            ("nope", "invalid_policy"),
+            ("{}", "invalid_policy"),
+            (r#"{"policy":null}"#, "invalid_policy"),
+            (r#"{"policy":"claude","default_profile":"pi"}"#, "invalid_policy"),
+            (r#"{"default_profile":"gpt-9"}"#, "unknown_profile"),
+            (r#"{"default_profile":3}"#, "unknown_profile"),
+        ] {
+            assert_eq!(code(b), c, "{b}");
+        }
+    }
+
+    /// `PUT {"default_profile": ...}` over a real socket: 422 unknown, 409 not installed (nothing
+    /// stored, not even a policy sent along), 200 with the new fields, back to the file with null,
+    /// and the audit line. Plain stand-in files, so this runs on every OS.
+    #[tokio::test]
+    async fn first_pick_endpoints_validate_and_store() {
+        let dir = temp_dir();
+        let db = EvaDb::open(dir.join("eva.db")).unwrap();
+        let mut cfg = EvaConfig::default();
+        cfg.workbench.wb_bin = dir.join("no-such-wb").display().to_string();
+        cfg.workbench.default_repo = "/home/x/demo-repo".into();
+        let cfg = Arc::new(cfg);
+        let env = Arc::new(plain_env(&dir.join("h"), &["omp", "claude"]));
+        let app: Router = routes_with_env(Arc::clone(&cfg), db.clone(), Some(env));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api/workbench/route", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let got = tokio::task::spawn_blocking(move || {
+            let call = |body: Option<&str>| -> (u16, Value) {
+                let res = match body {
+                    Some(b) => ureq::put(&url).set("Content-Type", "application/json").send_string(b),
+                    None => ureq::get(&url).call(),
+                };
+                match res {
+                    Ok(r) => (r.status(), r.into_json().unwrap_or(Value::Null)),
+                    Err(ureq::Error::Status(c, r)) => (c, r.into_json().unwrap_or(Value::Null)),
+                    Err(e) => panic!("{e}"),
+                }
+            };
+            vec![
+                call(None),
+                call(Some(r#"{"default_profile":"gpt-9"}"#)),
+                call(Some(r#"{"default_profile":"codex-cli","policy":"default"}"#)),
+                call(Some(r#"{"default_profile":"claude-cli"}"#)),
+                call(Some(r#"{"default_profile":null}"#)),
+            ]
+        })
+        .await
+        .unwrap();
+        let codes: Vec<u16> = got.iter().map(|g| g.0).collect();
+        assert_eq!(codes, [200, 422, 409, 200, 200]);
+        let g = &got[0].1;
+        assert_eq!((g["default_profile"].as_str(), g["default_profile_source"].as_str(), g["can_set_default_profile"].as_bool()), (Some("omp-gemini"), Some("config"), Some(true)));
+        assert_eq!((got[1].1["code"].as_str(), got[2].1["code"].as_str()), (Some("unknown_profile"), Some("profile_missing")));
+        assert_eq!(got[2].1["error"], "Codex is not installed on the server, so Eva's first pick was not changed.");
+        assert_eq!((got[3].1["default_profile"].as_str(), got[3].1["default_profile_source"].as_str()), (Some("claude-cli"), Some("owner")));
+        assert_eq!(got[3].1["source"], "config", "the policy was not touched");
+        assert_eq!((got[4].1["default_profile"].as_str(), got[4].1["default_profile_source"].as_str()), (Some("omp-gemini"), Some("config")));
+        assert!(stored_policy(&db).is_none(), "the refused PUT stored no policy");
+        let audit = db.list_audit(10).unwrap();
+        let picks: Vec<&str> = audit.iter().filter(|a| a.action == "workbench_first_pick_changed").map(|a| a.detail.as_str()).collect();
+        assert_eq!(picks, ["from=claude-cli to=omp-gemini", "from=omp-gemini to=claude-cli"]);
+        assert!(!audit.iter().any(|a| a.action == "workbench_route_changed"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

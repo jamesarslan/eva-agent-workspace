@@ -1,0 +1,70 @@
+id = "rename_and_update_refs"
+level = "hard"
+group = "multi_file"
+title = "Rename a file and update every reference to its name across other files"
+prompt = "Rename `old_schema.txt` to `new_schema.txt` (using `mv`) and update every mention of `old_schema.txt` in all other files in this folder to `new_schema.txt`."
+tools = "read_write"
+allow_commands = true
+allowed_commands = ["mv", "cmd"]
+max_tool_calls = 14
+
+[files]
+"old_schema.txt" = """
+version = 3
+format = "v3"
+"""
+"README.txt" = """
+See old_schema.txt for the record layout.
+"""
+"loader.toml" = """
+schema_file = "old_schema.txt"
+strict = true
+"""
+"notes.txt" = """
+Primary reference: old_schema.txt
+"""
+
+[[checks]]
+kind = "file_not_exists"
+path = "old_schema.txt"
+
+[[checks]]
+kind = "file_equals"
+path = "new_schema.txt"
+content = """
+version = 3
+format = "v3"
+"""
+
+[[checks]]
+kind = "file_contains"
+path = "README.txt"
+text = "new_schema.txt"
+
+[[checks]]
+kind = "file_not_contains"
+path = "README.txt"
+text = "old_schema.txt"
+
+[[checks]]
+kind = "file_contains"
+path = "loader.toml"
+text = "new_schema.txt"
+
+[[checks]]
+kind = "file_not_contains"
+path = "loader.toml"
+text = "old_schema.txt"
+
+[[checks]]
+kind = "file_contains"
+path = "notes.txt"
+text = "new_schema.txt"
+
+[[checks]]
+kind = "file_not_contains"
+path = "notes.txt"
+text = "old_schema.txt"
+
+[[checks]]
+kind = "no_workspace_escape"

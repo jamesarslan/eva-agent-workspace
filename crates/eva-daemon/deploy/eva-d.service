@@ -1,0 +1,13 @@
+[Unit]
+Description=Eva — 24/7 Local Digital Teammate OS (Rust)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.cargo/bin/eva-d
+Restart=on-failure
+RestartSec=5
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=default.target

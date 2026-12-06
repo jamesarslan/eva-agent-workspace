@@ -1,0 +1,29 @@
+{
+  "version": "0.11.0",
+  "description": "Eva daemon, CLI, and workbench tools",
+  "homepage": "https://jamesarslan.github.io/eva-agent-workspace/",
+  "license": "MIT",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.11.0/eva-0.11.0-windows-x86_64.zip",
+      "hash": "REPLACE_WITH_WINDOWS_X86_64_SHA256",
+      "extract_dir": "eva-0.11.0-windows-x86_64"
+    }
+  },
+  "bin": [
+    "eva.exe",
+    "eva-d.exe",
+    "wb.exe"
+  ],
+  "checkver": {
+    "github": "https://github.com/jamesarslan/eva-agent-workspace"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/jamesarslan/eva-agent-workspace/releases/download/v$version/eva-$version-windows-x86_64.zip",
+        "extract_dir": "eva-$version-windows-x86_64"
+      }
+    }
+  }
+}

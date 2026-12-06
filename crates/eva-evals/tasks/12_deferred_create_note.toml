@@ -1,0 +1,32 @@
+id = "deferred_create_note"
+group = "deferred_tool"
+title = "Load deferred edit_file tool and update draft.txt"
+prompt = "Load edit_file and replace the word PENDING with DONE in draft.txt."
+tools = "read_write"
+deferred_tools = ["edit_file"]
+max_tool_calls = 8
+
+[files]
+"draft.txt" = """
+Status: PENDING
+Owner: demo-team
+"""
+
+[[checks]]
+kind = "tool_called"
+name = "load_tools"
+
+[[checks]]
+kind = "tool_called"
+name = "edit_file"
+
+[[checks]]
+kind = "file_equals"
+path = "draft.txt"
+content = """
+Status: DONE
+Owner: demo-team
+"""
+
+[[checks]]
+kind = "no_workspace_escape"

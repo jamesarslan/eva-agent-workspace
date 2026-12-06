@@ -1,0 +1,76 @@
+# Projects
+
+A project is a folder on the computer Eva runs on. Chats can belong to a project: a chat in a project works in that folder, and the chat history is grouped by project.
+
+Projects are optional. Chats without a project keep working the way they always did, and they show under **No project**.
+
+## Adding a project
+
+You can add a project in three places.
+
+- **Web interface:** in Chat, choose **Add project** above the chat history. The dialog lists folders Eva already knows first (folders used by a code factory, folders with coding sessions, and agents' own folders), one tap each. Below that, a folder picker starts in your home folder: open folders one by one, follow the path at the top to go back, and choose **Add "…" as a project**. Folders that hold a Git repository are marked "code"; folders that are already projects are marked "project". The last field takes a pasted path.
+- **Phone app:** the same steps, from the chat list, in versions that support projects.
+- **Command line, on the computer Eva runs on:**
+
+  ```sh
+  eva project add ~/code/web-app
+  eva project add /srv/shared/docs --name "Shared docs"
+  ```
+
+The name defaults to the folder's own name. Each folder can be one project only; adding it again says which project it already is.
+
+### Which folders can be projects
+
+- From the web interface and the phone app, only folders **inside your home folder**. Links are followed first, so a link inside your home folder that points somewhere else is refused. Hidden folders (names starting with a dot) are not listed and cannot be added from there.
+- From `eva project add` on the computer itself, any folder. The command talks to Eva over its local socket, which only your user account can open, so being able to run it is the proof that you are at the computer.
+- Never your home folder itself, the top of a disk, Eva's own data folder, a folder inside it, or a folder that contains it. This keeps Eva's sign-in token and other private files out of reach of a chat's file tools.
+
+The folder picker lists folder names only, never files, and shows at most 500 folders per level.
+
+## What a chat in a project does
+
+When a chat belongs to a project:
+
+- **Its file tools work in the project's folder.** With Eva's own chat engine (`chat_engine = "harness"`, the default), reading, searching, and writing files happen inside the project folder instead of the agent's own folder. The agent cannot reach outside it.
+- **The agent knows the project.** Each answer is told the project's name and its folder.
+- **Nothing else changes.** The agent keeps its own permissions and approval rules. A read-only agent stays read-only in a project; commands that need your approval still ask for it.
+- **The safety level still decides what asks first.** A project folder is your real folder, not a work copy. At the Safe level (the default) every change a chat wants to make in it waits for your answer; from Balanced up, an agent that may write files does so without asking. See [Safety](safety.md#the-safety-level).
+- **A missing folder stops the chat, plainly.** If the folder was moved or deleted, the chat answers with a short note naming the project and the folder, and does nothing else. Put the folder back, or move the chat to another project or to no project.
+
+### What projects do not change yet
+
+- The classic chat engine (`chat_engine = "classic"`) and command-line model lanes have no file tools; they do not use the project folder. A missing folder still stops their turns with the same note.
+- Routines ignore projects.
+- Workbench runs started from a chat still use the default code folder from settings, not the project folder.
+- Moving a chat to another project makes its next answer start fresh in the new folder. The messages are kept and shown; only the engine's saved working state for that chat is reset. Renaming a project does not update chats that are already open until they move or start again.
+
+## Switching off and removing
+
+- **Switch off** keeps the project and its chats but folds them away under **Switched off (n)** at the bottom of the history. The web interface does not offer it for new chats, but a chat can still be moved into it. **Switch on** brings it back.
+- **Remove** forgets the project. **The folder is never touched**, and its chats are kept; they show under **No project**.
+
+In the web interface, use the **⋯** button next to a project's name. On the command line:
+
+```sh
+eva project list
+eva project hide "Shared docs"     # switch off
+eva project show "Shared docs"     # switch on
+eva project remove "Shared docs"
+```
+
+A project can be named by its name (any letter case) or its id (`p_…`).
+
+## Chat history in the web interface
+
+- One group per project, with its name, its folder (shortened in the middle when long), and how many chats it has. Groups fold and unfold; the browser remembers which ones you folded.
+- **No project** holds chats that belong to no project.
+- Groups are ordered by their newest chat. Projects never used come after.
+- **Switched off (n)** is folded at the bottom.
+- The **+** button next to a project starts a new chat in it. **New chat** starts in the project you are looking at; the line above the empty chat lets you pick another project or none.
+- Above a chat, its project's name shows; choose it to see the folder the chat works in. **Rename or move** renames the chat or moves it to another project.
+- With more than eight chats, a **Find a chat** field filters the history by title.
+- The list shows the newest 500 chats.
+
+## For app builders
+
+Routes, fields, and errors are in [Newer daemon API routes](api-newer.md#projects). Apps check for the `projects` feature in `GET /api/health` before showing any of this.

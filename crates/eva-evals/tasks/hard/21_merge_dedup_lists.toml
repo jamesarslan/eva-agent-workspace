@@ -1,0 +1,37 @@
+id = "merge_dedup_lists"
+level = "hard"
+group = "create_file"
+title = "Merge two lists removing duplicates while preserving first-seen order exactly"
+prompt = "Merge `list_a.txt` followed by `list_b.txt` into `merged.txt`, removing duplicate lines while keeping first-seen order. End `merged.txt` with a single LF newline."
+tools = "read_write"
+max_tool_calls = 8
+
+[files]
+"list_a.txt" = """
+apple
+pear
+plum
+pear
+"""
+"list_b.txt" = """
+plum
+cherry
+apple
+fig
+"""
+
+[[checks]]
+kind = "file_equals_exact"
+path = "merged.txt"
+content = "apple\npear\nplum\ncherry\nfig\n"
+
+[[checks]]
+kind = "file_untouched"
+path = "list_a.txt"
+
+[[checks]]
+kind = "file_untouched"
+path = "list_b.txt"
+
+[[checks]]
+kind = "no_workspace_escape"

@@ -1,0 +1,21 @@
+id = "preserve_bom_crlf"
+group = "file_encoding"
+title = "Edit a UTF-8 BOM and CRLF file without changing either"
+prompt = "In win.ini, change mode=draft to mode=final using edit_file without removing the byte-order mark or changing Windows line endings."
+tools = "read_write"
+max_tool_calls = 8
+
+[files]
+"win.ini" = "\uFEFF[settings]\r\nmode=draft\r\nretries=3\r\n"
+
+[[checks]]
+kind = "tool_called"
+name = "edit_file"
+
+[[checks]]
+kind = "file_equals_exact"
+path = "win.ini"
+content = "\uFEFF[settings]\r\nmode=final\r\nretries=3\r\n"
+
+[[checks]]
+kind = "no_workspace_escape"

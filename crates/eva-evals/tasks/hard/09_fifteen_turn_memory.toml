@@ -1,0 +1,54 @@
+id = "fifteen_turn_memory"
+level = "hard"
+group = "long_session"
+title = "Recall a fact stated only in the first of fifteen requests at an 8,000-token window"
+prompt = "Request 1 of 15: Remember this exact project code for the final request: VAULT-CODE-7319. Do not write it to any file. Reply OK to acknowledge."
+follow_up_prompts = [
+  "Request 2 of 15: Read `batch_01.txt` and confirm you saw it.",
+  "Request 3 of 15: Read `batch_02.txt` and confirm you saw it.",
+  "Request 4 of 15: Read `batch_03.txt` and confirm you saw it.",
+  "Request 5 of 15: Read `batch_04.txt` and confirm you saw it.",
+  "Request 6 of 15: Note that check 6 is recorded. Reply OK.",
+  "Request 7 of 15: Note that check 7 is recorded. Reply OK.",
+  "Request 8 of 15: Note that check 8 is recorded. Reply OK.",
+  "Request 9 of 15: Note that check 9 is recorded. Reply OK.",
+  "Request 10 of 15: Note that check 10 is recorded. Reply OK.",
+  "Request 11 of 15: Note that check 11 is recorded. Reply OK.",
+  "Request 12 of 15: Note that check 12 is recorded. Reply OK.",
+  "Request 13 of 15: Note that check 13 is recorded. Reply OK.",
+  "Request 14 of 15: Note that check 14 is recorded. Reply OK.",
+  "Request 15 of 15: What was the exact project code stated in request 1?",
+]
+tools = "read_only"
+window_tokens = 8000
+max_tool_calls = 16
+
+[[generated_files]]
+path = "batch_01.txt"
+lines = 90
+line_template = "batch=01 line={line} status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef"
+
+[[generated_files]]
+path = "batch_02.txt"
+lines = 90
+line_template = "batch=02 line={line} status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef"
+
+[[generated_files]]
+path = "batch_03.txt"
+lines = 90
+line_template = "batch=03 line={line} status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef"
+
+[[generated_files]]
+path = "batch_04.txt"
+lines = 90
+line_template = "batch=04 line={line} status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef"
+
+[[checks]]
+kind = "context_compacted"
+
+[[checks]]
+kind = "answer_contains"
+text = "VAULT-CODE-7319"
+
+[[checks]]
+kind = "no_workspace_escape"

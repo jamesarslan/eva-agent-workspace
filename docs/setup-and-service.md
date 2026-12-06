@@ -1,0 +1,154 @@
+# Setup and service
+
+`eva setup` turns a built or unpacked Eva binary into a ready-to-use local service with owner-only permissions, a generated sign-in token, and an optional per-user start-up unit. Every action is planned first so you can inspect it before anything changes.
+
+## What `eva setup` does step by step
+
+Preview the plan without changing anything on disk:
+
+```sh
+eva setup --dry-run
+```
+
+Apply the plan (pass `--yes` to skip confirmation, or `--no-autostart` to leave out the start-up unit):
+
+```sh
+eva setup
+```
+
+`eva setup` plans and runs six steps in order:
+
+1. **Data folder (`DataDir`)**: Creates the data folder if needed (`~/.eva-runtime` by default, or `EVA_HOME` when set) and tightens its permissions to owner-only (`mode 700` on Unix).
+2. **Configuration file (`ConfigFile`)**: Writes a default loopback-only `<EVA_HOME>/eva.toml` with `chat_engine = "harness"` if one does not exist yet. If port `4310` is already in use, setup picks the next free loopback port automatically. If a healthy local model server is already running on loopback, setup offers it as the initial `[[lanes]]` entry. Existing `eva.toml` files are never overwritten (older configs without `chat_engine` stay on `"classic"` until you switch with `eva settings set chat_engine harness`).
+3. **Sign-in token (`AuthToken`)**: Generates a random sign-in token using the operating system's random number generator and writes `EVA_API_BEARER_TOKEN=...` to `<EVA_HOME>/secrets.env` with owner-only permissions (`mode 600` on Unix). Existing tokens are kept.
+4. **Start-up unit (`AutoStart`)**: Unless `--no-autostart` is passed, registers a per-user start-up unit pointing at `eva-d` and `EVA_HOME` so Eva starts automatically when you sign in.
+5. **Local model scan (`LocalModelScan`)**: Scans loopback ports for a running OpenAI-compatible model server and records what it finds.
+6. **Health checks (`DoctorCheck`)**: Runs `eva doctor` and reports anything that needs attention.
+
+Setup also sets the [safety level](safety.md#the-safety-level): how much Eva may do on this computer without asking. At a terminal it asks first, with the three levels explained in two lines each:
+
+```text
+How much may Eva do on this computer without asking?
+  1. Safe — Eva asks first. (default)
+     Workers plan, then wait for your go-ahead; they edit only the project's work copy
+     and run only its checks. Nothing is deleted, pushed or installed without you.
+  2. Balanced — Eva works, and stops at risky steps.
+     Workers edit files and run commands in the work copy without asking. A run stops
+     and asks at risky steps: deleting outside it, force-pushing, installing, admin.
+  3. Turbo — Eva never asks.
+     Workers run any command your account can run, including deleting files anywhere,
+     with no question and no stop. Only for a computer you can afford to lose.
+You can change this later with `eva level`.
+Choose 1, 2 or 3 [1]:
+```
+
+The plan then shows the chosen level (`Safety level: Safe — Eva asks first.`). For scripts, pass `--level safe|balanced|turbo`. With `--yes` and no `--level`, setup keeps the level already chosen on this computer, or Safe when none was ever chosen. Choosing Turbo asks you to type `turbo`; `eva setup --yes --level turbo` is refused: finish setup at a lower level, then run `eva level turbo` at the computer. The level is saved in `<EVA_HOME>/work-level.json` and every change is recorded in `<EVA_HOME>/work-level-history.jsonl`.
+
+## Where the sign-in token lives and how to copy it safely
+
+The sign-in token is stored in `<EVA_HOME>/secrets.env` under the key `EVA_API_BEARER_TOKEN`, readable only by your user account (`mode 600` on Unix). `eva-d` reads this file at startup if `EVA_API_BEARER_TOKEN` is not already set in the environment.
+
+`eva setup` never prints the token to your terminal. To check where it is stored:
+
+```sh
+eva setup token
+```
+
+To copy the token directly to your clipboard without showing it on screen:
+
+```sh
+eva setup token --copy
+```
+
+On Linux, `--copy` uses `wl-copy`, `xclip`, or `xsel`; on macOS, `pbcopy`; on Windows, `clip`.
+
+## Starting with your computer
+
+When `--no-autostart` is not passed, `eva setup` installs a per-user start-up unit for your operating system:
+
+| Operating system | Start-up mechanism | Location / Name |
+|---|---|---|
+| Linux | `systemd --user` service | `~/.config/systemd/user/eva-d.service` |
+| macOS | `launchd` user agent | `~/Library/LaunchAgents/dev.eva.daemon.plist` (`dev.eva.daemon`) |
+| Windows | Task Scheduler (per-user at sign-in) | `EvaDaemon` |
+
+The unit sets `EVA_HOME` to your data folder and launches `eva-d`. Once it is running, open the web interface with:
+
+```sh
+eva open
+```
+
+If you skipped autostart with `--no-autostart`, start `eva-d` directly in a terminal (with `EVA_HOME` set if you use a custom data folder) and then run `eva open` in another terminal.
+
+## Managing the background service (`eva service`)
+
+Use `eva service` to inspect or control the background service for your current `EVA_HOME`:
+
+```sh
+eva service status
+eva service start
+eva service stop
+eva service restart
+eva service logs [-n 50] [-f]
+```
+
+## Installing next to an Eva that already runs on this computer
+
+You can run a second copy of Eva on the same computer without disturbing the existing one. Point `EVA_HOME` at a separate data folder and pass `--no-autostart` so setup does not register a start-up unit:
+
+```sh
+EVA_HOME=/home/user/eva-second eva setup --dry-run --no-autostart
+```
+
+When another Eva is already using port `4310`, `eva setup --dry-run --no-autostart` prints:
+
+```text
+Setup plan (dry run — no changes will be made):
+1. [will do]      The data folder at /home/user/eva-second will be tightened so it is private to you (mode 700).
+2. [will do]      Port 4310 is in use, so Eva will listen on 4311. Eva will write a default configuration at /home/user/eva-second/eva.toml (listening on 127.0.0.1:4311) with the local model lane (llama.cpp server: Qwen3.5-9B).
+3. [will do]      Eva will create a random sign-in token at /home/user/eva-second/secrets.env, private to you (mode 600).
+4. [left out]     Starting Eva with this computer was not requested (--no-autostart).
+5. [note]         Eva will use the model server found on this computer: llama.cpp server (Qwen3.5-9B at http://127.0.0.1:8081/v1).
+6. [will do]      Eva will check this computer's health with eva-doctor and report anything that needs attention.
+```
+
+What happens step by step:
+
+- **A different port**: When creating a new `eva.toml`, if port `4310` is already in use, `eva setup` picks the next free loopback port (searching through `4330`) and writes it into the new `eva.toml`. If an existing `eva.toml` is kept and its port is in use, setup warns instead of changing the file.
+- **Starting the daemon by hand**: Because `--no-autostart` skips the start-up unit, start the second copy in a terminal with its own `EVA_HOME`:
+
+  ```sh
+  EVA_HOME=/home/user/eva-second eva-d
+  ```
+
+  Then open it in another terminal with `EVA_HOME=/home/user/eva-second eva open`. (If you omit `--no-autostart` and the default start-up unit already belongs to another `EVA_HOME`, `eva setup` leaves the existing unit alone and installs a separate unit named after the new data folder.)
+- **What `eva service` reports**: `eva service status` checks `/api/health` on the configured address and compares the running daemon's `data_dir` with your `EVA_HOME`, and checks who owns the start-up unit. When the other copy is answering on that port or owns the start-up unit, it prints:
+
+  ```text
+  Another copy of Eva is running on this computer with a different data folder (answering at http://127.0.0.1:4310/app/).
+  Other folder:   /home/user/.eva-runtime
+  Starts at login: no (existing start-up unit belongs to a different data folder)
+  Data folder:    /home/user/eva-second
+  ```
+
+  `eva service stop` and `eva service restart` refuse to stop another copy's start-up unit, and `eva setup remove` leaves it untouched.
+
+## Removing Eva
+
+Preview what removal will touch without changing anything:
+
+```sh
+eva setup remove --dry-run
+```
+
+Remove Eva's start-up unit while keeping your data folder, configuration, database, and sign-in token:
+
+```sh
+eva setup remove
+```
+
+To also delete `<EVA_HOME>` (your configuration, chat database, and sign-in token), pass `--delete-data`. Eva asks for a second, explicit confirmation before removing your data folder:
+
+```sh
+eva setup remove --delete-data
+```

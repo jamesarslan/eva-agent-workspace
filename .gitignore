@@ -1,0 +1,17 @@
+/target
+*.db
+*.db-shm
+*.db-wal
+eva.toml
+.env
+__pycache__/
+._*
+*.bak
+.workbench-cli/
+.DS_Store
+secrets.env
+.env.*
+*.pem
+*.key
+*.p12
+.claude/

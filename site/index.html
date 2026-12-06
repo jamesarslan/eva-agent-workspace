@@ -1,0 +1,1030 @@
+<!DOCTYPE html>
+<!--
+  Eva project page. Static files only: no build step, no framework, and no request to any
+  other host. Fonts are the system's own; every script, style, picture and video is local.
+
+  Repository links all start with https://github.com/jamesarslan/eva-agent-workspace
+  Videos live in the video folder under assets (see app.js, "Hero video", for the file
+  names it expects). Every file named here must exist: crates/xtask/tests/site_assets.rs
+  checks each local asset reference.
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <!-- The page keeps the product's promise: nothing may load from another host. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; media-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <title>Eva: a private AI workspace that runs on your own computer</title>
+  <meta name="description" content="Eva runs coding agents such as Claude Code and Codex as checked, repeatable jobs on machines you own, with three safety levels, approvals from a browser or phone, local models, and other machines over SSH. Rust, MIT licence.">
+  <meta name="theme-color" content="#F4F6F8" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0B0F14" media="(prefers-color-scheme: dark)">
+  <meta name="robots" content="index, follow, max-image-preview:large">
+  <link rel="canonical" href="https://jamesarslan.github.io/eva-agent-workspace/">
+  <link rel="alternate" type="text/plain" href="llms.txt" title="Plain-text summary for language models">
+
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Eva">
+  <meta property="og:title" content="Eva: a private AI workspace that runs on your own computer">
+  <meta property="og:description" content="Coding agents as checked, repeatable jobs on your own machines. Three safety levels, approvals from your phone, local models. Rust, MIT licence.">
+  <meta property="og:url" content="https://jamesarslan.github.io/eva-agent-workspace/">
+  <meta property="og:image" content="https://jamesarslan.github.io/eva-agent-workspace/assets/social-preview.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta property="og:image:alt" content="Eva: a private AI workspace that runs on your own computer.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Eva: a private AI workspace that runs on your own computer">
+  <meta name="twitter:description" content="Coding agents as checked, repeatable jobs on your own machines. Three safety levels, approvals from your phone, local models. Rust, MIT licence.">
+  <meta name="twitter:image" content="https://jamesarslan.github.io/eva-agent-workspace/assets/social-preview.png">
+  <meta name="twitter:image:alt" content="Eva: a private AI workspace that runs on your own computer.">
+
+  <link rel="icon" type="image/svg+xml" href="assets/eva-app-dark.svg">
+  <link rel="icon" type="image/png" sizes="192x192" href="assets/eva-192.png">
+  <link rel="apple-touch-icon" href="assets/eva-180.png">
+  <link rel="stylesheet" href="styles.css">
+  <!-- Not deferred on purpose: it applies a saved theme before the first paint. It only enhances. -->
+  <script src="app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="brand" href="#top" aria-label="Eva, back to the top">
+        <svg class="mark" viewBox="0 0 1024 1024" width="28" height="28" aria-hidden="true" focusable="false">
+          <g transform="translate(512 512) scale(1.45) translate(-512 -512)">
+            <path class="mark-ink" d="M 292 512 H 732 A 220 220 0 1 0 608.4 709.7" fill="none" stroke-width="96" stroke-linecap="round" stroke-linejoin="round"/>
+            <circle class="mark-dot" cx="700.6" cy="625.3" r="46"/>
+          </g>
+        </svg>
+        <span class="brand-name">Eva</span>
+      </a>
+      <a class="version-pill" href="https://github.com/jamesarslan/eva-agent-workspace/releases/latest">0.11.0</a>
+      <nav class="site-nav" aria-label="Sections">
+        <ul>
+          <li><a href="#use-cases">Use cases</a></li>
+          <li><a href="#safety">Safety</a></li>
+          <li><a href="#install">Install</a></li>
+          <li><a href="#local-model">Local model</a></li>
+          <li><a href="#phone">Phone</a></li>
+          <li><a href="#docs">Docs</a></li>
+        </ul>
+      </nav>
+      <div class="header-tools">
+        <button class="icon-btn theme-toggle" type="button">
+          <svg class="i-system" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="8.25" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M12 3.75a8.25 8.25 0 0 1 0 16.5z" fill="currentColor"/></svg>
+          <svg class="i-light" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M12 2.5v2.25M12 19.25v2.25M4.6 4.6l1.6 1.6M17.8 17.8l1.6 1.6M2.5 12h2.25M19.25 12h2.25M4.6 19.4l1.6-1.6M17.8 6.2l1.6-1.6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+          <svg class="i-dark" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false"><path d="M20 14.5A8.25 8.25 0 0 1 9.5 4a8.25 8.25 0 1 0 10.5 10.5z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>
+          <span class="visually-hidden theme-toggle-label">Theme: system</span>
+        </button>
+        <a class="header-source" href="https://github.com/jamesarslan/eva-agent-workspace">
+          <span>GitHub</span>
+          <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" focusable="false"><path d="M5 3.5h7.5V11M12.25 3.75 3.5 12.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <!-- First screen: what Eva is, for whom, how to install it, and the product loop. -->
+    <section class="hero" id="top" aria-labelledby="hero-title" itemscope itemtype="https://schema.org/SoftwareApplication https://schema.org/SoftwareSourceCode">
+      <meta itemprop="name" content="Eva">
+      <meta itemprop="description" content="A private AI workspace that runs on your own computer: coding agents such as Claude Code and Codex do real work as checked, repeatable jobs on machines you own.">
+      <meta itemprop="applicationCategory" content="DeveloperApplication">
+      <meta itemprop="operatingSystem" content="Linux, macOS, Windows">
+      <meta itemprop="softwareVersion" content="0.11.0">
+      <meta itemprop="programmingLanguage" content="Rust">
+      <meta itemprop="isAccessibleForFree" content="true">
+      <link itemprop="url" href="https://jamesarslan.github.io/eva-agent-workspace/">
+      <link itemprop="codeRepository" href="https://github.com/jamesarslan/eva-agent-workspace">
+      <link itemprop="downloadUrl" href="https://github.com/jamesarslan/eva-agent-workspace/releases/latest">
+      <link itemprop="license" href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/LICENSE">
+      <span hidden itemprop="author" itemscope itemtype="https://schema.org/Person"><meta itemprop="name" content="James Arslan"><link itemprop="url" href="https://jamesarslan.com"></span>
+
+      <div class="wrap">
+        <div class="hero-head">
+          <a class="announce" href="https://github.com/jamesarslan/eva-agent-workspace/releases/latest">
+            <span class="announce-tag">0.11.0</span>
+            <span>The first public release</span>
+            <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" focusable="false"><path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </a>
+          <h1 id="hero-title">A private AI workspace that runs on your own computer.</h1>
+        </div>
+
+        <div class="hero-grid">
+          <div class="hero-copy">
+            <p class="lead">
+              For developers who want coding agents such as Claude Code and Codex to do real
+              work on machines they own. Each job runs in its own Git worktree, your project's
+              checks decide, and Eva asks you, in a browser or on your phone, wherever your
+              safety level says it must.
+            </p>
+            <div class="cta-row">
+              <a class="btn btn-primary" href="https://github.com/jamesarslan/eva-agent-workspace/releases/latest">
+                <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><path d="M8 2.5v8M4.5 7.25 8 10.75l3.5-3.5M3 13.25h10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                Download 0.11.0
+              </a>
+              <a class="btn btn-secondary" href="https://github.com/jamesarslan/eva-agent-workspace">
+                Source on GitHub
+                <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" focusable="false"><path d="M5 3.5h7.5V11M12.25 3.75 3.5 12.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </a>
+            </div>
+            <p class="hero-meta">Linux, macOS, Windows and Docker. Written in Rust. MIT licence.</p>
+          </div>
+
+          <div class="hero-install" data-tabs data-os-tabs>
+            <div class="hero-install-top">
+              <p class="hero-install-label">In the unpacked release folder</p>
+              <div class="tablist tablist-small" role="tablist" aria-label="System">
+                <button type="button" role="tab" id="htab-unix" aria-controls="hpanel-unix" aria-selected="true" data-os="macos linux">macOS or Linux</button>
+                <button type="button" role="tab" id="htab-win" aria-controls="hpanel-win" aria-selected="false" data-os="windows">Windows</button>
+              </div>
+            </div>
+            <div class="tabpanel" role="tabpanel" id="hpanel-unix" aria-labelledby="htab-unix" data-default>
+              <p class="nojs-label">macOS or Linux</p>
+              <div class="cmd">
+                <div class="cmd-head"><span class="cmd-label">macOS or Linux</span></div>
+                <pre><code><span class="ln">./install.sh</span><span class="ln">eva setup</span><span class="ln">eva open</span></code></pre>
+              </div>
+            </div>
+            <div class="tabpanel" role="tabpanel" id="hpanel-win" aria-labelledby="htab-win">
+              <p class="nojs-label">Windows (PowerShell)</p>
+              <div class="cmd cmd-ps">
+                <div class="cmd-head"><span class="cmd-label">Windows, PowerShell</span></div>
+                <pre><code><span class="ln">.\install.ps1</span><span class="ln">eva setup</span><span class="ln">eva open</span></code></pre>
+              </div>
+            </div>
+            <p class="hero-install-note">
+              Bundles are on the <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/latest">releases page</a>.
+              Checksums, Docker and building from source: <a href="#install">Install</a>.
+            </p>
+          </div>
+        </div>
+
+        <figure class="stage-figure">
+          <div class="stage" id="hero-stage">
+            <video id="hero-video" class="stage-video" autoplay muted loop playsinline preload="metadata"
+                   width="1920" height="1080"
+                   poster="assets/video/eva-loop-dark-poster.jpg"
+                   aria-label="Product video: Eva at work"
+                   aria-describedby="hero-video-desc" data-light-variant>
+              <source src="assets/video/eva-loop-light-720.mp4" type="video/mp4" media="(prefers-color-scheme: light) and (max-width: 760px)">
+              <source src="assets/video/eva-loop-light.webm" type="video/webm" media="(prefers-color-scheme: light)">
+              <source src="assets/video/eva-loop-light.mp4" type="video/mp4" media="(prefers-color-scheme: light)">
+              <source src="assets/video/eva-loop-dark-720.mp4" type="video/mp4" media="(max-width: 760px)">
+              <source src="assets/video/eva-loop-dark.webm" type="video/webm">
+              <source src="assets/video/eva-loop-dark.mp4" type="video/mp4">
+            </video>
+            <img class="stage-fallback" hidden width="1280" height="800" decoding="async"
+                 data-src-light="assets/screens/chat-light.webp" data-src-dark="assets/screens/chat-dark.webp"
+                 alt="Eva's web interface, Chat view, with sample data: a paused Workbench run in demo-repo waits for a decision, with its check result and Approve and Deny buttons.">
+            <button class="media-toggle" type="button" hidden aria-controls="hero-video">
+              <svg class="i-pause" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false"><path d="M5.25 3.5v9M10.75 3.5v9" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+              <svg class="i-play" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false"><path d="M5 3.2v9.6L12.6 8z" fill="currentColor"/></svg>
+              <span class="visually-hidden media-toggle-label">Pause the video</span>
+            </button>
+          </div>
+          <figcaption class="stage-caption" data-fallback="Eva's web interface with sample data: a paused run waits for your decision.">
+            <span>Eva in 30 seconds, with sample data. The video is silent and loops. <a href="assets/video/eva-teaser.mp4">Watch the 20-second teaser, with sound</a>.</span>
+            <details class="transcript">
+              <summary>What the video shows</summary>
+              <ol id="hero-video-desc">
+                <li>"Install it. It stays on your computer." <code>./install.sh</code> checks the bundle's checksums and installs <code>eva</code>, <code>eva-d</code>, <code>wb</code> and <code>eva-evals</code>; <code>eva setup</code> shows its plan before it applies it; <code>eva open</code> opens the web interface.</li>
+                <li>"Agents stop and ask before risky steps." In Chat, a paused run waits for a decision and is approved.</li>
+                <li>"Every job gets its own worktree and must pass your checks." A factory run starts, and the Runs view shows each run as running, waiting for you, held back, failed or finished.</li>
+                <li>"Local models first, in the order you set." The Models view, then the order of models in Settings, with a read-only command-line backup.</li>
+                <li>"Approve from your phone. Put your other machines to work." The Machines view, with Eva's chat open on a phone beside it.</li>
+              </ol>
+            </details>
+          </figcaption>
+        </figure>
+
+        <ul class="facts" aria-label="Defaults">
+          <li>
+            <span class="fact-key"><code>127.0.0.1:4310</code></span>
+            <span class="fact-text"><code>eva-d</code> listens on this computer only, by default.</span>
+          </li>
+          <li>
+            <span class="fact-key">Nothing leaves</span>
+            <span class="fact-text">until you add a remote model, another machine or a connector.</span>
+          </li>
+          <li>
+            <span class="fact-key">Your sign-ins stay yours</span>
+            <span class="fact-text">Eva runs each vendor's own tool and never reads or stores its tokens.</span>
+          </li>
+          <li>
+            <span class="fact-key">Keys in your vault</span>
+            <span class="fact-text">API keys go into your operating system's credential vault.</span>
+          </li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- What you can do with it: one row per use case, each with its real commands. -->
+    <section class="section" id="use-cases" aria-labelledby="use-cases-title">
+      <div class="wrap">
+        <header class="section-head" data-reveal>
+          <p class="eyebrow">Use cases</p>
+          <h2 id="use-cases-title">What you can do with it</h2>
+          <p class="section-lead">
+            Eva is a small background server (<code>eva-d</code>, with the web interface built in),
+            a command line (<code>eva</code>), and a workbench that runs coding agents
+            (<code>wb</code>). Here is what they do together, with the commands that do it.
+          </p>
+        </header>
+
+        <div class="cases">
+          <article class="case" id="factory" aria-labelledby="case-factory" data-reveal>
+            <div class="case-text">
+              <p class="eyebrow eyebrow-muted">Software factory</p>
+              <h3 id="case-factory">Run a coding agent as a checked job</h3>
+              <p>
+                A factory turns a code folder into a repeatable recipe: which worker does the
+                job, and which checks prove it. Each run works in its own Git worktree with a
+                worker already installed on the machine, such as Claude Code, Codex,
+                Antigravity or Pi. Your project's checks decide, and the work waits on its own
+                branch. <code>wb</code> never pushes.
+              </p>
+              <p class="muted small">
+                Optional: a plan critic, three read-only reviewers, a test that must fail
+                before the fix, and repair loops when checks fail.
+              </p>
+              <div class="cmd">
+                <div class="cmd-head"><span class="cmd-label">Point it at a folder, then give it a task</span></div>
+                <pre><code><span class="ln">eva look ~/code/demo-repo</span><span class="ln">eva factory new --folder ~/code/demo-repo \</span><span class="ln cont">  --name demo --check "cargo test"</span><span class="ln">eva factory run demo "Add a test for empty input"</span></code></pre>
+              </div>
+              <p class="case-links">
+                <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/who-does-the-work.md">Who does the work</a>
+                <a href="#safety">Safety levels for runs</a>
+              </p>
+            </div>
+            <figure class="case-media">
+              <div class="frame">
+                <picture>
+                  <source srcset="assets/screens/crop-runs.webp" type="image/webp">
+                  <img src="assets/screens/crop-runs.png" width="976" height="610" loading="lazy" decoding="async"
+                       alt="Runs view with sample data: runs in demo-repo, one running, one waiting for you, one held back by safety checks before merging, one failed, and several finished and verified.">
+                </picture>
+              </div>
+              <figcaption>Runs say plainly where they are: running, waiting for you, held back, failed, or finished and verified.</figcaption>
+            </figure>
+          </article>
+
+          <article class="case case-flip" id="approvals" aria-labelledby="case-approvals" data-reveal>
+            <div class="case-text">
+              <p class="eyebrow eyebrow-muted">Approvals</p>
+              <h3 id="case-approvals">Agents ask first</h3>
+              <p>
+                When a chat wants to run a command or a plugin tool that is not allowed on its
+                own, it pauses on a card with the exact step. <strong>Approve</strong> runs that
+                one step; <strong>No</strong> skips it, and so does no answer in time. Text from
+                files, web pages and tools is treated as data, never as instructions.
+              </p>
+              <p>
+                How far workers may go without asking is one setting for the whole computer,
+                the <a href="#safety">safety level</a>. New installs start at Safe.
+              </p>
+              <div class="cmd">
+                <div class="cmd-head"><span class="cmd-label">The level now</span></div>
+                <pre><code><span class="ln">eva level</span><span class="out">Safety level: Safe — Eva asks first.</span><span class="out">Without asking:</span><span class="out">  - Read and edit files inside the project's work copy</span><span class="out">  - Run the project's own checks</span></code></pre>
+              </div>
+              <p class="case-links">
+                <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/safety.md#asking-first-in-chat">How chat asks first</a>
+              </p>
+            </div>
+            <figure class="case-media" data-loop="assets/video/scene-approve.mp4">
+              <div class="frame">
+                <picture>
+                  <source class="src-dark" srcset="assets/screens/crop-approval-dark.webp" type="image/webp" media="(prefers-color-scheme: dark)">
+                  <source srcset="assets/screens/crop-approval-light.webp" type="image/webp">
+                  <img src="assets/screens/crop-approval-light.png" width="760" height="475" loading="lazy" decoding="async"
+                       alt="Chat view with sample data: a paused Workbench run, Continue settings page refactor, waits for your decision. Its check passed and is ready for your approval, with Approve and Deny buttons.">
+                </picture>
+              </div>
+              <figcaption>A paused run waits on a card with its check result. Approving lets it continue to the next stage.</figcaption>
+            </figure>
+          </article>
+
+          <article class="case" id="from-phone" aria-labelledby="case-phone" data-reveal>
+            <div class="case-text">
+              <p class="eyebrow eyebrow-muted">Phone</p>
+              <h3 id="case-phone">Approve from your phone</h3>
+              <p>
+                The web interface is built into <code>eva-d</code> and works at phone width, so a
+                paused run can be answered away from your desk. At the computer,
+                <code>eva phone</code> shows a one-time code that connects a phone with the Eva
+                app; the iPhone app is <a href="#phone">coming to TestFlight</a>.
+              </p>
+              <p>
+                A phone gets the same access as the web interface, no more. It can lower the
+                safety level, never raise it.
+              </p>
+              <div class="cmd">
+                <div class="cmd-head"><span class="cmd-label">Let a phone on your network reach Eva</span></div>
+                <pre><code><span class="ln">eva serve lan --apply</span><span class="ln">eva service restart</span><span class="ln">eva phone   <span class="c"># a code that works once, for 10 minutes</span></span></code></pre>
+              </div>
+              <p class="case-links">
+                <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/phone.md">Ways a phone can reach the computer</a>
+              </p>
+            </div>
+            <figure class="case-media case-media-phone">
+              <div class="phone-stage">
+                <div class="device">
+                  <picture>
+                    <source srcset="assets/screens/chat-phone.webp" type="image/webp">
+                    <img src="assets/screens/chat-phone.png" width="390" height="844" loading="lazy" decoding="async"
+                         alt="Eva's web interface at phone width, with sample data: a paused Workbench run in demo-repo with its check result and Approve and Deny buttons, above the bottom navigation bar.">
+                  </picture>
+                </div>
+              </div>
+              <figcaption>The web interface at phone width: the same paused run, the same two buttons.</figcaption>
+            </figure>
+          </article>
+
+          <article class="case case-flip" id="models" aria-labelledby="case-models" data-reveal>
+            <div class="case-text">
+              <p class="eyebrow eyebrow-muted">Models</p>
+              <h3 id="case-models">A local model first, a backup lane behind it</h3>
+              <p>
+                Eva checks your processor, memory and graphics card, suggests a model from its
+                catalog that fits, installs a checked llama.cpp build and serves the model on
+                your own computer. A server you already run, such as Ollama or
+                <code>llama-server</code>, is reused.
+              </p>
+              <p>
+                Models are tried in the order you set. If one fails before it answers, Eva moves
+                to the next, and a backup lane can be read-only: it cannot edit files, run
+                commands or send anything.
+              </p>
+              <div class="cmd">
+                <div class="cmd-head"><span class="cmd-label">From your hardware to a model on loopback</span></div>
+                <pre><code><span class="ln">eva hardware</span><span class="ln">eva recommend</span><span class="ln">eva engines install</span><span class="ln">eva serve</span></code></pre>
+              </div>
+              <p class="case-links">
+                <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/local-models.md">Local models</a>
+                <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/models-and-lanes.md">Models and lanes</a>
+                <a href="#local-model">The recommended model</a>
+              </p>
+            </div>
+            <figure class="case-media" data-loop="assets/video/scene-models.mp4">
+              <div class="frame">
+                <picture>
+                  <source srcset="assets/screens/crop-models.webp" type="image/webp">
+                  <img src="assets/screens/crop-models.png" width="968" height="605" loading="lazy" decoding="async"
+                       alt="Models view with sample data: a local Qwen 2.5 Coder 14B model on this computer is answering; it is suggested for this computer, fits comfortably in a 16 GiB Vulkan graphics card, and the available models show which are on disk.">
+                </picture>
+              </div>
+              <figcaption>What fits this computer, what is on disk, and which model answers now.</figcaption>
+            </figure>
+          </article>
+
+          <article class="case" id="machines" aria-labelledby="case-machines" data-reveal>
+            <div class="case-text">
+              <p class="eyebrow eyebrow-muted">Machines</p>
+              <h3 id="case-machines">Other machines over SSH</h3>
+              <p>
+                Attach another computer with the OpenSSH client you already have; Eva implements
+                no cryptography of its own. A check reports whether OpenSSH negotiated a hybrid
+                post-quantum key exchange (<code>mlkem768x25519-sha256</code> or
+                <code>sntrup761x25519-sha512</code>), and <code>require-pq</code> refuses
+                anything else. Factories and runs on other machines show a machine badge.
+              </p>
+              <div class="cmd">
+                <div class="cmd-head"><span class="cmd-label">Add, pair, check</span></div>
+                <pre><code><span class="ln">eva machines add gpu-box user@192.0.2.10</span><span class="ln">eva machines pair gpu-box</span><span class="ln">eva machines check gpu-box</span><span class="ln">eva machines require-pq gpu-box on</span><span class="out">Post-quantum key exchange for gpu-box (user@192.0.2.10): on.</span></code></pre>
+              </div>
+              <p class="case-links">
+                <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/machines.md">Machines</a>
+              </p>
+            </div>
+            <figure class="case-media">
+              <div class="frame">
+                <picture>
+                  <source srcset="assets/screens/crop-machines.webp" type="image/webp">
+                  <img src="assets/screens/crop-machines.png" width="968" height="605" loading="lazy" decoding="async"
+                       alt="Machines view with sample data: gpu-box is reachable and protected against future quantum computers by the mlkem768x25519-sha256 key exchange; build-node has not been checked yet. Each card has a Check now button and a copyable pair command.">
+                </picture>
+              </div>
+              <figcaption>Reachability and key exchange, per computer.</figcaption>
+            </figure>
+          </article>
+
+          <article class="case case-flip" id="everyday" aria-labelledby="case-everyday" data-reveal>
+            <div class="case-text">
+              <p class="eyebrow eyebrow-muted">Everyday</p>
+              <h3 id="case-everyday">Routines, packs and plugins</h3>
+              <p>
+                Routines run a request by hand, on a schedule or after a run, and never write
+                files or run commands unattended. Five optional packs set up a local model and
+                starter kits for one kind of work, and download nothing until you confirm the
+                plan. MCP plugins keep their keys in your operating system's credential vault,
+                and earlier chats come along read-only from ChatGPT and Claude exports.
+              </p>
+              <div class="cmd">
+                <div class="cmd-head"><span class="cmd-label">A routine, a pack, a plugin</span></div>
+                <pre><code><span class="ln">eva routines add "Every weekday at 7:30, summarize open tasks in demo-repo"</span><span class="ln">eva packs plan coding-helper</span><span class="ln">eva plugins catalogue github</span></code></pre>
+              </div>
+              <p class="case-links">
+                <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/routines.md">Routines</a>
+                <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/packs.md">Packs</a>
+                <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/plugins.md">Plugins</a>
+              </p>
+            </div>
+            <figure class="case-media">
+              <div class="frame">
+                <picture>
+                  <source srcset="assets/screens/crop-routines.webp" type="image/webp">
+                  <img src="assets/screens/crop-routines.png" width="968" height="605" loading="lazy" decoding="async"
+                       alt="Routines view with sample data: a morning briefing on weekdays at 7:30 with its recent runs: one done, one done with a step not run because nobody was there to approve, and one missed while Eva was off.">
+                </picture>
+              </div>
+              <figcaption>Routines never write files or run commands; a refused step is listed with the run.</figcaption>
+            </figure>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Safety levels: the README table, then the honest limits. -->
+    <section class="section section-band" id="safety" aria-labelledby="safety-title">
+      <div class="wrap">
+        <header class="section-head" data-reveal>
+          <p class="eyebrow">Safety</p>
+          <h2 id="safety-title">Three safety levels, chosen at setup</h2>
+          <p class="section-lead">
+            One level for the whole computer covers every worker Eva starts, and new installs
+            start at Safe. Here is what a worker may do without asking you, level by level.
+          </p>
+        </header>
+
+        <div class="levels-wrap" data-reveal>
+          <table class="levels">
+            <caption class="visually-hidden">What a worker may do without asking you, at each safety level</caption>
+            <thead>
+              <tr>
+                <th scope="col" class="levels-corner">A worker may, without asking you…</th>
+                <th scope="col" class="lv lv-safe"><span class="lv-name">Safe</span><span class="lv-tag">Eva asks first</span></th>
+                <th scope="col" class="lv lv-balanced"><span class="lv-name">Balanced</span><span class="lv-tag">Eva works, and stops at risky steps</span></th>
+                <th scope="col" class="lv lv-turbo"><span class="lv-name">Turbo</span><span class="lv-tag">Eva never asks</span></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">Start building</th>
+                <td data-level="Safe" class="v v-ask">After it plans and you say go</td>
+                <td data-level="Balanced" class="v v-yes">Yes</td>
+                <td data-level="Turbo" class="v v-yes">Yes</td>
+              </tr>
+              <tr>
+                <th scope="row">Edit files in the project's work copy</th>
+                <td data-level="Safe" class="v v-ask">After your go-ahead</td>
+                <td data-level="Balanced" class="v v-yes">Yes</td>
+                <td data-level="Turbo" class="v v-yes">Yes</td>
+              </tr>
+              <tr>
+                <th scope="row">Run the project's own checks</th>
+                <td data-level="Safe" class="v v-yes">Yes</td>
+                <td data-level="Balanced" class="v v-yes">Yes</td>
+                <td data-level="Turbo" class="v v-yes">Yes</td>
+              </tr>
+              <tr>
+                <th scope="row">Run other commands</th>
+                <td data-level="Safe" class="v v-no">No</td>
+                <td data-level="Balanced" class="v v-yes">Yes, unless the step is risky</td>
+                <td data-level="Turbo" class="v v-risk">Any command your account can run</td>
+              </tr>
+              <tr>
+                <th scope="row">Delete outside the work copy, force-push, install software, change protected files</th>
+                <td data-level="Safe" class="v v-no">No</td>
+                <td data-level="Balanced" class="v v-ask">Stops and asks</td>
+                <td data-level="Turbo" class="v v-risk">Yes</td>
+              </tr>
+              <tr class="row-switch">
+                <th scope="row">Who can switch to it</th>
+                <td data-level="Safe" class="v">Anyone: the computer, a browser or a phone</td>
+                <td data-level="Balanced" class="v">At the computer; a browser or phone only when lowering from Turbo</td>
+                <td data-level="Turbo" class="v">Only at the computer, with the word <code>turbo</code> typed</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="notes" data-reveal>
+          <div class="note note-warn">
+            <h3>Turbo is for a machine you can afford to lose.</h3>
+            <p>
+              A worker in Turbo can run any command your user account can run, and nobody is
+              asked. A higher level can only be switched on at the computer itself; a phone or a
+              browser can only lower it.
+            </p>
+            <div class="cmd">
+              <div class="cmd-head"><span class="cmd-label">At the computer</span></div>
+              <pre><code><span class="ln">eva level turbo   <span class="c"># asks you to type: turbo</span></span></code></pre>
+            </div>
+          </div>
+          <div class="note">
+            <h3>What stops a run at Balanced</h3>
+            <p>
+              A built-in list of risky steps pauses the run for your approval: deleting outside
+              the work copy, <code>git push --force</code>, running as administrator, a download
+              piped into a shell, installing software, opening permissions wide, disk tools, and
+              raising Eva's own level. So does a change to protected paths such as
+              <code>.github/workflows/</code>, <code>.claude/</code> or <code>.codex/</code>.
+            </p>
+          </div>
+          <div class="note">
+            <h3>Honest limits</h3>
+            <ul class="plain-list">
+              <li><strong>No operating-system sandbox.</strong> Workers run as your user account; the levels are checks Eva makes.</li>
+              <li><strong>The risky-step check reads what workers report.</strong> It cannot stop a step a worker does not report.</li>
+              <li><strong>No "dangerously skip" flags.</strong> Eva never passes the agent tools' own, at any level.</li>
+            </ul>
+          </div>
+        </div>
+        <p class="section-more" data-reveal>
+          <a class="arrow-link" href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/safety.md">Read the safety guide</a>
+        </p>
+      </div>
+    </section>
+
+    <!-- Install: one tab per system, each with the checksum check. -->
+    <section class="section" id="install" aria-labelledby="install-title">
+      <div class="wrap">
+        <header class="section-head" data-reveal>
+          <p class="eyebrow">Install</p>
+          <h2 id="install-title">Install it on your own computer</h2>
+          <p class="section-lead">
+            Version 0.11.0 is the first public release. Pick your system: a release bundle for
+            Linux, macOS or Windows, Docker, or a build from source. Nothing here uses
+            <code>sudo</code> for Eva itself.
+          </p>
+        </header>
+
+        <div class="install" data-tabs data-os-tabs data-reveal>
+          <div class="tablist" role="tablist" aria-label="Install on">
+            <button type="button" role="tab" id="tab-macos" aria-controls="panel-macos" aria-selected="true" data-os="macos">macOS</button>
+            <button type="button" role="tab" id="tab-linux" aria-controls="panel-linux" aria-selected="false" data-os="linux">Linux</button>
+            <button type="button" role="tab" id="tab-windows" aria-controls="panel-windows" aria-selected="false" data-os="windows">Windows</button>
+            <button type="button" role="tab" id="tab-docker" aria-controls="panel-docker" aria-selected="false">Docker</button>
+            <button type="button" role="tab" id="tab-source" aria-controls="panel-source" aria-selected="false">From source</button>
+          </div>
+
+          <div class="install-panels">
+          <div class="tabpanel install-panel" role="tabpanel" id="panel-macos" aria-labelledby="tab-macos" data-default>
+            <h3 class="panel-title">macOS <span class="panel-sub">Apple silicon or Intel</span></h3>
+            <ol class="steps">
+              <li>
+                <h4>Download</h4>
+                <p>From the <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/latest">latest release</a>, take <code>SHA256SUMS</code> and one archive: <code>eva-0.11.0-macos-aarch64.tar.gz</code> for Apple silicon, or <code>eva-0.11.0-macos-x86_64.tar.gz</code> for Intel.</p>
+              </li>
+              <li>
+                <h4>Check the download</h4>
+                <div class="cmd">
+                  <div class="cmd-head"><span class="cmd-label">In the download folder</span></div>
+                  <pre><code><span class="ln">shasum -a 256 -c SHA256SUMS --ignore-missing</span><span class="out">eva-0.11.0-macos-aarch64.tar.gz: OK</span></code></pre>
+                </div>
+              </li>
+              <li>
+                <h4>Install, set up, open</h4>
+                <div class="cmd">
+                  <div class="cmd-head"><span class="cmd-label">macOS</span></div>
+                  <pre><code><span class="ln">tar -xzf eva-*.tar.gz</span><span class="ln">cd eva-*/</span><span class="ln">./install.sh</span><span class="ln">eva setup</span><span class="ln">eva open</span></code></pre>
+                </div>
+                <p class="muted small">The bundles are not code-signed or notarized. <code>install.sh</code> clears the download quarantine mark on the copies it installs.</p>
+              </li>
+            </ol>
+          </div>
+
+          <div class="tabpanel install-panel" role="tabpanel" id="panel-linux" aria-labelledby="tab-linux">
+            <h3 class="panel-title">Linux <span class="panel-sub">x86_64 or arm64</span></h3>
+            <ol class="steps">
+              <li>
+                <h4>Download</h4>
+                <p>From the <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/latest">latest release</a>, take <code>SHA256SUMS</code> and one archive: <code>eva-0.11.0-linux-x86_64.tar.gz</code>, or <code>eva-0.11.0-linux-aarch64.tar.gz</code> for arm64.</p>
+              </li>
+              <li>
+                <h4>Check the download</h4>
+                <div class="cmd">
+                  <div class="cmd-head"><span class="cmd-label">In the download folder</span></div>
+                  <pre><code><span class="ln">sha256sum -c SHA256SUMS --ignore-missing</span><span class="out">eva-0.11.0-linux-x86_64.tar.gz: OK</span></code></pre>
+                </div>
+              </li>
+              <li>
+                <h4>Install, set up, open</h4>
+                <div class="cmd">
+                  <div class="cmd-head"><span class="cmd-label">Linux</span></div>
+                  <pre><code><span class="ln">tar -xzf eva-*.tar.gz</span><span class="ln">cd eva-*/</span><span class="ln">./install.sh</span><span class="ln">eva setup</span><span class="ln">eva open</span></code></pre>
+                </div>
+              </li>
+            </ol>
+          </div>
+
+          <div class="tabpanel install-panel" role="tabpanel" id="panel-windows" aria-labelledby="tab-windows">
+            <h3 class="panel-title">Windows <span class="panel-sub">x86_64, PowerShell</span></h3>
+            <ol class="steps">
+              <li>
+                <h4>Download</h4>
+                <p>From the <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/latest">latest release</a>, take <code>SHA256SUMS</code> and <code>eva-0.11.0-windows-x86_64.zip</code>.</p>
+              </li>
+              <li>
+                <h4>Check the download</h4>
+                <div class="cmd cmd-ps">
+                  <div class="cmd-head"><span class="cmd-label">PowerShell, in the download folder</span></div>
+                  <pre><code><span class="ln">Get-FileHash -Algorithm SHA256 .\eva-0.11.0-windows-x86_64.zip</span></code></pre>
+                </div>
+                <p class="muted small">The hash it prints must match the line for that file in <code>SHA256SUMS</code>.</p>
+              </li>
+              <li>
+                <h4>Install, set up, open</h4>
+                <div class="cmd cmd-ps">
+                  <div class="cmd-head"><span class="cmd-label">PowerShell</span></div>
+                  <pre><code><span class="ln">Expand-Archive eva-*-windows-x86_64.zip .</span><span class="ln">cd eva-*-windows-x86_64</span><span class="ln">.\install.ps1</span><span class="ln">eva setup</span><span class="ln">eva open</span></code></pre>
+                </div>
+                <p class="muted small">The bundle is not code-signed.</p>
+              </li>
+            </ol>
+          </div>
+
+          <div class="tabpanel install-panel" role="tabpanel" id="panel-docker" aria-labelledby="tab-docker">
+            <h3 class="panel-title">Docker <span class="panel-sub">linux/amd64 and linux/arm64</span></h3>
+            <ol class="steps">
+              <li>
+                <h4>Run the published image</h4>
+                <div class="cmd">
+                  <div class="cmd-head"><span class="cmd-label">Shell</span></div>
+                  <pre><code><span class="ln">docker pull ghcr.io/jamesarslan/eva-agent-workspace:latest</span><span class="ln">docker run -d --name eva -p 127.0.0.1:4310:4310 -v eva-data:/data \</span><span class="ln cont">  ghcr.io/jamesarslan/eva-agent-workspace:latest</span><span class="ln">docker exec eva cat /data/secrets.env <span class="c"># the sign-in token</span></span></code></pre>
+                </div>
+                <p class="muted small"><code>eva-d</code> listens on <code>127.0.0.1:4310</code> with its data in the named volume <code>eva-data</code>, and makes its sign-in token on first start.</p>
+              </li>
+              <li>
+                <h4>Or use Docker Compose</h4>
+                <div class="cmd">
+                  <div class="cmd-head"><span class="cmd-label">Same published image</span></div>
+                  <pre><code><span class="ln">git clone https://github.com/jamesarslan/eva-agent-workspace.git</span><span class="ln">cd eva-agent-workspace</span><span class="ln">docker compose pull eva</span><span class="ln">docker compose up -d</span></code></pre>
+                </div>
+                <p class="muted small">Read the sign-in token with <code>docker compose exec eva cat /data/secrets.env</code>. To build the image from your copy of the source instead, run <code>docker compose up -d --build</code>. Optional profiles add HTTPS (<code>--profile tls</code>), a local Ollama (<code>--profile local-llm</code>) and page reading (<code>--profile web-search</code>); see the <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/hosting.md">hosting guide</a>.</p>
+              </li>
+            </ol>
+          </div>
+
+          <div class="tabpanel install-panel" role="tabpanel" id="panel-source" aria-labelledby="tab-source">
+            <h3 class="panel-title">From source <span class="panel-sub">a current stable Rust toolchain</span></h3>
+            <ol class="steps">
+              <li>
+                <h4>Build, set up, open</h4>
+                <div class="cmd">
+                  <div class="cmd-head"><span class="cmd-label">Shell</span></div>
+                  <pre><code><span class="ln">git clone https://github.com/jamesarslan/eva-agent-workspace.git</span><span class="ln">cd eva-agent-workspace</span><span class="ln">cargo build --workspace --locked</span><span class="ln">target/debug/eva setup</span><span class="ln">target/debug/eva open</span></code></pre>
+                </div>
+              </li>
+              <li>
+                <h4>Or look around first</h4>
+                <p>With neutral sample data and nothing set up, then open <code>http://127.0.0.1:8787</code>:</p>
+                <div class="cmd">
+                  <div class="cmd-head"><span class="cmd-label">Preview the web interface</span></div>
+                  <pre><code><span class="ln">cargo run -p eva-web --example preview</span></code></pre>
+                </div>
+              </li>
+            </ol>
+          </div>
+
+          </div>
+
+          <aside class="install-aside" aria-label="About the install">
+            <ul class="check-list">
+              <li>The install script checks <code>SHA256SUMS</code>, copies <code>eva</code>, <code>eva-d</code>, <code>wb</code> and <code>eva-evals</code> into your own bin folder, never uses <code>sudo</code>, and downloads nothing.</li>
+              <li><code>./install.sh --dry-run</code> and <code>eva setup --dry-run</code> show every step before anything changes.</li>
+              <li>When the browser asks for your sign-in token, <code>eva setup token --copy</code> puts it on the clipboard without printing it.</li>
+            </ul>
+            <p><a class="arrow-link" href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/first-steps.md">First steps: from the unpacked bundle to your first answer</a></p>
+          </aside>
+        </div>
+      </div>
+    </section>
+
+    <!-- The author's recommended local model. Figures come from its model card only. -->
+    <section class="section section-band" id="local-model" aria-labelledby="local-model-title">
+      <div class="wrap">
+        <header class="section-head" data-reveal>
+          <p class="eyebrow">Recommended local model</p>
+          <h2 id="local-model-title" class="model-name">Qwen4-35B-A3B-Pi-Agent</h2>
+          <p class="section-lead">
+            The author of Eva, James Arslan, fine-tuned Qwen4-35B-A3B for coding agents and tool
+            calling and publishes it under the Apache 2.0 licence, with GGUF files for llama.cpp.
+            It is his own model, and the one he recommends for running Eva locally. Eva works
+            with any OpenAI-compatible model server; nothing in Eva depends on this model.
+          </p>
+        </header>
+
+        <ul class="stats" aria-label="Figures as reported on the model card" data-reveal>
+          <li>
+            <span class="stat-num">92.7%</span>
+            <span class="stat-what">HumanEval, the merged <code>UD-Q4_K_XL</code> file</span>
+            <span class="stat-src">As reported on the model card</span>
+          </li>
+          <li>
+            <span class="stat-num">88.0%</span>
+            <span class="stat-what">The card's 50 tool-calling tasks, the merged <code>UD-IQ4_XS</code> file</span>
+            <span class="stat-src">As reported on the model card</span>
+          </li>
+          <li>
+            <span class="stat-num stat-num-base">82.0%</span>
+            <span class="stat-what">The base model on the same 50 tasks, at the same size</span>
+            <span class="stat-src">As reported on the model card</span>
+          </li>
+        </ul>
+
+        <div class="model-grid">
+          <div class="model-table" data-reveal>
+            <h3>Pick the file that fits your hardware</h3>
+            <p class="model-need">It needs a graphics card with 16 GB of memory or more, or an Apple silicon Mac with 24 GB or more. Figures from the model card.</p>
+            <div class="table-scroll" role="region" aria-labelledby="tiers-caption" tabindex="0">
+              <table class="tiers">
+                <caption id="tiers-caption" class="visually-hidden">Model files by tier: file size, graphics memory and suggested hardware</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Tier</th>
+                    <th scope="col" class="num">File size</th>
+                    <th scope="col" class="num">GPU memory</th>
+                    <th scope="col">Suggested hardware</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr><th scope="row"><code>UD-IQ3_XXS</code></th><td class="num" data-label="File size">27.15 GB</td><td class="num" data-label="GPU memory">~15.6 GB</td><td data-label="Suggested hardware">16–20 GB GPU (RTX 4070 Ti Super, 5070 Ti), or 24–32 GB Apple silicon</td></tr>
+                  <tr><th scope="row"><code>UD-IQ4_XS</code></th><td class="num" data-label="File size">31.93 GB</td><td class="num" data-label="GPU memory">~20.4 GB</td><td data-label="Suggested hardware">24 GB GPU (RTX 3090, 4090), or 36 GB Apple silicon</td></tr>
+                  <tr><th scope="row"><code>UD-Q4_K_XL</code></th><td class="num" data-label="File size">35.71 GB</td><td class="num" data-label="GPU memory">~24.2 GB</td><td data-label="Suggested hardware">32 GB GPU (RTX 5090), or 48 GB Apple silicon</td></tr>
+                  <tr><th scope="row"><code>UD-Q5_K_XL</code></th><td class="num" data-label="File size">38.39 GB</td><td class="num" data-label="GPU memory">~26.9 GB</td><td data-label="Suggested hardware">32 GB GPU with a tight context, or 48 GB Apple silicon or A6000</td></tr>
+                  <tr><th scope="row"><code>Q6_K</code></th><td class="num" data-label="File size">41.25 GB</td><td class="num" data-label="GPU memory">~29.7 GB</td><td data-label="Suggested hardware">48–64 GB unified memory, or two 24 GB GPUs</td></tr>
+                  <tr><th scope="row"><code>Q8_0</code></th><td class="num" data-label="File size">59.99 GB</td><td class="num" data-label="GPU memory">~38.5 GB</td><td data-label="Suggested hardware">64–96 GB unified memory, A100 80 GB or H100</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="muted small model-note">
+              GPU memory with the model's 20B Engram table kept in system memory
+              (<code>-ot per_layer_token_embd=CPU</code>), which needs about 11.5 GB of RAM
+              besides (21.5 GB for <code>Q8_0</code>). <code>Q8_0</code> comes as two files. An
+              optional vision projector, <code>mmproj-BF16.gguf</code>, adds 0.90 GB.
+            </p>
+          </div>
+
+          <div class="model-steps" data-reveal>
+            <h3>Run it, then add it to Eva</h3>
+            <ol class="steps steps-tight">
+              <li>
+                <h4>Download <span class="step-note">24 GB GPU example</span></h4>
+                <div class="cmd">
+                  <div class="cmd-head"><span class="cmd-label">Hugging Face command line</span></div>
+                  <pre><code><span class="ln">hf download \</span><span class="ln cont">  jamesarslan/Qwen4-35B-A3B-Pi-Agent-GGUF \</span><span class="ln cont">  Qwen4-35B-A3B-Pi-Agent-UD-IQ4_XS.gguf \</span><span class="ln cont">  mmproj-BF16.gguf \</span><span class="ln cont">  --local-dir ./models/qwen4-pi</span></code></pre>
+                </div>
+              </li>
+              <li>
+                <h4>Serve it on loopback <span class="step-note">llama.cpp b12992 or newer</span></h4>
+                <div class="cmd">
+                  <div class="cmd-head"><span class="cmd-label">llama-server</span></div>
+                  <pre><code><span class="ln">llama-server \</span><span class="ln cont">  --model ./models/qwen4-pi/Qwen4-35B-A3B-Pi-Agent-UD-IQ4_XS.gguf \</span><span class="ln cont">  --mmproj ./models/qwen4-pi/mmproj-BF16.gguf \</span><span class="ln cont">  --alias qwen4-35b-a3b-pi \</span><span class="ln cont">  --host 127.0.0.1 --port 10540 \</span><span class="ln cont">  -ngl 99 -c 65536 --flash-attn on --jinja \</span><span class="ln cont">  --load-mode mmap --lazy-mode on \</span><span class="ln cont">  -ot per_layer_token_embd=CPU \</span><span class="ln cont">  --spec-type draft-mtp --spec-draft-n-max 2 \</span><span class="ln cont">  --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0</span></code></pre>
+                </div>
+                <p class="muted small">The llama.cpp build that <code>eva engines install</code> puts in place is older, so you start this server yourself and Eva connects to it.</p>
+              </li>
+              <li>
+                <h4>Add it to Eva <span class="step-note">as a lane</span></h4>
+                <div class="cmd cmd-accent">
+                  <div class="cmd-head"><span class="cmd-label">Eva</span></div>
+                  <pre><code><span class="ln">eva lanes add qwen4-pi --url http://127.0.0.1:10540/v1 --model qwen4-35b-a3b-pi</span><span class="ln">eva lanes move qwen4-pi --first</span><span class="ln">eva service restart</span></code></pre>
+                </div>
+                <p class="muted small"><code>eva lanes add</code> checks the address before it saves anything. Keep another lane after this one as a backup: when the local model does not answer, Eva moves on to the next lane in the order.</p>
+              </li>
+            </ol>
+          </div>
+        </div>
+
+        <div class="link-row" data-reveal>
+          <a class="link-card" href="https://huggingface.co/jamesarslan/Qwen4-35B-A3B-Pi-Agent-GGUF">
+            <span class="link-card-title">GGUF files</span>
+            <span class="link-card-text">Model card and downloads on Hugging Face</span>
+          </a>
+          <a class="link-card" href="https://huggingface.co/jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA">
+            <span class="link-card-title">LoRA adapters</span>
+            <span class="link-card-text">For running on top of the base model</span>
+          </a>
+          <a class="link-card" href="https://jamesarslan.com/qwen4-pi-agent">
+            <span class="link-card-title">The write-up</span>
+            <span class="link-card-text">How it was trained and measured</span>
+          </a>
+          <a class="link-card" href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/recommended-local-model.md">
+            <span class="link-card-title">Eva docs</span>
+            <span class="link-card-text">Recommended local model, step by step</span>
+          </a>
+        </div>
+      </div>
+    </section>
+
+    <!-- Phone: what works today, and the iPhone app that is coming. -->
+    <section class="section" id="phone" aria-labelledby="phone-title">
+      <div class="wrap">
+        <div class="phone-grid">
+          <header class="section-head phone-head" data-reveal>
+            <p class="eyebrow">Phone</p>
+            <h2 id="phone-title">Answer from your phone</h2>
+            <p class="status-pill"><span class="status-dot" aria-hidden="true"></span>iPhone app: public beta on TestFlight in the coming weeks</p>
+            <p class="section-lead">
+              A native iPhone app, with chat, an approvals inbox, voice notes and an Ops area, is
+              coming to TestFlight as a public beta. It is not available yet.
+            </p>
+            <dl class="phone-facts">
+              <div>
+                <dt>Today</dt>
+                <dd>The web interface works at phone width in any phone's browser. It is built into <code>eva-d</code>; reach it over your home network, a VPN or an https address.</dd>
+              </div>
+              <div>
+                <dt>Pairing</dt>
+                <dd><code>eva phone</code> at the computer shows a one-time code; a phone that has the app scans it and is connected. The code works once, for 10 minutes.</dd>
+              </div>
+              <div>
+                <dt>Android</dt>
+                <dd>There is no Android app. The web interface works there too.</dd>
+              </div>
+            </dl>
+            <p><a class="arrow-link" href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/phone.md">Connect a phone</a></p>
+          </header>
+
+          <div class="phones" role="region" aria-label="Phone screenshots" tabindex="0" data-reveal>
+            <figure class="phone-shot">
+              <div class="device">
+                <picture>
+                  <source srcset="assets/phone/phone-approval.webp" type="image/webp">
+                  <img src="assets/phone/phone-approval.png" width="599" height="1304" loading="lazy" decoding="async"
+                       alt="iPhone app, Workbench approval screen with sample data: a run in example/web-app is ready for approval, with its report, an Evidence Gate check and Decline and Approve buttons.">
+                </picture>
+              </div>
+              <figcaption><span class="tag">iPhone app</span> A run ready for your approval.</figcaption>
+            </figure>
+            <figure class="phone-shot">
+              <div class="device">
+                <picture>
+                  <source srcset="assets/phone/phone-ops.webp" type="image/webp">
+                  <img src="assets/phone/phone-ops.png" width="599" height="1304" loading="lazy" decoding="async"
+                       alt="iPhone app, Ops screen with sample data: three runs running now, one waiting for your approval, and entries for all runs, launching a run and coding sessions.">
+                </picture>
+              </div>
+              <figcaption><span class="tag">iPhone app</span> Ops: what is running, what is waiting.</figcaption>
+            </figure>
+            <figure class="phone-shot">
+              <div class="device">
+                <picture>
+                  <source srcset="assets/phone/phone-chat.webp" type="image/webp">
+                  <img src="assets/phone/phone-chat.png" width="599" height="1304" loading="lazy" decoding="async"
+                       alt="iPhone app, chat with Eva with sample data: asked what needs attention, Eva lists four approvals waiting and two runs in progress, and suggests where to start.">
+                </picture>
+              </div>
+              <figcaption><span class="tag">iPhone app</span> Chat: what needs you this morning.</figcaption>
+            </figure>
+            <figure class="phone-shot">
+              <div class="device">
+                <picture>
+                  <source srcset="assets/phone/phone-notes.webp" type="image/webp">
+                  <img src="assets/phone/phone-notes.png" width="599" height="1304" loading="lazy" decoding="async"
+                       alt="iPhone app, Notes screen with sample data: a recording in progress, one note being transcribed and one ready.">
+                </picture>
+              </div>
+              <figcaption><span class="tag">iPhone app</span> Voice notes.</figcaption>
+            </figure>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Honesty is part of the pitch. -->
+    <section class="section section-band" id="not-yet" aria-labelledby="not-yet-title">
+      <div class="wrap">
+        <header class="section-head" data-reveal>
+          <p class="eyebrow">Not built yet</p>
+          <h2 id="not-yet-title">What Eva does not do yet</h2>
+          <p class="section-lead">Said plainly, so you can decide before you install.</p>
+        </header>
+        <ul class="not-yet" data-reveal>
+          <li>
+            <h3>Operating-system sandbox</h3>
+            <p>Workers run as your user account. The safety levels are checks Eva makes, not a sandbox.</p>
+          </li>
+          <li>
+            <h3>Desktop app window</h3>
+            <p>The web interface runs in your browser. There is no standalone desktop window.</p>
+          </li>
+          <li>
+            <h3>Public phone app</h3>
+            <p>The iPhone app is not available yet; a public TestFlight beta is coming. It is not on the App Store, and there is no Android app.</p>
+          </li>
+          <li>
+            <h3>System packages</h3>
+            <p>No published <code>.deb</code>, <code>.rpm</code>, <code>.dmg</code>, <code>.pkg</code> or <code>.msi</code>, and no Homebrew, Scoop or winget listing. Templates in <code>deploy/packaging/</code> are not published.</p>
+          </li>
+          <li>
+            <h3>Signed binaries</h3>
+            <p>Release bundles are not code-signed or notarized. On macOS, <code>install.sh</code> clears the download quarantine mark on the copies it installs.</p>
+          </li>
+          <li>
+            <h3>More than one person</h3>
+            <p><code>eva-d</code> uses a single sign-in token for one owner. There are no multi-user accounts or per-user permissions.</p>
+          </li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- Documentation. -->
+    <section class="section" id="docs" aria-labelledby="docs-title">
+      <div class="wrap">
+        <header class="section-head" data-reveal>
+          <p class="eyebrow">Documentation</p>
+          <h2 id="docs-title">Read more</h2>
+          <p class="section-lead">Every page lives in the <code>docs/</code> folder of the repository.</p>
+        </header>
+        <ul class="doc-grid" data-reveal>
+          <li><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/first-steps.md"><span class="doc-title">First steps</span><span class="doc-text">From the unpacked bundle to your first answer.</span></a></li>
+          <li><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/getting-started.md"><span class="doc-title">Getting started</span><span class="doc-text">Install, setup, the web interface, packs and chat.</span></a></li>
+          <li><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/safety.md"><span class="doc-title">Safety</span><span class="doc-text">Safety levels, what asks first, and what <code>eva doctor</code> checks.</span></a></li>
+          <li><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/privacy-and-security.md"><span class="doc-title">Privacy and security</span><span class="doc-text">Where data lives and what leaves the computer.</span></a></li>
+          <li><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/local-models.md"><span class="doc-title">Local models</span><span class="doc-text">From checking your hardware to a model server on loopback.</span></a></li>
+          <li><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/recommended-local-model.md"><span class="doc-title">Recommended local model</span><span class="doc-text">Qwen4-35B-A3B-Pi-Agent with llama.cpp and Eva.</span></a></li>
+          <li><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/phone.md"><span class="doc-title">Connect a phone</span><span class="doc-text"><code>eva phone</code>, and the ways a phone can reach the computer.</span></a></li>
+          <li><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/machines.md"><span class="doc-title">Machines</span><span class="doc-text">Attaching, pairing and checking computers over SSH.</span></a></li>
+          <li><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/hosting.md"><span class="doc-title">Hosting</span><span class="doc-text">Docker Compose profiles, systemd, Caddy, VPS and cloud.</span></a></li>
+          <li><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/commands.md"><span class="doc-title">Commands</span><span class="doc-text">Every <code>eva</code> subcommand, with options and examples.</span></a></li>
+          <li><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/maintenance.md"><span class="doc-title">Maintenance</span><span class="doc-text">Update checks, upgrades, rollback and backups.</span></a></li>
+          <li><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/README.md"><span class="doc-title">All documentation</span><span class="doc-text">The full index of the <code>docs/</code> folder.</span></a></li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- Closing call to action. -->
+    <section class="closing" aria-labelledby="closing-title">
+      <div class="wrap closing-inner" data-reveal>
+        <svg class="mark mark-lg" viewBox="0 0 1024 1024" width="56" height="56" aria-hidden="true" focusable="false">
+          <g transform="translate(512 512) scale(1.45) translate(-512 -512)">
+            <path class="mark-ink" d="M 292 512 H 732 A 220 220 0 1 0 608.4 709.7" fill="none" stroke-width="96" stroke-linecap="round" stroke-linejoin="round"/>
+            <circle class="mark-dot" cx="700.6" cy="625.3" r="46"/>
+          </g>
+        </svg>
+        <h2 id="closing-title">Run your agents on machines you own.</h2>
+        <p>Eva 0.11.0 for Linux, macOS, Windows and Docker. Open source, MIT licence.</p>
+        <div class="cta-row cta-center">
+          <a class="btn btn-primary" href="https://github.com/jamesarslan/eva-agent-workspace/releases/latest">
+            <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><path d="M8 2.5v8M4.5 7.25 8 10.75l3.5-3.5M3 13.25h10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            Download 0.11.0
+          </a>
+          <a class="btn btn-secondary" href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/first-steps.md">Read first steps</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-grid">
+      <div class="footer-brand">
+        <p class="footer-name">
+          <svg class="mark" viewBox="0 0 1024 1024" width="22" height="22" aria-hidden="true" focusable="false">
+            <g transform="translate(512 512) scale(1.45) translate(-512 -512)">
+              <path class="mark-ink" d="M 292 512 H 732 A 220 220 0 1 0 608.4 709.7" fill="none" stroke-width="96" stroke-linecap="round" stroke-linejoin="round"/>
+              <circle class="mark-dot" cx="700.6" cy="625.3" r="46"/>
+            </g>
+          </svg>
+          Eva
+        </p>
+        <p class="muted">A private AI workspace that runs on your own computer.</p>
+        <p class="muted small">Made by <a href="https://jamesarslan.com">James Arslan</a>. This page loads nothing from other sites.</p>
+      </div>
+      <nav aria-label="Project">
+        <h2 class="footer-head">Project</h2>
+        <ul>
+          <li><a href="https://github.com/jamesarslan/eva-agent-workspace">Source code</a></li>
+          <li><a href="https://github.com/jamesarslan/eva-agent-workspace/releases">Releases</a></li>
+          <li><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/CHANGELOG.md">Changelog</a></li>
+          <li><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/CONTRIBUTING.md">Contributing</a></li>
+          <li><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/SECURITY.md">Security policy</a></li>
+        </ul>
+      </nav>
+      <nav aria-label="Read">
+        <h2 class="footer-head">Read</h2>
+        <ul>
+          <li><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/README.md">Documentation</a></li>
+          <li><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/first-steps.md">First steps</a></li>
+          <li><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/safety.md">Safety</a></li>
+          <li><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/privacy-and-security.md">Privacy and security</a></li>
+          <li><a href="llms.txt">Plain-text summary</a></li>
+        </ul>
+      </nav>
+      <nav aria-label="Licence">
+        <h2 class="footer-head">Licence</h2>
+        <ul>
+          <li><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/LICENSE">MIT licence</a></li>
+          <li><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/CODE_OF_CONDUCT.md">Code of conduct</a></li>
+        </ul>
+      </nav>
+    </div>
+    <div class="wrap footer-base">
+      <p class="muted small">© 2026 James Arslan and Eva contributors.</p>
+    </div>
+  </footer>
+</body>
+</html>

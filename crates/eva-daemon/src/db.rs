@@ -1,0 +1,1197 @@
+//! SQLite WAL Persistent Store for Eva Runtime (`~/.eva-runtime/eva.db`).
+//! Stores Specialist Dots, Spaces (persistent knowledge/memory pages), Chat Threads,
+//! Human-in-the-Loop Approval Queue, and Immutable Audit Trail.
+
+use std::fs;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use chrono::Utc;
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+pub fn now_iso() -> String {
+    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DotProfile {
+    pub id: String,
+    pub name: String,
+    pub role: String,
+    pub capability: String, // orchestrator | worktree_write | draft_only | read_only
+    pub model_tier: String, // tier0_local_gpu | tier1_fallback | wb_omp
+    pub instructions: String,
+    pub schedule_cron: String,
+    pub enabled: bool,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SpacePage {
+    pub id: String,
+    pub space: String,
+    pub title: String,
+    pub body_md: String,
+    pub updated_by: String,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChatThread {
+    pub id: String,
+    pub dot_id: String,
+    pub title: String,
+    pub created_at: String,
+    pub updated_at: String,
+    /// Project (folder) this chat belongs to, or `None` for a chat outside any project.
+    #[serde(default)]
+    pub project_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageNotice {
+    pub kind: String,
+    pub text: String,
+}
+
+impl MessageNotice {
+    pub fn new(kind: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            kind: kind.into(),
+            text: text.into(),
+        }
+    }
+}
+
+/// Maximum number of individual tool calls recorded on one message/event before counting omitted calls.
+pub const MAX_RECORDED_TOOLS: usize = 30;
+
+/// Summary of one tool call executed during a turn.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolUsageRecord {
+    pub name: String,
+    pub summary: String,
+    pub duration_ms: u64,
+    pub failed: bool,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub id: i64,
+    pub dot_id: String,
+    #[serde(default)]
+    pub thread_id: String,
+    pub sender: String, // user | assistant | system
+    pub model_used: String,
+    pub content: String,
+    #[serde(default)]
+    pub notices: Vec<MessageNotice>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools_used: Vec<ToolUsageRecord>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub tools_used_omitted: u32,
+    pub created_at: String,
+}
+
+impl ChatMessage {
+    /// Return a display copy of this message. When `separate` is `false` and `notices` is
+    /// non-empty, appends the notice texts to `content` (preserving legacy inline output);
+    /// when `separate` is `true`, leaves `content` untouched. Always keeps `notices`.
+    pub fn for_notices_mode(&self, separate: bool) -> Self {
+        let mut copy = self.clone();
+        if !separate && !copy.notices.is_empty() {
+            let joined = copy
+                .notices
+                .iter()
+                .map(|n| n.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if copy.content.is_empty() {
+                copy.content = joined;
+            } else {
+                copy.content.push_str("\n\n");
+                copy.content.push_str(&joined);
+            }
+        }
+        copy
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ApprovalCard {
+    pub id: String,
+    pub dedupe_key: String,
+    pub source_dot: String,
+    pub kind: String, // wb_approval | wb_failure | wb_stall | email_draft | slack_draft | general
+    pub title: String,
+    pub body: String,
+    pub action_payload_json: String,
+    pub status: String, // pending | approved | declined | executed
+    pub created_at: String,
+    pub decided_at: Option<String>,
+    pub decision_note: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AuditEntry {
+    pub id: i64,
+    pub actor: String,
+    pub action: String,
+    pub detail: String,
+    pub created_at: String,
+}
+
+#[derive(Clone)]
+pub struct EvaDb {
+    path: PathBuf,
+}
+
+impl EvaDb {
+    pub fn open(path: PathBuf) -> Result<Self, String> {
+        if let Some(p) = path.parent() {
+            let _ = fs::create_dir_all(p);
+        }
+        let db = Self { path };
+        db.init()?;
+        db.seed_defaults()?;
+        Ok(db)
+    }
+
+    /// Folder containing this database (`EVA_HOME` in production, or the test's temp folder).
+    pub fn data_dir(&self) -> PathBuf {
+        self.path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(crate::config::default_data_dir)
+    }
+
+    pub(crate) fn open_conn(&self) -> Result<Connection, String> {
+        let conn = Connection::open(&self.path).map_err(|e| format!("SQLite open failed: {e}"))?;
+        let _ = conn.busy_timeout(Duration::from_secs(5));
+        let _ = conn.execute_batch("PRAGMA journal_mode=WAL;");
+        Ok(conn)
+    }
+
+    fn conn(&self) -> Result<Connection, String> {
+        self.open_conn()
+    }
+
+    fn init(&self) -> Result<(), String> {
+        let conn = self.conn()?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS dots (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                role TEXT NOT NULL,
+                capability TEXT NOT NULL,
+                model_tier TEXT NOT NULL,
+                instructions TEXT NOT NULL,
+                schedule_cron TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS spaces (
+                id TEXT PRIMARY KEY,
+                space TEXT NOT NULL,
+                title TEXT NOT NULL,
+                body_md TEXT NOT NULL,
+                updated_by TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS threads (
+                id TEXT PRIMARY KEY,
+                dot_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                dot_id TEXT NOT NULL,
+                thread_id TEXT NOT NULL DEFAULT '',
+                sender TEXT NOT NULL,
+                model_used TEXT NOT NULL DEFAULT '',
+                content TEXT NOT NULL,
+                notices TEXT NOT NULL DEFAULT '[]',
+                tools_used TEXT NOT NULL DEFAULT '[]',
+                tools_used_omitted INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS approvals (
+                id TEXT PRIMARY KEY,
+                dedupe_key TEXT UNIQUE,
+                source_dot TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                action_payload_json TEXT NOT NULL DEFAULT '{}',
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at TEXT NOT NULL,
+                decided_at TEXT,
+                decision_note TEXT
+            );
+            CREATE TABLE IF NOT EXISTS audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                actor TEXT NOT NULL,
+                action TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );",
+        )
+        .map_err(|e| format!("SQLite schema init failed: {e}"))?;
+        let _ = conn.execute("ALTER TABLE messages ADD COLUMN thread_id TEXT NOT NULL DEFAULT ''", []);
+        let _ = conn.execute("ALTER TABLE messages ADD COLUMN notices TEXT NOT NULL DEFAULT '[]'", []);
+        let _ = conn.execute("ALTER TABLE messages ADD COLUMN tools_used TEXT NOT NULL DEFAULT '[]'", []);
+        let _ = conn.execute("ALTER TABLE messages ADD COLUMN tools_used_omitted INTEGER NOT NULL DEFAULT 0", []);
+        crate::memory::init_memory_schema(&conn)?;
+        crate::memory::seed_default_core_state(&conn)?;
+        crate::notes::init_schema(&conn)?;
+        crate::runs::init_schema(&conn)?;
+        // v0.9.4: `settings` (owner's run route) and `run_launches` (policy each launch used).
+        crate::route::init_schema(&conn)?;
+        crate::custom_routines::init_schema(&conn)?;
+        // v0.10: projects (folders that chats belong to) and `threads.project_id`.
+        crate::projects::init_schema(&conn)?;
+        Ok(())
+    }
+
+    fn seed_defaults(&self) -> Result<(), String> {
+        let conn = self.conn()?;
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM dots", [], |r| r.get(0))
+            .unwrap_or(0);
+        if count > 0 {
+            return Ok(());
+        }
+        let now = now_iso();
+        let seeds = [
+            (
+                "eva",
+                "Eva",
+                "Main Assistant",
+                "orchestrator",
+                "tier0_local_gpu",
+                "You are Eva, the main assistant. Give clear, concise summaries and coordinate help for coding tasks, inbox drafts, research notes, and run monitoring based on what the user needs. Never send messages or make external changes without an approved draft or confirmation.",
+                "0 8 * * *",
+            ),
+            (
+                "forge",
+                "Forge",
+                "Coding Tasks",
+                "worktree_write",
+                "wb_omp",
+                "Handle coding tasks, pull request reviews, and test fixes in isolated Workbench runs. Verify checks pass before reporting work as done.",
+                "",
+            ),
+            (
+                "dispatch",
+                "Dispatch",
+                "Inbox Triage & Drafts",
+                "draft_only",
+                "tier0_local_gpu",
+                "Review incoming messages, highlight what needs attention, and prepare clear reply drafts. Save every outbound draft for approval and never send anything directly.",
+                "*/15 * * * *",
+            ),
+            (
+                "scout",
+                "Scout",
+                "Research & Summaries",
+                "read_only",
+                "tier0_local_gpu",
+                "Read-only research helper. Summarize documents, repositories, and findings, and save useful notes as pages.",
+                "",
+            ),
+            (
+                "sentinel",
+                "Sentinel",
+                "Run Monitor",
+                "read_only",
+                "tier0_local_gpu",
+                "Read-only monitor for background runs. Ignore routine heartbeats and surface only runs that need a decision, failed, or stalled.",
+                "*/1 * * * *",
+            ),
+        ];
+        for (id, name, role, cap, tier, instr, cron) in seeds {
+            conn.execute(
+                "INSERT INTO dots (id, name, role, capability, model_tier, instructions, schedule_cron, enabled, updated_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,1,?8)",
+                params![id, name, role, cap, tier, instr, cron, now],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        conn.execute(
+            "INSERT INTO spaces (id, space, title, body_md, updated_by, updated_at)
+             VALUES (?1, 'Operating Rules', 'Eva Team Charter', ?2, 'system', ?3)",
+            params![
+                Uuid::new_v4().to_string(),
+                "# Operating Rules\n\n- **Verified work:** Nothing is reported as done until checks pass.\n- **Approval before sending:** Outbound messages and production actions always wait for your approval.\n- **Isolated coding runs:** Coding tasks run in separate Workbench workspaces so your main branch stays clean.\n",
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_dots(&self) -> Result<Vec<DotProfile>, String> {
+        let conn = self.conn()?;
+        let mut stmt = conn
+            .prepare("SELECT id, name, role, capability, model_tier, instructions, schedule_cron, enabled, updated_at FROM dots ORDER BY CASE id WHEN 'eva' THEN 0 WHEN 'forge' THEN 1 WHEN 'dispatch' THEN 2 WHEN 'scout' THEN 3 ELSE 4 END")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(DotProfile {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    role: r.get(2)?,
+                    capability: r.get(3)?,
+                    model_tier: r.get(4)?,
+                    instructions: r.get(5)?,
+                    schedule_cron: r.get(6)?,
+                    enabled: r.get::<_, i64>(7)? != 0,
+                    updated_at: r.get(8)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(rows.flatten().collect())
+    }
+
+    pub fn get_dot(&self, id: &str) -> Result<Option<DotProfile>, String> {
+        Ok(self.list_dots()?.into_iter().find(|d| d.id == id))
+    }
+
+    pub fn upsert_dot(&self, dot: &DotProfile) -> Result<(), String> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT OR REPLACE INTO dots (id, name, role, capability, model_tier, instructions, schedule_cron, enabled, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![
+                dot.id,
+                dot.name,
+                dot.role,
+                dot.capability,
+                dot.model_tier,
+                dot.instructions,
+                dot.schedule_cron,
+                if dot.enabled { 1 } else { 0 },
+                now_iso(),
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_spaces(&self) -> Result<Vec<SpacePage>, String> {
+        let conn = self.conn()?;
+        let mut stmt = conn
+            .prepare("SELECT id, space, title, body_md, updated_by, updated_at FROM spaces ORDER BY updated_at DESC")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(SpacePage {
+                    id: r.get(0)?,
+                    space: r.get(1)?,
+                    title: r.get(2)?,
+                    body_md: r.get(3)?,
+                    updated_by: r.get(4)?,
+                    updated_at: r.get(5)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(rows.flatten().collect())
+    }
+
+    pub fn upsert_space_page(&self, id: Option<&str>, space: &str, title: &str, body_md: &str, updated_by: &str) -> Result<SpacePage, String> {
+        let conn = self.conn()?;
+        let page = SpacePage {
+            id: id.map(str::to_string).unwrap_or_else(|| Uuid::new_v4().to_string()),
+            space: space.into(),
+            title: title.into(),
+            body_md: body_md.into(),
+            updated_by: updated_by.into(),
+            updated_at: now_iso(),
+        };
+        conn.execute(
+            "INSERT OR REPLACE INTO spaces (id, space, title, body_md, updated_by, updated_at) VALUES (?1,?2,?3,?4,?5,?6)",
+            params![page.id, page.space, page.title, page.body_md, page.updated_by, page.updated_at],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(page)
+    }
+
+    pub fn create_thread(&self, dot_id: &str, title: &str) -> Result<ChatThread, String> {
+        self.create_thread_in_project(dot_id, title, None)
+    }
+
+    /// Create a chat, optionally inside a project. The caller checks that the project exists.
+    pub fn create_thread_in_project(
+        &self,
+        dot_id: &str,
+        title: &str,
+        project_id: Option<&str>,
+    ) -> Result<ChatThread, String> {
+        let conn = self.conn()?;
+        let now = now_iso();
+        let t = ChatThread {
+            id: Uuid::new_v4().to_string(),
+            dot_id: dot_id.into(),
+            title: if title.trim().is_empty() { "New Chat".into() } else { title.trim().chars().take(60).collect() },
+            created_at: now.clone(),
+            updated_at: now,
+            project_id: project_id.map(str::to_string),
+        };
+        conn.execute(
+            "INSERT INTO threads (id, dot_id, title, created_at, updated_at, project_id) VALUES (?1,?2,?3,?4,?5,?6)",
+            params![t.id, t.dot_id, t.title, t.created_at, t.updated_at, t.project_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(t)
+    }
+
+    pub fn list_threads(&self, dot_id: &str, limit: usize) -> Result<Vec<ChatThread>, String> {
+        let conn = self.conn()?;
+        let mut stmt = conn
+            .prepare("SELECT id, dot_id, title, created_at, updated_at, project_id FROM threads WHERE dot_id = ?1 ORDER BY updated_at DESC, created_at DESC LIMIT ?2")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![dot_id, limit as i64], |r| {
+                Ok(ChatThread {
+                    id: r.get(0)?,
+                    dot_id: r.get(1)?,
+                    title: r.get(2)?,
+                    created_at: r.get(3)?,
+                    updated_at: r.get(4)?,
+                    project_id: r.get(5)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(rows.flatten().collect())
+    }
+
+    #[allow(dead_code)]
+    pub fn get_thread(&self, thread_id: &str) -> Result<Option<ChatThread>, String> {
+        let conn = self.conn()?;
+        let res = conn.query_row(
+            "SELECT id, dot_id, title, created_at, updated_at, project_id FROM threads WHERE id = ?1",
+            params![thread_id],
+            |r| {
+                Ok(ChatThread {
+                    id: r.get(0)?,
+                    dot_id: r.get(1)?,
+                    title: r.get(2)?,
+                    created_at: r.get(3)?,
+                    updated_at: r.get(4)?,
+                    project_id: r.get(5)?,
+                })
+            },
+        );
+        match res {
+            Ok(t) => Ok(Some(t)),
+            Err(_) => Ok(None),
+        }
+    }
+
+    pub fn touch_thread_title_if_default(&self, thread_id: &str, first_msg: &str) {
+        if thread_id.is_empty() {
+            return;
+        }
+        if let Ok(conn) = self.conn() {
+            let clean: String = first_msg.trim().lines().next().unwrap_or("Chat").chars().take(48).collect();
+            let _ = conn.execute(
+                "UPDATE threads SET title = CASE WHEN title = 'New Chat' THEN ?1 ELSE title END, updated_at = ?2 WHERE id = ?3",
+                params![clean, now_iso(), thread_id],
+            );
+        }
+    }
+
+    pub fn update_thread_title(&self, thread_id: &str, title: &str) -> Result<(), String> {
+        if thread_id.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn()?;
+        let clean: String = if title.trim().is_empty() {
+            "Routine".into()
+        } else {
+            title.trim().chars().take(80).collect()
+        };
+        conn.execute(
+            "UPDATE threads SET title = ?1, updated_at = ?2 WHERE id = ?3",
+            params![clean, now_iso(), thread_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_messages(&self, dot_id: &str, limit: usize) -> Result<Vec<ChatMessage>, String> {
+        self.list_messages_for_thread(dot_id, "", limit)
+    }
+
+    pub fn list_messages_for_thread(&self, dot_id: &str, thread_id: &str, limit: usize) -> Result<Vec<ChatMessage>, String> {
+        let conn = self.conn()?;
+        let mut stmt = conn
+            .prepare("SELECT id, dot_id, COALESCE(thread_id,''), sender, model_used, content, COALESCE(notices,'[]'), COALESCE(tools_used,'[]'), COALESCE(tools_used_omitted,0), created_at FROM messages WHERE dot_id = ?1 AND COALESCE(thread_id,'') = ?2 ORDER BY id DESC LIMIT ?3")
+            .map_err(|e| e.to_string())?;
+        let mut out: Vec<ChatMessage> = stmt
+            .query_map(params![dot_id, thread_id, limit as i64], |r| {
+                let raw_notices: String = r.get(6)?;
+                let notices: Vec<MessageNotice> =
+                    serde_json::from_str(&raw_notices).unwrap_or_default();
+                let raw_tools: String = r.get(7)?;
+                let tools_used: Vec<ToolUsageRecord> =
+                    serde_json::from_str(&raw_tools).unwrap_or_default();
+                let omitted: i64 = r.get(8)?;
+                Ok(ChatMessage {
+                    id: r.get(0)?,
+                    dot_id: r.get(1)?,
+                    thread_id: r.get(2)?,
+                    sender: r.get(3)?,
+                    model_used: r.get(4)?,
+                    content: r.get(5)?,
+                    notices,
+                    tools_used,
+                    tools_used_omitted: omitted.max(0) as u32,
+                    created_at: r.get(9)?,
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        out.reverse();
+        Ok(out)
+    }
+
+    #[allow(dead_code)]
+    pub fn append_message(&self, dot_id: &str, sender: &str, model_used: &str, content: &str) -> Result<ChatMessage, String> {
+        self.append_message_in_thread(dot_id, "", sender, model_used, content)
+    }
+
+    pub fn append_message_in_thread(
+        &self,
+        dot_id: &str,
+        thread_id: &str,
+        sender: &str,
+        model_used: &str,
+        content: &str,
+    ) -> Result<ChatMessage, String> {
+        self.append_message_with_notices(dot_id, thread_id, sender, model_used, content, &[])
+    }
+
+    pub fn append_message_with_notices(
+        &self,
+        dot_id: &str,
+        thread_id: &str,
+        sender: &str,
+        model_used: &str,
+        content: &str,
+        notices: &[MessageNotice],
+    ) -> Result<ChatMessage, String> {
+        self.append_message_with_meta(dot_id, thread_id, sender, model_used, content, notices, &[], 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_message_with_meta(
+        &self,
+        dot_id: &str,
+        thread_id: &str,
+        sender: &str,
+        model_used: &str,
+        content: &str,
+        notices: &[MessageNotice],
+        tools_used: &[ToolUsageRecord],
+        tools_used_omitted: u32,
+    ) -> Result<ChatMessage, String> {
+        let conn = self.conn()?;
+        let now = now_iso();
+        let notices_json = serde_json::to_string(notices).unwrap_or_else(|_| "[]".to_string());
+        let tools_json = serde_json::to_string(tools_used).unwrap_or_else(|_| "[]".to_string());
+        conn.execute(
+            "INSERT INTO messages (dot_id, thread_id, sender, model_used, content, notices, tools_used, tools_used_omitted, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![dot_id, thread_id, sender, model_used, content, notices_json, tools_json, i64::from(tools_used_omitted), now],
+        )
+        .map_err(|e| e.to_string())?;
+        if !thread_id.is_empty() && sender == "user" {
+            self.touch_thread_title_if_default(thread_id, content);
+        }
+        Ok(ChatMessage {
+            id: conn.last_insert_rowid(),
+            dot_id: dot_id.into(),
+            thread_id: thread_id.into(),
+            sender: sender.into(),
+            model_used: model_used.into(),
+            content: content.into(),
+            notices: notices.to_vec(),
+            tools_used: tools_used.to_vec(),
+            tools_used_omitted,
+            created_at: now,
+        })
+    }
+
+    pub fn enqueue_approval_if_new(
+        &self,
+        dedupe_key: &str,
+        source_dot: &str,
+        kind: &str,
+        title: &str,
+        body: &str,
+        action_payload_json: &str,
+    ) -> Result<bool, String> {
+        let conn = self.conn()?;
+        let id = Uuid::new_v4().to_string();
+        let inserted = conn
+            .execute(
+                "INSERT OR IGNORE INTO approvals (id, dedupe_key, source_dot, kind, title, body, action_payload_json, status, created_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,'pending',?8)",
+                params![id, dedupe_key, source_dot, kind, title, body, action_payload_json, now_iso()],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(inserted > 0)
+    }
+
+    pub fn has_wb_failure_card_for_run(&self, wb_run_id: &str) -> Result<bool, String> {
+        let conn = self.conn()?;
+        let mut stmt = conn
+            .prepare("SELECT action_payload_json FROM approvals WHERE kind = 'wb_failure'")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        for raw in rows.flatten() {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if v.get("wb_run_id").and_then(|x| x.as_str()) == Some(wb_run_id) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn list_pending_wb_failure_run_ids(&self) -> Result<Vec<String>, String> {
+        let conn = self.conn()?;
+        let mut stmt = conn
+            .prepare("SELECT action_payload_json FROM approvals WHERE kind = 'wb_failure' AND status = 'pending'")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut ids = Vec::new();
+        for raw in rows.flatten() {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(id) = v.get("wb_run_id").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                    if !ids.iter().any(|existing| existing == id) {
+                        ids.push(id.to_string());
+                    }
+                }
+            }
+        }
+        Ok(ids)
+    }
+
+    pub fn close_pending_wb_failure_cards(&self, wb_run_id: &str, note: &str) -> Result<usize, String> {
+        let conn = self.conn()?;
+        let mut stmt = conn
+            .prepare("SELECT id, action_payload_json FROM approvals WHERE kind = 'wb_failure' AND status = 'pending'")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        let mut matched_ids = Vec::new();
+        for (id, raw) in rows.flatten() {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if v.get("wb_run_id").and_then(|x| x.as_str()) == Some(wb_run_id) {
+                    matched_ids.push(id);
+                }
+            }
+        }
+        drop(stmt);
+        let mut closed = 0usize;
+        let now = now_iso();
+        for id in matched_ids {
+            let n = conn
+                .execute(
+                    "UPDATE approvals SET status = 'closed', decided_at = ?1, decision_note = ?2
+                     WHERE id = ?3 AND status = 'pending'",
+                    params![now, note, id],
+                )
+                .map_err(|e| e.to_string())?;
+            closed += n;
+        }
+        Ok(closed)
+    }
+
+    pub fn create_harness_approval(
+        &self,
+        source_dot: &str,
+        title: &str,
+        body: &str,
+        action_payload_json: &str,
+    ) -> Result<String, String> {
+        let conn = self.conn()?;
+        let id = Uuid::new_v4().to_string();
+        let dedupe_key = format!("harness:{id}");
+        conn.execute(
+            "INSERT INTO approvals (id, dedupe_key, source_dot, kind, title, body, action_payload_json, status, created_at)
+             VALUES (?1,?2,?3,'harness_tool',?4,?5,?6,'pending',?7)",
+            params![id, dedupe_key, source_dot, title, body, action_payload_json, now_iso()],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(id)
+    }
+
+    pub fn expire_pending_approval(&self, id: &str, note: Option<&str>) -> Result<bool, String> {
+        let conn = self.conn()?;
+        let updated = conn
+            .execute(
+                "UPDATE approvals SET status = 'expired', decided_at = ?1, decision_note = COALESCE(?2, decision_note)
+                 WHERE id = ?3 AND status = 'pending'",
+                params![now_iso(), note, id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(updated > 0)
+    }
+
+    pub fn expire_open_harness_approvals(&self) -> Result<usize, String> {
+        let conn = self.conn()?;
+        let updated = conn
+            .execute(
+                "UPDATE approvals SET status = 'expired', decided_at = ?1,
+                     decision_note = COALESCE(decision_note, 'Expired when the service restarted.')
+                 WHERE kind = 'harness_tool' AND status = 'pending'",
+                params![now_iso()],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(updated)
+    }
+
+    pub fn list_approvals(&self, limit: usize) -> Result<Vec<ApprovalCard>, String> {
+        let conn = self.conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, COALESCE(dedupe_key,''), source_dot, kind, title, body, action_payload_json, status, created_at, decided_at, decision_note
+                 FROM approvals
+                 ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, created_at DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok(ApprovalCard {
+                    id: r.get(0)?,
+                    dedupe_key: r.get(1)?,
+                    source_dot: r.get(2)?,
+                    kind: r.get(3)?,
+                    title: r.get(4)?,
+                    body: r.get(5)?,
+                    action_payload_json: r.get(6)?,
+                    status: r.get(7)?,
+                    created_at: r.get(8)?,
+                    decided_at: r.get(9)?,
+                    decision_note: r.get(10)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(rows.flatten().collect())
+    }
+
+    pub fn get_approval(&self, id: &str) -> Result<Option<ApprovalCard>, String> {
+        Ok(self.list_approvals(200)?.into_iter().find(|a| a.id == id))
+    }
+
+    #[allow(dead_code)] // v0.9.1: decisions go through `approvals_exec` (claim + single execution)
+    pub fn decide_approval(&self, id: &str, status: &str, note: Option<&str>) -> Result<bool, String> {
+        let conn = self.conn()?;
+        let updated = conn
+            .execute(
+                "UPDATE approvals SET status = ?1, decided_at = ?2, decision_note = ?3 WHERE id = ?4",
+                params![status, now_iso(), note, id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(updated > 0)
+    }
+
+    pub fn append_audit(&self, actor: &str, action: &str, detail: &str) {
+        if let Ok(conn) = self.conn() {
+            let _ = conn.execute(
+                "INSERT INTO audit_log (actor, action, detail, created_at) VALUES (?1,?2,?3,?4)",
+                params![actor, action, detail, now_iso()],
+            );
+        }
+    }
+
+    pub fn list_audit(&self, limit: usize) -> Result<Vec<AuditEntry>, String> {
+        let conn = self.conn()?;
+        let mut stmt = conn
+            .prepare("SELECT id, actor, action, detail, created_at FROM audit_log ORDER BY id DESC LIMIT ?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok(AuditEntry {
+                    id: r.get(0)?,
+                    actor: r.get(1)?,
+                    action: r.get(2)?,
+                    detail: r.get(3)?,
+                    created_at: r.get(4)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(rows.flatten().collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn threads_isolate_messages_and_auto_title() {
+        let tmp = std::env::temp_dir().join(format!("eva-threads-{}.db", Uuid::new_v4()));
+        let db = EvaDb::open(tmp.clone()).unwrap();
+        let t1 = db.create_thread("eva", "").unwrap();
+        assert_eq!(t1.title, "New Chat");
+
+        db.append_message("eva", "user", "", "main thread msg").unwrap();
+        db.append_message_in_thread("eva", &t1.id, "user", "", "Check Slack today for urgent bugs").unwrap();
+
+        let main_msgs = db.list_messages("eva", 20).unwrap();
+        let t1_msgs = db.list_messages_for_thread("eva", &t1.id, 20).unwrap();
+        assert_eq!(main_msgs.len(), 1);
+        assert_eq!(main_msgs[0].content, "main thread msg");
+        assert_eq!(t1_msgs.len(), 1);
+        assert_eq!(t1_msgs[0].content, "Check Slack today for urgent bugs");
+
+        let refreshed = db.get_thread(&t1.id).unwrap().unwrap();
+        assert_eq!(refreshed.title, "Check Slack today for urgent bugs");
+        let _ = std::fs::remove_file(tmp);
+    }
+
+    /// A database written before chats could belong to a project still opens, and its chats
+    /// list exactly as before: same ids, titles and newest-first order.
+    #[test]
+    fn database_from_before_projects_opens_and_lists_old_chats_unchanged() {
+        let tmp = std::env::temp_dir().join(format!("eva-pre-projects-{}.db", Uuid::new_v4()));
+        {
+            let conn = Connection::open(&tmp).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE threads (
+                    id TEXT PRIMARY KEY,
+                    dot_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO threads VALUES ('th-a', 'eva', 'Older chat', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z');
+                INSERT INTO threads VALUES ('th-b', 'eva', 'Newer chat', '2026-11-02T00:00:00Z', '2026-11-03T00:00:00Z');
+                INSERT INTO threads VALUES ('th-c', 'forge', 'Other agent', '2026-11-02T00:00:00Z', '2026-11-02T00:00:00Z');",
+            )
+            .unwrap();
+        }
+        let db = EvaDb::open(tmp.clone()).unwrap();
+        let listed = db.list_threads("eva", 40).unwrap();
+        let got: Vec<(&str, &str)> = listed.iter().map(|t| (t.id.as_str(), t.title.as_str())).collect();
+        assert_eq!(got, vec![("th-b", "Newer chat"), ("th-a", "Older chat")]);
+        let json = serde_json::to_value(&listed[0]).unwrap();
+        assert_eq!(json["id"], "th-b");
+        assert_eq!(json["dot_id"], "eva");
+        assert_eq!(json["created_at"], "2026-11-02T00:00:00Z");
+        assert_eq!(json["updated_at"], "2026-11-03T00:00:00Z");
+        assert!(json.get("project_id").is_some_and(|v| v.is_null()), "{json}");
+        assert!(listed.iter().all(|t| t.project_id.is_none()));
+        // Opening twice must not fail on the migration that already ran.
+        drop(db);
+        let db = EvaDb::open(tmp.clone()).unwrap();
+        assert_eq!(db.list_threads("forge", 40).unwrap().len(), 1);
+        let _ = std::fs::remove_file(tmp);
+    }
+
+    #[test]
+    fn migrates_pre_notices_database_and_round_trips_notices() {
+        let tmp = std::env::temp_dir().join(format!("eva-notices-mig-{}.db", Uuid::new_v4()));
+        {
+            // Simulate a database created before the `notices` column existed.
+            let conn = Connection::open(&tmp).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    dot_id TEXT NOT NULL,
+                    thread_id TEXT NOT NULL DEFAULT '',
+                    sender TEXT NOT NULL,
+                    model_used TEXT NOT NULL DEFAULT '',
+                    content TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO messages (dot_id, thread_id, sender, model_used, content, created_at)
+                VALUES ('eva', '', 'assistant', 'demo-model', 'Old answer text', '2026-12-04T00:00:00Z');",
+            )
+            .unwrap();
+        }
+
+        let db = EvaDb::open(tmp.clone()).unwrap();
+        let notice = MessageNotice::new("memory_saved", "Saved a note to memory (`project.x`).");
+        let saved = db
+            .append_message_with_notices("eva", "", "assistant", "demo-model", "Clean answer", &[notice.clone()])
+            .unwrap();
+        assert_eq!(saved.content, "Clean answer");
+        assert_eq!(saved.notices, vec![notice.clone()]);
+
+        let msgs = db.list_messages("eva", 10).unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].content, "Old answer text");
+        assert!(msgs[0].notices.is_empty());
+        assert_eq!(msgs[0].for_notices_mode(false).content, "Old answer text");
+        assert_eq!(msgs[0].for_notices_mode(true).content, "Old answer text");
+
+        assert_eq!(msgs[1].content, "Clean answer");
+        assert_eq!(msgs[1].notices, vec![notice.clone()]);
+        assert_eq!(msgs[1].for_notices_mode(true).content, "Clean answer");
+        assert_eq!(
+            msgs[1].for_notices_mode(false).content,
+            "Clean answer\n\nSaved a note to memory (`project.x`)."
+        );
+        assert_eq!(msgs[1].for_notices_mode(false).notices, vec![notice]);
+
+        let _ = std::fs::remove_file(tmp);
+    }
+
+    #[test]
+    fn database_forward_and_backward_compatibility() {
+        let tmp = std::env::temp_dir().join(format!("eva-fwd-bwd-{}.db", Uuid::new_v4()));
+        {
+            // 1) Create an older-schema SQLite DB (pre-thread_id/pre-notices/pre-tools_used `messages`
+            //    plus core legacy tables: dots, spaces, threads, approvals, audit_log, core_state, memory_archive).
+            let conn = Connection::open(&tmp).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE dots (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    capability TEXT NOT NULL,
+                    model_tier TEXT NOT NULL,
+                    instructions TEXT NOT NULL,
+                    schedule_cron TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE spaces (
+                    id TEXT PRIMARY KEY,
+                    space TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    body_md TEXT NOT NULL,
+                    updated_by TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE threads (
+                    id TEXT PRIMARY KEY,
+                    dot_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    dot_id TEXT NOT NULL,
+                    sender TEXT NOT NULL,
+                    model_used TEXT NOT NULL DEFAULT '',
+                    content TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE approvals (
+                    id TEXT PRIMARY KEY,
+                    dedupe_key TEXT UNIQUE,
+                    source_dot TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    action_payload_json TEXT NOT NULL DEFAULT '{}',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_at TEXT NOT NULL,
+                    decided_at TEXT,
+                    decision_note TEXT
+                );
+                CREATE TABLE audit_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    actor TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    detail TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE core_state (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    category TEXT NOT NULL DEFAULT 'fact',
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE memory_archive (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source TEXT NOT NULL,
+                    topic TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO dots (id, name, role, capability, model_tier, instructions, schedule_cron, enabled, updated_at)
+                VALUES ('eva', 'Eva', 'Main Assistant', 'orchestrator', 'tier0_local_gpu', 'Legacy instructions', '', 1, '2026-12-01T00:00:00Z');
+                INSERT INTO spaces (id, space, title, body_md, updated_by, updated_at)
+                VALUES ('sp-old', 'notes', 'Legacy Note', 'Old body', 'owner', '2026-12-01T00:00:00Z');
+                INSERT INTO threads (id, dot_id, title, created_at, updated_at)
+                VALUES ('th-old', 'eva', 'Legacy Thread', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+                INSERT INTO messages (dot_id, sender, model_used, content, created_at)
+                VALUES ('eva', 'assistant', 'legacy-model', 'Legacy message', '2026-12-01T00:00:00Z');
+                INSERT INTO approvals (id, dedupe_key, source_dot, kind, title, body, action_payload_json, status, created_at)
+                VALUES ('ap-old', 'legacy-key', 'eva', 'note', 'Legacy Approval', 'Old approval body', '{}', 'pending', '2026-12-01T00:00:00Z');
+                INSERT INTO core_state (key, value, category, updated_at)
+                VALUES ('project.legacy', 'kept', 'project', '2026-12-01T00:00:00Z');
+                INSERT INTO memory_archive (source, topic, summary, created_at)
+                VALUES ('legacy', 'old-topic', 'Legacy archived summary', '2026-12-01T00:00:00Z');",
+            )
+            .unwrap();
+        }
+
+        // 2) Open with current EvaDb (forward migration), insert/update every core entity, then close.
+        let new_thread_id: String;
+        let new_space_id: String;
+        {
+            let db = EvaDb::open(tmp.clone()).unwrap();
+            db.patch_core_state("project.demo", "active", "project").unwrap();
+            db.append_archive("eva", "demo-topic", "New archived summary").unwrap();
+            let page = db
+                .upsert_space_page(None, "projects", "Demo Space", "# Demo", "local-owner")
+                .unwrap();
+            new_space_id = page.id;
+            db.upsert_dot(&DotProfile {
+                id: "demo-dot".into(),
+                name: "Demo Dot".into(),
+                role: "Helper".into(),
+                capability: "read_only".into(),
+                model_tier: "tier0_local_gpu".into(),
+                instructions: "Help with demo-repo".into(),
+                schedule_cron: String::new(),
+                enabled: true,
+                updated_at: now_iso(),
+            })
+            .unwrap();
+            let thread = db.create_thread("demo-dot", "Demo Thread").unwrap();
+            new_thread_id = thread.id;
+            let notice = MessageNotice::new("memory_saved", "Saved demo fact.");
+            db.append_message_with_notices(
+                "demo-dot",
+                &new_thread_id,
+                "assistant",
+                "demo-model",
+                "New message body",
+                &[notice],
+            )
+            .unwrap();
+            let added = db
+                .enqueue_approval_if_new(
+                    "demo-dedupe-1",
+                    "demo-dot",
+                    "demo_action",
+                    "Demo Approval",
+                    "Approve demo action",
+                    "{}",
+                )
+                .unwrap();
+            assert!(added);
+            db.append_audit("local-owner", "compat_test", "forward write ok");
+        }
+
+        // 3) Reopen with raw SQLite and verify older-schema SELECTs read every core table cleanly.
+        let conn = Connection::open(&tmp).unwrap();
+
+        let dot_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM dots WHERE id IN ('eva', 'demo-dot')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dot_count, 2);
+
+        let space_rows: Vec<(String, String, String, String)> = {
+            let mut st = conn
+                .prepare("SELECT id, space, title, body_md FROM spaces ORDER BY id")
+                .unwrap();
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert!(space_rows.iter().any(|r| r.0 == "sp-old" && r.2 == "Legacy Note"));
+        assert!(space_rows.iter().any(|r| r.0 == new_space_id && r.2 == "Demo Space"));
+
+        let thread_rows: Vec<(String, String, String)> = {
+            let mut st = conn
+                .prepare("SELECT id, dot_id, title FROM threads")
+                .unwrap();
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert!(thread_rows.iter().any(|r| r.0 == "th-old" && r.1 == "eva"));
+        assert!(thread_rows.iter().any(|r| r.0 == new_thread_id && r.1 == "demo-dot"));
+
+        // Older-schema SELECT on messages (without thread_id / notices / tools_used columns).
+        let msg_rows: Vec<(String, String, String, String)> = {
+            let mut st = conn
+                .prepare("SELECT dot_id, sender, model_used, content FROM messages ORDER BY id")
+                .unwrap();
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert_eq!(msg_rows.len(), 2);
+        assert_eq!(msg_rows[0], ("eva".into(), "assistant".into(), "legacy-model".into(), "Legacy message".into()));
+        assert_eq!(msg_rows[1], ("demo-dot".into(), "assistant".into(), "demo-model".into(), "New message body".into()));
+
+        let approval_titles: Vec<String> = {
+            let mut st = conn
+                .prepare("SELECT title FROM approvals WHERE status = 'pending' ORDER BY title")
+                .unwrap();
+            st.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert_eq!(approval_titles, vec!["Demo Approval", "Legacy Approval"]);
+
+        let core_val: String = conn
+            .query_row(
+                "SELECT value FROM core_state WHERE key = 'project.demo'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(core_val, "active");
+        let legacy_core_val: String = conn
+            .query_row(
+                "SELECT value FROM core_state WHERE key = 'project.legacy'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_core_val, "kept");
+
+        let archive_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM memory_archive", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(archive_count, 2);
+
+        let audit_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM audit_log WHERE action = 'compat_test'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(audit_count, 1);
+
+        drop(conn);
+        let _ = std::fs::remove_file(tmp);
+    }
+}

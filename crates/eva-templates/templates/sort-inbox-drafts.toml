@@ -1,0 +1,25 @@
+id = "sort-inbox-drafts"
+title = "Sort my inbox into drafts for approval"
+description = "Group recent messages by urgency and draft replies for you to approve before sending."
+kind = "work"
+level = "work"
+action = "run"
+
+
+words = """
+Review the {lookback} unread messages in my {folder} folder. Group them into needs reply, read later, and low priority. For every message that needs a reply, write a short draft response and wait for my approval before sending anything.
+"""
+
+[needs]
+plugins = ["imap"]
+tool_model = true
+
+[[blanks]]
+name = "folder"
+question = "Which mailbox folder should Eva check?"
+default = "INBOX"
+
+[[blanks]]
+name = "lookback"
+question = "How many recent unread messages should Eva review?"
+default = "20"

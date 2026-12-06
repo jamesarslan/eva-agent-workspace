@@ -1,0 +1,19 @@
+[package]
+name = "eva-pair"
+version = "0.11.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme.workspace = true
+description = "Connecting a phone: one-time codes, the addresses a phone can use, the pairing link and its QR code."
+publish = false
+
+[dependencies]
+getrandom = "0.2"
+qrcode = { version = "0.15", default-features = false, features = ["svg"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[lints]
+workspace = true

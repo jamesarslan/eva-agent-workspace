@@ -1,0 +1,804 @@
+# Commands
+
+Every `eva` subcommand supports `--json` to print one JSON document and nothing else, and `-h` / `--help` for detailed flags. Commands that ask a confirmation question exit with a failure code (`2`) when there is no terminal and you did not pass `--yes`.
+
+Below is the top-level help from `eva --help`, followed by every command in the same five groups:
+
+```text
+Eva is a local-first personal AI assistant that runs models on your computer or remote machines.
+
+Usage: eva [OPTIONS] <COMMAND>
+
+Setup:
+  setup       Set up Eva on this computer, remove it, or copy the sign-in token
+  packs       List, inspect, plan, set up, or remove use-case packs
+  service     Start, stop, restart, or inspect Eva's background service
+  open        Open Eva's web interface in your default browser
+  phone       Connect the iPhone app to this computer
+  settings    Show, set, or unset Eva's model and provider settings
+
+This computer:
+  doctor      Run health checks on this computer
+  level       Show or change how much Eva may do on this computer without asking
+  hardware    Show this computer's processor, memory, and GPUs
+  engines     Inspect, plan, install, or check updates for local model engines
+  machines    Manage saved remote machines over SSH
+
+Models:
+  models      List models in the built-in catalog, or fetch one to disk
+  endpoints   Find running model servers on this computer, or check one address
+  recommend   Recommend what local model this computer can run
+  serve       Start, inspect, read logs for, or stop a local model server
+  lanes       List, add, enable, disable, reorder, or remove models; change the order Eva uses now
+
+Agents and chats:
+  run         Run a single task using Eva's harness
+  chat        Start an interactive chat loop using Eva's harness
+  project     Add folders as projects that chats belong to; list, switch off, or remove them
+  routines    List, add, run, enable, disable, or remove scheduled routines
+  route       Show or change who does the work for new runs, and Eva's first pick
+  sessions    List saved harness sessions
+  history     Read earlier sessions kept by other agent tools on this computer
+  import      Import earlier conversations from ChatGPT or Claude data exports
+
+Other:
+  kits        List, suggest, inspect, and plan starter kits for a project folder
+  plugins     List plugin services and manage saved accounts
+  version     Print the version of eva
+  help        Print this message or the help of the given subcommand(s)
+```
+
+---
+
+## Setup
+
+### `eva setup`
+
+Set up Eva on this computer, remove it, or copy the sign-in token. See [Setup and service](setup-and-service.md) for the full walk-through.
+
+```sh
+eva setup --dry-run
+eva setup [--yes] [--no-autostart] [--pack <PACK>] [--level <safe|balanced|turbo>]
+eva setup token [--copy]
+eva setup remove [--dry-run] [--yes] [--delete-data]
+```
+
+Example output (`eva setup --dry-run` against a temporary `EVA_HOME`):
+
+```text
+Setup plan (dry run — no changes will be made):
+1. [already done] The data folder is private to you (/tmp/eva-demo/eva-home).
+2. [will do]      Eva will write a default configuration at /tmp/eva-demo/eva-home/eva.toml (listening on 127.0.0.1:4310) with the local model lane (llama.cpp server: Qwen3.5-9B).
+3. [will do]      Eva will create a random sign-in token at /tmp/eva-demo/eva-home/secrets.env, private to you (mode 600).
+4. [will do]      Eva will install and enable the systemd user unit at /home/user/.config/systemd/user/eva-d.service so Eva starts with this computer.
+5. [already done] Eva will use the model server found on this computer: llama.cpp server (Qwen3.5-9B at http://127.0.0.1:8081/v1).
+6. [will do]      Eva will check this computer's health with eva-doctor and report anything that needs attention.
+Safety level: Safe — Eva asks first. (change it later with `eva level`)
+```
+
+At a terminal (without `--yes`), setup first asks how much Eva may do on this computer without asking, with the three [safety levels](safety.md#the-safety-level) explained in two lines each; Enter keeps Safe (or the level chosen before). `--level` answers it for scripts. With `--yes` and no `--level`, setup keeps the level already chosen on this computer, or Safe when none was ever chosen. Choosing Turbo asks you to type `turbo`; `--yes --level turbo` is refused with the advice to run `eva level turbo` afterwards.
+
+Example output (`eva setup token`):
+
+```text
+Sign-in token is stored at /tmp/eva-demo/eva-home/secrets.env (never printed). Run `eva setup token --copy` to put it on the clipboard.
+```
+
+Example output (`eva setup remove --dry-run`):
+
+```text
+Removal plan (dry run — no changes will be made):
+1. [will do]      Disable and remove the systemd user unit at /home/user/.config/systemd/user/eva-d.service.
+2. [already done] Keep the data folder at /tmp/eva-demo/eva-home, including its configuration file and sign-in token.
+```
+
+### `eva packs`
+
+List, inspect, plan, set up, or remove use-case packs. See [Packs](packs.md) for details on the five packs, stopping and continuing downloads, and what `partly set up` means.
+
+```sh
+eva packs
+eva packs list
+eva packs show <ID>
+eva packs plan <ID> [--without-local-model] [--download-own-model]
+eva packs setup <ID> [--yes] [--without-local-model] [--download-own-model]
+eva packs remove <ID> [--yes]
+```
+
+Example output (`eva packs` when no local model server is running yet, on a computer with 16 GiB GPU memory):
+
+```text
+Packs:
+  paid-chat          not set up       no download        Just chat with models I already pay for
+  private-chat       not set up       7.5 GB download    Private chat on this computer
+  coding-helper      not set up       11.0 GB download   Coding helper
+  research-reading   not set up       11.0 GB download   Research and reading
+  recording-notes    not set up       7.5 GB download    Notes from recordings
+
+Run `eva packs show <id>` for details or `eva packs setup <id>` to set one up.
+```
+
+When a local model server is already answering on this computer, `eva packs` shows `no download` for the local-model packs unless you plan or set up with `--download-own-model`.
+
+### `eva service`
+
+Start, stop, restart, inspect status, or print logs for Eva's background service. See [Setup and service](setup-and-service.md) for side-by-side installs and how `eva service status` reports another copy of Eva.
+
+```sh
+eva service status
+eva service start
+eva service stop
+eva service restart
+eva service logs [-n <LINES>] [-f]
+```
+
+Example output (`eva service status` when not running):
+
+```text
+Eva's background service is not answering at http://127.0.0.1:4310/app/.
+Reason:         connection refused or timed out: Connection refused (os error 111)
+Starts at login: no
+Data folder:    /tmp/eva-demo/eva-home
+```
+
+### `eva open`
+
+Open Eva's web interface in your default browser after checking `/api/health` on the address configured in `<EVA_HOME>/eva.toml` (default `127.0.0.1:4310`).
+
+```sh
+eva open
+eva open --print
+eva open --app
+```
+
+Example output (`eva open --print`):
+
+```text
+http://127.0.0.1:4310/app/
+```
+
+### `eva phone`
+
+Connect the iPhone app to this computer: Eva shows a one-time code, you scan it with the phone. See [Connect the iPhone app](phone.md) for the ways the phone can reach the computer and a walk-through for a server reached over SSH.
+
+```sh
+eva phone [--url <https://…>]... [--name <name>] [--no-wait] [--no-qr]
+eva phone status
+eva phone forget <url>
+```
+
+- `eva phone`: make a code, list the addresses the phone will try, draw the code in the terminal, print the link, and wait until a phone connects or the code runs out (10 minutes). Ctrl-C stops waiting and cancels the code.
+- `--url`: also offer this address (repeatable). Eva remembers it in `<EVA_HOME>/phone-addresses.json` and offers it next time. Plain `http://` is accepted only for home-network, VPN (`100.64.0.0/10`, `*.ts.net`), `.local` and loopback addresses; anything else must be `https://`.
+- `--name`: the name the phone shows for this computer (defaults to the host name).
+- `--no-wait`: print the code and exit.
+- `--no-qr`: print the link only, for terminals that cannot draw the code.
+- `status`: whether a code is waiting, the last phone that connected, and the saved addresses.
+- `forget`: forget a saved address.
+
+`eva phone` talks to the running `eva-d`; when Eva is not running it says so with the command that starts it. When the phone has no usable address, it prints the three ways to make the computer reachable and exits with code `2`.
+
+Example output (`eva phone`, code shown as `<code>`):
+
+```text
+Scan this code with the Eva app on your iPhone.
+
+The phone will try these addresses, in this order:
+  Same network  http://192.168.1.20:4310
+  VPN           http://100.101.102.103:4310
+  Internet      https://eva.example.com
+
+  (the code, drawn with block characters)
+
+Or open this link on the phone:
+eva://pair?v=1&name=studio&u=http%3A%2F%2F192.168.1.20%3A4310&u=...&code=<code>
+
+This code works once and for 10 minutes.
+Plain http:// on the home network is not encrypted. Use it only on a network you trust.
+Waiting for the phone to connect (press Ctrl-C to stop)...
+✓ iPhone is connected.
+```
+
+### `eva settings`
+
+Show, set, or unset Eva's chat engine (`eva.toml`) and CLI harness model, provider, and web-reading settings (`settings.toml`).
+
+Valid setting keys: `chat_engine`, `model.provider`, `vertex.project`, `vertex.location`, `vertex.model`, `vertex.thinking_level`, `vertex.thinking_room_tokens`, `web.reader_url`, `web.reader_key_env`, `web.allow_hosts`.
+
+```sh
+eva settings show
+eva settings set <NAME> <VALUE>
+eva settings unset <NAME>
+```
+
+Example output (`eva settings show` after a fresh `eva setup`):
+
+```text
+Settings file: /tmp/eva-demo/eva-home/settings.toml (not created yet)
+
+chat_engine                  harness              (settings file)
+model.provider               local                (default)
+vertex.project               (not set)            (default)
+vertex.location              global               (default)
+vertex.model                 (not set)            (default)
+vertex.thinking_level        (model default)      (default)
+vertex.thinking_room_tokens  8192                 (default)
+web.reader_url               (built-in reader)    (default)
+web.reader_key_env           (not set)            (default)
+web.allow_hosts              (none)               (default)
+```
+
+Example output (`eva settings set` and `eva settings unset`):
+
+```text
+Set chat_engine = classic in /tmp/eva-demo/eva-home/eva.toml.
+Set chat_engine = harness in /tmp/eva-demo/eva-home/eva.toml.
+Unset chat_engine in /tmp/eva-demo/eva-home/eva.toml (reverted to default).
+```
+
+---
+
+## This computer
+
+### `eva doctor`
+
+Run independent health checks on this computer. Pass specific check group IDs to run a subset, or `--active` to include checks that may prompt for permission.
+
+```sh
+eva doctor [IDS...] [--active]
+```
+
+Example output:
+
+```text
+[ok]   Data folder          /tmp/eva-demo/eva-home · 14 GiB free
+[ok]   Credential vault     Secret Service (not opened by this check)
+[ok]   GPU                  Vulkan device: AMD Radeon RX 9070 XT (RADV GFX1201)
+[ok]   OMP                  omp/19.4.1 at /home/user/.local/bin/omp
+[ok]   Pi                   1.7.0 at /home/user/.local/bin/pi
+[ok]   Claude Code          2.1.335 (Claude Code) at /home/user/.local/bin/claude
+[ok]   Codex                codex-cli 0.173.0 at /home/user/.local/bin/codex
+[skip] opencode             Not installed.
+       fix: Install opencode from the opencode install page if you want to use it.
+[ok]   Agent CLIs           5 of 6 installed.
+[ok]   Git                  git version 2.56.1
+[ok]   Model port           The port Eva would start a local model on (10532) is free.
+[ok]   Page-crawling port   The page-crawling stack is running on port 3002.
+[ok]   Docker               Docker and Compose v2 answer.
+[ok]   SSH client           OpenSSH_10.2p1, OpenSSL 3.5.9 29 Sep 2026
+[ok]   SSH key exchange     mlkem768x25519-sha256, sntrup761x25519-sha512 (OpenSSH_10.2p1, OpenSSL 3.5.9 29 Sep 2026)
+[ok]   Proxy and loopback   No proxy is configured.
+[ok]   Page reading         A page-reading service is answering on this computer at http://127.0.0.1:3002, but no reader address is set (using the built-in page reader). Use it with: eva settings set web.reader_url http://127.0.0.1:3002
+[ok]   Chat engine          Using "harness" (from /tmp/eva-demo/eva-home/eva.toml).
+
+[ok]   Safety level           Safe: Eva asks first.
+
+Nothing is broken. All checks passed (19 ok, 0 warnings, 0 failed, 1 skipped).
+```
+
+At Turbo the `Safety level` row is a warning: `Turbo: Eva never asks before changing or deleting anything on this computer.`
+
+### `eva level`
+
+Show or change the [safety level](safety.md#the-safety-level): how much Eva may do on this computer without asking.
+
+```sh
+eva level
+eva level safe|balanced|turbo [--confirm turbo]
+```
+
+- `eva level` shows the level, what it allows, what stops and asks, what it cannot promise, and the last changes.
+- Raising works only here, at the computer. `eva level turbo` prints what Turbo means and asks you to type `turbo`. Without a terminal it is refused unless you pass `--confirm turbo`; `--yes` is never enough.
+- Lowering works here and from the web app or the phone.
+
+Example output (`eva level`, never set):
+
+```text
+Safety level: Safe — Eva asks first.
+Workers plan, then wait for your go-ahead. They may read and edit files inside the project's own work copy, and run only the project's own checks. Nothing is deleted, pushed, installed or sent anywhere without your approval.
+
+Without asking:
+  - Read and edit files inside the project's work copy
+  - Run the project's own checks
+Stops and asks first:
+  - Starting the work: the plan waits for your go-ahead
+  - Any other command
+  - Deleting, pushing, installing
+  - Changing protected files
+What this level cannot promise:
+  - Workers that cannot be held to these rules are refused at this level.
+  - Eva has no operating-system jail: a worker runs as your user account.
+Factory levels allowed: guarded
+
+Never set: Eva starts at Safe.
+
+Change it at this computer: eva level safe | eva level balanced | eva level turbo
+Lowering also works from the web app and the phone; raising only works here.
+```
+
+### `eva hardware`
+
+Show this computer's processor, memory, GPUs, and selected compute backend.
+
+```sh
+eva hardware
+```
+
+Example output:
+
+```text
+Processor: AMD Ryzen 5 9600X 6-Core Processor (12 cores)
+Memory:    30.88 GiB total, 10.19 GiB free
+GPU:       AMD Radeon RX 9070/9070 XT/9070 GRE — 15.92 GiB (15.86 GiB free) (from sysfs)
+Backend:   vulkan
+```
+
+### `eva engines`
+
+Inspect, plan, install, or check updates for local model engines (`llama.cpp` builds matched to your graphics hardware).
+
+```sh
+eva engines
+eva engines list
+eva engines plan [--backend <BACKEND>]
+eva engines install [--backend <BACKEND>] [-y|--yes]
+eva engines check-updates [--backend <BACKEND>]
+```
+
+Example output (`eva engines`):
+
+```text
+Graphics:  AMD Radeon RX 9070 XT (RADV GFX1201) (amd)
+Build:     Vulkan (llama.cpp b12633)
+Why:       AMD GPU detected, so the Vulkan build is used.
+Installed: not installed
+Engines:   Auto, llama.cpp, Custom
+```
+
+### `eva machines`
+
+Manage saved remote machines over SSH. See [Machines](machines.md) for the full pairing and post-quantum key exchange workflow.
+
+```sh
+eva machines
+eva machines list
+eva machines add <NAME> <TARGET> [--port <PORT>]
+eva machines pair <NAME>
+eva machines check <NAME>
+eva machines require-pq <NAME> <on|off>
+eva machines remove <NAME> [--yes]
+eva machines forward <NAME> <REMOTE_PORT> [--local-port <LOCAL_PORT>] [--dry-run]
+eva machines forwards
+eva machines unforward <NAME> <REMOTE_PORT>
+```
+
+Example output when no machines are saved yet:
+
+```text
+No saved machines. Add one with: eva machines add <name> <user@host>
+```
+
+---
+
+## Models
+
+### `eva models`
+
+List models in the built-in catalog, or download and verify one to disk with `eva models get`. Set `EVA_HUB_TOKEN` for gated models on the model hub.
+
+```sh
+eva models [--library <LIBRARY>] [--catalog <CATALOG>]
+eva models list [--library <LIBRARY>] [--catalog <CATALOG>]
+eva models get <ID> [--library <LIBRARY>] [--catalog <CATALOG>] [--hub <HUB>]
+```
+
+Example output (truncated; download sizes are in decimal `GB`):
+
+```text
+try-qwen3.5-4b           2.7 GB  needs 0 GiB (cuda/vulkan/cpu)             not on disk  (Qwen3.5-4B Q4_K_M)
+metal-try-qwen3.5-4b     2.7 GB  needs 0 GiB (metal)                       not on disk  (Qwen3.5-4B Q4_K_M)
+cpu-32-qwen3.5-9b        5.7 GB  needs 32 GiB (cpu)                        not on disk  (Qwen3.5-9B Q4_K_M)
+gpu-8-qwen3.5-9b         5.7 GB  needs 8 GiB (cuda/vulkan)                 not on disk  (Qwen3.5-9B Q4_K_M)
+gpu-12-qwen3.5-9b-q6     7.5 GB  needs 12 GiB (cuda/vulkan)                not on disk  (Qwen3.5-9B Q6_K)
+gpu-16-qwen3.8-iq3      10.9 GB  needs 16 GiB (cuda/vulkan)                not on disk  (Qwen3.8-27B UD-IQ3_XXS)
+...
+```
+
+### `eva endpoints`
+
+Find running OpenAI-compatible model servers on loopback ports, or check one explicit address. Set `EVA_ENDPOINT_KEY` if the server requires an API key.
+
+```sh
+eva endpoints [ADDRESS] [--skip-port <PORT>]
+```
+
+Example output when a local server is running:
+
+```text
+http://127.0.0.1:8081/v1  llama.cpp server  models: Qwen3.5-9B  context: 65,536 tokens
+```
+
+### `eva recommend`
+
+Recommend which local model from the built-in catalog fits this computer (or a hypothetical machine passed via `--ram-gib`, `--vram-gib`, `--backend`, `--free-vram-gib`, `--working-set-gib`, `--gpu-vendor`, `--engine`, or `--catalog`).
+
+```sh
+eva recommend [OPTIONS]
+```
+
+Example output:
+
+```text
+Detected: ram_gib = 30.88 GiB; backend = vulkan; vram_gib = 15.92 GiB; free_vram_gib = 15.86 GiB; gpu_vendor = amd
+Given:    none
+Assumed:  catalog = built-in (29 entries)
+Backend:  vulkan (sized for vulkan)
+Budget:   14.42 GiB usable of 15.92 GiB GPU memory (GPU memory minus the larger of 1.5 GiB and 8%)
+Pick:     Qwen3.8-27B UD-IQ3_XXS (llama.cpp, 32,768 tokens context, fit: comfortable)
+Reason:   Fits this GPU: it needs about 12.2 GiB at 32K context, and a model can use 14.4 of the 15.9 GiB of GPU memory here. A suggestion that has not been run on this hardware.
+Alternatives:
+  - Inkling 2 Mini UD-IQ3_XXS (llama.cpp, 16,384 tokens context, fit: comfortable)
+  - Qwen3.5-9B Q6_K (llama.cpp, 32,768 tokens context, fit: comfortable)
+```
+
+### `eva serve`
+
+Start, inspect, read logs for, or stop a managed local model server on `127.0.0.1` (default port `10532`).
+
+```sh
+eva serve [MODEL] [--port <PORT>] [--context <CONTEXT>] [--dry-run]
+eva serve status
+eva serve logs [--lines <LINES>]
+eva serve stop
+eva serve key [--copy]
+eva serve lan [--port <PORT>] [--apply] [--generate-token] [--show-token]
+```
+
+- `eva serve`: start the managed local model server for `MODEL` (defaults to the best downloaded model). Pass `--dry-run` to print the full `llama-server` command line without starting anything.
+- `status`: show whether the managed local model server is running.
+- `logs`: print the trailing lines of the managed server log (default `--lines 40`).
+- `stop`: stop the managed server started by `eva serve`.
+- `key`: show the API key of the managed model server, or copy it to the clipboard with `--copy`.
+- `lan`: let Eva's own daemon (`eva-d`, not the model server) listen on the home network, so a phone or another computer can reach it. Without `--apply` it is a dry run: it shows the current and proposed bind, the address a phone would use (`http://192.168.1.20:4310`) and whether a sign-in token is set, and changes nothing. `--apply` writes `[server].bind = "0.0.0.0:<port>"` to `<EVA_HOME>/eva.toml`. `--port` picks the port (default: the port already in `eva.toml`, else `4310`). Eva refuses to listen on the network without a sign-in token; `--generate-token` makes one in `<EVA_HOME>/secrets.env` (mode `0600`) when none is set. `--show-token` prints the token, which is hidden by default. Restart Eva afterwards (`eva service restart`). Then connect the phone with [`eva phone`](#eva-phone).
+
+Example output (`eva serve lan` dry run):
+
+```text
+Dry run: no files were changed.
+Current bind:  127.0.0.1:4310
+Proposed bind: 0.0.0.0:4310
+Phone URL:     http://192.168.1.20:4310
+Sign-in token: configured (secrets.env)
+To apply:      eva serve lan --port 4310 --apply
+```
+
+Example output (`eva serve status` when no server is running):
+
+```text
+Status:  not running
+```
+
+### `eva lanes`
+
+The models Eva uses for chat, in the order she tries them. Eva asks the first model that is switched on; when it does not answer, she moves to the next one. See [Models and lanes](models-and-lanes.md) for what a model entry holds.
+
+`eva lanes` has two kinds of commands.
+
+**Commands that change Eva's settings file** (`<EVA_HOME>/eva.toml`). Eva reads that file when she starts, so restart Eva afterwards (`eva service restart`):
+
+```sh
+eva lanes                          # same as: eva lanes list
+eva lanes list [--check]           # the models in the file, in the file's order
+eva lanes add <NAME> --url <ADDRESS> --model <MODEL> [--key-env <VAR> | --key-from-vault]
+eva lanes add <NAME> --service <SERVICE> --model <MODEL> [--key-env <VAR> | --key-from-vault]
+eva lanes remove <NAME> [--yes]
+eva lanes on <NAME>                # switch a model on in the file
+eva lanes off <NAME>               # switch a model off in the file, without removing it
+eva lanes move <NAME> --first      # move a model to the front of the file
+eva lanes move <NAME> --after <OTHER>
+```
+
+- `list --check`: also ask each switched-on OpenAI-compatible model whether it answers.
+- `add`: checks the address before saving unless you pass `--no-check`; `--save-anyway` saves even when the check fails. Only the name of the variable that holds the key is saved, never the key itself.
+
+**Commands that change the order Eva uses now.** They talk to the Eva running on this computer and take effect from the next chat message: no restart, and the file is not changed. Your choice is kept when Eva restarts. A model that is switched off in the file stays off whatever you choose here.
+
+```sh
+eva lanes order                    # show the order Eva uses now, and which model answers first
+eva lanes order <NAME> <NAME>...   # set the order; models you leave out follow in the file's order
+eva lanes order --reset            # go back to the order in the file
+eva lanes use <NAME>               # this model answers first from now on
+eva lanes skip <NAME>              # leave this model out for now
+eva lanes unskip <NAME>            # bring it back
+```
+
+Eva refuses a change that would leave no model switched on, a name that is not in the file, or a name given twice; nothing is changed then. When Eva is not running, these commands say so in one sentence and exit with code `2`. The web interface (Settings, "Models Eva uses, in order") and the iPhone app change the same order. `wb order` does the same from the Workbench command line.
+
+Example output (`eva lanes use backup`):
+
+```text
+Backup model answers first from now on.
+Models Eva uses, in order:
+  1. Backup model (OpenAI-compatible server, demo-4b): answers first
+     name: backup
+  2. Local model (OpenAI-compatible server, demo-9b)
+     name: local-gpu
+  3. Spare model (OpenAI-compatible server, demo-1b): off in the file
+     name: spare
+This is your order, set on this computer on 2026-12-06 09:12. `eva lanes order --reset` goes back to the order in the settings file.
+```
+
+The `name:` line is the name to type in the commands above.
+
+---
+
+## Agents and chats
+
+### `eva run`
+
+Run a single task using Eva's harness inside a workspace folder. Set `EVA_ENDPOINT_KEY` if the model server requires an API key.
+
+```sh
+eva run [OPTIONS] <TASK>
+```
+
+Key options (shared with `eva chat`):
+
+- `--workspace <WORKSPACE>`: folder to work in (defaults to current folder).
+- `--provider <local|vertex>`: model provider (overrides `settings.toml`).
+- `--project <PROJECT>`, `--location <LOCATION>`, `--thinking <THINKING>`: Vertex AI options.
+- `--server <SERVER>`, `--model <MODEL>`: explicit model server address and model name.
+- `--allow <files|all>`: skip approval prompts for file edits (`files`, needs the Balanced [safety level](safety.md#the-safety-level)) or for everything (`all`, needs Turbo).
+- `--continue` / `--session <SESSION>`: resume the latest session for this workspace or a specific saved/imported session ID.
+- `--show-thinking`: show model thinking text when available.
+- `--max-steps <N>`: maximum model steps in one turn (default `20`).
+- `--no-web`: turn off web tools (`read_page`, `search_web`) for this run.
+- `--kit <KIT>`: offer skills from this starter kit by ID (may be repeated).
+- `--no-kits`: turn off starter-kit skills for this run.
+- `--plugin <ACCOUNT>`: enable a saved plugin account for this run (may be repeated).
+- `--plugins`: enable all saved plugin accounts for this run.
+- `--allow-tool <ACCOUNT:TOOL>`: allow a plugin tool to run without asking for this run (may be repeated).
+
+### `eva chat`
+
+Start an interactive chat loop using Eva's harness. Accepts the same options as `eva run` without a `<TASK>` argument.
+
+```sh
+eva chat [OPTIONS]
+```
+
+### `eva routines`
+
+List, add, inspect, edit, run, stop, enable, disable, or remove scheduled routines on `eva-d`. See [Routines](routines.md) for schedule forms, unattended safety rules, and `[routines]` settings.
+
+```sh
+eva routines
+eva routines list
+eva routines add <SENTENCE> [--yes] [--name <NAME>] [--agent <AGENT>] [--daily <TIME> | --weekdays <TIME> | --every-hours <N> | --manual | --after-run <WHEN>] [--plugin <ACCOUNT>]
+eva routines show <ID_OR_NAME>
+eva routines edit <ID_OR_NAME> [--name <NAME>] [--prompt <TEXT>] [--agent <AGENT>] [--daily <TIME> | --weekdays <TIME> | --every-hours <N> | --manual | --after-run <WHEN>] [--plugin <ACCOUNT> | --no-plugins]
+eva routines run <ID_OR_NAME> [--no-wait | --wait-secs <N>]
+eva routines stop <ID_OR_NAME>
+eva routines runs <ID_OR_NAME> [--limit <N>]
+eva routines enable <ID_OR_NAME>
+eva routines disable <ID_OR_NAME>
+eva routines remove <ID_OR_NAME> [--yes]
+```
+
+- `list` (default): print a table with `Name`, `When`, `Next`, and `Last` columns (`off` when disabled, `-` when manual or after-run, `never` when never run).
+- `add`: draft a routine from a plain-English sentence, confirm (unless `--yes`), and save it. `--daily` and `--weekdays` accept 24-hour or 12-hour times (such as `08:00`, `8:00`, `8`, `7.30`, `6:15 pm`, `6:15pm`, `12 am`, `12 pm`, or `7.30 a.m.`), and `--after-run` accepts `any`, `failed`, or `done`.
+- `show`: print a routine's full configuration, prompt, last run summary, any after-run trigger line, and any refused steps.
+- `edit`: change one or more fields on an existing routine and print the updated details (at least one change option is required; `--plugin` replaces existing plugins and conflicts with `--no-plugins`).
+- `run`: start a routine now and wait `[routines].run_timeout_secs + 5` seconds from `eva.toml` (or `300` seconds if unset) for its result. Pass `--wait-secs <N>` to choose another wait limit, or `--no-wait` to return right away (`--wait-secs` and `--no-wait` cannot be combined).
+- `stop`: stop a routine that is running right now.
+- `runs`: list recent runs of a routine, newest first (default `--limit 20`), including any after-run trigger line and refused steps.
+- `enable`: turn a routine's schedule on.
+- `disable`: turn a routine's schedule off without removing it.
+- `remove`: permanently delete a routine (asks for confirmation unless `--yes`).
+
+Example (`eva routines add`):
+
+```sh
+eva routines add "Every weekday at 7:30, summarize tasks in demo-repo" --yes
+```
+
+```text
+Understood:
+  Name:     Summarize tasks in demo-repo (change with --name)
+  Schedule: Every weekday at 07:30
+  Agent:    eva
+  Prompt:   Summarize tasks in demo-repo
+Created routine 'Summarize tasks in demo-repo' (11111111-2222-3333-4444-555555555555) — Weekdays at 07:30.
+```
+
+Example (`eva routines list`):
+
+```text
+Name                          When               Next                 Last
+Summarize tasks in demo-repo  Weekdays at 07:30  Mon, Dec 7 at 07:30  done
+Explain failed runs           After a run fails  -                    done
+```
+
+For runs triggered by a finished Workbench run, `show` and `runs` print `Started after run <run_id> failed` or `Started after run <run_id> succeeded`. When a run had steps that were refused because nobody was there to approve them, `show`, `run`, and `runs` print them under `Not done because nobody was there to approve:`.
+
+### `eva route`
+
+Show or change who does the work when Eva starts a run (a coding task done by an agent on your server), and which agent Eva picks first. See [Who does the work](who-does-the-work.md).
+
+```sh
+eva route                          # show the route, Eva's first pick, and the agents installed
+eva route default                  # Eva chooses the agent for each run
+eva route agy-only                 # every run uses Antigravity with your Gemini subscription
+eva route --first-pick <AGENT>     # the agent Eva picks first when she chooses (for example claude-cli)
+eva route --first-pick file        # go back to the value in Eva's settings file
+```
+
+Changes take effect for the next run; no restart. `agy-only` is refused when Antigravity (`agy`) is not installed on the server, and `--first-pick` is refused when that agent is not installed; nothing is changed then. When Eva is not running, `eva route` says so in one sentence and exits with code `2`. A command started by Eva itself (for example by one of her workers) may show the route but not change it. `wb route` does the same from the Workbench command line.
+
+Example output:
+
+```text
+Who does the work for new runs: Eva chooses (from the settings file).
+Eva picks the agent for each task from the ones installed on your server.
+Eva's first pick: Claude subscription (claude-cli), your choice.
+Agents:
+  Gemini on Vertex                   omp-gemini  not installed
+  Claude subscription (omp)          omp-claude  not installed
+  Codex (omp)                        omp-codex   not installed
+  Claude subscription                claude-cli  installed
+  Codex                              codex-cli   not installed
+  Pi                                 pi          not installed
+  Antigravity (Gemini subscription)  agy-cli     not installed
+Change it with `eva route default`, `eva route agy-only` or `eva route --first-pick <agent>`.
+```
+
+### `eva project`
+
+Add folders as projects that chats belong to, list them, switch them off or on, or remove them. A chat in a project works in that folder. See [Projects](projects.md).
+
+```sh
+eva project                       # same as: eva project list
+eva project list
+eva project add <FOLDER> [--name <NAME>]
+eva project hide <NAME-OR-ID>     # switch off: kept, folded away
+eva project show <NAME-OR-ID>     # switch on again
+eva project remove <NAME-OR-ID>   # the folder and the chats are kept
+```
+
+`eva project` talks to Eva over its local socket when it can, so on the computer Eva runs on you can add any folder. Over the network (no local socket) the same rule as the web interface applies: only folders inside your home folder. Your home folder itself, the top of a disk, and Eva's data folder are never allowed. A project can be named by its name (any letter case) or its id.
+
+Example output:
+
+```text
+Projects:
+  web-app  (p_81215b, 4 chats)  /home/dev/code/web-app
+Switched off (switch on with: eva project show <name>):
+  API server  (p_672302, 1 chat)  /home/dev/code/api-server
+Folders Eva already knows (add with: eva project add <folder>):
+  /home/dev/code/notes-app  (an agent's folder)
+```
+
+```text
+Removed the project API server. The folder /home/dev/code/api-server was not touched. Its 1 chat is kept, now without a project.
+```
+
+### `eva sessions`
+
+List saved harness sessions (including sessions carried over from `eva import` or `eva history carry`).
+
+```sh
+eva sessions
+eva sessions list
+```
+
+Example output when no sessions exist yet:
+
+```text
+No saved sessions.
+```
+
+### `eva history`
+
+Read earlier sessions kept by other agent tools on this computer (`OMP`, `Pi`, `Claude Code`, `Codex`, `opencode`) strictly read-only. See [Bringing chats along](bringing-chats-along.md).
+
+```sh
+eva history [FOLDER] [--harness <NAME>] [--limit <N>]
+eva history list [FOLDER] [--harness <NAME>] [--limit <N>]
+eva history show <ID> [--folder <FOLDER>]
+eva history resume <ID> [--folder <FOLDER>]
+eva history carry <ID> [--folder <FOLDER>]
+```
+
+Example output when a folder has no earlier sessions:
+
+```text
+No earlier sessions found for /home/user/demo-repo.
+```
+
+### `eva import`
+
+Import earlier conversations from user-downloaded ChatGPT or Claude data exports (`.zip` or `conversations.json`). See [Bringing chats along](bringing-chats-along.md).
+
+```sh
+eva import list <FILE> [--limit <N>] [--search <WORDS>]
+eva import chat <FILE> <ID> [--workspace <FOLDER>]
+eva import all <FILE> [--workspace <FOLDER>]
+```
+
+Example output (`eva import list` and `eva import chat` against a sample export):
+
+```text
+Detected Claude export (1 conversation total).
+11111111-222  2026-01-15T10:15:00Z  2 messages    Planning a local model setup
+```
+
+```text
+Carried over from Claude: "Planning a local model setup" -> carry-83729d7500356c6eb231ae21a308c3bc (3 messages)
+Continue with: eva chat --session carry-83729d7500356c6eb231ae21a308c3bc
+```
+
+---
+
+## Other
+
+### `eva kits`
+
+List, suggest, inspect, and plan project starter kits.
+
+```sh
+eva kits
+eva kits list
+eva kits suggest [FOLDER]
+eva kits show <KIT>
+eva kits plan <KIT> [FOLDER] [--harness <HARNESS>]
+```
+
+Example output (`eva kits`):
+
+```text
+general           For any codebase: run the real checks after every change, debug one step at a time and keep Git history clean.
+web               For browser apps: run the dev server, check the page in a real browser, keep components consistent.
+python-data       For scripts, packages and notebooks: work inside the project's environment, treat source data as read-only and keep results reproducible.
+3d                For 3D scene and asset work: inspect before changing, script small repeatable steps and export with checked scale and axes.
+research-writing  For reports, papers and notes: find and cite real sources, draft in passes and check every claim.
+devops            For infrastructure and delivery code: plan and read before anything changes, keep secrets out of output and never apply unasked.
+gamedev           For game projects: follow the engine's layout, leave serialised assets to the editor and test from the command line.
+blank             Only a short AGENTS.md with the headings every agent reads. No skills and no tools.
+```
+
+### `eva plugins`
+
+List saved plugin accounts, browse the plugin catalogue, inspect MCP tools, manage per-account allowlists, and store account secrets in your operating system's credential vault. See [Plugins](plugins.md).
+
+```sh
+eva plugins
+eva plugins list
+eva plugins catalogue [WORD]
+eva plugins add <SERVICE> <ACCOUNT> [--field KEY=VALUE]
+eva plugins remove <SERVICE> <ACCOUNT>
+eva plugins tools <ACCOUNT>
+eva plugins allow <ACCOUNT> [TOOLS...] [--read-only]
+eva plugins disallow <ACCOUNT> [TOOLS...] [--all]
+```
+
+Example output (`eva plugins catalogue`, first entries):
+
+```text
+github               GitHub                                            Repositories, issues, pull requests and Actions through the MCP server GitHub hosts.
+gitlab               GitLab                                            Projects, merge requests, issues and pipelines on gitlab.com or a GitLab you host.
+linear               Linear                                            Issues, projects and comments in Linear through the MCP server Linear hosts.
+...
+```
+
+### `eva version`
+
+Print the version of `eva`.
+
+```sh
+eva version
+```
+
+Example output:
+
+```text
+eva 0.11.0
+```

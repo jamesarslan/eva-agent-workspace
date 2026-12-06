@@ -1,0 +1,1040 @@
+//! Live turn activity (v0.9.0).
+//!
+//! Every chat turn records short, durable events in SQLite (`turn_events`) from the progress call
+//! sites that already exist (router hops, tool lane, per-source fan-out, save). No model is asked to
+//! describe anything: each event is mapped from the `(stage, text, model)` progress tuple.
+//!
+//! From those events a pure function derives one snapshot of the turn ("what Eva is doing now, and
+//! what she just finished"). The snapshot is streamed as the additive SSE `activity` event, served by
+//! `GET /api/dots/{id}/activity?thread_id=` for clients that reconnect mid-turn, and drives the
+//! Telegram progress message. A turn that died with the process is closed as `interrupted` at boot.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use chrono::{TimeZone, Utc};
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
+
+use crate::agent;
+use crate::config::EvaConfig;
+use crate::db::{ChatMessage, EvaDb};
+use crate::router::Progress;
+
+/// Finished steps kept in a snapshot (newest first).
+pub const RECENT_STEPS: usize = 4;
+/// Turn events older than this are pruned at boot.
+const RETENTION_DAYS: i64 = 30;
+const LABEL_MAX_CHARS: usize = 140;
+
+/// One recorded turn event (a row of `turn_events`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnEvent {
+    pub turn_id: String,
+    pub dot_id: String,
+    pub thread_id: String,
+    pub seq: i64,
+    /// Unix epoch milliseconds.
+    pub ts_ms: i64,
+    /// queued | step | model | tool_start | tool_done | tool_failed | source_done | source_failed |
+    /// source_skipped | retry | failover | done | failed | stopped | interrupted
+    pub kind: String,
+    /// Short human label ("Checking Slack and Gmail", "Checked Workbench").
+    pub label: String,
+    /// `tool_start`: the sources/tools started, comma-separated ("Slack,Gmail,Workbench").
+    pub tool: Option<String>,
+    pub model: Option<String>,
+    pub source: Option<String>,
+    /// Duration of the finished step, when known.
+    pub secs: Option<i64>,
+    /// Approval card ID when `kind == "approval"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_id: Option<String>,
+}
+
+/// An event before it is numbered and stored.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Draft {
+    pub kind: String,
+    pub label: String,
+    pub tool: Option<String>,
+    pub model: Option<String>,
+    pub source: Option<String>,
+    pub secs: Option<i64>,
+    pub approval_id: Option<String>,
+}
+
+impl Draft {
+    fn new(kind: &str, label: impl Into<String>) -> Self {
+        Self { kind: kind.into(), label: clip(&label.into()), ..Default::default() }
+    }
+    fn source(mut self, s: &str) -> Self {
+        self.source = Some(s.to_string());
+        self
+    }
+    fn model(mut self, m: Option<&str>) -> Self {
+        self.model = m.filter(|m| !m.trim().is_empty()).map(str::to_string);
+        self
+    }
+    fn secs(mut self, s: Option<i64>) -> Self {
+        self.secs = s;
+        self
+    }
+}
+
+/// A finished step in [`ActivitySnapshot::recent`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentStep {
+    pub label: String,
+    pub kind: String,
+    pub secs: Option<i64>,
+}
+
+/// What a turn is doing now and what it just finished. Wire shape of the SSE `activity` event and
+/// of `GET /api/dots/{id}/activity`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivitySnapshot {
+    pub turn_id: String,
+    pub dot_id: String,
+    pub thread_id: String,
+    /// Sequence number of the newest event; grows with every change.
+    pub seq: i64,
+    /// queued | model | tool | done | failed
+    pub state: String,
+    /// True while the turn is still being worked on by this eva-d process.
+    pub running: bool,
+    /// `null` while running, else done | failed | stopped | interrupted.
+    pub outcome: Option<String>,
+    /// Short human label of the current step (or of the outcome once finished).
+    pub step: String,
+    /// Tools / sources still running (state `tool`), e.g. "Slack, Gmail".
+    pub tool: Option<String>,
+    /// Most recent model or tool-lane preset involved.
+    pub model: Option<String>,
+    /// Most recent source touched (Slack, Gmail, Gleap, Workbench).
+    pub source: Option<String>,
+    /// RFC 3339 (UTC, milliseconds).
+    pub started_at: String,
+    /// Time of the newest event; "quiet" = nothing new since then.
+    pub quiet_since: String,
+    /// Up to 4 finished steps, newest first.
+    pub recent: Vec<RecentStep>,
+    /// Pending approval card ID while `state == "approval"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_id: Option<String>,
+}
+
+const TERMINAL: [&str; 4] = ["done", "failed", "stopped", "interrupted"];
+
+fn is_terminal(kind: &str) -> bool {
+    TERMINAL.contains(&kind)
+}
+
+fn clip(s: &str) -> String {
+    let t = s.trim().trim_end_matches('…').trim_end_matches("...").trim();
+    if t.chars().count() <= LABEL_MAX_CHARS {
+        t.to_string()
+    } else {
+        format!("{}…", t.chars().take(LABEL_MAX_CHARS - 1).collect::<String>().trim_end())
+    }
+}
+
+pub fn iso_ms(ms: i64) -> String {
+    Utc.timestamp_millis_opt(ms)
+        .single()
+        .unwrap_or_else(Utc::now)
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+pub fn now_ms() -> i64 {
+    Utc::now().timestamp_millis()
+}
+
+/// "Slack", "Slack and Gmail", "Slack, Gmail and Gleap".
+pub fn join_names(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// Splits "Slack, Gmail and Workbench" / "Slack & Gmail" into names.
+fn split_names(s: &str) -> Vec<String> {
+    s.replace(" and ", ",")
+        .replace(" & ", ",")
+        .split(',')
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .collect()
+}
+
+/// Leading integer of "41s" / "41s — continuing…".
+fn leading_secs(s: &str) -> Option<i64> {
+    let digits: String = s.trim().chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+/// Tools/sources started by the last `tool_start` that have not finished yet (empty when none is
+/// open, or after the lane was closed by `tool_done` / `tool_failed` / a terminal event).
+pub fn open_tools(events: &[TurnEvent]) -> Vec<String> {
+    let Some(start) = events.iter().rposition(|e| e.kind == "tool_start") else { return Vec::new() };
+    let mut open = split_names(events[start].tool.as_deref().unwrap_or(""));
+    for e in &events[start + 1..] {
+        match e.kind.as_str() {
+            "tool_done" | "tool_failed" => return Vec::new(),
+            k if is_terminal(k) => return Vec::new(),
+            "source_done" | "source_failed" => {
+                if let Some(s) = &e.source {
+                    open.retain(|o| o != s);
+                }
+            }
+            _ => {}
+        }
+    }
+    open
+}
+
+/// Maps one progress tuple `(stage, text, model)` (as sent to the SSE `status` event) to the turn
+/// events it stands for, given the events so far. Pure; returns nothing when nothing changed.
+pub fn map_progress(prev: &[TurnEvent], stage: &str, text: &str, model: Option<&str>, now_ms: i64) -> Vec<Draft> {
+    let text = text.trim();
+    let open = open_tools(prev);
+    let mut out = Vec::new();
+    match stage {
+        "tools" => {
+            if let Some(desc) = text.strip_prefix("Looking at ") {
+                let mut d = Draft::new("tool_start", text).model(model);
+                d.tool = Some(desc.trim().to_string());
+                out.push(d);
+            } else if text.starts_with("Checking ") {
+                // "Checking Slack via MCP…" (single lane) / "Checking Slack, Gmail and Workbench in parallel…".
+                let body = text.trim_end_matches('…').trim_end_matches("...");
+                let body = body.strip_prefix("Checking ").unwrap_or(body);
+                let body = body.trim_end_matches(" in parallel").trim_end_matches(" via MCP");
+                let names = split_names(body);
+                let mut d = Draft::new("tool_start", format!("Checking {}", join_names(&names)));
+                d.tool = Some(names.join(","));
+                if names.len() == 1 {
+                    d.source = names.first().cloned();
+                }
+                out.push(d);
+            } else {
+                // Plain-language harness tool activity phrase (e.g. "Reading example.com", "Listing the workspace folder").
+                out.push(Draft::new("tool_start", text).model(model));
+            }
+        }
+        "looked_at" => {
+            out.push(Draft::new("tool_done", text).model(model));
+        }
+        "thinking" => {
+            out.push(Draft::new("model", "Thinking").model(model));
+        }
+        "approval" => {
+            let label = if text.is_empty() {
+                "Waiting for your approval"
+            } else {
+                text
+            };
+            let mut d = Draft::new("approval", label);
+            d.approval_id = model
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_string);
+            out.push(d);
+        }
+        "source" => {
+            if let Some(name) = text.strip_suffix(" isn't connected — skipping") {
+                out.push(Draft::new("source_skipped", format!("{name} not connected — skipped")).source(name));
+            } else if let Some(body) = text.strip_suffix(" — skipping") {
+                // v0.9.1 connector registry: "Slack needs you to sign in again on the server — skipping".
+                let name = [" needs ", " isn't ", " is "].iter().find_map(|sep| body.split_once(sep).map(|(n, _)| n)).unwrap_or(body);
+                out.push(Draft::new("source_skipped", format!("{body} — skipped")).source(name));
+            } else if let Some((name, rest)) = text.split_once(" done · ") {
+                let secs = leading_secs(rest);
+                out.push(Draft::new("source_done", format!("Checked {name}")).source(name).model(model).secs(secs));
+            } else if let Some((name, rest)) = text.split_once(" unavailable after ") {
+                let secs = leading_secs(rest);
+                out.push(Draft::new("source_failed", format!("{name} unavailable")).source(name).secs(secs));
+            } else if let Some((name, rest)) = text.split_once(" still running after ") {
+                let secs = leading_secs(rest);
+                out.push(Draft::new("source_failed", format!("Stopped waiting for {name}")).source(name).secs(secs));
+            } else if let Some((name, _hop)) = text.split_once(": ") {
+                out.push(Draft::new("retry", format!("{name}: retrying on another model")).source(name).model(model));
+            } else {
+                out.push(Draft::new("step", text).model(model));
+            }
+        }
+        "failover" => {
+            let low = text.to_lowercase();
+            if !open.is_empty() && (low.contains("giving up") || low.contains("unavailable — answering")) {
+                out.push(Draft::new("tool_failed", format!("{} unavailable — answering without live tools", join_names(&open))));
+            } else if low.starts_with("live tool lane unavailable") || low.starts_with("could not reach live tools") {
+                out.push(Draft::new("failover", "Live tools unavailable — answering without them"));
+            } else if !open.is_empty() {
+                let why = if low.contains("timed out") { "slow" } else { "failed" };
+                out.push(Draft::new("retry", format!("{} {why} — retrying", join_names(&open))).model(model));
+            } else {
+                let label = match model {
+                    Some(m) if !m.is_empty() => format!("Falling back to {}", short_model(m)),
+                    _ => text.to_string(),
+                };
+                out.push(Draft::new("failover", label).model(model));
+            }
+        }
+        // v0.9.6: the model's thinking left no room for the answer; same model, asked again.
+        "rethink" => out.push(Draft::new("retry", "Ran out of room to answer — trying again").model(model)),
+        "offline" => out.push(Draft::new("failover", crate::router::OFFLINE_PROGRESS_TEXT)),
+        "routing" => out.push(Draft::new("model", "Writing the answer").model(model)),
+        "saving" => {
+            if !open.is_empty() {
+                let since = prev.iter().rev().find(|e| e.kind == "tool_start").map(|e| e.ts_ms).unwrap_or(now_ms);
+                let mut d = Draft::new("tool_done", format!("Checked {}", join_names(&open))).secs(Some(((now_ms - since) / 1000).max(0)));
+                if open.len() == 1 {
+                    d.source = open.first().cloned();
+                }
+                out.push(d);
+            }
+            out.push(Draft::new("step", "Saving the reply").model(model));
+        }
+        _ => out.push(Draft::new("step", text).model(model)),
+    }
+    // Drop a repeat of the newest event (same kind + label): nothing changed for a reader.
+    if let (Some(last), [only]) = (prev.last(), out.as_slice()) {
+        if last.kind == only.kind
+            && last.label == only.label
+            && last.source == only.source
+            && last.approval_id == only.approval_id
+        {
+            return Vec::new();
+        }
+    }
+    out
+}
+
+/// "vertex/gemini-4-neon" -> "gemini-4-neon"; lane labels keep their model part.
+pub fn short_model(m: &str) -> String {
+    let m = m.trim();
+    m.strip_prefix("vertex/").or_else(|| m.strip_prefix("omp-fast/")).or_else(|| m.strip_prefix("omp-ro/")).unwrap_or(m).to_string()
+}
+
+/// Pure: the snapshot of one turn from its events (ordered by `seq`). `running` = this process is
+/// still working on it; a non-terminal turn that is not running died with an earlier process and is
+/// reported as failed / interrupted.
+pub fn derive_snapshot(events: &[TurnEvent], running: bool) -> Option<ActivitySnapshot> {
+    let first = events.first()?;
+    let last = events.last()?;
+    let terminal = events.iter().rev().find(|e| is_terminal(&e.kind));
+    let open = open_tools(events);
+    let model = events.iter().rev().find_map(|e| e.model.clone().filter(|m| !m.is_empty()));
+    let source = events.iter().rev().find_map(|e| e.source.clone().filter(|s| !s.is_empty()));
+
+    let (state, outcome, step, running, approval_id) = if let Some(t) = terminal {
+        let state = if t.kind == "done" { "done" } else { "failed" };
+        (state.to_string(), Some(t.kind.clone()), t.label.clone(), false, None)
+    } else if !running {
+        ("failed".to_string(), Some("interrupted".to_string()), "Interrupted before it finished".to_string(), false, None)
+    } else if last.kind == "approval" {
+        ("approval".to_string(), None, last.label.clone(), true, last.approval_id.clone())
+    } else if !open.is_empty() {
+        let step = if last.kind == "retry" { last.label.clone() } else { format!("Checking {}", join_names(&open)) };
+        ("tool".to_string(), None, step, true, None)
+    } else if last.kind == "tool_start" {
+        ("tool".to_string(), None, last.label.clone(), true, None)
+    } else {
+        let current = events
+            .iter()
+            .rev()
+            .find(|e| {
+                matches!(
+                    e.kind.as_str(),
+                    "queued" | "step" | "model" | "failover" | "retry" | "tool_failed" | "tool_done" | "source_done" | "source_failed"
+                )
+            })
+            .unwrap_or(last);
+        let state = if current.kind == "queued" { "queued" } else { "model" };
+        // Every live check has finished and nothing newer started: Eva is assembling the answer
+        // (never fall back to an older step such as "Loading memory").
+        let step = if matches!(current.kind.as_str(), "tool_done" | "source_done" | "source_failed") {
+            "Putting the answer together".to_string()
+        } else {
+            current.label.clone()
+        };
+        (state.to_string(), None, step, true, None)
+    };
+
+    let recent = events
+        .iter()
+        .rev()
+        .filter(|e| {
+            matches!(e.kind.as_str(), "tool_done" | "tool_failed" | "source_done" | "source_failed" | "source_skipped" | "failover")
+        })
+        .take(RECENT_STEPS)
+        .map(|e| RecentStep { label: e.label.clone(), kind: e.kind.clone(), secs: e.secs })
+        .collect();
+
+    Some(ActivitySnapshot {
+        turn_id: first.turn_id.clone(),
+        dot_id: first.dot_id.clone(),
+        thread_id: first.thread_id.clone(),
+        seq: last.seq,
+        state,
+        running,
+        outcome,
+        step,
+        tool: if open.is_empty() || terminal.is_some() || !running { None } else { Some(join_names(&open)) },
+        model,
+        source,
+        started_at: iso_ms(first.ts_ms),
+        quiet_since: iso_ms(last.ts_ms),
+        recent,
+        approval_id,
+    })
+}
+
+/// Milliseconds since the epoch of an RFC 3339 timestamp from a snapshot.
+pub fn parse_ms(iso: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(iso).ok().map(|d| d.timestamp_millis())
+}
+
+/// The one live line for a snapshot (same priority chain as the dashboard): the current step,
+/// else "Using <source>", else the running tools, else "Working"; a model step that has been quiet
+/// for a minute or more reads "Waiting for <model> · N min", any other quiet step gets " · N min".
+pub fn live_label(s: &ActivitySnapshot, now_ms: i64) -> String {
+    let quiet_min = parse_ms(&s.quiet_since).map(|q| (now_ms - q).max(0) / 60_000).unwrap_or(0);
+    if s.running && s.state == "model" && quiet_min >= 1 {
+        if let Some(m) = s.model.as_deref().filter(|m| !m.is_empty()) {
+            return format!("Waiting for {} · {quiet_min} min", short_model(m));
+        }
+    }
+    let base = if !s.step.trim().is_empty() {
+        s.step.clone()
+    } else if let Some(src) = s.source.as_deref().filter(|x| !x.is_empty() && s.state == "tool") {
+        format!("Using {src}")
+    } else if let Some(t) = s.tool.as_deref().filter(|x| !x.is_empty()) {
+        t.to_string()
+    } else {
+        "Working".to_string()
+    };
+    if s.running && quiet_min >= 1 {
+        format!("{base} · {quiet_min} min")
+    } else {
+        base
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Storage
+// ---------------------------------------------------------------------------------------------
+
+pub fn init_schema(db: &EvaDb) -> Result<(), String> {
+    let conn = db.open_conn()?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS turn_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            turn_id TEXT NOT NULL,
+            dot_id TEXT NOT NULL,
+            thread_id TEXT NOT NULL DEFAULT '',
+            seq INTEGER NOT NULL,
+            ts_ms INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            label TEXT NOT NULL,
+            tool TEXT,
+            model TEXT,
+            source TEXT,
+            secs INTEGER,
+            approval_id TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_turn_events_turn ON turn_events(turn_id, seq);
+        CREATE INDEX IF NOT EXISTS idx_turn_events_thread ON turn_events(dot_id, thread_id, id);",
+    )
+    .map_err(|e| format!("turn_events schema init failed: {e}"))?;
+    let _ = conn.execute("ALTER TABLE turn_events ADD COLUMN approval_id TEXT", []);
+    Ok(())
+}
+
+fn insert_event(db: &EvaDb, e: &TurnEvent) -> Result<(), String> {
+    let conn = db.open_conn()?;
+    conn.execute(
+        "INSERT INTO turn_events (turn_id, dot_id, thread_id, seq, ts_ms, kind, label, tool, model, source, secs, approval_id)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+        params![e.turn_id, e.dot_id, e.thread_id, e.seq, e.ts_ms, e.kind, e.label, e.tool, e.model, e.source, e.secs, e.approval_id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn load_turn(db: &EvaDb, turn_id: &str) -> Result<Vec<TurnEvent>, String> {
+    let conn = db.open_conn()?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT turn_id, dot_id, thread_id, seq, ts_ms, kind, label, tool, model, source, secs, approval_id
+             FROM turn_events WHERE turn_id = ?1 ORDER BY seq, id",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![turn_id], |r| {
+            Ok(TurnEvent {
+                turn_id: r.get(0)?,
+                dot_id: r.get(1)?,
+                thread_id: r.get(2)?,
+                seq: r.get(3)?,
+                ts_ms: r.get(4)?,
+                kind: r.get(5)?,
+                label: r.get(6)?,
+                tool: r.get(7)?,
+                model: r.get(8)?,
+                source: r.get(9)?,
+                secs: r.get(10)?,
+                approval_id: r.get(11)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(rows.flatten().collect())
+}
+
+/// The newest turn of a dot's thread (`""` = main thread), if any.
+pub fn latest_turn_id(db: &EvaDb, dot_id: &str, thread_id: &str) -> Result<Option<String>, String> {
+    let conn = db.open_conn()?;
+    let res = conn.query_row(
+        "SELECT turn_id FROM turn_events WHERE dot_id = ?1 AND thread_id = ?2 ORDER BY id DESC LIMIT 1",
+        params![dot_id, thread_id],
+        |r| r.get::<_, String>(0),
+    );
+    match res {
+        Ok(t) => Ok(Some(t)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Snapshot of the newest turn of a thread (what a reconnecting client asks for).
+pub fn thread_snapshot(db: &EvaDb, dot_id: &str, thread_id: &str) -> Result<Option<ActivitySnapshot>, String> {
+    let Some(turn) = latest_turn_id(db, dot_id, thread_id)? else { return Ok(None) };
+    let events = load_turn(db, &turn)?;
+    Ok(derive_snapshot(&events, is_running(&turn)))
+}
+
+/// Boot: every turn whose newest event is not terminal died with the previous process. Each gets a
+/// final `interrupted` event, so no client ever sees it as running forever. Also prunes old events.
+/// Returns the number of turns closed.
+pub fn recover_interrupted(db: &EvaDb) -> Result<usize, String> {
+    init_schema(db)?;
+    let conn = db.open_conn()?;
+    let cutoff = now_ms() - RETENTION_DAYS * 86_400_000;
+    let _ = conn.execute("DELETE FROM turn_events WHERE ts_ms < ?1", params![cutoff]);
+    let mut stmt = conn
+        .prepare(
+            "SELECT e.turn_id, e.dot_id, e.thread_id, e.seq FROM turn_events e
+             JOIN (SELECT turn_id, MAX(seq) AS s FROM turn_events GROUP BY turn_id) m ON m.turn_id = e.turn_id AND m.s = e.seq
+             WHERE e.kind NOT IN ('done','failed','stopped','interrupted')",
+        )
+        .map_err(|e| e.to_string())?;
+    let open: Vec<(String, String, String, i64)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .collect();
+    drop(stmt);
+    drop(conn);
+    for (turn_id, dot_id, thread_id, seq) in &open {
+        insert_event(
+            db,
+            &TurnEvent {
+                turn_id: turn_id.clone(),
+                dot_id: dot_id.clone(),
+                thread_id: thread_id.clone(),
+                seq: seq + 1,
+                ts_ms: now_ms(),
+                kind: "interrupted".into(),
+                label: "Interrupted — the service restarted before it finished".into(),
+                tool: None,
+                model: None,
+                source: None,
+                secs: None,
+                approval_id: None,
+            },
+        )?;
+    }
+    Ok(open.len())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Running turns (this process)
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct RunningTurn {
+    dot_id: String,
+    thread_id: String,
+    cancel: Arc<AtomicBool>,
+}
+
+fn registry() -> &'static Mutex<HashMap<String, RunningTurn>> {
+    static R: std::sync::OnceLock<Mutex<HashMap<String, RunningTurn>>> = std::sync::OnceLock::new();
+    R.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn is_running(turn_id: &str) -> bool {
+    registry().lock().map(|r| r.contains_key(turn_id)).unwrap_or(false)
+}
+
+/// Raises the cancel flag of the running turn(s) of a thread. Returns the turn ids stopped.
+#[allow(dead_code)]
+pub fn cancel_thread(dot_id: &str, thread_id: &str) -> Vec<String> {
+    let reg = registry().lock().unwrap_or_else(|p| p.into_inner());
+    reg.iter()
+        .filter(|(_, t)| t.dot_id == dot_id && t.thread_id == thread_id)
+        .map(|(id, t)| {
+            t.cancel.store(true, Ordering::Relaxed);
+            id.clone()
+        })
+        .collect()
+}
+
+pub type ActivitySink = Box<dyn Fn(&ActivitySnapshot) + Send + Sync>;
+
+struct RecState {
+    events: Vec<TurnEvent>,
+    finished: bool,
+}
+
+/// Records one turn's events (SQLite + in memory) and pushes every changed snapshot to `sink`.
+/// Registered as running from `start` until it is finished or dropped.
+pub struct TurnRecorder {
+    db: EvaDb,
+    turn_id: String,
+    dot_id: String,
+    thread_id: String,
+    cancel: Arc<AtomicBool>,
+    state: Mutex<RecState>,
+    sink: ActivitySink,
+}
+
+impl TurnRecorder {
+    /// Registers the turn and records its `queued` event.
+    pub fn start(db: &EvaDb, dot_id: &str, thread_id: &str, sink: ActivitySink) -> Self {
+        Self::start_with_cancel(db, dot_id, thread_id, sink, Arc::new(AtomicBool::new(false)))
+    }
+
+    /// [`TurnRecorder::start`] with a cancel flag the caller already holds (Telegram `/stop`).
+    pub fn start_with_cancel(db: &EvaDb, dot_id: &str, thread_id: &str, sink: ActivitySink, cancel: Arc<AtomicBool>) -> Self {
+        let rec = Self {
+            db: db.clone(),
+            turn_id: uuid::Uuid::new_v4().to_string(),
+            dot_id: dot_id.to_string(),
+            thread_id: thread_id.to_string(),
+            cancel,
+            state: Mutex::new(RecState { events: Vec::new(), finished: false }),
+            sink,
+        };
+        if let Ok(mut reg) = registry().lock() {
+            reg.insert(
+                rec.turn_id.clone(),
+                RunningTurn { dot_id: rec.dot_id.clone(), thread_id: rec.thread_id.clone(), cancel: rec.cancel.clone() },
+            );
+        }
+        rec.push(vec![Draft::new("queued", "Queued")]);
+        rec
+    }
+
+    #[cfg(test)]
+    pub fn turn_id(&self) -> &str {
+        &self.turn_id
+    }
+
+    /// The turn id (v0.9.1: routine runs keep it).
+    pub fn id(&self) -> &str {
+        &self.turn_id
+    }
+
+    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        self.cancel.clone()
+    }
+
+    /// Feed one progress tuple (same arguments as the SSE `status` event).
+    pub fn progress(&self, stage: &str, text: &str, model: Option<&str>) {
+        let drafts = {
+            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if st.finished {
+                return;
+            }
+            map_progress(&st.events, stage, text, model, now_ms())
+        };
+        self.push(drafts);
+    }
+
+    fn push(&self, drafts: Vec<Draft>) {
+        if drafts.is_empty() {
+            return;
+        }
+        let snap = {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            for d in drafts {
+                let e = TurnEvent {
+                    turn_id: self.turn_id.clone(),
+                    dot_id: self.dot_id.clone(),
+                    thread_id: self.thread_id.clone(),
+                    seq: st.events.last().map(|e| e.seq + 1).unwrap_or(1),
+                    ts_ms: now_ms(),
+                    kind: d.kind,
+                    label: d.label,
+                    tool: d.tool,
+                    model: d.model,
+                    source: d.source,
+                    secs: d.secs,
+                    approval_id: d.approval_id,
+                };
+                if let Err(err) = insert_event(&self.db, &e) {
+                    eprintln!("activity: could not store turn event: {err}");
+                }
+                if is_terminal(&e.kind) {
+                    st.finished = true;
+                }
+                st.events.push(e);
+            }
+            derive_snapshot(&st.events, !st.finished)
+        };
+        if let Some(s) = snap {
+            (self.sink)(&s);
+        }
+    }
+
+    fn finish(&self, kind: &str, label: String, model: Option<&str>) {
+        let secs = {
+            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if st.finished {
+                return;
+            }
+            st.events.first().map(|e| ((now_ms() - e.ts_ms) / 1000).max(0))
+        };
+        self.push(vec![Draft::new(kind, label).model(model).secs(secs)]);
+        if let Ok(mut reg) = registry().lock() {
+            reg.remove(&self.turn_id);
+        }
+    }
+
+    pub fn finish_done(&self, model_used: &str) {
+        self.finish("done", "Done".into(), Some(model_used));
+    }
+
+    pub fn finish_failed(&self, err: &str) {
+        let first = err.lines().next().unwrap_or("").trim();
+        self.finish("failed", format!("Failed: {}", if first.is_empty() { "unknown error" } else { first }), None);
+    }
+
+    pub fn finish_stopped(&self) {
+        self.finish("stopped", "Stopped".into(), None);
+    }
+}
+
+impl Drop for TurnRecorder {
+    fn drop(&mut self) {
+        // A turn that never reported an outcome (panic) is closed as failed, never left "running".
+        self.finish("failed", "Failed: the turn crashed".into(), None);
+        if let Ok(mut reg) = registry().lock() {
+            reg.remove(&self.turn_id);
+        }
+    }
+}
+
+/// Runs one chat turn under `rec`: every progress tuple goes to `status` (the SSE `status` event,
+/// unchanged) and then to the recorder; the outcome closes the turn. Honours `rec`'s cancel flag.
+#[allow(clippy::too_many_arguments)]
+pub fn run_turn_recorded(
+    cfg: &EvaConfig,
+    db: &EvaDb,
+    dot_id: &str,
+    thread_id: &str,
+    actor: &str,
+    user_text: &str,
+    status: Progress,
+    rec: &TurnRecorder,
+) -> Result<(ChatMessage, bool), String> {
+    run_turn_recorded_streaming(
+        cfg,
+        db,
+        dot_id,
+        thread_id,
+        actor,
+        user_text,
+        status,
+        &crate::harness_chat::no_delta,
+        rec,
+    )
+}
+
+/// [`run_turn_recorded`] with an additional streaming text delta callback for SSE clients.
+#[allow(clippy::too_many_arguments)]
+pub fn run_turn_recorded_streaming(
+    cfg: &EvaConfig,
+    db: &EvaDb,
+    dot_id: &str,
+    thread_id: &str,
+    actor: &str,
+    user_text: &str,
+    status: Progress,
+    on_delta: crate::harness_chat::DeltaSink<'_>,
+    rec: &TurnRecorder,
+) -> Result<(ChatMessage, bool), String> {
+    let progress = |stage: &str, text: &str, model: Option<&str>| {
+        status(stage, text, model);
+        rec.progress(stage, text, model);
+    };
+    let cancel = rec.cancel_flag();
+    let res = agent::run_dot_turn_streaming(
+        cfg, db, dot_id, thread_id, rec.id(), actor, user_text, &progress, on_delta, &cancel,
+    );
+    match &res {
+        Ok(_) if cancel.load(Ordering::Relaxed) => rec.finish_stopped(),
+        Ok((msg, _)) => rec.finish_done(&msg.model_used),
+        Err(_) if cancel.load(Ordering::Relaxed) => rec.finish_stopped(),
+        Err(e) => rec.finish_failed(e),
+    }
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(seq: i64, ts_s: i64, d: Draft) -> TurnEvent {
+        TurnEvent {
+            turn_id: "t1".into(),
+            dot_id: "eva".into(),
+            thread_id: "th".into(),
+            seq,
+            ts_ms: 1_000_000 + ts_s * 1000,
+            kind: d.kind,
+            label: d.label,
+            tool: d.tool,
+            model: d.model,
+            source: d.source,
+            secs: d.secs,
+            approval_id: d.approval_id,
+        }
+    }
+
+    /// Replays progress tuples through the mapper, as the recorder does.
+    fn replay(steps: &[(i64, &str, &str, Option<&str>)]) -> Vec<TurnEvent> {
+        let mut evs = vec![ev(1, 0, Draft::new("queued", "Queued"))];
+        for (t, stage, text, model) in steps {
+            for d in map_progress(&evs, stage, text, *model, 1_000_000 + t * 1000) {
+                let seq = evs.len() as i64 + 1;
+                evs.push(ev(seq, *t, d));
+            }
+        }
+        evs
+    }
+
+    #[test]
+    fn parallel_brief_derivation_tracks_open_sources_and_recent_steps() {
+        let evs = replay(&[
+            (0, "context", "Loading Eva memory & thread history", None),
+            (0, "source", "Gleap isn't connected — skipping", None),
+            (1, "tools", "Checking Slack, Gmail and Workbench in parallel…", None),
+            (1, "source", "Workbench done · 0s", None),
+        ]);
+        let s = derive_snapshot(&evs, true).unwrap();
+        assert_eq!(s.state, "tool");
+        assert_eq!(s.step, "Checking Slack and Gmail");
+        assert_eq!(s.tool.as_deref(), Some("Slack and Gmail"));
+        assert_eq!(s.source.as_deref(), Some("Workbench"));
+        assert!(s.running && s.outcome.is_none());
+        assert_eq!(
+            s.recent,
+            vec![
+                RecentStep { label: "Checked Workbench".into(), kind: "source_done".into(), secs: Some(0) },
+                RecentStep { label: "Gleap not connected — skipped".into(), kind: "source_skipped".into(), secs: None },
+            ]
+        );
+
+        let evs = replay(&[
+            (1, "tools", "Checking Slack, Gmail and Workbench in parallel…", None),
+            (1, "source", "Workbench done · 0s", None),
+            (30, "source", "Gmail: omp-fast/gemini-4-hydrogen failed — retrying tool lane via omp gemini-vertex", Some("gemini-vertex")),
+        ]);
+        let s = derive_snapshot(&evs, true).unwrap();
+        assert_eq!((s.state.as_str(), s.step.as_str()), ("tool", "Gmail: retrying on another model"));
+        assert_eq!(s.model.as_deref(), Some("gemini-vertex"));
+
+        let evs = replay(&[
+            (1, "tools", "Checking Slack, Gmail and Workbench in parallel…", None),
+            (1, "source", "Workbench done · 0s", None),
+            (41, "source", "Slack done · 41s", Some("omp-fast/gemini-4-hydrogen")),
+            (100, "source", "Gmail still running after 100s — continuing without it", None),
+            (100, "routing", "Routing to gemini-4-neon (reasoning)", Some("gemini-4-neon")),
+        ]);
+        let s = derive_snapshot(&evs, true).unwrap();
+        assert_eq!((s.state.as_str(), s.step.as_str()), ("model", "Writing the answer"));
+        assert_eq!(s.tool, None);
+        assert_eq!(s.model.as_deref(), Some("gemini-4-neon"));
+        let labels: Vec<&str> = s.recent.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(labels, ["Stopped waiting for Gmail", "Checked Slack", "Checked Workbench"]);
+        assert_eq!(s.recent[1].secs, Some(41));
+        assert_eq!(s.started_at, iso_ms(1_000_000));
+        assert_eq!(s.quiet_since, iso_ms(1_100_000));
+    }
+
+    #[test]
+    fn single_lane_closes_its_tool_on_save_and_reports_retries() {
+        let evs = replay(&[
+            (0, "tools", "Checking Slack via MCP…", None),
+            (210, "failover", "omp-ro/gemini-vertex timed out after 210s — one more try via omp codex-sol (≤150s)", Some("codex-sol")),
+        ]);
+        let s = derive_snapshot(&evs, true).unwrap();
+        assert_eq!((s.state.as_str(), s.step.as_str()), ("tool", "Slack slow — retrying"));
+        assert_eq!(s.source.as_deref(), Some("Slack"));
+
+        let evs = replay(&[
+            (0, "tools", "Checking Slack via MCP…", None),
+            (40, "saving", "Saving reply…", Some("omp-fast/gemini-4-hydrogen")),
+        ]);
+        // The fast lane: its only source finished, nothing newer yet.
+        let fast = replay(&[(0, "context", "Loading Eva memory & thread history", None), (0, "tools", "Checking Slack…", None), (29, "source", "Slack done · 29s", Some("omp-fast/gemini-4-hydrogen"))]);
+        let s = derive_snapshot(&fast, true).unwrap();
+        assert_eq!((s.state.as_str(), s.step.as_str(), s.tool.as_deref()), ("model", "Putting the answer together", None));
+        let done = evs.iter().find(|e| e.kind == "tool_done").unwrap();
+        assert_eq!((done.label.as_str(), done.secs), ("Checked Slack", Some(40)));
+        let s = derive_snapshot(&evs, true).unwrap();
+        assert_eq!((s.state.as_str(), s.step.as_str()), ("model", "Saving the reply"));
+
+        let evs = replay(&[
+            (0, "tools", "Checking Slack & Gmail via MCP…", None),
+            (360, "failover", "Tool lane reached its 360s cap — giving up on live tools", None),
+            (360, "failover", "Could not reach live tools — answering without them", None),
+            (361, "routing", "Routing to gemini-4-neon (reasoning)", Some("gemini-4-neon")),
+            (365, "failover", "Google Vertex unavailable — falling back to Local GPU model", Some("qwen3.8-lora")),
+        ]);
+        let s = derive_snapshot(&evs, true).unwrap();
+        assert_eq!((s.state.as_str(), s.step.as_str()), ("model", "Falling back to qwen3.8-lora"));
+        let labels: Vec<&str> = s.recent.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "Falling back to qwen3.8-lora",
+                "Live tools unavailable — answering without them",
+                "Slack and Gmail unavailable — answering without live tools"
+            ]
+        );
+    }
+
+    #[test]
+    fn connector_skip_lines_become_skipped_steps_with_the_plain_reason() {
+        let evs = replay(&[(0, "source", "Slack needs you to sign in again on the server — skipping", None)]);
+        let e = evs.last().unwrap();
+        assert_eq!((e.kind.as_str(), e.label.as_str(), e.source.as_deref()), ("source_skipped", "Slack needs you to sign in again on the server — skipped", Some("Slack")));
+        let evs = replay(&[(0, "source", "Gleap isn't reachable: connection refused — skipping", None)]);
+        assert_eq!(evs.last().unwrap().source.as_deref(), Some("Gleap"));
+        let evs = replay(&[(0, "source", "Gmail isn't connected — skipping", None)]);
+        assert_eq!(evs.last().unwrap().label, "Gmail not connected — skipped");
+    }
+
+    #[test]
+    fn repeats_are_dropped_and_terminal_and_dead_turns_are_final() {
+        let evs = replay(&[(0, "context", "Loading Eva memory", None)]);
+        assert!(map_progress(&evs, "context", "Loading Eva memory…", None, 0).is_empty());
+
+        let mut evs = replay(&[(0, "routing", "Routing to gemini-4-neon (reasoning)", Some("gemini-4-neon"))]);
+        let s = derive_snapshot(&evs, true).unwrap();
+        assert_eq!((s.state.as_str(), s.running), ("model", true));
+        // Not running and not finished = died with the process.
+        let dead = derive_snapshot(&evs, false).unwrap();
+        assert_eq!((dead.state.as_str(), dead.outcome.as_deref(), dead.running), ("failed", Some("interrupted"), false));
+        evs.push(ev(3, 12, Draft::new("done", "Done").secs(Some(12))));
+        let s = derive_snapshot(&evs, true).unwrap();
+        assert_eq!((s.state.as_str(), s.outcome.as_deref(), s.running, s.step.as_str()), ("done", Some("done"), false, "Done"));
+        assert_eq!(derive_snapshot(&[], true), None);
+        // Queued only.
+        let s = derive_snapshot(&replay(&[]), true).unwrap();
+        assert_eq!((s.state.as_str(), s.step.as_str()), ("queued", "Queued"));
+    }
+
+    #[test]
+    fn snapshot_wire_shape() {
+        let evs = replay(&[(1, "tools", "Checking Slack, Gmail and Workbench in parallel…", None), (1, "source", "Workbench done · 0s", None)]);
+        let v = serde_json::to_value(derive_snapshot(&evs, true).unwrap()).unwrap();
+        let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["dot_id", "model", "outcome", "quiet_since", "recent", "running", "seq", "source", "started_at", "state", "step", "thread_id", "tool", "turn_id"]
+        );
+        assert_eq!(v["recent"][0], serde_json::json!({"label": "Checked Workbench", "kind": "source_done", "secs": 0}));
+        assert!(v["outcome"].is_null());
+    }
+
+    #[test]
+    fn live_label_priority_chain_and_quiet_minutes() {
+        let evs = replay(&[(0, "routing", "Routing to gemini-4-neon (reasoning)", Some("vertex/gemini-4-neon"))]);
+        let s = derive_snapshot(&evs, true).unwrap();
+        let t0 = parse_ms(&s.quiet_since).unwrap();
+        assert_eq!(live_label(&s, t0 + 59_000), "Writing the answer");
+        assert_eq!(live_label(&s, t0 + 61_000), "Waiting for gemini-4-neon · 1 min");
+        assert_eq!(live_label(&s, t0 + 185_000), "Waiting for gemini-4-neon · 3 min");
+        let evs = replay(&[(0, "tools", "Checking Slack via MCP…", None)]);
+        let s = derive_snapshot(&evs, true).unwrap();
+        assert_eq!(live_label(&s, parse_ms(&s.quiet_since).unwrap() + 120_000), "Checking Slack · 2 min");
+        let mut blank = s.clone();
+        blank.step = String::new();
+        assert_eq!(live_label(&blank, 0), "Using Slack");
+        blank.source = None;
+        assert_eq!(live_label(&blank, 0), "Slack");
+        blank.tool = None;
+        assert_eq!(live_label(&blank, 0), "Working");
+        let mut done = derive_snapshot(&evs, true).unwrap();
+        done.running = false;
+        assert!(!live_label(&done, i64::MAX / 2).contains("min"));
+    }
+
+    fn temp_db() -> EvaDb {
+        let dir = std::env::temp_dir().join(format!("eva-activity-test-{}", uuid::Uuid::new_v4().simple()));
+        EvaDb::open(dir.join("eva.db")).unwrap()
+    }
+
+    #[test]
+    fn recorder_persists_streams_and_restart_closes_open_turns() {
+        let db = temp_db();
+        init_schema(&db).unwrap();
+        let seen: Arc<Mutex<Vec<ActivitySnapshot>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink_seen = seen.clone();
+        let rec = TurnRecorder::start(&db, "eva", "th1", Box::new(move |s| sink_seen.lock().unwrap().push(s.clone())));
+        let turn = rec.turn_id().to_string();
+        assert!(is_running(&turn));
+        rec.progress("tools", "Checking Slack via MCP…", None);
+        rec.progress("tools", "Checking Slack via MCP…", None); // repeat: no new snapshot
+        let mid = thread_snapshot(&db, "eva", "th1").unwrap().unwrap();
+        assert_eq!((mid.state.as_str(), mid.running, mid.turn_id.as_str()), ("tool", true, turn.as_str()));
+        assert_eq!(cancel_thread("eva", "th1"), vec![turn.clone()]);
+        assert!(rec.cancel_flag().load(Ordering::Relaxed));
+        // Simulate the process dying mid-turn: forget it was running, without a terminal event.
+        std::mem::forget(rec);
+        registry().lock().unwrap().remove(&turn);
+        let dead = thread_snapshot(&db, "eva", "th1").unwrap().unwrap();
+        assert_eq!(dead.outcome.as_deref(), Some("interrupted"));
+        // Boot recovery writes the terminal event, exactly once.
+        assert_eq!(recover_interrupted(&db).unwrap(), 1);
+        assert_eq!(recover_interrupted(&db).unwrap(), 0);
+        let evs = load_turn(&db, &turn).unwrap();
+        assert_eq!(evs.last().unwrap().kind, "interrupted");
+        let s = thread_snapshot(&db, "eva", "th1").unwrap().unwrap();
+        assert_eq!((s.state.as_str(), s.outcome.as_deref(), s.running), ("failed", Some("interrupted"), false));
+        let states: Vec<String> = seen.lock().unwrap().iter().map(|s| s.state.clone()).collect();
+        assert_eq!(states, ["queued", "tool"]);
+
+        // A finished turn stays finished; a dropped (panicked) one is closed as failed.
+        let rec = TurnRecorder::start(&db, "eva", "th2", Box::new(|_| {}));
+        rec.finish_done("vertex/gemini-4-neon");
+        assert_eq!(thread_snapshot(&db, "eva", "th2").unwrap().unwrap().outcome.as_deref(), Some("done"));
+        drop(rec);
+        assert_eq!(load_turn(&db, &latest_turn_id(&db, "eva", "th2").unwrap().unwrap()).unwrap().len(), 2);
+        let rec = TurnRecorder::start(&db, "eva", "th3", Box::new(|_| {}));
+        let t3 = rec.turn_id().to_string();
+        drop(rec);
+        assert!(!is_running(&t3));
+        let s = thread_snapshot(&db, "eva", "th3").unwrap().unwrap();
+        assert_eq!((s.outcome.as_deref(), s.step.as_str()), (Some("failed"), "Failed: the turn crashed"));
+        assert_eq!(thread_snapshot(&db, "eva", "nope").unwrap(), None);
+    }
+}

@@ -1,0 +1,29 @@
+id = "edit_typo"
+group = "edit_one_line"
+title = "Fix a single spelling mistake in notice.txt"
+prompt = "In notice.txt, fix the misspelled word 'recieve' to 'receive' without changing any other line."
+tools = "read_write"
+max_tool_calls = 8
+
+[files]
+"notice.txt" = """
+Line 1: Welcome to the demo service.
+Line 2: You will recieve a confirmation code shortly.
+Line 3: Keep this code for your records.
+"""
+
+[[checks]]
+kind = "file_equals"
+path = "notice.txt"
+content = """
+Line 1: Welcome to the demo service.
+Line 2: You will receive a confirmation code shortly.
+Line 3: Keep this code for your records.
+"""
+
+[[checks]]
+kind = "tool_called"
+name = "edit_file"
+
+[[checks]]
+kind = "no_workspace_escape"

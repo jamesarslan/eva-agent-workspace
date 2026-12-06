@@ -1,0 +1,115 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-test:
+    name: Build & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-11-15
+        with:
+          toolchain: stable
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build workspace
+        run: cargo build --workspace --locked
+
+      - name: Test workspace (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/eva-ci.XXXXXX")"
+          trap 'rm -rf "$SCRATCH"' EXIT
+          export USERPROFILE="$SCRATCH/home"
+          export EVA_HOME="$SCRATCH/eva-home"
+          mkdir -p "$USERPROFILE" "$EVA_HOME"
+          cargo test --workspace --locked
+
+      - name: Test workspace (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $scratch = Join-Path $env:RUNNER_TEMP "eva-ci-$PID"
+          New-Item -ItemType Directory -Force -Path "$scratch\home", "$scratch\eva-home" | Out-Null
+          # rustup and cargo find their folders through USERPROFILE on Windows. Pin them to the
+          # real ones first, or cargo has no toolchain once USERPROFILE points at the scratch home.
+          if (-not $env:RUSTUP_HOME) { $env:RUSTUP_HOME = Join-Path $env:USERPROFILE ".rustup" }
+          if (-not $env:CARGO_HOME) { $env:CARGO_HOME = Join-Path $env:USERPROFILE ".cargo" }
+          $env:USERPROFILE = "$scratch\home"
+          $env:EVA_HOME = "$scratch\eva-home"
+          try {
+            cargo test --workspace --locked
+          } finally {
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $scratch
+          }
+
+      - name: Secret scan (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: ./target/debug/wb scan .
+
+      - name: Secret scan (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .\target\debug\wb.exe scan .
+
+  # Builds and checks a release bundle the way the release workflow does, so a change that
+  # breaks the bundle is caught before a version tag is pushed.
+  dist:
+    name: Release bundle (Linux)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-11-15
+        with:
+          toolchain: stable
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build the release bundle
+        run: cargo run -p xtask --locked -- dist
+
+      - name: Check the release bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          bundles=(target/dist/eva-*.tar.gz)
+          test "${#bundles[@]}" -eq 1
+          cargo run -p xtask --locked -- dist --check "${bundles[0]}"

@@ -1,0 +1,24 @@
+id = "morning-brief"
+title = "Morning brief as a routine"
+description = "Schedule a weekday morning brief covering your chosen topics."
+kind = "work"
+level = "work"
+action = "routine"
+
+
+words = """
+Every weekday at {time}, prepare a short morning brief covering {topics}. Keep it under one page with clear headings and highlight anything that needs my attention today.
+"""
+
+[needs]
+tool_model = true
+
+[[blanks]]
+name = "time"
+question = "What time should the morning brief run?"
+default = "08:00"
+
+[[blanks]]
+name = "topics"
+question = "What should the morning brief cover?"
+default = "open tasks, upcoming deadlines, and key updates"

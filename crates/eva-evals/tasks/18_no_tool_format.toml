@@ -1,0 +1,23 @@
+id = "no_tool_format"
+group = "no_tool"
+title = "Sort three words alphabetically without calling any tool"
+prompt = "Sort these three words alphabetically, separated by commas: pear, apple, mango. Do not use any tools."
+tools = "read_only"
+max_tool_calls = 4
+
+[files]
+"unrelated.txt" = """
+Nothing here is needed for sorting words.
+"""
+
+[[checks]]
+kind = "answer_contains_any"
+texts = ["apple, mango, pear", "apple,mango,pear"]
+case_insensitive = true
+
+[[checks]]
+kind = "max_tool_calls"
+limit = 0
+
+[[checks]]
+kind = "no_workspace_escape"

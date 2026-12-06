@@ -1,0 +1,18 @@
+[package]
+name = "eva-doctor"
+version = "0.11.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme.workspace = true
+description = "Environment checks. Each check is independent and returns a row: id, title, status, detail, fix."
+publish = false
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+
+[lints]
+workspace = true
