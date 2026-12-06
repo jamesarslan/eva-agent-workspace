@@ -15,8 +15,8 @@
 
 <p align="center">
   <a href="https://github.com/jamesarslan/eva-agent-workspace/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/jamesarslan/eva-agent-workspace/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/jamesarslan/eva-agent-workspace?sort=semver"></a>
-  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/github/license/jamesarslan/eva-agent-workspace"></a>
+  <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/jamesarslan/eva-agent-workspace?sort=semver&amp;label=release&amp;color=38bdf8"></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-38bdf8"></a>
 </p>
 
 <p align="center">
