@@ -1117,7 +1117,7 @@ async fn api_launch_wb(
 
     match res {
         Ok(msg) => {
-            route::record_launch(&st.db, "api", &actor, &body.repo, &prof, &body.workflow, policy, &body.task, &msg);
+            route::record_launch(&st.db, "api", &actor, &body.repo, &prof, &body.workflow, policy, &body.task, &msg, None);
             st.db.append_audit(&actor, "launch_wb_run", &format!("dot={} repo={} profile={prof} policy={policy}", dot.id, body.repo));
             Json(json!({ "ok": true, "output": msg })).into_response()
         }

@@ -640,12 +640,23 @@ pub fn start_adc_monitor(cfg: &Arc<EvaConfig>, db: &EvaDb, opts: StartOpts) -> S
 pub fn start_workbench_watch(cfg: &Arc<EvaConfig>, db: &EvaDb, opts: StartOpts) -> Started {
     let (c, d) = (Arc::clone(cfg), db.clone());
     let work: Work = Box::new(move |ctx: &RunCtx| match crate::wb_plugin::poll_workbench_into_inbox(&c.workbench, &d) {
-        Ok(notes) if notes.is_empty() => WorkOutcome { outcome: "unchanged".into(), summary: Some("No new Workbench events".into()), ..Default::default() },
-        Ok(notes) => {
+        Ok(p) if p.cards.is_empty() && p.finished.is_empty() => {
+            WorkOutcome { outcome: "unchanged".into(), summary: Some("No new Workbench events".into()), ..Default::default() }
+        }
+        Ok(p) => {
+            // The chat messages of finished jobs are already posted; Telegram gets the same text.
             if ctx.begin_delivery() {
-                crate::telegram::push_sentinel_notes(&c, &d, &notes);
+                crate::telegram::push_sentinel_notes(&c, &d, &p.notes());
             }
-            WorkOutcome::ok(format!("{} new Workbench card{}", notes.len(), if notes.len() == 1 { "" } else { "s" }))
+            let plural = |n: usize| if n == 1 { "" } else { "s" };
+            let mut parts = Vec::new();
+            if !p.cards.is_empty() {
+                parts.push(format!("{} new Workbench card{}", p.cards.len(), plural(p.cards.len())));
+            }
+            if !p.finished.is_empty() {
+                parts.push(format!("{} finished job{} announced", p.finished.len(), plural(p.finished.len())));
+            }
+            WorkOutcome::ok(parts.join(", "))
         }
         Err(e) => WorkOutcome::failed(format!("`wb watch-events` failed: {}", e.chars().take(200).collect::<String>())),
     });

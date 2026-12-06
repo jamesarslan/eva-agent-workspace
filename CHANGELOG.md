@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- **Eva tells you when a run she started has finished.** When a Workbench run that Eva launched (from a chat, the message bot, a recording or the API) completes or merges, she posts one plain message in the chat it was asked from (notice kind `task_finished`) and sends the same text on the message bot: what the job was, in which folder, how long it took, whether its checks passed ("finished, not checked" when no check ran), where to look, and the run id. It is sent once per run, also across restarts; runs you start yourself with `wb`, failed runs (which already raise a card), and launches recorded before this version stay silent. Launch records now keep the chat a run was asked from. See [docs/who-does-the-work.md](docs/who-does-the-work.md#when-a-run-finishes).
 - `eva endpoints` now includes port `10540` in its default local-server sweep, so a local `llama-server` started with the recommended local model command is detected without passing the URL by hand.
 
 ### Changed

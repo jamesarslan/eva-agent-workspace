@@ -1569,6 +1569,9 @@ struct StartWorkbenchRunTool {
     cfg: EvaConfig,
     db: EvaDb,
     actor: String,
+    /// The chat this turn belongs to; recorded with the launch for the "job finished" notice.
+    dot_id: String,
+    thread_id: String,
     cap: CapabilityLevel,
     user_text: String,
     needs_approval: bool,
@@ -1704,6 +1707,7 @@ impl Tool for StartWorkbenchRunTool {
                 &params,
                 &self.user_text,
                 &self.bin_env,
+                Some((&self.dot_id, &self.thread_id)),
                 || {},
             );
             if let Some(notice) = out.notice {
@@ -1791,6 +1795,7 @@ impl Tool for StartWorkbenchRunTool {
             &params,
             &self.user_text,
             &self.bin_env,
+            Some((&self.dot_id, &self.thread_id)),
             || {},
         );
         if let Some(notice) = out.notice {
@@ -2214,6 +2219,7 @@ fn build_eva_tools(
     cfg: &EvaConfig,
     db: &EvaDb,
     dot_id: &str,
+    thread_id: &str,
     actor: &str,
     cap: CapabilityLevel,
     user_text: &str,
@@ -2231,6 +2237,8 @@ fn build_eva_tools(
             cfg: cfg.clone(),
             db: db.clone(),
             actor: actor.to_string(),
+            dot_id: dot_id.to_string(),
+            thread_id: thread_id.to_string(),
             cap,
             user_text: user_text.to_string(),
             needs_approval: policy.start_workbench_run_needs_approval,
@@ -2775,6 +2783,7 @@ pub(crate) fn run_harness_turn_with_env(
         cfg,
         db,
         dot_id,
+        thread_id,
         actor,
         cap,
         user_text,
@@ -3480,6 +3489,7 @@ pub(crate) fn run_routine_harness_turn_with_env(
         cfg,
         db,
         dot_id,
+        thread_id,
         "routine",
         cap,
         prompt,

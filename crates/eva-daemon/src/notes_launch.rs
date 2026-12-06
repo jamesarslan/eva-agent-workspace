@@ -781,7 +781,7 @@ pub async fn api_launch(State(ns): State<NotesState>, headers: HeaderMap, Path(r
         Ok(out) => {
             let pid = out.split("pid=").nth(1).and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next()).and_then(|s| s.parse::<u64>().ok());
             let wf_or_template = target["workflow"].as_str().or(target["template"].as_str()).unwrap_or("");
-            crate::route::record_launch(&db, "recording", &actor, &repo, &profile, wf_or_template, policy, &task, &out);
+            crate::route::record_launch(&db, "recording", &actor, &repo, &profile, wf_or_template, policy, &task, &out, None);
             let result = json!({ "repo": repo, "profile": profile, "policy": policy, "output": out.chars().take(2000).collect::<String>(), "pid": pid, "task_chars": task.chars().count() });
             finish_launch(&db, &launch.id, "done", None, None, &result, None);
             db.append_audit(
