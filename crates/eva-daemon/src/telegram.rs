@@ -46,8 +46,82 @@ const INBOX_MAX: usize = 8;
 
 static API_BASE: OnceLock<String> = OnceLock::new();
 
-fn api_base() -> String {
+pub(crate) fn api_base() -> String {
     API_BASE.get().cloned().unwrap_or_else(default_telegram_api_base)
+}
+
+/// How long one file upload may take (a 45 MB file on a slow uplink).
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// One file for [`Tg::upload_file`]: the Bot API method (`sendPhoto` or `sendDocument`), its file
+/// field (`photo` or `document`), the file name Telegram shows, and the bytes.
+pub struct Upload<'a> {
+    pub method: &'a str,
+    pub field: &'a str,
+    pub file_name: &'a str,
+    pub content_type: &'a str,
+    pub bytes: &'a [u8],
+}
+
+/// A file name safe inside a `Content-Disposition` header: ASCII letters, digits, `.`, `-` and
+/// `_` kept, anything else becomes `_`; at most 100 characters; never empty or only dots.
+pub fn safe_upload_name(name: &str) -> String {
+    let mut out: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+        .collect();
+    if out.chars().count() > 100 {
+        // Keep the extension when the name is cut.
+        let ext = out.rsplit_once('.').map(|(_, e)| e.to_string()).filter(|e| !e.is_empty() && e.len() <= 10);
+        let keep = 100 - ext.as_ref().map_or(0, |e| e.len() + 1);
+        let mut cut: String = out.chars().take(keep).collect();
+        if let Some(e) = ext {
+            cut.push('.');
+            cut.push_str(&e);
+        }
+        out = cut;
+    }
+    if out.trim_matches('.').is_empty() {
+        "file".to_string()
+    } else {
+        out
+    }
+}
+
+/// The `multipart/form-data` body of one upload: `chat_id`, an optional `caption`, then the file.
+pub fn multipart_body(boundary: &str, chat_id: i64, caption: Option<&str>, up: &Upload<'_>) -> Vec<u8> {
+    let mut body: Vec<u8> = Vec::with_capacity(up.bytes.len() + 512);
+    let mut text_part = |name: &str, value: &str| {
+        body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes());
+    };
+    text_part("chat_id", &chat_id.to_string());
+    if let Some(c) = caption.filter(|c| !c.is_empty()) {
+        text_part("caption", c);
+    }
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\nContent-Type: {}\r\n\r\n",
+            up.field,
+            safe_upload_name(up.file_name),
+            up.content_type
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(up.bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
+
+/// A random boundary that occurs nowhere in `data` (or in the caption).
+fn fresh_boundary(data: &[u8], caption: Option<&str>) -> String {
+    loop {
+        let b = format!("eva-upload-{}", uuid::Uuid::new_v4().simple());
+        let in_data = data.windows(b.len()).any(|w| w == b.as_bytes());
+        let in_caption = caption.is_some_and(|c| c.contains(&b));
+        if !in_data && !in_caption {
+            return b;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -115,6 +189,36 @@ impl Tg {
 
     pub fn call(&self, method: &str, body: &Value) -> Result<Value, String> {
         self.call_with_timeout(method, body, Duration::from_secs(15))
+    }
+
+    /// Uploads one file to `chat_id` as `multipart/form-data` (the body is built by hand: ureq 2
+    /// has no multipart helper). An error is one plain line: Telegram's own `description`, the
+    /// HTTP status, or the kind of network failure. It never holds the token or the request URL.
+    pub fn upload_file(&self, chat_id: i64, caption: Option<&str>, up: &Upload<'_>) -> Result<Value, String> {
+        let boundary = fresh_boundary(up.bytes, caption);
+        let body = multipart_body(&boundary, chat_id, caption, up);
+        let url = format!("{}/bot{}/{}", self.base, self.token, up.method);
+        let agent = ureq::AgentBuilder::new().timeout(UPLOAD_TIMEOUT).build();
+        let res = agent
+            .post(&url)
+            .set("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
+            .send_bytes(&body);
+        let described = |v: Option<Value>, fallback: String| {
+            let desc = v.and_then(|v| v["description"].as_str().map(str::to_string)).filter(|d| !d.trim().is_empty());
+            self.redact(&desc.unwrap_or(fallback)).replace(&self.base, "Telegram")
+        };
+        match res {
+            Ok(resp) => {
+                let v: Value = resp.into_json().map_err(|_| "Telegram sent an answer Eva could not read".to_string())?;
+                if v["ok"].as_bool() == Some(true) {
+                    Ok(v["result"].clone())
+                } else {
+                    Err(described(Some(v), "Telegram did not accept the file".to_string()))
+                }
+            }
+            Err(ureq::Error::Status(code, resp)) => Err(described(resp.into_json::<Value>().ok(), format!("Telegram answered HTTP {code}"))),
+            Err(ureq::Error::Transport(t)) => Err(format!("Eva could not reach Telegram ({})", t.kind())),
+        }
     }
 
     fn send(&self, chat_id: i64, text: &str, html: bool, markup: Option<&Value>) -> Result<i64, String> {

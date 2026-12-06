@@ -120,7 +120,7 @@ pub const FINISHED_LOOK_HINT: &str = "Open Runs in the Eva app to see what it di
 /// Notice kind of the chat message posted when a job Eva launched has finished.
 pub const TASK_FINISHED_KIND: &str = "task_finished";
 /// Launches older than this are not paired with wb's runs any more.
-const FINISHED_NOTICE_MAX_AGE_DAYS: i64 = 7;
+pub(crate) const FINISHED_NOTICE_MAX_AGE_DAYS: i64 = 7;
 /// A wb run is the job of a launch record only when it started this close to the record (guards
 /// against a reused process id).
 const LAUNCH_START_TOLERANCE_SECS: f64 = 300.0;
@@ -179,25 +179,68 @@ fn settle_launch(db: &EvaDb, launch_id: &str) -> Result<bool, String> {
     Ok(n == 1)
 }
 
-fn json_secs(v: &Value) -> Option<f64> {
+pub(crate) fn json_secs(v: &Value) -> Option<f64> {
     v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
 }
 
 /// The wb run a launch started: same process id, started within [`LAUNCH_START_TOLERANCE_SECS`]
 /// of the launch record (the closest one when several qualify).
 fn run_of_launch<'a>(launch: &OpenLaunch, instances: &'a [Value]) -> Option<&'a Value> {
+    run_for_pid_at(launch.pid, launch.created, instances)
+}
+
+/// The wb run started by process `pid` closest to `created` (epoch seconds), within
+/// [`LAUNCH_START_TOLERANCE_SECS`]. The pairing behind the "job finished" notice and `check_runs`.
+pub(crate) fn run_for_pid_at(pid: i64, created: f64, instances: &[Value]) -> Option<&Value> {
     instances
         .iter()
-        .filter(|i| i["pid"].as_i64() == Some(launch.pid))
-        .filter_map(|i| json_secs(&i["started_at"]).map(|s| (i, (s - launch.created).abs())))
+        .filter(|i| i["pid"].as_i64().or_else(|| json_secs(&i["pid"]).map(|p| p as i64)) == Some(pid))
+        .filter_map(|i| json_secs(&i["started_at"]).map(|s| (i, (s - created).abs())))
         .filter(|(_, gap)| *gap <= LAUNCH_START_TOLERANCE_SECS)
         .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
         .map(|(i, _)| i)
 }
 
+/// One launch Eva recorded (see `route::record_launch`), for `check_runs` and `send_file`.
+#[derive(Clone, Debug)]
+pub(crate) struct LaunchRecord {
+    pub created: f64,
+    pub pid: Option<i64>,
+    /// The folder the run was started in, as recorded (wb's own `repo` field is a name only).
+    pub repo: String,
+}
+
+impl LaunchRecord {
+    /// The wb run this launch started, if wb still lists it.
+    pub(crate) fn run<'a>(&self, instances: &'a [Value]) -> Option<&'a Value> {
+        self.pid.and_then(|pid| run_for_pid_at(pid, self.created, instances))
+    }
+}
+
+/// Launches recorded in the last [`FINISHED_NOTICE_MAX_AGE_DAYS`] days, newest first, whether or
+/// not their finished notice went out.
+pub(crate) fn recent_launches(db: &EvaDb) -> Result<Vec<LaunchRecord>, String> {
+    let conn = db.open_conn()?;
+    let cutoff = (chrono::Utc::now() - chrono::Duration::days(FINISHED_NOTICE_MAX_AGE_DAYS))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let mut stmt = conn
+        .prepare("SELECT created_at, pid, repo FROM run_launches WHERE created_at >= ?1 ORDER BY created_at DESC, rowid DESC")
+        .map_err(|e| format!("reading launch records failed: {e}"))?;
+    let rows = stmt
+        .query_map([cutoff], |r| {
+            Ok(LaunchRecord {
+                created: crate::runs::parse_iso(&r.get::<_, String>(0)?).unwrap_or(0.0),
+                pid: r.get(1)?,
+                repo: r.get(2)?,
+            })
+        })
+        .map_err(|e| format!("reading launch records failed: {e}"))?;
+    Ok(rows.flatten().collect())
+}
+
 /// The task as one short line: first non-empty line, at most [`FINISHED_TASK_CHARS`] characters.
 /// Empty when there is no task or the line may hold a secret.
-fn task_line(task: &str) -> String {
+pub(crate) fn task_line(task: &str) -> String {
     let first = task.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
     let line = first.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.is_empty() || !crate::evidence_gate::scan_deterministic_secrets(&line).is_empty() {
@@ -212,7 +255,7 @@ fn task_line(task: &str) -> String {
 
 /// How a finished run was checked (the same reading as the Runs view's verification label).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Checked {
+pub(crate) enum Checked {
     Passed,
     /// The run ended without a check having run (`stage_label` "UNVERIFIED" or `check=not_run`).
     NotRun,
@@ -221,7 +264,7 @@ enum Checked {
     Unknown,
 }
 
-fn checked_of(inst: &Value) -> Checked {
+pub(crate) fn checked_of(inst: &Value) -> Checked {
     let label = inst["stage_label"].as_str().unwrap_or("");
     if label.trim().eq_ignore_ascii_case("UNVERIFIED") {
         return Checked::NotRun;
@@ -232,6 +275,16 @@ fn checked_of(inst: &Value) -> Checked {
         Some("failed") => Checked::Failed,
         _ if tag.as_ref().is_some_and(|t| t.check == "not_run") => Checked::NotRun,
         _ => Checked::Unknown,
+    }
+}
+
+/// One sentence on how a finished run was checked (the "job finished" notice and `check_runs`).
+pub(crate) fn checks_sentence(checked: Checked) -> &'static str {
+    match checked {
+        Checked::Passed => "Its checks passed.",
+        Checked::NotRun => "No check ran before it ended, so look over the result before you use it.",
+        Checked::Failed => "Its check did not pass, so look over the result before you use it.",
+        Checked::Unknown => "Eva could not tell whether its checks ran, so look over the result before you use it.",
     }
 }
 
@@ -267,15 +320,7 @@ pub fn finished_notice_text(inst: &Value, launch_repo: &str) -> (String, String)
     if let Some(t) = &took {
         sentences.push(format!("It took {t}."));
     }
-    sentences.push(
-        match checked {
-            Checked::Passed => "Its checks passed.",
-            Checked::NotRun => "No check ran before it ended, so look over the result before you use it.",
-            Checked::Failed => "Its check did not pass, so look over the result before you use it.",
-            Checked::Unknown => "Eva could not tell whether its checks ran, so look over the result before you use it.",
-        }
-        .to_string(),
-    );
+    sentences.push(checks_sentence(checked).to_string());
     if merged {
         sentences.push("The change was merged.".to_string());
     }
