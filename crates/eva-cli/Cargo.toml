@@ -43,7 +43,7 @@ eva-worklevel = { path = "../eva-worklevel" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "0.8"
-toml_edit = "0.22"
+toml_edit = "0.25"
 ureq = { version = "2.12", default-features = false, features = ["json", "tls"] }
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 
