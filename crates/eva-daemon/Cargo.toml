@@ -33,7 +33,7 @@ eva-web = { path = "../eva-web" }
 eva-webtools = { path = "../eva-webtools" }
 eva-worklevel = { path = "../eva-worklevel" }
 futures-util = { version = "0.3", default-features = false }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1", features = ["full"] }
