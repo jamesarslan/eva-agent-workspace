@@ -20,6 +20,7 @@ mod db;
 mod evidence_gate;
 mod factories_api;
 mod harness_chat;
+mod job_files;
 mod local;
 mod local_socket;
 mod makers_api;
