@@ -133,7 +133,8 @@ pub fn preview_delegation(
     route::resolve_delegation(&route::effective_workbench(cfg, db), stored, &action_val, user_text, &installed)
 }
 
-/// Start a Workbench (`wb`) run after checking read-only lane and capability policy.
+/// Start a Workbench (`wb`) run after checking read-only lane and capability policy. `chat` is
+/// `(dot_id, thread_id)` of the chat asking for it, so the "job finished" notice can go back there.
 #[allow(clippy::too_many_arguments)]
 pub fn delegate_forge(
     cfg: &EvaConfig,
@@ -144,6 +145,7 @@ pub fn delegate_forge(
     params: &DelegateForgeParams,
     user_text: &str,
     env: &BinEnv,
+    chat: Option<(&str, &str)>,
     on_starting: impl FnOnce(),
 ) -> DelegateOutcome {
     if read_only_lane {
@@ -172,7 +174,7 @@ pub fn delegate_forge(
 
     on_starting();
     let action_val = params.to_action_value();
-    let notice = route::delegate_from_chat_notice(cfg, db, actor, &action_val, user_text, env);
+    let notice = route::delegate_from_chat_notice(cfg, db, actor, &action_val, user_text, env, chat);
     let started = notice
         .as_ref()
         .is_some_and(|n| n.kind == "task_started");
@@ -496,6 +498,7 @@ mod tests {
             &params,
             "start a run",
             &env,
+            None,
             || {},
         );
         assert!(!ro.started);
@@ -510,6 +513,7 @@ mod tests {
             &params,
             "start a run",
             &env,
+            None,
             || {},
         );
         assert!(!denied.started);

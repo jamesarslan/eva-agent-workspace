@@ -37,6 +37,12 @@ All four change the same setting, and the change counts from the next run:
 
 A command that Eva or one of her workers started can show the route but cannot change it: changing who does the work needs a person at the computer. Every change is written to Eva's audit log.
 
+## When a run finishes
+
+When a run that Eva started ends successfully, she tells you once: a short message in the chat you asked from, and the same text on the message bot when Telegram is set up. It says that the job finished, what it was, in which folder, how long it took, and whether its checks passed. A run that ended without any check having run says "finished, not checked". The message ends with where to look (the Runs view shows what the run did) and the run id. Runs you start yourself with `wb`, and runs that fail (those already raise their own card), get no such message.
+
+The message is sent on the Workbench watcher schedule (`[workbench].poll_interval_secs`), once per run, also across restarts. Runs started before you updated Eva, or more than seven days ago, are not announced.
+
 ## Sign-ins stay with each tool
 
 Eva never reads Antigravity's or Gemini's sign-in files, and never copies, stores or passes on your subscription sign-in. Antigravity uses the sign-in you made in Antigravity itself; Eva only starts the `agy` program with a task. The same holds for the other agents: each one keeps its own sign-in (see [Privacy and security](privacy-and-security.md)).

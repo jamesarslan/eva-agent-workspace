@@ -355,10 +355,14 @@ pub fn card_view_with_url(card: &ApprovalCard, public_url: Option<&str>) -> (Str
 
 /// Formats a plain-text Workbench notice with the configured interface address when set,
 /// leaving the address out when it is not configured.
+/// A "job finished" note goes out exactly as it was posted in the chat (it already says where to look).
 pub fn format_workbench_notice(note: &str, public_url: Option<&str>) -> String {
     let Some(url) = public_url.map(str::trim).filter(|u| !u.is_empty()) else {
         return note.to_string();
     };
+    if note.contains(crate::wb_plugin::FINISHED_LOOK_HINT) {
+        return note.to_string();
+    }
     let placeholder = "Open the Eva dashboard or send /inbox";
     if note.contains(placeholder) {
         note.replace(placeholder, &format!("Open {url} or send /inbox"))
@@ -1133,7 +1137,7 @@ fn run_job(cfg: &EvaConfig, db: &EvaDb, chat_id: i64, job: &Job, board: &Arc<Mut
             let profile = if policy == crate::route::POLICY_AGY_ONLY { crate::route::AGY_PROFILE.to_string() } else { crate::route::first_pick(cfg, db).0 };
             match wb_plugin::launch_wb_task(&cfg.workbench, repo, &profile, "explain-loop", task, policy, eva_worklevel::current_level(&db.data_dir())) {
                 Ok(out) => {
-                    crate::route::record_launch(db, "telegram", &actor, repo, &profile, "explain-loop", policy, task, &out);
+                    crate::route::record_launch(db, "telegram", &actor, repo, &profile, "explain-loop", policy, task, &out, None);
                     db.append_audit(&actor, "tg_launch_wb", &format!("repo={repo} profile={profile} policy={policy} task={task}"));
                     format!("Started the coding task:\n{out}")
                 }

@@ -335,7 +335,52 @@ pub fn init_schema(conn: &rusqlite::Connection) -> Result<(), String> {
         );
         CREATE INDEX IF NOT EXISTS run_launches_created ON run_launches(created_at);",
     )
-    .map_err(|e| format!("route schema init failed: {e}"))
+    .map_err(|e| format!("route schema init failed: {e}"))?;
+    migrate_launch_origin(conn)
+}
+
+fn has_column(conn: &rusqlite::Connection, table: &str, column: &str) -> Result<bool, String> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})")).map_err(|e| format!("reading {table} columns failed: {e}"))?;
+    let names = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| format!("reading {table} columns failed: {e}"))?
+        .flatten()
+        .collect::<Vec<_>>();
+    Ok(names.iter().any(|n| n == column))
+}
+
+/// `run_launches.dot_id` / `thread_id` (the chat a launch was asked for in, NULL when none) and
+/// `finished_notice_at` (when the "job finished" notice was sent, or the launch was settled without
+/// one). Added in place on older databases. Launches recorded before the upgrade are marked settled
+/// in the same transaction, so the first poll after an upgrade does not announce old history.
+fn migrate_launch_origin(conn: &rusqlite::Connection) -> Result<(), String> {
+    // Another process opening the same database at the same moment may add a column first: an
+    // error is only an error when the column is still missing afterwards.
+    for col in ["dot_id", "thread_id"] {
+        if !has_column(conn, "run_launches", col)? {
+            if let Err(e) = conn.execute(&format!("ALTER TABLE run_launches ADD COLUMN {col} TEXT"), []) {
+                if !has_column(conn, "run_launches", col)? {
+                    return Err(format!("adding run_launches.{col} failed: {e}"));
+                }
+            }
+        }
+    }
+    if !has_column(conn, "run_launches", "finished_notice_at")? {
+        let migrated = conn.execute_batch(&format!(
+            "BEGIN IMMEDIATE;
+             ALTER TABLE run_launches ADD COLUMN finished_notice_at TEXT;
+             UPDATE run_launches SET finished_notice_at = '{}' WHERE finished_notice_at IS NULL;
+             COMMIT;",
+            crate::db::now_iso()
+        ));
+        if let Err(e) = migrated {
+            let _ = conn.execute_batch("ROLLBACK;");
+            if !has_column(conn, "run_launches", "finished_notice_at")? {
+                return Err(format!("adding run_launches.finished_notice_at failed: {e}"));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -584,12 +629,26 @@ pub fn pid_of(output: &str) -> Option<i64> {
     output.split("pid=").nth(1).and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next()).and_then(|s| s.parse::<i64>().ok())
 }
 
+/// Records one launch. `chat` is `(dot_id, thread_id)` of the chat the launch was asked for in
+/// (`thread_id` may be empty: the assistant's main chat), `None` for launches from elsewhere. The
+/// "job finished" notice goes back to that chat (see `wb_plugin::post_finished_notices`).
 #[allow(clippy::too_many_arguments)]
-pub fn record_launch(db: &EvaDb, source: &str, actor: &str, repo: &str, profile: &str, workflow: &str, policy: &str, task: &str, output: &str) {
+pub fn record_launch(
+    db: &EvaDb,
+    source: &str,
+    actor: &str,
+    repo: &str,
+    profile: &str,
+    workflow: &str,
+    policy: &str,
+    task: &str,
+    output: &str,
+    chat: Option<(&str, &str)>,
+) {
     let Ok(conn) = db.open_conn() else { return };
     let _ = conn.execute(
-        "INSERT INTO run_launches (id, created_at, source, actor, repo, profile, workflow, policy, pid, task_chars, output)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        "INSERT INTO run_launches (id, created_at, source, actor, repo, profile, workflow, policy, pid, task_chars, output, dot_id, thread_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         rusqlite::params![
             uuid::Uuid::new_v4().to_string(),
             crate::db::now_iso(),
@@ -601,7 +660,9 @@ pub fn record_launch(db: &EvaDb, source: &str, actor: &str, repo: &str, profile:
             policy,
             pid_of(output),
             task.chars().count() as i64,
-            output.chars().take(2000).collect::<String>()
+            output.chars().take(2000).collect::<String>(),
+            chat.map(|(d, _)| d),
+            chat.map(|(_, t)| t)
         ],
     );
 }
@@ -635,7 +696,7 @@ pub fn launches(db: &EvaDb) -> Vec<crate::runs::Launch> {
 
 /// Handles one `delegate_forge` action of an orchestrator turn: decide, launch (or refuse), record,
 /// audit. Returns a structured notice (`task_started` or `task_not_started`), or `None` for an action
-/// without a task.
+/// without a task. `chat` is `(dot_id, thread_id)` of the chat the action came from.
 pub fn delegate_from_chat_notice(
     cfg: &EvaConfig,
     db: &EvaDb,
@@ -643,6 +704,7 @@ pub fn delegate_from_chat_notice(
     action: &Value,
     user_text: &str,
     env: &BinEnv,
+    chat: Option<(&str, &str)>,
 ) -> Option<crate::db::MessageNotice> {
     let task = action["task"].as_str().unwrap_or("");
     if task.trim().is_empty() {
@@ -662,7 +724,7 @@ pub fn delegate_from_chat_notice(
     }
     match crate::wb_plugin::launch_wb_task_with(&cfg.workbench, &d.repo, &d.profile, &d.workflow, task, d.policy, env, eva_worklevel::current_level(&db.data_dir())) {
         Ok(out) => {
-            record_launch(db, "chat", actor, &d.repo, &d.profile, &d.workflow, d.policy, task, &out);
+            record_launch(db, "chat", actor, &d.repo, &d.profile, &d.workflow, d.policy, task, &out, chat);
             db.append_audit(
                 actor,
                 "eva_delegate_forge",
@@ -686,7 +748,7 @@ pub fn delegate_from_chat_notice(
 /// audit. Returns the chat note, `None` for an action without a task.
 #[allow(dead_code)]
 pub fn delegate_from_chat(cfg: &EvaConfig, db: &EvaDb, actor: &str, action: &Value, user_text: &str, env: &BinEnv) -> Option<String> {
-    delegate_from_chat_notice(cfg, db, actor, action, user_text, env).map(|n| n.text)
+    delegate_from_chat_notice(cfg, db, actor, action, user_text, env, None).map(|n| n.text)
 }
 
 // ------------------------------------------------------------------------------------------------

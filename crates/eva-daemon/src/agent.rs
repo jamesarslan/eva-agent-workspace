@@ -507,6 +507,7 @@ fn run_classic_turn_inner(
                     &params,
                     user_text,
                     &bin_env,
+                    Some((dot_id, thread_id)),
                     || progress("action", STARTING_CODING_TASK_PROGRESS, None),
                 );
                 if let Some(notice) = out.notice {

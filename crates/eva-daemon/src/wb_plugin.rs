@@ -89,15 +89,10 @@ pub fn format_failure_card_body(run_id: &str, repo: &str, reason: &str) -> Strin
     )
 }
 
-fn close_resolved_failure_cards(cfg: &WorkbenchPluginConfig, db: &EvaDb) -> Result<(), String> {
-    let pending_ids = db.list_pending_wb_failure_run_ids()?;
+fn close_resolved_failure_cards(db: &EvaDb, pending_ids: &[String], instances: &[Value]) -> Result<(), String> {
     if pending_ids.is_empty() {
         return Ok(());
     }
-    let status_val = fetch_wb_status(cfg);
-    let Some(instances) = status_val.get("instances").and_then(|v| v.as_array()) else {
-        return Ok(());
-    };
     for inst in instances {
         let Some(id) = inst.get("instance_id").and_then(|v| v.as_str()) else {
             continue;
@@ -116,9 +111,250 @@ fn close_resolved_failure_cards(cfg: &WorkbenchPluginConfig, db: &EvaDb) -> Resu
     Ok(())
 }
 
+// ------------------------------------------------------------------------------------------------
+// "Job finished" notices for jobs Eva launched
+// ------------------------------------------------------------------------------------------------
+
+/// The line a "job finished" notice ends with, before the run id: where to look at the result.
+pub const FINISHED_LOOK_HINT: &str = "Open Runs in the Eva app to see what it did.";
+/// Notice kind of the chat message posted when a job Eva launched has finished.
+pub const TASK_FINISHED_KIND: &str = "task_finished";
+/// Launches older than this are not paired with wb's runs any more.
+const FINISHED_NOTICE_MAX_AGE_DAYS: i64 = 7;
+/// A wb run is the job of a launch record only when it started this close to the record (guards
+/// against a reused process id).
+const LAUNCH_START_TOLERANCE_SECS: f64 = 300.0;
+/// Characters of the task shown in a notice.
+const FINISHED_TASK_CHARS: usize = 80;
+
+/// A launch record whose finished notice is still open.
+#[derive(Clone, Debug)]
+struct OpenLaunch {
+    id: String,
+    created: f64,
+    pid: i64,
+    repo: String,
+    dot_id: Option<String>,
+    thread_id: Option<String>,
+}
+
+/// Launch records of the last [`FINISHED_NOTICE_MAX_AGE_DAYS`] days that have a process id and no
+/// finished notice yet.
+fn open_launches(db: &EvaDb) -> Result<Vec<OpenLaunch>, String> {
+    let conn = db.open_conn()?;
+    let cutoff = (chrono::Utc::now() - chrono::Duration::days(FINISHED_NOTICE_MAX_AGE_DAYS))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, created_at, pid, repo, dot_id, thread_id FROM run_launches
+             WHERE finished_notice_at IS NULL AND pid IS NOT NULL AND created_at >= ?1
+             ORDER BY created_at",
+        )
+        .map_err(|e| format!("reading launch records failed: {e}"))?;
+    let rows = stmt
+        .query_map([cutoff], |r| {
+            Ok(OpenLaunch {
+                id: r.get(0)?,
+                created: crate::runs::parse_iso(&r.get::<_, String>(1)?).unwrap_or(0.0),
+                pid: r.get(2)?,
+                repo: r.get(3)?,
+                dot_id: r.get(4)?,
+                thread_id: r.get(5)?,
+            })
+        })
+        .map_err(|e| format!("reading launch records failed: {e}"))?;
+    Ok(rows.flatten().collect())
+}
+
+/// Marks a launch's finished notice as settled; `true` only for the one caller that changed it,
+/// so a second poll (or a restart) never delivers the same notice again.
+fn settle_launch(db: &EvaDb, launch_id: &str) -> Result<bool, String> {
+    let conn = db.open_conn()?;
+    let n = conn
+        .execute(
+            "UPDATE run_launches SET finished_notice_at = ?1 WHERE id = ?2 AND finished_notice_at IS NULL",
+            rusqlite::params![crate::db::now_iso(), launch_id],
+        )
+        .map_err(|e| format!("marking the launch record failed: {e}"))?;
+    Ok(n == 1)
+}
+
+fn json_secs(v: &Value) -> Option<f64> {
+    v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+}
+
+/// The wb run a launch started: same process id, started within [`LAUNCH_START_TOLERANCE_SECS`]
+/// of the launch record (the closest one when several qualify).
+fn run_of_launch<'a>(launch: &OpenLaunch, instances: &'a [Value]) -> Option<&'a Value> {
+    instances
+        .iter()
+        .filter(|i| i["pid"].as_i64() == Some(launch.pid))
+        .filter_map(|i| json_secs(&i["started_at"]).map(|s| (i, (s - launch.created).abs())))
+        .filter(|(_, gap)| *gap <= LAUNCH_START_TOLERANCE_SECS)
+        .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(i, _)| i)
+}
+
+/// The task as one short line: first non-empty line, at most [`FINISHED_TASK_CHARS`] characters.
+/// Empty when there is no task or the line may hold a secret.
+fn task_line(task: &str) -> String {
+    let first = task.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let line = first.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.is_empty() || !crate::evidence_gate::scan_deterministic_secrets(&line).is_empty() {
+        return String::new();
+    }
+    if line.chars().count() <= FINISHED_TASK_CHARS {
+        line
+    } else {
+        format!("{}…", line.chars().take(FINISHED_TASK_CHARS).collect::<String>().trim_end())
+    }
+}
+
+/// How a finished run was checked (the same reading as the Runs view's verification label).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Checked {
+    Passed,
+    /// The run ended without a check having run (`stage_label` "UNVERIFIED" or `check=not_run`).
+    NotRun,
+    Failed,
+    /// wb reported no check result.
+    Unknown,
+}
+
+fn checked_of(inst: &Value) -> Checked {
+    let label = inst["stage_label"].as_str().unwrap_or("");
+    if label.trim().eq_ignore_ascii_case("UNVERIFIED") {
+        return Checked::NotRun;
+    }
+    let tag = crate::runs::parse_distil_tag(inst["bubble"].as_str().unwrap_or(""));
+    match crate::runs::verification("done", label, tag.as_ref())["state"].as_str() {
+        Some("verified") => Checked::Passed,
+        Some("failed") => Checked::Failed,
+        _ if tag.as_ref().is_some_and(|t| t.check == "not_run") => Checked::NotRun,
+        _ => Checked::Unknown,
+    }
+}
+
+/// The notice of a finished job: (message text, short notice line). Plain words first, the run id
+/// last as a reference. Never contains paths, addresses or environment values: the folder is shown
+/// by its name only.
+pub fn finished_notice_text(inst: &Value, launch_repo: &str) -> (String, String) {
+    let repo_src = if launch_repo.trim().is_empty() { inst["repo"].as_str().unwrap_or("") } else { launch_repo };
+    let folder = crate::route::repo_name(repo_src);
+    let run_id = inst["instance_id"].as_str().unwrap_or("");
+    let checked = checked_of(inst);
+    let merged = inst["status"].as_str() == Some("merged");
+    let task = task_line(inst["task"].as_str().unwrap_or(""));
+    let took = match (json_secs(&inst["started_at"]), json_secs(&inst["updated_at"])) {
+        (Some(s), Some(u)) if u > s => Some(crate::runs::duration_words((u - s) as u64)),
+        _ => None,
+    };
+
+    let where_part = if folder.is_empty() { String::new() } else { format!(" in {folder}") };
+    let state_part = match checked {
+        Checked::Passed | Checked::Unknown => "has finished",
+        Checked::NotRun => "has finished, not checked",
+        Checked::Failed => "has finished, but its check did not pass",
+    };
+    let mut head = format!("The job{where_part} {state_part}");
+    if task.is_empty() {
+        head.push('.');
+    } else {
+        head.push_str(": ");
+        head.push_str(&task);
+    }
+    let mut sentences: Vec<String> = Vec::new();
+    if let Some(t) = &took {
+        sentences.push(format!("It took {t}."));
+    }
+    sentences.push(
+        match checked {
+            Checked::Passed => "Its checks passed.",
+            Checked::NotRun => "No check ran before it ended, so look over the result before you use it.",
+            Checked::Failed => "Its check did not pass, so look over the result before you use it.",
+            Checked::Unknown => "Eva could not tell whether its checks ran, so look over the result before you use it.",
+        }
+        .to_string(),
+    );
+    if merged {
+        sentences.push("The change was merged.".to_string());
+    }
+    let detail = sentences.join(" ");
+    let mut text = format!("{head}\n{detail}\n{FINISHED_LOOK_HINT}");
+    if !run_id.is_empty() {
+        text.push_str(&format!("\nRun: {run_id}"));
+    }
+    let short = match checked {
+        Checked::Passed | Checked::Unknown => format!("Job finished{where_part}."),
+        Checked::NotRun => format!("Job finished{where_part}, not checked."),
+        Checked::Failed => format!("Job finished{where_part}, check did not pass."),
+    };
+    (text, short)
+}
+
+/// For each open launch whose wb run has ended: a run that completed or merged gets one message
+/// in the chat it was started from (when known) and one Telegram note (returned); a run that
+/// failed or stopped is settled silently (failures raise their own cards). Runs still going are
+/// left for a later poll.
+fn post_finished_notices(db: &EvaDb, open: &[OpenLaunch], instances: &[Value]) -> Result<Vec<String>, String> {
+    let mut notes = Vec::new();
+    for launch in open {
+        let Some(inst) = run_of_launch(launch, instances) else {
+            continue;
+        };
+        let status = inst["status"].as_str().unwrap_or("");
+        match crate::runs::state_of(status).0 {
+            "done" => {}
+            "failed" | "stopped" => {
+                settle_launch(db, &launch.id)?;
+                continue;
+            }
+            _ => continue,
+        }
+        // Settle first: a crash after this point loses one notice rather than repeating it.
+        if !settle_launch(db, &launch.id)? {
+            continue;
+        }
+        let (text, short) = finished_notice_text(inst, &launch.repo);
+        let run_id = inst["instance_id"].as_str().unwrap_or("");
+        let mut posted_in = String::from("none");
+        if let Some(dot) = launch.dot_id.as_deref().filter(|d| !d.is_empty()) {
+            let thread = launch.thread_id.as_deref().unwrap_or("");
+            let thread_ok = thread.is_empty() || db.get_thread(thread).ok().flatten().is_some_and(|t| t.dot_id == dot);
+            if thread_ok {
+                let notice = crate::db::MessageNotice::new(TASK_FINISHED_KIND, short);
+                match db.append_message_with_notices(dot, thread, "assistant", "", &text, &[notice]) {
+                    Ok(_) => posted_in = format!("dot={dot} thread={thread}"),
+                    Err(e) => eprintln!("eva-d: posting the finished notice of {run_id} failed: {e}"),
+                }
+            }
+        }
+        db.append_audit("sentinel", "wb_job_finished_notice", &format!("run={run_id} launch={} chat={posted_in}", launch.id));
+        notes.push(text);
+    }
+    Ok(notes)
+}
+
+/// What one Sentinel poll produced: Telegram notes for new inbox cards and for finished jobs.
+#[derive(Clone, Debug, Default)]
+pub struct WorkbenchPoll {
+    pub cards: Vec<String>,
+    pub finished: Vec<String>,
+}
+
+impl WorkbenchPoll {
+    /// Every note, cards first.
+    pub fn notes(&self) -> Vec<String> {
+        self.cards.iter().chain(self.finished.iter()).cloned().collect()
+    }
+}
+
 /// Strictly read-only Sentinel poll: invokes `wb watch-events --once --json` and converts
-/// actionable items into deduplicated Eva Inbox Approval Cards. Returns newly enqueued notifications.
-pub fn poll_workbench_into_inbox(cfg: &WorkbenchPluginConfig, db: &EvaDb) -> Result<Vec<String>, String> {
+/// actionable items into deduplicated Eva Inbox Approval Cards, then announces jobs Eva launched that
+/// have finished (see [`post_finished_notices`]). Returns the new notifications, cards and finished
+/// jobs apart. Calls `wb status --json` at most once, and only when a failure card is pending or a
+/// launch record still waits for its finished notice.
+pub fn poll_workbench_into_inbox(cfg: &WorkbenchPluginConfig, db: &EvaDb) -> Result<WorkbenchPoll, String> {
     let stall_s = cfg.stall_secs.to_string();
     let rep = run_wb_json(
         &cfg.wb_bin,
@@ -169,8 +405,16 @@ pub fn poll_workbench_into_inbox(cfg: &WorkbenchPluginConfig, db: &EvaDb) -> Res
             added.push(format!("{title}\n{body}\nOpen the Eva dashboard or send /inbox"));
         }
     }
-    close_resolved_failure_cards(cfg, db)?;
-    Ok(added)
+    let pending_ids = db.list_pending_wb_failure_run_ids()?;
+    let open = open_launches(db)?;
+    let mut finished = Vec::new();
+    if !pending_ids.is_empty() || !open.is_empty() {
+        let status_val = fetch_wb_status(cfg);
+        let instances = status_val.get("instances").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        close_resolved_failure_cards(db, &pending_ids, &instances)?;
+        finished = post_finished_notices(db, &open, &instances)?;
+    }
+    Ok(WorkbenchPoll { cards: added, finished })
 }
 
 // v0.9.1: `wb approve` / `wb reject` run only through `approvals_exec` (claim, single execution,
@@ -358,7 +602,7 @@ mod tests {
 
         let mut cfg = WorkbenchPluginConfig::default();
         cfg.wb_bin = wb.display().to_string();
-        let notes = poll_workbench_into_inbox(&cfg, &db).unwrap();
+        let notes = poll_workbench_into_inbox(&cfg, &db).unwrap().notes();
         assert_eq!(notes.len(), 5);
         for n in &notes {
             assert!(!n.contains(&planted), "notification leaked secret: {n}");
@@ -455,7 +699,7 @@ mod tests {
         let mut cfg = WorkbenchPluginConfig::default();
         cfg.wb_bin = wb.display().to_string();
 
-        let notes1 = poll_workbench_into_inbox(&cfg, &db).unwrap();
+        let notes1 = poll_workbench_into_inbox(&cfg, &db).unwrap().notes();
         assert_eq!(notes1.len(), 1, "expected exactly 1 notice for 1 failed run: {notes1:?}");
         let notice = &notes1[0];
         assert!(!notice.to_ascii_lowercase().contains("terminal failure"), "notice must not say terminal failure: {notice}");
@@ -482,7 +726,7 @@ mod tests {
         )
         .unwrap();
 
-        let notes2 = poll_workbench_into_inbox(&cfg, &db).unwrap();
+        let notes2 = poll_workbench_into_inbox(&cfg, &db).unwrap().notes();
         assert!(notes2.is_empty(), "closing a card should not send a failure notice: {notes2:?}");
         let cards2 = db.list_approvals(50).unwrap();
         assert_eq!(cards2.len(), 1);
@@ -494,5 +738,239 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- "job finished" notices -------------------------------------------------------------
+
+    const LAMP_TASK: &str = "Make a 3D model of a desk lamp and export it as an STL file\nKeep it printable without supports.";
+
+    /// A temp database, a fake wb whose `status` answer is `status.json` (each call is logged to
+    /// `calls.log`) and whose `watch-events` digest is empty.
+    struct FinishedFixture {
+        dir: std::path::PathBuf,
+        db: EvaDb,
+        cfg: WorkbenchPluginConfig,
+        status_file: std::path::PathBuf,
+        calls_file: std::path::PathBuf,
+    }
+
+    impl FinishedFixture {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("eva-wb-finished-{tag}-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self::with_db(dir.clone(), EvaDb::open(dir.join("eva.db")).unwrap())
+        }
+
+        fn with_db(dir: std::path::PathBuf, db: EvaDb) -> Self {
+            crate::approvals_exec::init_schema(&db).unwrap();
+            let watch_file = dir.join("watch.json");
+            let status_file = dir.join("status.json");
+            let calls_file = dir.join("calls.log");
+            std::fs::write(&watch_file, json!({ "digest": [] }).to_string()).unwrap();
+            std::fs::write(&status_file, json!({ "instances": [] }).to_string()).unwrap();
+            let wb = crate::omp_subagent::write_test_script(
+                &dir,
+                "fake-wb",
+                &format!(
+                    "if [ \"$1\" = \"status\" ]; then echo status >> '{}'; cat '{}'; else cat '{}'; fi",
+                    calls_file.display(),
+                    status_file.display(),
+                    watch_file.display()
+                ),
+                &format!(
+                    "if \"%~1\"==\"status\" (\n  echo status>>\"{}\"\n  type \"{}\"\n) else (\n  type \"{}\"\n)",
+                    calls_file.display(),
+                    status_file.display(),
+                    watch_file.display()
+                ),
+            );
+            let cfg = WorkbenchPluginConfig { wb_bin: wb.display().to_string(), ..Default::default() };
+            Self { dir, db, cfg, status_file, calls_file }
+        }
+
+        fn set_instances(&self, instances: Vec<Value>) {
+            std::fs::write(&self.status_file, json!({ "instances": instances }).to_string()).unwrap();
+        }
+
+        fn status_calls(&self) -> usize {
+            std::fs::read_to_string(&self.calls_file).map(|s| s.lines().count()).unwrap_or(0)
+        }
+
+        fn launch(&self, pid: i64, chat: Option<(&str, &str)>) {
+            let out = format!("Detached background factory spawned (pid={pid}, workflow=sdlc, profile=claude-cli, ram_guard>=2GB).");
+            crate::route::record_launch(&self.db, "chat", "owner", "/work/demo-repo", "claude-cli", "sdlc", "default", LAMP_TASK, &out, chat);
+        }
+    }
+
+    impl Drop for FinishedFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn run_instance(id: &str, pid: i64, started_at: f64, status: &str, stage_label: &str, bubble: &str) -> Value {
+        json!({
+            "instance_id": id,
+            "pid": pid,
+            "repo": "/work/demo-repo",
+            "status": status,
+            "stage_label": stage_label,
+            "task": LAMP_TASK,
+            "started_at": started_at,
+            "updated_at": started_at + 660.0,
+            "cost_usd": 0.42,
+            "bubble": bubble,
+        })
+    }
+
+    const CHECKED_TEXT: &str = "The job in demo-repo has finished: Make a 3D model of a desk lamp and export it as an STL file\nIt took 11 min. Its checks passed.\nOpen Runs in the Eva app to see what it did.\nRun: run-20261206-101500-abcd";
+    const UNCHECKED_TEXT: &str = "The job in demo-repo has finished, not checked: Make a 3D model of a desk lamp and export it as an STL file\nIt took 11 min. No check ran before it ended, so look over the result before you use it.\nOpen Runs in the Eva app to see what it did.\nRun: run-20261206-101500-abcd";
+
+    #[test]
+    fn chat_launch_that_completes_posts_one_message_and_one_note_once() {
+        let f = FinishedFixture::new("chat");
+        let thread = f.db.create_thread("eva", "3D model").unwrap();
+        f.launch(4242, Some(("eva", &thread.id)));
+        let started = crate::runs::now_epoch();
+
+        // Still running: nothing yet.
+        f.set_instances(vec![run_instance("run-20261206-101500-abcd", 4242, started, "running", "BUILD", "")]);
+        let p0 = poll_workbench_into_inbox(&f.cfg, &f.db).unwrap();
+        assert!(p0.finished.is_empty() && p0.cards.is_empty(), "{p0:?}");
+        assert!(f.db.list_messages_for_thread("eva", &thread.id, 20).unwrap().is_empty());
+
+        // Completed and checked: exactly one thread message and one note, with the same text.
+        f.set_instances(vec![run_instance(
+            "run-20261206-101500-abcd",
+            4242,
+            started,
+            "completed",
+            "VERIFIED",
+            "Delivered. [check=pass, state=verified, commit=abc1234]",
+        )]);
+        let p1 = poll_workbench_into_inbox(&f.cfg, &f.db).unwrap();
+        assert_eq!(p1.finished, vec![CHECKED_TEXT.to_string()]);
+        assert_eq!(poll_workbench_into_inbox(&f.cfg, &f.db).unwrap().notes(), Vec::<String>::new(), "second poll repeated the notice");
+        let msgs = f.db.list_messages_for_thread("eva", &thread.id, 20).unwrap();
+        assert_eq!(msgs.len(), 1, "{msgs:?}");
+        assert_eq!(msgs[0].sender, "assistant");
+        assert_eq!(msgs[0].content, CHECKED_TEXT);
+        assert_eq!(msgs[0].notices, vec![crate::db::MessageNotice::new("task_finished", "Job finished in demo-repo.")]);
+        for text in [&msgs[0].content, &p1.finished[0]] {
+            assert!(!text.contains("/work/"), "notice shows a path: {text}");
+        }
+
+        // A restart (the database opened again) does not repeat it either, and with no open launch
+        // left the poll does not ask wb for its status at all.
+        let calls = f.status_calls();
+        let reopened = EvaDb::open(f.dir.join("eva.db")).unwrap();
+        assert!(poll_workbench_into_inbox(&f.cfg, &reopened).unwrap().finished.is_empty());
+        assert_eq!(f.status_calls(), calls, "wb status was called without an open launch");
+        assert_eq!(f.db.list_messages_for_thread("eva", &thread.id, 20).unwrap().len(), 1);
+
+        // Telegram gets the note as it is (no inbox hint, no address added).
+        assert_eq!(crate::telegram::format_workbench_notice(CHECKED_TEXT, Some("https://eva.example.com")), CHECKED_TEXT);
+    }
+
+    #[test]
+    fn unverified_job_says_it_was_not_checked() {
+        let f = FinishedFixture::new("unverified");
+        f.launch(4343, Some(("eva", "")));
+        f.set_instances(vec![run_instance(
+            "run-20261206-101500-abcd",
+            4343,
+            crate::runs::now_epoch(),
+            "completed",
+            "UNVERIFIED",
+            "Implemented. [check=not_run, state=unverified, commit=]",
+        )]);
+        let p = poll_workbench_into_inbox(&f.cfg, &f.db).unwrap();
+        assert_eq!(p.finished, vec![UNCHECKED_TEXT.to_string()]);
+        let msgs = f.db.list_messages_for_thread("eva", "", 20).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].content, UNCHECKED_TEXT);
+        assert_eq!(msgs[0].notices[0].text, "Job finished in demo-repo, not checked.");
+        assert!(!UNCHECKED_TEXT.contains("checks passed") && !UNCHECKED_TEXT.to_lowercase().contains("verified"));
+    }
+
+    #[test]
+    fn pid_match_with_a_far_off_start_time_is_ignored() {
+        let f = FinishedFixture::new("pid-reuse");
+        f.launch(4444, Some(("eva", "")));
+        // Same pid, but the run started an hour before Eva's launch: an older job that had this pid.
+        f.set_instances(vec![run_instance(
+            "run-20261206-091500-old1",
+            4444,
+            crate::runs::now_epoch() - 3600.0,
+            "completed",
+            "VERIFIED",
+            "[check=pass, state=verified, commit=abc1234]",
+        )]);
+        assert!(poll_workbench_into_inbox(&f.cfg, &f.db).unwrap().finished.is_empty());
+        assert!(f.db.list_messages_for_thread("eva", "", 20).unwrap().is_empty());
+        // The launch stays open: when its own run finishes, the notice still comes.
+        f.set_instances(vec![
+            run_instance("run-20261206-091500-old1", 4444, crate::runs::now_epoch() - 3600.0, "completed", "VERIFIED", ""),
+            run_instance("run-20261206-101500-abcd", 4444, crate::runs::now_epoch(), "completed", "UNVERIFIED", ""),
+        ]);
+        let p = poll_workbench_into_inbox(&f.cfg, &f.db).unwrap();
+        assert_eq!(p.finished.len(), 1);
+        assert!(p.finished[0].ends_with("Run: run-20261206-101500-abcd"), "{}", p.finished[0]);
+    }
+
+    #[test]
+    fn launches_recorded_before_the_upgrade_do_not_fire() {
+        let dir = std::env::temp_dir().join(format!("eva-wb-finished-upgrade-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A database from before this change: `run_launches` without the new columns, one launch
+        // whose job has long finished.
+        {
+            let conn = rusqlite::Connection::open(dir.join("eva.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE run_launches (
+                    id TEXT PRIMARY KEY, created_at TEXT NOT NULL, source TEXT NOT NULL,
+                    actor TEXT NOT NULL DEFAULT '', repo TEXT NOT NULL, profile TEXT NOT NULL,
+                    workflow TEXT NOT NULL DEFAULT '', policy TEXT NOT NULL, pid INTEGER,
+                    task_chars INTEGER NOT NULL, output TEXT NOT NULL DEFAULT '');",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO run_launches (id, created_at, source, actor, repo, profile, workflow, policy, pid, task_chars, output)
+                 VALUES ('old-1', ?1, 'chat', 'owner', '/work/demo-repo', 'claude-cli', 'sdlc', 'default', 5151, 10, 'pid=5151')",
+                [crate::db::now_iso()],
+            )
+            .unwrap();
+        }
+        let db = EvaDb::open(dir.join("eva.db")).unwrap();
+        let f = FinishedFixture::with_db(dir, db);
+        let now = crate::runs::now_epoch();
+        f.set_instances(vec![run_instance("run-20261206-080000-old1", 5151, now, "completed", "VERIFIED", "[check=pass, state=verified, commit=abc1234]")]);
+        assert!(poll_workbench_into_inbox(&f.cfg, &f.db).unwrap().finished.is_empty(), "an old launch fired after the upgrade");
+        assert_eq!(f.status_calls(), 0, "old launches should not even cost a wb status call");
+
+        // A launch recorded after the upgrade is announced (no chat: the Telegram note only).
+        f.launch(5252, None);
+        f.set_instances(vec![
+            run_instance("run-20261206-080000-old1", 5151, now, "completed", "VERIFIED", "[check=pass, state=verified, commit=abc1234]"),
+            run_instance("run-20261206-101500-abcd", 5252, now, "completed", "VERIFIED", "[check=pass, state=verified, commit=abc1234]"),
+        ]);
+        let p = poll_workbench_into_inbox(&f.cfg, &f.db).unwrap();
+        assert_eq!(p.finished, vec![CHECKED_TEXT.to_string()]);
+        assert!(f.db.list_messages_for_thread("eva", "", 20).unwrap().is_empty(), "a launch without a chat posted a chat message");
+    }
+
+    #[test]
+    fn failed_job_gets_no_finished_notice() {
+        let f = FinishedFixture::new("failed");
+        let thread = f.db.create_thread("eva", "lamp").unwrap();
+        f.launch(4545, Some(("eva", &thread.id)));
+        f.set_instances(vec![run_instance("run-20261206-101500-abcd", 4545, crate::runs::now_epoch(), "failed", "FAILED", "")]);
+        let p = poll_workbench_into_inbox(&f.cfg, &f.db).unwrap();
+        assert!(p.finished.is_empty(), "{p:?}");
+        assert!(f.db.list_messages_for_thread("eva", &thread.id, 20).unwrap().is_empty());
+        // The launch is settled: later polls do not ask wb again for it.
+        let calls = f.status_calls();
+        assert!(poll_workbench_into_inbox(&f.cfg, &f.db).unwrap().finished.is_empty());
+        assert_eq!(f.status_calls(), calls);
     }
 }
