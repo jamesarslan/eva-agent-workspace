@@ -916,6 +916,40 @@
       "triggers": false
     },
     {
+      "id": "blender",
+      "label": "Blender",
+      "category": "3d",
+      "publisher": "Blender Lab",
+      "summary": "Make, render and export 3D scenes and models (such as .glb) in Blender, inspect .blend files, and search the Blender Python and manual docs.",
+      "transport": "stdio",
+      "auth": "none",
+      "server": {
+        "command": "uvx",
+        "args": ["--from", "git+https://projects.blender.org/lab/blender_mcp.git@v1.0.3#subdirectory=mcp", "blender-mcp"],
+        "env": {"BLENDER_PATH": "{blender_path}"}
+      },
+      "fields": [
+        {"slot": "blender_path", "label": "Blender program", "secret": false, "required": false, "kind": "path",
+         "help": "Leave empty to use blender on your PATH. On a Mac it is /Applications/Blender.app/Contents/MacOS/Blender.", "placeholder": "/Applications/Blender.app/Contents/MacOS/Blender"}
+      ],
+      "setup": [
+        "Install Blender 5.1 or newer, and install uv, which starts the server.",
+        "If blender is not on your PATH, enter the full path of the Blender program here.",
+        "Tools whose names end in _for_cli start Blender in the background themselves, so they work without a screen, also on a server. The documentation search tools need no Blender at all.",
+        "The other tools work with a Blender that is already running with Blender Lab's MCP add-on turned on. Without a screen, start it with blender --background file.blend --command blender_mcp.",
+        "The first start fetches the server from projects.blender.org, so it is slower than later starts."
+      ],
+      "scopes_note": "No account or key. Blender runs with your own rights on this computer.",
+      "read_only_option": {"note": "The server has no read-only switch. Let only the documentation and summary tools run without asking; keep the code and render tools asking."},
+      "docs_url": "https://www.blender.org/lab/mcp-server/",
+      "licence": "GPL-3.0-or-later",
+      "version": "v1.0.3",
+      "requires": ["uv"],
+      "network": "projects.blender.org when uv first fetches the server. The live tools reach a running Blender on this computer.",
+      "warning": "Its code tools run any Python inside Blender with your rights, so they can read, change or delete your files.",
+      "triggers": false
+    },
+    {
       "id": "workbench-voice",
       "label": "Workbench Voice Calls (built-in)",
       "category": "voice",

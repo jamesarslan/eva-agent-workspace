@@ -62,7 +62,7 @@ impl Vault for CountingVault {
 #[test]
 fn catalogue_entries_classify_reachability_and_needs() {
     let catalog = Catalog::default_shipped().expect("shipped catalog");
-    assert_eq!(catalog.entries().len(), 32);
+    assert_eq!(catalog.entries().len(), 33);
 
     let mut hosted = 0usize;
     let mut local_node = 0usize;
@@ -110,10 +110,10 @@ fn catalogue_entries_classify_reachability_and_needs() {
 
     assert_eq!(hosted, 9);
     assert_eq!(local_node, 13);
-    assert_eq!(local_uv, 5);
+    assert_eq!(local_uv, 6);
     assert_eq!(local_python, 4);
     assert_eq!(not_tool_server, 1);
-    assert_eq!(hosted + local_node + local_uv + local_python + not_tool_server, 32);
+    assert_eq!(hosted + local_node + local_uv + local_python + not_tool_server, 33);
 }
 
 #[test]
@@ -308,6 +308,70 @@ fn mcp_config_for_local_stdio_entries_node_uv_and_python() {
         }
         other => panic!("expected Stdio transport, got {other:?}"),
     }
+}
+
+#[test]
+fn mcp_config_for_blender_passes_the_optional_program_path_only_when_set() {
+    let tmp = TempDir::new().unwrap();
+    let store = PluginStore::with_default_catalog(tmp.path(), MemoryVault::new()).unwrap();
+    let uv_only = FakeProgramLookup::new(&["uv"]);
+
+    // Without a path, the server finds `blender` on PATH, so no BLENDER_PATH is set.
+    let plain = store
+        .save_account("blender", "Local", &BTreeMap::new(), &BTreeMap::new(), None, &[])
+        .unwrap();
+    assert!(plain.ready);
+    let cfg = store.mcp_config(&plain.id, &uv_only).unwrap();
+    assert!(cfg.allowed_without_asking.is_empty());
+    match &cfg.transport {
+        TransportConfig::Stdio {
+            command,
+            args,
+            env,
+            secret_env,
+        } => {
+            assert_eq!(command, "uvx");
+            assert_eq!(
+                args,
+                &[
+                    "--from",
+                    "git+https://projects.blender.org/lab/blender_mcp.git@v1.0.3#subdirectory=mcp",
+                    "blender-mcp",
+                ]
+            );
+            assert!(env.is_empty());
+            assert!(secret_env.is_empty());
+        }
+        other => panic!("expected Stdio transport, got {other:?}"),
+    }
+
+    // With a path, it is passed as BLENDER_PATH.
+    let mac = "/Applications/Blender.app/Contents/MacOS/Blender";
+    let with_path = store
+        .save_account(
+            "blender",
+            "Mac",
+            &map(&[("blender_path", mac)]),
+            &BTreeMap::new(),
+            None,
+            &[],
+        )
+        .unwrap();
+    let cfg = store.mcp_config(&with_path.id, &uv_only).unwrap();
+    match &cfg.transport {
+        TransportConfig::Stdio { env, .. } => {
+            assert_eq!(env.get("BLENDER_PATH").map(String::as_str), Some(mac));
+            assert_eq!(env.len(), 1);
+        }
+        other => panic!("expected Stdio transport, got {other:?}"),
+    }
+
+    // uv is the only program Eva checks for before starting it.
+    let err = store
+        .mcp_config(&plain.id, &FakeProgramLookup::new(&["node", "python"]))
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::MissingProgram);
+    assert!(err.to_string().contains("uv"), "unexpected message: {err}");
 }
 
 #[test]
