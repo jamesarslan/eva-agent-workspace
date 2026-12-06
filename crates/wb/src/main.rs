@@ -1069,8 +1069,9 @@ fn dump_headless_frame(tab: usize, demo: bool, width: u16, height: u16) -> io::R
         app.populate_demo();
     }
     let backend = TestBackend::new(width, height);
-    let mut terminal = Terminal::new(backend)?;
-    terminal.draw(|f| draw_ui(f, &app))?;
+    // The in-memory screen cannot fail: its error type has no values.
+    let Ok(mut terminal) = Terminal::new(backend);
+    let Ok(_) = terminal.draw(|f| draw_ui(f, &app));
     let buf = terminal.backend().buffer();
     let mut rows = Vec::with_capacity(height as usize);
     for y in 0..height {

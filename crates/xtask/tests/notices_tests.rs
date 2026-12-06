@@ -8,12 +8,12 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 
 use common::{
-    fake_toolchain_reply, fixture_metadata, set_package_field, APACHE_TEXT, FIXTURE_TRIPLE,
-    MIT_TEXT,
+    fake_toolchain_reply, fixture_metadata, set_package_field, APACHE_TEXT, FIXTURE_TREE,
+    FIXTURE_TRIPLE, MIT_TEXT,
 };
 use xtask::notices::{
-    disallowed_licences, generate_notices, normalise_licence_text, notices_from_metadata,
-    third_party_packages,
+    disallowed_licences, generate_notices, normalise_licence_text, notices_from_cargo,
+    shipped_packages, third_party_packages,
 };
 use xtask::runner::{CommandOutput, CommandRunner, CommandSpec};
 
@@ -31,14 +31,14 @@ impl CommandRunner for FakeRunner {
 }
 
 fn render(meta: &Value) -> Result<String, String> {
-    notices_from_metadata(&meta.to_string(), FIXTURE_TRIPLE)
+    notices_from_cargo(&meta.to_string(), FIXTURE_TREE, FIXTURE_TRIPLE)
 }
 
 #[test]
-fn graph_walk_keeps_normal_dependencies_of_the_shipped_programs_only() {
+fn only_the_packages_cargo_tree_lists_are_named() {
     let tmp = TempDir::new().unwrap();
     let meta = fixture_metadata(tmp.path());
-    let packages = third_party_packages(&meta.to_string()).expect("walk graph");
+    let packages = third_party_packages(&meta.to_string(), FIXTURE_TREE).expect("package list");
     let listed: Vec<String> = packages
         .iter()
         .map(|p| format!("{} {}", p.name, p.version))
@@ -62,6 +62,7 @@ fn graph_walk_keeps_normal_dependencies_of_the_shipped_programs_only() {
         "dev-child",
         "build-only",
         "tool-only",
+        "optional-only",
         "demo-cli",
         "ws-core",
     ] {
@@ -81,16 +82,69 @@ fn graph_walk_keeps_normal_dependencies_of_the_shipped_programs_only() {
 }
 
 #[test]
-fn graph_walk_needs_a_package_for_every_shipped_program() {
+fn every_shipped_program_needs_a_workspace_package() {
     let tmp = TempDir::new().unwrap();
     let mut meta = fixture_metadata(tmp.path());
+    assert_eq!(
+        shipped_packages(&meta.to_string()).unwrap(),
+        vec!["demo-cli", "demo-daemon", "demo-wb", "demo-evals"]
+    );
     for pkg in meta["packages"].as_array_mut().unwrap() {
         if pkg["name"] == "demo-evals" {
             pkg["targets"] = json!([{"name": "demo_evals", "kind": ["lib"]}]);
         }
     }
-    let err = third_party_packages(&meta.to_string()).unwrap_err();
+    let err = shipped_packages(&meta.to_string()).unwrap_err();
+    assert_eq!(
+        err,
+        "No workspace package in `cargo metadata` builds the program `eva-evals`."
+    );
+    let err = third_party_packages(&meta.to_string(), FIXTURE_TREE).unwrap_err();
     assert!(err.contains("`eva-evals`"), "unexpected err: {err}");
+}
+
+#[test]
+fn cargo_tree_output_must_match_cargo_metadata() {
+    let tmp = TempDir::new().unwrap();
+    let meta = fixture_metadata(tmp.path()).to_string();
+
+    let unknown = format!("{FIXTURE_TREE}zeta v3.0.0\n");
+    assert_eq!(
+        third_party_packages(&meta, &unknown).unwrap_err(),
+        "`cargo tree` lists `zeta 3.0.0`, but `cargo metadata` does not describe it."
+    );
+
+    let other_version = FIXTURE_TREE.replace("gamma v2.0.0", "gamma v2.0.1");
+    assert!(third_party_packages(&meta, &other_version)
+        .unwrap_err()
+        .contains("`gamma 2.0.1`"));
+
+    let unreadable = format!("{FIXTURE_TREE}zeta\n");
+    assert_eq!(
+        third_party_packages(&meta, &unreadable).unwrap_err(),
+        "could not read the `cargo tree` line `zeta`."
+    );
+
+    let without_wb = FIXTURE_TREE.replace("demo-wb v0.1.0 (/ws/demo-wb)\n", "");
+    assert_eq!(
+        third_party_packages(&meta, &without_wb).unwrap_err(),
+        "`cargo tree` does not list the workspace package `demo-wb`."
+    );
+
+    let mut twice: Value = serde_json::from_str(&meta).unwrap();
+    let mut copy = twice["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "gamma")
+        .unwrap()
+        .clone();
+    copy["id"] = json!("git+https://example.com/gamma#gamma@2.0.0");
+    twice["packages"].as_array_mut().unwrap().push(copy);
+    assert_eq!(
+        third_party_packages(&twice.to_string(), FIXTURE_TREE).unwrap_err(),
+        "`cargo metadata` describes more than one package `gamma 2.0.0`, so the notices cannot tell which one is built."
+    );
 }
 
 #[test]
@@ -180,7 +234,7 @@ fn output_is_deterministic_and_has_no_local_paths() {
 }
 
 #[test]
-fn generate_notices_asks_rustc_for_the_target_and_filters_metadata_by_it() {
+fn generate_notices_asks_rustc_for_the_target_and_cargo_for_that_target() {
     let tmp = TempDir::new().unwrap();
     let meta = fixture_metadata(tmp.path()).to_string();
     let runner = FakeRunner {
@@ -188,10 +242,13 @@ fn generate_notices_asks_rustc_for_the_target_and_filters_metadata_by_it() {
         calls: RefCell::new(Vec::new()),
     };
     let text = generate_notices(&runner, tmp.path()).expect("generate");
-    assert_eq!(text, notices_from_metadata(&meta, FIXTURE_TRIPLE).unwrap());
+    assert_eq!(
+        text,
+        notices_from_cargo(&meta, FIXTURE_TREE, FIXTURE_TRIPLE).unwrap()
+    );
 
     let calls = runner.calls.borrow();
-    assert_eq!(calls.len(), 2);
+    assert_eq!(calls.len(), 3);
     assert_eq!(calls[0].program, "rustc");
     assert_eq!(calls[0].args, vec!["-vV"]);
     assert_eq!(calls[1].program, "cargo");
@@ -207,6 +264,31 @@ fn generate_notices_asks_rustc_for_the_target_and_filters_metadata_by_it() {
         ]
     );
     assert_eq!(calls[1].cwd, tmp.path());
+    assert_eq!(calls[2].program, "cargo");
+    assert_eq!(
+        calls[2].args,
+        vec![
+            "tree",
+            "--locked",
+            "--target",
+            FIXTURE_TRIPLE,
+            "--edges",
+            "normal",
+            "--prefix",
+            "none",
+            "--format",
+            "{p}",
+            "--package",
+            "demo-cli",
+            "--package",
+            "demo-daemon",
+            "--package",
+            "demo-wb",
+            "--package",
+            "demo-evals",
+        ]
+    );
+    assert_eq!(calls[2].cwd, tmp.path());
 }
 
 #[test]

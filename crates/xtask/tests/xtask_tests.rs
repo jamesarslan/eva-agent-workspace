@@ -549,13 +549,15 @@ fn run_dist_and_run_sizes_with_fake_runner() {
     check_bundle(&res.bundle_path).expect("built bundle must pass --check");
 
     let calls = runner.calls();
-    assert_eq!(calls.len(), 4);
+    assert_eq!(calls.len(), 5);
     assert_eq!(calls[0].program, "rustc");
     assert_eq!(calls[1].program, "cargo");
     assert_eq!(calls[1].args[0], "metadata");
     assert_eq!(calls[2].program, "cargo");
-    assert_eq!(calls[2].args[0], "build");
-    assert_eq!(calls[3].program, "git");
+    assert_eq!(calls[2].args[0], "tree");
+    assert_eq!(calls[3].program, "cargo");
+    assert_eq!(calls[3].args[0], "build");
+    assert_eq!(calls[4].program, "git");
 
     // sizes should not invoke cargo again since binaries already exist
     let report = run_sizes(ws, &runner, "").expect("run_sizes");
@@ -564,7 +566,7 @@ fn run_dist_and_run_sizes_with_fake_runner() {
     assert!(report.contains("wb"));
     assert!(report.contains("eva-evals"));
     assert!(report.contains("3840 bytes"));
-    assert_eq!(runner.calls().len(), 4, "sizes should reuse existing binaries");
+    assert_eq!(runner.calls().len(), 5, "sizes should reuse existing binaries");
 }
 
 #[test]
@@ -2669,8 +2671,12 @@ fn run_dist_ships_the_generated_notices_text() {
     let ws = tmp.path();
     notices_test_workspace(ws);
     let metadata = fixture_metadata(&ws.join("deps")).to_string();
-    let expected = xtask::notices::notices_from_metadata(&metadata, common::FIXTURE_TRIPLE)
-        .expect("fixture notices");
+    let expected = xtask::notices::notices_from_cargo(
+        &metadata,
+        common::FIXTURE_TREE,
+        common::FIXTURE_TRIPLE,
+    )
+    .expect("fixture notices");
     let runner = notices_test_runner(ws, metadata);
     let privacy = HostPrivacyInfo {
         home_paths: vec!["/home/fakeuser".to_string()],

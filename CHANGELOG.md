@@ -14,6 +14,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 
 - `cargo run -p xtask -- dist --check` can now be run without a `<bundle>` argument; when omitted it checks the default archive for the current platform under `target/dist/` (passing an explicit `<bundle>` path still works).
+- `wb` now uses ratatui 0.30 and crossterm 0.29, and `eva` uses crossterm 0.29. This removes `lru` 0.12, which has a reported soundness problem (its `IterMut` breaks Rust's borrowing rules). The `wb` screens look the same as before.
+- `THIRD-PARTY-NOTICES.txt` now names only the third-party packages that are really built into `eva`, `eva-d`, `wb` and `eva-evals`. The list now comes from `cargo tree`, and the licences still come from `cargo metadata`. Before, the list came from the dependency graph in `cargo metadata`, which also holds optional dependencies that the build leaves off, so it named some packages that are never built (on macOS, four packages that only Linux builds use).
 
 ### Fixed
 
