@@ -129,6 +129,8 @@ fn catalog_shipped_is_complete_and_pinned() {
             } else {
                 let pkg = args.iter().find(|a| !a.starts_with('-')).unwrap();
                 let (_, ver) = pkg.rsplit_once('@').expect("pinned version");
+                // A git source pins a tag and may name a subdirectory after `#`.
+                let ver = ver.split_once('#').map_or(ver, |(tag, _)| tag);
                 assert_eq!(svc.entry.version, ver);
             }
             assert!(!serde_json::to_string(args).unwrap().contains('{'));

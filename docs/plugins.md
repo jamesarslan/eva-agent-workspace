@@ -12,7 +12,7 @@ eva plugins
 
 (`eva plugins list` prints the same list.)
 
-Browse the built-in catalogue of `32` services, or filter it by a word:
+Browse the built-in catalogue of `33` services, or filter it by a word:
 
 ```sh
 eva plugins catalogue
@@ -112,6 +112,34 @@ plugins = ["github-work"]
 
 When an agent calls a plugin tool that is not on the account's allowlist, the chat pauses and shows an inline approval card. See [Safety](safety.md).
 
+## Blender
+
+The `blender` service starts the MCP server that Blender Lab publishes ([documentation](https://www.blender.org/lab/mcp-server/), release `v1.0.3`, GPL-3.0-or-later). Use it to make and render 3D scenes, export models such as `.glb`, inspect `.blend` files, and look up the Blender Python API and the Blender manual.
+
+You need Blender 5.1 or newer and uv. There is no account and no key. Eva starts the server with `uvx --from git+https://projects.blender.org/lab/blender_mcp.git@v1.0.3#subdirectory=mcp blender-mcp`; the first start fetches it from projects.blender.org. If that first start takes longer than Eva waits for a plugin to start (15 seconds), run the same command once in a terminal, stop it with Ctrl+C when it waits for input, and try again: uv keeps the server for later starts. If `blender` is not on your `PATH`, give the path of the Blender program when you add the account (it is passed to the server as `BLENDER_PATH`):
+
+```sh
+eva plugins add blender studio --field blender_path=/Applications/Blender.app/Contents/MacOS/Blender
+eva plugins tools blender-studio
+```
+
+It works on a server with no screen. Tools whose names end in `_for_cli` (such as `execute_blender_code_for_cli` and `get_blendfile_summary_datablocks_for_cli`) start `blender --background` themselves for each call, and `search_api_docs`, `search_manual_docs` and `get_python_api_docs` need no Blender at all. The other tools (such as `execute_blender_code`, `get_objects_summary`, `render_viewport_to_path`, the screenshot tools and the `jump_to_*` tools) work with a Blender that is already running with Blender Lab's MCP add-on turned on, by default on `localhost` port `9876`. Without a screen, start one with `blender --background file.blend --command blender_mcp`.
+
+**Warning:** the code tools (`execute_blender_code`, `execute_blender_code_for_cli`) run any Python inside Blender with your rights, so they can read, change or delete your files. Keep them asking. Allow only the documentation and summary tools by name:
+
+```sh
+eva plugins allow blender-studio search_api_docs search_manual_docs get_python_api_docs \
+  get_blendfile_summary_datablocks_for_cli get_blendfile_summary_missing_files_for_cli \
+  get_blendfile_summary_of_linked_libraries_for_cli get_blendfile_summary_path_info_for_cli \
+  get_blendfile_summary_usage_guess_for_cli
+```
+
+With a running Blender, the same summary tools without `_for_cli`, `get_objects_summary` and `get_object_detail_summary` only read as well.
+
+Do not use `eva plugins allow blender-studio --read-only` for this server: it marks `render_viewport_to_path`, which writes an image file, and the screenshot tools as read-only, so they would run without asking too.
+
+In chat, the list of plugins Eva can load names it with its one-line summary (as `blender` in `eva-d` chat, by account name such as `blender-studio` in `eva chat` and `eva run`), and she loads its tools when a request needs Blender. Eva waits up to 60 seconds for one tool call, so a long render may need to be split or made smaller.
+
 ## What each kind of plugin needs on this computer
 
 Each entry in the catalogue uses one of three transports:
@@ -119,7 +147,7 @@ Each entry in the catalogue uses one of three transports:
 | Kind | Count | How Eva reaches it | What it needs on this computer |
 |---|---|---|---|
 | Hosted over HTTPS (`http`) | 9 | Streamable HTTP (`eva-mcp`) to the provider's hosted MCP endpoint (for example `github`, `linear`, `stripe`, `cloudflare`, `context7`, `exa`, `firecrawl-cloud`, `huggingface`, `vapi`). | Network access and the service's account key if required. No local runtime needed. |
-| Local program over `stdio` | 22 | Starts a local subprocess and speaks MCP over standard input/output. | The required command on `PATH`: `npx` (Node.js) for 13 services, `uvx` (uv / Python) for 5 services, or `python` for 4 built-in local scripts. |
+| Local program over `stdio` | 23 | Starts a local subprocess and speaks MCP over standard input/output. | The required command on `PATH`: `npx` (Node.js) for 13 services, `uvx` (uv / Python) for 6 services, or `python` for 4 built-in local scripts. |
 | Not a tool server (`none`) | 1 | Used by mail triggers rather than MCP (`imap`). | An IMAP account and key. |
 
 Before starting a `stdio` plugin, Eva checks `PATH` for the required local program and returns a clear error if it is not installed.
