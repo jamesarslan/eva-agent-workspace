@@ -415,6 +415,61 @@ fn tool_call_arguments_in_pieces() {
 }
 
 #[test]
+fn tool_call_cut_off_by_the_output_limit_is_asked_for_again() {
+    let tmp = TempDir::new("cut-off-call");
+    std::fs::write(tmp.path().join("note.txt"), "hello").unwrap();
+    let ws = Workspace::new(tmp.path()).unwrap();
+    let mut session = Session::create(tmp.path().join(".sessions"), "s1").unwrap();
+
+    let (url, rx) = serve_canned(vec![
+        // The reply runs into the output limit in the middle of the arguments.
+        CannedResponse::Sse(vec![
+            sse_tool_call_delta(0, Some("c1"), Some("read_file"), Some(r#"{"path":"note.tx"#)),
+            sse_finish_chunk("length"),
+        ]),
+        CannedResponse::Sse(vec![
+            sse_tool_call_delta(0, Some("c2"), Some("read_file"), Some(r#"{"path":"note.txt"}"#)),
+            sse_finish_chunk("tool_calls"),
+        ]),
+        CannedResponse::Sse(vec![
+            sse_text_chunk("The note says hello."),
+            sse_finish_chunk("stop"),
+        ]),
+    ]);
+
+    let client = OpenAiClient::new(OpenAiConfig::new(url, "local-model"));
+    let harness = Harness::new(ws, HarnessConfig::default());
+    let mut gate = ApprovalGate::allow_all();
+    let cancel = AtomicBool::new(false);
+
+    let result = harness
+        .run_turn(&client, &mut session, "Read the note", &mut gate, &cancel, &mut |_| {})
+        .unwrap();
+
+    assert_eq!(result.stop_reason, StopReason::Completed);
+    assert_eq!(result.answer, "The note says hello.");
+
+    let req1: Value = serde_json::from_str(&rx.recv().unwrap().body).unwrap();
+    assert!(req1.get("chat_template_kwargs").is_none());
+
+    // The half-written call goes back as well-formed JSON, the model is told it was cut off,
+    // and this one call thinks less so the whole limit is there for the call.
+    let req2: Value = serde_json::from_str(&rx.recv().unwrap().body).unwrap();
+    let msgs = req2["messages"].as_array().unwrap();
+    let sent_back = msgs
+        .iter()
+        .find_map(|m| m["tool_calls"][0]["function"]["arguments"].as_str())
+        .unwrap();
+    assert_eq!(sent_back, "{}");
+    let told = msgs.last().unwrap()["content"].as_str().unwrap();
+    assert!(told.contains("was cut off"), "{told}");
+    assert_eq!(req2["chat_template_kwargs"]["enable_thinking"], json!(false));
+
+    let req3: Value = serde_json::from_str(&rx.recv().unwrap().body).unwrap();
+    assert!(req3.get("chat_template_kwargs").is_none());
+}
+
+#[test]
 fn invalid_json_and_schema_mismatch_do_not_stop_loop() {
     let tmp = TempDir::new("bad-args");
     let ws = Workspace::new(tmp.path()).unwrap();

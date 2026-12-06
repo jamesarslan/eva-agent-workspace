@@ -440,6 +440,11 @@ pub(crate) fn invalid_args_finish_phrase(tool_name: &str, args: &Value) -> Strin
     format!("Could not finish {action}: invalid arguments")
 }
 
+pub(crate) fn cut_off_call_finish_phrase(tool_name: &str) -> String {
+    let action = tool_action_phrase(tool_name, &Value::Null);
+    format!("Could not finish {action}: the request was cut short")
+}
+
 fn failure_phrase(tool_name: &str, args: &Value, output: &ToolOutput) -> String {
     let raw_summary = output
         .summary

@@ -19,6 +19,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - On Windows, `eva doctor` now checks `PATHEXT` executable shims (`.EXE`, `.CMD`, `.BAT`, `.COM`) before extensionless files in `PATH`, so npm-installed agent CLIs (`pi`, `codex`, `opencode`) report their real versions instead of `version unknown`.
 - On Windows, `eva factory new` and factory folder normalization now strip the `\\?\` verbatim canonical path prefix before saving recipes or comparing folder keys.
 - `wb` now skips untracked build-artifact directories (`target/`, `__pycache__/`, `node_modules/`, `.pytest_cache/`, `.mypy_cache/`) when staging changes in repositories without a `.gitignore`, preventing compiled binaries and bytecode caches from being committed (already-tracked files inside those directories are still staged normally, and `.gitignore` is never modified).
+- **A tool call cut off by the output limit no longer ends the chat turn.** When a local model ran into its output limit in the middle of a tool call, the half-written call went back to the model server, `llama-server` answered HTTP 500 ("Failed to parse tool call arguments as JSON"), and the chat fell back to the older engine, which has no tools. Now the call goes back well-formed, the model is told it was cut off and to send a shorter call, and that next call thinks less so the whole limit is there for the call.
+- `thinking_headroom_tokens` on an `"openai"` lane is now added to the output limit in chat, as it already was for `"vertex"` lanes. See [docs/models-and-lanes.md](docs/models-and-lanes.md).
 
 ## [0.11.0] - 2026-12-06
 

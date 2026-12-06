@@ -90,7 +90,7 @@ Common fields supported on every lane:
 - `read_only`: whether this lane is restricted to read-only work (`false` by default).
 - `timeout_secs`: request timeout in seconds.
 - `max_output_tokens`: optional cap on answer length for this lane.
-- `thinking_headroom_tokens`: extra output token room added for model thinking (used by `"vertex"` lanes, default `6144`).
+- `thinking_headroom_tokens`: extra output token room added for model thinking. `"vertex"` lanes use `6144` by default. `"openai"` lanes use `0` by default; set it for a local model that thinks before it answers, because local servers count thinking against the output limit.
 - `thinking_level`: thinking budget hint for `"vertex"` lanes (`"low"`, `"medium"`, `"high"`, or `""` for model default).
 
 ## Example `[[lanes]]` configuration

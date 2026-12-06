@@ -545,6 +545,24 @@ fn lane_to_model_maps_vertex_limits_openai_and_rejects_cli() {
 }
 
 #[test]
+fn openai_lane_adds_its_thinking_room_to_the_output_limit() {
+    let server = LoopbackServer::start(vec![CannedResponse::openai_text("openai ok")]);
+    let opts = LaneModelOptions::new();
+
+    let mut lane = openai_lane("oa-think", "Local Server", &server.base_url, false);
+    lane.limits.thinking_headroom_tokens = 3000;
+    let built = lane_to_model(&lane, ModelPurpose::Reasoning, &opts).unwrap();
+    built
+        .model
+        .complete(&[Message::user("hi")], &[], &mut |_| {})
+        .unwrap();
+
+    let reqs = server.recorded();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].body["max_tokens"], json!(1024 + 3000));
+}
+
+#[test]
 fn failover_when_first_lane_down_and_second_answers_clean_session() {
     let tmp = TempDir::new("failover");
     let workspace = Workspace::new(&tmp.path).unwrap();

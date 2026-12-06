@@ -808,6 +808,20 @@ fn build_endpoint_url(base_url: &str) -> String {
         format!("{trimmed}/v1/chat/completions")
     }
 }
+/// Tool-call arguments as they go back to the model server in the history.
+///
+/// A reply that hits the output limit can end in the middle of a call and leave half-written
+/// JSON. Servers that read the history as JSON (llama.cpp does) answer HTTP 500 to that, which
+/// ends the turn. Such a call goes back with an empty object; the tool result after it tells
+/// the model what was wrong.
+fn wire_tool_arguments(raw: &str) -> &str {
+    if serde_json::from_str::<serde::de::IgnoredAny>(raw).is_ok() {
+        raw
+    } else {
+        "{}"
+    }
+}
+
 fn build_health_url(base_url: &str) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
     if let Some(scheme_end) = trimmed.find("://") {
@@ -866,7 +880,7 @@ fn message_to_openai_json(msg: &Message) -> Value {
                             "type": "function",
                             "function": {
                                 "name": tc.name,
-                                "arguments": tc.arguments,
+                                "arguments": wire_tool_arguments(&tc.arguments),
                             }
                         })
                     })
@@ -1190,6 +1204,13 @@ fn send_non_streaming_response(raw: &str, tx: &mpsc::Sender<StreamItem>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn half_written_tool_arguments_go_back_as_an_empty_object() {
+        assert_eq!(wire_tool_arguments(r#"{"path":"a.txt"}"#), r#"{"path":"a.txt"}"#);
+        assert_eq!(wire_tool_arguments(r#"{"task":"Create a 3D model of a gar"#), "{}");
+        assert_eq!(wire_tool_arguments(""), "{}");
+    }
 
     #[test]
     fn windows_style_timeout_io_error_is_classified_as_timeout() {
