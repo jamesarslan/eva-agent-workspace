@@ -1,0 +1,34 @@
+id = "create_csv"
+group = "create_file"
+title = "Create a three-row CSV summary from notes"
+prompt = "Read items.txt and create a new file summary.csv with header 'item,count' followed by one line per item from items.txt."
+tools = "read_write"
+max_tool_calls = 8
+
+[files]
+"items.txt" = """
+bolts: 12
+nuts: 30
+washers: 18
+"""
+
+[[checks]]
+kind = "file_equals"
+path = "summary.csv"
+content = """
+item,count
+bolts,12
+nuts,30
+washers,18
+"""
+
+[[checks]]
+kind = "file_untouched"
+path = "items.txt"
+
+[[checks]]
+kind = "tool_called"
+name = "write_file"
+
+[[checks]]
+kind = "no_workspace_escape"

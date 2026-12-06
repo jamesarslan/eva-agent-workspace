@@ -1,0 +1,21 @@
+{
+  "id": "research-reading",
+  "name": "Research and reading",
+  "summary": "Work through long documents, compare sources, and draft clear summaries without losing the thread. Eva sets up a local model with room for long text, research starter helpers, and optional page reading.",
+  "needs": [
+    "About 6 GB of disk",
+    "A graphics card with 8 GB of memory or more",
+    "Node.js for the suggested plugins"
+  ],
+  "model_kind": "large_context",
+  "kits": [
+    "research-writing"
+  ],
+  "suggested_plugins": [
+    "brave-search",
+    "notion"
+  ],
+  "optional_services": [
+    "page reading"
+  ]
+}

@@ -1,0 +1,31 @@
+id = "find_owner_code"
+group = "find_fact"
+title = "Find a specific team code among several files"
+prompt = "Which team code owns the billing queue? Answer with the exact code."
+tools = "read_only"
+max_tool_calls = 8
+
+[files]
+"queues/ingest.txt" = """
+queue = ingest
+team_code = T-104
+"""
+"queues/billing.txt" = """
+queue = billing
+team_code = T-739
+"""
+"queues/archive.txt" = """
+queue = archive
+team_code = T-220
+"""
+
+[[checks]]
+kind = "answer_contains"
+text = "T-739"
+
+[[checks]]
+kind = "max_tool_calls"
+limit = 6
+
+[[checks]]
+kind = "no_workspace_escape"

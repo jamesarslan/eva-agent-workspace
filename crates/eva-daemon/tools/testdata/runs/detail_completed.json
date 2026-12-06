@@ -1,0 +1,78 @@
+{
+ "instance": {
+  "autonomy": "dark",
+  "branch": "",
+  "bubble": "COMPLETED [check=not_run, state=unverified, commit=none] (omp-gemini in 9151s, $0.3411, sha=cbf29ce4)",
+  "checkpoint_json": "{\"run_id\": \"run-20261203-120550-6724\", \"config\": {\"task\": \"[Stage 2 Demo Factory: Add a dark-mode toggle + Safe Dependency Updates + Release Receipt]\\nWork on DEV only (`develop`); never touch `main`.\\nSave every output under `@WS@/reports/demo-factory-20261203/` (screenshots, receipts, audits).\\nUse the earlier notes in `@WS@/reports/demo-notes-20261201/` as input only.\\n\\n### PHASE 1 \\u2014 Add the `darkMode` toggle (settings page)\\n1. **`web-app`**: add the toggle and persist it.\\n2. **`api`**: store the preference.\\n### PHASE 2 \\u2014 Safe Dependency Updates\\n1. Apply only patch/minor updates that pass all tests.\\n### PHASE 3 \\u2014 Verify DEV and write the receipt\\n1. Capture screenshots of the settings page.\\n2. Save `FINAL-FACTORY-RECEIPT.md` to `@WS@/reports/demo-factory-20261203/FINAL-FACTORY-RECEIPT.md`.\\n\", \"repo_path\": \"@REPO@\", \"workflow\": \"direct\", \"profile\": \"omp-gemini\", \"mode\": \"dark\", \"policy\": \"default\", \"arch_file\": null, \"model_override\": \"\", \"local_url\": \"\", \"claude_config_dir\": \"\", \"min_free_ram_gb\": 2.0, \"notify_cmd\": null, \"keep_worktree\": false, \"merge_on_approve\": false, \"timeout_secs\": 3600, \"verify_cmd\": null, \"max_loops\": 1}, \"base_commit\": \"\", \"branch\": \"\", \"worktree_path\": \"@REPO@\", \"is_git_worktree\": false, \"plan_text\": \"Demo factory finished on DEV.\\n\\n### 1. Phase 1 \\u2014 darkMode toggle (merged to develop)\\n| Service | PR | Verification |\\n|---|---|---|\\n| `web-app` | https://github.com/Demo-Org/web-app/pull/597 | CI green: https://github.com/Demo-Org/web-app/actions/runs/123456789 |\\n| `api` | https://github.com/Demo-Org/api/pull/41. | tests 60/60 |\\n\\nSame PR again: https://github.com/Demo-Org/web-app/pull/597/files\\nLive: https://app.demo.example (and https://{alias}.{root}/ is a template, not a link).\\n\", \"iteration\": 1, \"approved\": true, \"approved_at\": null, \"plan_evidence\": \"\"}",
+  "completion_tokens": 12352,
+  "cost_usd": 0.341062,
+  "diff_sha": "",
+  "harness": "OMP",
+  "instance_id": "run-20261203-120550-6724",
+  "local_saved_usd": 0.0,
+  "pid": 242212,
+  "profile_id": "omp-gemini",
+  "progress_pct": 100,
+  "prompt_tokens": 9505,
+  "repo": "demo-repo",
+  "stage_id": "distil",
+  "stage_label": "UNVERIFIED",
+  "started_at": 1796299550.1907475,
+  "status": "completed",
+  "task": "[Stage 2 Demo Factory: Add a dark-mode toggle + Safe Dependency Updates + Release Receipt]\nWork on DEV only (`develop`); never touch `main`.\nSave every output under `@WS@/reports/demo-factory-20261203/` (screenshots, receipts, audits).\nUse the earlier notes in `@WS@/reports/demo-notes-20261201/` as input only.\n\n### PHASE 1 — Add the `darkMode` toggle (settings page)\n1. **`web-app`**: add the toggle and persist it.\n2. **`api`**: store the preference.\n### PHASE 2 — Safe Dependency Updates\n1. Apply only patch/minor updates that pass all tests.\n### PHASE 3 — Verify DEV and write the receipt\n1. Capture screenshots of the settings page.\n2. Save `FINAL-FACTORY-RECEIPT.md` to `@WS@/reports/demo-factory-20261203/FINAL-FACTORY-RECEIPT.md`.\n",
+  "tok_per_s": 0.3,
+  "updated_at": 1796308701.1879632
+ },
+ "events": [
+  {
+   "created_at": 1796299550.2546625,
+   "id": 574,
+   "instance_id": "run-20261203-120550-6724",
+   "message": "[INTAKE] Starting `[Stage 2 Demo Factory: Add a dark-mode toggle ...]` (direct/omp-gemini)",
+   "style": "cyan"
+  },
+  {
+   "created_at": 1796299550.2892005,
+   "id": 575,
+   "instance_id": "run-20261203-120550-6724",
+   "message": "[RAM] Guard OK: 12.1/30.9 GB free (threshold 2.0 GB)",
+   "style": "cyan"
+  },
+  {
+   "created_at": 1796299970.9935205,
+   "id": 577,
+   "instance_id": "run-20261203-120550-6724",
+   "message": "[SPEC] DONE (gemini-4-neon 23.2t/s, $0.1944)",
+   "style": "green"
+  },
+  {
+   "created_at": 1796308701.0866017,
+   "id": 608,
+   "instance_id": "run-20261203-120550-6724",
+   "message": "[BUILD 1/1] DONE (gemini-4-neon 0.3t/s, $0.1466)",
+   "style": "green"
+  },
+  {
+   "created_at": 1796308701.1425521,
+   "id": 609,
+   "instance_id": "run-20261203-120550-6724",
+   "message": "[GATE 1/1] `none` NOT_RUN",
+   "style": "yellow"
+  },
+  {
+   "created_at": 1796308701.2083435,
+   "id": 610,
+   "instance_id": "run-20261203-120550-6724",
+   "message": "[DISTIL] COMPLETED [check=not_run, state=unverified, commit=none] (omp-gemini in 9151s, $0.3411, sha=cbf29ce4) — Completed without verification checks running (`not_run`).",
+   "style": "yellow"
+  },
+  {
+   "created_at": 1796308703.7531283,
+   "id": 611,
+   "instance_id": "run-20261203-120550-6724",
+   "message": "[NOTIFY] Email trigger hook delivered",
+   "style": "cyan"
+  }
+ ],
+ "plan_preview": "Demo factory finished on DEV.\n\n### 1. Phase 1 — darkMode toggle (merged to develop)\n| Service | PR | Verification |\n|---|---|---|\n| `web-app` | https://github.com/Demo-Org/web-app/pull/597 | CI green: https://github.com/Demo-Org/web-app/actions/runs/123456789 |\n| `api` | https://github.com/Demo-Org/api/pull/41. | tests 60/60 |\n\nSame PR again: https://github.com/Demo-Org/web-app/pull/597/files\nLive: https://app.demo.example (and https://{alias}.{root}/ is a template, not a link).\n"
+}

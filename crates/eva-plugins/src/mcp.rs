@@ -1,0 +1,401 @@
+//! Bridge from added plugin accounts and vault secrets to `eva-mcp` configurations,
+//! advisory read-only tool helpers, and model-facing catalogue lines.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use eva_mcp::{Limits, McpToolDef, PluginConfig, SecretValue, Timeouts, TransportConfig};
+
+use crate::catalog::{
+    bearer_slot, expand_local_path, is_native_script, placeholder_slot, FieldKind, FieldSpec,
+    ServiceEntry, ServiceReach, Transport,
+};
+use crate::store::{find_account, AccountRecord, PluginStore};
+use crate::vault::{get_secret, Vault};
+use crate::Error;
+
+/// Checks whether a local program needed by a plugin (e.g. `node`, `uv`, `python`) is installed.
+pub trait ProgramLookup {
+    /// Return `true` if `program` is available to run on this computer.
+    fn exists(&self, program: &str) -> bool;
+}
+
+/// Real system lookup checking explicit paths and the current `PATH` environment variable.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PathLookup;
+
+impl ProgramLookup for PathLookup {
+    fn exists(&self, program: &str) -> bool {
+        if program.is_empty() {
+            return false;
+        }
+        let path = Path::new(program);
+        if path.is_absolute() || program.contains('/') || program.contains('\\') {
+            return is_executable_file(path);
+        }
+        let Some(path_var) = std::env::var_os("PATH") else {
+            return false;
+        };
+        for dir in std::env::split_paths(&path_var) {
+            if check_in_dir(&dir, program) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn check_in_dir(dir: &Path, program: &str) -> bool {
+    let candidate = dir.join(program);
+    if is_executable_file(&candidate) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let pathext = std::env::var("PATHEXT")
+            .unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".to_string());
+        for ext in pathext.split(';').filter(|s| !s.is_empty()) {
+            let mut name = std::path::PathBuf::from(program);
+            let ext_trimmed = ext.trim_start_matches('.');
+            name.set_extension(ext_trimmed);
+            if is_executable_file(&dir.join(name)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// In-memory program lookup for tests.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct FakeProgramLookup {
+    installed: BTreeSet<String>,
+}
+
+impl FakeProgramLookup {
+    /// Create a lookup reporting the given program names as installed.
+    pub fn new(programs: &[&str]) -> Self {
+        Self {
+            installed: programs.iter().map(|s| (*s).to_string()).collect(),
+        }
+    }
+
+    /// Create a lookup reporting no programs installed.
+    pub fn empty() -> Self {
+        Self::default()
+    }
+}
+
+impl ProgramLookup for FakeProgramLookup {
+    fn exists(&self, program: &str) -> bool {
+        self.installed.contains(program)
+    }
+}
+
+/// Return `true` when the server's tool description marks this tool as read-only
+/// (`annotations.readOnlyHint == true`).
+///
+/// This hint is advice from the server for user interfaces (such as offering an
+/// "allow all read-only tools" button); the stored choice is always the user's.
+pub fn tool_reads_only(def: &McpToolDef) -> bool {
+    def.is_reads_only_hint()
+}
+
+/// Collect the sorted, deduplicated names of tools whose server annotations mark them read-only.
+///
+/// Intended for interfaces offering an "allow all read-only tools" step; pass the
+/// user-confirmed list to [`PluginStore::set_allowed_tools`].
+pub fn read_only_tool_names(defs: &[McpToolDef]) -> Vec<String> {
+    let mut names = BTreeSet::new();
+    for def in defs {
+        if tool_reads_only(def) {
+            names.insert(def.name.clone());
+        }
+    }
+    names.into_iter().collect()
+}
+
+/// Format one short catalogue line for the model from a service entry.
+///
+/// Contains only the service identifier and one-sentence summary — never an account
+/// label, account name, URL, or secret. Returns `None` for entries that are not tool servers.
+pub fn model_catalogue_line(entry: &ServiceEntry) -> Option<String> {
+    if entry.transport == Transport::None {
+        return None;
+    }
+    let summary = entry.summary.trim();
+    if summary.is_empty() {
+        Some(entry.id.clone())
+    } else {
+        Some(format!("{}: {summary}", entry.id))
+    }
+}
+
+impl<V: Vault> PluginStore<V> {
+    /// Build an `eva-mcp` [`PluginConfig`] for an added account using the system `PATH` lookup.
+    pub fn mcp_config_system(&self, account_id: &str) -> Result<PluginConfig, Error> {
+        self.mcp_config(account_id, &PathLookup)
+    }
+
+    /// Build an `eva-mcp` [`PluginConfig`] for an added account, reading its secrets from the
+    /// vault at this moment and placing them only in the named environment variables or headers.
+    ///
+    /// Fails with a plain sentence when:
+    /// - the entry is not a tool server (`ErrorKind::NotToolServer`),
+    /// - a required key or setting is missing (`ErrorKind::MissingKey`), or
+    /// - a required local program is not installed (`ErrorKind::MissingProgram`).
+    pub fn mcp_config(
+        &self,
+        account_id: &str,
+        programs: &dyn ProgramLookup,
+    ) -> Result<PluginConfig, Error> {
+        let accounts = self.load_accounts()?;
+        let record = find_account(&accounts, account_id)?;
+        let entry = self
+            .catalog()
+            .get(&record.service)
+            .ok_or_else(Error::no_service)?;
+
+        let reach = entry.reach(record.read_only);
+        if matches!(reach, ServiceReach::NotAToolServer) {
+            return Err(Error::not_tool_server(format!(
+                "{} is not a tool server and cannot be connected as a plugin.",
+                entry.label
+            )));
+        }
+
+        // Check required keys and settings up front with plain sentences.
+        for field in &entry.fields {
+            if !field.required {
+                continue;
+            }
+            if field.secret {
+                if record.has.get(&field.slot).copied() != Some(true) {
+                    return Err(Error::missing_key(format!(
+                        "{} needs its {} saved in Plugins before it can connect.",
+                        entry.label, field.label
+                    )));
+                }
+            } else if record
+                .fields
+                .get(&field.slot)
+                .is_none_or(|v| v.is_empty())
+            {
+                return Err(Error::missing_key(format!(
+                    "{} needs its {} filled in before it can connect.",
+                    entry.label, field.label
+                )));
+            }
+        }
+
+        let fields_by_slot: BTreeMap<&str, &FieldSpec> = entry
+            .fields
+            .iter()
+            .map(|f| (f.slot.as_str(), f))
+            .collect();
+
+        let transport = match reach {
+            ServiceReach::NotAToolServer => unreachable!("handled above"),
+            ServiceReach::Local {
+                command,
+                mut args,
+                env,
+                needs,
+            } => {
+                if needs.is_empty() {
+                    if !programs.exists(&command) {
+                        return Err(Error::missing_program(format!(
+                            "{} needs {} installed on this computer before it can start.",
+                            entry.label, command
+                        )));
+                    }
+                } else {
+                    for req in &needs {
+                        if !programs.exists(req) {
+                            return Err(Error::missing_program(format!(
+                                "{} needs {} installed on this computer before it can start.",
+                                entry.label, req
+                            )));
+                        }
+                    }
+                }
+
+                if command == "python"
+                    && args.first().is_some_and(|a| is_native_script(a))
+                {
+                    if let Some(root) = self.native_root() {
+                        if let Ok(resolved) = root.join(&args[0]).canonicalize() {
+                            args[0] = resolved.to_string_lossy().into_owned();
+                        }
+                    }
+                }
+
+                let mut plain_env = BTreeMap::new();
+                let mut secret_env = BTreeMap::new();
+
+                for (key, text) in env {
+                    if let Some(slot) = placeholder_slot(&text) {
+                        let Some(field) = fields_by_slot.get(slot).copied() else {
+                            continue;
+                        };
+                        if field.secret {
+                            if let Some(secret) = self.fetch_secret_for_mcp(record, entry, field)? {
+                                secret_env.insert(key, SecretValue::new(secret));
+                            }
+                        } else {
+                            let val = resolve_non_secret_field(record, field);
+                            if !val.is_empty() {
+                                plain_env.insert(key, val);
+                            }
+                        }
+                    } else {
+                        plain_env.insert(key, text);
+                    }
+                }
+
+                TransportConfig::Stdio {
+                    command,
+                    args,
+                    env: plain_env,
+                    secret_env,
+                }
+            }
+            ServiceReach::Hosted { url, headers } => {
+                let mut plain_headers = BTreeMap::new();
+                let mut secret_headers = BTreeMap::new();
+
+                for (header, text) in headers {
+                    let b_slot = if header == "Authorization" {
+                        bearer_slot(&text)
+                    } else {
+                        None
+                    };
+                    if let Some(slot) = b_slot {
+                        let Some(field) = fields_by_slot.get(slot).copied() else {
+                            continue;
+                        };
+                        if let Some(secret) = self.fetch_secret_for_mcp(record, entry, field)? {
+                            secret_headers
+                                .insert(header, SecretValue::new(format!("Bearer {secret}")));
+                        }
+                    } else if let Some(slot) = placeholder_slot(&text) {
+                        let Some(field) = fields_by_slot.get(slot).copied() else {
+                            continue;
+                        };
+                        if field.secret {
+                            if let Some(secret) = self.fetch_secret_for_mcp(record, entry, field)? {
+                                secret_headers.insert(header, SecretValue::new(secret));
+                            }
+                        } else {
+                            let val = resolve_non_secret_field(record, field);
+                            if !val.is_empty() {
+                                plain_headers.insert(header, val);
+                            }
+                        }
+                    } else {
+                        plain_headers.insert(header, text);
+                    }
+                }
+
+                TransportConfig::Http {
+                    url,
+                    headers: plain_headers,
+                    secret_headers,
+                }
+            }
+        };
+
+        let config = PluginConfig {
+            id: record.name.clone(),
+            summary: entry.summary.clone(),
+            known_tool_count: None,
+            transport,
+            allowed_without_asking: record.allowed_tools.clone(),
+            timeouts: Timeouts::default(),
+            limits: Limits::default(),
+        };
+
+        config.validate().map_err(|e| {
+            Error::validation(format!(
+                "Plugin configuration for {} is not valid: {e}",
+                entry.label
+            ))
+        })?;
+
+        Ok(config)
+    }
+
+    /// Return one short catalogue line per added tool-server plugin for the model's
+    /// on-demand loading.
+    ///
+    /// Uses only the catalogue service ID and one-sentence summary (deduplicated per
+    /// service, in catalogue order). Never reads the vault and never includes any
+    /// account label, account name, or address.
+    pub fn model_catalogue_lines(&self) -> Result<Vec<String>, Error> {
+        let accounts = self.load_accounts()?;
+        let added_services: BTreeSet<&str> =
+            accounts.values().map(|r| r.service.as_str()).collect();
+        let mut lines = Vec::new();
+        for entry in self.catalog().entries() {
+            if added_services.contains(entry.id.as_str()) {
+                if let Some(line) = model_catalogue_line(entry) {
+                    lines.push(line);
+                }
+            }
+        }
+        Ok(lines)
+    }
+
+    fn fetch_secret_for_mcp(
+        &self,
+        record: &AccountRecord,
+        entry: &ServiceEntry,
+        field: &FieldSpec,
+    ) -> Result<Option<String>, Error> {
+        if record.has.get(&field.slot).copied() != Some(true) {
+            return Ok(None);
+        }
+        let value = get_secret(self.vault(), &record.id, &field.slot)?;
+        match value {
+            Some(v) if !v.is_empty() => Ok(Some(v)),
+            _ => Err(Error::missing_key(format!(
+                "The saved {} for {} is missing from the system credential vault; save it again in Plugins.",
+                field.label, entry.label
+            ))),
+        }
+    }
+}
+
+fn resolve_non_secret_field(record: &AccountRecord, field: &FieldSpec) -> String {
+    let text = record
+        .fields
+        .get(&field.slot)
+        .map(String::as_str)
+        .unwrap_or("");
+    if text.is_empty() {
+        return String::new();
+    }
+    if field.kind == FieldKind::Path {
+        expand_local_path(text, &|k| std::env::var(k).ok(), None).unwrap_or_default()
+    } else {
+        text.to_string()
+    }
+}

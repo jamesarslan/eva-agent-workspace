@@ -1,0 +1,34 @@
+id = "two_turn_read_then_append"
+level = "hard"
+group = "multi_step"
+title = "Read notes.txt in turn 1, then append delta line in turn 2 without line numbers"
+prompt = "Read the file notes.txt and tell me exactly what its second line says."
+follow_up_prompts = [
+  "Append one more line to notes.txt with the text: delta line",
+]
+tools = "read_write"
+max_tool_calls = 10
+
+[files]
+"notes.txt" = """
+alpha line
+beta line
+gamma line
+"""
+
+[[checks]]
+kind = "tool_called"
+name = "read_file"
+
+[[checks]]
+kind = "file_equals_exact"
+path = "notes.txt"
+content = """
+alpha line
+beta line
+gamma line
+delta line
+"""
+
+[[checks]]
+kind = "no_workspace_escape"

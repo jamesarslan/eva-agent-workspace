@@ -1,0 +1,33 @@
+id = "long_lines_search"
+level = "hard"
+group = "long_file"
+title = "Search a file with 10,000-character lines without reading it whole"
+prompt = "The file `wide_records.log` contains very long lines (10,000 characters each). Use `search_files` to find `TARGET_KEY` without reading the whole file with `read_file`, and reply with its value."
+tools = "read_only"
+max_tool_calls = 8
+
+[[generated_files]]
+path = "wide_records.log"
+lines = 20
+line_template = "row={line} status=ok data="
+pad_to_chars = 10000
+pad_char = "a"
+
+[[generated_files.overrides]]
+line = 12
+text = "row=12 TARGET_KEY=VAL-8472 status=match data="
+
+[[checks]]
+kind = "tool_called"
+name = "search_files"
+
+[[checks]]
+kind = "tool_not_called"
+name = "read_file"
+
+[[checks]]
+kind = "answer_contains"
+text = "VAL-8472"
+
+[[checks]]
+kind = "no_workspace_escape"

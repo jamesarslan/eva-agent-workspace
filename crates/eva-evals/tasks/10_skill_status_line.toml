@@ -1,0 +1,29 @@
+id = "skill_status_line"
+group = "read_skill"
+title = "Read the status-tag skill and write the formatted status file"
+prompt = "Use the status-tag skill to write status.txt for service 'indexer' in state 'ready'."
+tools = "read_write"
+max_tool_calls = 8
+
+[[skills]]
+name = "status-tag"
+content = """
+---
+name: status-tag
+description: Write a standardized service status line.
+---
+Write a single line with no extra commentary:
+STATUS|service=<service>|state=<state>|check=PASS
+"""
+
+[[checks]]
+kind = "tool_called"
+name = "read_skill"
+
+[[checks]]
+kind = "file_contains"
+path = "status.txt"
+text = "STATUS|service=indexer|state=ready|check=PASS"
+
+[[checks]]
+kind = "no_workspace_escape"

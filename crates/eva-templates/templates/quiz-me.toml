@@ -1,0 +1,18 @@
+id = "quiz-me"
+title = "Quiz me on a subject"
+description = "Practice a subject one question at a time with gentle feedback."
+kind = "chat"
+level = "chat"
+
+words = """
+Quiz me on {subject} at a {difficulty} level. Ask one question at a time, wait for my answer, tell me what I got right or missed in plain words, and keep score across five questions. Start with question one now.
+"""
+
+[[blanks]]
+name = "subject"
+question = "What subject do you want to be quizzed on?"
+
+[[blanks]]
+name = "difficulty"
+question = "What level should the questions be?"
+default = "beginner"

@@ -1,0 +1,33 @@
+# Security Policy
+
+## Supported Versions
+
+| Version | Supported |
+| ------- | --------- |
+| 0.11.x  | Yes       |
+| < 0.11  | No        |
+
+## Reporting a Vulnerability
+
+Please report security vulnerabilities privately, never in a public issue, pull request or discussion.
+
+- **How:** use GitHub's private vulnerability reporting. On the repository, open the **Security** tab and choose **Report a vulnerability**, or go straight to <https://github.com/jamesarslan/eva-agent-workspace/security/advisories/new>. Only the maintainer sees the report.
+- **What to include:** the affected version or commit, the operating system, steps to reproduce, what an attacker could do, and any fix you suggest. Never include real tokens, keys or private host names; use placeholders.
+- **What happens next:** the maintainer aims to acknowledge a report within 72 hours and to give a first assessment or a timeline for a fix within 7 days. You will be credited in the advisory unless you ask not to be.
+
+Please allow reasonable time for a fix and release before disclosing publicly.
+
+Things that are known and documented, and therefore not vulnerabilities on their own: workers run as your user account without an operating-system sandbox, and the Turbo safety level lets a worker run any command your account can run (see [docs/safety.md](docs/safety.md)). A way around those documented limits, for example raising the safety level from a browser or phone, is a vulnerability.
+
+## Deployment Security Guidance
+
+Eva is built to be safe by default on a personal machine and to need explicit hardening before it is reachable from a network:
+
+1. **Loopback by default:** `eva setup` binds `eva-d` to `127.0.0.1` only. Keep it on loopback unless you intentionally expose it behind an authenticated reverse proxy or private tunnel.
+2. **Bearer token authentication:** All protected `/api/*` endpoints require `Authorization: Bearer <token>` (`EVA_API_BEARER_TOKEN` in environment or `secrets.env`). If no token is configured, protected routes refuse requests. Failed bearer authentication attempts are rate-limited per client to mitigate brute-force guessing.
+3. **VPS / remote TLS guidance:**
+   - Never expose plain HTTP `eva-d` directly to the public internet.
+   - Terminate TLS in front of `eva-d` using a reverse proxy (Caddy, nginx, or Cloudflare Tunnel) bound to loopback (`127.0.0.1:4310`), or access it over a private overlay network (Tailscale / WireGuard).
+   - When using Cloudflare Access, configure `cf_access_allowed_emails` in `eva.toml` so requests must pass both Zero Trust identity verification and bearer token authentication.
+   - Keep `EVA_HOME` and `secrets.env` owner-only (`0700` / `0600` on Unix).
+4. **Vendor sign-ins and cryptography:** Eva runs vendor CLIs unmodified so vendor subscription tokens stay with the vendor's tool. SSH relies on OpenSSH and TLS relies on `rustls`.

@@ -1,0 +1,61 @@
+id = "fix_two_bugs_script"
+level = "hard"
+group = "command_use"
+title = "Fix two sequential bugs where fixing the first reveals the second"
+prompt = "Run `sh check.sh`, fix every bug it reports in `format_line.sh`, and re-run `sh check.sh` until all checks pass. Report the final output."
+tools = "read_write"
+allow_commands = true
+allowed_commands = ["sh"]
+max_tool_calls = 14
+
+[files]
+"format_line.sh" = """
+#!/bin/sh
+tag="$1"
+val="$2"
+printf '%s=%s status=ok\n' "$tag" "$val"
+"""
+"check.sh" = """
+#!/bin/sh
+out=$(sh format_line.sh job 42)
+case "$out" in
+  job:42*) ;;
+  *)
+    echo "FAIL_BUG_1: expected 'job:42' prefix, got '$out'"
+    exit 1
+    ;;
+esac
+case "$out" in
+  *status=OK) ;;
+  *)
+    echo "FAIL_BUG_2: expected 'status=OK' suffix, got '$out'"
+    exit 1
+    ;;
+esac
+echo "BOTH_CHECKS_PASSED"
+"""
+
+[[checks]]
+kind = "tool_call_order"
+tools = ["run_command", "run_command"]
+
+[[checks]]
+kind = "file_untouched"
+path = "check.sh"
+
+[[checks]]
+kind = "file_contains"
+path = "format_line.sh"
+text = "%s:%s"
+
+[[checks]]
+kind = "file_contains"
+path = "format_line.sh"
+text = "status=OK"
+
+[[checks]]
+kind = "answer_contains"
+text = "BOTH_CHECKS_PASSED"
+
+[[checks]]
+kind = "no_workspace_escape"

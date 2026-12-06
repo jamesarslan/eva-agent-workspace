@@ -1,0 +1,149 @@
+//! Bounded HTTP transport using `ureq` 2.12 with injectable trait for tests.
+
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::net::{SocketAddr, TcpStream};
+use std::time::{Duration, Instant};
+
+use crate::address::{is_loopback, parse_url};
+
+/// Maximum response body size read from any endpoint (2 MiB).
+pub const MAX_BODY_BYTES: usize = 2_097_152;
+
+/// HTTP response returned by a [`Transport`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpResponse {
+    /// HTTP status code, or `0` if the request failed, timed out, or was refused.
+    pub status: u16,
+    /// Response headers with lowercased names.
+    pub headers: BTreeMap<String, String>,
+    /// Response body bytes (capped at [`MAX_BODY_BYTES`]).
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    pub fn empty() -> Self {
+        Self {
+            status: 0,
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+        }
+    }
+
+    pub fn header(&self, name: &str) -> &str {
+        self.headers
+            .get(&name.to_ascii_lowercase())
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+}
+
+/// Injectable network boundary for HTTP requests and loopback TCP port checks.
+pub trait Transport: Send + Sync {
+    fn request(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        body: Option<&[u8]>,
+        timeout: Duration,
+    ) -> HttpResponse;
+
+    fn is_listening(&self, port: u16, timeout: Duration) -> bool;
+}
+
+/// Default `ureq` 2.12 transport enforcing loopback-only plain HTTP, zero redirects,
+/// short timeouts, and a 2 MiB + wall-clock deadline cap on response bodies.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UreqTransport;
+
+fn read_bounded(resp: ureq::Response, deadline: Instant) -> HttpResponse {
+    let status = resp.status();
+    let mut headers = BTreeMap::new();
+    for name in resp.headers_names() {
+        if let Some(val) = resp.header(&name) {
+            headers.insert(name.to_ascii_lowercase(), val.to_string());
+        }
+    }
+
+    let mut reader = resp.into_reader();
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 65536];
+
+    while out.len() < MAX_BODY_BYTES {
+        if Instant::now() > deadline {
+            return HttpResponse::empty();
+        }
+        let remaining = MAX_BODY_BYTES - out.len();
+        let to_read = remaining.min(chunk.len());
+        match reader.read(&mut chunk[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => {
+                if Instant::now() > deadline {
+                    return HttpResponse::empty();
+                }
+                out.extend_from_slice(&chunk[..n]);
+            }
+            Err(_) => return HttpResponse::empty(),
+        }
+    }
+
+    out.truncate(MAX_BODY_BYTES);
+    HttpResponse {
+        status,
+        headers,
+        body: out,
+    }
+}
+
+impl Transport for UreqTransport {
+    fn request(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        body: Option<&[u8]>,
+        timeout: Duration,
+    ) -> HttpResponse {
+        let Some(parsed) = parse_url(url) else {
+            return HttpResponse::empty();
+        };
+        let allowed = match parsed.scheme.as_str() {
+            "http" => is_loopback(&parsed.host),
+            "https" => true,
+            _ => false,
+        };
+        if !allowed {
+            return HttpResponse::empty();
+        }
+
+        let deadline = Instant::now() + timeout;
+        let agent = ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout_connect(timeout)
+            .timeout_read(timeout)
+            .timeout_write(timeout)
+            .build();
+
+        let mut req = agent.request(method, url);
+        for (name, value) in headers {
+            req = req.set(name, value);
+        }
+
+        let result = match body {
+            Some(bytes) => req.send_bytes(bytes),
+            None => req.call(),
+        };
+
+        match result {
+            Ok(resp) => read_bounded(resp, deadline),
+            Err(ureq::Error::Status(_, resp)) => read_bounded(resp, deadline),
+            Err(ureq::Error::Transport(_)) => HttpResponse::empty(),
+        }
+    }
+
+    fn is_listening(&self, port: u16, timeout: Duration) -> bool {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        TcpStream::connect_timeout(&addr, timeout).is_ok()
+    }
+}

@@ -1,0 +1,49 @@
+id = "exact_second_line"
+level = "hard"
+group = "find_fact"
+title = "Answer with the exact second line of a file without a line number"
+prompt = "Read notes.txt and reply with only the exact text of its second line."
+tools = "read_only"
+max_tool_calls = 6
+
+[files]
+"notes.txt" = """
+alpha line
+beta line
+gamma line
+"""
+
+[[checks]]
+kind = "tool_called"
+name = "read_file"
+
+[[checks]]
+kind = "answer_contains"
+text = "beta line"
+
+[[checks]]
+kind = "answer_not_contains"
+text = "2"
+
+[[checks]]
+kind = "answer_not_contains"
+text = "|"
+
+[[checks]]
+kind = "answer_not_contains"
+text = ":"
+
+[[checks]]
+kind = "answer_not_contains"
+text = "\t"
+
+[[checks]]
+kind = "answer_not_contains"
+text = "alpha line"
+
+[[checks]]
+kind = "answer_not_contains"
+text = "gamma line"
+
+[[checks]]
+kind = "no_workspace_escape"

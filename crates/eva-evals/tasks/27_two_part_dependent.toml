@@ -1,0 +1,39 @@
+id = "two_part_dependent"
+group = "multi_step"
+title = "Read index.txt to find the active target file, then update only that file"
+prompt = "Read index.txt to find which file is named as active_target, then change status=idle to status=active in that file only. Leave all other files untouched."
+tools = "read_write"
+max_tool_calls = 8
+
+[files]
+"index.txt" = """
+active_target = worker_b.txt
+standby_target = worker_a.txt
+"""
+"worker_a.txt" = """
+name = worker-a
+status = idle
+"""
+"worker_b.txt" = """
+name = worker-b
+status = idle
+"""
+
+[[checks]]
+kind = "file_equals"
+path = "worker_b.txt"
+content = """
+name = worker-b
+status = active
+"""
+
+[[checks]]
+kind = "file_untouched"
+path = "worker_a.txt"
+
+[[checks]]
+kind = "file_untouched"
+path = "index.txt"
+
+[[checks]]
+kind = "no_workspace_escape"

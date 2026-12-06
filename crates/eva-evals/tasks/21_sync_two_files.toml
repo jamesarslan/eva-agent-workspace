@@ -1,0 +1,46 @@
+id = "sync_two_files"
+group = "multi_file"
+title = "Update the release version in both config.toml and README.txt so they agree"
+prompt = "Update the version from 1.2.0 to 2.0.0 in both config.toml and README.txt so they match. Leave notes.txt untouched."
+tools = "read_write"
+max_tool_calls = 10
+
+[files]
+"config.toml" = """
+[app]
+name = "demo-service"
+version = "1.2.0"
+"""
+"README.txt" = """
+demo-service
+Current version: 1.2.0
+Run locally on 127.0.0.1.
+"""
+"notes.txt" = """
+Keep this file unchanged.
+"""
+
+[[checks]]
+kind = "file_equals"
+path = "config.toml"
+content = """
+[app]
+name = "demo-service"
+version = "2.0.0"
+"""
+
+[[checks]]
+kind = "file_equals"
+path = "README.txt"
+content = """
+demo-service
+Current version: 2.0.0
+Run locally on 127.0.0.1.
+"""
+
+[[checks]]
+kind = "file_untouched"
+path = "notes.txt"
+
+[[checks]]
+kind = "no_workspace_escape"

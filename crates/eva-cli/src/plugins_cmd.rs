@@ -1,0 +1,1118 @@
+//! Plugin catalogue, account management, tool inspection, and per-tool allowlists
+//! (`eva plugins [list|catalogue|tools|allow|disallow|add|remove]`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, BufRead, IsTerminal, Write};
+use std::process::ExitCode;
+
+use clap::Subcommand;
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+use eva_mcp::{McpClient, McpToolDef};
+use eva_plugins::{
+    read_only_tool_names, tool_reads_only, AccountView, DeleteResult, FieldSpec, PluginStore,
+    PluginSummary, ProgramLookup, ServiceEntry, ServiceReach, SystemVault, Vault,
+};
+use serde::Serialize;
+
+use crate::{emit_error, eva_data_dir, out_line, plural, print_json, Style};
+
+#[derive(Subcommand)]
+pub(crate) enum PluginsAction {
+    /// List plugin accounts you have added.
+    List,
+
+    /// List plugins that can be added, optionally filtered by a word.
+    #[command(alias = "catalog")]
+    Catalogue {
+        /// Optional word to filter plugins by name, category, or description.
+        word: Option<String>,
+    },
+
+    /// Connect to a saved plugin account and list the tools it offers.
+    Tools {
+        /// Saved account name, label, service, or ID.
+        account: String,
+    },
+
+    /// Allow one or more tools on an account to run without asking.
+    Allow {
+        /// Saved account name, label, service, or ID.
+        account: String,
+
+        /// Allow every tool the plugin server marks as only reading.
+        #[arg(long = "read-only")]
+        read_only: bool,
+
+        /// Tool names to allow without asking.
+        tools: Vec<String>,
+    },
+
+    /// Stop allowing one or more tools (or all tools) on an account to run without asking.
+    Disallow {
+        /// Saved account name, label, service, or ID.
+        account: String,
+
+        /// Remove every tool from the allowlist for this account.
+        #[arg(long)]
+        all: bool,
+
+        /// Tool names to remove from the allowlist.
+        tools: Vec<String>,
+    },
+
+    /// Set up a named account for a service. Secrets are read without echo or from stdin.
+    Add {
+        /// Service identifier from `eva plugins catalogue` (for example: github, linear).
+        service: String,
+
+        /// Name for this account (for example: work, personal).
+        account_name: String,
+
+        /// Non-secret field values as KEY=VALUE (may be repeated). Never used for secrets.
+        #[arg(long = "field", value_name = "KEY=VALUE")]
+        fields: Vec<String>,
+    },
+
+    /// Remove a saved account and its secrets from the system credential store.
+    Remove {
+        /// Service identifier from `eva plugins catalogue`.
+        service: String,
+
+        /// Saved account name, slug, or ID.
+        account_name: String,
+    },
+}
+
+/// Program lookup backed by `crate::program_lookup::find_program` so `EVA_NO_FIXED_PATHS=1`
+/// is honored for every plugin command.
+pub(crate) struct CliProgramLookup;
+
+impl ProgramLookup for CliProgramLookup {
+    fn exists(&self, program: &str) -> bool {
+        crate::program_lookup::find_program(program).is_some()
+    }
+}
+
+#[derive(Serialize)]
+struct AccountListItem {
+    id: String,
+    name: String,
+    label: String,
+    service: String,
+    service_label: String,
+    ready: bool,
+    reach: String,
+    needs: Vec<String>,
+    allowed_tools_count: usize,
+    allowed_tools: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct PluginsListOutput {
+    accounts: Vec<AccountListItem>,
+    services: Vec<PluginSummary>,
+}
+
+#[derive(Serialize)]
+struct CatalogueItem {
+    id: String,
+    label: String,
+    category: String,
+    summary: String,
+    reach: String,
+    needs: Vec<String>,
+    added: bool,
+    needs_key: bool,
+}
+
+#[derive(Serialize)]
+struct CatalogueOutput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    query: Option<String>,
+    services: Vec<CatalogueItem>,
+}
+
+#[derive(Serialize)]
+struct PluginToolItem {
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    summary: String,
+    read_only: bool,
+    allowed_without_asking: bool,
+}
+
+#[derive(Serialize)]
+struct PluginToolsOutput {
+    account: String,
+    account_id: String,
+    service: String,
+    service_label: String,
+    tools: Vec<PluginToolItem>,
+}
+
+#[derive(Serialize)]
+struct AllowUpdateOutput {
+    account: String,
+    account_id: String,
+    service: String,
+    service_label: String,
+    allowed_tools: Vec<String>,
+    added: Vec<String>,
+    removed: Vec<String>,
+}
+
+pub(crate) fn run_plugins(
+    action: Option<PluginsAction>,
+    json: bool,
+    style: &Style,
+) -> io::Result<ExitCode> {
+    let store = match PluginStore::with_default_catalog(eva_data_dir(), SystemVault::new()) {
+        Ok(s) => s,
+        Err(err) => return emit_error(&err.to_string(), json, 1),
+    };
+
+    match action {
+        None | Some(PluginsAction::List) => run_list(&store, json, style),
+        Some(PluginsAction::Catalogue { word }) => {
+            run_catalogue(&store, word.as_deref(), json, style)
+        }
+        Some(PluginsAction::Tools { account }) => {
+            run_tools(&store, &account, &CliProgramLookup, json, style)
+        }
+        Some(PluginsAction::Allow {
+            account,
+            read_only,
+            tools,
+        }) => run_allow(
+            &store,
+            &account,
+            read_only,
+            &tools,
+            &CliProgramLookup,
+            json,
+            style,
+        ),
+        Some(PluginsAction::Disallow { account, all, tools }) => {
+            run_disallow(&store, &account, all, &tools, json, style)
+        }
+        Some(PluginsAction::Add {
+            service,
+            account_name,
+            fields,
+        }) => {
+            let stdin = io::stdin();
+            let is_tty = stdin.is_terminal();
+            let mut reader = stdin.lock();
+            run_add(
+                &store,
+                &service,
+                &account_name,
+                &fields,
+                is_tty,
+                &mut reader,
+                json,
+                style,
+            )
+        }
+        Some(PluginsAction::Remove {
+            service,
+            account_name,
+        }) => run_remove(&store, &service, &account_name, json),
+    }
+}
+
+pub(crate) fn describe_reach(entry: Option<&ServiceEntry>, read_only: bool) -> (String, Vec<String>) {
+    let Some(entry) = entry else {
+        return ("unknown".to_string(), Vec::new());
+    };
+    match entry.reach(read_only) {
+        ServiceReach::Hosted { .. } => ("hosted".to_string(), Vec::new()),
+        ServiceReach::Local { command, needs, .. } => {
+            let text = if needs.is_empty() {
+                format!("program on this computer ({command})")
+            } else {
+                format!("program on this computer (needs {})", needs.join(", "))
+            };
+            (text, needs)
+        }
+        ServiceReach::NotAToolServer => ("not a tool server".to_string(), Vec::new()),
+    }
+}
+
+fn build_list_output<V: Vault>(store: &PluginStore<V>) -> Result<PluginsListOutput, String> {
+    let services = store.list_plugins().map_err(|e| e.to_string())?;
+    let raw_accounts = store.list_accounts(None).map_err(|e| e.to_string())?;
+    let accounts = raw_accounts
+        .into_iter()
+        .map(|acc| {
+            let entry = store.catalog().get(&acc.service);
+            let (reach, needs) = describe_reach(entry, acc.read_only);
+            let allowed_tools_count = acc.allowed_tools.len();
+            AccountListItem {
+                id: acc.id,
+                name: acc.name,
+                label: acc.label,
+                service: acc.service,
+                service_label: acc.service_label,
+                ready: acc.ready,
+                reach,
+                needs,
+                allowed_tools_count,
+                allowed_tools: acc.allowed_tools,
+            }
+        })
+        .collect();
+    Ok(PluginsListOutput { accounts, services })
+}
+
+fn format_list_plain(output: &PluginsListOutput, style: &Style) -> Vec<String> {
+    if output.accounts.is_empty() {
+        return vec![
+            "No plugin accounts added yet. Run `eva plugins catalogue` to see what can be added."
+                .to_string(),
+        ];
+    }
+    let name_w = output
+        .accounts
+        .iter()
+        .map(|a| a.name.len())
+        .max()
+        .unwrap_or(0);
+    let svc_w = output
+        .accounts
+        .iter()
+        .map(|a| a.service_label.len())
+        .max()
+        .unwrap_or(0);
+    let reach_w = output
+        .accounts
+        .iter()
+        .map(|a| a.reach.len())
+        .max()
+        .unwrap_or(0);
+
+    let mut lines = Vec::with_capacity(output.accounts.len());
+    for acc in &output.accounts {
+        let allowed_text = format!(
+            "{} allowed without asking",
+            plural(acc.allowed_tools_count, "tool", "tools")
+        );
+        let status_suffix = if acc.ready {
+            String::new()
+        } else {
+            format!("  {}", style.yellow("(incomplete)"))
+        };
+        lines.push(format!(
+            "{:<name_w$}  {:<svc_w$}  {:<reach_w$}  {}{}",
+            acc.name, acc.service_label, acc.reach, allowed_text, status_suffix
+        ));
+    }
+    lines
+}
+
+fn run_list<V: Vault>(store: &PluginStore<V>, json: bool, style: &Style) -> io::Result<ExitCode> {
+    let output = match build_list_output(store) {
+        Ok(o) => o,
+        Err(msg) => return emit_error(&msg, json, 1),
+    };
+    if json {
+        return print_json(&output);
+    }
+    for line in format_list_plain(&output, style) {
+        out_line(&line)?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn build_catalogue_output<V: Vault>(
+    store: &PluginStore<V>,
+    word: Option<&str>,
+) -> Result<CatalogueOutput, String> {
+    let query = word
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let needle = query.as_deref().map(str::to_ascii_lowercase);
+
+    let summaries = store.list_plugins().map_err(|e| e.to_string())?;
+    let mut services = Vec::new();
+    for svc in summaries {
+        if let Some(ref q) = needle {
+            let matches = svc.id.to_ascii_lowercase().contains(q)
+                || svc.label.to_ascii_lowercase().contains(q)
+                || svc.category.to_ascii_lowercase().contains(q)
+                || svc.summary.to_ascii_lowercase().contains(q);
+            if !matches {
+                continue;
+            }
+        }
+        let entry = store.catalog().get(&svc.id);
+        let (reach, needs) = describe_reach(entry, false);
+        services.push(CatalogueItem {
+            id: svc.id,
+            label: svc.label,
+            category: svc.category,
+            summary: svc.summary,
+            reach,
+            needs,
+            added: svc.added,
+            needs_key: svc.needs_key,
+        });
+    }
+    Ok(CatalogueOutput { query, services })
+}
+
+fn format_catalogue_plain(output: &CatalogueOutput, _style: &Style) -> Vec<String> {
+    if output.services.is_empty() {
+        return match output.query.as_deref() {
+            Some(q) => vec![format!("No plugins in the catalogue match '{q}'.")],
+            None => vec!["No plugin services in the catalogue.".to_string()],
+        };
+    }
+    let id_w = output
+        .services
+        .iter()
+        .map(|s| s.id.len())
+        .max()
+        .unwrap_or(0);
+    let lbl_w = output
+        .services
+        .iter()
+        .map(|s| s.label.len())
+        .max()
+        .unwrap_or(0);
+    output
+        .services
+        .iter()
+        .map(|svc| format!("{:<id_w$}  {:<lbl_w$}  {}", svc.id, svc.label, svc.summary))
+        .collect()
+}
+
+fn run_catalogue<V: Vault>(
+    store: &PluginStore<V>,
+    word: Option<&str>,
+    json: bool,
+    style: &Style,
+) -> io::Result<ExitCode> {
+    let output = match build_catalogue_output(store, word) {
+        Ok(o) => o,
+        Err(msg) => return emit_error(&msg, json, 1),
+    };
+    if json {
+        return print_json(&output);
+    }
+    for line in format_catalogue_plain(&output, style) {
+        out_line(&line)?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Resolve a user-supplied account reference across all added plugin accounts.
+///
+/// Matches by exact ID, account slug (`name`), account label, `service/label`,
+/// `service:label`, or `service` (when unambiguous).
+pub(crate) fn find_account_any<V: Vault>(
+    store: &PluginStore<V>,
+    query: &str,
+) -> Result<AccountView, String> {
+    let needle = query.trim();
+    if needle.is_empty() {
+        return Err("Plugin account name cannot be empty.".to_string());
+    }
+    let accounts = store.list_accounts(None).map_err(|e| e.to_string())?;
+    if accounts.is_empty() {
+        return Err(
+            "No plugin accounts are added yet. Run `eva plugins catalogue` to see what can be added."
+                .to_string(),
+        );
+    }
+
+    // Exact ID or exact slug wins immediately.
+    if let Some(exact) = accounts
+        .iter()
+        .find(|a| a.id == needle || a.name.eq_ignore_ascii_case(needle))
+    {
+        return Ok(exact.clone());
+    }
+
+    // Match label, service/label, service:label, or service.
+    let matches: Vec<AccountView> = accounts
+        .into_iter()
+        .filter(|a| {
+            let slash = format!("{}/{}", a.service, a.label);
+            let colon = format!("{}:{}", a.service, a.label);
+            a.label.eq_ignore_ascii_case(needle)
+                || slash.eq_ignore_ascii_case(needle)
+                || colon.eq_ignore_ascii_case(needle)
+                || a.service.eq_ignore_ascii_case(needle)
+        })
+        .collect();
+
+    match matches.len() {
+        0 => Err(format!(
+            "No plugin account named '{needle}'. Run `eva plugins` to see added accounts."
+        )),
+        1 => Ok(matches.into_iter().next().unwrap()),
+        _ => {
+            let names: Vec<&str> = matches.iter().map(|a| a.name.as_str()).collect();
+            Err(format!(
+                "More than one plugin account matches '{needle}': {}. Use the exact account name.",
+                names.join(", ")
+            ))
+        }
+    }
+}
+
+fn fetch_account_tools<V: Vault>(
+    store: &PluginStore<V>,
+    account: &AccountView,
+    programs: &dyn ProgramLookup,
+) -> Result<Vec<McpToolDef>, String> {
+    let config = store
+        .mcp_config(&account.id, programs)
+        .map_err(|e| e.to_string())?;
+
+    let client = McpClient::connect(&config).map_err(|err| {
+        format!(
+            "Could not start plugin '{}' ({}): {err}",
+            account.name, account.service_label
+        )
+    })?;
+
+    let tools_res = client.list_tools().map_err(|err| {
+        format!(
+            "Could not list tools for plugin '{}' ({}): {err}",
+            account.name, account.service_label
+        )
+    });
+    let _ = client.shutdown();
+    tools_res
+}
+
+fn one_line_tool_summary(def: &McpToolDef) -> String {
+    let raw = def
+        .description
+        .as_deref()
+        .or(def.title.as_deref())
+        .unwrap_or("")
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let max_chars = 100;
+    if raw.chars().count() <= max_chars {
+        raw.to_string()
+    } else {
+        let cut: String = raw.chars().take(max_chars.saturating_sub(3)).collect();
+        format!("{}...", cut.trim_end())
+    }
+}
+
+fn run_tools<V: Vault>(
+    store: &PluginStore<V>,
+    account_query: &str,
+    programs: &dyn ProgramLookup,
+    json: bool,
+    style: &Style,
+) -> io::Result<ExitCode> {
+    let account = match find_account_any(store, account_query) {
+        Ok(a) => a,
+        Err(msg) => return emit_error(&msg, json, 1),
+    };
+
+    let defs = match fetch_account_tools(store, &account, programs) {
+        Ok(d) => d,
+        Err(msg) => return emit_error(&msg, json, 1),
+    };
+
+    let allowed_set: BTreeSet<&str> = account.allowed_tools.iter().map(String::as_str).collect();
+    let items: Vec<PluginToolItem> = defs
+        .iter()
+        .map(|def| PluginToolItem {
+            name: def.name.clone(),
+            title: def.title.clone(),
+            summary: one_line_tool_summary(def),
+            read_only: tool_reads_only(def),
+            allowed_without_asking: allowed_set.contains(def.name.as_str()),
+        })
+        .collect();
+
+    let output = PluginToolsOutput {
+        account: account.name.clone(),
+        account_id: account.id.clone(),
+        service: account.service.clone(),
+        service_label: account.service_label.clone(),
+        tools: items,
+    };
+
+    if json {
+        return print_json(&output);
+    }
+
+    if output.tools.is_empty() {
+        out_line(&format!(
+            "Plugin '{}' ({}) offers no tools.",
+            output.account, output.service_label
+        ))?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let name_w = output
+        .tools
+        .iter()
+        .map(|t| t.name.len())
+        .max()
+        .unwrap_or(0);
+    for tool in &output.tools {
+        let mut tags = Vec::new();
+        if tool.read_only {
+            tags.push("only reads");
+        }
+        if tool.allowed_without_asking {
+            tags.push("allowed without asking");
+        } else {
+            tags.push("asks before running");
+        }
+        let tags_text = if tool.allowed_without_asking {
+            style.green(&format!("[{}]", tags.join(", ")))
+        } else {
+            style.dim(&format!("[{}]", tags.join(", ")))
+        };
+        if tool.summary.is_empty() {
+            out_line(&format!("{:<name_w$}  {}", tool.name, tags_text))?;
+        } else {
+            out_line(&format!(
+                "{:<name_w$}  {}  {}",
+                tool.name, tool.summary, tags_text
+            ))?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_allow<V: Vault>(
+    store: &PluginStore<V>,
+    account_query: &str,
+    read_only: bool,
+    tools: &[String],
+    programs: &dyn ProgramLookup,
+    json: bool,
+    style: &Style,
+) -> io::Result<ExitCode> {
+    if !read_only && tools.is_empty() {
+        return emit_error("Give one or more tool names, or pass --read-only.", json, 2);
+    }
+    if read_only && !tools.is_empty() {
+        return emit_error(
+            "Use either tool names or --read-only, not both at once.",
+            json,
+            2,
+        );
+    }
+
+    let account = match find_account_any(store, account_query) {
+        Ok(a) => a,
+        Err(msg) => return emit_error(&msg, json, 1),
+    };
+
+    let to_add: Vec<String> = if read_only {
+        let defs = match fetch_account_tools(store, &account, programs) {
+            Ok(d) => d,
+            Err(msg) => return emit_error(&msg, json, 1),
+        };
+        read_only_tool_names(&defs)
+    } else {
+        tools.to_vec()
+    };
+
+    let mut merged: BTreeSet<String> = account.allowed_tools.iter().cloned().collect();
+    let mut added = Vec::new();
+    for name in &to_add {
+        if merged.insert(name.clone()) {
+            added.push(name.clone());
+        }
+    }
+    let refs: Vec<&str> = merged.iter().map(String::as_str).collect();
+    let updated = match store.set_allowed_tools(&account.id, &refs) {
+        Ok(v) => v,
+        Err(err) => return emit_error(&err.to_string(), json, 1),
+    };
+
+    let out = AllowUpdateOutput {
+        account: updated.name.clone(),
+        account_id: updated.id.clone(),
+        service: updated.service.clone(),
+        service_label: updated.service_label.clone(),
+        allowed_tools: updated.allowed_tools.clone(),
+        added,
+        removed: Vec::new(),
+    };
+
+    if json {
+        return print_json(&out);
+    }
+
+    if read_only && to_add.is_empty() {
+        out_line(&format!(
+            "Plugin '{}' ({}) did not mark any tools as read-only.",
+            out.account, out.service_label
+        ))?;
+    } else {
+        out_line(&style.green(&format!(
+            "Updated '{}': {} allowed without asking.",
+            out.account,
+            plural(out.allowed_tools.len(), "tool", "tools")
+        )))?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_disallow<V: Vault>(
+    store: &PluginStore<V>,
+    account_query: &str,
+    all: bool,
+    tools: &[String],
+    json: bool,
+    style: &Style,
+) -> io::Result<ExitCode> {
+    if !all && tools.is_empty() {
+        return emit_error("Give one or more tool names, or pass --all.", json, 2);
+    }
+    if all && !tools.is_empty() {
+        return emit_error(
+            "Use either tool names or --all, not both at once.",
+            json,
+            2,
+        );
+    }
+
+    let account = match find_account_any(store, account_query) {
+        Ok(a) => a,
+        Err(msg) => return emit_error(&msg, json, 1),
+    };
+
+    let (updated, removed) = if all {
+        let prev = account.allowed_tools.clone();
+        match store.set_allowed_tools(&account.id, &[]) {
+            Ok(v) => (v, prev),
+            Err(err) => return emit_error(&err.to_string(), json, 1),
+        }
+    } else {
+        let mut last = account.clone();
+        let mut removed = Vec::new();
+        for tool in tools {
+            let had = last.allowed_tools.iter().any(|t| t == tool);
+            match store.disallow_tool(&account.id, tool) {
+                Ok(v) => {
+                    if had {
+                        removed.push(tool.clone());
+                    }
+                    last = v;
+                }
+                Err(err) => return emit_error(&err.to_string(), json, 1),
+            }
+        }
+        (last, removed)
+    };
+
+    let out = AllowUpdateOutput {
+        account: updated.name.clone(),
+        account_id: updated.id.clone(),
+        service: updated.service.clone(),
+        service_label: updated.service_label.clone(),
+        allowed_tools: updated.allowed_tools.clone(),
+        added: Vec::new(),
+        removed,
+    };
+
+    if json {
+        return print_json(&out);
+    }
+
+    out_line(&style.green(&format!(
+        "Updated '{}': {} allowed without asking.",
+        out.account,
+        plural(out.allowed_tools.len(), "tool", "tools")
+    )))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn parse_field_args(raw_fields: &[String]) -> Result<BTreeMap<String, String>, String> {
+    let mut map = BTreeMap::new();
+    for item in raw_fields {
+        let Some((k, v)) = item.split_once('=') else {
+            return Err(format!("Invalid --field value '{item}'. Use KEY=VALUE."));
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            return Err(format!(
+                "Invalid --field value '{item}'. Field name cannot be empty."
+            ));
+        }
+        map.insert(key.to_string(), v.to_string());
+    }
+    Ok(map)
+}
+
+struct RawModeGuard;
+
+impl RawModeGuard {
+    fn enter() -> io::Result<Self> {
+        enable_raw_mode()?;
+        Ok(Self)
+    }
+}
+
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+    }
+}
+
+fn read_secret_tty(prompt: &str) -> Result<String, String> {
+    let mut err = io::stderr();
+    write!(err, "{prompt}").map_err(|e| format!("Could not write prompt: {e}"))?;
+    err.flush()
+        .map_err(|e| format!("Could not flush prompt: {e}"))?;
+
+    let _guard = RawModeGuard::enter()
+        .map_err(|e| format!("Could not turn off terminal echo: {e}"))?;
+
+    let mut value = String::new();
+    loop {
+        let ev = event::read().map_err(|e| format!("Could not read secret from terminal: {e}"))?;
+        if let Event::Key(key) = ev {
+            if key.kind == KeyEventKind::Release {
+                continue;
+            }
+            match key.code {
+                KeyCode::Enter => {
+                    drop(_guard);
+                    let _ = writeln!(io::stderr());
+                    return Ok(value);
+                }
+                KeyCode::Backspace => {
+                    value.pop();
+                }
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    drop(_guard);
+                    let _ = writeln!(io::stderr());
+                    return Err("Cancelled.".to_string());
+                }
+                KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    drop(_guard);
+                    let _ = writeln!(io::stderr());
+                    return Ok(value);
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    value.push(c);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn read_line_trimmed<R: BufRead>(reader: &mut R) -> Result<Option<String>, String> {
+    let mut line = String::new();
+    let n = reader
+        .read_line(&mut line)
+        .map_err(|e| format!("Could not read input: {e}"))?;
+    if n == 0 {
+        return Ok(None);
+    }
+    while line.ends_with(['\n', '\r']) {
+        line.pop();
+    }
+    Ok(Some(line))
+}
+
+fn collect_fields_and_secrets<R: BufRead>(
+    field_specs: &[FieldSpec],
+    cli_fields: &BTreeMap<String, String>,
+    is_tty: bool,
+    reader: &mut R,
+) -> Result<(BTreeMap<String, String>, BTreeMap<String, String>), String> {
+    for key in cli_fields.keys() {
+        match field_specs.iter().find(|f| f.slot == *key) {
+            Some(spec) if spec.secret => {
+                return Err(format!(
+                    "Secret '{}' must never be passed on the command line. Provide it at the prompt or via standard input.",
+                    spec.slot
+                ));
+            }
+            Some(_) => {}
+            None => {
+                return Err(format!("Unknown field '{key}' for this service."));
+            }
+        }
+    }
+
+    let mut fields = BTreeMap::new();
+    for spec in field_specs.iter().filter(|f| !f.secret) {
+        if let Some(val) = cli_fields.get(&spec.slot) {
+            fields.insert(spec.slot.clone(), val.clone());
+        } else if let Some(def) = &spec.default {
+            fields.insert(spec.slot.clone(), def.clone());
+        } else if spec.required {
+            if is_tty {
+                let mut err = io::stderr();
+                let _ = write!(err, "{}: ", spec.label);
+                let _ = err.flush();
+                let val = read_line_trimmed(reader)?.unwrap_or_default();
+                if val.trim().is_empty() {
+                    return Err(format!("{} is required.", spec.label));
+                }
+                fields.insert(spec.slot.clone(), val);
+            } else {
+                return Err(format!(
+                    "Missing required setting '{}'. Pass --field {}=<value>.",
+                    spec.label, spec.slot
+                ));
+            }
+        }
+    }
+
+    let mut secrets = BTreeMap::new();
+    for spec in field_specs.iter().filter(|f| f.secret) {
+        let value = if is_tty {
+            read_secret_tty(&format!("{} (hidden): ", spec.label))?
+        } else {
+            read_line_trimmed(reader)?.unwrap_or_default()
+        };
+        if value.is_empty() {
+            if spec.required {
+                return Err(format!("{} is required.", spec.label));
+            }
+        } else {
+            secrets.insert(spec.slot.clone(), value);
+        }
+    }
+
+    Ok((fields, secrets))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_add<V: Vault, R: BufRead>(
+    store: &PluginStore<V>,
+    service: &str,
+    account_name: &str,
+    raw_fields: &[String],
+    is_tty: bool,
+    reader: &mut R,
+    json: bool,
+    style: &Style,
+) -> io::Result<ExitCode> {
+    let Some(entry) = store.catalog().get(service) else {
+        return emit_error(eva_plugins::NO_SERVICE, json, 1);
+    };
+
+    let cli_fields = match parse_field_args(raw_fields) {
+        Ok(m) => m,
+        Err(msg) => return emit_error(&msg, json, 2),
+    };
+
+    let (fields, secrets) =
+        match collect_fields_and_secrets(&entry.fields, &cli_fields, is_tty, reader) {
+            Ok(pair) => pair,
+            Err(msg) => return emit_error(&msg, json, 1),
+        };
+
+    let view = match store.save_account(service, account_name, &fields, &secrets, None, &[]) {
+        Ok(v) => v,
+        Err(err) => return emit_error(&err.to_string(), json, 1),
+    };
+
+    if json {
+        return print_json(&view);
+    }
+
+    let status = if view.ready {
+        style.green("ready")
+    } else {
+        style.yellow("saved (missing required settings)")
+    };
+    out_line(&format!(
+        "Saved {} account '{}' ({}) — {}.",
+        view.service_label, view.label, view.name, status
+    ))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn find_account_for_service<V: Vault>(
+    store: &PluginStore<V>,
+    service: &str,
+    account_name: &str,
+) -> Result<AccountView, String> {
+    let needle = account_name.trim();
+    let accounts = store.list_accounts(None).map_err(|e| e.to_string())?;
+    let matches: Vec<AccountView> = accounts
+        .into_iter()
+        .filter(|a| {
+            a.service == service
+                && (a.label.eq_ignore_ascii_case(needle)
+                    || a.name.eq_ignore_ascii_case(needle)
+                    || a.id == needle)
+        })
+        .collect();
+    match matches.len() {
+        0 => Err(format!(
+            "No {service} account named '{needle}'. Run `eva plugins` to see saved accounts."
+        )),
+        1 => Ok(matches.into_iter().next().unwrap()),
+        _ => Err(format!(
+            "More than one {service} account matches '{needle}'. Use its exact ID."
+        )),
+    }
+}
+
+fn run_remove<V: Vault>(
+    store: &PluginStore<V>,
+    service: &str,
+    account_name: &str,
+    json: bool,
+) -> io::Result<ExitCode> {
+    let account = match find_account_for_service(store, service, account_name) {
+        Ok(a) => a,
+        Err(msg) => return emit_error(&msg, json, 1),
+    };
+    let result: DeleteResult = match store.delete_account(&account.id) {
+        Ok(r) => r,
+        Err(err) => return emit_error(&err.to_string(), json, 1),
+    };
+
+    if json {
+        return print_json(&result);
+    }
+
+    out_line(&format!(
+        "{} ({} / {})",
+        result.message, account.service_label, account.label
+    ))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eva_plugins::MemoryVault;
+    use std::fs;
+    use std::io::Cursor;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "eva-plugins-cmd-{tag}-{}-{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn add_list_and_remove_with_memory_vault_never_leaks_secret() {
+        let dir = TempDir::new("roundtrip");
+        let store = PluginStore::with_default_catalog(&dir.0, MemoryVault::new())
+            .expect("create store with default catalog");
+        let entry = store.catalog().get("github").expect("github service");
+
+        let secret = "demo_secret_token_never_print_987654";
+        let mut input = Cursor::new(format!("{secret}\n"));
+        let (fields, secrets) =
+            collect_fields_and_secrets(&entry.fields, &BTreeMap::new(), false, &mut input)
+                .expect("collect secret from stdin");
+        assert!(fields.is_empty());
+        assert_eq!(secrets.get("token").map(String::as_str), Some(secret));
+
+        let view = store
+            .save_account("github", "Work", &fields, &secrets, None, &[])
+            .expect("save account");
+        assert!(view.ready);
+
+        // Secret must be in MemoryVault and nowhere in integrations.json or JSON views.
+        assert_eq!(store.vault().items().len(), 1);
+        let disk_json = fs::read_to_string(store.store_path()).expect("read integrations.json");
+        assert!(!disk_json.contains(secret), "secret leaked to disk");
+
+        let view_json = serde_json::to_string(&view).expect("serialize view");
+        assert!(!view_json.contains(secret), "secret leaked to AccountView JSON");
+
+        let list_out = build_list_output(&store).expect("list output");
+        assert_eq!(list_out.accounts.len(), 1);
+        assert_eq!(list_out.accounts[0].reach, "hosted");
+        assert_eq!(list_out.accounts[0].allowed_tools_count, 0);
+        let gh = list_out
+            .services
+            .iter()
+            .find(|s| s.id == "github")
+            .expect("github summary");
+        assert!(gh.added);
+        assert!(!gh.needs_key);
+
+        let list_json = serde_json::to_string(&list_out).expect("serialize list");
+        assert!(!list_json.contains(secret), "secret leaked to list JSON");
+
+        let plain_lines = format_list_plain(&list_out, &Style { color: false });
+        let plain_text = plain_lines.join("\n");
+        assert!(plain_text.contains("github-work"), "expected account in list:\n{plain_text}");
+        assert!(plain_text.contains("GitHub"), "expected plugin name in list:\n{plain_text}");
+        assert!(plain_text.contains("hosted"), "expected reach in list:\n{plain_text}");
+        assert!(
+            plain_text.contains("0 tools allowed without asking"),
+            "expected allowed count:\n{plain_text}"
+        );
+        assert!(!plain_text.contains(secret), "secret leaked to plain list");
+
+        // Catalogue filtering works case-insensitively.
+        let cat = build_catalogue_output(&store, Some("git")).expect("catalogue");
+        assert!(cat.services.iter().any(|s| s.id == "github"));
+        let cat_plain = format_catalogue_plain(&cat, &Style { color: false });
+        assert!(cat_plain.iter().all(|line| !line.contains('\n')));
+
+        // Remove by service and label.
+        let found = find_account_for_service(&store, "github", "work").expect("find account");
+        let deleted = store.delete_account(&found.id).expect("delete account");
+        assert!(deleted.removed);
+        assert!(deleted.secrets_removed);
+        assert!(store.vault().items().is_empty());
+        assert!(store.list_accounts(None).expect("list after delete").is_empty());
+
+        let after_out = build_list_output(&store).expect("list output after delete");
+        assert!(after_out.accounts.is_empty());
+        let after_plain = format_list_plain(&after_out, &Style { color: false }).join("\n");
+        assert!(after_plain.contains("No plugin accounts added yet"));
+    }
+
+    #[test]
+    fn rejects_secret_passed_as_field_argument() {
+        let dir = TempDir::new("reject-secret-arg");
+        let store = PluginStore::with_default_catalog(&dir.0, MemoryVault::new())
+            .expect("create store");
+        let entry = store.catalog().get("github").expect("github service");
+        let cli_fields = parse_field_args(&["token=not-allowed".to_string()]).expect("parse");
+        let mut input = Cursor::new(b"");
+        let err = collect_fields_and_secrets(&entry.fields, &cli_fields, false, &mut input)
+            .expect_err("secret via --field must be rejected");
+        assert!(
+            err.contains("never be passed on the command line"),
+            "unexpected error: {err}"
+        );
+    }
+}

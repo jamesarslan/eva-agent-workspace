@@ -1,0 +1,1736 @@
+// Settings view: How much to show, Appearance, Connection, Phone, Safety level, who does the work,
+// the models in order, Setup guide, and About.
+
+import { clear, el, formatDateTime } from "./dom.js";
+import {
+  chip,
+  commandBox,
+  empty,
+  errorWithCommand,
+  kv,
+  mark,
+  notice,
+  panel,
+  skeleton,
+  workLevelRaiseCommand,
+  workLevelTitle,
+} from "./components.js";
+import { LEVELS, LEVEL_META, normalizeLevel } from "./router.js";
+const APPEARANCE_OPTIONS = [
+  { id: "system", label: "System" },
+  { id: "light", label: "Light" },
+  { id: "dark", label: "Dark" },
+];
+
+const ROUTE_CHOICES = [
+  {
+    id: "default",
+    title: "Eva chooses",
+    description: "Eva picks the agent for each task from the ones installed on your server.",
+  },
+  {
+    id: "agy-only",
+    title: "Antigravity only",
+    description: "Every new run uses the Antigravity command line on your server with your Gemini subscription.",
+  },
+];
+
+const SETTINGS_MAP_GROUPS = [
+  {
+    level: "chat",
+    title: "Chat",
+    subtitle: "Everyday basics for chatting with Eva",
+    items: [
+      {
+        id: "general",
+        title: "General",
+        desc: "Appearance and how much Eva shows.",
+        anchor: "settings-level-panel",
+      },
+      {
+        id: "models",
+        title: "Models",
+        desc: "Choose which model answers your questions.",
+        href: "#/models",
+      },
+      {
+        id: "privacy",
+        title: "Privacy & safety",
+        desc: "Where your words go and your sign-in token.",
+        anchor: "settings-connection-panel",
+      },
+      {
+        id: "phone",
+        title: "Phone",
+        desc: "Connect the iPhone app with a code to scan.",
+        anchor: "settings-phone-panel",
+        feature: "phone_pairing",
+      },
+      {
+        id: "templates",
+        title: "Templates",
+        desc: "Browse starter prompts and reusable recipes.",
+        href: "#/templates",
+      },
+      {
+        id: "system",
+        title: "System",
+        desc: "Health, setup guide, and version details.",
+        anchor: "settings-about-panel",
+      },
+    ],
+  },
+  {
+    level: "work",
+    title: "Work",
+    subtitle: "Tools, routines, factories, other computers, models and agents",
+    items: [
+      {
+        id: "packs",
+        title: "Packs",
+        desc: "Install and manage starter packs on this computer.",
+        href: "#/packs",
+      },
+      {
+        id: "plugins",
+        title: "Plugins & connectors",
+        desc: "Connected accounts and allowed tools.",
+        href: "#/plugins",
+      },
+      {
+        id: "routines",
+        title: "Routines & notices",
+        desc: "Scheduled tasks and automatic checks.",
+        href: "#/routines",
+      },
+      {
+        id: "factories",
+        title: "Workers & factories",
+        desc: "Code factories, workers, and run history.",
+        href: "#/factories",
+      },
+      {
+        id: "machines",
+        title: "Other computers",
+        desc: "Extra machines paired with Eva.",
+        href: "#/machines",
+      },
+      {
+        id: "model-order",
+        title: "Models, in order",
+        desc: "Choose which model answers first and the order Eva tries them.",
+        anchor: "settings-models-order-panel",
+      },
+      {
+        id: "run-route",
+        title: "Who does the work",
+        desc: "Choose the agents that do the work for new runs.",
+        anchor: "settings-run-route-panel",
+      },
+    ],
+  },
+];
+
+function scrollToSettingsAnchor(anchorId) {
+  const target = document.getElementById(anchorId);
+  if (!target) return;
+  target.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+function buildSettingsMap(features = []) {
+  const nav = el("nav", {
+    class: "settings-map",
+    id: "settings-map",
+    attrs: { "aria-label": "Settings map" },
+  });
+
+  for (const group of SETTINGS_MAP_GROUPS) {
+    const grid = el("div", { class: "settings-map-grid" });
+    for (const item of group.items) {
+      // Cards for parts an older Eva does not have stay out of the map.
+      if (item.feature && !features.includes(item.feature)) continue;
+      const isAnchor = Boolean(item.anchor);
+      const card = el(
+        "a",
+        {
+          class: "settings-map-card",
+          href: isAnchor ? "#/settings" : item.href,
+          attrs: {
+            "data-settings-map-item": item.id,
+            "data-settings-map-level": group.level,
+          },
+          on: isAnchor
+            ? {
+                click: (ev) => {
+                  ev.preventDefault();
+                  scrollToSettingsAnchor(item.anchor);
+                },
+              }
+            : undefined,
+        },
+        el("span", { class: "settings-map-card-title", text: item.title }),
+        el("span", { class: "settings-map-card-desc", text: item.desc }),
+      );
+      grid.append(card);
+    }
+
+    const sec = el(
+      "section",
+      {
+        class: "settings-map-group",
+        attrs: {
+          "data-level": group.level,
+          "data-settings-map-group": group.level,
+        },
+      },
+      el(
+        "div",
+        { class: "settings-map-group-head" },
+        el("h2", { class: "settings-map-group-title", text: group.title }),
+        el("p", { class: "settings-map-group-sub", text: group.subtitle }),
+      ),
+      grid,
+    );
+    nav.append(sec);
+  }
+
+  return nav;
+}
+
+function buildLevelPanel(level, onLevelChange) {
+  const current = normalizeLevel(level);
+  const p = panel("How much to show");
+  p.el.dataset.level = "chat";
+  p.el.id = "settings-level-panel";
+
+  const group = el("div", {
+    class: "choice-list",
+    attrs: { role: "radiogroup", "aria-label": "How much to show" },
+  });
+
+  for (const id of LEVELS) {
+    const meta = LEVEL_META[id];
+    const selected = current === id;
+    const card = el(
+      "button",
+      {
+        class: "choice-card" + (selected ? " is-selected" : ""),
+        type: "button",
+        attrs: {
+          role: "radio",
+          "aria-checked": String(selected),
+          "data-level-choice": id,
+        },
+        on: {
+          click: () => {
+            if (onLevelChange) {
+              onLevelChange(id);
+            }
+          },
+        },
+      },
+      el(
+        "div",
+        { class: "choice-card-head" },
+        el("span", { class: "choice-radio", attrs: { "aria-hidden": "true" } }),
+        el("span", { class: "choice-title", text: meta.label }),
+        selected ? chip("Active", "accent") : null,
+      ),
+      el("p", { class: "choice-desc", text: meta.description }),
+    );
+    group.append(card);
+  }
+
+  p.body.append(
+    group,
+    el("p", {
+      class: "hint",
+      text: "Saved in this browser only, so a phone can stay on Chat while a desktop shows everything.",
+    }),
+  );
+  return p.el;
+}
+
+function buildAppearancePanel(themeChoice, onThemeChange) {
+  const p = panel("Appearance");
+  p.el.dataset.level = "chat";
+  const seg = el("div", {
+    class: "segmented",
+    attrs: { role: "group", "aria-label": "Appearance" },
+  });
+
+  for (const opt of APPEARANCE_OPTIONS) {
+    seg.append(
+      el("button", {
+        class: "seg-btn",
+        type: "button",
+        text: opt.label,
+        attrs: { "aria-pressed": String(themeChoice === opt.id) },
+        on: { click: () => onThemeChange(opt.id) },
+      }),
+    );
+  }
+
+  p.body.append(
+    seg,
+    el("p", {
+      class: "hint",
+      text: "System follows your computer or browser light and dark setting.",
+    }),
+  );
+  return p.el;
+}
+
+function buildConnectionPanel({ authEnforced, signedIn, onSignOut }) {
+  const p = panel("Connection", { id: "settings-connection-panel" });
+  p.el.dataset.level = "chat";
+  const serverAddress =
+    typeof window !== "undefined" && window.location && window.location.origin
+      ? window.location.origin
+      : "This server";
+
+  let statusText = "No sign-in required on this server";
+  if (authEnforced) {
+    statusText = signedIn ? "Signed in" : "Not signed in";
+  }
+
+  p.body.append(
+    kv([
+      ["Server address", serverAddress],
+      ["Sign-in", statusText],
+    ]),
+  );
+
+  if (authEnforced && signedIn) {
+    p.body.append(
+      el(
+        "div",
+        { class: "settings-actions" },
+        el("button", {
+          class: "btn sm",
+          type: "button",
+          text: "Sign out",
+          on: { click: onSignOut },
+        }),
+      ),
+    );
+  }
+
+  return p.el;
+}
+
+const PHONE_ADDRESS_LABELS = {
+  same_network: "Same network",
+  vpn: "VPN",
+  internet: "Internet",
+};
+
+export function phoneAddressLabel(kind) {
+  return PHONE_ADDRESS_LABELS[String(kind || "").trim().toLowerCase()] || "Address";
+}
+
+// "Works for 9:41 more" until the deadline (milliseconds), then "" once the code has run out.
+export function phoneCountdownText(deadlineMs, nowMs = Date.now()) {
+  const deadline = Number(deadlineMs);
+  if (!Number.isFinite(deadline)) return "";
+  const left = Math.ceil((deadline - nowMs) / 1000);
+  if (left <= 0) return "";
+  const mins = Math.floor(left / 60);
+  const secs = left % 60;
+  return "Works for " + mins + ":" + String(secs).padStart(2, "0") + " more";
+}
+
+// The code to scan, drawn by the daemon as SVG. It is shown through <img> (a data: address the
+// page's CSP allows), so nothing inside it can run, and only text that is an SVG document is used.
+export function phoneQrImageSrc(svg) {
+  if (typeof svg !== "string") return "";
+  const text = svg.trim();
+  if (!/^(<\?xml[^>]*>\s*)?<svg[\s>]/i.test(text)) return "";
+  return "data:image/svg+xml;charset=utf-8," + encodeURIComponent(text);
+}
+
+function phoneAddresses(data) {
+  if (Array.isArray(data.addresses) && data.addresses.length) {
+    return data.addresses.filter((a) => a && typeof a.url === "string" && a.url.trim());
+  }
+  return (Array.isArray(data.urls) ? data.urls : [])
+    .filter((u) => typeof u === "string" && u.trim())
+    .map((url) => ({ url, kind: "" }));
+}
+
+function phoneNotes(data) {
+  const notes = Array.isArray(data && data.notes)
+    ? data.notes.filter((t) => typeof t === "string" && t.trim())
+    : [];
+  if (!notes.length) return null;
+  return el(
+    "ul",
+    { class: "phone-notes", id: "settings-phone-notes" },
+    notes.map((t) => el("li", { text: t })),
+  );
+}
+
+function buildPhonePanel({
+  starting,
+  cancelling,
+  error,
+  data,
+  status,
+  deadline,
+  connected,
+  expired,
+  onStart,
+  onCancel,
+}) {
+  const p = panel("Phone", { id: "settings-phone-panel" });
+  p.el.dataset.level = "chat";
+  p.body.append(
+    el("p", {
+      class: "phone-intro",
+      text:
+        "Connect the Eva app on your iPhone to this computer: show a code here and scan it with the app. The code works once and for 10 minutes, and gives the phone the same sign-in token this computer uses.",
+    }),
+  );
+
+  if (connected) {
+    p.body.append(notice("ok", connected + " is connected."));
+  } else if (expired) {
+    p.body.append(notice("warn", "The code expired. Show a new code to try again."));
+  }
+  if (error) {
+    p.body.append(notice("danger", error, { title: "Could not show a code" }));
+  }
+
+  const active = Boolean(data && data.code);
+  if (active) {
+    const src = phoneQrImageSrc(data.qr_svg);
+    const addresses = phoneAddresses(data);
+    p.body.append(
+      el(
+        "div",
+        { class: "phone-pair", id: "settings-phone-code" },
+        src
+          ? el(
+              "div",
+              { class: "phone-qr", id: "settings-phone-qr" },
+              el("img", {
+                class: "phone-qr-img",
+                src,
+                alt: "Code to scan with the Eva app on your iPhone",
+                attrs: { width: "240", height: "240" },
+              }),
+            )
+          : null,
+        el(
+          "div",
+          { class: "phone-pair-details" },
+          addresses.length
+            ? el(
+                "div",
+                { class: "phone-addresses-block" },
+                el("p", { class: "phone-label", text: "The phone will try these addresses:" }),
+                el(
+                  "ul",
+                  { class: "phone-addresses", id: "settings-phone-addresses" },
+                  addresses.map((a) =>
+                    el(
+                      "li",
+                      { attrs: { "data-phone-address-kind": a.kind || "" } },
+                      el("span", { class: "phone-address-kind", text: phoneAddressLabel(a.kind) }),
+                      el("code", { class: "phone-address-url", text: a.url }),
+                    ),
+                  ),
+                ),
+              )
+            : null,
+          typeof data.link === "string" && data.link
+            ? el(
+                "div",
+                { class: "phone-link-block" },
+                el("p", { class: "phone-label", text: "Or open this link on the phone:" }),
+                el("code", { class: "phone-link", id: "settings-phone-link", text: data.link }),
+              )
+            : null,
+          el("p", {
+            class: "phone-countdown",
+            id: "settings-phone-countdown",
+            attrs: { "aria-live": "off" },
+            text: phoneCountdownText(deadline) || "Works for 10:00 more",
+          }),
+          phoneNotes(data),
+          el(
+            "div",
+            { class: "actions" },
+            el("button", {
+              class: "btn sm",
+              type: "button",
+              id: "settings-phone-cancel",
+              text: cancelling ? "Cancelling…" : "Cancel",
+              disabled: Boolean(cancelling),
+              on: { click: () => onCancel && onCancel() },
+            }),
+          ),
+        ),
+      ),
+    );
+  } else {
+    if (data && !data.code) {
+      // No address a phone can reach: the notes say how to make this computer reachable.
+      p.body.append(
+        el(
+          "div",
+          { class: "phone-unreachable", id: "settings-phone-unreachable" },
+          el("p", {
+            class: "phone-label",
+            text: "A phone cannot reach this computer yet, so there is no code to show.",
+          }),
+          phoneNotes(data),
+        ),
+      );
+    }
+    p.body.append(
+      el(
+        "div",
+        { class: "settings-actions" },
+        el("button", {
+          class: "btn sm primary",
+          type: "button",
+          id: "settings-phone-start",
+          text: starting ? "Making a code…" : "Show a code",
+          disabled: Boolean(starting),
+          on: { click: () => onStart && onStart() },
+        }),
+      ),
+    );
+  }
+
+  const last = status && status.last_claim;
+  if (last && last.device_name) {
+    const when = formatDateTime(last.at);
+    p.body.append(
+      el("p", {
+        class: "hint",
+        id: "settings-phone-last",
+        text: "Last phone connected: " + last.device_name + (when ? " · " + when : "") + ".",
+      }),
+    );
+  }
+  return p.el;
+}
+
+const WORK_LEVEL_SET_FROM = {
+  setup: "during setup",
+  computer: "on the computer",
+  app: "from an app",
+};
+
+export function workLevelSetFromText(raw) {
+  return WORK_LEVEL_SET_FROM[String(raw || "").trim().toLowerCase()] || "";
+}
+
+function workLevelList(title, items, kind) {
+  const list = Array.isArray(items) ? items.filter((t) => typeof t === "string" && t.trim()) : [];
+  if (!list.length) return null;
+  return el(
+    "div",
+    { class: "work-level-list", attrs: { "data-work-level-list": kind } },
+    el("p", { class: "work-level-list-title", text: title }),
+    el(
+      "ul",
+      null,
+      list.map((t) => el("li", { text: t })),
+    ),
+  );
+}
+
+function factoryLevelNames(ids) {
+  const names = { guarded: "Guarded", assisted: "Assisted", autonomous: "Autonomous" };
+  return (Array.isArray(ids) ? ids : []).map((id) => names[id] || id).join(", ");
+}
+
+function buildWorkLevelCard(lvl, rank, currentRank, props) {
+  const { data, saving, confirmId, onAskLower, onCancelLower, onConfirmLower } = props;
+  const isCurrent = rank === currentRank;
+  const isLower = currentRank >= 0 && rank < currentRank;
+  const isHigher = currentRank >= 0 && rank > currentRank;
+  const title = lvl.title || workLevelTitle(data, lvl.id);
+
+  const card = el(
+    "article",
+    {
+      class: "work-level-card" + (isCurrent ? " is-current" : ""),
+      attrs: {
+        "data-work-level-card": lvl.id,
+        "aria-current": isCurrent ? "true" : null,
+      },
+    },
+    el(
+      "div",
+      { class: "work-level-card-head" },
+      el("h3", { class: "work-level-card-title", text: title }),
+      isCurrent ? chip("Current", "accent") : null,
+    ),
+    lvl.tagline ? el("p", { class: "work-level-tagline", text: lvl.tagline }) : null,
+    lvl.summary ? el("p", { class: "work-level-summary", text: lvl.summary }) : null,
+    workLevelList("Without asking", lvl.without_asking, "without-asking"),
+    workLevelList("Asks first", lvl.asks_first, "asks-first"),
+    Array.isArray(lvl.factory_levels) && lvl.factory_levels.length
+      ? el("p", {
+          class: "work-level-factories",
+          text: "Factories can run as: " + factoryLevelNames(lvl.factory_levels) + ".",
+        })
+      : null,
+    workLevelList("Good to know", lvl.limits, "limits"),
+  );
+
+  if (isLower) {
+    if (confirmId === lvl.id) {
+      card.append(
+        el(
+          "div",
+          {
+            class: "work-level-confirm",
+            attrs: { role: "group", "aria-label": "Confirm switching to " + title },
+          },
+          el("p", {
+            class: "work-level-confirm-text",
+            text:
+              "Switch this computer to " +
+              title +
+              "? " +
+              (lvl.tagline || "") +
+              " Raising it again only works at the computer Eva runs on.",
+          }),
+          el(
+            "div",
+            { class: "actions" },
+            el("button", {
+              class: "btn sm primary",
+              type: "button",
+              text: saving ? "Switching…" : "Yes, switch to " + title,
+              disabled: Boolean(saving),
+              attrs: { "data-work-level-confirm": lvl.id },
+              on: { click: () => onConfirmLower && onConfirmLower(lvl.id) },
+            }),
+            el("button", {
+              class: "btn sm quiet",
+              type: "button",
+              text: "Cancel",
+              disabled: Boolean(saving),
+              on: { click: () => onCancelLower && onCancelLower() },
+            }),
+          ),
+        ),
+      );
+    } else {
+      card.append(
+        el(
+          "div",
+          { class: "actions" },
+          el("button", {
+            class: "btn sm",
+            type: "button",
+            text: "Switch to " + title,
+            disabled: Boolean(saving),
+            attrs: { "data-work-level-lower": lvl.id },
+            on: { click: () => onAskLower && onAskLower(lvl.id) },
+          }),
+        ),
+      );
+    }
+  } else if (isHigher) {
+    card.append(
+      el(
+        "div",
+        { class: "work-level-raise", attrs: { "data-work-level-raise": lvl.id } },
+        el("p", { class: "work-level-raise-text", text: "Switch this on at the computer Eva runs on:" }),
+        commandBox(workLevelRaiseCommand(data, lvl.id)),
+      ),
+    );
+  }
+
+  return card;
+}
+
+function buildWorkLevelHistory(data) {
+  const history = data && data.history;
+  const list = Array.isArray(history) ? history.filter((h) => h && h.to) : [];
+  if (!list.length) return null;
+  const rows = el("ul", { class: "work-level-history-list" });
+  for (const item of list) {
+    const parts = [];
+    const when = formatDateTime(item.at);
+    if (when) parts.push(when);
+    const fromTitle = item.from ? workLevelTitle(data, item.from) : "";
+    parts.push((fromTitle ? fromTitle + " → " : "") + workLevelTitle(data, item.to));
+    const where = workLevelSetFromText(item.set_from);
+    if (where) parts.push(where);
+    rows.append(el("li", { class: "work-level-history-row", text: parts.join(" · ") }));
+  }
+  return el(
+    "div",
+    { class: "work-level-history", id: "settings-work-level-history" },
+    el("h3", { class: "work-level-history-title", text: "Recent changes" }),
+    rows,
+  );
+}
+
+function buildWorkLevelPanel(props) {
+  const { loading, error, data, notice: savedNotice, actionError, actionCommand, onRetry } = props;
+  const p = panel("Safety level", { id: "settings-work-level-panel" });
+  p.body.append(
+    el("p", {
+      class: "work-level-intro",
+      text:
+        "One setting for this whole computer: how much Eva may do without asking. You can lower it from anywhere. Raising it only works at the computer Eva runs on.",
+    }),
+  );
+
+  const levels = data && Array.isArray(data.levels) ? data.levels.filter((l) => l && l.id) : [];
+  if (loading && !levels.length) {
+    p.body.append(skeleton(3, "safety level"));
+    return p.el;
+  }
+  if (error && !levels.length) {
+    p.body.append(
+      notice("danger", error, {
+        title: "Could not load the safety level",
+        actions: [
+          el("button", {
+            class: "btn sm primary",
+            type: "button",
+            text: "Try again",
+            on: { click: onRetry },
+          }),
+        ],
+      }),
+    );
+    return p.el;
+  }
+  if (!levels.length) return p.el;
+
+  const currentRank = levels.findIndex((l) => l.id === data.level);
+  const current = currentRank >= 0 ? levels[currentRank] : null;
+  if (current) {
+    const where = workLevelSetFromText(data.set_from);
+    const when = formatDateTime(data.set_at);
+    const setLine = [where ? "Set " + where : "", when].filter(Boolean).join(", ");
+    p.body.append(
+      el(
+        "p",
+        { class: "work-level-current", id: "settings-work-level-current" },
+        "This computer is at ",
+        el("strong", { text: current.title || workLevelTitle(data, current.id) }),
+        ". " + (current.tagline || ""),
+        setLine ? el("span", { class: "work-level-set", text: " " + setLine + "." }) : null,
+      ),
+    );
+  }
+
+  if (savedNotice) {
+    p.body.append(notice("ok", savedNotice));
+  }
+  if (actionError) {
+    p.body.append(errorWithCommand(actionError, actionCommand));
+  }
+
+  const grid = el("div", { class: "work-level-cards", attrs: { role: "list" } });
+  levels.forEach((lvl, rank) => {
+    const card = buildWorkLevelCard(lvl, rank, currentRank, { ...props, data });
+    card.setAttribute("role", "listitem");
+    grid.append(card);
+  });
+  p.body.append(grid);
+
+  const history = buildWorkLevelHistory(data);
+  if (history) p.body.append(history);
+  return p.el;
+}
+
+// The agents installed on the server, and Eva's first pick among them when she chooses.
+function buildAgentsBlock({ route, saving, pickSaving, onChangeFirstPick }) {
+  const profiles = Array.isArray(route && route.profiles)
+    ? route.profiles.filter((p) => p && typeof p.id === "string" && p.id)
+    : [];
+  if (!profiles.length) return null;
+  const agyOnly = route.policy === "agy-only";
+  const canPick = route.can_set_default_profile === true && typeof onChangeFirstPick === "function";
+  const firstPick = typeof route.default_profile === "string" ? route.default_profile : "";
+  const busy = Boolean(saving || pickSaving);
+  const installedCount = profiles.filter((p) => p.installed === true).length;
+  const labelOf = (id) => {
+    const found = profiles.find((p) => p.id === id);
+    return (found && found.label) || "";
+  };
+
+  const block = el(
+    "div",
+    { class: "agents-block", id: "settings-agents" },
+    el(
+      "div",
+      { class: "agents-head" },
+      el("h3", { class: "agents-title", text: "Agents on this server" }),
+      el("span", {
+        class: "agents-count",
+        text: installedCount + " of " + profiles.length + " installed",
+      }),
+    ),
+  );
+
+  if (canPick) {
+    block.append(
+      el("p", {
+        class: "agents-intro",
+        id: "settings-first-pick-intro",
+        text: agyOnly
+          ? "Eva’s first pick is kept, but not used while Antigravity only is on: every new run uses Antigravity."
+          : "When Eva chooses, she tries her first pick first. Choose it from the agents installed here.",
+      }),
+    );
+  } else if (firstPick && !agyOnly) {
+    block.append(
+      el("p", {
+        class: "agents-intro",
+        text: "Eva’s first pick is " + (labelOf(firstPick) || "set in the settings file") + ".",
+      }),
+    );
+  }
+
+  const list = el("div", {
+    class: "rows agents-list",
+    attrs: canPick
+      ? { role: "radiogroup", "aria-label": "Eva’s first pick", "aria-busy": busy ? "true" : null }
+      : null,
+  });
+  for (const prof of profiles) {
+    const installed = prof.installed === true;
+    const isPick = prof.id === firstPick;
+    const label = prof.label || "Agent";
+    const metaParts = [];
+    if (prof.id === "agy-cli" && route.agy && typeof route.agy.version === "string" && route.agy.version.trim()) {
+      metaParts.push("Version " + route.agy.version.trim());
+    }
+    if (agyOnly) metaParts.push(prof.allowed === true ? "Used for every run" : "Not used now");
+    const chips = [];
+    if (isPick) chips.push(chip(agyOnly ? "First pick, not used now" : "First pick", agyOnly ? "" : "accent"));
+    if (pickSaving && pickSaving === prof.id) chips.push(chip("Saving…"));
+    if (!installed) chips.push(chip("Not installed"));
+    const main = el(
+      "div",
+      { class: "row-main" },
+      el("span", { class: "row-title", text: label }),
+      metaParts.length ? el("span", { class: "row-meta", text: metaParts.join(" · ") }) : null,
+    );
+    if (canPick) {
+      const selectable = installed && !isPick;
+      list.append(
+        el(
+          "button",
+          {
+            class: "row pick-row" + (isPick ? " is-selected" : "") + (installed ? "" : " is-unavailable"),
+            type: "button",
+            attrs: {
+              role: "radio",
+              "aria-checked": String(isPick),
+              "aria-disabled": installed && !busy ? null : "true",
+              "aria-label": label + (installed ? "" : ", not installed"),
+              "data-pick-id": prof.id,
+            },
+            on: {
+              click: () => {
+                if (selectable && !busy) onChangeFirstPick(prof.id);
+              },
+            },
+          },
+          el("span", { class: "choice-radio", attrs: { "aria-hidden": "true" } }),
+          main,
+          el("span", { class: "row-end" }, chips),
+        ),
+      );
+    } else {
+      list.append(
+        el(
+          "div",
+          { class: "row", attrs: { "data-agent-id": prof.id } },
+          mark(installed ? "ok" : "idle"),
+          main,
+          el("span", { class: "row-end" }, chips),
+        ),
+      );
+    }
+  }
+  block.append(list);
+
+  if (canPick && route.default_profile_source === "owner") {
+    block.append(
+      el(
+        "div",
+        { class: "settings-actions" },
+        el("button", {
+          class: "btn sm",
+          type: "button",
+          id: "settings-first-pick-file",
+          text: pickSaving === "file" ? "Saving…" : "Use the settings file’s first pick",
+          attrs: { "aria-disabled": busy ? "true" : null },
+          on: {
+            click: () => {
+              if (!busy) onChangeFirstPick(null);
+            },
+          },
+        }),
+      ),
+    );
+  }
+  return block;
+}
+
+function buildRoutePanel({
+  loading,
+  saving,
+  pickSaving,
+  error,
+  savedMessage,
+  route,
+  onChangePolicy,
+  onChangeFirstPick,
+  onRetry,
+}) {
+  const p = panel("Who does the work for new runs", { id: "settings-run-route-panel" });
+  p.el.dataset.level = "work";
+  if (loading && !route) {
+    p.body.append(skeleton(3, "run route"));
+    return p.el;
+  }
+
+  if (error && !route) {
+    p.body.append(
+      notice("danger", error, {
+        title: "Could not load run route",
+        actions: [
+          el("button", {
+            class: "btn sm primary",
+            type: "button",
+            text: "Try again",
+            on: { click: onRetry },
+          }),
+        ],
+      }),
+    );
+    return p.el;
+  }
+
+  if (error) {
+    p.body.append(
+      el(
+        "div",
+        { class: "field", id: "settings-route-error" },
+        notice("danger", error, { title: "Not changed" }),
+      ),
+    );
+  }
+
+  const currentPolicy = (route && route.policy) || "default";
+  const agyInstalled = route && route.agy ? route.agy.installed !== false : true;
+
+  const group = el("div", {
+    class: "choice-list",
+    attrs: { role: "radiogroup", "aria-label": "Who does the work for new runs" },
+  });
+
+  for (const choice of ROUTE_CHOICES) {
+    const selected = currentPolicy === choice.id;
+    const disabled = saving || Boolean(pickSaving) || (choice.id === "agy-only" && !agyInstalled);
+
+    const card = el(
+      "button",
+      {
+        class: "choice-card" + (selected ? " is-selected" : ""),
+        type: "button",
+        disabled,
+        attrs: {
+          role: "radio",
+          "aria-checked": String(selected),
+          "data-route-choice": choice.id,
+        },
+        on: {
+          click: () => {
+            if (!selected && !disabled) {
+              onChangePolicy(choice.id);
+            }
+          },
+        },
+      },
+      el(
+        "div",
+        { class: "choice-card-head" },
+        el("span", { class: "choice-radio", attrs: { "aria-hidden": "true" } }),
+        el("span", { class: "choice-title", text: choice.title }),
+        selected ? chip("Active", "accent") : null,
+      ),
+      el("p", { class: "choice-desc", text: choice.description }),
+    );
+    group.append(card);
+  }
+
+  p.body.append(group);
+
+  let status = "";
+  if (!agyInstalled) {
+    status = "Antigravity is not installed on this server, so runs cannot be limited to it.";
+  } else if (saving || pickSaving) {
+    status = "Saving your choice…";
+  } else if (savedMessage) {
+    status = savedMessage;
+  } else if (route && route.changed_at) {
+    status = "Last changed " + formatDateTime(route.changed_at) + ".";
+  }
+  if (status) {
+    p.body.append(el("p", { class: "hint", id: "settings-route-status", text: status }));
+  }
+
+  const agents = route
+    ? buildAgentsBlock({ route, saving, pickSaving, onChangeFirstPick })
+    : null;
+  if (agents) p.body.append(agents);
+
+  return p.el;
+}
+
+export function plainLaneKind(kind) {
+  const trimmed = String(kind || "").trim();
+  if (!trimmed) return "Model";
+  if (trimmed === "local") return "Local model on this computer";
+  if (trimmed === "cloud") return "Cloud model";
+  return trimmed;
+}
+
+export function laneKindExplanation(kind) {
+  const lower = String(kind || "").trim().toLowerCase();
+  if (lower.includes("vertex") || lower === "cloud") {
+    return "A model service signed in with its own tool.";
+  }
+  if (
+    lower.includes("openai") ||
+    lower.includes("server") ||
+    lower === "local" ||
+    lower === "remote"
+  ) {
+    return "A model server on this or another computer.";
+  }
+  if (lower.includes("command") || lower.includes("cli")) {
+    return "A command-line tool Eva runs.";
+  }
+  return "A model service Eva can send requests to.";
+}
+
+export function laneStateInfo(lane) {
+  const enabled = lane && lane.enabled !== false;
+  if (!enabled) {
+    return {
+      disabled: true,
+      markState: "idle",
+      chipText: "Switched off",
+      chipKind: "",
+      detail: "",
+    };
+  }
+  if (lane && lane.needs_reauth === true) {
+    return {
+      disabled: false,
+      markState: "warn",
+      chipText: "Sign-in expired",
+      chipKind: "warn",
+      detail: typeof lane.detail === "string" ? lane.detail.trim() : "",
+    };
+  }
+  if (lane && lane.reachable === true) {
+    return {
+      disabled: false,
+      markState: "ok",
+      chipText: "Reachable",
+      chipKind: "ok",
+      detail: "",
+    };
+  }
+  if (lane && lane.reachable === false) {
+    return {
+      disabled: false,
+      markState: "down",
+      chipText: "Not reachable",
+      chipKind: "danger",
+      detail: "",
+    };
+  }
+  return {
+    disabled: false,
+    markState: "idle",
+    chipText: "Not checked yet",
+    chipKind: "",
+    detail: "",
+  };
+}
+
+function buildLanesPanel({
+  loading,
+  error,
+  data,
+  unavailable,
+  expandedLaneIds,
+  onToggleLane,
+  onRetry,
+  modelOrder,
+}) {
+  if (modelOrder && modelOrder.available) {
+    return buildModelOrderPanel({
+      ...modelOrder,
+      lanesData: unavailable ? null : data,
+      expandedLaneIds,
+      onToggleLane,
+    });
+  }
+  if (unavailable) return null;
+
+  const lanes = Array.isArray(data && data.lanes)
+    ? data.lanes
+    : Array.isArray(data)
+      ? data
+      : [];
+  const p = panel("Models Eva uses, in order", {
+    count: data ? lanes.length : undefined,
+    id: "settings-models-order-panel",
+  });
+  p.el.dataset.level = "work";
+
+  if (loading && !data) {
+    p.body.append(skeleton(3, "models"));
+    return p.el;
+  }
+
+  if (error && !data) {
+    p.body.append(
+      notice("danger", error, {
+        title: "Could not load models",
+        actions: [
+          el("button", {
+            class: "btn sm primary",
+            type: "button",
+            text: "Try again",
+            on: { click: onRetry },
+          }),
+        ],
+      }),
+    );
+    return p.el;
+  }
+
+  p.body.append(
+    el("p", {
+      class: "lanes-intro",
+      text: "Eva tries these models in order and moves down the list when one does not answer.",
+    }),
+  );
+
+  if (!lanes.length) {
+    p.body.append(empty("No models configured"));
+    return p.el;
+  }
+
+  const list = el("div", { class: "rows" });
+  lanes.forEach((lane, idx) => {
+    const laneKey = String(lane.id || lane.label || idx);
+    const info = laneStateInfo(lane);
+    const metaParts = [plainLaneKind(lane.kind)];
+    if (lane.host) metaParts.push(lane.host);
+    if (!info.disabled && lane.checked_at) {
+      metaParts.push("Checked " + formatDateTime(lane.checked_at));
+    }
+
+    const endChips = [];
+    if (!info.disabled && lane.read_only) {
+      endChips.push(chip("Backup, read-only", "warn"));
+    }
+    endChips.push(chip(info.chipText, info.chipKind));
+
+    const isOpen = Boolean(expandedLaneIds && expandedLaneIds.has(laneKey));
+    const details = el(
+      "details",
+      {
+        class: "disclosure-row lane-row" + (info.disabled ? " is-disabled" : ""),
+        open: isOpen,
+        on: {
+          toggle: (ev) => {
+            if (onToggleLane) onToggleLane(laneKey, ev.currentTarget.open);
+          },
+        },
+      },
+      el(
+        "summary",
+        { class: "disclosure-summary lane-summary" },
+        el(
+          "div",
+          { class: "lane-order" },
+          el("span", { class: "lane-index", text: String(idx + 1) }),
+          mark(info.markState),
+        ),
+        el(
+          "div",
+          { class: "row-main" },
+          el("span", { class: "row-title", text: lane.label || lane.id || "Model" }),
+          el("span", { class: "row-meta", text: metaParts.join(" · ") }),
+          info.detail ? el("span", { class: "lane-detail", text: info.detail }) : null,
+        ),
+        el("div", { class: "row-end lane-chips" }, endChips),
+      ),
+      el(
+        "div",
+        { class: "disclosure-body lane-body" },
+        el("p", { class: "disclosure-desc", text: laneKindExplanation(lane.kind) }),
+      ),
+    );
+    list.append(details);
+  });
+
+  p.body.append(
+    list,
+    el(
+      "p",
+      { class: "hint", id: "settings-models-order-fixed" },
+      "This Eva cannot change the order while it runs. To change it, run ",
+      el("code", { text: "eva lanes move" }),
+      " at the computer and restart Eva.",
+    ),
+  );
+  return p.el;
+}
+
+const PURPOSE_WORDS = {
+  reasoning: "Thinking and answers",
+  fast_tool: "Quick tool steps",
+  compaction: "Summing up long chats",
+};
+
+function purposeText(purposes) {
+  const list = Array.isArray(purposes) && purposes.length ? purposes : Object.keys(PURPOSE_WORDS);
+  return list.map((p) => PURPOSE_WORDS[p] || String(p)).join(", ");
+}
+
+const CHANGED_BY_WORDS = {
+  app: "from an app",
+  computer: "on the computer",
+};
+
+// The reachability check of /api/local/lanes for one model, matched by id.
+function reachabilityOf(lanesData, id) {
+  const list = Array.isArray(lanesData && lanesData.lanes)
+    ? lanesData.lanes
+    : Array.isArray(lanesData)
+      ? lanesData
+      : [];
+  return list.find((l) => l && l.id === id) || null;
+}
+
+// Plain state of one model in the order: left out, off in the file, not ready, or how it answers.
+export function orderRowState(row, reach) {
+  if (row.off_by === "owner") {
+    return { markState: "idle", chips: [chip("Left out")], detail: "", off: true };
+  }
+  if (row.off_by === "config" || row.on === false) {
+    return {
+      markState: "idle",
+      chips: [chip("Off in the file")],
+      detail: "Switched off in Eva’s settings file.",
+      quiet: true,
+      off: true,
+    };
+  }
+  if (row.ready === false) {
+    const why = typeof row.not_ready_reason === "string" ? row.not_ready_reason.trim() : "";
+    return {
+      markState: "warn",
+      chips: [chip("Not ready", "warn")],
+      detail: why ? "Not ready: " + why : "Not ready.",
+      off: false,
+    };
+  }
+  if (!reach) return { markState: "idle", chips: [], detail: "", off: false };
+  const info = laneStateInfo({ ...reach, enabled: true });
+  return {
+    markState: info.markState,
+    chips: [chip(info.chipText, info.chipKind)],
+    detail: info.detail,
+    off: false,
+  };
+}
+
+function orderButton({ text, action, lane, label, disabled, pending, onClick }) {
+  const names = {
+    first: "Use " + label + " first",
+    up: "Move " + label + " up",
+    down: "Move " + label + " down",
+    off: "Leave " + label + " out",
+    on: "Bring " + label + " back",
+  };
+  return el("button", {
+    class: "btn sm" + (action === "first" ? " order-first-btn" : ""),
+    type: "button",
+    text,
+    attrs: {
+      "aria-label": names[action],
+      "aria-disabled": disabled || pending ? "true" : null,
+      "data-order-lane": lane,
+      "data-order-action": action,
+    },
+    on: {
+      click: () => {
+        if (!disabled && !pending) onClick();
+      },
+    },
+  });
+}
+
+function buildModelOrderPanel({
+  loading,
+  error,
+  data,
+  saving,
+  actionError,
+  lanesData,
+  expandedLaneIds,
+  onToggleLane,
+  onFirst,
+  onMove,
+  onLeaveOut,
+  onBringBack,
+  onReset,
+  onRetry,
+}) {
+  const rows = Array.isArray(data && data.lanes) ? data.lanes.filter((l) => l && l.id) : [];
+  const p = panel("Models Eva uses, in order", {
+    count: data ? rows.length : undefined,
+    id: "settings-models-order-panel",
+  });
+  p.el.dataset.level = "work";
+  p.el.dataset.orderChangeable = "true";
+
+  if (loading && !data) {
+    p.body.append(skeleton(3, "models"));
+    return p.el;
+  }
+  if (error && !data) {
+    p.body.append(
+      notice("danger", error, {
+        title: "Could not load models",
+        actions: [
+          el("button", {
+            class: "btn sm primary",
+            type: "button",
+            text: "Try again",
+            on: { click: onRetry },
+          }),
+        ],
+      }),
+    );
+    return p.el;
+  }
+
+  p.body.append(
+    el("p", {
+      class: "lanes-intro",
+      text: "Eva tries these models in order and moves down the list when one does not answer. Changes apply from the next message, without a restart.",
+    }),
+  );
+
+  if (!rows.length) {
+    p.body.append(empty("No models configured"));
+    return p.el;
+  }
+
+  const labelOf = (row) => row.label || "This model";
+  const first = rows.find((r) => r.id === data.answers_first) || null;
+  // The daemon names the first model that is on and ready; the last check may say it cannot answer.
+  const firstReach = first ? reachabilityOf(lanesData, first.id) : null;
+  let firstStuck = "";
+  if (firstReach && firstReach.enabled !== false && firstReach.needs_reauth === true) {
+    firstStuck = " Its sign-in has expired, so Eva uses the next model until it is signed in again.";
+  } else if (firstReach && firstReach.enabled !== false && firstReach.reachable === false) {
+    firstStuck = " It did not answer at the last check, so Eva uses the next model that does.";
+  }
+  p.body.append(
+    el(
+      "p",
+      { class: "order-first", id: "settings-models-first", tabindex: -1 },
+      first
+        ? ["Answers first: ", el("strong", { text: labelOf(first) }), "." + firstStuck]
+        : "No model can answer right now: every model is left out, switched off, or not ready.",
+    ),
+  );
+
+  const owner = data.source === "owner";
+  const when = owner ? formatDateTime(data.changed_at) : "";
+  const sourceText = owner
+    ? "You changed this order" +
+      (CHANGED_BY_WORDS[data.changed_by] ? " " + CHANGED_BY_WORDS[data.changed_by] : "") +
+      "." +
+      (when ? " " + when + "." : "")
+    : "This is the order in Eva’s settings file.";
+  p.body.append(
+    el(
+      "div",
+      { class: "order-source" },
+      el("p", { class: "order-source-text", id: "settings-models-source", text: sourceText }),
+      owner
+        ? el("button", {
+            class: "btn sm",
+            type: "button",
+            id: "settings-models-reset",
+            text: "Back to the order in the file",
+            attrs: { "aria-disabled": saving ? "true" : null },
+            on: {
+              click: () => {
+                if (!saving && onReset) onReset();
+              },
+            },
+          })
+        : null,
+    ),
+  );
+
+  const notes = Array.isArray(data.notes) ? data.notes.filter((t) => typeof t === "string" && t.trim()) : [];
+  for (const t of notes) p.body.append(el("p", { class: "hint order-note", text: t }));
+
+  if (actionError) {
+    p.body.append(
+      el(
+        "div",
+        { class: "order-error", id: "settings-models-error" },
+        notice("danger", actionError, { title: "Not changed" }),
+      ),
+    );
+  }
+  if (saving) {
+    p.body.append(el("p", { class: "hint", id: "settings-models-saving", text: "Saving the new order…" }));
+  }
+
+  const list = el("ol", {
+    class: "order-list",
+    attrs: {
+      "aria-label": "Models in the order Eva tries them",
+      "aria-busy": saving ? "true" : null,
+    },
+  });
+  rows.forEach((row, idx) => {
+    const label = labelOf(row);
+    const reach = reachabilityOf(lanesData, row.id);
+    const st = orderRowState(row, reach);
+    const isFirst = first && row.id === first.id;
+    const kindWords = plainLaneKind(row.kind_label || (reach && reach.kind) || row.kind);
+    const metaParts = [kindWords];
+    if (row.model) metaParts.push(row.model);
+    if (row.host) metaParts.push(row.host);
+
+    const chips = [];
+    if (isFirst) chips.push(chip("Answers first", "accent"));
+    if (!st.off && row.read_only) chips.push(chip("Backup, read-only", "warn"));
+    chips.push(...st.chips);
+
+    const bodyParts = [
+      el("p", { class: "disclosure-desc", text: laneKindExplanation(row.kind_label || row.kind) }),
+      kv([
+        ["Model", row.model || ""],
+        ["Fast model", row.fast_model || ""],
+        ["Address", row.host || ""],
+        ["Used for", purposeText(row.purposes)],
+      ]),
+    ];
+    if (row.off_by === "config") {
+      bodyParts.push(
+        commandBox("eva lanes on " + row.id, {
+          hint: "Run this at the computer, then restart Eva, to switch this model on.",
+        }),
+      );
+    }
+
+    const key = String(row.id);
+    const details = el(
+      "details",
+      {
+        class: "disclosure-row lane-row" + (st.off ? " is-disabled" : ""),
+        open: Boolean(expandedLaneIds && expandedLaneIds.has(key)),
+        on: {
+          toggle: (ev) => {
+            if (onToggleLane) onToggleLane(key, ev.currentTarget.open);
+          },
+        },
+      },
+      el(
+        "summary",
+        { class: "disclosure-summary lane-summary" },
+        el(
+          "div",
+          { class: "lane-order" },
+          el("span", { class: "lane-index", text: String(idx + 1) }),
+          mark(st.markState),
+        ),
+        el(
+          "div",
+          { class: "row-main" },
+          el("span", { class: "row-title", text: label }),
+          el("span", { class: "row-meta", text: metaParts.join(" · ") }),
+          st.detail ? el("span", { class: "lane-detail" + (st.quiet ? " is-quiet" : ""), text: st.detail }) : null,
+        ),
+        el("div", { class: "row-end lane-chips" }, chips),
+      ),
+      el("div", { class: "disclosure-body lane-body" }, bodyParts),
+    );
+
+    const pending = Boolean(saving);
+    const actions = el(
+      "div",
+      {
+        class: "order-actions",
+        attrs: { role: "group", "aria-label": "Change the place of " + label },
+      },
+      row.off_by === "config"
+        ? null
+        : orderButton({
+            text: "Use first",
+            action: "first",
+            lane: row.id,
+            label,
+            disabled: idx === 0 && row.on !== false,
+            pending,
+            onClick: () => onFirst && onFirst(row),
+          }),
+      orderButton({
+        text: "Move up",
+        action: "up",
+        lane: row.id,
+        label,
+        disabled: idx === 0,
+        pending,
+        onClick: () => onMove && onMove(row, -1),
+      }),
+      orderButton({
+        text: "Move down",
+        action: "down",
+        lane: row.id,
+        label,
+        disabled: idx === rows.length - 1,
+        pending,
+        onClick: () => onMove && onMove(row, 1),
+      }),
+      row.off_by === "owner"
+        ? orderButton({
+            text: "Bring back",
+            action: "on",
+            lane: row.id,
+            label,
+            disabled: false,
+            pending,
+            onClick: () => onBringBack && onBringBack(row),
+          })
+        : row.off_by === "config"
+          ? null
+          : orderButton({
+              text: "Leave out",
+              action: "off",
+              lane: row.id,
+              label,
+              disabled: false,
+              pending,
+              onClick: () => onLeaveOut && onLeaveOut(row),
+            }),
+    );
+
+    list.append(
+      el(
+        "li",
+        {
+          class: "order-row" + (isFirst ? " is-first" : ""),
+          attrs: { "data-order-row": row.id },
+        },
+        details,
+        actions,
+      ),
+    );
+  });
+  p.body.append(list);
+  return p.el;
+}
+
+function buildFirstStepsPanel() {
+  const p = panel("Setup guide");
+  p.el.dataset.level = "chat";
+  p.body.append(
+    el(
+      "div",
+      { class: "row" },
+      el(
+        "div",
+        { class: "row-main" },
+        el("span", { class: "row-title", text: "First steps" }),
+        el("span", {
+          class: "row-meta",
+          text: "Review this computer, model readiness, agent tools, and starter packs.",
+        }),
+      ),
+      el(
+        "div",
+        { class: "row-end" },
+        el("a", { class: "btn sm", id: "settings-first-steps-link", href: "#/first-steps", text: "Open First steps" }),
+      ),
+    ),
+  );
+  return p.el;
+}
+
+function buildAboutPanel(health) {
+  const p = panel("About", { id: "settings-about-panel" });
+  p.el.dataset.level = "chat";
+  const version = (health && health.version) || "Unknown";
+  const service = (health && health.service) || "eva-d";
+  p.body.append(
+    kv([
+      ["Version", version],
+      ["Service", service],
+    ]),
+  );
+  return p.el;
+}
+
+function buildMaintenancePanel({ loading, data, unavailable, health }) {
+  const p = panel("Maintenance & updates", { id: "settings-maintenance-panel" });
+  p.el.dataset.level = "chat";
+  if (loading && !data && !unavailable) {
+    p.body.append(skeleton(3, "maintenance status"));
+    return p.el;
+  }
+  const fallbackText = "Unavailable on this server";
+  const currentVersion = (data && data.current_version) || (health && health.version) || "Unknown";
+  const platform = (data && data.platform) || fallbackText;
+  const installMode = (data && data.install_mode) || fallbackText;
+  const dataDir = (data && data.data_dir) || fallbackText;
+  const configPath = (data && data.config_path) || fallbackText;
+  const backupHint =
+    (data && data.backup_hint) ||
+    "Run 'eva update --check' in a terminal to check for newer releases.";
+
+  p.body.append(
+    kv([
+      ["Current version", currentVersion],
+      ["Platform", platform],
+      ["Install mode", installMode],
+      ["Data folder", dataDir],
+      ["Config path", configPath],
+      ["Backup hint", backupHint],
+    ]),
+    el(
+      "div",
+      { class: "maintenance-commands" },
+      commandBox("eva update --check", {
+        hint: "Check for a newer release without installing.",
+      }),
+      commandBox("eva doctor", {
+        hint: "Run a quick check on local tools and setup.",
+      }),
+      commandBox("eva shortcut", {
+        hint: "Create or refresh the desktop app shortcut.",
+      }),
+    ),
+  );
+  return p.el;
+}
+
+export function renderSettings(
+  root,
+  {
+    level = "build",
+    themeChoice = "system",
+    authEnforced = false,
+    signedIn = false,
+    health = null,
+    routeLoading = false,
+    routeSaving = false,
+    routeError = "",
+    routeSavedMessage = "",
+    route = null,
+    lanesLoading = false,
+    lanesError = "",
+    lanesData = null,
+    lanesUnavailable = false,
+    modelOrder = null,
+    routePickSaving = "",
+    onChangeFirstPick,
+    expandedLaneIds = null,
+    updateStatusLoading = false,
+    updateStatusData = null,
+    updateStatusUnavailable = false,
+    onToggleLane,
+    onLevelChange,
+    onThemeChange,
+    onSignOut,
+    onChangePolicy,
+    onRetryRoute,
+    workLevel = null,
+    phonePair = null,
+  },
+) {
+  clear(root);
+
+  const page = el(
+    "div",
+    { class: "view" },
+    el(
+      "div",
+      { class: "page-head" },
+      el(
+        "div",
+        { class: "page-head-main" },
+        el("h1", { class: "title", text: "Settings", tabindex: -1 }),
+        el("p", {
+          class: "lede",
+          text: "Appearance, connection details, and how Eva chooses models and agents.",
+        }),
+      ),
+    ),
+    buildSettingsMap(
+      phonePair && phonePair.available ? ["phone_pairing"] : [],
+    ),
+    buildLevelPanel(level, onLevelChange),
+    buildAppearancePanel(themeChoice, onThemeChange),
+    buildConnectionPanel({ authEnforced, signedIn, onSignOut }),
+    phonePair && phonePair.available ? buildPhonePanel(phonePair) : null,
+    workLevel && workLevel.available ? buildWorkLevelPanel(workLevel) : null,
+    buildRoutePanel({
+      loading: routeLoading,
+      saving: routeSaving,
+      pickSaving: routePickSaving,
+      error: routeError,
+      savedMessage: routeSavedMessage,
+      route,
+      onChangePolicy,
+      onChangeFirstPick,
+      onRetry: onRetryRoute,
+    }),
+    buildLanesPanel({
+      loading: lanesLoading,
+      error: lanesError,
+      data: lanesData,
+      unavailable: lanesUnavailable,
+      expandedLaneIds,
+      onToggleLane,
+      onRetry: onRetryRoute,
+      modelOrder,
+    }),
+    buildMaintenancePanel({
+      loading: updateStatusLoading,
+      data: updateStatusData,
+      unavailable: updateStatusUnavailable,
+      health,
+    }),
+    buildFirstStepsPanel(),
+    buildAboutPanel(health),
+  );
+
+  root.append(page);
+}

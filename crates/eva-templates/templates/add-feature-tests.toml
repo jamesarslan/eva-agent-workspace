@@ -1,0 +1,24 @@
+id = "add-feature-tests"
+title = "Add a small feature with its tests"
+description = "Implement a focused feature following existing conventions and cover it with tests."
+kind = "factory"
+level = "build"
+action = "factory"
+
+
+words = """
+Implement this feature in {area}: {feature}. Match the repository's existing patterns, add unit and integration tests covering normal and edge cases, and prove all checks pass.
+"""
+
+[needs]
+code_folder = true
+factory = true
+
+[[blanks]]
+name = "feature"
+question = "Describe the small feature you want to add"
+
+[[blanks]]
+name = "area"
+question = "Which folder or module should this live in?"
+default = "the main package"

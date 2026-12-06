@@ -1,0 +1,112 @@
+# Web interface
+
+Eva's web interface is built into the binary from plain HTML, CSS, and JavaScript files in `crates/eva-web`. It makes no requests to external hosts and serves a strict Content Security Policy (`default-src 'none'`).
+
+When `eva-d` is running, run `eva open` or open `http://127.0.0.1:4310/app/`. To explore the interface with neutral sample data without starting a model server, run:
+
+```sh
+cargo run -p eva-web --example preview
+```
+
+Then open `http://127.0.0.1:8787`.
+
+## Chat
+
+The Chat view has a left sidebar for picking an agent (such as **Eva**, **Scout**, or **Builder**), starting a **New chat**, switching between **Earlier chats**, and opening **Bring a chat along**. Pending run approvals appear inline at the top with a summary and **Approve** / **Decline** buttons. When a harness chat turn asks to run a command or use an unapproved plugin tool, an inline approval card appears inside the chat (see [Safety](safety.md)). When an answer comes from a read-only backup model or another lane, a plain-language note appears under the answer explaining what happened. It follows your system appearance by default and supports light and dark themes.
+
+### Projects in Chat
+
+When the daemon supports projects, the chat history is grouped by project: one foldable group per project (its name, folder, and number of chats), **No project** for the rest, and switched-off projects folded under **Switched off (n)** at the bottom. The browser remembers which groups you folded. **Add project** opens a dialog with folders Eva already knows, a folder picker that stays inside your home folder, and a field for pasting a path. The **+** next to a project starts a new chat in it, and the line above a chat names its project and, when chosen, the folder it works in. **Rename or move** renames a chat or moves it to another project; the **⋯** next to a project renames it, switches it off or on, or removes it (the folder and the chats are kept). With more than eight chats, a **Find a chat** field filters the history. See [Projects](projects.md).
+
+![Chat view in light mode](images/chat-light.png)
+
+![Chat view in dark mode](images/chat-dark.png)
+
+### Phone layout
+
+On narrow screens and phones (shown below at 390 by 844), the left navigation rail switches to a bottom navigation bar (`Chat`, `Runs`, `Computer`, `Models`, and `More`), and the agent and thread list moves into the top-left **Chats** button.
+
+![Chat view at phone width (390 by 844)](images/chat-phone.png)
+
+## Runs
+
+The Runs view lists background Workbench runs grouped by All, Active, Needs attention, and Finished. When remote computers are paired over SSH, a **machine switcher** lets you view runs on this computer, a specific paired machine, or all machines together, with a machine badge on remote runs. Selecting a run shows its stage timeline, live progress steps, and why a run is waiting for approval or held back.
+
+![Runs view](images/runs.png)
+
+## Factories
+
+The Factories view (`#/factories`) sets up and runs structured code jobs against Git folders without leaving the browser:
+
+- **Guided wizard**: walks through picking a folder (read-only inspection of languages, Git status, rules files, and proposed checks), naming the factory and choosing a worker/autonomy level (`Guarded` by default, with explicit confirmation before creating), and verifying checks.
+- **SVG pipeline view**: shows each factory's stages as an interactive node graph so you can inspect inputs, checks, and delivery mode (such as its own branch).
+- **Import existing folder**: an inline drawer auto-detects existing project folders and pre-fills rules files and test commands.
+- **Multi-machine switcher**: when SSH machines are paired, switch between this computer, a named remote machine, or **All machines**, with remote factories clearly marked by a machine badge.
+
+## Templates
+
+The Templates view (`#/templates`) is a starter prompt and recipe gallery grouped by level:
+
+- **Chat starters**: ready-to-use prompts you can fill in and send straight to Chat.
+- **Work recipes**: repeatable tasks that use your packs, plugins, and tools.
+- **Factory jobs**: structured code jobs built for a guarded or autonomous factory.
+
+Each template shows whether its prerequisites are ready or lists what still needs setup before running.
+
+## Coding Sessions
+
+The Coding Sessions view (`#/sessions`) lists active and recent coding sessions across supported worker tools for a chosen folder:
+
+- **Session list & status**: shows each session's title, worker tool, turn count, and whether it is **Active** or **Ended**.
+- **Inspect, resume, and end**: selecting a session opens its recent turns, provides a copyable terminal resume command, and lets you end an active session cleanly.
+
+## Routines
+
+The Routines view manages scheduled read-only tasks Eva runs for you (see [Routines](routines.md)).
+
+- **Empty state**: before you add a routine, the page shows `No routines yet.`, a **New routine** button, and the inline sentence box (`What should Eva do, and when?`) with two clickable example prompts and **Continue**. Once you have routines, click **New routine** at the top to open the same prompt box.
+- **Review and edit**: clicking **Continue** opens **Check routine details** with an `Understood:` line and fields for **Name**, **Request**, **Agent**, **Schedule** (`By hand`, `Every day at`, `Weekdays at`, or `Every N hours`), and any added **Plugin accounts** (each noting that only tools allowed to run without asking are used). If Eva could not tell the schedule, it picks **By hand** and shows a note so you can change it before clicking **Save**. Editing an existing routine opens the same form titled **Edit routine**.
+- **Routine rows**: each row shows the routine name, schedule, next run (when enabled and scheduled), and last outcome (`Done`, `Failed`, `Skipped because the last run was still going`, `Missed while Eva was off`, `Interrupted by a restart`, `Stopped`, `Running…`, or `Never run`). Every row has an on/off switch and a **Run now** button that switches to **Stop** while the routine is running.
+- **Expanded details and recent runs**: clicking a row shows the saved request, agent and plugins, **Edit** and **Delete** controls (Delete asks inline `Delete this routine?` before removing it), and up to 20 **Recent runs**. Each run shows its outcome, start time and duration, summary, tools used, any refused steps under **Not done because nobody was there to approve** (if a finished run only had refused steps and used no tools, its status dot stays neutral), and a **Read the whole answer** button that opens the routine's chat thread.
+
+If your browser is in a different timezone from `eva-d`, a note at the top explains that schedules run in Eva's local time while next-run times are shown in your browser's time. Against an older daemon without custom routines, the view shows `Routines need a newer Eva on this computer`.
+
+## This computer
+
+The This computer view summarizes local CPU, memory, and GPU hardware along with health checks and any running model servers on loopback. Use **Check again** to refresh the status without leaving the browser.
+
+![This computer view](images/computer.png)
+
+## Models
+
+The Models view shows which local model Eva recommends for this computer's memory and backend, along with the estimated memory usage and context window. Below the recommendation, it lists catalog models and whether each file is already on disk. At Work and Build, **Who answers** has a **Change the order** link that opens the model order in Settings when the server can change it.
+
+![Models view](images/models.png)
+
+## Machines
+
+The Machines view lists other computers attached to Eva over SSH, their last reachability check, and whether OpenSSH negotiated a hybrid post-quantum key exchange. Each card provides a **Check now** button and a copyable `eva machines pair` command, with a copyable `eva machines add` command below to attach another machine.
+
+![Machines view](images/machines.png)
+
+## Plugins
+
+The Plugins view displays available service plugins grouped by purpose (such as Code, Communication, and Planning) alongside a **Starter kits** tab, **Makers**, **Custom MCP servers**, and a search box. Each plugin row shows whether it is added, still needs a key in your credential vault, or has not been added yet, and opens when clicked to show details and setup steps.
+
+- **Makers (Skill Maker & MCP Maker)**: guarded generators that stage a reusable skill folder or a local MCP server. New items stay disabled until reviewed, run a secret scan before staging, and require explicit approval before running a sandbox test.
+- **Custom MCP servers**: register and manage your own `stdio` or Streamable HTTP MCP servers. Servers are disabled by default, can be toggled or removed, and support an explicit **Test in sandbox** action that probes available tools in a scrubbed environment.
+
+![Plugins view](images/plugins.png)
+
+## Settings
+
+The Settings view lets you switch between System, Light, and Dark appearance, inspect the server address and sign-in state, change the order Eva tries her models in, and choose who does the work for new runs.
+
+- **Quick Jump (`Ctrl+K` / `Cmd+K`)**: jump directly to any view or settings section from the keyboard without hunting through menus.
+- **Mode Switcher (`Chat` / `Work` / `Build`)**: choose how much of the interface Eva shows — **Chat** for everyday conversation and templates, **Work** to add packs, plugins, routines, factories, machines, the model order and who does the work, or **Build** to add raw paths and folder details.
+- **Models Eva uses, in order** (Work and Build): every model Eva can answer with, in the order she tries them, with the one that **Answers first** at the top and whether each is ready. When the server lists `model_order`, each model has **Use first**, **Move up**, **Move down**, **Leave out** and **Bring back**; a change applies from the next message without a restart, and a reply that is already being written keeps the models it started with. After a change the panel says it came from an app and offers **Back to the order in the file**. A model switched off in Eva's settings file cannot be used first from here; its row shows the `eva lanes on <id>` command to run at the computer, followed by a restart. Eva refuses to leave every model out. Older servers show the same list read-only, with a line saying the order is changed with `eva lanes move` at the computer and a restart.
+- **Who does the work for new runs** (Work and Build): **Eva chooses** or **Antigravity only**, then the agents installed on the server (with the Antigravity version when it is installed). When the server lists `run_route_first_pick`, you can choose **Eva's first pick** among the installed agents, and go back to the settings file's pick with **Use the settings file's first pick**. Under **Antigravity only** the first pick is kept but not used. When the server refuses a change, the panel shows the server's own sentence under **Not changed**.
+- **Phone**: right after the connection panel. **Show a code** makes a one-time code for the iPhone app and shows it with the addresses the phone will try, a countdown, notes on reaching this computer, **Cancel**, and the last phone that connected. Shown when the daemon lists `phone_pairing`. See [Connect the iPhone app](phone.md).
+- **Maintenance & Updates**: surfaces local version and platform details, install mode (`bundle`, `cargo`, or `source`), data and `eva.toml` paths, and rollback/update hints (`eva update --check`, with `*.previous` binary backups kept by `install.sh` / `install.ps1`).
+
+![Settings view](images/settings.png)

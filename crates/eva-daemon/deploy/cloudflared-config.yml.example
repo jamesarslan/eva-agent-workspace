@@ -1,0 +1,15 @@
+# Cloudflare Zero Trust Tunnel -> Eva (loopback only)
+# 1. cloudflared tunnel login
+# 2. cloudflared tunnel create eva-lab
+# 3. cloudflared tunnel route dns eva-lab eva.yourdomain.com
+# 4. In Cloudflare Zero Trust -> Access -> Applications:
+#    Add Self-Hosted App `eva.yourdomain.com` with Google/GitHub OAuth + Email Allowlist!
+# 5. Add your allowed email to `~/.eva-runtime/eva.toml` under `cf_access_allowed_emails`.
+
+tunnel: <YOUR-TUNNEL-UUID>
+credentials-file: /home/<user>/.cloudflared/<YOUR-TUNNEL-UUID>.json
+
+ingress:
+  - hostname: eva.yourdomain.com
+    service: http://127.0.0.1:4310
+  - service: http_status:404

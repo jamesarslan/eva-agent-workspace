@@ -1,0 +1,382 @@
+/* Projects in Chat: history grouped by project, the project line above a conversation, and the
+   Add project dialog with its folder picker. */
+
+.chat-history-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-bottom: calc(-1 * var(--space-2));
+}
+
+.chat-add-project {
+  flex: none;
+}
+
+.chat-history-filter {
+  font-size: var(--text-sm);
+}
+
+.chat-history {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.proj-group {
+  display: grid;
+  gap: var(--space-1);
+}
+
+.proj-head {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.proj-toggle,
+.proj-off-toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: var(--space-2) var(--space-2);
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.proj-toggle:hover,
+.proj-off-toggle:hover {
+  background: var(--surface-hover);
+}
+
+/* The chevron is drawn with borders so it looks the same in every font; the "▸" text in the
+   markup is only a fallback and is hidden. */
+.proj-chevron {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1rem;
+  height: 1.25rem;
+  font-size: 0;
+  color: var(--text-muted);
+  transition: transform var(--ease);
+}
+
+.proj-chevron::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(-45deg);
+}
+
+.proj-toggle[aria-expanded="true"] .proj-chevron,
+.proj-off-toggle[aria-expanded="true"] .proj-chevron,
+.chat-proj-name[aria-expanded="true"] .proj-chevron {
+  transform: rotate(90deg);
+}
+
+.proj-head-text {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+
+.proj-name {
+  font-size: var(--text-md);
+  font-weight: var(--weight-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.proj-meta {
+  display: block;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.proj-group.is-missing .proj-meta {
+  color: var(--warn-text, var(--text-muted));
+}
+
+.proj-group.is-none .proj-name {
+  font-weight: var(--weight-medium);
+  color: var(--text-muted);
+}
+
+.proj-new,
+.proj-more {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.proj-new span {
+  font-size: var(--text-lg);
+  line-height: 1;
+}
+
+.proj-group > .chat-threads-list {
+  padding-left: var(--space-4);
+}
+
+.proj-off {
+  display: grid;
+  gap: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border);
+}
+
+.proj-off-toggle {
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  color: var(--text-muted);
+}
+
+.proj-off-list {
+  display: grid;
+  gap: var(--space-3);
+  opacity: 0.85;
+}
+
+/* Project line above a conversation */
+.chat-proj-bar {
+  display: grid;
+  gap: var(--space-2);
+  padding-bottom: var(--space-3);
+  border-bottom: 1px solid var(--border);
+}
+
+.chat-proj-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-3);
+  min-width: 0;
+}
+
+.chat-proj-name {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  max-width: 100%;
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+}
+
+.chat-proj-name:hover {
+  background: var(--surface-hover);
+}
+
+.chat-proj-kicker,
+.chat-proj-label,
+.chat-proj-none {
+  font-size: var(--text-xs);
+  font-weight: var(--weight-strong);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+}
+
+.chat-proj-title {
+  font-weight: var(--weight-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-proj-actions {
+  margin-left: auto;
+}
+
+.chat-proj-select {
+  width: auto;
+  min-width: 10rem;
+  max-width: 100%;
+}
+
+.chat-proj-folder,
+.proj-folder-line {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.chat-proj-folder code,
+.proj-folder-line code {
+  font-size: var(--text-sm);
+  color: var(--text);
+}
+
+.chat-proj-warn {
+  color: var(--danger-text);
+}
+
+/* Dialog: add a project, project options, chat options */
+.project-dialog .dialog-body {
+  display: grid;
+  gap: var(--space-4);
+  align-content: start;
+}
+
+.proj-intro {
+  margin: 0;
+}
+
+.proj-section-title {
+  margin: var(--space-2) 0 0;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-strong);
+  color: var(--text-muted);
+}
+
+.proj-suggest-list,
+.proj-folder-list {
+  display: grid;
+  gap: var(--space-1);
+}
+
+.proj-suggest {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.proj-suggest-text {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+
+.proj-why {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.proj-crumbs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  font-size: var(--text-sm);
+}
+
+.proj-crumb {
+  padding: 2px var(--space-2);
+  border: 0;
+  border-radius: var(--radius-sm, var(--radius-md));
+  background: transparent;
+  color: var(--accent-soft-text);
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.proj-crumb[aria-current] {
+  color: var(--text);
+  font-weight: var(--weight-strong);
+  text-decoration: none;
+  cursor: default;
+}
+
+.proj-crumb-sep {
+  color: var(--text-muted);
+}
+
+.proj-folder-list {
+  max-height: min(40vh, 320px);
+  overflow-y: auto;
+  padding: var(--space-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.proj-folder-item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  padding: var(--space-2) var(--space-3);
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.proj-folder-item:hover,
+.proj-folder-item:focus-visible {
+  background: var(--surface-hover);
+}
+
+.proj-folder-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.proj-folder-empty {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+}
+
+.proj-add-row,
+.proj-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+
+.proj-paste,
+.proj-inline {
+  display: flex;
+  gap: var(--space-2);
+  align-items: stretch;
+}
+
+.proj-paste input,
+.proj-inline input,
+.proj-inline select {
+  flex: 1 1 auto;
+}
+
+.proj-rename {
+  display: grid;
+  gap: 0;
+}
+
+.proj-option .hint {
+  margin-top: var(--space-2);
+}
+
+.proj-confirm {
+  margin: 0;
+}
+
+.danger-text {
+  color: var(--danger-text);
+}

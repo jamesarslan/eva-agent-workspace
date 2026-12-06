@@ -1,0 +1,25 @@
+id = "summarize-folder"
+title = "Summarize a folder of documents"
+description = "Read through a folder of files and compile one clear summary."
+kind = "work"
+level = "work"
+action = "run"
+
+
+words = """
+Read the documents inside {folder} and write a single summary focused on {focus}. Group the findings by theme, cite the file name for each point, and list any open questions or contradictions across files.
+"""
+
+[needs]
+packs = ["research-reading"]
+tool_model = true
+
+[[blanks]]
+name = "folder"
+question = "Which folder should Eva read?"
+default = "."
+
+[[blanks]]
+name = "focus"
+question = "What are you looking for across these documents?"
+default = "main themes, decisions, and next steps"

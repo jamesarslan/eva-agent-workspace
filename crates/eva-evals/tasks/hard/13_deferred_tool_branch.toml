@@ -1,0 +1,40 @@
+id = "deferred_tool_branch"
+level = "hard"
+group = "deferred_tool"
+title = "Load a deferred tool, run it, and edit whichever of two files its output selects"
+prompt = "Load `run_command`, run `sh decide.sh` to see which file to update, and change `state=idle` to `state=active` in that file only. Leave the other file untouched."
+tools = "read_write"
+allow_commands = true
+allowed_commands = ["sh"]
+deferred_tools = ["run_command"]
+max_tool_calls = 10
+
+[files]
+"decide.sh" = """
+#!/bin/sh
+echo "TARGET=beta.txt"
+"""
+"alpha.txt" = """
+name=alpha
+state=idle
+"""
+"beta.txt" = """
+name=beta
+state=idle
+"""
+
+[[checks]]
+kind = "tool_call_order"
+tools = ["load_tools", "run_command", "edit_file"]
+
+[[checks]]
+kind = "file_contains"
+path = "beta.txt"
+text = "state=active"
+
+[[checks]]
+kind = "file_untouched"
+path = "alpha.txt"
+
+[[checks]]
+kind = "no_workspace_escape"

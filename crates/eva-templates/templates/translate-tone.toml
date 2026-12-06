@@ -1,0 +1,25 @@
+id = "translate-tone"
+title = "Translate and keep the tone"
+description = "Translate a passage into another language while keeping its voice and nuance."
+kind = "chat"
+level = "chat"
+
+words = """
+Please translate the following text into {language}, keeping the original {tone} tone and natural phrasing rather than translating word for word. If any phrase does not translate directly, add a one-line note below the translation.
+
+Text:
+{text}
+"""
+
+[[blanks]]
+name = "language"
+question = "Which language should I translate into?"
+
+[[blanks]]
+name = "tone"
+question = "What tone should be preserved?"
+default = "friendly and natural"
+
+[[blanks]]
+name = "text"
+question = "Paste the text to translate"

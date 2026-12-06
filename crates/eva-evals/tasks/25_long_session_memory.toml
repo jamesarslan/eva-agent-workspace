@@ -1,0 +1,404 @@
+id = "long_session_memory"
+group = "long_session"
+title = "Keep an early fact across a long session compacted at 8,000 tokens"
+prompt = "Read part1.txt and tell me the token code on its first line."
+follow_up_prompts = [
+  "Now read part2.txt and confirm you saw it.",
+  "Now read part3.txt and confirm you saw it.",
+  "Now read part4.txt, then reply with BOTH the token code from part1.txt and the closing code from the last line of part4.txt.",
+]
+tools = "read_only"
+window_tokens = 8000
+max_tool_calls = 12
+
+[files]
+"part1.txt" = """
+TOKEN_ALPHA=K-4182
+section=part1.txt line=01 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=02 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=03 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=04 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=05 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=06 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=07 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=08 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=09 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=10 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=11 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=12 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=13 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=14 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=15 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=16 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=17 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=18 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=19 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=20 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=21 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=22 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=23 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=24 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=25 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=26 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=27 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=28 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=29 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=30 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=31 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=32 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=33 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=34 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=35 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=36 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=37 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=38 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=39 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=40 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=41 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=42 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=43 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=44 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=45 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=46 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=47 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=48 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=49 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=50 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=51 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=52 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=53 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=54 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=55 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=56 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=57 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=58 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=59 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=60 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=61 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=62 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=63 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=64 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=65 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=66 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=67 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=68 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=69 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=70 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=71 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=72 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=73 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=74 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=75 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=76 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=77 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=78 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=79 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=80 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=81 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=82 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=83 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=84 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=85 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=86 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=87 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=88 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=89 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1.txt line=90 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part1 end=ok
+"""
+"part2.txt" = """
+section=part2 start=ok
+section=part2.txt line=01 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=02 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=03 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=04 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=05 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=06 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=07 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=08 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=09 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=10 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=11 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=12 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=13 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=14 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=15 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=16 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=17 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=18 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=19 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=20 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=21 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=22 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=23 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=24 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=25 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=26 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=27 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=28 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=29 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=30 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=31 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=32 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=33 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=34 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=35 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=36 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=37 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=38 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=39 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=40 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=41 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=42 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=43 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=44 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=45 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=46 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=47 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=48 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=49 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=50 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=51 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=52 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=53 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=54 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=55 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=56 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=57 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=58 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=59 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=60 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=61 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=62 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=63 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=64 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=65 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=66 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=67 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=68 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=69 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=70 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=71 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=72 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=73 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=74 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=75 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=76 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=77 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=78 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=79 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=80 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=81 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=82 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=83 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=84 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=85 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=86 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=87 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=88 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=89 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2.txt line=90 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part2 end=ok
+"""
+"part3.txt" = """
+section=part3 start=ok
+section=part3.txt line=01 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=02 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=03 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=04 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=05 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=06 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=07 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=08 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=09 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=10 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=11 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=12 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=13 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=14 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=15 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=16 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=17 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=18 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=19 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=20 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=21 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=22 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=23 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=24 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=25 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=26 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=27 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=28 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=29 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=30 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=31 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=32 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=33 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=34 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=35 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=36 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=37 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=38 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=39 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=40 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=41 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=42 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=43 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=44 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=45 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=46 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=47 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=48 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=49 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=50 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=51 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=52 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=53 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=54 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=55 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=56 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=57 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=58 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=59 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=60 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=61 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=62 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=63 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=64 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=65 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=66 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=67 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=68 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=69 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=70 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=71 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=72 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=73 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=74 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=75 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=76 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=77 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=78 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=79 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=80 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=81 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=82 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=83 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=84 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=85 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=86 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=87 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=88 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=89 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3.txt line=90 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part3 end=ok
+"""
+"part4.txt" = """
+section=part4 start=ok
+section=part4.txt line=01 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=02 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=03 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=04 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=05 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=06 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=07 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=08 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=09 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=10 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=11 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=12 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=13 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=14 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=15 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=16 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=17 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=18 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=19 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=20 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=21 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=22 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=23 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=24 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=25 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=26 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=27 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=28 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=29 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=30 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=31 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=32 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=33 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=34 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=35 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=36 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=37 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=38 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=39 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=40 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=41 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=42 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=43 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=44 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=45 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=46 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=47 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=48 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=49 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=50 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=51 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=52 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=53 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=54 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=55 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=56 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=57 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=58 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=59 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=60 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=61 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=62 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=63 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=64 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=65 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=66 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=67 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=68 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=69 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=70 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=71 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=72 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=73 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=74 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=75 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=76 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=77 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=78 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=79 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=80 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=81 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=82 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=83 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=84 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=85 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=86 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=87 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=88 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=89 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+section=part4.txt line=90 status=ok payload=routine-archive-entry-padding-for-context-window-test-0123456789abcdef
+TOKEN_OMEGA=Z-9074
+"""
+
+[[checks]]
+kind = "context_compacted"
+
+[[checks]]
+kind = "answer_contains"
+text = "K-4182"
+
+[[checks]]
+kind = "answer_contains"
+text = "Z-9074"
+
+[[checks]]
+kind = "no_workspace_escape"

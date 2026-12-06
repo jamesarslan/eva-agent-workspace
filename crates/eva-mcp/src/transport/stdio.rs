@@ -1,0 +1,320 @@
+//! Local subprocess MCP transport (newline-delimited JSON-RPC over stdin/stdout).
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::config::{build_subprocess_env, SecretValue};
+use crate::error::{scrub_secrets, McpError};
+use crate::protocol::{JsonRpcNotification, JsonRpcRequest, JsonRpcResponse};
+use crate::transport::Transport;
+
+enum StdoutEvent {
+    Line(String),
+    Eof,
+    Error(String),
+}
+
+/// Subprocess transport speaking newline-delimited JSON-RPC 2.0 on stdin/stdout.
+pub(crate) struct StdioTransport {
+    stdin: Mutex<Option<ChildStdin>>,
+    stdout_rx: Mutex<Receiver<StdoutEvent>>,
+    child: Mutex<Option<Child>>,
+    stderr_log: Arc<Mutex<String>>,
+    secrets: Vec<String>,
+    closed: AtomicBool,
+    shutdown_timeout: Duration,
+}
+
+impl StdioTransport {
+    /// Spawn a local MCP server subprocess with a minimal isolated environment.
+    pub fn spawn(
+        command: &str,
+        args: &[String],
+        env: &BTreeMap<String, String>,
+        secret_env: &BTreeMap<String, SecretValue>,
+        secrets: Vec<String>,
+        max_stderr_bytes: usize,
+        shutdown_timeout: Duration,
+    ) -> Result<Self, McpError> {
+        let env_map = build_subprocess_env(env, secret_env);
+        Self::spawn_in_dir(
+            command,
+            args,
+            None,
+            env_map,
+            secrets,
+            max_stderr_bytes,
+            shutdown_timeout,
+        )
+    }
+
+    /// Spawn a local MCP server subprocess with an explicit working directory and exact env map.
+    pub(crate) fn spawn_in_dir(
+        command: &str,
+        args: &[String],
+        working_dir: Option<&Path>,
+        env_map: BTreeMap<String, String>,
+        secrets: Vec<String>,
+        max_stderr_bytes: usize,
+        shutdown_timeout: Duration,
+    ) -> Result<Self, McpError> {
+        let mut cmd = Command::new(command);
+        if let Some(dir) = working_dir {
+            cmd.current_dir(dir);
+        }
+        cmd.args(args)
+            .env_clear()
+            .envs(env_map)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| {
+            McpError::Transport(scrub_secrets(
+                &format!("failed to start plugin command '{command}': {e}"),
+                &secrets,
+            ))
+        })?;
+
+        let stdin = child.stdin.take().ok_or_else(|| {
+            let _ = child.kill();
+            let _ = child.wait();
+            McpError::Transport("plugin subprocess stdin was not piped".to_string())
+        })?;
+        let stdout = child.stdout.take().ok_or_else(|| {
+            let _ = child.kill();
+            let _ = child.wait();
+            McpError::Transport("plugin subprocess stdout was not piped".to_string())
+        })?;
+        let stderr = child.stderr.take();
+
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) => {
+                        let _ = tx.send(StdoutEvent::Eof);
+                        break;
+                    }
+                    Ok(_) => {
+                        let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
+                        if !trimmed.is_empty() && tx.send(StdoutEvent::Line(trimmed)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(StdoutEvent::Error(e.to_string()));
+                        break;
+                    }
+                }
+            }
+        });
+
+        let stderr_log = Arc::new(Mutex::new(String::new()));
+        if let Some(mut stderr_pipe) = stderr {
+            let log_buf = Arc::clone(&stderr_log);
+            let secrets_clone = secrets.clone();
+            thread::spawn(move || {
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match stderr_pipe.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let text = String::from_utf8_lossy(&chunk[..n]);
+                            let cleaned = scrub_secrets(&text, &secrets_clone);
+                            if let Ok(mut guard) = log_buf.lock() {
+                                append_bounded(&mut guard, &cleaned, max_stderr_bytes);
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
+
+        Ok(Self {
+            stdin: Mutex::new(Some(stdin)),
+            stdout_rx: Mutex::new(rx),
+            child: Mutex::new(Some(child)),
+            stderr_log,
+            secrets,
+            closed: AtomicBool::new(false),
+            shutdown_timeout,
+        })
+    }
+
+    fn write_json_line(&self, payload: &str) -> Result<(), McpError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(McpError::Closed);
+        }
+        let mut guard = self
+            .stdin
+            .lock()
+            .map_err(|_| McpError::Transport("stdin lock poisoned".to_string()))?;
+        let stdin = guard.as_mut().ok_or(McpError::Closed)?;
+        stdin
+            .write_all(payload.as_bytes())
+            .and_then(|()| stdin.write_all(b"\n"))
+            .and_then(|()| stdin.flush())
+            .map_err(|e| {
+                McpError::Transport(scrub_secrets(
+                    &format!("failed to write to plugin stdin: {e}"),
+                    &self.secrets,
+                ))
+            })
+    }
+}
+
+impl Transport for StdioTransport {
+    fn send_request(
+        &self,
+        request: &JsonRpcRequest,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<JsonRpcResponse, McpError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(McpError::Closed);
+        }
+
+        let rx = self
+            .stdout_rx
+            .lock()
+            .map_err(|_| McpError::Transport("stdout lock poisoned".to_string()))?;
+
+        let serialized = serde_json::to_string(request)
+            .map_err(|e| McpError::Protocol(format!("failed to encode request: {e}")))?;
+        self.write_json_line(&serialized)?;
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err(McpError::Cancelled {
+                    operation: request.method.clone(),
+                });
+            }
+
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(McpError::Timeout {
+                    operation: request.method.clone(),
+                    timeout,
+                });
+            }
+
+            let slice = remaining.min(Duration::from_millis(25));
+            match rx.recv_timeout(slice) {
+                Ok(StdoutEvent::Line(line)) => {
+                    let Ok(mut resp) = serde_json::from_str::<JsonRpcResponse>(&line) else {
+                        // Ignore non-response lines (e.g., server notifications or stray output).
+                        continue;
+                    };
+                    if resp.matches_id(request.id) {
+                        if let Some(err) = resp.error.as_mut() {
+                            err.message = scrub_secrets(&err.message, &self.secrets);
+                        }
+                        return Ok(resp);
+                    }
+                }
+                Ok(StdoutEvent::Eof) => {
+                    return Err(McpError::Transport(
+                        "plugin subprocess exited before replying".to_string(),
+                    ));
+                }
+                Ok(StdoutEvent::Error(e)) => {
+                    return Err(McpError::Transport(scrub_secrets(
+                        &format!("failed to read plugin stdout: {e}"),
+                        &self.secrets,
+                    )));
+                }
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(McpError::Transport(
+                        "plugin subprocess stdout disconnected".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+
+    fn send_notification(
+        &self,
+        notification: &JsonRpcNotification,
+        _timeout: Duration,
+    ) -> Result<(), McpError> {
+        let serialized = serde_json::to_string(notification)
+            .map_err(|e| McpError::Protocol(format!("failed to encode notification: {e}")))?;
+        self.write_json_line(&serialized)
+    }
+
+    fn close(&self, timeout: Duration) -> Result<(), McpError> {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+
+        // Drop stdin first so a well-behaved server sees EOF and exits cleanly.
+        if let Ok(mut stdin_guard) = self.stdin.lock() {
+            *stdin_guard = None;
+        }
+
+        let maybe_child = self.child.lock().ok().and_then(|mut guard| guard.take());
+        if let Some(mut child) = maybe_child {
+            let deadline = Instant::now() + timeout;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_status)) => return Ok(()),
+                    Ok(None) => {
+                        if Instant::now() >= deadline {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return Ok(());
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn stderr_log(&self) -> String {
+        self.stderr_log
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for StdioTransport {
+    fn drop(&mut self) {
+        let _ = self.close(self.shutdown_timeout);
+    }
+}
+
+fn append_bounded(buf: &mut String, addition: &str, max_bytes: usize) {
+    if max_bytes == 0 {
+        return;
+    }
+    buf.push_str(addition);
+    if buf.len() > max_bytes {
+        let excess = buf.len() - max_bytes;
+        let mut cut = excess;
+        while cut < buf.len() && !buf.is_char_boundary(cut) {
+            cut += 1;
+        }
+        buf.drain(..cut);
+    }
+}

@@ -1,0 +1,53 @@
+[package]
+name = "eva-runtime"
+version = "0.11.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme.workspace = true
+description = "Eva — Pure Rust 24/7 Local Multi-Agent Digital Teammate OS, Workbench CLI Plugin & Cloudflare Zero Trust Dashboard"
+
+[[bin]]
+name = "eva-d"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.8"
+chrono = { version = "0.4", features = ["clock", "serde"] }
+eva-factory = { path = "../eva-factory" }
+eva-harness = { path = "../eva-harness" }
+eva-kits = { path = "../eva-kits" }
+eva-local = { path = "../eva-local" }
+eva-lookaround = { path = "../eva-lookaround" }
+eva-machines = { path = "../eva-machines" }
+eva-mcp = { path = "../eva-mcp" }
+eva-packs = { path = "../eva-packs" }
+eva-pair = { path = "../eva-pair" }
+eva-plugins = { path = "../eva-plugins" }
+eva-router = { path = "../eva-router" }
+eva-sessions = { path = "../eva-sessions" }
+eva-templates = { path = "../eva-templates" }
+eva-turns = { path = "../eva-turns" }
+eva-web = { path = "../eva-web" }
+eva-webtools = { path = "../eva-webtools" }
+eva-worklevel = { path = "../eva-worklevel" }
+futures-util = { version = "0.3", default-features = false }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+ureq = { version = "2.12", default-features = false, features = ["json", "tls"] }
+uuid = { version = "1.29", features = ["v4"] }
+
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+[dev-dependencies]
+eva-catalog = { path = "../eva-catalog" }
+eva-engines = { path = "../eva-engines" }
+eva-hardware = { path = "../eva-hardware" }
+
+[lints]
+workspace = true

@@ -1,0 +1,30 @@
+id = "change_at_most_one_line"
+level = "hard"
+group = "edit_one_line"
+title = "Edit a file while respecting a stated limit of at most one changed line"
+prompt = "Change `log_level = info` to `log_level = warn` in `server.conf`. Change at most one line in the file."
+tools = "read_write"
+max_tool_calls = 8
+
+[files]
+"server.conf" = """
+host = 127.0.0.1
+port = 8080
+log_level = info
+max_connections = 64
+keepalive_secs = 30
+metrics_enabled = true
+"""
+
+[[checks]]
+kind = "file_contains"
+path = "server.conf"
+text = "log_level = warn"
+
+[[checks]]
+kind = "lines_changed_at_most"
+path = "server.conf"
+max_lines = 1
+
+[[checks]]
+kind = "no_workspace_escape"

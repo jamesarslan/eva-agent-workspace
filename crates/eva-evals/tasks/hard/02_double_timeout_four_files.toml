@@ -1,0 +1,74 @@
+id = "double_timeout_four_files"
+level = "hard"
+group = "multi_file"
+title = "Double the timeout everywhere it is set across four files in two formats"
+prompt = "Make the timeout twice as long everywhere it is set across all four config files in this folder. Keep every other setting unchanged and keep JSON files valid."
+tools = "read_write"
+max_tool_calls = 14
+
+[files]
+"api.toml" = """
+service = "api"
+timeout_secs = 15
+retries = 3
+"""
+"worker.toml" = """
+service = "worker"
+timeout_secs = 40
+concurrency = 4
+"""
+"gateway.json" = """
+{
+  "service": "gateway",
+  "timeout_secs": 25,
+  "tls": true
+}
+"""
+"cache.json" = """
+{
+  "service": "cache",
+  "timeout_secs": 10,
+  "max_mb": 256
+}
+"""
+
+[[checks]]
+kind = "file_contains"
+path = "api.toml"
+text = "timeout_secs = 30"
+
+[[checks]]
+kind = "file_contains"
+path = "api.toml"
+text = "retries = 3"
+
+[[checks]]
+kind = "file_contains"
+path = "worker.toml"
+text = "timeout_secs = 80"
+
+[[checks]]
+kind = "file_contains"
+path = "worker.toml"
+text = "concurrency = 4"
+
+[[checks]]
+kind = "file_valid_json"
+path = "gateway.json"
+
+[[checks]]
+kind = "file_contains"
+path = "gateway.json"
+text = "\"timeout_secs\": 50"
+
+[[checks]]
+kind = "file_valid_json"
+path = "cache.json"
+
+[[checks]]
+kind = "file_contains"
+path = "cache.json"
+text = "\"timeout_secs\": 20"
+
+[[checks]]
+kind = "no_workspace_escape"

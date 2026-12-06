@@ -1,0 +1,20 @@
+{
+  "id": "recording-notes",
+  "name": "Notes from recordings",
+  "summary": "Turn meeting or voice recordings into clean notes, summaries, and follow-up lists on this computer. Eva sets up a quick local model and general starter helpers, and works with optional speech to text.",
+  "needs": [
+    "About 5 GB of disk",
+    "At least 8 GB of memory",
+    "Node.js for the suggested plugins"
+  ],
+  "model_kind": "small_and_quick",
+  "kits": [
+    "general"
+  ],
+  "suggested_plugins": [
+    "notion"
+  ],
+  "optional_services": [
+    "speech to text"
+  ]
+}

@@ -1,0 +1,51 @@
+[package]
+name = "eva-cli"
+version = "0.11.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme.workspace = true
+description = "Command-line interface for Eva: hardware, models, machines, environment checks, running model servers, and recommendations."
+publish = false
+
+[[bin]]
+name = "eva"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { version = "0.4", features = ["clock"] }
+clap = { version = "4.5", features = ["derive"] }
+crossterm = "0.28"
+ctrlc = "3.4"
+eva-catalog = { path = "../eva-catalog" }
+eva-control = { path = "../eva-control" }
+eva-doctor = { path = "../eva-doctor" }
+eva-endpoints = { path = "../eva-endpoints" }
+eva-engines = { path = "../eva-engines" }
+eva-factory = { path = "../eva-factory" }
+eva-hardware = { path = "../eva-hardware" }
+eva-harness = { path = "../eva-harness" }
+eva-kits = { path = "../eva-kits" }
+eva-lookaround = { path = "../eva-lookaround" }
+eva-machines = { path = "../eva-machines" }
+eva-mcp = { path = "../eva-mcp" }
+eva-model-vertex = { path = "../eva-model-vertex" }
+eva-packs = { path = "../eva-packs" }
+eva-pair = { path = "../eva-pair" }
+eva-plugins = { path = "../eva-plugins" }
+eva-recommend = { path = "../eva-recommend" }
+eva-sessions = { path = "../eva-sessions" }
+eva-setup = { path = "../eva-setup" }
+eva-templates = { path = "../eva-templates" }
+eva-webtools = { path = "../eva-webtools" }
+eva-worklevel = { path = "../eva-worklevel" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+toml_edit = "0.22"
+ureq = { version = "2.12", default-features = false, features = ["json", "tls"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
+
+[lints]
+workspace = true

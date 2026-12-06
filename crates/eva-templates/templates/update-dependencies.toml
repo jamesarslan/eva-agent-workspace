@@ -1,0 +1,20 @@
+id = "update-dependencies"
+title = "Update dependencies and prove nothing broke"
+description = "Refresh project dependencies safely, fix any breakages, and verify all checks."
+kind = "factory"
+level = "build"
+action = "factory"
+
+
+words = """
+Update {scope} dependencies to compatible newer versions, keep the lockfile clean, fix any API or lint breakages caused by the update, and run the full build and test suite to prove nothing broke.
+"""
+
+[needs]
+code_folder = true
+factory = true
+
+[[blanks]]
+name = "scope"
+question = "Which dependencies should be updated?"
+default = "minor and patch"

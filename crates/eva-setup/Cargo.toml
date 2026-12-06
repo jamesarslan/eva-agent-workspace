@@ -1,0 +1,23 @@
+[package]
+name = "eva-setup"
+version = "0.11.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme.workspace = true
+description = "First-time setup as a plan that can be shown, applied and undone."
+publish = false
+
+[dependencies]
+eva-doctor = { path = "../eva-doctor" }
+eva-endpoints = { path = "../eva-endpoints" }
+getrandom = "0.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

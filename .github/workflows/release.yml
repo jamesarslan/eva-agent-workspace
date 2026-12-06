@@ -1,0 +1,372 @@
+name: Release
+
+# A tag `v<version>` builds the five release bundles and the container image, then publishes a
+# GitHub Release whose text is the matching CHANGELOG.md section plus install notes.
+# Run by hand (workflow_dispatch), it builds and checks everything as a dry run: no GitHub
+# Release is made, and the image is pushed only under a `sha-<commit>` tag, never `latest`.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  prepare:
+    name: Version and release notes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Read the version and check the tag
+        id: version
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/eva-cli/Cargo.toml | head -n 1)
+          if [ -z "$version" ]; then
+            echo "::error::No version found in crates/eva-cli/Cargo.toml."
+            exit 1
+          fi
+          if [ "$REF_TYPE" = "tag" ] && [ "$REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $REF_NAME does not match version $version in crates/eva-cli/Cargo.toml."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Write the release notes from CHANGELOG.md
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # The section starts at "## [<version>]" and ends before the next "## [" heading.
+          awk -v heading="## [$VERSION]" '
+            index($0, heading) == 1 { found = 1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > changelog-section.md
+          if ! grep -q '[^[:space:]]' changelog-section.md; then
+            echo "::error::CHANGELOG.md has no section headed \"## [$VERSION]\"."
+            exit 1
+          fi
+          # Links in CHANGELOG.md are relative to the repository; on the release page they must
+          # point into the repository at this tag.
+          {
+            sed -E "s#\]\(([^)#:][^):]*)\)#](https://github.com/$REPO/blob/v$VERSION/\1)#g" changelog-section.md
+            echo
+            sed -e "s|@VERSION@|$VERSION|g" -e "s|@REPO@|$REPO|g" .github/release-install-notes.md
+          } > release-notes.md
+          cat release-notes.md
+
+      - name: Upload the release notes
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-notes
+          path: release-notes.md
+          if-no-files-found: error
+
+  bundles:
+    name: Bundle (${{ matrix.label }})
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64
+            os: ubuntu-latest
+          - label: linux-aarch64
+            os: ubuntu-24.04-arm
+          - label: macos-aarch64
+            os: macos-latest
+          - label: macos-x86_64
+            os: macos-15-intel
+          - label: windows-x86_64
+            os: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-11-15
+        with:
+          toolchain: stable
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build the release bundle
+        run: cargo run -p xtask --locked -- dist
+
+      - name: Check the release bundle (Linux, macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          bundles=(target/dist/eva-*.tar.gz)
+          test "${#bundles[@]}" -eq 1
+          cargo run -p xtask --locked -- dist --check "${bundles[0]}"
+
+      - name: Check the release bundle (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $bundles = @(Get-ChildItem -Path target/dist -Filter "eva-*.zip")
+          if ($bundles.Count -ne 1) { throw "Expected 1 bundle, found $($bundles.Count)" }
+          cargo run -p xtask --locked -- dist --check $bundles[0].FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload the bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.label }}
+          path: |
+            target/dist/eva-*.tar.gz
+            target/dist/eva-*.zip
+            target/dist/eva-*.sha256
+          if-no-files-found: error
+
+  image:
+    name: Image (${{ matrix.platform }})
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+            slug: linux-amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            slug: linux-arm64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to the GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image labels
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+
+      - name: Build on this architecture and push by digest
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        env:
+          # No build-record artifact: the bundles and the image are the only outputs.
+          DOCKER_BUILD_RECORD_UPLOAD: "false"
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta.outputs.labels }}
+          tags: ${{ env.IMAGE }}
+          outputs: type=image,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=image-${{ matrix.slug }}
+          cache-to: type=gha,mode=max,scope=image-${{ matrix.slug }}
+
+      - name: Keep the digest
+        shell: bash
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+
+      - name: Upload the digest
+        uses: actions/upload-artifact@v7
+        with:
+          name: digests-${{ matrix.slug }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  image-manifest:
+    name: Image (multi-arch tags)
+    needs: image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download the digests
+        uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to the GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Version tags and `latest` only for a pushed `v*` tag (`latest` not for a pre-release
+      # such as v1.2.0-rc.1). A run by hand gets the `sha-<commit>` tag only.
+      - name: Image tags
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: |
+            latest=false
+          tags: |
+            type=semver,pattern={{version}},enable=${{ github.event_name == 'push' }}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ github.event_name == 'push' }}
+            type=raw,value=latest,enable=${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
+            type=sha,prefix=sha-
+
+      - name: Create the multi-arch manifest with its tags
+        shell: bash
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          META_JSON: ${{ steps.meta.outputs.json }}
+        run: |
+          set -euo pipefail
+          mapfile -t tag_args < <(jq -r '.tags[] | ("--tag", .)' <<< "$META_JSON")
+          if [ "${#tag_args[@]}" -eq 0 ]; then
+            echo "::error::No image tags were computed."
+            exit 1
+          fi
+          sources=()
+          for digest in *; do
+            sources+=("$IMAGE@sha256:$digest")
+          done
+          test "${#sources[@]}" -eq 2
+          docker buildx imagetools create "${tag_args[@]}" "${sources[@]}"
+
+      - name: Inspect the image
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.version }}
+        run: docker buildx imagetools inspect "$IMAGE:$TAG"
+
+  assemble:
+    name: Checksums and release text
+    needs: [prepare, bundles]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Download the bundles
+        uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
+          path: dist-all
+          merge-multiple: true
+
+      - name: Download the release notes
+        uses: actions/download-artifact@v8
+        with:
+          name: release-notes
+          path: dist-all
+
+      - name: Write SHA256SUMS for all bundles
+        shell: bash
+        working-directory: dist-all
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          bundles=(eva-*.tar.gz eva-*.zip)
+          test "${#bundles[@]}" -eq 5
+          sha256sum "${bundles[@]}" | sort -k2 > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload the release files
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-files
+          path: |
+            dist-all/eva-*.tar.gz
+            dist-all/eva-*.zip
+            dist-all/eva-*.sha256
+            dist-all/SHA256SUMS
+            dist-all/release-notes.md
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, assemble, image-manifest]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download the release files
+        uses: actions/download-artifact@v8
+        with:
+          name: release-files
+          path: release-files
+
+      - name: Publish the release
+        shell: bash
+        working-directory: release-files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          extra=()
+          case "$VERSION" in
+            *-*) extra+=(--prerelease) ;;
+          esac
+          gh release create "$TAG" \
+            --repo "$REPO" \
+            --verify-tag \
+            --title "Eva $VERSION" \
+            --notes-file release-notes.md \
+            "${extra[@]}" \
+            eva-*.tar.gz eva-*.zip eva-*.sha256 SHA256SUMS

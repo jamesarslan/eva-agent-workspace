@@ -1,0 +1,33 @@
+[package]
+name = "workbench-cli"
+version = "1.10.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme.workspace = true
+description = "Pure Rust standalone multi-harness software factory, Pareto auto-code router, RAM guard, native TLS SMTP hooks & 60 FPS ratatui Mission Control TUI"
+
+[[bin]]
+name = "wb"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", features = ["clock"] }
+clap = { version = "4.5", features = ["derive"] }
+crossterm = "0.28"
+eva-control = { path = "../eva-control" }
+ratatui = "0.29"
+rusqlite = { version = "0.32", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+ureq = { version = "2.12", features = ["json"] }
+uuid = { version = "1.11", features = ["v4"] }
+webpki-roots = "0.26"
+which = "7.0"
+
+[lints]
+workspace = true

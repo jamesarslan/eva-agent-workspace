@@ -1,0 +1,26 @@
+{
+  "name": "Eva",
+  "short_name": "Eva",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0B0F14",
+  "theme_color": "#0B0F14",
+  "icons": [
+    {
+      "src": "eva-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "eva-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    },
+    {
+      "src": "favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

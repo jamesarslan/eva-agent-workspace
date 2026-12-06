@@ -1,0 +1,18 @@
+[package]
+name = "eva-router"
+version = "0.11.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme.workspace = true
+description = "Chooses a model lane for each request and moves to the next when one fails."
+publish = false
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+ureq = { version = "2.12", default-features = false, features = ["json", "tls"] }
+
+[lints]
+workspace = true

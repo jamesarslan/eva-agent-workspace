@@ -1,0 +1,2711 @@
+[
+  {
+    "name": "small_laptop_cpu_4gib",
+    "catalog": "allowed",
+    "engines": null,
+    "hardware": {
+      "backend": "cpu",
+      "ram_gib": 4.0,
+      "memory_gib": 4.0
+    },
+    "expected": {
+      "pick": null,
+      "alternatives": [],
+      "backend": "cpu",
+      "sizing_backend": "cpu",
+      "budget": {
+        "kind": "ram",
+        "total_gib": 4.0,
+        "usable_gib": 0.0,
+        "rule": "system memory minus the larger of 4.0 GiB and 25%"
+      },
+      "reason": "No catalog model fits 4 GiB of system memory, so use a hosted API or a machine over SSH, or choose a file yourself in Advanced → Model library.",
+      "warnings": []
+    }
+  },
+  {
+    "name": "small_laptop_cpu_8gib",
+    "catalog": "allowed",
+    "engines": null,
+    "hardware": {
+      "backend": "cpu",
+      "ram_gib": 8.0,
+      "memory_gib": 8.0
+    },
+    "expected": {
+      "pick": {
+        "id": "try-qwen3.5-4b",
+        "model": "qwen3.5-4b-q4_k_m",
+        "label": "Qwen3.5-4B Q4_K_M",
+        "engine": "llama.cpp",
+        "licence_note": "",
+        "backends": [
+          "cuda",
+          "vulkan",
+          "cpu"
+        ],
+        "min_memory_gib": 0,
+        "rank": 1,
+        "status": "suggested",
+        "settings": {
+          "engine": "llama.cpp",
+          "context": 16384,
+          "kv": "auto",
+          "draft": false,
+          "lora": false,
+          "vision": false
+        },
+        "kv": "f16",
+        "extras": [],
+        "resident_bytes": 2740937888,
+        "lora_bytes": 0,
+        "memory_model": {
+          "method": "formula",
+          "kv_kib_per_token": 32,
+          "kv_fixed_gib": 0.0,
+          "compute_gib": 0.6,
+          "compute_gib_metal": 2.0,
+          "token_overhead_bytes": 0
+        },
+        "sizing": {
+          "method": "formula",
+          "weights_gib": 2.55,
+          "context_gib": 0.5,
+          "compute_gib": 0.6,
+          "extras_gib": 0.0,
+          "need_gib": 3.65,
+          "fit": "comfortable",
+          "tier_ok": true,
+          "kind": "ram",
+          "total_gib": 8.0,
+          "usable_gib": 4.0,
+          "arithmetic": "2.55 weights + 0.50 context + 0.60 compute + 0.00 extras = 3.65 GiB; usable 4.00 of 8.00 GiB (system memory minus the larger of 4.0 GiB and 25%)"
+        }
+      },
+      "alternatives": [],
+      "backend": "cpu",
+      "sizing_backend": "cpu",
+      "budget": {
+        "kind": "ram",
+        "total_gib": 8.0,
+        "usable_gib": 4.0,
+        "rule": "system memory minus the larger of 4.0 GiB and 25%"
+      },
+      "reason": "Fits this computer: it needs about 3.6 GiB at 16K context, and a model can use 4.0 of the 8.0 GiB of system memory here. A suggestion that has not been run on this hardware.",
+      "warnings": []
+    }
+  },
+  {
+    "name": "cpu_32gib_reserved_ram",
+    "catalog": "allowed",
+    "engines": null,
+    "hardware": {
+      "backend": "cpu",
+      "ram_gib": 30.9,
+      "memory_gib": 30.9
+    },
+    "expected": {
+      "pick": {
+        "id": "cpu-32-qwen3.5-9b",
+        "model": "qwen3.5-9b-q4_k_m",
+        "label": "Qwen3.5-9B Q4_K_M",
+        "engine": "llama.cpp",
+        "licence_note": "",
+        "backends": [
+          "cpu"
+        ],
+        "min_memory_gib": 32,
+        "rank": 1,
+        "status": "suggested",
+        "settings": {
+          "engine": "llama.cpp",
+          "context": 16384,
+          "kv": "auto",
+          "draft": false,
+          "lora": false,
+          "vision": false
+        },
+        "kv": "f16",
+        "extras": [],
+        "resident_bytes": 5680522464,
+        "lora_bytes": 0,
+        "memory_model": {
+          "method": "formula",
+          "kv_kib_per_token": 32,
+          "kv_fixed_gib": 0.0,
+          "compute_gib": 0.6,
+          "compute_gib_metal": 2.0,
+          "token_overhead_bytes": 0
+        },
+        "sizing": {
+          "method": "formula",
+          "weights_gib": 5.29,
+          "context_gib": 0.5,
+          "compute_gib": 0.6,
+          "extras_gib": 0.0,
+          "need_gib": 6.39,
+          "fit": "comfortable",
+          "tier_ok": true,
+          "kind": "ram",
+          "total_gib": 30.9,
+          "usable_gib": 23.17,
+          "arithmetic": "5.29 weights + 0.50 context + 0.60 compute + 0.00 extras = 6.39 GiB; usable 23.17 of 30.90 GiB (system memory minus the larger of 4.0 GiB and 25%)"
+        }
+      },
+      "alternatives": [
+        {
+          "id": "try-qwen3.5-4b",
+          "model": "qwen3.5-4b-q4_k_m",
+          "label": "Qwen3.5-4B Q4_K_M",
+          "engine": "llama.cpp",
+          "licence_note": "",
+          "backends": [
+            "cuda",
+            "vulkan",
+            "cpu"
+          ],
+          "min_memory_gib": 0,
+          "rank": 1,
+          "status": "suggested",
+          "settings": {
+            "engine": "llama.cpp",
+            "context": 16384,
+            "kv": "auto",
+            "draft": false,
+            "lora": false,
+            "vision": false
+          },
+          "kv": "f16",
+          "extras": [],
+          "resident_bytes": 2740937888,
+          "lora_bytes": 0,
+          "memory_model": {
+            "method": "formula",
+            "kv_kib_per_token": 32,
+            "kv_fixed_gib": 0.0,
+            "compute_gib": 0.6,
+            "compute_gib_metal": 2.0,
+            "token_overhead_bytes": 0
+          },
+          "sizing": {
+            "method": "formula",
+            "weights_gib": 2.55,
+            "context_gib": 0.5,
+            "compute_gib": 0.6,
+            "extras_gib": 0.0,
+            "need_gib": 3.65,
+            "fit": "comfortable",
+            "tier_ok": true,
+            "kind": "ram",
+            "total_gib": 30.9,
+            "usable_gib": 23.17,
+            "arithmetic": "2.55 weights + 0.50 context + 0.60 compute + 0.00 extras = 3.65 GiB; usable 23.17 of 30.90 GiB (system memory minus the larger of 4.0 GiB and 25%)"
+          }
+        }
+      ],
+      "backend": "cpu",
+      "sizing_backend": "cpu",
+      "budget": {
+        "kind": "ram",
+        "total_gib": 30.9,
+        "usable_gib": 23.17,
+        "rule": "system memory minus the larger of 4.0 GiB and 25%"
+      },
+      "reason": "Fits this computer: it needs about 6.4 GiB at 16K context, and a model can use 23.2 of the 30.9 GiB of system memory here. A suggestion that has not been run on this hardware.",
+      "warnings": []
+    }
+  },
+  {
+    "name": "gpu_cuda_8gib",
+    "catalog": "allowed",
+    "engines": null,
+    "hardware": {
+      "backend": "cuda",
+      "ram_gib": 32.0,
+      "memory_gib": 8.0,
+      "gpu_vendor": "nvidia"
+    },
+    "expected": {
+      "pick": {
+        "id": "gpu-8-qwen3.5-9b",
+        "model": "qwen3.5-9b-q4_k_m",
+        "label": "Qwen3.5-9B Q4_K_M",
+        "engine": "llama.cpp",
+        "licence_note": "",
+        "backends": [
+          "cuda",
+          "vulkan"
+        ],
+        "min_memory_gib": 8,
+        "rank": 1,
+        "status": "suggested",
+        "settings": {
+          "engine": "llama.cpp",
+          "context": 16384,
+          "kv": "auto",
+          "draft": false,
+          "lora": false,
+          "vision": false
+        },
+        "kv": "f16",
+        "extras": [],
+        "resident_bytes": 5680522464,
+        "lora_bytes": 0,
+        "memory_model": {
+          "method": "formula",
+          "kv_kib_per_token": 32,
+          "kv_fixed_gib": 0.0,
+          "compute_gib": 0.6,
+          "compute_gib_metal": 2.0,
+          "token_overhead_bytes": 0
+        },
+        "sizing": {
+          "method": "formula",
+          "weights_gib": 5.29,
+          "context_gib": 0.5,
+          "compute_gib": 0.6,
+          "extras_gib": 0.0,
+          "need_gib": 6.39,
+          "fit": "comfortable",
+          "tier_ok": true,
+          "kind": "vram",
+          "total_gib": 8.0,
+          "usable_gib": 6.5,
+          "arithmetic": "5.29 weights + 0.50 context + 0.60 compute + 0.00 extras = 6.39 GiB; usable 6.50 of 8.00 GiB (GPU memory minus the larger of 1.5 GiB and 8%)"
+        }
+      },
+      "alternatives": [
+        {
+          "id": "try-qwen3.5-4b",
+          "model": "qwen3.5-4b-q4_k_m",
+          "label": "Qwen3.5-4B Q4_K_M",
+          "engine": "llama.cpp",
+          "licence_note": "",
+          "backends": [
+            "cuda",
+            "vulkan",
+            "cpu"
+          ],
+          "min_memory_gib": 0,
+          "rank": 1,
+          "status": "suggested",
+          "settings": {
+            "engine": "llama.cpp",
+            "context": 16384,
+            "kv": "auto",
+            "draft": false,
+            "lora": false,
+            "vision": false
+          },
+          "kv": "f16",
+          "extras": [],
+          "resident_bytes": 2740937888,
+          "lora_bytes": 0,
+          "memory_model": {
+            "method": "formula",
+            "kv_kib_per_token": 32,
+            "kv_fixed_gib": 0.0,
+            "compute_gib": 0.6,
+            "compute_gib_metal": 2.0,
+            "token_overhead_bytes": 0
+          },
+          "sizing": {
+            "method": "formula",
+            "weights_gib": 2.55,
+            "context_gib": 0.5,
+            "compute_gib": 0.6,
+            "extras_gib": 0.0,
+            "need_gib": 3.65,
+            "fit": "comfortable",
+            "tier_ok": true,
+            "kind": "vram",
+            "total_gib": 8.0,
+            "usable_gib": 6.5,
+            "arithmetic": "2.55 weights + 0.50 context + 0.60 compute + 0.00 extras = 3.65 GiB; usable 6.50 of 8.00 GiB (GPU memory minus the larger of 1.5 GiB and 8%)"
+          }
+        }
+      ],
+      "backend": "cuda",
+      "sizing_backend": "cuda",
+      "budget": {
+        "kind": "vram",
+        "total_gib": 8.0,
+        "usable_gib": 6.5,
+        "rule": "GPU memory minus the larger of 1.5 GiB and 8%"
+      },
+      "reason": "Fits this GPU: it needs about 6.4 GiB at 16K context, and a model can use 6.5 of the 8.0 GiB of GPU memory here. A suggestion that has not been run on this hardware.",
+      "warnings": []
+    }
+  },
+  {
+    "name": "gpu_cuda_16gib_low_free",
+    "catalog": "allowed",
+    "engines": null,
+    "hardware": {
+      "backend": "cuda",
+      "ram_gib": 32.0,
+      "memory_gib": 15.99,
+      "free_gib": 12.0,
+      "gpu_vendor": "nvidia"
+    },
+    "expected": {
+      "pick": {
+        "id": "gpu-16-qwen3.8-iq3",
+        "model": "qwen3.8-27b-ud-iq3_xxs",
+        "label": "Qwen3.8-27B UD-IQ3_XXS",
+        "engine": "llama.cpp",
+        "licence_note": "",
+        "backends": [
+          "cuda",
+          "vulkan"
+        ],
+        "min_memory_gib": 16,
+        "rank": 1,
+        "status": "suggested",
+        "settings": {
+          "engine": "llama.cpp",
+          "context": 32768,
+          "kv": "auto",
+          "draft": false,
+          "lora": false,
+          "vision": false,
+          "engine_args": [
+            "--cache-type-k",
+            "q8_0",
+            "--cache-type-v",
+            "q8_0"
+          ]
+        },
+        "kv": "q8_0",
+        "extras": [],
+        "resident_bytes": 10934860704,
+        "lora_bytes": 0,
+        "memory_model": {
+          "method": "formula",
+          "kv_kib_per_token": 64,
+          "kv_fixed_gib": 0.0,
+          "compute_gib": 1.0,
+          "compute_gib_metal": 2.0,
+          "token_overhead_bytes": 0
+        },
+        "sizing": {
+          "method": "formula",
+          "weights_gib": 10.18,
+          "context_gib": 1.0,
+          "compute_gib": 1.0,
+          "extras_gib": 0.0,
+          "need_gib": 12.18,
+          "fit": "comfortable",
+          "tier_ok": true,
+          "kind": "vram",
+          "total_gib": 15.99,
+          "usable_gib": 14.49,
+          "arithmetic": "10.18 weights + 1.00 context + 1.00 compute + 0.00 extras = 12.18 GiB; usable 14.49 of 15.99 GiB (GPU memory minus the larger of 1.5 GiB and 8%)"
+        }
+      },
+      "alternatives": [
+        {
+          "id": "cuda-16-inkling-sq15",
+          "model": "inkling-2-mini-sq-15",
+          "label": "Inkling 2 Mini SQ-15",
+          "engine": "Strata",
+          "licence_note": "Inkling 2 Mini is Apache-2.0 with the Thinking Machines Lab Model Acceptable Use Policy (https://thinkingmachines.ai/model-acceptable-use-policy/, last updated 15 July 2026); downloading or using the model binds you to that policy, so read it before you download.",
+          "backends": [
+            "cuda"
+          ],
+          "min_memory_gib": 16,
+          "rank": 2,
+          "status": "suggested",
+          "settings": {
+            "engine": "Strata",
+            "context": 16384,
+            "kv": "auto",
+            "draft": true,
+            "lora": false,
+            "vision": false
+          },
+          "kv": "f16",
+          "extras": [],
+          "resident_bytes": 14348316672,
+          "lora_bytes": 0,
+          "memory_model": {
+            "method": "tier"
+          },
+          "sizing": {
+            "method": "tier",
+            "weights_gib": 13.36,
+            "context_gib": null,
+            "compute_gib": null,
+            "extras_gib": null,
+            "need_gib": null,
+            "fit": "listed",
+            "tier_ok": true,
+            "kind": "vram",
+            "total_gib": 15.99,
+            "usable_gib": 14.49,
+            "arithmetic": "listed for 16 GB; memory use was not recorded; usable 14.49 of 15.99 GiB (GPU memory minus the larger of 1.5 GiB and 8%)"
+          }
+        },
+        {
+          "id": "gpu-12-qwen3.5-9b-q6",
+          "model": "qwen3.5-9b-q6_k",
+          "label": "Qwen3.5-9B Q6_K",
+          "engine": "llama.cpp",
+          "licence_note": "",
+          "backends": [
+            "cuda",
+            "vulkan"
+          ],
+          "min_memory_gib": 12,
+          "rank": 1,
+          "status": "suggested",
+          "settings": {
+            "engine": "llama.cpp",
+            "context": 32768,
+            "kv": "auto",
+            "draft": false,
+            "lora": false,
+            "vision": false
+          },
+          "kv": "f16",
+          "extras": [],
+          "resident_bytes": 7458301152,
+          "lora_bytes": 0,
+          "memory_model": {
+            "method": "formula",
+            "kv_kib_per_token": 32,
+            "kv_fixed_gib": 0.0,
+            "compute_gib": 0.6,
+            "compute_gib_metal": 2.0,
+            "token_overhead_bytes": 0
+          },
+          "sizing": {
+            "method": "formula",
+            "weights_gib": 6.95,
+            "context_gib": 1.0,
+            "compute_gib": 0.6,
+            "extras_gib": 0.0,
+            "need_gib": 8.55,
+            "fit": "comfortable",
+            "tier_ok": true,
+            "kind": "vram",
+            "total_gib": 15.99,
+            "usable_gib": 14.49,
+            "arithmetic": "6.95 weights + 1.00 context + 0.60 compute + 0.00 extras = 8.55 GiB; usable 14.49 of 15.99 GiB (GPU memory minus the larger of 1.5 GiB and 8%)"
+          }
+        }
+      ],
+      "backend": "cuda",
+      "sizing_backend": "cuda",
+      "budget": {
+        "kind": "vram",
+        "total_gib": 15.99,
+        "usable_gib": 14.49,
+        "rule": "GPU memory minus the larger of 1.5 GiB and 8%"
+      },
+      "reason": "Fits this GPU: it needs about 12.2 GiB at 32K context, and a model can use 14.5 of the 16.0 GiB of GPU memory here. A suggestion that has not been run on this hardware.",
+      "warnings": [
+        "Only 12.0 GiB of GPU memory is free right now; close other GPU apps before you start this model."
+      ]
+    }
+  },
+  {
+    "name": "gpu_cuda_24gib",
+    "catalog": "allowed",
+    "engines": null,
+    "hardware": {
+      "backend": "cuda",
+      "ram_gib": 64.0,
+      "memory_gib": 23.99,
+      "gpu_vendor": "nvidia"
+    },
+    "expected": {
+      "pick": {
+        "id": "cuda-24-qwen3.8-q4",
+        "model": "qwen3.8-27b-ud-q4_k_xl",
+        "label": "Qwen3.8-27B UD-Q4_K_XL",
+        "engine": "llama.cpp",
+        "licence_note": "",
+        "backends": [
+          "cuda"
+        ],
+        "min_memory_gib": 24,
+        "rank": 1,
+        "status": "suggested",
+        "settings": {
+          "engine": "llama.cpp",
+          "context": 32768,
+          "kv": "auto",
+          "draft": false,
+          "lora": false,
+          "vision": false,
+          "engine_args": [
+            "--cache-type-k",
+            "q8_0",
+            "--cache-type-v",
+            "q8_0"
+          ]
+        },
+        "kv": "q8_0",
+        "extras": [],
+        "resident_bytes": 17659407264,
+        "lora_bytes": 0,
+        "memory_model": {
+          "method": "formula",
+          "kv_kib_per_token": 64,
+          "kv_fixed_gib": 0.0,
+          "compute_gib": 1.0,
+          "compute_gib_metal": 2.0,
+          "token_overhead_bytes": 0
+        },
+        "sizing": {
+          "method": "formula",
+          "weights_gib": 16.45,
+          "context_gib": 1.0,
+          "compute_gib": 1.0,
+          "extras_gib": 0.0,
+          "need_gib": 18.45,
+          "fit": "comfortable",
+          "tier_ok": true,
+          "kind": "vram",
+          "total_gib": 23.99,
+          "usable_gib": 22.07,
+          "arithmetic": "16.45 weights + 1.00 context + 1.00 compute + 0.00 extras = 18.45 GiB; usable 22.07 of 23.99 GiB (GPU memory minus the larger of 1.5 GiB and 8%)"
+        }
+      },
+      "alternatives": [
+        {
+          "id": "cuda-24-inkling-q4",
+          "model": "inkling-2-mini-ud-q4_k_xl",
+          "label": "Inkling 2 Mini UD-Q4_K_XL",
+          "engine": "llama.cpp",
+          "licence_note": "Inkling 2 Mini is Apache-2.0 with the Thinking Machines Lab Model Acceptable Use Policy (https://thinkingmachines.ai/model-acceptable-use-policy/, last updated 15 July 2026); downloading or using the model binds you to that policy, so read it before you download.",
+          "backends": [
+            "cuda"
+          ],
+          "min_memory_gib": 24,
+          "rank": 2,
+          "status": "measured",
+          "settings": {
+            "engine": "llama.cpp",
+            "context": 32768,
+            "kv": "auto",
+            "draft": false,
+            "lora": false,
+            "vision": false
+          },
+          "kv": "f16",
+          "extras": [],
+          "resident_bytes": 17629760736,
+          "lora_bytes": 0,
+          "memory_model": {
+            "method": "formula",
+            "kv_kib_per_token": 32,
+            "kv_fixed_gib": 0.16,
+            "compute_gib": 1.0,
+            "compute_gib_metal": 2.0,
+            "token_overhead_bytes": 24576
+          },
+          "measured_on": "an RTX 5090 (32 GB) on Windows",
+          "evidence": "results/inkling-q4-mainline.json",
+          "sizing": {
+            "method": "formula",
+            "weights_gib": 16.42,
+            "context_gib": 1.16,
+            "compute_gib": 1.75,
+            "extras_gib": 0.0,
+            "need_gib": 19.33,
+            "fit": "comfortable",
+            "tier_ok": true,
+            "kind": "vram",
+            "total_gib": 23.99,
+            "usable_gib": 22.07,
+            "arithmetic": "16.42 weights + 1.16 context + 1.75 compute + 0.00 extras = 19.33 GiB; usable 22.07 of 23.99 GiB (GPU memory minus the larger of 1.5 GiB and 8%)"
+          }
+        },
+        {
+          "id": "gpu-24-qwen3.8-q5",
+          "model": "qwen3.8-27b-ud-q5_k_xl",
+          "label": "Qwen3.8-27B UD-Q5_K_XL",
+          "engine": "llama.cpp",
+          "licence_note": "",
+          "backends": [
+            "cuda",
+            "vulkan"
+          ],
+          "min_memory_gib": 24,
+          "rank": 3,
+          "status": "suggested",
+          "settings": {
+            "engine": "llama.cpp",
+            "context": 32768,
+            "kv": "auto",
+            "draft": false,
+            "lora": false,
+            "vision": false,
+            "engine_args": [
+              "--cache-type-k",
+              "q8_0",
+              "--cache-type-v",
+              "q8_0"
+            ]
+          },
+          "kv": "q8_0",
+          "extras": [],
+          "resident_bytes": 20976962464,
+          "lora_bytes": 0,
+          "memory_model": {
+            "method": "formula",
+            "kv_kib_per_token": 64,
+            "kv_fixed_gib": 0.0,
+            "compute_gib": 1.0,
+            "compute_gib_metal": 2.0,
+            "token_overhead_bytes": 0
+          },
+          "sizing": {
+            "method": "formula",
+            "weights_gib": 19.54,
+            "context_gib": 1.0,
+            "compute_gib": 1.0,
+            "extras_gib": 0.0,
+            "need_gib": 21.54,
+            "fit": "comfortable",
+            "tier_ok": true,
+            "kind": "vram",
+            "total_gib": 23.99,
+            "usable_gib": 22.07,
+            "arithmetic": "19.54 weights + 1.00 context + 1.00 compute + 0.00 extras = 21.54 GiB; usable 22.07 of 23.99 GiB (GPU memory minus the larger of 1.5 GiB and 8%)"
+          }
+        }
+      ],
+      "backend": "cuda",
+      "sizing_backend": "cuda",
+      "budget": {
+        "kind": "vram",
+        "total_gib": 23.99,
+        "usable_gib": 22.07,
+        "rule": "GPU memory minus the larger of 1.5 GiB and 8%"
+      },
+      "reason": "Fits this GPU: it needs about 18.4 GiB at 32K context, and a model can use 22.1 of the 24.0 GiB of GPU memory here. A suggestion that has not been run on this hardware.",
+      "warnings": []
+    }
+  },
+  {
+    "name": "gpu_cuda_32gib_all_engines",
+    "catalog": "allowed",
+    "engines": null,
+    "hardware": {
+      "backend": "cuda",
+      "ram_gib": 64.0,
+      "memory_gib": 31.84,
+      "gpu_vendor": "nvidia"
+    },
+    "expected": {
+      "pick": {
+        "id": "cuda-32-inkling-sq20",
+        "model": "inkling-2-mini-sq-20",
+        "label": "Inkling 2 Mini SQ-20",
+        "engine": "Strata",
+        "licence_note": "Inkling 2 Mini is Apache-2.0 with the Thinking Machines Lab Model Acceptable Use Policy (https://thinkingmachines.ai/model-acceptable-use-policy/, last updated 15 July 2026); downloading or using the model binds you to that policy, so read it before you download.",
+        "backends": [
+          "cuda"
+        ],
+        "min_memory_gib": 32,
+        "rank": 1,
+        "status": "measured",
+        "settings": {
+          "engine": "Strata",
+          "context": 32768,
+          "kv": "auto",
+          "draft": true,
+          "lora": false,
+          "vision": true
+        },
+        "kv": "f16",
+        "extras": [],
+        "resident_bytes": 19346685952,
+        "lora_bytes": 0,
+        "memory_model": {
+          "method": "tier"
+        },
+        "measured_on": "an RTX 5090 (32 GB) on Windows",
+        "evidence": "results/sq20.json",
+        "sizing": {
+          "method": "tier",
+          "weights_gib": 18.02,
+          "context_gib": null,
+          "compute_gib": null,
+          "extras_gib": null,
+          "need_gib": null,
+          "fit": "listed",
+          "tier_ok": true,
+          "kind": "vram",
+          "total_gib": 31.84,
+          "usable_gib": 29.29,
+          "arithmetic": "listed for 32 GB; memory use was not recorded; usable 29.29 of 31.84 GiB (GPU memory minus the larger of 1.5 GiB and 8%)"
+        }
+      },
+      "alternatives": [
+        {
+          "id": "cuda-32-qwen3.8-pi",
+          "model": "qwen3.8-27b-ud-q4_k_xl",
+          "label": "Qwen3.8-27B UD-Q4_K_XL",
+          "engine": "llama.cpp",
+          "licence_note": "",
+          "backends": [
+            "cuda"
+          ],
+          "min_memory_gib": 32,
+          "rank": 2,
+          "status": "measured",
+          "settings": {
+            "engine": "llama.cpp",
+            "context": 131072,
+            "kv": "auto",
+            "draft": true,
+            "lora": true,
+            "vision": false,
+            "thinking": "off"
+          },
+          "kv": "q8_0",
+          "extras": [
+            {
+              "label": "MTP draft head",
+              "gib": 2.9
+            }
+          ],
+          "resident_bytes": 17659407264,
+          "lora_bytes": 318802304,
+          "memory_model": {
+            "method": "formula",
+            "kv_kib_per_token": 64,
+            "kv_fixed_gib": 0.0,
+            "compute_gib": 1.0,
+            "compute_gib_metal": 2.0,
+            "token_overhead_bytes": 0
+          },
+          "measured_on": "an RTX 5090 (32 GB) on Windows",
+          "evidence": "results/qwen-pi.json",
+          "sizing": {
+            "method": "formula",
+            "weights_gib": 16.45,
+            "context_gib": 4.0,
+            "compute_gib": 1.0,
+            "extras_gib": 3.2,
+            "need_gib": 24.65,
+            "fit": "comfortable",
+            "tier_ok": true,
+            "kind": "vram",
+            "total_gib": 31.84,
+            "usable_gib": 29.29,
+            "arithmetic": "16.45 weights + 4.00 context + 1.00 compute + 3.20 extras = 24.65 GiB; usable 29.29 of 31.84 GiB (GPU memory minus the larger of 1.5 GiB and 8%)"
+          }
+        },
+        {
+          "id": "cuda-32-inkling-q8",
+          "model": "inkling-2-mini-ud-q8_k_xl",
+          "label": "Inkling 2 Mini UD-Q8_K_XL",
+          "engine": "llama.cpp",
+          "licence_note": "Inkling 2 Mini is Apache-2.0 with the Thinking Machines Lab Model Acceptable Use Policy (https://thinkingmachines.ai/model-acceptable-use-policy/, last updated 15 July 2026); downloading or using the model binds you to that policy, so read it before you download.",
+          "backends": [
+            "cuda"
+          ],
+          "min_memory_gib": 32,
+          "rank": 3,
+          "status": "measured",
+          "settings": {
+            "engine": "llama.cpp",
+            "context": 32768,
+            "kv": "auto",
+            "draft": false,
+            "lora": false,
+            "vision": false
+          },
+          "kv": "f16",
+          "extras": [],
+          "resident_bytes": 22867452896,
+          "lora_bytes": 0,
+          "memory_model": {
+            "method": "formula",
+            "kv_kib_per_token": 32,
+            "kv_fixed_gib": 0.16,
+            "compute_gib": 1.0,
+            "compute_gib_metal": 2.0,
+            "token_overhead_bytes": 24576
+          },
+          "measured_on": "an RTX 5090 (32 GB) on Windows",
+          "evidence": "results/inkling-q8.json",
+          "sizing": {
+            "method": "formula",
+            "weights_gib": 21.3,
+            "context_gib": 1.16,
+            "compute_gib": 1.75,
+            "extras_gib": 0.0,
+            "need_gib": 24.21,
+            "fit": "comfortable",
+            "tier_ok": true,
+            "kind": "vram",
+            "total_gib": 31.84,
+            "usable_gib": 29.29,
+            "arithmetic": "21.30 weights + 1.16 context + 1.75 compute + 0.00 extras = 24.21 GiB; usable 29.29 of 31.84 GiB (GPU memory minus the larger of 1.5 GiB and 8%)"
+          }
+        }
+      ],
+      "backend": "cuda",
+      "sizing_backend": "cuda",
+      "budget": {
+        "kind": "vram",
+        "total_gib": 31.84,
+        "usable_gib": 29.29,
+        "rule": "GPU memory minus the larger of 1.5 GiB and 8%"
+      },
+      "reason": "Listed for 32 GB of GPU memory at 32K context, and this GPU has 31.8 GiB. This exact file was measured on an RTX 5090 (32 GB) on Windows.",
+      "warnings": [
+        "Inkling 2 Mini is Apache-2.0 with the Thinking Machines Lab Model Acceptable Use Policy (https://thinkingmachines.ai/model-acceptable-use-policy/, last updated 15 July 2026); downloading or using the model binds you to that policy, so read it before you download."
+      ]
+    }
+  },
+  {
+    "name": "gpu_cuda_32gib_no_strata",
+    "catalog": "allowed",
+    "engines": [
+      "Auto",
+      "llama.cpp",
+      "Custom"
+    ],
+    "hardware": {
+      "backend": "cuda",
+      "ram_gib": 64.0,
+      "memory_gib": 31.84,
+      "gpu_vendor": "nvidia"
+    },
+    "expected": {
+      "pick": {
+        "id": "cuda-32-qwen3.8-pi",
+        "model": "qwen3.8-27b-ud-q4_k_xl",
+        "label": "Qwen3.8-27B UD-Q4_K_XL",
+        "engine": "llama.cpp",
+        "licence_note": "",
+        "backends": [
+          "cuda"
+        ],
+        "min_memory_gib": 32,
+        "rank": 2,
+        "status": "measured",
+        "settings": {
+          "engine": "llama.cpp",
+          "context": 131072,
+          "kv": "auto",
+          "draft": true,
+          "lora": true,
+          "vision": false,
+          "thinking": "off"
+        },
+        "kv": "q8_0",
+        "extras": [
+          {
+            "label": "MTP draft head",
+            "gib": 2.9
+          }
+        ],
+        "resident_bytes": 17659407264,
+        "lora_bytes": 318802304,
+        "memory_model": {
+          "method": "formula",
+          "kv_kib_per_token": 64,
+          "kv_fixed_gib": 0.0,
+          "compute_gib": 1.0,
+          "compute_gib_metal": 2.0,
+          "token_overhead_bytes": 0
+        },
+        "measured_on": "an RTX 5090 (32 GB) on Windows",
+        "evidence": "results/qwen-pi.json",
+        "sizing": {
+          "method": "formula",
+          "weights_gib": 16.45,
+          "context_gib": 4.0,
+          "compute_gib": 1.0,
+          "extras_gib": 3.2,
+          "need_gib": 24.65,
+          "fit": "comfortable",
+          "tier_ok": true,
+          "kind": "vram",
+          "total_gib": 31.84,
+          "usable_gib": 29.29,
+          "arithmetic": "16.45 weights + 4.00 context + 1.00 compute + 3.20 extras = 24.65 GiB; usable 29.29 of 31.84 GiB (GPU memory minus the larger of 1.5 GiB and 8%)"
+        }
+      },
+      "alternatives": [
+        {
+          "id": "cuda-32-inkling-q8",
+          "model": "inkling-2-mini-ud-q8_k_xl",
+          "label": "Inkling 2 Mini UD-Q8_K_XL",
+          "engine": "llama.cpp",
+          "licence_note": "Inkling 2 Mini is Apache-2.0 with the Thinking Machines Lab Model Acceptable Use Policy (https://thinkingmachines.ai/model-acceptable-use-policy/, last updated 15 July 2026); downloading or using the model binds you to that policy, so read it before you download.",
+          "backends": [
+            "cuda"
+          ],
+          "min_memory_gib": 32,
+          "rank": 3,
+          "status": "measured",
+          "settings": {
+            "engine": "llama.cpp",
+            "context": 32768,
+            "kv": "auto",
+            "draft": false,
+            "lora": false,
+            "vision": false
+          },
+          "kv": "f16",
+          "extras": [],
+          "resident_bytes": 22867452896,
+          "lora_bytes": 0,
+          "memory_model": {
+            "method": "formula",
+            "kv_kib_per_token": 32,
+            "kv_fixed_gib": 0.16,
+            "compute_gib": 1.0,
+            "compute_gib_metal": 2.0,
+            "token_overhead_bytes": 24576
+          },
+          "measured_on": "an RTX 5090 (32 GB) on Windows",
+          "evidence": "results/inkling-q8.json",
+          "sizing": {
+            "method": "formula",
+            "weights_gib": 21.3,
+            "context_gib": 1.16,
+            "compute_gib": 1.75,
+            "extras_gib": 0.0,
+            "need_gib": 24.21,
+            "fit": "comfortable",
+            "tier_ok": true,
+            "kind": "vram",
+            "total_gib": 31.84,
+            "usable_gib": 29.29,
+            "arithmetic": "21.30 weights + 1.16 context + 1.75 compute + 0.00 extras = 24.21 GiB; usable 29.29 of 31.84 GiB (GPU memory minus the larger of 1.5 GiB and 8%)"
+          }
+        },
+        {
+          "id": "gpu-32-qwen3.8-q6",
+          "model": "qwen3.8-27b-ud-q6_k_m",
+          "label": "Qwen3.8-27B UD-Q6_K_M",
+          "engine": "llama.cpp",
+          "licence_note": "",
+          "backends": [
+            "cuda",
+            "vulkan"
+          ],
+          "min_memory_gib": 32,
+          "rank": 4,
+          "status": "suggested",
+          "settings": {
+            "engine": "llama.cpp",
+            "context": 65536,
+            "kv": "auto",
+            "draft": false,
+            "lora": false,
+            "vision": false,
+            "engine_args": [
+              "--cache-type-k",
+              "q8_0",
+              "--cache-type-v",
+              "q8_0"
+            ]
+          },
+          "kv": "q8_0",
+          "extras": [],
+          "resident_bytes": 23087180704,
+          "lora_bytes": 0,
+          "memory_model": {
+            "method": "formula",
+            "kv_kib_per_token": 64,
+            "kv_fixed_gib": 0.0,
+            "compute_gib": 1.0,
+            "compute_gib_metal": 2.0,
+            "token_overhead_bytes": 0
+          },
+          "sizing": {
+            "method": "formula",
+            "weights_gib": 21.5,
+            "context_gib": 2.0,
+            "compute_gib": 1.0,
+            "extras_gib": 0.0,
+            "need_gib": 24.5,
+            "fit": "comfortable",
+            "tier_ok": true,
+            "kind": "vram",
+            "total_gib": 31.84,
+            "usable_gib": 29.29,
+            "arithmetic": "21.50 weights + 2.00 context + 1.00 compute + 0.00 extras = 24.50 GiB; usable 29.29 of 31.84 GiB (GPU memory minus the larger of 1.5 GiB and 8%)"
+          }
+        }
+      ],
+      "backend": "cuda",
+      "sizing_backend": "cuda",
+      "budget": {
+        "kind": "vram",
+        "total_gib": 31.84,
+        "usable_gib": 29.29,
+        "rule": "GPU memory minus the larger of 1.5 GiB and 8%"
+      },
+      "reason": "Fits this GPU: it needs about 24.6 GiB at 128K context, and a model can use 29.3 of the 31.8 GiB of GPU memory here. This exact file was measured on an RTX 5090 (32 GB) on Windows.",
+      "warnings": []
+    }
+  },
+  {
+    "name": "gpu_cuda_48gib",
+    "catalog": "allowed",
+    "engines": null,
+    "hardware": {
+      "backend": "cuda",
+      "ram_gib": 128.0,
+      "memory_gib": 48.0,
+      "gpu_vendor": "nvidia"
+    },
+    "expected": {
+      "pick": {
+        "id": "cuda-48-inkling-sq20",
+        "model": "inkling-2-mini-sq-20",
+        "label": "Inkling 2 Mini SQ-20",
+        "engine": "Strata",
+        "licence_note": "Inkling 2 Mini is Apache-2.0 with the Thinking Machines Lab Model Acceptable Use Policy (https://thinkingmachines.ai/model-acceptable-use-policy/, last updated 15 July 2026); downloading or using the model binds you to that policy, so read it before you download.",
+        "backends": [
+          "cuda"
+        ],
+        "min_memory_gib": 48,
+        "rank": 1,
+        "status": "measured",
+        "settings": {
+          "engine": "Strata",
+          "context": 65536,
+          "kv": "fp8",
+          "draft": true,
+          "lora": false,
+          "vision": true
+        },
+        "kv": "fp8",
+        "extras": [],
+        "resident_bytes": 19346685952,
+        "lora_bytes": 0,
+        "memory_model": {
+          "method": "measured",
+          "need_gib": 27.32
+        },
+        "measured_on": "an RTX 5090 (32 GB) on Windows",
+        "evidence": "results/sq20-long-64k.json",
+        "sizing": {
+          "method": "measured",
+          "weights_gib": 18.02,
+          "context_gib": null,
+          "compute_gib": null,
+          "extras_gib": null,
+          "need_gib": 27.32,
+          "fit": "comfortable",
+          "tier_ok": true,
+          "kind": "vram",
+          "total_gib": 48.0,
+          "usable_gib": 44.16,
+          "arithmetic": "27.32 GiB measured peak; usable 44.16 of 48.00 GiB (GPU memory minus the larger of 1.5 GiB and 8%)"
+        }
+      },
+      "alternatives": [
+        {
+          "id": "gpu-48-qwen3.8-q8",
+          "model": "qwen3.8-27b-q8_0",
+          "label": "Qwen3.8-27B Q8_0",
+          "engine": "llama.cpp",
+          "licence_note": "",
+          "backends": [
+            "cuda",
+            "vulkan"
+          ],
+          "min_memory_gib": 48,
+          "rank": 2,
+          "status": "suggested",
+          "settings": {
+            "engine": "llama.cpp",
+            "context": 131072,
+            "kv": "auto",
+            "draft": false,
+            "lora": false,
+            "vision": false,
+            "engine_args": [
+              "--cache-type-k",
+              "q8_0",
+              "--cache-type-v",
+              "q8_0"
+            ]
+          },
+          "kv": "q8_0",
+          "extras": [],
+          "resident_bytes": 29047086048,
+          "lora_bytes": 0,
+          "memory_model": {
+            "method": "formula",
+            "kv_kib_per_token": 64,
+            "kv_fixed_gib": 0.0,
+            "compute_gib": 1.0,
+            "compute_gib_metal": 2.0,
+            "token_overhead_bytes": 0
+          },
+          "sizing": {
+            "method": "formula",
+            "weights_gib": 27.05,
+            "context_gib": 4.0,
+            "compute_gib": 1.0,
+            "extras_gib": 0.0,
+            "need_gib": 32.05,
+            "fit": "comfortable",
+            "tier_ok": true,
+            "kind": "vram",
+            "total_gib": 48.0,
+            "usable_gib": 44.16,
+            "arithmetic": "27.05 weights + 4.00 context + 1.00 compute + 0.00 extras = 32.05 GiB; usable 44.16 of 48.00 GiB (GPU memory minus the larger of 1.5 GiB and 8%)"
+          }
+        },
+        {
+          "id": "cuda-32-qwen3.8-pi",
+          "model": "qwen3.8-27b-ud-q4_k_xl",
+          "label": "Qwen3.8-27B UD-Q4_K_XL",
+          "engine": "llama.cpp",
+          "licence_note": "",
+          "backends": [
+            "cuda"
+          ],
+          "min_memory_gib": 32,
+          "rank": 2,
+          "status": "measured",
+          "settings": {
+            "engine": "llama.cpp",
+            "context": 131072,
+            "kv": "auto",
+            "draft": true,
+            "lora": true,
+            "vision": false,
+            "thinking": "off"
+          },
+          "kv": "q8_0",
+          "extras": [
+            {
+              "label": "MTP draft head",
+              "gib": 2.9
+            }
+          ],
+          "resident_bytes": 17659407264,
+          "lora_bytes": 318802304,
+          "memory_model": {
+            "method": "formula",
+            "kv_kib_per_token": 64,
+            "kv_fixed_gib": 0.0,
+            "compute_gib": 1.0,
+            "compute_gib_metal": 2.0,
+            "token_overhead_bytes": 0
+          },
+          "measured_on": "an RTX 5090 (32 GB) on Windows",
+          "evidence": "results/qwen-pi.json",
+          "sizing": {
+            "method": "formula",
+            "weights_gib": 16.45,
+            "context_gib": 4.0,
+            "compute_gib": 1.0,
+            "extras_gib": 3.2,
+            "need_gib": 24.65,
+            "fit": "comfortable",
+            "tier_ok": true,
+            "kind": "vram",
+            "total_gib": 48.0,
+            "usable_gib": 44.16,
+            "arithmetic": "16.45 weights + 4.00 context + 1.00 compute + 3.20 extras = 24.65 GiB; usable 44.16 of 48.00 GiB (GPU memory minus the larger of 1.5 GiB and 8%)"
+          }
+        }
+      ],
+      "backend": "cuda",
+      "sizing_backend": "cuda",
+      "budget": {
+        "kind": "vram",
+        "total_gib": 48.0,
+        "usable_gib": 44.16,
+        "rule": "GPU memory minus the larger of 1.5 GiB and 8%"
+      },
+      "reason": "Fits this GPU: it needs about 27.3 GiB at 64K context, and a model can use 44.2 of the 48.0 GiB of GPU memory here. This exact file was measured on an RTX 5090 (32 GB) on Windows.",
+      "warnings": [
+        "Inkling 2 Mini is Apache-2.0 with the Thinking Machines Lab Model Acceptable Use Policy (https://thinkingmachines.ai/model-acceptable-use-policy/, last updated 15 July 2026); downloading or using the model binds you to that policy, so read it before you download."
+      ]
+    }
+  },
+  {
+    "name": "gpu_cuda_64gib_everything",
+    "catalog": "everything",
+    "engines": null,
+    "hardware": {
+      "backend": "cuda",
+      "ram_gib": 128.0,
+      "memory_gib": 64.0,
+      "gpu_vendor": "nvidia"
+    },
+    "expected": {
+      "pick": {
+        "id": "cuda-64-flash-next",
+        "model": "qwen3.8-flash-next-gsq-rco-iq3_s",
+        "label": "Qwen3.8-Flash-Next GSQ-RCO IQ3_S",
+        "engine": "llama.cpp",
+        "licence_note": "Qwen Community License 1.0, inherited from Qwen/Qwen3.8-Flash-Next: commercial use is conditional. Above 100M monthly users or US$20M monthly revenue you must display the model name, and a business or its affiliate offering Model-as-a-Service or an AI coding or office assistant needs a separate Qwen licence; internal use not exposed to third parties is exempt. Read the licence before you download.",
+        "backends": [
+          "cuda"
+        ],
+        "min_memory_gib": 64,
+        "rank": 1,
+        "status": "suggested",
+        "settings": {
+          "engine": "llama.cpp",
+          "context": 65536,
+          "kv": "auto",
+          "draft": false,
+          "lora": false,
+          "vision": false,
+          "engine_args": [
+            "--load-mode",
+            "mmap",
+            "--lazy-mode",
+            "on"
+          ]
+        },
+        "kv": "f16",
+        "extras": [],
+        "resident_bytes": 54817524224,
+        "lora_bytes": 0,
+        "memory_model": {
+          "method": "formula",
+          "kv_kib_per_token": 24,
+          "kv_fixed_gib": 0.0,
+          "compute_gib": 1.0,
+          "compute_gib_metal": 2.0,
+          "token_overhead_bytes": 0
+        },
+        "sizing": {
+          "method": "formula",
+          "weights_gib": 51.05,
+          "context_gib": 1.5,
+          "compute_gib": 1.0,
+          "extras_gib": 0.0,
+          "need_gib": 53.55,
+          "fit": "comfortable",
+          "tier_ok": true,
+          "kind": "vram",
+          "total_gib": 64.0,
+          "usable_gib": 58.88,
+          "arithmetic": "51.05 weights + 1.50 context + 1.00 compute + 0.00 extras = 53.55 GiB; usable 58.88 of 64.00 GiB (GPU memory minus the larger of 1.5 GiB and 8%)"
+        }
+      },
+      "alternatives": [
+        {
+          "id": "cuda-48-inkling-sq20",
+          "model": "inkling-2-mini-sq-20",
+          "label": "Inkling 2 Mini SQ-20",
+          "engine": "Strata",
+          "licence_note": "Inkling 2 Mini is Apache-2.0 with the Thinking Machines Lab Model Acceptable Use Policy (https://thinkingmachines.ai/model-acceptable-use-policy/, last updated 15 July 2026); downloading or using the model binds you to that policy, so read it before you download.",
+          "backends": [
+            "cuda"
+          ],
+          "min_memory_gib": 48,
+          "rank": 1,
+          "status": "measured",
+          "settings": {
+            "engine": "Strata",
+            "context": 65536,
+            "kv": "fp8",
+            "draft": true,
+            "lora": false,
+            "vision": true
+          },
+          "kv": "fp8",
+          "extras": [],
+          "resident_bytes": 19346685952,
+          "lora_bytes": 0,
+          "memory_model": {
+            "method": "measured",
+            "need_gib": 27.32
+          },
+          "measured_on": "an RTX 5090 (32 GB) on Windows",
+          "evidence": "results/sq20-long-64k.json",
+          "sizing": {
+            "method": "measured",
+            "weights_gib": 18.02,
+            "context_gib": null,
+            "compute_gib": null,
+            "extras_gib": null,
+            "need_gib": 27.32,
+            "fit": "comfortable",
+            "tier_ok": true,
+            "kind": "vram",
+            "total_gib": 64.0,
+            "usable_gib": 58.88,
+            "arithmetic": "27.32 GiB measured peak; usable 58.88 of 64.00 GiB (GPU memory minus the larger of 1.5 GiB and 8%)"
+          }
+        },
+        {
+          "id": "gpu-48-qwen3.8-q8",
+          "model": "qwen3.8-27b-q8_0",
+          "label": "Qwen3.8-27B Q8_0",
+          "engine": "llama.cpp",
+          "licence_note": "",
+          "backends": [
+            "cuda",
+            "vulkan"
+          ],
+          "min_memory_gib": 48,
+          "rank": 2,
+          "status": "suggested",
+          "settings": {
+            "engine": "llama.cpp",
+            "context": 131072,
+            "kv": "auto",
+            "draft": false,
+            "lora": false,
+            "vision": false,
+            "engine_args": [
+              "--cache-type-k",
+              "q8_0",
+              "--cache-type-v",
+              "q8_0"
+            ]
+          },
+          "kv": "q8_0",
+          "extras": [],
+          "resident_bytes": 29047086048,
+          "lora_bytes": 0,
+          "memory_model": {
+            "method": "formula",
+            "kv_kib_per_token": 64,
+            "kv_fixed_gib": 0.0,
+            "compute_gib": 1.0,
+            "compute_gib_metal": 2.0,
+            "token_overhead_bytes": 0
+          },
+          "sizing": {
+            "method": "formula",
+            "weights_gib": 27.05,
+            "context_gib": 4.0,
+            "compute_gib": 1.0,
+            "extras_gib": 0.0,
+            "need_gib": 32.05,
+            "fit": "comfortable",
+            "tier_ok": true,
+            "kind": "vram",
+            "total_gib": 64.0,
+            "usable_gib": 58.88,
+            "arithmetic": "27.05 weights + 4.00 context + 1.00 compute + 0.00 extras = 32.05 GiB; usable 58.88 of 64.00 GiB (GPU memory minus the larger of 1.5 GiB and 8%)"
+          }
+        }
+      ],
+      "backend": "cuda",
+      "sizing_backend": "cuda",
+      "budget": {
+        "kind": "vram",
+        "total_gib": 64.0,
+        "usable_gib": 58.88,
+        "rule": "GPU memory minus the larger of 1.5 GiB and 8%"
+      },
+      "reason": "Fits this GPU: it needs about 53.5 GiB at 64K context, and a model can use 58.9 of the 64.0 GiB of GPU memory here. A suggestion that has not been run on this hardware.",
+      "warnings": [
+        "Qwen Community License 1.0, inherited from Qwen/Qwen3.8-Flash-Next: commercial use is conditional. Above 100M monthly users or US$20M monthly revenue you must display the model name, and a business or its affiliate offering Model-as-a-Service or an AI coding or office assistant needs a separate Qwen licence; internal use not exposed to third parties is exempt. Read the licence before you download."
+      ]
+    }
+  },
+  {
+    "name": "gpu_vulkan_16gib_intel",
+    "catalog": "allowed",
+    "engines": null,
+    "hardware": {
+      "backend": "vulkan",
+      "ram_gib": 32.0,
+      "memory_gib": 15.99,
+      "gpu_vendor": "intel"
+    },
+    "expected": {
+      "pick": {
+        "id": "gpu-16-qwen3.8-iq3",
+        "model": "qwen3.8-27b-ud-iq3_xxs",
+        "label": "Qwen3.8-27B UD-IQ3_XXS",
+        "engine": "llama.cpp",
+        "licence_note": "",
+        "backends": [
+          "cuda",
+          "vulkan"
+        ],
+        "min_memory_gib": 16,
+        "rank": 1,
+        "status": "suggested",
+        "settings": {
+          "engine": "llama.cpp",
+          "context": 32768,
+          "kv": "auto",
+          "draft": false,
+          "lora": false,
+          "vision": false,
+          "engine_args": [
+            "--cache-type-k",
+            "q8_0",
+            "--cache-type-v",
+            "q8_0"
+          ]
+        },
+        "kv": "q8_0",
+        "extras": [],
+        "resident_bytes": 10934860704,
+        "lora_bytes": 0,
+        "memory_model": {
+          "method": "formula",
+          "kv_kib_per_token": 64,
+          "kv_fixed_gib": 0.0,
+          "compute_gib": 1.0,
+          "compute_gib_metal": 2.0,
+          "token_overhead_bytes": 0
+        },
+        "sizing": {
+          "method": "formula",
+          "weights_gib": 10.18,
+          "context_gib": 1.0,
+          "compute_gib": 1.0,
+          "extras_gib": 0.0,
+          "need_gib": 12.18,
+          "fit": "comfortable",
+          "tier_ok": true,
+          "kind": "vram",
+          "total_gib": 15.99,
+          "usable_gib": 14.49,
+          "arithmetic": "10.18 weights + 1.00 context + 1.00 compute + 0.00 extras = 12.18 GiB; usable 14.49 of 15.99 GiB (GPU memory minus the larger of 1.5 GiB and 8%)"
+        }
+      },
+      "alternatives": [
+        {
+          "id": "vulkan-16-inkling-iq3",
+          "model": "inkling-2-mini-ud-iq3_xxs",
+          "label": "Inkling 2 Mini UD-IQ3_XXS",
+          "engine": "llama.cpp",
+          "licence_note": "Inkling 2 Mini is Apache-2.0 with the Thinking Machines Lab Model Acceptable Use Policy (https://thinkingmachines.ai/model-acceptable-use-policy/, last updated 15 July 2026); downloading or using the model binds you to that policy, so read it before you download.",
+          "backends": [
+            "vulkan"
+          ],
+          "min_memory_gib": 16,
+          "rank": 2,
+          "status": "measured",
+          "settings": {
+            "engine": "llama.cpp",
+            "context": 16384,
+            "kv": "auto",
+            "draft": false,
+            "lora": false,
+            "vision": false
+          },
+          "kv": "f16",
+          "extras": [],
+          "resident_bytes": 11663310784,
+          "lora_bytes": 0,
+          "memory_model": {
+            "method": "formula",
+            "kv_kib_per_token": 32,
+            "kv_fixed_gib": 0.16,
+            "compute_gib": 1.0,
+            "compute_gib_metal": 2.0,
+            "token_overhead_bytes": 24576
+          },
+          "measured_on": "a Radeon RX 9070 XT (16 GB) on Linux",
+          "evidence": "results/amd-vulkan-iq3.json",
+          "sizing": {
+            "method": "formula",
+            "weights_gib": 10.86,
+            "context_gib": 0.66,
+            "compute_gib": 1.38,
+            "extras_gib": 0.0,
+            "need_gib": 12.89,
+            "fit": "comfortable",
+            "tier_ok": true,
+            "kind": "vram",
+            "total_gib": 15.99,
+            "usable_gib": 14.49,
+            "arithmetic": "10.86 weights + 0.66 context + 1.38 compute + 0.00 extras = 12.89 GiB; usable 14.49 of 15.99 GiB (GPU memory minus the larger of 1.5 GiB and 8%)"
+          }
+        },
+        {
+          "id": "gpu-12-qwen3.5-9b-q6",
+          "model": "qwen3.5-9b-q6_k",
+          "label": "Qwen3.5-9B Q6_K",
+          "engine": "llama.cpp",
+          "licence_note": "",
+          "backends": [
+            "cuda",
+            "vulkan"
+          ],
+          "min_memory_gib": 12,
+          "rank": 1,
+          "status": "suggested",
+          "settings": {
+            "engine": "llama.cpp",
+            "context": 32768,
+            "kv": "auto",
+            "draft": false,
+            "lora": false,
+            "vision": false
+          },
+          "kv": "f16",
+          "extras": [],
+          "resident_bytes": 7458301152,
+          "lora_bytes": 0,
+          "memory_model": {
+            "method": "formula",
+            "kv_kib_per_token": 32,
+            "kv_fixed_gib": 0.0,
+            "compute_gib": 0.6,
+            "compute_gib_metal": 2.0,
+            "token_overhead_bytes": 0
+          },
+          "sizing": {
+            "method": "formula",
+            "weights_gib": 6.95,
+            "context_gib": 1.0,
+            "compute_gib": 0.6,
+            "extras_gib": 0.0,
+            "need_gib": 8.55,
+            "fit": "comfortable",
+            "tier_ok": true,
+            "kind": "vram",
+            "total_gib": 15.99,
+            "usable_gib": 14.49,
+            "arithmetic": "6.95 weights + 1.00 context + 0.60 compute + 0.00 extras = 8.55 GiB; usable 14.49 of 15.99 GiB (GPU memory minus the larger of 1.5 GiB and 8%)"
+          }
+        }
+      ],
+      "backend": "vulkan",
+      "sizing_backend": "vulkan",
+      "budget": {
+        "kind": "vram",
+        "total_gib": 15.99,
+        "usable_gib": 14.49,
+        "rule": "GPU memory minus the larger of 1.5 GiB and 8%"
+      },
+      "reason": "Fits this GPU: it needs about 12.2 GiB at 32K context, and a model can use 14.5 of the 16.0 GiB of GPU memory here. A suggestion that has not been run on this hardware.",
+      "warnings": [
+        "No Intel GPU has been tested with Agent Workbench."
+      ]
+    }
+  },
+  {
+    "name": "gpu_vulkan_24gib_amd",
+    "catalog": "allowed",
+    "engines": null,
+    "hardware": {
+      "backend": "vulkan",
+      "ram_gib": 64.0,
+      "memory_gib": 23.99,
+      "gpu_vendor": "amd"
+    },
+    "expected": {
+      "pick": {
+        "id": "vulkan-24-qwen3.8-q4",
+        "model": "qwen3.8-27b-ud-q4_k_xl",
+        "label": "Qwen3.8-27B UD-Q4_K_XL",
+        "engine": "llama.cpp",
+        "licence_note": "",
+        "backends": [
+          "vulkan"
+        ],
+        "min_memory_gib": 24,
+        "rank": 1,
+        "status": "suggested",
+        "settings": {
+          "engine": "llama.cpp",
+          "context": 32768,
+          "kv": "auto",
+          "draft": false,
+          "lora": false,
+          "vision": false,
+          "engine_args": [
+            "--cache-type-k",
+            "q8_0",
+            "--cache-type-v",
+            "q8_0"
+          ]
+        },
+        "kv": "q8_0",
+        "extras": [],
+        "resident_bytes": 17659407264,
+        "lora_bytes": 0,
+        "memory_model": {
+          "method": "formula",
+          "kv_kib_per_token": 64,
+          "kv_fixed_gib": 0.0,
+          "compute_gib": 1.0,
+          "compute_gib_metal": 2.0,
+          "token_overhead_bytes": 0
+        },
+        "sizing": {
+          "method": "formula",
+          "weights_gib": 16.45,
+          "context_gib": 1.0,
+          "compute_gib": 1.0,
+          "extras_gib": 0.0,
+          "need_gib": 18.45,
+          "fit": "comfortable",
+          "tier_ok": true,
+          "kind": "vram",
+          "total_gib": 23.99,
+          "usable_gib": 22.07,
+          "arithmetic": "16.45 weights + 1.00 context + 1.00 compute + 0.00 extras = 18.45 GiB; usable 22.07 of 23.99 GiB (GPU memory minus the larger of 1.5 GiB and 8%)"
+        }
+      },
+      "alternatives": [
+        {
+          "id": "gpu-24-qwen3.8-q5",
+          "model": "qwen3.8-27b-ud-q5_k_xl",
+          "label": "Qwen3.8-27B UD-Q5_K_XL",
+          "engine": "llama.cpp",
+          "licence_note": "",
+          "backends": [
+            "cuda",
+            "vulkan"
+          ],
+          "min_memory_gib": 24,
+          "rank": 3,
+          "status": "suggested",
+          "settings": {
+            "engine": "llama.cpp",
+            "context": 32768,
+            "kv": "auto",
+            "draft": false,
+            "lora": false,
+            "vision": false,
+            "engine_args": [
+              "--cache-type-k",
+              "q8_0",
+              "--cache-type-v",
+              "q8_0"
+            ]
+          },
+          "kv": "q8_0",
+          "extras": [],
+          "resident_bytes": 20976962464,
+          "lora_bytes": 0,
+          "memory_model": {
+            "method": "formula",
+            "kv_kib_per_token": 64,
+            "kv_fixed_gib": 0.0,
+            "compute_gib": 1.0,
+            "compute_gib_metal": 2.0,
+            "token_overhead_bytes": 0
+          },
+          "sizing": {
+            "method": "formula",
+            "weights_gib": 19.54,
+            "context_gib": 1.0,
+            "compute_gib": 1.0,
+            "extras_gib": 0.0,
+            "need_gib": 21.54,
+            "fit": "comfortable",
+            "tier_ok": true,
+            "kind": "vram",
+            "total_gib": 23.99,
+            "usable_gib": 22.07,
+            "arithmetic": "19.54 weights + 1.00 context + 1.00 compute + 0.00 extras = 21.54 GiB; usable 22.07 of 23.99 GiB (GPU memory minus the larger of 1.5 GiB and 8%)"
+          }
+        },
+        {
+          "id": "gpu-16-qwen3.8-iq3",
+          "model": "qwen3.8-27b-ud-iq3_xxs",
+          "label": "Qwen3.8-27B UD-IQ3_XXS",
+          "engine": "llama.cpp",
+          "licence_note": "",
+          "backends": [
+            "cuda",
+            "vulkan"
+          ],
+          "min_memory_gib": 16,
+          "rank": 1,
+          "status": "suggested",
+          "settings": {
+            "engine": "llama.cpp",
+            "context": 32768,
+            "kv": "auto",
+            "draft": false,
+            "lora": false,
+            "vision": false,
+            "engine_args": [
+              "--cache-type-k",
+              "q8_0",
+              "--cache-type-v",
+              "q8_0"
+            ]
+          },
+          "kv": "q8_0",
+          "extras": [],
+          "resident_bytes": 10934860704,
+          "lora_bytes": 0,
+          "memory_model": {
+            "method": "formula",
+            "kv_kib_per_token": 64,
+            "kv_fixed_gib": 0.0,
+            "compute_gib": 1.0,
+            "compute_gib_metal": 2.0,
+            "token_overhead_bytes": 0
+          },
+          "sizing": {
+            "method": "formula",
+            "weights_gib": 10.18,
+            "context_gib": 1.0,
+            "compute_gib": 1.0,
+            "extras_gib": 0.0,
+            "need_gib": 12.18,
+            "fit": "comfortable",
+            "tier_ok": true,
+            "kind": "vram",
+            "total_gib": 23.99,
+            "usable_gib": 22.07,
+            "arithmetic": "10.18 weights + 1.00 context + 1.00 compute + 0.00 extras = 12.18 GiB; usable 22.07 of 23.99 GiB (GPU memory minus the larger of 1.5 GiB and 8%)"
+          }
+        }
+      ],
+      "backend": "vulkan",
+      "sizing_backend": "vulkan",
+      "budget": {
+        "kind": "vram",
+        "total_gib": 23.99,
+        "usable_gib": 22.07,
+        "rule": "GPU memory minus the larger of 1.5 GiB and 8%"
+      },
+      "reason": "Fits this GPU: it needs about 18.4 GiB at 32K context, and a model can use 22.1 of the 24.0 GiB of GPU memory here. A suggestion that has not been run on this hardware.",
+      "warnings": []
+    }
+  },
+  {
+    "name": "mac_unified_8gib",
+    "catalog": "allowed",
+    "engines": null,
+    "hardware": {
+      "backend": "metal",
+      "ram_gib": 8.0,
+      "memory_gib": 8.0,
+      "gpu_vendor": "apple"
+    },
+    "expected": {
+      "pick": {
+        "id": "metal-try-qwen3.5-4b",
+        "model": "qwen3.5-4b-q4_k_m",
+        "label": "Qwen3.5-4B Q4_K_M",
+        "engine": "llama.cpp",
+        "licence_note": "",
+        "backends": [
+          "metal"
+        ],
+        "min_memory_gib": 0,
+        "rank": 1,
+        "status": "suggested",
+        "settings": {
+          "engine": "llama.cpp",
+          "context": 32768,
+          "kv": "auto",
+          "draft": false,
+          "lora": false,
+          "vision": false,
+          "engine_args": [
+            "--cache-ram",
+            "512",
+            "--ctx-checkpoints",
+            "4"
+          ]
+        },
+        "kv": "f16",
+        "extras": [],
+        "resident_bytes": 2740937888,
+        "lora_bytes": 0,
+        "memory_model": {
+          "method": "measured",
+          "need_gib": 5.9
+        },
+        "evidence": {
+          "machine": "an M3 Max 48 GB",
+          "peak_memory_gib": 5.9,
+          "context": 32768,
+          "tool_call": "passed",
+          "file": "results/metal-m3-max-qwen3-5-4b-q4-k-m.json"
+        },
+        "sizing": {
+          "method": "measured",
+          "weights_gib": 2.55,
+          "context_gib": null,
+          "compute_gib": null,
+          "extras_gib": null,
+          "need_gib": 5.9,
+          "fit": "try",
+          "tier_ok": true,
+          "kind": "unified",
+          "total_gib": 8.0,
+          "usable_gib": 4.28,
+          "arithmetic": "5.90 GiB measured peak; usable 4.28 of 8.00 GiB (Metal working set minus 1.0 GiB)"
+        }
+      },
+      "alternatives": [],
+      "backend": "metal",
+      "sizing_backend": "metal",
+      "budget": {
+        "kind": "unified",
+        "total_gib": 8.0,
+        "usable_gib": 4.28,
+        "rule": "Metal working set minus 1.0 GiB",
+        "overhead_gib": 9.5
+      },
+      "reason": "Even the smallest model in the catalog is more than this Mac can comfortably hold, so close other apps before you start it: its recorded peak is 5.9 GiB at 32K context, and a model can use only 4.3 of the 8.0 GiB of unified memory here. A suggestion tested on an M3 Max 48 GB, where it loaded, answered and called a tool.",
+      "warnings": []
+    }
+  },
+  {
+    "name": "mac_unified_16gib",
+    "catalog": "allowed",
+    "engines": null,
+    "hardware": {
+      "backend": "metal",
+      "ram_gib": 16.0,
+      "memory_gib": 16.0,
+      "gpu_vendor": "apple"
+    },
+    "expected": {
+      "pick": {
+        "id": "metal-16-qwen3.5-9b",
+        "model": "qwen3.5-9b-q4_k_m",
+        "label": "Qwen3.5-9B Q4_K_M",
+        "engine": "llama.cpp",
+        "licence_note": "",
+        "backends": [
+          "metal"
+        ],
+        "min_memory_gib": 16,
+        "rank": 1,
+        "status": "suggested",
+        "settings": {
+          "engine": "llama.cpp",
+          "context": 32768,
+          "kv": "auto",
+          "draft": false,
+          "lora": false,
+          "vision": false,
+          "engine_args": [
+            "--cache-ram",
+            "1024",
+            "--ctx-checkpoints",
+            "8"
+          ]
+        },
+        "kv": "f16",
+        "extras": [],
+        "resident_bytes": 5680522464,
+        "lora_bytes": 0,
+        "memory_model": {
+          "method": "measured",
+          "need_gib": 8.6
+        },
+        "evidence": {
+          "machine": "an M3 Max 48 GB",
+          "peak_memory_gib": 8.6,
+          "context": 32768,
+          "tool_call": "passed",
+          "file": "results/metal-m3-max-qwen3-5-9b-q4-k-m.json"
+        },
+        "sizing": {
+          "method": "measured",
+          "weights_gib": 5.29,
+          "context_gib": null,
+          "compute_gib": null,
+          "extras_gib": null,
+          "need_gib": 8.6,
+          "fit": "tight",
+          "tier_ok": true,
+          "kind": "unified",
+          "total_gib": 16.0,
+          "usable_gib": 9.56,
+          "arithmetic": "8.60 GiB measured peak; usable 9.56 of 16.00 GiB (Metal working set minus 1.0 GiB)"
+        }
+      },
+      "alternatives": [
+        {
+          "id": "metal-try-qwen3.5-4b",
+          "model": "qwen3.5-4b-q4_k_m",
+          "label": "Qwen3.5-4B Q4_K_M",
+          "engine": "llama.cpp",
+          "licence_note": "",
+          "backends": [
+            "metal"
+          ],
+          "min_memory_gib": 0,
+          "rank": 1,
+          "status": "suggested",
+          "settings": {
+            "engine": "llama.cpp",
+            "context": 32768,
+            "kv": "auto",
+            "draft": false,
+            "lora": false,
+            "vision": false,
+            "engine_args": [
+              "--cache-ram",
+              "512",
+              "--ctx-checkpoints",
+              "4"
+            ]
+          },
+          "kv": "f16",
+          "extras": [],
+          "resident_bytes": 2740937888,
+          "lora_bytes": 0,
+          "memory_model": {
+            "method": "measured",
+            "need_gib": 5.9
+          },
+          "evidence": {
+            "machine": "an M3 Max 48 GB",
+            "peak_memory_gib": 5.9,
+            "context": 32768,
+            "tool_call": "passed",
+            "file": "results/metal-m3-max-qwen3-5-4b-q4-k-m.json"
+          },
+          "sizing": {
+            "method": "measured",
+            "weights_gib": 2.55,
+            "context_gib": null,
+            "compute_gib": null,
+            "extras_gib": null,
+            "need_gib": 5.9,
+            "fit": "tight",
+            "tier_ok": true,
+            "kind": "unified",
+            "total_gib": 16.0,
+            "usable_gib": 9.56,
+            "arithmetic": "5.90 GiB measured peak; usable 9.56 of 16.00 GiB (Metal working set minus 1.0 GiB)"
+          }
+        }
+      ],
+      "backend": "metal",
+      "sizing_backend": "metal",
+      "budget": {
+        "kind": "unified",
+        "total_gib": 16.0,
+        "usable_gib": 9.56,
+        "rule": "Metal working set minus 1.0 GiB",
+        "overhead_gib": 12.0
+      },
+      "reason": "A tight fit on this Mac: its recorded peak is 8.6 GiB at 32K context, and a model can use 9.6 of the 16.0 GiB of unified memory here. A suggestion tested on an M3 Max 48 GB, where it loaded, answered and called a tool.",
+      "warnings": []
+    }
+  },
+  {
+    "name": "mac_unified_32gib",
+    "catalog": "allowed",
+    "engines": null,
+    "hardware": {
+      "backend": "metal",
+      "ram_gib": 32.0,
+      "memory_gib": 32.0,
+      "gpu_vendor": "apple"
+    },
+    "expected": {
+      "pick": {
+        "id": "metal-32-qwen3.8-iq3",
+        "model": "qwen3.8-27b-ud-iq3_xxs",
+        "label": "Qwen3.8-27B UD-IQ3_XXS",
+        "engine": "llama.cpp",
+        "licence_note": "",
+        "backends": [
+          "metal"
+        ],
+        "min_memory_gib": 32,
+        "rank": 1,
+        "status": "suggested",
+        "settings": {
+          "engine": "llama.cpp",
+          "context": 32768,
+          "kv": "auto",
+          "draft": false,
+          "lora": false,
+          "vision": false,
+          "engine_args": [
+            "--cache-ram",
+            "2048",
+            "--ctx-checkpoints",
+            "8"
+          ]
+        },
+        "kv": "f16",
+        "extras": [],
+        "resident_bytes": 10934860704,
+        "lora_bytes": 0,
+        "memory_model": {
+          "method": "measured",
+          "need_gib": 17.8
+        },
+        "evidence": {
+          "machine": "an M3 Max 48 GB",
+          "peak_memory_gib": 17.8,
+          "context": 32768,
+          "tool_call": "passed",
+          "file": "results/metal-m3-max-qwen3-8-27b-ud-iq3-xxs.json"
+        },
+        "sizing": {
+          "method": "measured",
+          "weights_gib": 10.18,
+          "context_gib": null,
+          "compute_gib": null,
+          "extras_gib": null,
+          "need_gib": 17.8,
+          "fit": "comfortable",
+          "tier_ok": true,
+          "kind": "unified",
+          "total_gib": 32.0,
+          "usable_gib": 20.12,
+          "arithmetic": "17.80 GiB measured peak; usable 20.12 of 32.00 GiB (Metal working set minus 1.0 GiB)"
+        }
+      },
+      "alternatives": [
+        {
+          "id": "metal-16-qwen3.5-9b",
+          "model": "qwen3.5-9b-q4_k_m",
+          "label": "Qwen3.5-9B Q4_K_M",
+          "engine": "llama.cpp",
+          "licence_note": "",
+          "backends": [
+            "metal"
+          ],
+          "min_memory_gib": 16,
+          "rank": 1,
+          "status": "suggested",
+          "settings": {
+            "engine": "llama.cpp",
+            "context": 32768,
+            "kv": "auto",
+            "draft": false,
+            "lora": false,
+            "vision": false,
+            "engine_args": [
+              "--cache-ram",
+              "1024",
+              "--ctx-checkpoints",
+              "8"
+            ]
+          },
+          "kv": "f16",
+          "extras": [],
+          "resident_bytes": 5680522464,
+          "lora_bytes": 0,
+          "memory_model": {
+            "method": "measured",
+            "need_gib": 8.6
+          },
+          "evidence": {
+            "machine": "an M3 Max 48 GB",
+            "peak_memory_gib": 8.6,
+            "context": 32768,
+            "tool_call": "passed",
+            "file": "results/metal-m3-max-qwen3-5-9b-q4-k-m.json"
+          },
+          "sizing": {
+            "method": "measured",
+            "weights_gib": 5.29,
+            "context_gib": null,
+            "compute_gib": null,
+            "extras_gib": null,
+            "need_gib": 8.6,
+            "fit": "comfortable",
+            "tier_ok": true,
+            "kind": "unified",
+            "total_gib": 32.0,
+            "usable_gib": 20.12,
+            "arithmetic": "8.60 GiB measured peak; usable 20.12 of 32.00 GiB (Metal working set minus 1.0 GiB)"
+          }
+        },
+        {
+          "id": "metal-try-qwen3.5-4b",
+          "model": "qwen3.5-4b-q4_k_m",
+          "label": "Qwen3.5-4B Q4_K_M",
+          "engine": "llama.cpp",
+          "licence_note": "",
+          "backends": [
+            "metal"
+          ],
+          "min_memory_gib": 0,
+          "rank": 1,
+          "status": "suggested",
+          "settings": {
+            "engine": "llama.cpp",
+            "context": 32768,
+            "kv": "auto",
+            "draft": false,
+            "lora": false,
+            "vision": false,
+            "engine_args": [
+              "--cache-ram",
+              "512",
+              "--ctx-checkpoints",
+              "4"
+            ]
+          },
+          "kv": "f16",
+          "extras": [],
+          "resident_bytes": 2740937888,
+          "lora_bytes": 0,
+          "memory_model": {
+            "method": "measured",
+            "need_gib": 5.9
+          },
+          "evidence": {
+            "machine": "an M3 Max 48 GB",
+            "peak_memory_gib": 5.9,
+            "context": 32768,
+            "tool_call": "passed",
+            "file": "results/metal-m3-max-qwen3-5-4b-q4-k-m.json"
+          },
+          "sizing": {
+            "method": "measured",
+            "weights_gib": 2.55,
+            "context_gib": null,
+            "compute_gib": null,
+            "extras_gib": null,
+            "need_gib": 5.9,
+            "fit": "comfortable",
+            "tier_ok": true,
+            "kind": "unified",
+            "total_gib": 32.0,
+            "usable_gib": 20.12,
+            "arithmetic": "5.90 GiB measured peak; usable 20.12 of 32.00 GiB (Metal working set minus 1.0 GiB)"
+          }
+        }
+      ],
+      "backend": "metal",
+      "sizing_backend": "metal",
+      "budget": {
+        "kind": "unified",
+        "total_gib": 32.0,
+        "usable_gib": 20.12,
+        "rule": "Metal working set minus 1.0 GiB",
+        "overhead_gib": 14.0
+      },
+      "reason": "Fits this Mac with room to spare: its recorded peak is 17.8 GiB at 32K context, and a model can use 20.1 of the 32.0 GiB of unified memory here. A suggestion tested on an M3 Max 48 GB, where it loaded, answered and called a tool.",
+      "warnings": []
+    }
+  },
+  {
+    "name": "mac_unified_48gib_working_set",
+    "catalog": "allowed",
+    "engines": null,
+    "hardware": {
+      "backend": "metal",
+      "ram_gib": 48.0,
+      "memory_gib": 48.0,
+      "working_set_gib": 37.44,
+      "gpu_vendor": "apple"
+    },
+    "expected": {
+      "pick": {
+        "id": "metal-36-qwen3.8-q4",
+        "model": "qwen3.8-27b-ud-q4_k_xl",
+        "label": "Qwen3.8-27B UD-Q4_K_XL",
+        "engine": "llama.cpp",
+        "licence_note": "",
+        "backends": [
+          "metal"
+        ],
+        "min_memory_gib": 36,
+        "rank": 1,
+        "status": "suggested",
+        "settings": {
+          "engine": "llama.cpp",
+          "context": 32768,
+          "kv": "auto",
+          "draft": false,
+          "lora": false,
+          "vision": false,
+          "engine_args": [
+            "--cache-ram",
+            "2048",
+            "--ctx-checkpoints",
+            "8"
+          ]
+        },
+        "kv": "f16",
+        "extras": [],
+        "resident_bytes": 17659407264,
+        "lora_bytes": 0,
+        "memory_model": {
+          "method": "measured",
+          "need_gib": 24.1
+        },
+        "evidence": {
+          "machine": "an M3 Max 48 GB",
+          "peak_memory_gib": 24.1,
+          "context": 32768,
+          "tool_call": "passed",
+          "file": "results/metal-m3-max-qwen3-8-27b-ud-q4-k-xl.json"
+        },
+        "sizing": {
+          "method": "measured",
+          "weights_gib": 16.45,
+          "context_gib": null,
+          "compute_gib": null,
+          "extras_gib": null,
+          "need_gib": 24.1,
+          "fit": "comfortable",
+          "tier_ok": true,
+          "kind": "unified",
+          "total_gib": 48.0,
+          "usable_gib": 36.44,
+          "arithmetic": "24.10 GiB measured peak; usable 36.44 of 48.00 GiB (Metal working set minus 1.0 GiB)"
+        }
+      },
+      "alternatives": [
+        {
+          "id": "metal-32-qwen3.8-iq3",
+          "model": "qwen3.8-27b-ud-iq3_xxs",
+          "label": "Qwen3.8-27B UD-IQ3_XXS",
+          "engine": "llama.cpp",
+          "licence_note": "",
+          "backends": [
+            "metal"
+          ],
+          "min_memory_gib": 32,
+          "rank": 1,
+          "status": "suggested",
+          "settings": {
+            "engine": "llama.cpp",
+            "context": 32768,
+            "kv": "auto",
+            "draft": false,
+            "lora": false,
+            "vision": false,
+            "engine_args": [
+              "--cache-ram",
+              "2048",
+              "--ctx-checkpoints",
+              "8"
+            ]
+          },
+          "kv": "f16",
+          "extras": [],
+          "resident_bytes": 10934860704,
+          "lora_bytes": 0,
+          "memory_model": {
+            "method": "measured",
+            "need_gib": 17.8
+          },
+          "evidence": {
+            "machine": "an M3 Max 48 GB",
+            "peak_memory_gib": 17.8,
+            "context": 32768,
+            "tool_call": "passed",
+            "file": "results/metal-m3-max-qwen3-8-27b-ud-iq3-xxs.json"
+          },
+          "sizing": {
+            "method": "measured",
+            "weights_gib": 10.18,
+            "context_gib": null,
+            "compute_gib": null,
+            "extras_gib": null,
+            "need_gib": 17.8,
+            "fit": "comfortable",
+            "tier_ok": true,
+            "kind": "unified",
+            "total_gib": 48.0,
+            "usable_gib": 36.44,
+            "arithmetic": "17.80 GiB measured peak; usable 36.44 of 48.00 GiB (Metal working set minus 1.0 GiB)"
+          }
+        },
+        {
+          "id": "metal-32-inkling-q4",
+          "model": "inkling-2-mini-ud-q4_k_xl",
+          "label": "Inkling 2 Mini UD-Q4_K_XL",
+          "engine": "llama.cpp",
+          "licence_note": "Inkling 2 Mini is Apache-2.0 with the Thinking Machines Lab Model Acceptable Use Policy (https://thinkingmachines.ai/model-acceptable-use-policy/, last updated 15 July 2026); downloading or using the model binds you to that policy, so read it before you download.",
+          "backends": [
+            "metal"
+          ],
+          "min_memory_gib": 32,
+          "rank": 2,
+          "status": "suggested",
+          "settings": {
+            "engine": "llama.cpp",
+            "context": 32768,
+            "kv": "auto",
+            "draft": false,
+            "lora": false,
+            "vision": false,
+            "engine_args": [
+              "--cache-ram",
+              "2048",
+              "--ctx-checkpoints",
+              "8"
+            ]
+          },
+          "kv": "f16",
+          "extras": [],
+          "resident_bytes": 17629760736,
+          "lora_bytes": 0,
+          "memory_model": {
+            "method": "measured",
+            "need_gib": 20.5
+          },
+          "evidence": {
+            "machine": "an M3 Max 48 GB",
+            "peak_memory_gib": 20.5,
+            "context": 32768,
+            "tool_call": "passed"
+          },
+          "sizing": {
+            "method": "measured",
+            "weights_gib": 16.42,
+            "context_gib": null,
+            "compute_gib": null,
+            "extras_gib": null,
+            "need_gib": 20.5,
+            "fit": "comfortable",
+            "tier_ok": true,
+            "kind": "unified",
+            "total_gib": 48.0,
+            "usable_gib": 36.44,
+            "arithmetic": "20.50 GiB measured peak; usable 36.44 of 48.00 GiB (Metal working set minus 1.0 GiB)"
+          }
+        }
+      ],
+      "backend": "metal",
+      "sizing_backend": "metal",
+      "budget": {
+        "kind": "unified",
+        "total_gib": 48.0,
+        "usable_gib": 36.44,
+        "rule": "Metal working set minus 1.0 GiB",
+        "overhead_gib": 14.0
+      },
+      "reason": "Fits this Mac with room to spare: its recorded peak is 24.1 GiB at 32K context, and a model can use 36.4 of the 48.0 GiB of unified memory here. A suggestion tested on an M3 Max 48 GB, where it loaded, answered and called a tool.",
+      "warnings": []
+    }
+  },
+  {
+    "name": "mac_unified_64gib",
+    "catalog": "allowed",
+    "engines": null,
+    "hardware": {
+      "backend": "metal",
+      "ram_gib": 64.0,
+      "memory_gib": 64.0,
+      "gpu_vendor": "apple"
+    },
+    "expected": {
+      "pick": {
+        "id": "metal-64-qwen3.8-q8",
+        "model": "qwen3.8-27b-q8_0",
+        "label": "Qwen3.8-27B Q8_0",
+        "engine": "llama.cpp",
+        "licence_note": "",
+        "backends": [
+          "metal"
+        ],
+        "min_memory_gib": 64,
+        "rank": 1,
+        "status": "suggested",
+        "settings": {
+          "engine": "llama.cpp",
+          "context": 131072,
+          "kv": "auto",
+          "draft": false,
+          "lora": false,
+          "vision": false,
+          "engine_args": [
+            "--cache-type-k",
+            "q8_0",
+            "--cache-type-v",
+            "q8_0",
+            "--cache-ram",
+            "4096",
+            "--ctx-checkpoints",
+            "8"
+          ]
+        },
+        "kv": "q8_0",
+        "extras": [],
+        "resident_bytes": 29047086048,
+        "lora_bytes": 0,
+        "memory_model": {
+          "method": "formula",
+          "kv_kib_per_token": 64,
+          "kv_fixed_gib": 0.0,
+          "compute_gib": 1.0,
+          "compute_gib_metal": 2.0,
+          "token_overhead_bytes": 0
+        },
+        "sizing": {
+          "method": "formula",
+          "weights_gib": 27.05,
+          "context_gib": 4.0,
+          "compute_gib": 2.0,
+          "extras_gib": 0.0,
+          "need_gib": 33.05,
+          "fit": "comfortable",
+          "tier_ok": true,
+          "kind": "unified",
+          "total_gib": 64.0,
+          "usable_gib": 47.0,
+          "arithmetic": "27.05 weights + 4.00 context + 2.00 compute + 0.00 extras = 33.05 GiB; usable 47.00 of 64.00 GiB (Metal working set minus 1.0 GiB)"
+        }
+      },
+      "alternatives": [
+        {
+          "id": "metal-64-qwen3.8-q6",
+          "model": "qwen3.8-27b-ud-q6_k_xl",
+          "label": "Qwen3.8-27B UD-Q6_K_XL",
+          "engine": "llama.cpp",
+          "licence_note": "",
+          "backends": [
+            "metal"
+          ],
+          "min_memory_gib": 64,
+          "rank": 2,
+          "status": "suggested",
+          "settings": {
+            "engine": "llama.cpp",
+            "context": 32768,
+            "kv": "auto",
+            "draft": false,
+            "lora": false,
+            "vision": false,
+            "engine_args": [
+              "--cache-ram",
+              "2048",
+              "--ctx-checkpoints",
+              "8"
+            ]
+          },
+          "kv": "f16",
+          "extras": [],
+          "resident_bytes": 25299061664,
+          "lora_bytes": 0,
+          "memory_model": {
+            "method": "measured",
+            "need_gib": 29.5
+          },
+          "evidence": {
+            "machine": "an M3 Max 48 GB",
+            "peak_memory_gib": 29.5,
+            "context": 32768,
+            "tool_call": "passed",
+            "file": "results/metal-m3-max-qwen3-8-27b-ud-q6-k-xl.json"
+          },
+          "sizing": {
+            "method": "measured",
+            "weights_gib": 23.56,
+            "context_gib": null,
+            "compute_gib": null,
+            "extras_gib": null,
+            "need_gib": 29.5,
+            "fit": "comfortable",
+            "tier_ok": true,
+            "kind": "unified",
+            "total_gib": 64.0,
+            "usable_gib": 47.0,
+            "arithmetic": "29.50 GiB measured peak; usable 47.00 of 64.00 GiB (Metal working set minus 1.0 GiB)"
+          }
+        },
+        {
+          "id": "metal-36-qwen3.8-q4",
+          "model": "qwen3.8-27b-ud-q4_k_xl",
+          "label": "Qwen3.8-27B UD-Q4_K_XL",
+          "engine": "llama.cpp",
+          "licence_note": "",
+          "backends": [
+            "metal"
+          ],
+          "min_memory_gib": 36,
+          "rank": 1,
+          "status": "suggested",
+          "settings": {
+            "engine": "llama.cpp",
+            "context": 32768,
+            "kv": "auto",
+            "draft": false,
+            "lora": false,
+            "vision": false,
+            "engine_args": [
+              "--cache-ram",
+              "2048",
+              "--ctx-checkpoints",
+              "8"
+            ]
+          },
+          "kv": "f16",
+          "extras": [],
+          "resident_bytes": 17659407264,
+          "lora_bytes": 0,
+          "memory_model": {
+            "method": "measured",
+            "need_gib": 24.1
+          },
+          "evidence": {
+            "machine": "an M3 Max 48 GB",
+            "peak_memory_gib": 24.1,
+            "context": 32768,
+            "tool_call": "passed",
+            "file": "results/metal-m3-max-qwen3-8-27b-ud-q4-k-xl.json"
+          },
+          "sizing": {
+            "method": "measured",
+            "weights_gib": 16.45,
+            "context_gib": null,
+            "compute_gib": null,
+            "extras_gib": null,
+            "need_gib": 24.1,
+            "fit": "comfortable",
+            "tier_ok": true,
+            "kind": "unified",
+            "total_gib": 64.0,
+            "usable_gib": 47.0,
+            "arithmetic": "24.10 GiB measured peak; usable 47.00 of 64.00 GiB (Metal working set minus 1.0 GiB)"
+          }
+        }
+      ],
+      "backend": "metal",
+      "sizing_backend": "metal",
+      "budget": {
+        "kind": "unified",
+        "total_gib": 64.0,
+        "usable_gib": 47.0,
+        "rule": "Metal working set minus 1.0 GiB",
+        "overhead_gib": 14.0
+      },
+      "reason": "Fits this Mac with room to spare: it needs an estimated 33.0 GiB at 128K context, and a model can use 47.0 of the 64.0 GiB of unified memory here. A suggestion that has not been run on this hardware.",
+      "warnings": []
+    }
+  },
+  {
+    "name": "unknown_gpu_memory_cuda_32gib",
+    "catalog": "allowed",
+    "engines": null,
+    "hardware": {
+      "backend": "cuda",
+      "ram_gib": 32.0,
+      "memory_gib": null,
+      "gpu_vendor": "nvidia",
+      "unknown": [
+        "Could not read GPU memory."
+      ],
+      "notes": [
+        "Falling back to system memory."
+      ]
+    },
+    "expected": {
+      "pick": {
+        "id": "cpu-32-qwen3.5-9b",
+        "model": "qwen3.5-9b-q4_k_m",
+        "label": "Qwen3.5-9B Q4_K_M",
+        "engine": "llama.cpp",
+        "licence_note": "",
+        "backends": [
+          "cpu"
+        ],
+        "min_memory_gib": 32,
+        "rank": 1,
+        "status": "suggested",
+        "settings": {
+          "engine": "llama.cpp",
+          "context": 16384,
+          "kv": "auto",
+          "draft": false,
+          "lora": false,
+          "vision": false
+        },
+        "kv": "f16",
+        "extras": [],
+        "resident_bytes": 5680522464,
+        "lora_bytes": 0,
+        "memory_model": {
+          "method": "formula",
+          "kv_kib_per_token": 32,
+          "kv_fixed_gib": 0.0,
+          "compute_gib": 0.6,
+          "compute_gib_metal": 2.0,
+          "token_overhead_bytes": 0
+        },
+        "sizing": {
+          "method": "formula",
+          "weights_gib": 5.29,
+          "context_gib": 0.5,
+          "compute_gib": 0.6,
+          "extras_gib": 0.0,
+          "need_gib": 6.39,
+          "fit": "unknown",
+          "tier_ok": true,
+          "kind": "ram",
+          "total_gib": 32.0,
+          "usable_gib": 24.0,
+          "arithmetic": "5.29 weights + 0.50 context + 0.60 compute + 0.00 extras = 6.39 GiB; usable 24.00 of 32.00 GiB (system memory minus the larger of 4.0 GiB and 25%)"
+        }
+      },
+      "alternatives": [
+        {
+          "id": "try-qwen3.5-4b",
+          "model": "qwen3.5-4b-q4_k_m",
+          "label": "Qwen3.5-4B Q4_K_M",
+          "engine": "llama.cpp",
+          "licence_note": "",
+          "backends": [
+            "cuda",
+            "vulkan",
+            "cpu"
+          ],
+          "min_memory_gib": 0,
+          "rank": 1,
+          "status": "suggested",
+          "settings": {
+            "engine": "llama.cpp",
+            "context": 16384,
+            "kv": "auto",
+            "draft": false,
+            "lora": false,
+            "vision": false
+          },
+          "kv": "f16",
+          "extras": [],
+          "resident_bytes": 2740937888,
+          "lora_bytes": 0,
+          "memory_model": {
+            "method": "formula",
+            "kv_kib_per_token": 32,
+            "kv_fixed_gib": 0.0,
+            "compute_gib": 0.6,
+            "compute_gib_metal": 2.0,
+            "token_overhead_bytes": 0
+          },
+          "sizing": {
+            "method": "formula",
+            "weights_gib": 2.55,
+            "context_gib": 0.5,
+            "compute_gib": 0.6,
+            "extras_gib": 0.0,
+            "need_gib": 3.65,
+            "fit": "unknown",
+            "tier_ok": true,
+            "kind": "ram",
+            "total_gib": 32.0,
+            "usable_gib": 24.0,
+            "arithmetic": "2.55 weights + 0.50 context + 0.60 compute + 0.00 extras = 3.65 GiB; usable 24.00 of 32.00 GiB (system memory minus the larger of 4.0 GiB and 25%)"
+          }
+        }
+      ],
+      "backend": "cuda",
+      "sizing_backend": "cpu",
+      "budget": {
+        "kind": "ram",
+        "total_gib": 32.0,
+        "usable_gib": 24.0,
+        "rule": "system memory minus the larger of 4.0 GiB and 25%"
+      },
+      "reason": "Sized on system memory because the GPU memory could not be read: it needs about 6.4 GiB at 16K context, and a model can use 24.0 of the 32.0 GiB of system memory here. A suggestion that has not been run on this hardware.",
+      "warnings": [
+        "Could not read GPU memory.",
+        "Falling back to system memory."
+      ]
+    }
+  }
+]

@@ -1,0 +1,18 @@
+[package]
+name = "eva-lookaround"
+version = "0.11.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme.workspace = true
+description = "Read-only repository survey: languages, build tools, CI commands, agent rules, size, git status, risks, and proposed checks."
+publish = false
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+
+[lints]
+workspace = true

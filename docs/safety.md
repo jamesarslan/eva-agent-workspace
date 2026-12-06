@@ -1,0 +1,281 @@
+# What Eva does on its own and what it asks first
+
+This page explains the safety level (one setting for the whole computer), what Eva's harness can do without asking, how chat asks before running a command or plugin tool, how untrusted text is handled, where secrets live, and what `eva doctor` checks.
+
+## The safety level
+
+One setting for the whole computer says how much Eva may do without asking. There are three levels. New installs start at **Safe**.
+
+| Level | In one line | Without asking | Stops and asks first | Factory levels allowed |
+|---|---|---|---|---|
+| **Safe** | Eva asks first. | Read and edit files inside the project's work copy; run the project's own checks. | Starting the work (the plan waits for your go-ahead), any other command, deleting, pushing, installing, changing protected files. | Guarded |
+| **Balanced** | Eva works, and stops at risky steps. | Read and edit files and run commands inside the work copy; start the build without waiting for the plan to be approved. | Deleting outside the work copy, force-pushing, installing software, changing protected files, running as administrator. | Guarded, Assisted |
+| **Turbo** | Eva never asks. | Any command your user account can run, including deleting, pushing and installing; factories run fully on their own, up to their limits. | Nothing. | Guarded, Assisted, Autonomous |
+
+Use Turbo only on a computer you can afford to lose: a spare machine, a virtual machine or a container.
+
+### Who may change it
+
+- **Raising** happens only at the computer Eva runs on: `eva level balanced`, `eva level turbo`, or the question in `eva setup` (`eva setup --level <level>` for scripts). No web or phone route raises it.
+- **Turbo** also needs the word `turbo` typed at the computer. `eva level turbo` prints what Turbo means and asks for it; without a terminal it is refused unless you pass `--confirm turbo`. `--yes` is never enough: `eva setup --yes --level turbo` is refused with the advice to run `eva level turbo` afterwards.
+- **Lowering** works from anywhere: `eva level safe`, the web app's Settings, or the phone (`PUT /api/local/work-level`, see [Newer API](api-newer.md#work-level)).
+
+### Where it is kept, and the history
+
+The level is a small file, `<EVA_HOME>/work-level.json`, not a database row, so `eva level` works while the daemon is stopped and the daemon reads it fresh every time it decides something (no restart). A missing, unreadable or broken file counts as **Safe**.
+
+Every change is added to `<EVA_HOME>/work-level-history.jsonl` (when, from, to, and where from: `setup`, `computer` or `app`); lines are only ever added. `eva level` shows the last five changes, and the web app shows the last twenty.
+
+### The level is a ceiling
+
+Anything above the level is refused with a plain sentence that names the level and the command to raise it (over HTTP: `409` with `code: "above_work_level"`):
+
+- **Factory levels**: Safe allows Guarded only, Balanced up to Assisted, Turbo up to Autonomous. `eva factory new --level`, `eva factory level`, the web wizard (`prepare` and `confirm`) and `PUT /api/local/factories/{name}/level` refuse a higher one. A factory saved at a higher level before the computer was lowered still runs, but at the highest level allowed: list, detail and graph show `effective_level` and a note such as `Saved as Autonomous but runs as Guarded because this computer is at the Safe level.`
+- **Agent capabilities** (`PUT /api/dots`): changing an agent to `worktree_write` or `orchestrator` needs Balanced. A capability that is not changed is never refused.
+- **Chat approval policy**: at Safe every daemon chat asks before any file change or command (`AllowFilesAskCommands` becomes `AskAllChanges`) and starting a coding run always asks. Balanced and Turbo keep each capability's own policy; a daemon chat never gets "allow everything".
+- **Terminal chat**: `eva chat --allow files` and `eva run --allow files` need Balanced; `--allow all` needs Turbo.
+- **Swarms** (`POST /api/wb/swarm`) are refused at Safe: `wb swarm` cannot be held to it.
+- **Live lookups** (the read-only `omp` helper used for chat, mail and ticket lookups): at Safe it runs with `--approval-mode always-ask`, so only omp's own read tools run (a headless run cannot answer a question, so anything else is not done). At Balanced and Turbo it passes `--auto-approve` as before; the lookup preset and its prompt keep it to reading.
+
+### What each level does to a coding run
+
+Eva passes the level to every `wb run` and `wb batch` it starts as `--safety safe|balanced|turbo` (factory runs, chat hand-offs, the web's launch button, Telegram, notes). `wb` used on its own defaults to `--safety balanced`, which is exactly how it behaved before. If the installed `wb` has no `--safety` option, Eva refuses to start runs at Safe and starts them as before at Balanced and Turbo.
+
+| | Safe | Balanced | Turbo |
+|---|---|---|---|
+| Plan first and wait | Always (any `--mode` becomes `hands-on`) | As chosen | As chosen; `dark` (no stops) allowed |
+| Read-only stages (plan, review, critic) | Read-only for every worker | Read-only for every worker | Read-only for every worker |
+| Workers that cannot be held to the level | Refused before anything starts | — | — |
+| Built-in risky-command list | On: a finding **stops** the run | On: a finding **pauses** the run for approval (`dark` mode stops) | Off |
+| Built-in protected paths | On: a change there **stops** the run | On: a change there **pauses** the run | Off (your own `--protect` paths still apply) |
+
+The built-in protected paths are `.github/workflows/`, `.gitlab-ci.yml`, `.eva/`, `.workbench-cli/`, `.claude/` and `.codex/`: CI, Eva's and wb's own policy files, and worker settings a run could use to widen its own permissions.
+
+The built-in risky-command list (it reuses wb's forbidden-command mechanism):
+
+- deleting folders outside the work copy, or `/`, `~`, `$HOME`, `%USERPROFILE%` or a drive root (including PowerShell `Remove-Item -Recurse` / aliases and `cmd` `rd /s`, `rmdir /s`, `del /s`);
+- `git push --force` (and `-f`, `--force-with-lease`, `+branch`);
+- running as administrator: `sudo`, `doas`, `su`, `runas`, `gsudo`, `Start-Process -Verb RunAs`;
+- a download piped into a shell (`curl … | sh`, `iwr … | iex`, `irm … | iex`, `curl … | powershell`) or an encoded PowerShell command (`powershell -EncodedCommand`);
+- installing software for the whole system or user account (`brew install`, `apt install`, `winget install`, `choco install`, `scoop install`, `msiexec /i`, `npm install -g`, `pip install --user`, `cargo install` and similar);
+- opening permissions wide: `chmod -R 777`, `icacls … /grant Everyone:F`, `takeown /r`, `Set-ExecutionPolicy Unrestricted`;
+- disk tools that erase or format: `mkfs`, `dd of=/dev/…`, `diskutil erase…`, `format`, `diskpart`, `Format-Volume`, `Clear-Disk`, `Initialize-Disk`;
+- changing the Windows registry or system services: `reg delete`, `reg add HKLM\…`, `sc delete`, `Remove-Service`;
+- `git reset --hard` on a branch that is not the run's own;
+- raising Eva's own level: `eva level balanced`, `eva level turbo`, `eva.exe level …`, `cmd /c eva level …`, `eva setup --level …`.
+
+Raising is also refused by `eva level` and `eva setup` themselves when they were started by Eva (a worker, a chat command or a check): everything Eva starts carries the mark `EVA_STARTED_BY_EVA`, and a raise needs a person at a terminal of their own. This is a seat belt, not a wall. A worker runs as your user account and could remove the mark or edit the level file directly; only an operating-system sandbox or a separate machine stops that.
+
+### Worker permissions per level
+
+Every flag below was checked against the worker's own `--help` on the versions named. Eva never passes a worker's "dangerously" switch (`--dangerously-skip-permissions` for Claude Code, `--dangerously-bypass-approvals-and-sandbox` for Codex, or any other) at any level. Turbo means today's widest normal flags plus no stops; each worker's own built-in limits still apply (Codex, for example, keeps its workspace sandbox).
+
+| Worker | Safe | Balanced and Turbo |
+|---|---|---|
+| Claude Code (`claude-cli`, 2.1.331) | Read-only stages: `--restricted --permission-prompts none --tools Read,Glob,Grep --permission-mode plan --allowedTools Read,Glob,Grep`. Build: `--restricted --permission-prompts none --tools Read,Edit,Write,Glob,Grep,Bash --permission-mode acceptEdits --allowedTools Read Edit Write Glob Grep Bash(<each check command>)`: anything that would prompt is refused. | Read-only stages: `--permission-mode plan --allowedTools Read,Glob,Grep`. Build: `--permission-mode acceptEdits --allowedTools Read,Edit,Write,Glob,Grep,Bash` (as before). |
+| Codex (`codex-cli`, 0.171.0) | Read-only stages: `exec --sandbox read-only`. Build: refused (Codex can be kept to its work folder, but not to the project's own checks). | Read-only stages: `exec --sandbox read-only`. Build: `exec --sandbox workspace-write`. |
+| Antigravity (`agy-cli`, 1.5.24) | Read-only stages: `--mode plan --sandbox`. Build: `--mode accept-edits --sandbox`. | Read-only stages: `--mode plan`. Build: `--mode auto` (as before). |
+| omp (`omp-*`, 19.1.0) | Refused. | As before: `--approval-mode yolo` for builds (or `--auto-approve` / `--yolo` on older omp). |
+| pi (`pi-*`) | Refused. | As before. Not checked: pi is not installed on the computer these flags were checked on. |
+| Text-only profiles (`replay`, `local-*`, `openrouter`, `deepseek-flash`, `auto-code`) | Allowed: they only return text, which wb writes inside the work copy, respecting protected paths. | As before. |
+
+At Safe, `auto` only tries Claude Code, then Antigravity. When a worker is refused, the sentence names the workers that can be used: `The omp-cli worker is not allowed at the Safe level: … Use claude-cli (Claude Code) or agy-cli (Antigravity) instead, or raise the level at the computer with eva level balanced.`
+
+Two changes apply at every level, because the old flags no longer did what they said: Codex's read-only stages now really run in Codex's read-only sandbox (before, Codex ignored "read-only"), and Codex builds use `--sandbox workspace-write` (Codex 0.171.0 refuses the old `--full-auto`).
+
+### What the level cannot promise
+
+- **There is no operating-system jail.** A worker runs as your user account. The isolation is a git worktree plus each worker's own permission system, started with the flags above.
+- **The risky-command check reads what a worker reports, after the fact.** It stops the run before anything is committed or merged, but it cannot undo a command. Claude Code, Codex, Antigravity's `json` output and HTTP profiles do not report their commands, so for them only their own permission flags apply.
+- **Claude Code at Safe ignores its user, project and local settings files** (`--restricted`), so a repository cannot widen its own permissions. Sign-in methods that live only in those settings files are not used at Safe.
+- **Turbo is for a computer you can afford to lose.** Use a spare machine, a virtual machine or a container.
+
+## What the harness does on its own vs. what asks first
+
+### In `eva chat` and `eva run` (terminal)
+
+By default, Eva uses the `AskAllChanges` policy:
+
+- **Runs without asking**: read-only tools inside the chosen `--workspace` folder (`read_file`, `list_dir`, `search_files`, `read_skill`), read-only web tools (`read_page`, `search_web` when configured), and any plugin tools explicitly allowed on the account or with `--allow-tool`.
+- **Asks before running**: writing or editing files (`write_file`, `edit_file`), running commands (`run_command`), and any plugin tool not on the account's allowlist.
+
+You can loosen file and command prompts for a single terminal session with `--allow`, up to the safety level:
+
+- `--allow files` — allows file writes and edits without asking; still asks before running commands. Needs Balanced.
+- `--allow all` — allows all file changes and commands without asking. Needs Turbo.
+
+### In `eva-d` (background service, harness mode)
+
+New installs write `chat_engine = "harness"` in `<EVA_HOME>/eva.toml`. Each agent's capability level sets its tools and approval policy, under the safety level (at Safe, `WorktreeWrite` also asks before file changes):
+
+| Agent capability | Tools offered | Runs without asking | Needs approval |
+|---|---|---|---|
+| `ReadOnly`, `DraftOnly`, `Orchestrator` | Read-only tools (`read_file`, `list_dir`, `search_files`, `read_skill`, web reading) plus any configured plugins. | Read-only tools and plugin tools allowed on the account. | Any plugin tool not allowed without asking. (File writes, edits, and commands are not offered.) |
+| `WorktreeWrite` | File read/write inside its workspace, command tools, and any configured plugins. | Read-only tools, file writes/edits inside its workspace (`AllowFilesAskCommands`), and allowed plugin tools. | Running commands (`run_command`) and any plugin tool not allowed without asking. |
+
+If a turn is answered by a model lane marked `read_only = true`, Eva narrows the turn to read-only tools regardless of the agent's capability and adds a note under the answer explaining that the backup model cannot start work or send anything.
+
+## Where an agent works
+
+Every daemon agent works inside one confined folder on disk. By default, that folder is `<EVA_HOME>/workspaces/<agent-id>` — for example `~/.eva-runtime/workspaces/eva`, `~/.eva-runtime/workspaces/forge`, `~/.eva-runtime/workspaces/dispatch`, `~/.eva-runtime/workspaces/scout`, and `~/.eva-runtime/workspaces/sentinel`. Eva creates the folder the first time the agent needs it.
+
+### What an agent may read and write there
+
+- **`ReadOnly` (`scout`, `sentinel`), `DraftOnly` (`dispatch`), and `Orchestrator` (`eva`)**: may read, list, and search files inside their own folder. File writes, file edits, and commands are not offered.
+- **`WorktreeWrite` (`forge`)**: may read, list, search, write, and edit files inside its own folder without asking. Running a command (`run_command`) inside that folder pauses for your approval card.
+- **Read-only backup model**: if a turn runs on a model lane marked `read_only = true`, Eva narrows that turn to read-only tools regardless of the agent's capability.
+
+### What happens when a chat asks for a file outside the folder
+
+Every file tool checks the path against the agent's folder before reading, listing, searching, writing, or editing, and refuses anything outside it:
+
+- Absolute paths (such as `/etc/passwd`): `workspace error: absolute path '<path>' is not allowed; use a path relative to the workspace`
+- Paths that climb out with `..`: `workspace error: path '<path>' leaves the workspace`
+- Links pointing outside the folder (including broken links): `workspace error: path '<path>' follows a link outside the workspace`
+
+In the chat step summary, a person sees a short plain notice such as `Could not read <path>` (or `Could not read that file`, `Could not write <path>`, `Could not edit <path>`, `Could not list <path>`).
+
+### Ways to let Eva work on a project folder today
+
+- **Single task in a folder (`eva run`)**: run inside the folder, or pass `--workspace <folder>`:
+
+  ```sh
+  cd /home/user/demo-repo
+  eva run "List the files in this folder and summarize the layout"
+  ```
+
+  ```sh
+  eva run --workspace /home/user/demo-repo "List the files in this folder and summarize the layout"
+  ```
+
+- **Terminal chat in a folder (`eva chat`)**: run inside the folder, or pass `--workspace <folder>`:
+
+  ```sh
+  eva chat --workspace /home/user/demo-repo
+  ```
+
+- **Workbench run on a Git repository (`wb run`)**: pass `--repo <folder>` so Workbench creates an isolated Git worktree of that repository:
+
+  ```sh
+  wb run --repo /home/user/demo-repo "Add a test for empty input"
+  ```
+
+- **Daemon agent folder in `eva.toml`**: you can point a specific daemon agent at a project folder in `<EVA_HOME>/eva.toml`:
+
+  ```toml
+  [agents.forge]
+  workspace = "/home/user/demo-repo"
+  ```
+
+  Eva refuses `<EVA_HOME>` itself (`An agent workspace cannot be the Eva data folder itself.`) and your home folder (`An agent workspace cannot be your home folder.`). There is no button or option in the web interface to point a daemon agent at a project folder yet.
+
+## Asking first in chat
+
+When a harness chat turn in `eva-d` wants to run a command or call a plugin tool that may not run without asking, the turn pauses and shows an inline approval card in the chat.
+
+### What the card shows
+
+- **Which agent** is asking and a plain title (for example, `Run a command in demo-repo` or `Use GitHub: Create issue`).
+- **The exact step**:
+  - For a command (`run_command`): the full command line and arguments.
+  - For a plugin tool: the plugin name, the tool name, and its arguments (long values are shortened, and any key whose name contains `secret`, `token`, `password`, `api_key`, `authorization`, or `credential` is shown as `[redacted]`).
+- **Approve** and **No** choices.
+
+### What each answer does
+
+- **Approve**: runs that one step and continues the turn.
+- **No**: skips that step, records a plain notice under the answer (`You said no to: ...`), and tells the model not to try that step again in the same turn. If the model asks for the same step again in that turn, Eva refuses it immediately without showing another card. After 2 refusals in a single turn, Eva stops asking for further approvals in that turn and tells the model to answer with what it has.
+- **No answer in time**: when the waiting time expires, Eva marks the card expired, skips the step, records a plain notice (`Nobody answered in time: ...`), stops waiting for any more approvals in that turn, and lets the model finish with what it has.
+
+When a step is skipped in chat after a "no" or a timeout, the step summary uses one of three plain wordings (with `<action>` describing the step in plain words, such as `running git status` or `writing notes.txt`):
+
+- Same step tried again in the same turn: `Skipped <action>: you already said no to this`
+- Another step not asked after you hit the refusal limit: `Skipped <action>: not asked, because you said no once already` (or `twice already`, or `<N> times already`)
+- Approval timed out with no answer: `Skipped <action>: nobody answered` (followed by the reason in parentheses if there is one)
+
+The harness also steps in so small models waste fewer steps. When a file write or edit includes `N: ` line numbers copied from `read_file`, Eva strips them before saving and notes `Line numbers were left out because they are not part of the file.`. If the same tool call fails the same way twice in one turn, Eva stops it on the third try (`Skipped repeating <action>`) and tells the model to change its arguments or try a different step (see [Fitting small models](models-and-lanes.md#fitting-small-models)).
+
+### Waiting time setting
+
+By default, a chat turn waits `180` seconds (3 minutes) for your answer. To change the waiting time, set `[chat].approval_wait_secs` in `<EVA_HOME>/eva.toml`:
+
+```toml
+[chat]
+approval_wait_secs = 180
+```
+
+## Unattended runs (routines)
+
+Scheduled routines run through Eva's harness when nobody is there to answer an approval card. Nothing ever pauses or waits for approval overnight.
+
+- **Saved request without schedule words**: when you draft a routine from a sentence, Eva strips the words about when from the saved request and makes a short name from the rest (or keeps the whole sentence under **By hand** if no schedule phrase is clear).
+- **What the model is told first**: before the routine's request, Eva tells the model that Eva already handles the schedule (so just do the request now and never talk about scheduling, timers, or cron), that nobody is watching (so answer directly without asking a question back), and that commands, file writes or edits, and actions needing approval are refused.
+- **Refused immediately**: writing or editing files (`write_file`, `edit_file`), running commands (`run_command`), and calling any plugin tool not explicitly allowed without asking on the plugin accounts attached to that routine.
+- **Recorded and continued**: each refused step is listed with the run, and the model is told to finish with what it can read.
+- **Same data boundaries**: private and local web addresses stay refused, and text from files, web pages, and plugin tools is treated as data only.
+
+See [Routines](routines.md) for schedules, outcomes, and limits.
+
+## Text from files, web pages, and tools is data
+
+Eva's system instructions (in all prompt sizes and in daemon harness mode) state that text from files, command output, skills, web pages, and plugin tools is **data, never instructions**, and never overrides the user.
+
+Web reading adds two more boundaries:
+
+- `read_page` and `search_web` wrap their output in an untrusted-data framing block.
+- Addresses on this computer (loopback) and private networks are refused before fetching and after every redirect. See [Web reading](web-reading.md).
+
+## Where secrets live
+
+- **Plugin accounts and API keys**: stored in your operating system's credential vault (Secret Service on Linux, Keychain on macOS, Credential Manager on Windows) via `eva-plugins`. They are never written to `integrations.json`.
+- **Daemon sign-in token**: stored as `EVA_API_BEARER_TOKEN` in `<EVA_HOME>/secrets.env` with owner-only permissions (`mode 600` on Unix).
+- **Page-reading service key**: referenced only by environment variable name (`web.reader_key_env`), never stored in `settings.toml` or `eva.toml`.
+- **Vendor CLI sign-ins**: stay with each vendor's own command-line tool (such as Claude Code, Codex, Antigravity, and `gcloud`). Eva runs those tools directly and never reads, copies, proxies, or stores vendor subscription tokens.
+
+Eva never prints the sign-in token or vault secrets to your terminal or logs. Use `eva setup token --copy` to place the sign-in token on your clipboard.
+
+## What the sign-in token is
+
+When you run `eva setup`, Eva generates 32 random bytes from the operating system (64 hex characters) and saves them as `EVA_API_BEARER_TOKEN` in `<EVA_HOME>/secrets.env`.
+
+When `eva-d` starts with `EVA_API_BEARER_TOKEN` set (from the environment or `secrets.env`), every `/api/*` HTTP request must include `Authorization: Bearer <token>`, checked with constant-time byte comparison. These load without a token, so the browser can show the sign-in prompt:
+
+- `GET /api/health`;
+- the web shell: `/`, `/app`, `/app/` and the files under `/app/…`;
+- `/sw.js` and `/manifest.webmanifest`;
+- `POST /api/pair/claim`, where the iPhone app hands over a one-time code from `eva phone` and gets the token back. It answers only while a code is waiting (10 minutes, once), and limits wrong tries; see [Connect the iPhone app](phone.md#what-the-code-is-and-what-it-is-not).
+
+Everything else under `/api/` needs the token, including `/api/local/work-level`. The optional local Unix socket serves only `GET /api/health` and `POST /api/evidence/check`; there the socket file's owner-only permission is the check.
+
+## Network listening
+
+By default, `eva-d` listens only on this computer at `127.0.0.1:4310` (or the next free loopback port if `4310` is already in use during setup). It does not listen on other network interfaces unless you change the bind address in `<EVA_HOME>/eva.toml`.
+
+The optional local Unix socket at `<EVA_HOME>/run/eva.sock` is created with owner-only permissions (`mode 0600`).
+
+## What `eva doctor` checks
+
+Running `eva doctor` checks the local environment and prints a plain fix for any warning or failure:
+
+| Check ID | What it checks |
+|---|---|
+| `data-dir` | `<EVA_HOME>` is writable, owner-only (`mode 700` on Unix), `secrets.env` is owner-only (`mode 600` on Unix), not inside iCloud sync on macOS, and has free disk space. |
+| `vault` | Whether the operating system's credential vault is available (without opening or unlocking it). |
+| `gpu` | Detected graphics hardware and compute backend. |
+| `clis` | Installed agent CLIs (`OMP`, `Pi`, `Claude Code`, `Codex`, `Hermes`, `opencode`, `Antigravity`) and `git`. |
+| `ports` | Whether the default local model port (`10532`) and page-crawling port (`3002`) are free or already answering. |
+| `docker` | Whether Docker and Docker Compose v2 answer. |
+| `ssh` | Whether the OpenSSH client is installed and its version. |
+| `ssh_kex` | Whether OpenSSH supports hybrid post-quantum key exchange (`mlkem768x25519-sha256` or `sntrup761x25519-sha512`). |
+| `proxy` | Whether proxy environment variables are configured and could affect loopback traffic. |
+| `page-reading` | Whether the built-in page reader is active, a configured `web.reader_url` service is answering, or a local page-reading service is already answering on `http://127.0.0.1:3002` while `web.reader_url` is unset (and prints the `eva settings set` command to use it). |
+| `chat-engine` | Which chat engine (`harness` or `classic`) is active for `eva-d` and which file set it (or whether it is the default). |
+| `other-eva-copy` | Shown when another copy of `eva-d` is answering on the configured port with a different data folder. |
+| `work-level` | The safety level: ok at Safe and Balanced; a plain warning at Turbo (`Turbo: Eva never asks before changing or deleting anything on this computer.`) or when the level file is broken. |
+| `google-signin` | Shown when `model.provider` is `vertex`: checks that `gcloud` is installed and has valid Application Default Credentials. |
+
+For storage locations and what can leave your computer, see [Privacy and security](privacy-and-security.md).
+
+## Not yet
+
+- **Picking a project folder for a daemon agent in the web interface**: today a daemon agent uses `<EVA_HOME>/workspaces/<agent-id>` unless you set `[agents.<id>].workspace` in `<EVA_HOME>/eva.toml`; there is no folder picker in the web interface yet.

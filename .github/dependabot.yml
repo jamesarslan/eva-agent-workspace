@@ -1,0 +1,15 @@
+version: 2
+updates:
+  # Cargo versions are raised by hand before a release, so no version-update pull requests
+  # are opened (limit 0). Security updates are not affected by this limit: when a dependency
+  # has a known vulnerability, Dependabot still opens a pull request for it.
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 0
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5

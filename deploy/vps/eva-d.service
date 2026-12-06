@@ -1,0 +1,38 @@
+# Hardened systemd user service for Eva (eva-d).
+# Install:
+#   mkdir -p ~/.config/systemd/user
+#   cp deploy/vps/eva-d.service ~/.config/systemd/user/eva-d.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now eva-d.service
+# Keep running after logout:
+#   sudo loginctl enable-linger "$USER"
+
+[Unit]
+Description=Eva Daemon (eva-d)
+Documentation=https://example.com/eva/docs/hosting
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=EVA_HOME=%h/.eva-runtime
+ExecStart=%h/.local/bin/eva-d
+Restart=on-failure
+RestartSec=3
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.eva-runtime
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+UMask=0077
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,614 @@
+[
+  {
+    "name": "linux-x64-nvidia-with-git",
+    "input": {
+      "system": "linux",
+      "arch": "x86_64",
+      "gpu": "NVIDIA GeForce RTX 4090",
+      "vendors": [
+        "nvidia"
+      ],
+      "rows": [],
+      "vulkan": true,
+      "rosetta": false,
+      "has_git": true,
+      "requested_backend": null
+    },
+    "expected": {
+      "system": "linux",
+      "arch": "x86_64",
+      "supported": true,
+      "backend": "cuda",
+      "vendor": "nvidia",
+      "gpu": "NVIDIA GeForce RTX 4090",
+      "reason": "NVIDIA GPU detected, so the CUDA build is used.",
+      "tag": "b12633",
+      "assets": [
+        {
+          "name": "llama-b12633-bin-ubuntu-cuda-13.5-x64.tar.gz",
+          "size": 224449189,
+          "installed": false
+        },
+        {
+          "name": "cudart-llama-b12633-bin-ubuntu-cuda-13.5-x64.tar.gz",
+          "size": 444078909,
+          "installed": false
+        },
+        {
+          "name": "strata-inkling-0.1.65-linux-x86_64-cuda-cuda13.tar.gz",
+          "size": 432654826,
+          "installed": false
+        }
+      ],
+      "download_bytes": 1101182924,
+      "installed_backend": "",
+      "engine_ready": false,
+      "strata": true,
+      "notes": []
+    }
+  },
+  {
+    "name": "linux-x64-nvidia-no-git",
+    "input": {
+      "system": "linux",
+      "arch": "x86_64",
+      "gpu": "NVIDIA GeForce RTX 4090",
+      "vendors": [
+        "nvidia"
+      ],
+      "rows": [],
+      "vulkan": true,
+      "rosetta": false,
+      "has_git": false,
+      "requested_backend": null
+    },
+    "expected": {
+      "system": "linux",
+      "arch": "x86_64",
+      "supported": true,
+      "backend": "cuda",
+      "vendor": "nvidia",
+      "gpu": "NVIDIA GeForce RTX 4090",
+      "reason": "NVIDIA GPU detected, so the CUDA build is used.",
+      "tag": "b12633",
+      "assets": [
+        {
+          "name": "llama-b12633-bin-ubuntu-cuda-13.5-x64.tar.gz",
+          "size": 224449189,
+          "installed": false
+        },
+        {
+          "name": "cudart-llama-b12633-bin-ubuntu-cuda-13.5-x64.tar.gz",
+          "size": 444078909,
+          "installed": false
+        }
+      ],
+      "download_bytes": 668528098,
+      "installed_backend": "",
+      "engine_ready": false,
+      "strata": false,
+      "notes": [
+        "Strata was skipped because Git is not installed; install Git and run engine setup again to add Strata."
+      ]
+    }
+  },
+  {
+    "name": "linux-x64-amd-vulkan",
+    "input": {
+      "system": "linux",
+      "arch": "x86_64",
+      "gpu": "",
+      "vendors": [
+        "amd"
+      ],
+      "rows": [],
+      "vulkan": true,
+      "rosetta": false,
+      "has_git": true,
+      "requested_backend": null
+    },
+    "expected": {
+      "system": "linux",
+      "arch": "x86_64",
+      "supported": true,
+      "backend": "vulkan",
+      "vendor": "amd",
+      "gpu": "AMD graphics card",
+      "reason": "AMD GPU detected, so the Vulkan build is used.",
+      "tag": "b12633",
+      "assets": [
+        {
+          "name": "llama-b12633-bin-ubuntu-vulkan-x64.tar.gz",
+          "size": 36909894,
+          "installed": false
+        }
+      ],
+      "download_bytes": 36909894,
+      "installed_backend": "",
+      "engine_ready": false,
+      "strata": false,
+      "notes": []
+    }
+  },
+  {
+    "name": "linux-x64-intel-vulkan",
+    "input": {
+      "system": "linux",
+      "arch": "x86_64",
+      "gpu": "",
+      "vendors": [
+        "intel"
+      ],
+      "rows": [],
+      "vulkan": true,
+      "rosetta": false,
+      "has_git": false,
+      "requested_backend": null
+    },
+    "expected": {
+      "system": "linux",
+      "arch": "x86_64",
+      "supported": true,
+      "backend": "vulkan",
+      "vendor": "intel",
+      "gpu": "Intel graphics",
+      "reason": "Intel GPU detected, so the Vulkan build is used.",
+      "tag": "b12633",
+      "assets": [
+        {
+          "name": "llama-b12633-bin-ubuntu-vulkan-x64.tar.gz",
+          "size": 36909894,
+          "installed": false
+        }
+      ],
+      "download_bytes": 36909894,
+      "installed_backend": "",
+      "engine_ready": false,
+      "strata": false,
+      "notes": []
+    }
+  },
+  {
+    "name": "linux-x64-nvidia-driver-dead-vulkan",
+    "input": {
+      "system": "linux",
+      "arch": "x86_64",
+      "gpu": "",
+      "vendors": [
+        "nvidia"
+      ],
+      "rows": [],
+      "vulkan": true,
+      "rosetta": false,
+      "has_git": true,
+      "requested_backend": null
+    },
+    "expected": {
+      "system": "linux",
+      "arch": "x86_64",
+      "supported": true,
+      "backend": "vulkan",
+      "vendor": "nvidia",
+      "gpu": "NVIDIA graphics card",
+      "reason": "An NVIDIA GPU is present but its driver did not respond, so the Vulkan build is used; install the NVIDIA driver and run engine setup again to switch to CUDA.",
+      "tag": "b12633",
+      "assets": [
+        {
+          "name": "llama-b12633-bin-ubuntu-vulkan-x64.tar.gz",
+          "size": 36909894,
+          "installed": false
+        }
+      ],
+      "download_bytes": 36909894,
+      "installed_backend": "",
+      "engine_ready": false,
+      "strata": false,
+      "notes": []
+    }
+  },
+  {
+    "name": "linux-x64-amd-no-vulkan",
+    "input": {
+      "system": "linux",
+      "arch": "x86_64",
+      "gpu": "",
+      "vendors": [
+        "amd"
+      ],
+      "rows": [],
+      "vulkan": false,
+      "rosetta": false,
+      "has_git": false,
+      "requested_backend": null
+    },
+    "expected": {
+      "system": "linux",
+      "arch": "x86_64",
+      "supported": true,
+      "backend": "cpu",
+      "vendor": "amd",
+      "gpu": "AMD graphics card",
+      "reason": "A GPU was found but no Vulkan loader, so the CPU build is used; install the GPU driver (on Linux also the Vulkan loader package) and run engine setup again to use the GPU.",
+      "tag": "b12633",
+      "assets": [
+        {
+          "name": "llama-b12633-bin-ubuntu-x64.tar.gz",
+          "size": 23225608,
+          "installed": false
+        }
+      ],
+      "download_bytes": 23225608,
+      "installed_backend": "",
+      "engine_ready": false,
+      "strata": false,
+      "notes": []
+    }
+  },
+  {
+    "name": "linux-x64-cpu-only",
+    "input": {
+      "system": "linux",
+      "arch": "x86_64",
+      "gpu": "",
+      "vendors": [],
+      "rows": [],
+      "vulkan": false,
+      "rosetta": false,
+      "has_git": false,
+      "requested_backend": null
+    },
+    "expected": {
+      "system": "linux",
+      "arch": "x86_64",
+      "supported": true,
+      "backend": "cpu",
+      "vendor": "",
+      "gpu": "",
+      "reason": "No supported GPU was detected, so the CPU build is used.",
+      "tag": "b12633",
+      "assets": [
+        {
+          "name": "llama-b12633-bin-ubuntu-x64.tar.gz",
+          "size": 23225608,
+          "installed": false
+        }
+      ],
+      "download_bytes": 23225608,
+      "installed_backend": "",
+      "engine_ready": false,
+      "strata": false,
+      "notes": []
+    }
+  },
+  {
+    "name": "linux-aarch64-unsupported",
+    "input": {
+      "system": "linux",
+      "arch": "aarch64",
+      "gpu": "",
+      "vendors": [],
+      "rows": [],
+      "vulkan": false,
+      "rosetta": false,
+      "has_git": true,
+      "requested_backend": null
+    },
+    "expected": {
+      "system": "linux",
+      "arch": "aarch64",
+      "supported": false,
+      "backend": "",
+      "vendor": "",
+      "gpu": "",
+      "reason": "Managed engines cover Windows x64, Linux x86_64 and Apple Silicon; attach a running endpoint in Connections on this computer instead.",
+      "tag": "b12633",
+      "assets": [],
+      "download_bytes": 0,
+      "installed_backend": "",
+      "engine_ready": false,
+      "strata": false,
+      "notes": []
+    }
+  },
+  {
+    "name": "windows-x64-nvidia-with-git",
+    "input": {
+      "system": "windows",
+      "arch": "AMD64",
+      "gpu": "NVIDIA GeForce RTX 5090",
+      "vendors": [],
+      "rows": [
+        [
+          "PCI\\VEN_10DE&DEV_2684",
+          "NVIDIA GeForce RTX 5090"
+        ]
+      ],
+      "vulkan": true,
+      "rosetta": false,
+      "has_git": true,
+      "requested_backend": null
+    },
+    "expected": {
+      "system": "windows",
+      "arch": "x86_64",
+      "supported": true,
+      "backend": "cuda",
+      "vendor": "nvidia",
+      "gpu": "NVIDIA GeForce RTX 5090",
+      "reason": "NVIDIA GPU detected, so the CUDA build is used.",
+      "tag": "b12633",
+      "assets": [
+        {
+          "name": "llama-b12633-bin-win-cuda-13.5-x64.zip",
+          "size": 225649717,
+          "installed": false
+        },
+        {
+          "name": "cudart-llama-bin-win-cuda-13.5-x64.zip",
+          "size": 426314199,
+          "installed": false
+        },
+        {
+          "name": "strata-inkling-0.1.65-windows-x86_64-cuda-cuda13.tar.gz",
+          "size": 411426893,
+          "installed": false
+        }
+      ],
+      "download_bytes": 1063390809,
+      "installed_backend": "",
+      "engine_ready": false,
+      "strata": true,
+      "notes": []
+    }
+  },
+  {
+    "name": "windows-x64-amd-vulkan",
+    "input": {
+      "system": "windows",
+      "arch": "AMD64",
+      "gpu": "",
+      "vendors": [],
+      "rows": [
+        [
+          "PCI\\VEN_8086&DEV_A780",
+          "Intel UHD Graphics 770"
+        ],
+        [
+          "PCI\\VEN_1002&DEV_744C",
+          "AMD Radeon RX 7900 XTX"
+        ]
+      ],
+      "vulkan": true,
+      "rosetta": false,
+      "has_git": true,
+      "requested_backend": null
+    },
+    "expected": {
+      "system": "windows",
+      "arch": "x86_64",
+      "supported": true,
+      "backend": "vulkan",
+      "vendor": "amd",
+      "gpu": "AMD Radeon RX 7900 XTX",
+      "reason": "AMD GPU detected, so the Vulkan build is used.",
+      "tag": "b12633",
+      "assets": [
+        {
+          "name": "llama-b12633-bin-win-vulkan-x64.zip",
+          "size": 38877434,
+          "installed": false
+        }
+      ],
+      "download_bytes": 38877434,
+      "installed_backend": "",
+      "engine_ready": false,
+      "strata": false,
+      "notes": []
+    }
+  },
+  {
+    "name": "windows-x64-cpu-only",
+    "input": {
+      "system": "windows",
+      "arch": "AMD64",
+      "gpu": "",
+      "vendors": [],
+      "rows": [
+        [
+          "ROOT\\BasicDisplay",
+          "Microsoft Basic Display Adapter"
+        ]
+      ],
+      "vulkan": false,
+      "rosetta": false,
+      "has_git": false,
+      "requested_backend": null
+    },
+    "expected": {
+      "system": "windows",
+      "arch": "x86_64",
+      "supported": true,
+      "backend": "cpu",
+      "vendor": "",
+      "gpu": "",
+      "reason": "No supported GPU was detected, so the CPU build is used.",
+      "tag": "b12633",
+      "assets": [
+        {
+          "name": "llama-b12633-bin-win-cpu-x64.zip",
+          "size": 25038006,
+          "installed": false
+        }
+      ],
+      "download_bytes": 25038006,
+      "installed_backend": "",
+      "engine_ready": false,
+      "strata": false,
+      "notes": []
+    }
+  },
+  {
+    "name": "windows-arm64-unsupported",
+    "input": {
+      "system": "windows",
+      "arch": "ARM64",
+      "gpu": "",
+      "vendors": [],
+      "rows": [],
+      "vulkan": false,
+      "rosetta": false,
+      "has_git": false,
+      "requested_backend": null
+    },
+    "expected": {
+      "system": "windows",
+      "arch": "arm64",
+      "supported": false,
+      "backend": "",
+      "vendor": "",
+      "gpu": "",
+      "reason": "Managed engines cover Windows x64, Linux x86_64 and Apple Silicon; attach a running endpoint in Connections on this computer instead.",
+      "tag": "b12633",
+      "assets": [],
+      "download_bytes": 0,
+      "installed_backend": "",
+      "engine_ready": false,
+      "strata": false,
+      "notes": []
+    }
+  },
+  {
+    "name": "macos-arm64-apple-silicon",
+    "input": {
+      "system": "macos",
+      "arch": "arm64",
+      "gpu": "",
+      "vendors": [],
+      "rows": [],
+      "vulkan": false,
+      "rosetta": false,
+      "has_git": true,
+      "requested_backend": null
+    },
+    "expected": {
+      "system": "macos",
+      "arch": "arm64",
+      "supported": true,
+      "backend": "metal",
+      "vendor": "apple",
+      "gpu": "Apple Silicon",
+      "reason": "Apple Silicon detected, so the Metal build is used.",
+      "tag": "b12633",
+      "assets": [
+        {
+          "name": "llama-b12633-bin-macos-arm64.tar.gz",
+          "size": 16600069,
+          "installed": false
+        }
+      ],
+      "download_bytes": 16600069,
+      "installed_backend": "",
+      "engine_ready": false,
+      "strata": false,
+      "notes": []
+    }
+  },
+  {
+    "name": "macos-x86_64-rosetta-unsupported",
+    "input": {
+      "system": "macos",
+      "arch": "x86_64",
+      "gpu": "",
+      "vendors": [],
+      "rows": [],
+      "vulkan": false,
+      "rosetta": true,
+      "has_git": true,
+      "requested_backend": null
+    },
+    "expected": {
+      "system": "macos",
+      "arch": "x86_64",
+      "supported": false,
+      "backend": "",
+      "vendor": "",
+      "gpu": "",
+      "reason": "This Python runs under Rosetta; open Agent Workbench with \"Launch Workbench.command\" in a native Terminal so the Metal engine can be installed.",
+      "tag": "b12633",
+      "assets": [],
+      "download_bytes": 0,
+      "installed_backend": "",
+      "engine_ready": false,
+      "strata": false,
+      "notes": []
+    }
+  },
+  {
+    "name": "macos-x86_64-intel-unsupported",
+    "input": {
+      "system": "macos",
+      "arch": "x86_64",
+      "gpu": "",
+      "vendors": [],
+      "rows": [],
+      "vulkan": false,
+      "rosetta": false,
+      "has_git": true,
+      "requested_backend": null
+    },
+    "expected": {
+      "system": "macos",
+      "arch": "x86_64",
+      "supported": false,
+      "backend": "",
+      "vendor": "",
+      "gpu": "",
+      "reason": "Managed engines need an Apple Silicon Mac; attach a running endpoint in Connections on this Mac instead.",
+      "tag": "b12633",
+      "assets": [],
+      "download_bytes": 0,
+      "installed_backend": "",
+      "engine_ready": false,
+      "strata": false,
+      "notes": []
+    }
+  },
+  {
+    "name": "linux-x64-amd-override-cpu",
+    "input": {
+      "system": "linux",
+      "arch": "x86_64",
+      "gpu": "",
+      "vendors": [
+        "amd"
+      ],
+      "rows": [],
+      "vulkan": true,
+      "rosetta": false,
+      "has_git": true,
+      "requested_backend": "cpu"
+    },
+    "expected": {
+      "system": "linux",
+      "arch": "x86_64",
+      "supported": true,
+      "backend": "cpu",
+      "vendor": "amd",
+      "gpu": "AMD graphics card",
+      "reason": "The CPU build is used because you chose it.",
+      "tag": "b12633",
+      "assets": [
+        {
+          "name": "llama-b12633-bin-ubuntu-x64.tar.gz",
+          "size": 23225608,
+          "installed": false
+        }
+      ],
+      "download_bytes": 23225608,
+      "installed_backend": "",
+      "engine_ready": false,
+      "strata": false,
+      "notes": []
+    }
+  }
+]

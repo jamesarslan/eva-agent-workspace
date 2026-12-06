@@ -1,0 +1,18 @@
+id = "explain-new"
+title = "Explain something from scratch"
+description = "Explain a topic in plain words as if I were completely new to it."
+kind = "chat"
+level = "chat"
+
+words = """
+Please explain {topic} as if I am completely new to it. Use plain words, one everyday example, and keep it to {length}. At the end, suggest two good follow-up questions I could ask next.
+"""
+
+[[blanks]]
+name = "topic"
+question = "What would you like explained?"
+
+[[blanks]]
+name = "length"
+question = "How long should the explanation be?"
+default = "a few short paragraphs"

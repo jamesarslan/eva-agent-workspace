@@ -1,0 +1,22 @@
+# Render Blueprint for Eva (Docker web service + persistent disk at /data).
+# Connect your repository in Render and point Blueprints at deploy/render/render.yaml.
+
+services:
+  - type: web
+    name: eva
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: starter
+    healthCheckPath: /api/health
+    envVars:
+      - key: EVA_HOME
+        value: /data
+      - key: PORT
+        value: "4310"
+      - key: EVA_API_BEARER_TOKEN
+        generateValue: true
+    disk:
+      name: eva-data
+      mountPath: /data
+      sizeGB: 5

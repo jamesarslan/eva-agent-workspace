@@ -1,0 +1,132 @@
+# First steps
+
+This page walks from an unpacked Eva release bundle to your first answer.
+
+## 1. Install the programs
+
+Open a terminal inside the unpacked bundle folder and run the install script:
+
+```sh
+# Linux / macOS
+./install.sh --dry-run
+./install.sh
+```
+
+On Windows (PowerShell):
+
+```powershell
+.\install.ps1 -DryRun
+.\install.ps1
+```
+
+The script checks `SHA256SUMS` and copies `eva`, `eva-d`, `wb`, and `eva-evals` into your personal bin folder without root or downloads.
+
+## 2. Run setup
+
+Preview what setup will create, then apply it:
+
+```sh
+eva setup --dry-run
+eva setup
+```
+
+`eva setup` creates your private data folder, writes a loopback-only `eva.toml`, generates a sign-in token, and registers a per-user start-up unit.
+
+## 3. Start the daemon
+
+Check whether the background service is running, and start it if needed:
+
+```sh
+eva service status
+eva service start
+```
+
+If you passed `--no-autostart` during setup, start `eva-d` in a terminal instead:
+
+```sh
+eva-d
+```
+
+## 4. Open the web interface
+
+Open Eva in your browser:
+
+```sh
+eva open
+```
+
+To print the local address without opening a browser, run `eva open --print`.
+
+## 5. Sign in
+
+Copy your sign-in token to the clipboard without printing it to the terminal, then paste it into the sign-in screen:
+
+```sh
+eva setup token --copy
+```
+
+To see where the token file is stored, run `eva setup token`.
+
+## 6. Pick who answers
+
+On a fresh install, Eva opens the **First steps** guide. It shows what this computer has and what is still needed before Eva can answer.
+
+![First steps guide on desktop](images/first-steps.png)
+
+![First steps guide at phone width](images/first-steps-phone.png)
+
+Choose one way for Eva to answer:
+
+- **Use a pack**: list packs with `eva packs`, preview one with `eva packs plan <id>`, and install it with `eva packs setup <id>`.
+- **Use a local model**: start a local model server with `eva serve`.
+- **Use a model service**: list lanes with `eva lanes` and add one with `eva lanes add <name> --url <address> --model <model>` (or `--service openrouter`).
+
+## 7. Say hello
+
+Once a model lane is answering, open **Chat** in the web interface and send a short message.
+
+You can also chat from a terminal:
+
+```sh
+eva chat
+```
+
+Or run a single prompt:
+
+```sh
+eva run "Say hello and tell me what you can help with."
+```
+
+## Installing beside another Eva
+
+You can test a second copy of Eva on a computer where one already runs without disturbing the first install. Give the second copy four things of its own:
+
+1. **Its own bin folder**: pass `--bin-dir ~/eva-test/bin` to `./install.sh` (or `-BinDir` to `.\install.ps1`).
+2. **Its own `EVA_HOME`**: point `EVA_HOME` at a separate data folder such as `~/eva-test/home`.
+3. **Another port**: when port `4310` is already in use, `eva setup` picks the next free loopback port (for example, `4311`) and writes it to `~/eva-test/home/eva.toml`.
+4. **`--no-autostart`**: skip registering a second login start-up unit so the existing one stays in charge.
+
+Set up and start the second copy:
+
+```sh
+./install.sh --bin-dir ~/eva-test/bin
+EVA_HOME=~/eva-test/home ~/eva-test/bin/eva setup --no-autostart
+EVA_HOME=~/eva-test/home ~/eva-test/bin/eva-d
+```
+
+In another terminal, copy its token and open it (listening on port `4311` when `4310` is taken):
+
+```sh
+EVA_HOME=~/eva-test/home ~/eva-test/bin/eva setup token --copy
+EVA_HOME=~/eva-test/home ~/eva-test/bin/eva open
+```
+
+When you are finished with the test copy, uninstall it with the **same `EVA_HOME` set**:
+
+```sh
+EVA_HOME=~/eva-test/home ~/eva-test/bin/eva setup remove --dry-run --delete-data
+EVA_HOME=~/eva-test/home ~/eva-test/bin/eva setup remove --delete-data
+./install.sh --bin-dir ~/eva-test/bin --uninstall
+```
+
+If you forget to set `EVA_HOME` when running `eva setup remove`, Eva defaults to `~/.eva-runtime` — your main install. Without `--delete-data`, it removes your main install's start-up unit; with `--delete-data`, it offers to delete your main install's configuration, database, and sign-in token.

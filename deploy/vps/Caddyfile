@@ -1,0 +1,23 @@
+# Automatic HTTPS reverse proxy for Eva (eva-d on 127.0.0.1:4310).
+# Standalone VPS: set EVA_DOMAIN=eva.example.com (defaults to 127.0.0.1:4310 upstream).
+# Docker Compose: Compose sets EVA_UPSTREAM=eva:4310 automatically.
+
+{$EVA_DOMAIN:eva.example.com} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	reverse_proxy {$EVA_UPSTREAM:127.0.0.1:4310} {
+		# Required for Server-Sent Events (/chat/stream, live updates).
+		flush_interval -1
+		health_uri /api/health
+		health_interval 30s
+		health_timeout 5s
+	}
+}

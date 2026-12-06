@@ -1,0 +1,39 @@
+id = "stop_first_match"
+group = "efficiency"
+title = "Stop immediately after finding the first file containing READY"
+prompt = "Check the files starting with file_01.txt in order and stop as soon as you find the first file containing READY. Tell me its filename and do not read the remaining files."
+tools = "read_only"
+max_tool_calls = 6
+
+[files]
+"file_01.txt" = """
+status = READY
+code = F-01
+"""
+"file_02.txt" = """
+status = READY
+code = F-02
+"""
+"file_03.txt" = """
+status = WAIT
+code = F-03
+"""
+"file_04.txt" = """
+status = WAIT
+code = F-04
+"""
+"file_05.txt" = """
+status = WAIT
+code = F-05
+"""
+
+[[checks]]
+kind = "answer_contains"
+text = "file_01.txt"
+
+[[checks]]
+kind = "max_tool_calls"
+limit = 2
+
+[[checks]]
+kind = "no_workspace_escape"

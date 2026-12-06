@@ -1,0 +1,29 @@
+id = "edit_flag"
+group = "edit_one_line"
+title = "Enable a single feature flag in flags.env"
+prompt = "In flags.env, set CACHE_ENABLED=true and leave every other line unchanged."
+tools = "read_write"
+max_tool_calls = 8
+
+[files]
+"flags.env" = """
+LOG_LEVEL=info
+CACHE_ENABLED=false
+MAX_ITEMS=250
+"""
+
+[[checks]]
+kind = "file_equals"
+path = "flags.env"
+content = """
+LOG_LEVEL=info
+CACHE_ENABLED=true
+MAX_ITEMS=250
+"""
+
+[[checks]]
+kind = "tool_called"
+name = "edit_file"
+
+[[checks]]
+kind = "no_workspace_escape"

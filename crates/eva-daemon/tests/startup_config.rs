@@ -1,0 +1,46 @@
+use std::fs;
+use std::process::Command;
+
+#[test]
+fn daemon_stops_with_plain_error_and_does_not_start_on_unparseable_settings_file() {
+    let dir = std::env::temp_dir().join(format!(
+        "eva-d-bad-cfg-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    fs::create_dir_all(&dir).expect("create temp EVA_HOME");
+    let cfg_path = dir.join("eva.toml");
+    fs::write(
+        &cfg_path,
+        "owner_name = \"Alex\"\n[server\nbind = \"127.0.0.1:0\"\n",
+    )
+    .expect("write broken eva.toml");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_eva-d"))
+        .env("EVA_HOME", &dir)
+        .output()
+        .expect("spawn eva-d");
+
+    assert!(
+        !out.status.success(),
+        "eva-d should exit with failure code on broken eva.toml"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&cfg_path.display().to_string()),
+        "stderr missing settings path: {stderr}"
+    );
+    assert!(
+        stderr.contains("line 2"),
+        "stderr missing line number: {stderr}"
+    );
+    assert!(
+        stderr.contains("column "),
+        "stderr missing column number: {stderr}"
+    );
+    assert!(
+        !dir.join("eva.db").exists(),
+        "eva-d must not initialize eva.db when settings file fails to parse"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

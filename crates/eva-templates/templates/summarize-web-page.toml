@@ -1,0 +1,24 @@
+id = "summarize-web-page"
+title = "Summarize a web page"
+description = "Read a web page and return a short summary focused on what you care about."
+kind = "work"
+level = "work"
+action = "run"
+
+
+words = """
+Read the web page at {url} and summarize it with a focus on {focus}. Give a short overview, the main facts or claims, and any dates, numbers, or links worth keeping.
+"""
+
+[needs]
+packs = ["research-reading"]
+tool_model = true
+
+[[blanks]]
+name = "url"
+question = "What is the web page address (URL)?"
+
+[[blanks]]
+name = "focus"
+question = "What should the summary focus on?"
+default = "the key takeaways"

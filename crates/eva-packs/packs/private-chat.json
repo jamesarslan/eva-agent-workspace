@@ -1,0 +1,16 @@
+{
+  "id": "private-chat",
+  "name": "Private chat on this computer",
+  "summary": "Run a fast assistant directly on this computer so everyday questions stay offline and private. Eva sets up a local model runner, a compact model that fits your memory, and general writing helpers.",
+  "needs": [
+    "About 5 GB of disk",
+    "At least 8 GB of memory",
+    "Works offline once set up"
+  ],
+  "model_kind": "small_and_quick",
+  "kits": [
+    "general"
+  ],
+  "suggested_plugins": [],
+  "optional_services": []
+}

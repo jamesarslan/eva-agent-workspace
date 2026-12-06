@@ -1,0 +1,17 @@
+[package]
+name = "eva-templates"
+version = "0.11.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme.workspace = true
+description = "Template gallery: friendly chat starters, useful work recipes, and code factory jobs."
+publish = false
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8"
+
+[lints]
+workspace = true

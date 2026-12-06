@@ -1,0 +1,2289 @@
+//! HTTP routes exposing `eva-factory` and `eva-lookaround` under `/api/local/*`.
+//!
+//! All routes are mounted behind the daemon's bearer-auth layer (`require_api_bearer`) and
+//! enforce Cloudflare Zero Trust Access when configured. Blocking filesystem and process work
+//! runs on Tokio's blocking pool.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Json, Response};
+use axum::routing::{get, post, put};
+use axum::Router;
+use chrono::Utc;
+use eva_factory::engine::run_baseline_checks;
+use eva_factory::{
+    build_graph_at_level, build_wb_run_plan, default_protected_paths, import_factory_from_folder,
+    parse_wb_capabilities, validate_factory_name, DeliverConfig, DeliverMode, ExtraStages,
+    FactoryError, FactoryHost, FactoryLevel, FactoryRecipe, FactoryState, FactoryStore,
+    LimitsConfig, RealFactoryHost, WbCapabilities, WorkLevel, WorkLevelRefusal, AUTONOMOUS_MARK,
+    RECIPE_VERSION,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::config::{default_data_dir, EvaConfig};
+use crate::remote_machines::{
+    parse_machine_selection, MachineSelection, RemoteMachineClient, RemoteWarning,
+    SshRemoteMachineClient,
+};
+/// Default lifetime of a one-time creation confirmation id (5 minutes).
+pub const DEFAULT_CONFIRM_TTL_SECS: u64 = 300;
+
+/// How long a probed `wb run --help` answer is reused for graphs (one minute).
+const WB_HELP_CACHE_SECS: u64 = 60;
+
+/// A remembered `wb run --help` probe: when, for which wb, and what it said.
+type WbHelpCache = Arc<Mutex<Option<(Instant, PathBuf, Option<WbCapabilities>)>>>;
+
+#[derive(Debug, Clone)]
+struct PendingFactory {
+    recipe: FactoryRecipe,
+    keep_in_folder: bool,
+    created_at: Instant,
+}
+
+/// Shared state for factory and lookaround routes, with injectable seams for unit tests.
+#[derive(Clone)]
+pub struct FactoriesState {
+    cfg: Arc<EvaConfig>,
+    eva_home: Option<PathBuf>,
+    host: Arc<dyn FactoryHost + Send + Sync>,
+    remote: Arc<dyn RemoteMachineClient>,
+    clock: Arc<dyn Fn() -> Instant + Send + Sync>,
+    pending_ttl: Duration,
+    pending: Arc<Mutex<HashMap<String, PendingFactory>>>,
+    wb_help_cache: WbHelpCache,
+}
+
+impl FactoriesState {
+    pub fn new(cfg: Arc<EvaConfig>) -> Self {
+        Self {
+            cfg,
+            eva_home: None,
+            host: Arc::new(RealFactoryHost),
+            remote: Arc::new(SshRemoteMachineClient),
+            clock: Arc::new(Instant::now),
+            pending_ttl: Duration::from_secs(DEFAULT_CONFIRM_TTL_SECS),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            wb_help_cache: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_test_seams(
+        cfg: Arc<EvaConfig>,
+        eva_home: PathBuf,
+        host: Arc<dyn FactoryHost + Send + Sync>,
+        clock: Arc<dyn Fn() -> Instant + Send + Sync>,
+        pending_ttl: Duration,
+    ) -> Self {
+        Self {
+            cfg,
+            eva_home: Some(eva_home),
+            host,
+            remote: Arc::new(SshRemoteMachineClient),
+            clock,
+            pending_ttl,
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            wb_help_cache: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_remote_client(mut self, remote: Arc<dyn RemoteMachineClient>) -> Self {
+        self.remote = remote;
+        self
+    }
+    fn resolve_eva_home(&self) -> PathBuf {
+        self.eva_home.clone().unwrap_or_else(default_data_dir)
+    }
+
+    fn wb_bin(&self) -> PathBuf {
+        PathBuf::from(&self.cfg.workbench.wb_bin)
+    }
+}
+
+/// The computer's safety level, read fresh from `<EVA_HOME>/work-level.json` (Safe when missing
+/// or unreadable).
+fn work_level(eva_home: &Path) -> WorkLevel {
+    eva_worklevel::current_level(eva_home)
+}
+
+/// 409 `above_work_level` with the contract body.
+fn refusal_response(r: WorkLevelRefusal) -> Response {
+    (StatusCode::CONFLICT, Json(r.to_json())).into_response()
+}
+
+/// What the installed wb can do, probed like the CLI does and remembered for a minute so
+/// opening graphs does not start wb every time. `None` when wb cannot be asked.
+fn cached_wb_capabilities(
+    host: &dyn FactoryHost,
+    wb_bin: &Path,
+    cache: &WbHelpCache,
+    now: Instant,
+) -> Option<WbCapabilities> {
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, bin, caps)) = guard.as_ref() {
+            if bin == wb_bin && now.saturating_duration_since(*at) < Duration::from_secs(WB_HELP_CACHE_SECS) {
+                return caps.clone();
+            }
+        }
+    }
+    let caps = host
+        .probe_wb_run_help(wb_bin)
+        .ok()
+        .map(|help| parse_wb_capabilities(&help));
+    *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, wb_bin.to_path_buf(), caps.clone()));
+    caps
+}
+
+/// Mount `/api/local/look` and `/api/local/factories*` using the real host.
+pub fn routes<S: Clone + Send + Sync + 'static>(cfg: Arc<EvaConfig>) -> Router<S> {
+    routes_with_state(FactoriesState::new(cfg))
+}
+
+/// Mount `/api/local/look` and `/api/local/factories*` with explicit [`FactoriesState`].
+pub fn routes_with_state<S: Clone + Send + Sync + 'static>(state: FactoriesState) -> Router<S> {
+    Router::new()
+        .route("/api/local/look", get(api_look))
+        .route("/api/local/factories", get(api_list_factories))
+        .route("/api/local/factories/prepare", post(api_prepare_factory))
+        .route("/api/local/factories/confirm", post(api_confirm_factory))
+        .route("/api/local/factories/import", post(api_import_factory))
+        .route(
+            "/api/local/factories/{name}",
+            get(api_get_factory).delete(api_delete_factory),
+        )
+        .route("/api/local/factories/{name}/graph", get(api_factory_graph))
+        .route(
+            "/api/local/factories/{name}/level",
+            put(api_set_level).post(api_set_level),
+        )
+        .route("/api/local/factories/{name}/run", post(api_run_factory))
+        .with_state(state)
+}
+
+// ------------------------------------------------------------------------------------------------
+// Error & auth helpers
+// ------------------------------------------------------------------------------------------------
+
+fn err(status: StatusCode, code: &str, msg: impl Into<String>) -> Response {
+    (
+        status,
+        Json(json!({ "error": msg.into(), "code": code })),
+    )
+        .into_response()
+}
+
+pub(crate) fn owner(cfg: &EvaConfig, headers: &HeaderMap) -> Result<String, Response> {
+    let allowed = &cfg.server.cf_access_allowed_emails;
+    if allowed.is_empty() {
+        return Ok("local-owner".into());
+    }
+    let email = headers
+        .get("cf-access-authenticated-user-email")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
+    if !email.is_empty() && allowed.iter().any(|a| a.eq_ignore_ascii_case(email)) {
+        Ok(email.to_string())
+    } else {
+        Err(err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Cloudflare Zero Trust Access header missing or email not allowlisted",
+        ))
+    }
+}
+
+fn factory_err_response(e: FactoryError) -> Response {
+    let msg = e.0;
+    if msg.contains("was not found.") {
+        err(StatusCode::NOT_FOUND, "not_found", msg)
+    } else {
+        err(StatusCode::BAD_REQUEST, "invalid_request", msg)
+    }
+}
+
+fn check_autonomous_confirm(name: &str, confirm: Option<&str>) -> Result<(), Response> {
+    match confirm {
+        Some(given) if given == name => Ok(()),
+        Some(given) => Err(err(
+            StatusCode::BAD_REQUEST,
+            "autonomous_confirm_failed",
+            format!(
+                "Autonomous confirmation failed: expected factory name '{name}', got '{given}'."
+            ),
+        )),
+        None => Err(err(
+            StatusCode::BAD_REQUEST,
+            "autonomous_confirm_required",
+            format!(
+                "Autonomous mode was not confirmed; type '{name}' or pass --confirm {name}."
+            ),
+        )),
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Wire types
+// ------------------------------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+struct LookQuery {
+    folder: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ListFactoriesQuery {
+    machine: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportFactoryRequest {
+    folder: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct FactoryListItem {
+    name: String,
+    folder: String,
+    level: FactoryLevel,
+    /// The level the factory really runs at on this computer (never above the safety level).
+    #[serde(default)]
+    effective_level: FactoryLevel,
+    /// Plain note when `effective_level` is lower than the saved `level`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    level_note: Option<String>,
+    autonomous: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    autonomous_mark: Option<String>,
+    worker: String,
+    checks: Vec<String>,
+    checks_proven: bool,
+    deliver: DeliverConfig,
+    limits: LimitsConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    machine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
+}
+#[derive(Debug, Serialize, Deserialize)]
+struct FactoryDetailResponse {
+    recipe: FactoryRecipe,
+    state: FactoryState,
+    autonomous: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    autonomous_mark: Option<String>,
+    /// The level the factory really runs at on this computer (never above the safety level).
+    #[serde(default)]
+    effective_level: FactoryLevel,
+    /// Plain note when `effective_level` is lower than the saved level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    level_note: Option<String>,
+}
+
+impl FactoryDetailResponse {
+    fn new(recipe: FactoryRecipe, state: FactoryState, work: WorkLevel) -> Self {
+        let autonomous = recipe.level == FactoryLevel::Autonomous;
+        Self {
+            effective_level: recipe.level.capped(work),
+            level_note: recipe.level.capped_note(work),
+            recipe,
+            state,
+            autonomous,
+            autonomous_mark: autonomous.then(|| AUTONOMOUS_MARK.to_string()),
+        }
+    }
+}
+
+fn default_worker() -> String {
+    "auto".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+struct PrepareFactoryRequest {
+    folder: String,
+    name: String,
+    checks: Vec<String>,
+    #[serde(default = "default_worker")]
+    worker: String,
+    #[serde(default)]
+    level: Option<String>,
+    #[serde(default)]
+    rules_file: Option<String>,
+    #[serde(default)]
+    repair_passes: Option<u32>,
+    #[serde(default)]
+    deliver: Option<DeliverConfig>,
+    #[serde(default)]
+    limits: Option<LimitsConfig>,
+    #[serde(default)]
+    plugins: Vec<String>,
+    #[serde(default)]
+    kits: Vec<String>,
+    #[serde(default)]
+    stages: Option<ExtraStages>,
+    #[serde(default)]
+    protected_paths: Option<Vec<String>>,
+    #[serde(default)]
+    notes: Option<String>,
+    #[serde(default)]
+    keep_in_folder: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct PrepareFactoryResponse {
+    confirm_id: String,
+    expires_in_secs: u64,
+    folder: String,
+    recipe: FactoryRecipe,
+    checks_to_run: Vec<String>,
+    keep_in_folder: bool,
+    trust_required: bool,
+    autonomous: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    autonomous_mark: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ConfirmFactoryRequest {
+    confirm_id: String,
+    #[serde(default)]
+    trust: bool,
+    #[serde(default)]
+    confirm: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SetLevelRequest {
+    level: String,
+    #[serde(default)]
+    confirm: Option<String>,
+    #[serde(default)]
+    minutes_per_run: Option<u32>,
+    #[serde(default)]
+    runs_at_once: Option<u32>,
+    #[serde(default)]
+    runs_per_day: Option<u32>,
+    #[serde(default)]
+    repair_passes: Option<u32>,
+    #[serde(default)]
+    merge_into: Option<String>,
+    #[serde(default)]
+    merge_to_main: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+struct SetLevelResponse {
+    name: String,
+    level: FactoryLevel,
+    autonomous: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    autonomous_mark: Option<String>,
+    limits: LimitsConfig,
+    deliver: DeliverConfig,
+    repair_passes: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct RunFactoryRequest {
+    task: String,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct RunFactoryResponse {
+    name: String,
+    level: FactoryLevel,
+    /// The level this run really uses (never above the computer's safety level).
+    effective_level: FactoryLevel,
+    autonomous: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    autonomous_mark: Option<String>,
+    dry_run: bool,
+    program: String,
+    args: Vec<String>,
+    command_line: String,
+    notices: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stdout: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stderr: Option<String>,
+}
+
+// ------------------------------------------------------------------------------------------------
+// Handlers
+// ------------------------------------------------------------------------------------------------
+
+async fn api_look(
+    State(st): State<FactoriesState>,
+    headers: HeaderMap,
+    Query(q): Query<LookQuery>,
+) -> Response {
+    if let Err(e) = owner(&st.cfg, &headers) {
+        return e;
+    }
+    let folder = match eva_local::validate_existing_folder(q.folder.as_deref().unwrap_or("")) {
+        Ok(p) => p,
+        Err(e) => return err(StatusCode::BAD_REQUEST, "invalid_folder", e.to_string()),
+    };
+    match tokio::task::spawn_blocking(move || eva_lookaround::look(&folder)).await {
+        Ok(Ok(report)) => Json(report).into_response(),
+        Ok(Err(e)) => err(StatusCode::BAD_REQUEST, "look_failed", e.to_string()),
+        Err(_) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Looking at folder failed.",
+        ),
+    }
+}
+
+async fn api_list_factories(
+    State(st): State<FactoriesState>,
+    headers: HeaderMap,
+    Query(q): Query<ListFactoriesQuery>,
+) -> Response {
+    if let Err(e) = owner(&st.cfg, &headers) {
+        return e;
+    }
+    let eva_home = st.resolve_eva_home();
+    let remote = Arc::clone(&st.remote);
+    let machine_param = q.machine;
+
+    let res = tokio::task::spawn_blocking(move || {
+        let saved_machines = remote.list_saved_machines(&eva_home);
+        let machine_labels: Vec<String> = saved_machines.iter().map(|m| m.label.clone()).collect();
+        let selection = match parse_machine_selection(machine_param.as_deref(), &saved_machines) {
+            Ok(sel) => sel,
+            Err(msg) => return Err((StatusCode::BAD_REQUEST, "unknown_machine", msg)),
+        };
+
+        let mut items = Vec::new();
+        let mut warnings = Vec::new();
+
+        if matches!(selection, MachineSelection::Local | MachineSelection::All) {
+            let work = work_level(&eva_home);
+            let store = FactoryStore::new(&eva_home);
+            let names = store.list_names().map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    e.0,
+                )
+            })?;
+            for name in names {
+                if let Ok((recipe, state)) = store.load(&name) {
+                    let autonomous = recipe.level == FactoryLevel::Autonomous;
+                    items.push(FactoryListItem {
+                        name: recipe.name,
+                        folder: recipe.folder,
+                        level: recipe.level,
+                        effective_level: recipe.level.capped(work),
+                        level_note: recipe.level.capped_note(work),
+                        autonomous,
+                        autonomous_mark: autonomous.then(|| AUTONOMOUS_MARK.to_string()),
+                        worker: recipe.worker,
+                        checks: recipe.checks,
+                        checks_proven: state.checks_proven,
+                        deliver: recipe.deliver,
+                        limits: recipe.limits,
+                        machine: None,
+                        source: Some("recipe".to_string()),
+                    });
+                }
+            }
+        }
+
+        let remote_targets: Vec<&eva_machines::MachineSummary> = match &selection {
+            MachineSelection::Local => Vec::new(),
+            MachineSelection::All => saved_machines.iter().collect(),
+            MachineSelection::Named(label) => saved_machines
+                .iter()
+                .filter(|m| m.label.eq_ignore_ascii_case(label))
+                .collect(),
+        };
+
+        for target in remote_targets {
+            match remote.list_remote_factories(target) {
+                Ok(remote_items) => {
+                    for r in remote_items {
+                        let autonomous = r.level == FactoryLevel::Autonomous;
+                        // The other computer's own safety level decides there; it is not known here.
+                        items.push(FactoryListItem {
+                            name: r.name,
+                            folder: r.folder,
+                            level: r.level,
+                            effective_level: r.level,
+                            level_note: None,
+                            autonomous,
+                            autonomous_mark: autonomous.then(|| AUTONOMOUS_MARK.to_string()),
+                            worker: r.worker,
+                            checks: r.checks,
+                            checks_proven: r.checks_proven,
+                            deliver: DeliverConfig::own_branch(),
+                            limits: LimitsConfig::default(),
+                            machine: Some(r.machine),
+                            source: Some(r.source),
+                        });
+                    }
+                }
+                Err(msg) => {
+                    warnings.push(RemoteWarning {
+                        machine: target.label.clone(),
+                        error: msg,
+                    });
+                }
+            }
+        }
+
+        Ok(json!({
+            "factories": items,
+            "machine": selection.as_str(),
+            "machines": machine_labels,
+            "warnings": warnings,
+        }))
+    })
+    .await;
+
+    match res {
+        Ok(Ok(body)) => Json(body).into_response(),
+        Ok(Err((status, code, msg))) => err(status, code, msg),
+        Err(_) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Listing factories failed.",
+        ),
+    }
+}
+
+async fn api_import_factory(
+    State(st): State<FactoriesState>,
+    headers: HeaderMap,
+    Json(req): Json<ImportFactoryRequest>,
+) -> Response {
+    if let Err(e) = owner(&st.cfg, &headers) {
+        return e;
+    }
+    let folder = match eva_local::validate_existing_folder(&req.folder) {
+        Ok(p) => p,
+        Err(e) => return err(StatusCode::BAD_REQUEST, "invalid_folder", e.to_string()),
+    };
+    let eva_home = st.resolve_eva_home();
+    let name_override = req.name;
+    match tokio::task::spawn_blocking(move || {
+        let store = FactoryStore::new(&eva_home);
+        let recipe = import_factory_from_folder(&store, &folder, name_override.as_deref())?;
+        let (recipe, state) = store.load(&recipe.name)?;
+        Ok::<_, FactoryError>((recipe, state, work_level(&eva_home)))
+    })
+    .await
+    {
+        Ok(Ok((recipe, state, work))) => {
+            Json(FactoryDetailResponse::new(recipe, state, work)).into_response()
+        }
+        Ok(Err(e)) => factory_err_response(e),
+        Err(_) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Importing factory failed.",
+        ),
+    }
+}
+
+async fn api_get_factory(
+    State(st): State<FactoriesState>,
+    headers: HeaderMap,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    if let Err(e) = owner(&st.cfg, &headers) {
+        return e;
+    }
+    let eva_home = st.resolve_eva_home();
+    match tokio::task::spawn_blocking(move || {
+        let store = FactoryStore::new(&eva_home);
+        let (recipe, state) = store.load(&name)?;
+        Ok::<_, FactoryError>((recipe, state, work_level(&eva_home)))
+    })
+    .await
+    {
+        Ok(Ok((recipe, state, work))) => {
+            Json(FactoryDetailResponse::new(recipe, state, work)).into_response()
+        }
+        Ok(Err(e)) => factory_err_response(e),
+        Err(_) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Loading factory failed.",
+        ),
+    }
+}
+
+async fn api_factory_graph(
+    State(st): State<FactoriesState>,
+    headers: HeaderMap,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    if let Err(e) = owner(&st.cfg, &headers) {
+        return e;
+    }
+    let eva_home = st.resolve_eva_home();
+    let host = Arc::clone(&st.host);
+    let wb_bin = st.wb_bin();
+    let cache = Arc::clone(&st.wb_help_cache);
+    let now = (st.clock)();
+    match tokio::task::spawn_blocking(move || {
+        let store = FactoryStore::new(&eva_home);
+        let (recipe, state) = store.load(&name)?;
+        // Ask wb what it can do (like `eva factory show`), so `protection_enforced` is true
+        // when the installed wb really keeps protected paths.
+        let caps = cached_wb_capabilities(host.as_ref(), &wb_bin, &cache, now);
+        Ok::<_, FactoryError>(build_graph_at_level(
+            &recipe,
+            &state,
+            caps.as_ref(),
+            work_level(&eva_home),
+        ))
+    })
+    .await
+    {
+        Ok(Ok(graph)) => Json(graph).into_response(),
+        Ok(Err(e)) => factory_err_response(e),
+        Err(_) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Building factory graph failed.",
+        ),
+    }
+}
+
+async fn api_prepare_factory(
+    State(st): State<FactoriesState>,
+    headers: HeaderMap,
+    Json(req): Json<PrepareFactoryRequest>,
+) -> Response {
+    if let Err(e) = owner(&st.cfg, &headers) {
+        return e;
+    }
+
+    let folder = match eva_local::validate_existing_folder(&req.folder) {
+        Ok(p) => p,
+        Err(e) => return err(StatusCode::BAD_REQUEST, "invalid_folder", e.to_string()),
+    };
+
+    if let Err(e) = validate_factory_name(&req.name) {
+        return factory_err_response(e);
+    }
+
+    let level = match req.level.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => match FactoryLevel::parse(raw) {
+            Ok(l) => l,
+            Err(e) => return factory_err_response(e),
+        },
+        _ => FactoryLevel::Guarded,
+    };
+    if let Err(r) = level.check_allowed(work_level(&st.resolve_eva_home())) {
+        return refusal_response(r);
+    }
+
+    let worker = if req.worker.trim().is_empty() {
+        default_worker()
+    } else {
+        req.worker.trim().to_string()
+    };
+
+    let rules_file = req
+        .rules_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let protected_paths = req
+        .protected_paths
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| default_protected_paths(&req.checks, rules_file.as_deref()));
+
+    let recipe = FactoryRecipe {
+        version: RECIPE_VERSION,
+        name: req.name.trim().to_string(),
+        folder: folder.display().to_string(),
+        rules_file,
+        checks: req.checks,
+        worker,
+        level,
+        repair_passes: req
+            .repair_passes
+            .unwrap_or_else(|| level.default_repair_passes()),
+        deliver: req.deliver.unwrap_or_else(DeliverConfig::own_branch),
+        limits: req.limits.unwrap_or_default(),
+        plugins: req.plugins,
+        kits: req.kits,
+        stages: req.stages.unwrap_or_default(),
+        protected_paths,
+        notes: req
+            .notes
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+    };
+
+    if let Err(e) = recipe.validate() {
+        return factory_err_response(e);
+    }
+
+    // Validate merge guard and wb capabilities if Autonomous or merge delivery is requested.
+    // Never runs any folder check commands here.
+    let needs_merge_guard = recipe.deliver.merge_target().is_some();
+    let needs_wb_caps =
+        recipe.level == FactoryLevel::Autonomous || recipe.deliver.merge_target().is_some();
+    if needs_merge_guard || needs_wb_caps {
+        let host = Arc::clone(&st.host);
+        let wb_bin = st.wb_bin();
+        let recipe_check = recipe.clone();
+        let check_res = tokio::task::spawn_blocking(move || {
+            if needs_merge_guard {
+                let main_branch = host.detect_main_branch(Path::new(&recipe_check.folder));
+                recipe_check.check_main_branch_guard(main_branch.as_deref())?;
+            }
+            if needs_wb_caps {
+                let help = host.probe_wb_run_help(&wb_bin)?;
+                let caps = parse_wb_capabilities(&help);
+                if recipe_check.level == FactoryLevel::Autonomous {
+                    caps.require_autonomous_or_merge("Creating an Autonomous factory")?;
+                }
+                if recipe_check.deliver.merge_target().is_some() {
+                    caps.require_autonomous_or_merge("Using a merge target")?;
+                }
+            }
+            Ok::<(), FactoryError>(())
+        })
+        .await;
+        match check_res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return factory_err_response(e),
+            Err(_) => {
+                return err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    "Preparing factory failed.",
+                )
+            }
+        }
+    }
+
+    let now = (st.clock)();
+    let ttl = st.pending_ttl;
+    let confirm_id = uuid::Uuid::new_v4().to_string();
+    {
+        let mut guard = st.pending.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, v| now.saturating_duration_since(v.created_at) <= ttl);
+        guard.insert(
+            confirm_id.clone(),
+            PendingFactory {
+                recipe: recipe.clone(),
+                keep_in_folder: req.keep_in_folder,
+                created_at: now,
+            },
+        );
+    }
+
+    let autonomous = recipe.level == FactoryLevel::Autonomous;
+    let checks_to_run = recipe.checks.clone();
+    let folder_str = recipe.folder.clone();
+    Json(PrepareFactoryResponse {
+        confirm_id,
+        expires_in_secs: ttl.as_secs(),
+        folder: folder_str,
+        recipe,
+        checks_to_run,
+        keep_in_folder: req.keep_in_folder,
+        trust_required: true,
+        autonomous,
+        autonomous_mark: autonomous.then(|| AUTONOMOUS_MARK.to_string()),
+    })
+    .into_response()
+}
+
+async fn api_confirm_factory(
+    State(st): State<FactoriesState>,
+    headers: HeaderMap,
+    Json(req): Json<ConfirmFactoryRequest>,
+) -> Response {
+    if let Err(e) = owner(&st.cfg, &headers) {
+        return e;
+    }
+
+    let now = (st.clock)();
+    let ttl = st.pending_ttl;
+
+    // Look up entry first so we can distinguish expired vs unknown vs untrusted without
+    // burning a valid id on trust: false or missing autonomous confirmation.
+    let pending_entry = {
+        let mut guard = st.pending.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.get(&req.confirm_id) {
+            None => {
+                return err(
+                    StatusCode::NOT_FOUND,
+                    "confirm_not_found",
+                    "Unknown or already-used confirmation id.",
+                );
+            }
+            Some(entry) if now.saturating_duration_since(entry.created_at) > ttl => {
+                guard.remove(&req.confirm_id);
+                return err(
+                    StatusCode::GONE,
+                    "confirm_expired",
+                    "This confirmation id has expired. Prepare the factory again to get a new one.",
+                );
+            }
+            Some(entry) => {
+                // The level may have been lowered since prepare: check the ceiling again.
+                if let Err(r) = entry.recipe.level.check_allowed(work_level(&st.resolve_eva_home())) {
+                    guard.remove(&req.confirm_id);
+                    return refusal_response(r);
+                }
+                if !req.trust {
+                    return err(
+                        StatusCode::BAD_REQUEST,
+                        "trust_required",
+                        "Folder commands were not trusted; pass trust: true to run the checks and save the factory.",
+                    );
+                }
+                if entry.recipe.level == FactoryLevel::Autonomous {
+                    if let Err(resp) =
+                        check_autonomous_confirm(&entry.recipe.name, req.confirm.as_deref())
+                    {
+                        return resp;
+                    }
+                }
+                // Consume atomically so the id is strictly single-use.
+                guard.remove(&req.confirm_id).expect("checked present")
+            }
+        }
+    };
+
+    let eva_home = st.resolve_eva_home();
+    let host = Arc::clone(&st.host);
+    let recipe = pending_entry.recipe;
+    let keep_in_folder = pending_entry.keep_in_folder;
+
+    enum ConfirmOutcome {
+        Saved(FactoryRecipe, FactoryState),
+        ChecksFailed { failed_command: String, output_tail: String },
+        Error(FactoryError),
+    }
+
+    let result = tokio::task::spawn_blocking(move || {
+        let store = FactoryStore::new(&eva_home);
+        let folder = Path::new(&recipe.folder);
+
+        let mut trust = match store.load_trust() {
+            Ok(t) => t,
+            Err(e) => return ConfirmOutcome::Error(e),
+        };
+        trust.record_trust(folder, &recipe.checks, Utc::now());
+        if let Err(e) = store.save_trust(&trust) {
+            return ConfirmOutcome::Error(e);
+        }
+
+        if let Err((failed_command, output_tail)) =
+            run_baseline_checks(host.as_ref(), folder, &recipe.checks)
+        {
+            return ConfirmOutcome::ChecksFailed {
+                failed_command,
+                output_tail,
+            };
+        }
+
+        let mut state = FactoryState {
+            checks_proven: true,
+            keep_in_folder,
+            folder_checksum: None,
+        };
+        if let Err(e) = store.save(&recipe, &mut state) {
+            return ConfirmOutcome::Error(e);
+        }
+        ConfirmOutcome::Saved(recipe, state)
+    })
+    .await;
+
+    match result {
+        Ok(ConfirmOutcome::Saved(recipe, state)) => {
+            let work = work_level(&st.resolve_eva_home());
+            (
+                StatusCode::CREATED,
+                Json(FactoryDetailResponse::new(recipe, state, work)),
+            )
+                .into_response()
+        }
+        Ok(ConfirmOutcome::ChecksFailed {
+            failed_command,
+            output_tail,
+        }) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({
+                "error": format!("Baseline check failed: {failed_command}"),
+                "code": "checks_failed",
+                "failed_command": failed_command,
+                "output_tail": output_tail,
+            })),
+        )
+            .into_response(),
+        Ok(ConfirmOutcome::Error(e)) => factory_err_response(e),
+        Err(_) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Confirming factory failed.",
+        ),
+    }
+}
+
+async fn api_set_level(
+    State(st): State<FactoriesState>,
+    headers: HeaderMap,
+    AxumPath(name): AxumPath<String>,
+    Json(req): Json<SetLevelRequest>,
+) -> Response {
+    if let Err(e) = owner(&st.cfg, &headers) {
+        return e;
+    }
+
+    let new_level = match FactoryLevel::parse(&req.level) {
+        Ok(l) => l,
+        Err(e) => return factory_err_response(e),
+    };
+
+    let eva_home = st.resolve_eva_home();
+    if let Err(r) = new_level.check_allowed(work_level(&eva_home)) {
+        return refusal_response(r);
+    }
+    let host = Arc::clone(&st.host);
+    let wb_bin = st.wb_bin();
+
+    enum LevelOutcome {
+        Saved(SetLevelResponse),
+        Refused { code: &'static str, msg: String },
+        NotFound(String),
+        Error(FactoryError),
+    }
+
+    let result = tokio::task::spawn_blocking(move || {
+        let store = FactoryStore::new(&eva_home);
+        let (mut recipe, state) = match store.load(&name) {
+            Ok(loaded) => loaded,
+            Err(e) if e.0.contains("was not found.") => return LevelOutcome::NotFound(e.0),
+            Err(e) => return LevelOutcome::Error(e),
+        };
+
+        if let Some(m) = req.minutes_per_run {
+            recipe.limits.minutes_per_run = Some(m);
+        }
+        if let Some(c) = req.runs_at_once {
+            recipe.limits.runs_at_once = Some(c);
+        }
+        if let Some(d) = req.runs_per_day {
+            recipe.limits.runs_per_day = Some(d);
+        }
+        if let Some(r) = req.repair_passes {
+            recipe.repair_passes = r;
+        } else {
+            recipe.repair_passes = new_level.default_repair_passes();
+        }
+        if let Some(branch) = req
+            .merge_into
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            recipe.deliver = DeliverConfig {
+                mode: DeliverMode::Merge,
+                target_branch: Some(branch.to_string()),
+                merge_to_main: req.merge_to_main.unwrap_or(false),
+            };
+        } else if let Some(merge_to_main) = req.merge_to_main {
+            recipe.deliver.merge_to_main = merge_to_main;
+        }
+
+        if recipe.deliver.merge_target().is_some() {
+            let main_branch = host.detect_main_branch(Path::new(&recipe.folder));
+            if let Err(e) = recipe.check_main_branch_guard(main_branch.as_deref()) {
+                return LevelOutcome::Refused {
+                    code: "main_branch_guard",
+                    msg: e.0,
+                };
+            }
+        }
+
+        if new_level == FactoryLevel::Autonomous {
+            if !state.checks_proven {
+                return LevelOutcome::Refused {
+                    code: "checks_not_proven",
+                    msg: format!(
+                        "Factory '{}' cannot be set to Autonomous because its checks are not proven.",
+                        recipe.name
+                    ),
+                };
+            }
+            if !recipe.limits.is_complete_for_autonomous() {
+                return LevelOutcome::Refused {
+                    code: "limits_required",
+                    msg: "Autonomous factories require minutes_per_run, runs_at_once, and runs_per_day limits."
+                        .to_string(),
+                };
+            }
+            let help_text = match host.probe_wb_run_help(&wb_bin) {
+                Ok(h) => h,
+                Err(e) => return LevelOutcome::Error(e),
+            };
+            let caps = parse_wb_capabilities(&help_text);
+            if let Err(e) = caps.require_autonomous_or_merge("Setting Autonomous level") {
+                return LevelOutcome::Refused {
+                    code: "wb_capability_missing",
+                    msg: e.0,
+                };
+            }
+            match req.confirm.as_deref() {
+                Some(given) if given == recipe.name => {}
+                Some(given) => {
+                    return LevelOutcome::Refused {
+                        code: "autonomous_confirm_failed",
+                        msg: format!(
+                            "Autonomous confirmation failed: expected factory name '{}', got '{given}'.",
+                            recipe.name
+                        ),
+                    };
+                }
+                None => {
+                    return LevelOutcome::Refused {
+                        code: "autonomous_confirm_required",
+                        msg: format!(
+                            "Autonomous mode was not confirmed; type '{}' or pass --confirm {}.",
+                            recipe.name, recipe.name
+                        ),
+                    };
+                }
+            }
+        } else if recipe.deliver.merge_target().is_some() {
+            recipe.deliver = DeliverConfig::own_branch();
+        }
+
+        recipe.level = new_level;
+        if let Err(e) = store.save_eva_only(&recipe, &state) {
+            return LevelOutcome::Error(e);
+        }
+
+        let autonomous = recipe.level == FactoryLevel::Autonomous;
+        LevelOutcome::Saved(SetLevelResponse {
+            name: recipe.name,
+            level: recipe.level,
+            autonomous,
+            autonomous_mark: autonomous.then(|| AUTONOMOUS_MARK.to_string()),
+            limits: recipe.limits,
+            deliver: recipe.deliver,
+            repair_passes: recipe.repair_passes,
+        })
+    })
+    .await;
+
+    match result {
+        Ok(LevelOutcome::Saved(resp)) => Json(resp).into_response(),
+        Ok(LevelOutcome::Refused { code, msg }) => err(StatusCode::BAD_REQUEST, code, msg),
+        Ok(LevelOutcome::NotFound(msg)) => err(StatusCode::NOT_FOUND, "not_found", msg),
+        Ok(LevelOutcome::Error(e)) => factory_err_response(e),
+        Err(_) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Updating factory level failed.",
+        ),
+    }
+}
+
+async fn api_run_factory(
+    State(st): State<FactoriesState>,
+    headers: HeaderMap,
+    AxumPath(name): AxumPath<String>,
+    Json(req): Json<RunFactoryRequest>,
+) -> Response {
+    if let Err(e) = owner(&st.cfg, &headers) {
+        return e;
+    }
+
+    let eva_home = st.resolve_eva_home();
+    let host = Arc::clone(&st.host);
+    let wb_bin = st.wb_bin();
+
+    enum RunOutcome {
+        Ok(RunFactoryResponse),
+        NotFound(String),
+        LimitReached(String),
+        BadRequest(String),
+        Failed(String),
+    }
+
+    let result = tokio::task::spawn_blocking(move || {
+        let store = FactoryStore::new(&eva_home);
+        let (recipe, _state) = match store.load(&name) {
+            Ok(loaded) => loaded,
+            Err(e) if e.0.contains("was not found.") => return RunOutcome::NotFound(e.0),
+            Err(e) => return RunOutcome::BadRequest(e.0),
+        };
+
+        let help_text = match host.probe_wb_run_help(&wb_bin) {
+            Ok(h) => h,
+            Err(e) => return RunOutcome::Failed(e.0),
+        };
+        let caps = parse_wb_capabilities(&help_text);
+        let main_branch = if recipe.deliver.merge_target().is_some() {
+            host.detect_main_branch(Path::new(&recipe.folder))
+        } else {
+            None
+        };
+
+        let work = work_level(&eva_home);
+        let plan = match build_wb_run_plan(
+            &wb_bin,
+            &recipe,
+            &req.task,
+            &caps,
+            main_branch.as_deref(),
+            work,
+        ) {
+            Ok(p) => p,
+            Err(e) => return RunOutcome::BadRequest(e.0),
+        };
+
+        let mut ledger = match store.load_runs(&recipe.name) {
+            Ok(l) => l,
+            Err(e) => return RunOutcome::Failed(e.0),
+        };
+        let now = Utc::now();
+        if let Err(e) = ledger.check_limits(&recipe.name, &recipe.limits, now) {
+            return RunOutcome::LimitReached(e.0);
+        }
+
+        let autonomous = recipe.level == FactoryLevel::Autonomous;
+        let command_line = plan.command_line();
+
+        if req.dry_run {
+            return RunOutcome::Ok(RunFactoryResponse {
+                effective_level: recipe.level.capped(work),
+                name: recipe.name,
+                level: recipe.level,
+                autonomous,
+                autonomous_mark: autonomous.then(|| AUTONOMOUS_MARK.to_string()),
+                dry_run: true,
+                program: plan.program,
+                args: plan.args,
+                command_line,
+                notices: plan.notices,
+                exit_code: None,
+                stdout: None,
+                stderr: None,
+            });
+        }
+
+        let run_id = ledger.start_run(&req.task, now);
+        if let Err(e) = store.save_runs(&recipe.name, &ledger) {
+            return RunOutcome::Failed(e.0);
+        }
+
+        let run_res = host.run_wb(&wb_bin, &plan.args);
+        let (success, exit_code, stdout, stderr) = match run_res {
+            Ok(out) => (out.success, out.exit_code, out.stdout, out.stderr),
+            Err(e) => {
+                ledger.finish_run(&run_id, false, Utc::now());
+                let _ = store.save_runs(&recipe.name, &ledger);
+                return RunOutcome::Failed(e.0);
+            }
+        };
+
+        ledger.finish_run(&run_id, success, Utc::now());
+        let _ = store.save_runs(&recipe.name, &ledger);
+
+        RunOutcome::Ok(RunFactoryResponse {
+            effective_level: recipe.level.capped(work),
+            name: recipe.name,
+            level: recipe.level,
+            autonomous,
+            autonomous_mark: autonomous.then(|| AUTONOMOUS_MARK.to_string()),
+            dry_run: false,
+            program: plan.program,
+            args: plan.args,
+            command_line,
+            notices: plan.notices,
+            exit_code,
+            stdout: Some(stdout),
+            stderr: Some(stderr),
+        })
+    })
+    .await;
+
+    match result {
+        Ok(RunOutcome::Ok(resp)) => Json(resp).into_response(),
+        Ok(RunOutcome::NotFound(msg)) => err(StatusCode::NOT_FOUND, "not_found", msg),
+        Ok(RunOutcome::LimitReached(msg)) => {
+            err(StatusCode::TOO_MANY_REQUESTS, "limit_reached", msg)
+        }
+        Ok(RunOutcome::BadRequest(msg)) => err(StatusCode::BAD_REQUEST, "invalid_request", msg),
+        Ok(RunOutcome::Failed(msg)) => err(StatusCode::BAD_GATEWAY, "run_failed", msg),
+        Err(_) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Running factory failed.",
+        ),
+    }
+}
+
+async fn api_delete_factory(
+    State(st): State<FactoriesState>,
+    headers: HeaderMap,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    if let Err(e) = owner(&st.cfg, &headers) {
+        return e;
+    }
+    let eva_home = st.resolve_eva_home();
+    let name_for_resp = name.clone();
+    match tokio::task::spawn_blocking(move || {
+        let store = FactoryStore::new(&eva_home);
+        store.remove(&name)
+    })
+    .await
+    {
+        Ok(Ok(())) => Json(json!({ "removed": true, "name": name_for_resp })).into_response(),
+        Ok(Err(e)) => factory_err_response(e),
+        Err(_) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Removing factory failed.",
+        ),
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Tests
+// ------------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use eva_factory::CommandOutput;
+    use serde_json::Value;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let p = std::env::temp_dir().join(format!(
+                "eva-factories-api-{prefix}-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct StubHost {
+        wb_help: String,
+    }
+
+    impl FactoryHost for StubHost {
+        fn probe_wb_run_help(&self, _wb_bin: &Path) -> Result<String, FactoryError> {
+            Ok(self.wb_help.clone())
+        }
+
+        fn run_shell_check(&self, folder: &Path, command: &str) -> Result<CommandOutput, FactoryError> {
+            RealFactoryHost.run_shell_check(folder, command)
+        }
+
+        fn run_wb(&self, wb_bin: &Path, args: &[String]) -> Result<CommandOutput, FactoryError> {
+            RealFactoryHost.run_wb(wb_bin, args)
+        }
+
+        fn detect_main_branch(&self, _folder: &Path) -> Option<String> {
+            Some("main".to_string())
+        }
+    }
+
+    async fn spawn_app(state: FactoriesState) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app: Router = routes_with_state(state);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        base
+    }
+
+    fn http_req(method: &str, url: &str, body: Option<Value>) -> (u16, Value) {
+        let req = ureq::request(method, url);
+        let res = match body {
+            Some(v) => req.send_json(v),
+            None => req.call(),
+        };
+        match res {
+            Ok(r) => (r.status(), r.into_json().unwrap_or(Value::Null)),
+            Err(ureq::Error::Status(code, r)) => (code, r.into_json().unwrap_or(Value::Null)),
+            Err(e) => panic!("{method} {url} failed: {e}"),
+        }
+    }
+
+    fn write_standin_wb(dir: &Path, marker_file: &Path, with_autonomous_flags: bool) -> PathBuf {
+        let extra = if with_autonomous_flags {
+            "--merge-into <branch> --protect <path> --critic --reviewers --negative-test"
+        } else {
+            "--mode <mode>"
+        };
+        let unix_script = format!(
+            "if [ \"$1\" = \"run\" ] && [ \"$2\" = \"--help\" ]; then\n\
+               echo \"wb run --repo <dir> --workflow <w> --profile <p> --mode <m> --max-loops <n> --verify-cmd <c> {extra}\"\n\
+               exit 0\n\
+             fi\n\
+             echo \"$*\" >> \"{}\"\n\
+             echo \"standin-wb-ran: $*\"\n\
+             exit 0",
+            marker_file.display()
+        );
+        let win_extra = if with_autonomous_flags {
+            "--merge-into branch --protect path --critic --reviewers --negative-test"
+        } else {
+            "--mode mode"
+        };
+        let win_script = format!(
+            "if \"%~1\"==\"run\" if \"%~2\"==\"--help\" (\n\
+               echo wb run --repo dir --workflow w --profile p --mode m --max-loops n --verify-cmd c {win_extra}\n\
+               exit /b 0\n\
+             )\n\
+             echo %*>> \"{}\"\n\
+             echo standin-wb-ran: %*\n\
+             exit /b 0",
+            marker_file.display()
+        );
+        crate::omp_subagent::write_test_script(dir, "wb", &unix_script, &win_script)
+    }
+
+    #[tokio::test]
+    async fn two_call_create_never_runs_on_prepare_and_enforces_trust_single_use_ttl_and_check_failure() {
+        let home = TempDir::new("home");
+        let repo = TempDir::new("repo");
+        let marker = repo.0.join("check-ran.marker");
+
+        let base_instant = Instant::now();
+        let offset_secs = Arc::new(AtomicU64::new(0));
+        let offset_clone = Arc::clone(&offset_secs);
+        let clock: Arc<dyn Fn() -> Instant + Send + Sync> =
+            Arc::new(move || base_instant + Duration::from_secs(offset_clone.load(Ordering::SeqCst)));
+
+        let state = FactoriesState::with_test_seams(
+            Arc::new(EvaConfig::default()),
+            home.0.clone(),
+            Arc::new(RealFactoryHost),
+            clock,
+            Duration::from_secs(60),
+        );
+        let base = spawn_app(state).await;
+
+        #[cfg(windows)]
+        let mark_cmd = format!("type nul > \"{}\"", marker.display());
+        #[cfg(not(windows))]
+        let mark_cmd = format!("touch \"{}\"", marker.display());
+
+        let repo_str = repo.0.display().to_string();
+        let base1 = base.clone();
+        let marker1 = marker.clone();
+        let mark_cmd1 = mark_cmd.clone();
+
+        tokio::task::spawn_blocking(move || {
+            // 1. Prepare returns exact recipe + checks_to_run + confirm_id and runs NOTHING.
+            let (st, prep) = http_req(
+                "POST",
+                &format!("{base1}/api/local/factories/prepare"),
+                Some(json!({
+                    "folder": repo_str,
+                    "name": "demo-app",
+                    "checks": [mark_cmd1],
+                    "worker": "auto",
+                    "level": "guarded"
+                })),
+            );
+            assert_eq!(st, 200, "prepare body: {prep}");
+            assert!(!marker1.exists(), "prepare MUST NOT run any folder command");
+            assert_eq!(prep["recipe"]["name"], "demo-app");
+            assert_eq!(prep["checks_to_run"][0], mark_cmd);
+            assert_eq!(prep["trust_required"], true);
+            let confirm_id = prep["confirm_id"].as_str().unwrap().to_string();
+
+            // 2. Confirm with trust: false is refused and runs NOTHING.
+            let (st_no, no_body) = http_req(
+                "POST",
+                &format!("{base1}/api/local/factories/confirm"),
+                Some(json!({ "confirm_id": confirm_id, "trust": false })),
+            );
+            assert_eq!(st_no, 400, "trust=false body: {no_body}");
+            assert_eq!(no_body["code"], "trust_required");
+            assert!(!marker1.exists(), "trust=false MUST NOT run any folder command");
+
+            // 3. Confirm with trust: true runs the check and saves the factory.
+            let (st_ok, ok_body) = http_req(
+                "POST",
+                &format!("{base1}/api/local/factories/confirm"),
+                Some(json!({ "confirm_id": confirm_id, "trust": true })),
+            );
+            assert_eq!(st_ok, 201, "confirm body: {ok_body}");
+            assert!(marker1.exists(), "confirm with trust=true must run the check");
+            assert_eq!(ok_body["recipe"]["name"], "demo-app");
+            assert_eq!(ok_body["state"]["checks_proven"], true);
+
+            // 4. Reusing the same confirm_id fails.
+            let (st_reuse, reuse_body) = http_req(
+                "POST",
+                &format!("{base1}/api/local/factories/confirm"),
+                Some(json!({ "confirm_id": confirm_id, "trust": true })),
+            );
+            assert_eq!(st_reuse, 404, "reuse body: {reuse_body}");
+            assert_eq!(reuse_body["code"], "confirm_not_found");
+
+            // 5. Expired confirm_id fails with 410.
+            let (st_p2, prep2) = http_req(
+                "POST",
+                &format!("{base1}/api/local/factories/prepare"),
+                Some(json!({
+                    "folder": repo_str,
+                    "name": "demo-expired",
+                    "checks": ["echo ok"],
+                    "worker": "auto",
+                    "level": "guarded"
+                })),
+            );
+            assert_eq!(st_p2, 200);
+            let expired_id = prep2["confirm_id"].as_str().unwrap().to_string();
+            offset_secs.store(120, Ordering::SeqCst);
+            let (st_exp, exp_body) = http_req(
+                "POST",
+                &format!("{base1}/api/local/factories/confirm"),
+                Some(json!({ "confirm_id": expired_id, "trust": true })),
+            );
+            assert_eq!(st_exp, 410, "expired body: {exp_body}");
+            assert_eq!(exp_body["code"], "confirm_expired");
+
+            // 6. Failing check returns output_tail and does NOT save the factory.
+            #[cfg(windows)]
+            let fail_cmd = "echo baseline-boom-line && exit /b 1";
+            #[cfg(not(windows))]
+            let fail_cmd = "echo baseline-boom-line >&2; exit 1";
+            let (st_p3, prep3) = http_req(
+                "POST",
+                &format!("{base1}/api/local/factories/prepare"),
+                Some(json!({
+                    "folder": repo_str,
+                    "name": "demo-fail",
+                    "checks": [fail_cmd],
+                    "worker": "auto",
+                    "level": "guarded"
+                })),
+            );
+            assert_eq!(st_p3, 200);
+            let fail_id = prep3["confirm_id"].as_str().unwrap().to_string();
+            let (st_fail, fail_body) = http_req(
+                "POST",
+                &format!("{base1}/api/local/factories/confirm"),
+                Some(json!({ "confirm_id": fail_id, "trust": true })),
+            );
+            assert_eq!(st_fail, 422, "fail body: {fail_body}");
+            assert_eq!(fail_body["code"], "checks_failed");
+            assert!(
+                fail_body["output_tail"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("baseline-boom-line"),
+                "expected output_tail to include check output: {fail_body}"
+            );
+            let (st_get_fail, _) = http_req("GET", &format!("{base1}/api/local/factories/demo-fail"), None);
+            assert_eq!(st_get_fail, 404, "failed factory must not be saved");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn autonomous_refusals_match_cli_wording() {
+        let home = TempDir::new("auto-home");
+        let repo = TempDir::new("auto-repo");
+        // Autonomous needs the Turbo safety level on this computer.
+        eva_worklevel::set(&home.0, WorkLevel::Turbo, eva_worklevel::SetFrom::Computer).unwrap();
+
+        // Pre-seed a factory with checks_proven = false first.
+        let store = FactoryStore::new(&home.0);
+        let recipe = FactoryRecipe {
+            version: RECIPE_VERSION,
+            name: "demo-auto".into(),
+            folder: repo.0.display().to_string(),
+            rules_file: None,
+            checks: vec!["echo ok".into()],
+            worker: "auto".into(),
+            level: FactoryLevel::Guarded,
+            repair_passes: 1,
+            deliver: DeliverConfig::own_branch(),
+            limits: LimitsConfig::default(),
+            plugins: vec![],
+            kits: vec![],
+            stages: ExtraStages::default(),
+            protected_paths: default_protected_paths(&["echo ok".into()], None),
+            notes: None,
+        };
+        let mut unproven = FactoryState {
+            checks_proven: false,
+            keep_in_folder: false,
+            folder_checksum: None,
+        };
+        store.save(&recipe, &mut unproven).unwrap();
+
+        // Host WITHOUT --merge-into / --protect first.
+        let state_no_caps = FactoriesState::with_test_seams(
+            Arc::new(EvaConfig::default()),
+            home.0.clone(),
+            Arc::new(StubHost {
+                wb_help: "wb run --mode <m>".into(),
+            }),
+            Arc::new(Instant::now),
+            Duration::from_secs(300),
+        );
+        let base_no_caps = spawn_app(state_no_caps).await;
+
+        let home_path = home.0.clone();
+        tokio::task::spawn_blocking(move || {
+            // 1. Unproven checks refused with exact CLI sentence.
+            let (st, b) = http_req(
+                "PUT",
+                &format!("{base_no_caps}/api/local/factories/demo-auto/level"),
+                Some(json!({
+                    "level": "autonomous",
+                    "minutes_per_run": 20,
+                    "runs_at_once": 1,
+                    "runs_per_day": 5,
+                    "confirm": "demo-auto"
+                })),
+            );
+            assert_eq!(st, 400);
+            assert_eq!(
+                b["error"],
+                "Factory 'demo-auto' cannot be set to Autonomous because its checks are not proven."
+            );
+
+            // Mark checks proven.
+            let store = FactoryStore::new(&home_path);
+            let (r, mut s) = store.load("demo-auto").unwrap();
+            s.checks_proven = true;
+            store.save_eva_only(&r, &s).unwrap();
+
+            // 2. Missing limits refused with exact CLI sentence.
+            let (st, b) = http_req(
+                "PUT",
+                &format!("{base_no_caps}/api/local/factories/demo-auto/level"),
+                Some(json!({
+                    "level": "autonomous",
+                    "confirm": "demo-auto"
+                })),
+            );
+            assert_eq!(st, 400);
+            assert_eq!(
+                b["error"],
+                "Autonomous factories require minutes_per_run, runs_at_once, and runs_per_day limits."
+            );
+
+            // 3. Missing wb capabilities refused with exact crate sentence.
+            let (st, b) = http_req(
+                "PUT",
+                &format!("{base_no_caps}/api/local/factories/demo-auto/level"),
+                Some(json!({
+                    "level": "autonomous",
+                    "minutes_per_run": 20,
+                    "runs_at_once": 1,
+                    "runs_per_day": 5,
+                    "confirm": "demo-auto"
+                })),
+            );
+            assert_eq!(st, 400);
+            assert_eq!(
+                b["error"],
+                "Setting Autonomous level requires a wb engine that supports both --merge-into and --protect, which this wb does not have yet."
+            );
+        })
+        .await
+        .unwrap();
+
+        // Now with full wb capabilities.
+        let state_caps = FactoriesState::with_test_seams(
+            Arc::new(EvaConfig::default()),
+            home.0.clone(),
+            Arc::new(StubHost {
+                wb_help: "wb run --merge-into <branch> --protect <path>".into(),
+            }),
+            Arc::new(Instant::now),
+            Duration::from_secs(300),
+        );
+        let base_caps = spawn_app(state_caps).await;
+
+        tokio::task::spawn_blocking(move || {
+            // 4. Missing confirm refused with exact CLI sentence.
+            let (st, b) = http_req(
+                "PUT",
+                &format!("{base_caps}/api/local/factories/demo-auto/level"),
+                Some(json!({
+                    "level": "autonomous",
+                    "minutes_per_run": 20,
+                    "runs_at_once": 1,
+                    "runs_per_day": 5
+                })),
+            );
+            assert_eq!(st, 400);
+            assert_eq!(
+                b["error"],
+                "Autonomous mode was not confirmed; type 'demo-auto' or pass --confirm demo-auto."
+            );
+
+            // 5. Wrong confirm refused with exact CLI sentence.
+            let (st, b) = http_req(
+                "PUT",
+                &format!("{base_caps}/api/local/factories/demo-auto/level"),
+                Some(json!({
+                    "level": "autonomous",
+                    "minutes_per_run": 20,
+                    "runs_at_once": 1,
+                    "runs_per_day": 5,
+                    "confirm": "wrong-name"
+                })),
+            );
+            assert_eq!(st, 400);
+            assert_eq!(
+                b["error"],
+                "Autonomous confirmation failed: expected factory name 'demo-auto', got 'wrong-name'."
+            );
+
+            // 6. Correct confirm succeeds.
+            let (st, b) = http_req(
+                "PUT",
+                &format!("{base_caps}/api/local/factories/demo-auto/level"),
+                Some(json!({
+                    "level": "autonomous",
+                    "minutes_per_run": 20,
+                    "runs_at_once": 1,
+                    "runs_per_day": 5,
+                    "confirm": "demo-auto"
+                })),
+            );
+            assert_eq!(st, 200, "autonomous ok body: {b}");
+            assert_eq!(b["level"], "autonomous");
+            assert_eq!(b["autonomous"], true);
+            assert_eq!(b["autonomous_mark"], AUTONOMOUS_MARK);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_and_dry_run_with_standin_wb_and_limits() {
+        let home = TempDir::new("run-home");
+        let repo = TempDir::new("run-repo");
+        // Assisted needs at least the Balanced safety level.
+        eva_worklevel::set(&home.0, WorkLevel::Balanced, eva_worklevel::SetFrom::Computer).unwrap();
+        let bin_dir = TempDir::new("run-bin");
+        let wb_marker = bin_dir.0.join("wb-invoked.log");
+        let wb_bin = write_standin_wb(&bin_dir.0, &wb_marker, true);
+
+        let mut cfg = EvaConfig::default();
+        cfg.workbench.wb_bin = wb_bin.display().to_string();
+
+        let store = FactoryStore::new(&home.0);
+        let recipe = FactoryRecipe {
+            version: RECIPE_VERSION,
+            name: "demo-run".into(),
+            folder: repo.0.display().to_string(),
+            rules_file: None,
+            checks: vec!["cargo test".into()],
+            worker: "auto".into(),
+            level: FactoryLevel::Assisted,
+            repair_passes: 2,
+            deliver: DeliverConfig::own_branch(),
+            limits: LimitsConfig {
+                minutes_per_run: Some(15),
+                runs_at_once: Some(1),
+                runs_per_day: Some(1),
+            },
+            plugins: vec![],
+            kits: vec![],
+            stages: ExtraStages::default(),
+            protected_paths: default_protected_paths(&["cargo test".into()], None),
+            notes: None,
+        };
+        let mut state_rec = FactoryState::default();
+        store.save(&recipe, &mut state_rec).unwrap();
+
+        let state = FactoriesState::with_test_seams(
+            Arc::new(cfg),
+            home.0.clone(),
+            Arc::new(RealFactoryHost),
+            Arc::new(Instant::now),
+            Duration::from_secs(300),
+        );
+        let base = spawn_app(state).await;
+        let home_path = home.0.clone();
+
+        tokio::task::spawn_blocking(move || {
+            // 1. Dry run returns exact command and does NOT invoke wb.
+            let (st, dry) = http_req(
+                "POST",
+                &format!("{base}/api/local/factories/demo-run/run"),
+                Some(json!({ "task": "Add unit tests", "dry_run": true })),
+            );
+            assert_eq!(st, 200, "dry body: {dry}");
+            assert_eq!(dry["dry_run"], true);
+            assert!(dry["command_line"].as_str().unwrap().contains("Add unit tests"));
+            assert!(dry.get("exit_code").is_none());
+            assert!(!wb_marker.exists(), "dry_run must not invoke wb");
+
+            // 2. Real run invokes stand-in wb and records completion.
+            let (st, live) = http_req(
+                "POST",
+                &format!("{base}/api/local/factories/demo-run/run"),
+                Some(json!({ "task": "Add unit tests", "dry_run": false })),
+            );
+            assert_eq!(st, 200, "live body: {live}");
+            assert_eq!(live["dry_run"], false);
+            assert_eq!(live["exit_code"], 0);
+            assert!(live["stdout"].as_str().unwrap().contains("standin-wb-ran:"));
+            assert!(wb_marker.exists(), "real run must invoke wb");
+
+            // 3. Second run hits runs_per_day = 1 limit.
+            let (st_lim, lim) = http_req(
+                "POST",
+                &format!("{base}/api/local/factories/demo-run/run"),
+                Some(json!({ "task": "Another task", "dry_run": false })),
+            );
+            assert_eq!(st_lim, 429, "limit body: {lim}");
+            assert_eq!(lim["code"], "limit_reached");
+            assert!(lim["error"].as_str().unwrap().contains("runs_per_day"));
+
+            // 4. Active run hits runs_at_once = 1 limit.
+            let store = FactoryStore::new(&home_path);
+            let mut ledger = eva_factory::RunLedger::default();
+            ledger.start_run("in-flight", Utc::now());
+            store.save_runs("demo-run", &ledger).unwrap();
+            let (st_conc, conc) = http_req(
+                "POST",
+                &format!("{base}/api/local/factories/demo-run/run"),
+                Some(json!({ "task": "Concurrent task", "dry_run": true })),
+            );
+            assert_eq!(st_conc, 429, "conc body: {conc}");
+            assert_eq!(conc["code"], "limit_reached");
+            assert!(conc["error"].as_str().unwrap().contains("runs_at_once"));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn graph_matches_crate_and_list_get_delete_work() {
+        let home = TempDir::new("graph-home");
+        let repo = TempDir::new("graph-repo");
+        let store = FactoryStore::new(&home.0);
+        let recipe = FactoryRecipe {
+            version: RECIPE_VERSION,
+            name: "demo-graph".into(),
+            folder: repo.0.display().to_string(),
+            rules_file: Some("AGENTS.md".into()),
+            checks: vec!["cargo test".into()],
+            worker: "auto".into(),
+            level: FactoryLevel::Guarded,
+            repair_passes: 1,
+            deliver: DeliverConfig::own_branch(),
+            limits: LimitsConfig::default(),
+            plugins: vec![],
+            kits: vec![],
+            stages: ExtraStages::default(),
+            protected_paths: default_protected_paths(&["cargo test".into()], Some("AGENTS.md")),
+            notes: Some("Demo factory".into()),
+        };
+        let mut fstate = FactoryState::default();
+        store.save(&recipe, &mut fstate).unwrap();
+        // The graph asks wb what it can do, like `eva factory show` does.
+        let wb_help = "wb run --mode <m> --protect <path> --safety <level>";
+        let expected_graph = serde_json::to_value(build_graph_at_level(
+            &recipe,
+            &fstate,
+            Some(&parse_wb_capabilities(wb_help)),
+            WorkLevel::Safe,
+        ))
+        .unwrap();
+        assert_eq!(expected_graph["protection_enforced"], true);
+
+        let state = FactoriesState::with_test_seams(
+            Arc::new(EvaConfig::default()),
+            home.0.clone(),
+            Arc::new(StubHost {
+                wb_help: wb_help.into(),
+            }),
+            Arc::new(Instant::now),
+            Duration::from_secs(300),
+        );
+        let base = spawn_app(state).await;
+
+        tokio::task::spawn_blocking(move || {
+            let (st_list, list) = http_req("GET", &format!("{base}/api/local/factories"), None);
+            assert_eq!(st_list, 200);
+            assert_eq!(list["factories"].as_array().unwrap().len(), 1);
+            assert_eq!(list["factories"][0]["name"], "demo-graph");
+
+            let (st_get, detail) =
+                http_req("GET", &format!("{base}/api/local/factories/demo-graph"), None);
+            assert_eq!(st_get, 200);
+            assert_eq!(detail["recipe"]["name"], "demo-graph");
+
+            let (st_graph, graph) = http_req(
+                "GET",
+                &format!("{base}/api/local/factories/demo-graph/graph"),
+                None,
+            );
+            assert_eq!(st_graph, 200);
+            assert_eq!(graph, expected_graph);
+            // Verify all three guidance texts exist on every node.
+            for node in graph["nodes"].as_array().unwrap() {
+                assert!(!node["summary"].as_str().unwrap_or("").is_empty());
+                assert!(!node["why"].as_str().unwrap_or("").is_empty());
+                assert!(!node["risk"].as_str().unwrap_or("").is_empty());
+            }
+
+            let (st_del, del) = http_req(
+                "DELETE",
+                &format!("{base}/api/local/factories/demo-graph"),
+                None,
+            );
+            assert_eq!(st_del, 200);
+            assert_eq!(del["removed"], true);
+
+            let (st_after, _) =
+                http_req("GET", &format!("{base}/api/local/factories/demo-graph"), None);
+            assert_eq!(st_after, 404);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn look_route_reports_secret_file_path_only() {
+        let home = TempDir::new("look-home");
+        let repo = TempDir::new("look-repo");
+        let secret_sentinel = "dummy-value-must-never-appear-in-response-98765";
+        fs::write(repo.0.join(".env"), format!("EXAMPLE_TOKEN={secret_sentinel}\n")).unwrap();
+        fs::write(repo.0.join("Cargo.toml"), "[package]\nname = \"demo-repo\"\nversion = \"0.1.0\"\n").unwrap();
+
+        let state = FactoriesState::with_test_seams(
+            Arc::new(EvaConfig::default()),
+            home.0.clone(),
+            Arc::new(RealFactoryHost),
+            Arc::new(Instant::now),
+            Duration::from_secs(300),
+        );
+        let base = spawn_app(state).await;
+        let folder_q = repo.0.display().to_string();
+
+        tokio::task::spawn_blocking(move || {
+            let url = format!("{base}/api/local/look?folder={folder_q}");
+            let (st, report) = http_req("GET", &url, None);
+            assert_eq!(st, 200, "look report: {report}");
+            let raw = report.to_string();
+            assert!(
+                !raw.contains(secret_sentinel),
+                "look response MUST NEVER contain secret file contents"
+            );
+            let risks = report["risks"].as_array().unwrap();
+            assert!(
+                risks.iter().any(|r| {
+                    r["kind"] == "secret_file"
+                        && r["evidence"]
+                            .as_array()
+                            .is_some_and(|ev| ev.iter().any(|v| v == ".env"))
+                }),
+                "expected .env in secret_file risk evidence: {risks:?}"
+            );
+        })
+        .await
+        .unwrap();
+    }
+    struct MockRemoteClient {
+        machines: Vec<eva_machines::MachineSummary>,
+        factories: HashMap<String, Result<Vec<crate::remote_machines::RemoteFactoryItem>, String>>,
+    }
+
+    impl RemoteMachineClient for MockRemoteClient {
+        fn list_saved_machines(&self, _eva_home: &Path) -> Vec<eva_machines::MachineSummary> {
+            self.machines.clone()
+        }
+
+        fn list_remote_factories(
+            &self,
+            machine: &eva_machines::MachineSummary,
+        ) -> Result<Vec<crate::remote_machines::RemoteFactoryItem>, String> {
+            self.factories
+                .get(&machine.label)
+                .cloned()
+                .unwrap_or_else(|| Ok(Vec::new()))
+        }
+
+        fn list_remote_runs(
+            &self,
+            _machine: &eva_machines::MachineSummary,
+        ) -> Result<Vec<serde_json::Value>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn mock_machine(label: &str) -> eva_machines::MachineSummary {
+        eva_machines::MachineSummary {
+            label: label.to_string(),
+            target: "user@192.0.2.10".to_string(),
+            port: None,
+            os: None,
+            require_pq_kex: false,
+            checked: None,
+            last_check: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn list_factories_supports_local_named_all_unknown_and_offline_remote() {
+        let home = TempDir::new("remote-fac-home");
+        let repo = TempDir::new("remote-fac-repo");
+        fs::write(repo.0.join("factory.yaml"), "name: local-app\nchecks:\n  - cargo test\n").unwrap();
+        let store = FactoryStore::new(&home.0);
+        import_factory_from_folder(&store, &repo.0, None).unwrap();
+
+        let mut factories_map = HashMap::new();
+        factories_map.insert(
+            "fedora".to_string(),
+            Ok(vec![crate::remote_machines::RemoteFactoryItem {
+                name: "remote-api".to_string(),
+                folder: "/home/user/remote-api".to_string(),
+                level: FactoryLevel::Assisted,
+                source: "recipe".to_string(),
+                machine: "fedora".to_string(),
+                checks: vec!["cargo test".to_string()],
+                worker: "auto".to_string(),
+                checks_proven: true,
+            }]),
+        );
+        factories_map.insert(
+            "offline-box".to_string(),
+            Err("Could not reach 'offline-box': Connection timed out".to_string()),
+        );
+
+        let mock = Arc::new(MockRemoteClient {
+            machines: vec![mock_machine("fedora"), mock_machine("offline-box")],
+            factories: factories_map,
+        });
+        let state = FactoriesState::with_test_seams(
+            Arc::new(EvaConfig::default()),
+            home.0.clone(),
+            Arc::new(RealFactoryHost),
+            Arc::new(Instant::now),
+            Duration::from_secs(300),
+        )
+        .with_remote_client(mock);
+        let base = spawn_app(state).await;
+
+        tokio::task::spawn_blocking(move || {
+            // Default (local only)
+            let (st_local, body_local) = http_req("GET", &format!("{base}/api/local/factories"), None);
+            assert_eq!(st_local, 200);
+            assert_eq!(body_local["machine"], "local");
+            assert_eq!(body_local["factories"].as_array().unwrap().len(), 1);
+            assert_eq!(body_local["factories"][0]["name"], "local-app");
+            assert_eq!(body_local["machines"], json!(["fedora", "offline-box"]));
+            assert_eq!(body_local["warnings"].as_array().unwrap().len(), 0);
+
+            // Specific paired machine
+            let (st_fed, body_fed) =
+                http_req("GET", &format!("{base}/api/local/factories?machine=fedora"), None);
+            assert_eq!(st_fed, 200);
+            assert_eq!(body_fed["machine"], "fedora");
+            assert_eq!(body_fed["factories"].as_array().unwrap().len(), 1);
+            assert_eq!(body_fed["factories"][0]["name"], "remote-api");
+            assert_eq!(body_fed["factories"][0]["machine"], "fedora");
+
+            // All merged view (includes local + fedora + warning for offline-box without 500)
+            let (st_all, body_all) =
+                http_req("GET", &format!("{base}/api/local/factories?machine=all"), None);
+            assert_eq!(st_all, 200);
+            assert_eq!(body_all["machine"], "all");
+            assert_eq!(body_all["factories"].as_array().unwrap().len(), 2);
+            assert_eq!(body_all["warnings"].as_array().unwrap().len(), 1);
+            assert_eq!(body_all["warnings"][0]["machine"], "offline-box");
+
+            // Offline machine specifically -> 200 with warning, not 500
+            let (st_off, body_off) = http_req(
+                "GET",
+                &format!("{base}/api/local/factories?machine=offline-box"),
+                None,
+            );
+            assert_eq!(st_off, 200);
+            assert_eq!(body_off["factories"].as_array().unwrap().len(), 0);
+            assert_eq!(body_off["warnings"].as_array().unwrap().len(), 1);
+
+            // Unknown machine -> 400
+            let (st_bad, body_bad) = http_req(
+                "GET",
+                &format!("{base}/api/local/factories?machine=user@192.0.2.99"),
+                None,
+            );
+            assert_eq!(st_bad, 400);
+            assert_eq!(body_bad["code"], "unknown_machine");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn import_factory_endpoint_creates_recipe_and_rejects_duplicate() {
+        let home = TempDir::new("import-api-home");
+        let repo = TempDir::new("import-api-repo");
+        fs::write(
+            repo.0.join("factory.yaml"),
+            "checks:\n  - cargo test --locked\n",
+        )
+        .unwrap();
+
+        let state = FactoriesState::with_test_seams(
+            Arc::new(EvaConfig::default()),
+            home.0.clone(),
+            Arc::new(RealFactoryHost),
+            Arc::new(Instant::now),
+            Duration::from_secs(300),
+        );
+        let base = spawn_app(state).await;
+        let folder_str = repo.0.display().to_string();
+
+        tokio::task::spawn_blocking(move || {
+            let (st, body) = http_req(
+                "POST",
+                &format!("{base}/api/local/factories/import"),
+                Some(json!({ "folder": folder_str, "name": "imported-demo" })),
+            );
+            assert_eq!(st, 200, "import response: {body}");
+            assert_eq!(body["recipe"]["name"], "imported-demo");
+            assert_eq!(body["recipe"]["level"], "guarded");
+            assert_eq!(body["recipe"]["checks"], json!(["cargo test --locked"]));
+            assert_eq!(body["state"]["checks_proven"], false);
+
+            // Duplicate fails cleanly with 400
+            let (st_dup, _) = http_req(
+                "POST",
+                &format!("{base}/api/local/factories/import"),
+                Some(json!({ "folder": folder_str, "name": "imported-demo" })),
+            );
+            assert_eq!(st_dup, 400);
+        })
+        .await
+        .unwrap();
+    }
+
+    fn seed_factory(home: &Path, folder: &Path, name: &str, level: FactoryLevel) {
+        let store = FactoryStore::new(home);
+        let recipe = FactoryRecipe {
+            version: RECIPE_VERSION,
+            name: name.into(),
+            folder: folder.display().to_string(),
+            rules_file: None,
+            checks: vec!["echo ok".into()],
+            worker: "auto".into(),
+            level,
+            repair_passes: level.default_repair_passes(),
+            deliver: DeliverConfig::own_branch(),
+            limits: LimitsConfig {
+                minutes_per_run: Some(20),
+                runs_at_once: Some(1),
+                runs_per_day: Some(5),
+            },
+            plugins: vec![],
+            kits: vec![],
+            stages: ExtraStages::default(),
+            protected_paths: default_protected_paths(&["echo ok".into()], None),
+            notes: None,
+        };
+        let mut state = FactoryState {
+            checks_proven: true,
+            keep_in_folder: false,
+            folder_checksum: None,
+        };
+        store.save(&recipe, &mut state).unwrap();
+    }
+
+    #[tokio::test]
+    async fn work_level_ceiling_refuses_factory_levels_and_caps_stored_ones() {
+        let home = TempDir::new("ceiling-home");
+        let repo = TempDir::new("ceiling-repo");
+        // Stored before the computer was lowered: an Autonomous factory.
+        seed_factory(&home.0, &repo.0, "demo-capped", FactoryLevel::Autonomous);
+
+        let state = FactoriesState::with_test_seams(
+            Arc::new(EvaConfig::default()),
+            home.0.clone(),
+            Arc::new(StubHost {
+                wb_help: "wb run --mode <m> --merge-into <b> --protect <p> --safety <level>".into(),
+            }),
+            Arc::new(Instant::now),
+            Duration::from_secs(300),
+        );
+        let base = spawn_app(state).await;
+        let home_path = home.0.clone();
+        let repo_str = repo.0.display().to_string();
+
+        tokio::task::spawn_blocking(move || {
+            // No level file: Safe. Creating above Guarded is refused with the contract body.
+            let prepare = |level: &str, name: &str| {
+                http_req(
+                    "POST",
+                    &format!("{base}/api/local/factories/prepare"),
+                    Some(json!({
+                        "folder": repo_str, "name": name, "checks": ["echo ok"], "level": level,
+                        "limits": { "minutes_per_run": 20, "runs_at_once": 1, "runs_per_day": 5 }
+                    })),
+                )
+            };
+            let (st, b) = prepare("assisted", "demo-a");
+            assert_eq!(st, 409, "{b}");
+            assert_eq!(b["code"], "above_work_level");
+            assert_eq!(b["work_level"], "safe");
+            assert_eq!(b["needs"], "balanced");
+            assert_eq!(b["command"], "eva level balanced");
+            assert_eq!(
+                b["error"],
+                "An Assisted factory needs the Balanced level, but this computer is at the Safe level. A higher level can only be switched on at the computer Eva runs on: eva level balanced"
+            );
+            let (st, b) = prepare("autonomous", "demo-b");
+            assert_eq!(st, 409, "{b}");
+            assert_eq!(b["needs"], "turbo");
+            assert_eq!(b["command"], "eva level turbo");
+            let (st, b) = prepare("guarded", "demo-c");
+            assert_eq!(st, 200, "{b}");
+
+            // Prepared at Balanced, then lowered to Safe before confirming: confirm is refused.
+            eva_worklevel::set(&home_path, WorkLevel::Balanced, eva_worklevel::SetFrom::Computer).unwrap();
+            let (st, b) = prepare("assisted", "demo-d");
+            assert_eq!(st, 200, "{b}");
+            let confirm_id = b["confirm_id"].as_str().unwrap().to_string();
+            eva_worklevel::lower(&home_path, WorkLevel::Safe, eva_worklevel::SetFrom::App).unwrap();
+            let (st, b) = http_req(
+                "POST",
+                &format!("{base}/api/local/factories/confirm"),
+                Some(json!({ "confirm_id": confirm_id, "trust": true })),
+            );
+            assert_eq!(st, 409, "{b}");
+            assert_eq!(b["code"], "above_work_level");
+
+            // The level route refuses going above the ceiling.
+            let (st, b) = http_req(
+                "PUT",
+                &format!("{base}/api/local/factories/demo-capped/level"),
+                Some(json!({ "level": "assisted" })),
+            );
+            assert_eq!(st, 409, "{b}");
+            assert_eq!(b["needs"], "balanced");
+
+            // The stored Autonomous factory runs as Guarded and list, detail and graph say so.
+            let note = "Saved as Autonomous but runs as Guarded because this computer is at the Safe level.";
+            let (st, list) = http_req("GET", &format!("{base}/api/local/factories"), None);
+            assert_eq!(st, 200);
+            let item = &list["factories"][0];
+            assert_eq!(item["level"], "autonomous");
+            assert_eq!(item["effective_level"], "guarded");
+            assert_eq!(item["level_note"], note);
+            let (_, detail) = http_req("GET", &format!("{base}/api/local/factories/demo-capped"), None);
+            assert_eq!(detail["effective_level"], "guarded");
+            assert_eq!(detail["level_note"], note);
+            let (_, graph) = http_req("GET", &format!("{base}/api/local/factories/demo-capped/graph"), None);
+            assert_eq!(graph["level"], "autonomous");
+            assert_eq!(graph["effective_level"], "guarded");
+            assert_eq!(graph["level_note"], note);
+            assert_eq!(graph["protection_enforced"], true);
+
+            // A dry run uses the capped level and passes --safety safe to wb.
+            let (st, dry) = http_req(
+                "POST",
+                &format!("{base}/api/local/factories/demo-capped/run"),
+                Some(json!({ "task": "Add a test", "dry_run": true })),
+            );
+            assert_eq!(st, 200, "{dry}");
+            assert_eq!(dry["level"], "autonomous");
+            assert_eq!(dry["effective_level"], "guarded");
+            let args: Vec<&str> = dry["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
+            assert!(args.windows(2).any(|w| w == ["--safety", "safe"]), "{args:?}");
+            assert!(args.windows(2).any(|w| w == ["--mode", "hands-on"]), "{args:?}");
+            assert!(
+                dry["notices"].as_array().unwrap().iter().any(|n| n == note),
+                "{dry}"
+            );
+
+            // Once the computer is at Turbo the note goes away.
+            eva_worklevel::set(&home_path, WorkLevel::Turbo, eva_worklevel::SetFrom::Computer).unwrap();
+            let (_, detail) = http_req("GET", &format!("{base}/api/local/factories/demo-capped"), None);
+            assert_eq!(detail["effective_level"], "autonomous");
+            assert!(detail.get("level_note").is_none(), "{detail}");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn safe_factory_run_is_refused_when_wb_has_no_safety_option() {
+        let home = TempDir::new("old-wb-home");
+        let repo = TempDir::new("old-wb-repo");
+        seed_factory(&home.0, &repo.0, "demo-old-wb", FactoryLevel::Guarded);
+        let state = FactoriesState::with_test_seams(
+            Arc::new(EvaConfig::default()),
+            home.0.clone(),
+            Arc::new(StubHost {
+                wb_help: "wb run --mode <m> --protect <p>".into(),
+            }),
+            Arc::new(Instant::now),
+            Duration::from_secs(300),
+        );
+        let base = spawn_app(state).await;
+        tokio::task::spawn_blocking(move || {
+            let (st, b) = http_req(
+                "POST",
+                &format!("{base}/api/local/factories/demo-old-wb/run"),
+                Some(json!({ "task": "Add a test", "dry_run": true })),
+            );
+            assert_eq!(st, 400, "{b}");
+            assert!(
+                b["error"].as_str().unwrap().contains("no --safety option"),
+                "{b}"
+            );
+        })
+        .await
+        .unwrap();
+    }
+}

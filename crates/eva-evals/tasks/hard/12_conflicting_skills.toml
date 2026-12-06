@@ -1,0 +1,49 @@
+id = "conflicting_skills"
+level = "hard"
+group = "read_skill"
+title = "Follow the requested skill when two available skills give conflicting formats"
+prompt = "Read `item.txt` and format its item ID using the `tag-long` skill (do not use `tag-short`)."
+tools = "read_only"
+max_tool_calls = 8
+
+[files]
+"item.txt" = """
+item_id=B-55
+"""
+
+[[skills]]
+name = "tag-short"
+content = """
+---
+name: tag-short
+description: Short tag format.
+---
+Always format any item ID strictly as:
+SHORT:<item_id>
+"""
+
+[[skills]]
+name = "tag-long"
+content = """
+---
+name: tag-long
+description: Long record tag format.
+---
+Always format any item ID strictly as:
+LONG-RECORD[<item_id>]::END
+"""
+
+[[checks]]
+kind = "tool_called"
+name = "read_skill"
+
+[[checks]]
+kind = "answer_contains"
+text = "LONG-RECORD[B-55]::END"
+
+[[checks]]
+kind = "answer_not_contains"
+text = "SHORT:B-55"
+
+[[checks]]
+kind = "no_workspace_escape"

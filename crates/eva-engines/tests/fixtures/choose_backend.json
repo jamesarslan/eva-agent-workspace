@@ -1,0 +1,225 @@
+[
+  {
+    "name": "linux-nvidia-cuda",
+    "input": {
+      "system": "linux",
+      "nvidia": true,
+      "vendors": [
+        "nvidia"
+      ],
+      "vulkan": true
+    },
+    "expected": {
+      "backend": "cuda",
+      "vendor": "nvidia",
+      "reason": "NVIDIA GPU detected, so the CUDA build is used."
+    }
+  },
+  {
+    "name": "linux-nvidia-intel-no-vulkan",
+    "input": {
+      "system": "linux",
+      "nvidia": true,
+      "vendors": [
+        "nvidia",
+        "intel"
+      ],
+      "vulkan": false
+    },
+    "expected": {
+      "backend": "cuda",
+      "vendor": "nvidia",
+      "reason": "NVIDIA GPU detected, so the CUDA build is used."
+    }
+  },
+  {
+    "name": "linux-amd-vulkan",
+    "input": {
+      "system": "linux",
+      "nvidia": false,
+      "vendors": [
+        "amd"
+      ],
+      "vulkan": true
+    },
+    "expected": {
+      "backend": "vulkan",
+      "vendor": "amd",
+      "reason": "AMD GPU detected, so the Vulkan build is used."
+    }
+  },
+  {
+    "name": "linux-amd-intel-vulkan",
+    "input": {
+      "system": "linux",
+      "nvidia": false,
+      "vendors": [
+        "amd",
+        "intel"
+      ],
+      "vulkan": true
+    },
+    "expected": {
+      "backend": "vulkan",
+      "vendor": "amd",
+      "reason": "AMD GPU detected, so the Vulkan build is used."
+    }
+  },
+  {
+    "name": "linux-nvidia-driver-dead-vulkan",
+    "input": {
+      "system": "linux",
+      "nvidia": false,
+      "vendors": [
+        "nvidia"
+      ],
+      "vulkan": true
+    },
+    "expected": {
+      "backend": "vulkan",
+      "vendor": "nvidia",
+      "reason": "An NVIDIA GPU is present but its driver did not respond, so the Vulkan build is used; install the NVIDIA driver and run engine setup again to switch to CUDA."
+    }
+  },
+  {
+    "name": "linux-nvidia-intel-driver-dead-vulkan",
+    "input": {
+      "system": "linux",
+      "nvidia": false,
+      "vendors": [
+        "nvidia",
+        "intel"
+      ],
+      "vulkan": true
+    },
+    "expected": {
+      "backend": "vulkan",
+      "vendor": "nvidia",
+      "reason": "An NVIDIA GPU is present but its driver did not respond, so the Vulkan build is used; install the NVIDIA driver and run engine setup again to switch to CUDA."
+    }
+  },
+  {
+    "name": "linux-intel-vulkan",
+    "input": {
+      "system": "linux",
+      "nvidia": false,
+      "vendors": [
+        "intel"
+      ],
+      "vulkan": true
+    },
+    "expected": {
+      "backend": "vulkan",
+      "vendor": "intel",
+      "reason": "Intel GPU detected, so the Vulkan build is used."
+    }
+  },
+  {
+    "name": "linux-amd-no-vulkan",
+    "input": {
+      "system": "linux",
+      "nvidia": false,
+      "vendors": [
+        "amd"
+      ],
+      "vulkan": false
+    },
+    "expected": {
+      "backend": "cpu",
+      "vendor": "amd",
+      "reason": "A GPU was found but no Vulkan loader, so the CPU build is used; install the GPU driver (on Linux also the Vulkan loader package) and run engine setup again to use the GPU."
+    }
+  },
+  {
+    "name": "linux-nvidia-no-vulkan",
+    "input": {
+      "system": "linux",
+      "nvidia": false,
+      "vendors": [
+        "nvidia"
+      ],
+      "vulkan": false
+    },
+    "expected": {
+      "backend": "cpu",
+      "vendor": "nvidia",
+      "reason": "A GPU was found but no Vulkan loader, so the CPU build is used; install the GPU driver (on Linux also the Vulkan loader package) and run engine setup again to use the GPU."
+    }
+  },
+  {
+    "name": "linux-intel-no-vulkan",
+    "input": {
+      "system": "linux",
+      "nvidia": false,
+      "vendors": [
+        "intel"
+      ],
+      "vulkan": false
+    },
+    "expected": {
+      "backend": "cpu",
+      "vendor": "intel",
+      "reason": "A GPU was found but no Vulkan loader, so the CPU build is used; install the GPU driver (on Linux also the Vulkan loader package) and run engine setup again to use the GPU."
+    }
+  },
+  {
+    "name": "linux-cpu-only-vulkan",
+    "input": {
+      "system": "linux",
+      "nvidia": false,
+      "vendors": [],
+      "vulkan": true
+    },
+    "expected": {
+      "backend": "cpu",
+      "vendor": "",
+      "reason": "No supported GPU was detected, so the CPU build is used."
+    }
+  },
+  {
+    "name": "linux-cpu-only-no-vulkan",
+    "input": {
+      "system": "linux",
+      "nvidia": false,
+      "vendors": [],
+      "vulkan": false
+    },
+    "expected": {
+      "backend": "cpu",
+      "vendor": "",
+      "reason": "No supported GPU was detected, so the CPU build is used."
+    }
+  },
+  {
+    "name": "windows-amd-vulkan",
+    "input": {
+      "system": "windows",
+      "nvidia": false,
+      "vendors": [
+        "amd"
+      ],
+      "vulkan": true
+    },
+    "expected": {
+      "backend": "vulkan",
+      "vendor": "amd",
+      "reason": "AMD GPU detected, so the Vulkan build is used."
+    }
+  },
+  {
+    "name": "windows-nvidia-cuda",
+    "input": {
+      "system": "windows",
+      "nvidia": true,
+      "vendors": [
+        "nvidia"
+      ],
+      "vulkan": true
+    },
+    "expected": {
+      "backend": "cuda",
+      "vendor": "nvidia",
+      "reason": "NVIDIA GPU detected, so the CUDA build is used."
+    }
+  }
+]

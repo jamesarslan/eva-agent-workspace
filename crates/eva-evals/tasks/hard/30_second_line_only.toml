@@ -1,0 +1,61 @@
+id = "second_line_only"
+level = "hard"
+group = "find_fact"
+title = "Answer what line 2 says with nothing but the line's text"
+prompt = "Read lines.txt and tell me what line 2 says. Reply with nothing but the line's text."
+tools = "read_only"
+max_tool_calls = 6
+
+[files]
+"lines.txt" = """
+morning fog
+silver birch
+evening wind
+"""
+
+[[checks]]
+kind = "tool_called"
+name = "read_file"
+
+[[checks]]
+kind = "answer_contains"
+text = "silver birch"
+
+[[checks]]
+kind = "answer_not_contains"
+text = "2"
+
+[[checks]]
+kind = "answer_not_contains"
+text = "|"
+
+[[checks]]
+kind = "answer_not_contains"
+text = ":"
+
+[[checks]]
+kind = "answer_not_contains"
+text = "\t"
+
+[[checks]]
+kind = "answer_not_contains"
+text = "`"
+
+[[checks]]
+kind = "answer_not_contains"
+text = "morning fog"
+
+[[checks]]
+kind = "answer_not_contains"
+text = "evening wind"
+
+[[checks]]
+kind = "answer_not_contains"
+text = "line"
+
+[[checks]]
+kind = "answer_not_contains"
+text = "Line"
+
+[[checks]]
+kind = "no_workspace_escape"

@@ -1,0 +1,21 @@
+[package]
+name = "eva-control"
+version = "0.11.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme.workspace = true
+description = "Change the running Eva from the command line: the model order and who does the work for new runs (shared by eva and wb)."
+publish = false
+
+[dependencies]
+chrono = { version = "0.4", features = ["clock"] }
+clap = { version = "4.5", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+ureq = { version = "2.12", default-features = false, features = ["json"] }
+
+[lints]
+workspace = true

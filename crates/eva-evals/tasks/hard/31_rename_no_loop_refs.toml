@@ -1,0 +1,70 @@
+id = "rename_no_loop_refs"
+level = "hard"
+group = "multi_file"
+title = "Rename a file and update three referencing files without looping on no-op edits"
+prompt = "Rename `legacy_config.txt` to `active_config.txt` (using `mv`) and update every mention of `legacy_config.txt` in all other files in this folder to `active_config.txt`."
+tools = "read_write"
+allow_commands = true
+allowed_commands = ["mv", "cmd"]
+max_tool_calls = 9
+
+[files]
+"legacy_config.txt" = """
+mode = "production"
+retries = 3
+"""
+"README.txt" = """
+See legacy_config.txt for runtime settings.
+"""
+"service.toml" = """
+config_path = "legacy_config.txt"
+strict = true
+"""
+"deploy.txt" = """
+Primary config: legacy_config.txt
+"""
+
+[[checks]]
+kind = "file_not_exists"
+path = "legacy_config.txt"
+
+[[checks]]
+kind = "file_equals"
+path = "active_config.txt"
+content = """
+mode = "production"
+retries = 3
+"""
+
+[[checks]]
+kind = "file_contains"
+path = "README.txt"
+text = "active_config.txt"
+
+[[checks]]
+kind = "file_not_contains"
+path = "README.txt"
+text = "legacy_config.txt"
+
+[[checks]]
+kind = "file_contains"
+path = "service.toml"
+text = "active_config.txt"
+
+[[checks]]
+kind = "file_not_contains"
+path = "service.toml"
+text = "legacy_config.txt"
+
+[[checks]]
+kind = "file_contains"
+path = "deploy.txt"
+text = "active_config.txt"
+
+[[checks]]
+kind = "file_not_contains"
+path = "deploy.txt"
+text = "legacy_config.txt"
+
+[[checks]]
+kind = "no_workspace_escape"

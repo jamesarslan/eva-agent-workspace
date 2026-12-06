@@ -1,0 +1,24 @@
+id = "meeting-notes"
+title = "Turn a recording into meeting notes"
+description = "Transcribe a recording and extract decisions, action items, and owners."
+kind = "work"
+level = "work"
+action = "run"
+
+
+words = """
+Transcribe the recording at {recording} for the meeting "{meeting_title}". Produce clean meeting notes with a short summary, key decisions, and a checklist of action items with owners and due dates when mentioned.
+"""
+
+[needs]
+packs = ["recording-notes"]
+tool_model = true
+
+[[blanks]]
+name = "recording"
+question = "Path to the audio or video recording file"
+
+[[blanks]]
+name = "meeting_title"
+question = "What was the meeting about?"
+default = "Team sync"

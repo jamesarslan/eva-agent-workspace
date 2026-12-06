@@ -1,0 +1,19 @@
+id = "write-module-docs"
+title = "Write the missing documentation for one module"
+description = "Document public types, functions, invariants, and examples for a chosen module."
+kind = "factory"
+level = "build"
+action = "factory"
+
+
+words = """
+Read {module} carefully and write clear, plain-language documentation for its public types, functions, error cases, and usage examples. Keep comments accurate to the code without changing behaviour, and run all checks.
+"""
+
+[needs]
+code_folder = true
+factory = true
+
+[[blanks]]
+name = "module"
+question = "Which module or file path needs documentation?"

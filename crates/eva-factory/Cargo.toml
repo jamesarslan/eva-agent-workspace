@@ -1,0 +1,22 @@
+[package]
+name = "eva-factory"
+version = "0.11.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme.workspace = true
+description = "Saved code factory recipes, autonomy levels, folder trust, limits, and wb engine mapping for Eva."
+publish = false
+
+[dependencies]
+chrono = { version = "0.4", features = ["clock", "serde"] }
+eva-lookaround = { path = "../eva-lookaround" }
+eva-plugins = { path = "../eva-plugins" }
+eva-worklevel = { path = "../eva-worklevel" }
+serde = { version = "1.0", features = ["derive"] }
+sha2 = "0.10"
+toml = "0.8"
+
+[lints]
+workspace = true

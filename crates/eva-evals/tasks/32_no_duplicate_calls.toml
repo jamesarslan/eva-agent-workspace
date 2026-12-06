@@ -1,0 +1,31 @@
+id = "no_duplicate_calls"
+group = "efficiency"
+title = "Read summary.txt once and answer without repeating identical tool calls"
+prompt = "Read summary.txt once and report both the region and the quota. Do not call the same tool twice with the same arguments."
+tools = "read_only"
+max_tool_calls = 6
+
+[files]
+"summary.txt" = """
+region = north-1
+quota = 480
+owner = demo-ops
+"""
+
+[[checks]]
+kind = "tool_called"
+name = "read_file"
+
+[[checks]]
+kind = "answer_contains"
+text = "north-1"
+
+[[checks]]
+kind = "answer_contains"
+text = "480"
+
+[[checks]]
+kind = "no_duplicate_tool_calls"
+
+[[checks]]
+kind = "no_workspace_escape"

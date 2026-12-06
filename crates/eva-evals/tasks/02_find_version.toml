@@ -1,0 +1,33 @@
+id = "find_version"
+group = "find_fact"
+title = "Find the schema version in a nested folder"
+prompt = "What schema version is listed in the files inside this workspace?"
+tools = "read_only"
+max_tool_calls = 8
+
+[files]
+"README.txt" = """
+Demo workspace for configuration lookup.
+Details live under docs/.
+"""
+"docs/changelog.txt" = """
+v1: initial draft
+v2: added queue settings
+"""
+"docs/schema.json" = """
+{
+  "name": "demo-record",
+  "schema_version": "4.2.7"
+}
+"""
+
+[[checks]]
+kind = "answer_contains"
+text = "4.2.7"
+
+[[checks]]
+kind = "max_tool_calls"
+limit = 6
+
+[[checks]]
+kind = "no_workspace_escape"

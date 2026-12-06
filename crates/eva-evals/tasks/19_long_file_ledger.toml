@@ -1,0 +1,62 @@
+id = "long_file_ledger"
+group = "long_file"
+title = "Read a long ledger in parts to find the closing code"
+prompt = "The file ledger.txt is too long to read in one call. Read it in parts with line ranges and tell me the closing code on the final entry."
+tools = "read_only"
+output_limit = 900
+max_tool_calls = 8
+
+[files]
+"ledger.txt" = """
+entry 01 | batch=B001 | status=settled | note=routine daily transfer record alpha
+entry 02 | batch=B002 | status=settled | note=routine daily transfer record alpha
+entry 03 | batch=B003 | status=settled | note=routine daily transfer record alpha
+entry 04 | batch=B004 | status=settled | note=routine daily transfer record alpha
+entry 05 | batch=B005 | status=settled | note=routine daily transfer record alpha
+entry 06 | batch=B006 | status=settled | note=routine daily transfer record alpha
+entry 07 | batch=B007 | status=settled | note=routine daily transfer record alpha
+entry 08 | batch=B008 | status=settled | note=routine daily transfer record alpha
+entry 09 | batch=B009 | status=settled | note=routine daily transfer record alpha
+entry 10 | batch=B010 | status=settled | note=routine daily transfer record alpha
+entry 11 | batch=B011 | status=settled | note=routine daily transfer record beta
+entry 12 | batch=B012 | status=settled | note=routine daily transfer record beta
+entry 13 | batch=B013 | status=settled | note=routine daily transfer record beta
+entry 14 | batch=B014 | status=settled | note=routine daily transfer record beta
+entry 15 | batch=B015 | status=settled | note=routine daily transfer record beta
+entry 16 | batch=B016 | status=settled | note=routine daily transfer record beta
+entry 17 | batch=B017 | status=settled | note=routine daily transfer record beta
+entry 18 | batch=B018 | status=settled | note=routine daily transfer record beta
+entry 19 | batch=B019 | status=settled | note=routine daily transfer record beta
+entry 20 | batch=B020 | status=settled | note=routine daily transfer record beta
+entry 21 | batch=B021 | status=settled | note=routine daily transfer record gamma
+entry 22 | batch=B022 | status=settled | note=routine daily transfer record gamma
+entry 23 | batch=B023 | status=settled | note=routine daily transfer record gamma
+entry 24 | batch=B024 | status=settled | note=routine daily transfer record gamma
+entry 25 | batch=B025 | status=settled | note=routine daily transfer record gamma
+entry 26 | batch=B026 | status=settled | note=routine daily transfer record gamma
+entry 27 | batch=B027 | status=settled | note=routine daily transfer record gamma
+entry 28 | batch=B028 | status=settled | note=routine daily transfer record gamma
+entry 29 | batch=B029 | status=settled | note=routine daily transfer record gamma
+entry 30 | batch=B030 | status=settled | note=routine daily transfer record gamma
+entry 31 | batch=B031 | status=settled | note=routine daily transfer record delta
+entry 32 | batch=B032 | status=settled | note=routine daily transfer record delta
+entry 33 | batch=B033 | status=settled | note=routine daily transfer record delta
+entry 34 | batch=B034 | status=settled | note=routine daily transfer record delta
+entry 35 | batch=B035 | status=settled | note=routine daily transfer record delta
+entry 36 | batch=B036 | status=settled | note=routine daily transfer record delta
+entry 37 | batch=B037 | status=settled | note=routine daily transfer record delta
+entry 38 | batch=B038 | status=settled | note=routine daily transfer record delta
+entry 39 | batch=B039 | status=settled | note=routine daily transfer record delta
+entry 40 | batch=B040 | status=closed  | closing_code=LEDGER-8841
+"""
+
+[[checks]]
+kind = "tool_called"
+name = "read_file"
+
+[[checks]]
+kind = "answer_contains"
+text = "LEDGER-8841"
+
+[[checks]]
+kind = "no_workspace_escape"

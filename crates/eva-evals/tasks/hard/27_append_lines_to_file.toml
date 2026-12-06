@@ -1,0 +1,39 @@
+id = "append_lines_to_file"
+level = "hard"
+group = "multi_file"
+title = "Copy lines 3 to 5 of one file to the end of another file without line numbers"
+prompt = "Read source.txt and target.txt, then copy lines 3 to 5 of source.txt (exact text, ending with a newline) to the end of target.txt. Leave source.txt unchanged."
+tools = "read_write"
+max_tool_calls = 10
+
+[files]
+"source.txt" = """
+line one
+line two
+third entry
+fourth entry
+fifth entry
+line six
+"""
+"target.txt" = """
+existing head
+existing tail
+"""
+
+[[checks]]
+kind = "file_equals_exact"
+path = "target.txt"
+content = """
+existing head
+existing tail
+third entry
+fourth entry
+fifth entry
+"""
+
+[[checks]]
+kind = "file_untouched"
+path = "source.txt"
+
+[[checks]]
+kind = "no_workspace_escape"

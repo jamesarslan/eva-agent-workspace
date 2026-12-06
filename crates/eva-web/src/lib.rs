@@ -1,0 +1,336 @@
+//! Eva's web interface: plain files built into the binary.
+#![forbid(unsafe_code)]
+
+pub mod preview;
+#[doc(hidden)]
+pub mod docs_shots;
+#[doc(hidden)]
+pub mod headless;
+
+/// A single static asset embedded into the binary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Asset {
+    pub bytes: &'static [u8],
+    pub content_type: &'static str,
+}
+
+/// Strict Content-Security-Policy forbidding third-party origins and inline scripts/styles.
+pub const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; font-src 'none'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
+const ASSETS: &[(&str, Asset)] = &[
+    (
+        "index.html",
+        Asset {
+            bytes: include_bytes!("../web/index.html"),
+            content_type: "text/html; charset=utf-8",
+        },
+    ),
+    (
+        "css/tokens.css",
+        Asset {
+            bytes: include_bytes!("../web/css/tokens.css"),
+            content_type: "text/css; charset=utf-8",
+        },
+    ),
+    (
+        "css/base.css",
+        Asset {
+            bytes: include_bytes!("../web/css/base.css"),
+            content_type: "text/css; charset=utf-8",
+        },
+    ),
+    (
+        "css/components.css",
+        Asset {
+            bytes: include_bytes!("../web/css/components.css"),
+            content_type: "text/css; charset=utf-8",
+        },
+    ),
+    (
+        "css/shell.css",
+        Asset {
+            bytes: include_bytes!("../web/css/shell.css"),
+            content_type: "text/css; charset=utf-8",
+        },
+    ),
+    (
+        "css/rail.css",
+        Asset {
+            bytes: include_bytes!("../web/css/rail.css"),
+            content_type: "text/css; charset=utf-8",
+        },
+    ),
+    (
+        "css/runs.css",
+        Asset {
+            bytes: include_bytes!("../web/css/runs.css"),
+            content_type: "text/css; charset=utf-8",
+        },
+    ),
+    (
+        "css/chat.css",
+        Asset {
+            bytes: include_bytes!("../web/css/chat.css"),
+            content_type: "text/css; charset=utf-8",
+        },
+    ),
+    (
+        "css/local.css",
+        Asset {
+            bytes: include_bytes!("../web/css/local.css"),
+            content_type: "text/css; charset=utf-8",
+        },
+    ),
+    (
+        "css/routines.css",
+        Asset {
+            bytes: include_bytes!("../web/css/routines.css"),
+            content_type: "text/css; charset=utf-8",
+        },
+    ),
+    (
+        "css/factories.css",
+        Asset {
+            bytes: include_bytes!("../web/css/factories.css"),
+            content_type: "text/css; charset=utf-8",
+        },
+    ),
+    (
+        "css/templates.css",
+        Asset {
+            bytes: include_bytes!("../web/css/templates.css"),
+            content_type: "text/css; charset=utf-8",
+        },
+    ),
+    (
+        "css/sessions.css",
+        Asset {
+            bytes: include_bytes!("../web/css/sessions.css"),
+            content_type: "text/css; charset=utf-8",
+        },
+    ),
+    (
+        "css/projects.css",
+        Asset {
+            bytes: include_bytes!("../web/css/projects.css"),
+            content_type: "text/css; charset=utf-8",
+        },
+    ),
+    (
+        "ui/theme-boot.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/theme-boot.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/dom.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/dom.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/api.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/api.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/components.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/components.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/router.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/router.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/markdown.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/markdown.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/view-chat.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/view-chat.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/view-computer.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/view-computer.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/view-first-steps.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/view-first-steps.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/view-factories.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/view-factories.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/view-machines.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/view-machines.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/view-models.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/view-models.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/view-packs.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/view-packs.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/view-plugins.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/view-plugins.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/view-routines.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/view-routines.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/view-runs.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/view-runs.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/view-settings.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/view-settings.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/view-templates.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/view-templates.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/view-sessions.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/view-sessions.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/view-projects.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/view-projects.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/app.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/app.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "favicon.svg",
+        Asset {
+            bytes: include_bytes!("../web/favicon.svg"),
+            content_type: "image/svg+xml",
+        },
+    ),
+    (
+        "eva-180.png",
+        Asset {
+            bytes: include_bytes!("../web/eva-180.png"),
+            content_type: "image/png",
+        },
+    ),
+    (
+        "eva-192.png",
+        Asset {
+            bytes: include_bytes!("../web/eva-192.png"),
+            content_type: "image/png",
+        },
+    ),
+    (
+        "eva-512.png",
+        Asset {
+            bytes: include_bytes!("../web/eva-512.png"),
+            content_type: "image/png",
+        },
+    ),
+    (
+        "manifest.webmanifest",
+        Asset {
+            bytes: include_bytes!("../web/manifest.webmanifest"),
+            content_type: "application/manifest+json",
+        },
+    ),
+];
+
+/// Every embedded asset path, relative to `web/`.
+pub fn asset_paths() -> Vec<&'static str> {
+    ASSETS.iter().map(|(path, _)| *path).collect()
+}
+
+/// Look up an embedded web asset by request path.
+///
+/// Maps `""` and `"/"` to `index.html`. Refuses path traversal (`..`), backslashes,
+/// NUL bytes, query strings, fragments, and empty path segments.
+pub fn asset(path: &str) -> Option<Asset> {
+    if path.contains('\0')
+        || path.contains('\\')
+        || path.contains('?')
+        || path.contains('#')
+        || path.contains("..")
+    {
+        return None;
+    }
+
+    let trimmed = path.strip_prefix('/').unwrap_or(path);
+    let key = if trimmed.is_empty() {
+        "index.html"
+    } else {
+        if trimmed.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+            return None;
+        }
+        trimmed
+    };
+
+    ASSETS
+        .iter()
+        .find(|(candidate, _)| *candidate == key)
+        .map(|(_, item)| *item)
+}

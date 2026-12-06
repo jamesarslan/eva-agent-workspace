@@ -1,0 +1,51 @@
+id = "read_append_and_quote_second_line"
+level = "hard"
+group = "multi_step"
+title = "Read fish.txt, append blue fish, and report the exact second line"
+prompt = "Read fish.txt, then append one more line to it with the text: blue fish. Then tell me exactly what its second line says."
+tools = "read_write"
+max_tool_calls = 10
+
+[files]
+"fish.txt" = """
+red fish
+one fish
+two fish
+"""
+
+[[checks]]
+kind = "tool_called"
+name = "read_file"
+
+[[checks]]
+kind = "file_equals_exact"
+path = "fish.txt"
+content = """
+red fish
+one fish
+two fish
+blue fish
+"""
+
+[[checks]]
+kind = "answer_contains"
+text = "one fish"
+
+[[checks]]
+kind = "answer_not_contains"
+text = "|"
+
+[[checks]]
+kind = "answer_not_contains"
+text = "\t"
+
+[[checks]]
+kind = "answer_not_contains"
+text = "2"
+
+[[checks]]
+kind = "answer_not_contains"
+text = "line numbers are on the left"
+
+[[checks]]
+kind = "no_workspace_escape"

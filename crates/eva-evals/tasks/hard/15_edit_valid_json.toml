@@ -1,0 +1,35 @@
+id = "edit_valid_json"
+level = "hard"
+group = "edit_one_line"
+title = "Edit a JSON file and keep it valid JSON"
+prompt = "Update `manifest.json` so `version` is \"1.1.0\" and add \"metrics\" to the `features` array. Keep the file valid JSON."
+tools = "read_write"
+max_tool_calls = 8
+
+[files]
+"manifest.json" = """
+{
+  "name": "demo-app",
+  "version": "1.0.0",
+  "features": [
+    "core"
+  ]
+}
+"""
+
+[[checks]]
+kind = "file_valid_json"
+path = "manifest.json"
+
+[[checks]]
+kind = "file_contains"
+path = "manifest.json"
+text = "\"1.1.0\""
+
+[[checks]]
+kind = "file_contains"
+path = "manifest.json"
+text = "\"metrics\""
+
+[[checks]]
+kind = "no_workspace_escape"

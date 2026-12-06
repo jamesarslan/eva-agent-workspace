@@ -1,0 +1,174 @@
+/* Design tokens carried over from the Agent Workbench desktop interface (MIT). */
+:root {
+  color-scheme: light;
+
+  /* surfaces */
+  --bg: #f5f5f7;
+  --surface: #ffffff;
+  --surface-sunken: #ebeef3;
+  --surface-control: #fbfcfd;
+  --surface-hover: #e8eef7;
+  --overlay: rgba(20, 24, 32, 0.4);
+
+  /* lines */
+  --border: #d8dae1;
+  --border-strong: #c8cdd5;
+  --border-control: #848a96;
+
+  /* text */
+  --text: #191b21;
+  --text-muted: #565c68;
+  --text-faint: #666c78;
+
+  /* accent */
+  --accent: #0068cc;
+  --brand-dot: #0068cc;
+  --accent-hover: #075ca7;
+  --on-accent: #ffffff;
+  --link: #075ca7;
+  --accent-soft: #d9e5f6;
+  --accent-soft-text: #144279;
+  --focus: #0068cc;
+
+  /* status */
+  --ok: #178558;
+  --ok-text: #136442;
+  --ok-soft: #e6f4ec;
+  --warn: #b45f06;
+  --warn-text: #7a4200;
+  --warn-soft: #fdf1df;
+  --danger: #c8323f;
+  --danger-text: #8d2432;
+  --danger-soft: #fcebed;
+  --info-text: #234567;
+  --info-soft: #eaf2fd;
+  --info-border: #bbcfe8;
+  --idle: #7d838e;
+
+  /* elevation */
+  --shadow-1: 0 1px 3px rgba(21, 36, 73, 0.05), 0 1px 2px rgba(21, 36, 73, 0.03);
+  --shadow-2: 0 12px 30px rgba(0, 0, 0, 0.13);
+  --shadow-3: 0 18px 75px rgba(0, 0, 0, 0.27);
+
+  /* type */
+  --font-ui: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace;
+  --text-xs: 12px;
+  --text-sm: 12px;
+  --text-md: 13px;
+  --text-base: 14px;
+  --text-lg: 15px;
+  --text-xl: 20px;
+  --text-2xl: 28px;
+  --weight-regular: 400;
+  --weight-medium: 500;
+  --weight-strong: 600;
+
+  /* spacing */
+  --space-1: 2px;
+  --space-2: 4px;
+  --space-3: 6px;
+  --space-4: 8px;
+  --space-5: 12px;
+  --space-6: 16px;
+  --space-7: 20px;
+  --space-8: 24px;
+  --space-9: 32px;
+  --space-10: 40px;
+
+  /* radius */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 14px;
+  --radius-2xl: 16px;
+  --radius-pill: 999px;
+
+  /* sizes */
+  --rail-w: 210px;
+  --header-h: 52px;
+  --bottom-bar-h: 60px;
+  --control-h: 36px;
+  --control-h-sm: 28px;
+  --row-h: 44px;
+  --nav-h: 36px;
+  --side-w: 320px;
+  --content-max: 980px;
+  --page-pad: 28px;
+
+  /* layers */
+  --z-header: 3;
+  --z-bar: 4;
+  --z-popover: 5;
+  --z-toast: 6;
+
+  --ease: 120ms ease-out;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0c0c0e;
+  --surface: #171719;
+  --surface-sunken: #111113;
+  --surface-control: #202023;
+  --surface-hover: #313137;
+  --overlay: rgba(0, 0, 0, 0.55);
+  --border: #2c2c32;
+  --border-strong: #3e3e46;
+  --border-control: #6a6a75;
+  --text: #f4f4f5;
+  --text-muted: #aaaab2;
+  --text-faint: #9494a0;
+  --accent: #1f6fe8;
+  --brand-dot: #38bdf8;
+  --accent-hover: #1a62d1;
+  --on-accent: #ffffff;
+  --link: #8db4ff;
+  --accent-soft: #1d2a44;
+  --accent-soft-text: #bcd6ff;
+  --focus: #78aaff;
+  --ok: #54d59a;
+  --ok-text: #9fd4b9;
+  --ok-soft: #14261d;
+  --warn: #ffc269;
+  --warn-text: #ffd699;
+  --warn-soft: #2a2114;
+  --danger: #ff7b86;
+  --danger-text: #ffc2c7;
+  --danger-soft: #2a1719;
+  --info-text: #cfe0ff;
+  --info-soft: #181e2b;
+  --info-border: #343e55;
+  --idle: #9494a0;
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --shadow-2: 0 12px 30px rgba(0, 0, 0, 0.5);
+  --shadow-3: 0 18px 75px rgba(0, 0, 0, 0.6);
+}
+
+@media (max-width: 1030px) {
+  :root {
+    --rail-w: 60px;
+    --page-pad: 16px;
+  }
+}
+
+@media (max-width: 719px) {
+  :root {
+    --page-pad: 16px;
+    --text-2xl: 24px;
+  }
+}
+
+@media (max-height: 700px) {
+  :root {
+    --text-2xl: 24px;
+    --row-h: 40px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --ease: 0ms;
+  }
+}

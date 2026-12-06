@@ -1,0 +1,105 @@
+# Feature Parity
+
+Eva replaces four earlier programs: an older daemon, an older run tool, an older desktop program, and the phone app that talks to the daemon. This file lists the abilities carried over from them. Every `kept` row names one or more test functions in this workspace that prove the ability still works.
+
+The test `parity_doc_matches_workspace_tests` (`crates/xtask/tests/parity.rs`) reads this file and fails when a listed test disappears or a row lacks a valid verdict (`kept`, `kept, unproven`, `bring back`, `moved` or `dropped`). If your change removes, renames or changes one of these abilities or tests, update its row in the same pull request.
+
+## Older daemon
+
+| Ability | Verdict | Proof or notes |
+| --- | --- | --- |
+| Every web route answers as before | kept | `eva-daemon::legacy_and_phone_routes_serve_expected_fields` |
+| Sign-in with a token | kept | `eva-daemon::bearer_accepts_matching_token`, `eva-daemon::bearer_rejects_missing_wrong_or_malformed`, `eva-daemon::router_bearer_layer_guards_api_except_health`, `eva-daemon::token_set_accepts_right_token_rejects_wrong_token_and_health_omits_not_set_up` |
+| Chat with model lanes that fall back in order | kept | `eva-daemon::old_models_config_and_new_lanes_config_make_identical_calls_in_order`, `eva-router::router_reports_hops_and_failover_to_progress`, `eva-turns::failover_when_first_lane_down_and_second_answers_clean_session`, `eva-daemon::harness_failover_before_output_emits_progress_and_answers_on_backup` |
+| Command-line lanes | kept | `eva-router::cli_lane_pipes_history_and_without_cli_lanes_filters_it`, `eva-router::cli_lane_respects_unbounded_vs_timed_limits_and_reports_timeout_in_plain_words`, `eva-router::probe_all_checks_vertex_openai_and_cli_lanes` |
+| Eva's actions (start a run, change memory, save to a space, queue a draft) in the classic chat engine | kept | `eva-daemon::patch_memory_writes_state_and_audit_and_enforces_capability`, `eva-daemon::save_space_writes_page_and_audit_and_enforces_capability`, `eva-daemon::queue_draft_runs_evidence_gate_and_blocks_secret_hit`, `eva-daemon::delegate_forge_blocks_readonly_lane_and_low_capability`, `eva-daemon::chat_delegation_launches_through_the_resolver` |
+| Eva's actions (start a run, change memory, save to a space, queue a draft) in the new chat engine | kept | `eva-daemon::five_tools_valid_and_invalid_arguments_and_side_effects`, `eva-daemon::start_workbench_run_approval_approved_declined_and_unattended`, `eva-daemon::queue_draft_blocked_by_evidence_gate_records_notice_and_holds_draft` |
+| Live look-ups by a helper agent in the classic engine | kept | `eva-daemon::detects_live_mcp_queries_and_parses_omp_ndjson`, `eva-daemon::chat_lane_routes_multi_source_to_parallel_and_single_source_unchanged`, `eva-daemon::parallel_turn_isolates_sources_marks_unchecked_ones_and_saves_reply` |
+| Live look-ups by a helper agent in the new engine | kept | `eva-daemon::five_tools_valid_and_invalid_arguments_and_side_effects`, `eva-daemon::tool_list_workbench_block_and_lookup_presence_by_capability_and_omp` |
+| Notes with speech | kept | `eva-daemon::whole_pipeline_on_a_fake_server_with_checkpoint_resume`, `eva-daemon::utterance_split_matches_reference_rules`, `eva-daemon::merge_rule_joins_same_language_neighbours_up_to_28s` |
+| Recordings | kept | `eva-daemon::idempotent_insert_list_paging_and_overview`, `eva-daemon::state_machine_transitions`, `eva-daemon::requeue_rules_and_boot_recovery`, `eva-daemon::chat_message_wraps_recording_as_data_with_or_without_comment` |
+| Memory | kept | `eva-daemon::core_state_yaml_caps_tokens_and_fts_archive_recalls`, `eva-daemon::patch_memory_writes_state_and_audit_and_enforces_capability` |
+| Built-in routines | kept | `eva-daemon::overlap_is_skipped_and_recorded_and_a_slow_run_holds_the_routine`, `eva-daemon::timeout_reports_once_delivers_nothing_and_blocks_overlap_until_the_work_ends`, `eva-daemon::restart_mid_run_is_interrupted_once_and_never_rerun_for_its_slot`, `eva-daemon::missed_slot_is_recorded_once_and_noticed_once` |
+| Routines made from plain words | kept | `eva-daemon::draft_parser_table`, `eva-daemon::custom_routines_http_auth_crud_validation_limits_and_builtin_separation`, `eva-daemon::custom_routine_run_answers_and_is_readable_in_chat_even_in_classic_mode` |
+| Message-bot notices and approvals | kept | `eva-daemon::callback_data_round_trips_and_fits_telegrams_64_bytes`, `eva-daemon::workbench_cards_need_a_confirm_naming_the_command_other_cards_do_not`, `eva-daemon::progress_message_renders_live_line_and_recent_steps`, `eva-daemon::telegram_runs_message`, `eva-daemon::watcher_blocked_approvals_use_plain_guard_detail_and_hide_secrets` |
+| Approvals of the new engine sent to the message bot | kept | `eva-daemon::harness_chat_approval_forwards_to_mock_telegram_and_resolves_cleanly`, `eva-daemon::harness_chat_approval_degrades_cleanly_when_telegram_disabled_or_missing` |
+| Evidence gate for drafts | kept | `eva-daemon::deterministic_secret_scanner_catches_tokens_and_hard_blocks`, `eva-daemon::tier4_safe_degrade_and_low_evidence_always_block_send`, `eva-daemon::queue_draft_runs_evidence_gate_and_blocks_secret_hit` |
+| Database opens a file of the older version and the older version opens it again afterwards | kept | `eva-daemon::database_forward_and_backward_compatibility`, `eva-daemon::database_from_before_projects_opens_and_lists_old_chats_unchanged` |
+| Settings file that does not parse is reported | kept | `eva-daemon::unparseable_settings_file_returns_plain_sentence_with_path_line_col_reason`, `eva-daemon::daemon_stops_with_plain_error_and_does_not_start_on_unparseable_settings_file` |
+| Streamed chat carries each piece under both field names | kept | `eva-daemon::filtered_delta_emit_and_flush_send_both_delta_and_text`, `eva-daemon::chat_stream_delta_events_include_both_names_for_both_engines` |
+
+## Older run tool
+
+| Ability | Verdict | Proof or notes |
+| --- | --- | --- |
+| Worktree per run | kept | `wb::untracked_only_clean_file_commits_with_real_sha_and_not_run_blocks_merge`, `wb::agent_committed_work_guardrails_empty_run_and_commit_failures`, `wb::closing_event_kinds_and_repo_git_exclude_across_outcomes` |
+| Plan, build, check | kept | `wb::three_stage_run_cost_equals_sum_in_list_status_and_distil_event`, `wb::explain_loop_checkpoint_and_resume_replay`, `wb::verification_gate_distinguishes_not_run_pass_fail_and_blocked` |
+| Repair passes | kept | `wb::retry_pass_all_fail_blocked_and_live_pass_progress`, `wb::retry_is_progress_and_all_passes_fail_emits_single_terminal_failure_with_check_reason` |
+| Guard against secrets and risky files | kept | `wb::whole_patch_guardrails_catches_secrets_in_untracked_only_and_mixed_files`, `wb::detects_trojan_bidi_and_secrets`, `wb::guardrails_blocks_when_findings_present` |
+| Never working on the main branch | kept | `wb::guardrails_blocks_when_run_committed_to_main_or_modified_main_files`, `wb::guardrails_blocks_when_run_commits_directly_to_main_with_nothing_on_its_branch`, `wb::guardrails_blocks_when_run_commits_to_both_via_cherry_pick` |
+| Three modes (ask before building, build without asking, unattended) | kept | `wb::explain_loop_checkpoint_and_resume_replay`, `wb::none_of_the_flags_matches_baseline_events_and_batch_supports_env_vars`, `eva-factory::graph_invariants_across_levels`, `eva-cli::levels_dry_run_autonomous_gates_and_no_plain_merge`, `wb::safe_waits_on_the_plan_then_stops_at_a_risky_command`, `eva-cli::factory_levels_follow_the_work_level` |
+| Approvals, inbox, and watch | kept | `wb::approval_prerequisite_blocks_unapproved_or_incomplete_checkpoints`, `wb::critic_pass_revise_then_pass_and_never_satisfied`, `wb::suppresses_heartbeats_dedupes_restarts_and_suppresses_stale_approvals`, `wb::failed_and_blocked_suppress_stale_approvals_and_emit_digest` |
+| Batches with "after" links | kept | `wb::batch_after_links_enforce_dependency_order_and_reject_cycles` |
+| Swarm with a verifier | kept | `wb::rejects_overlapping_ownership_pre_launch`, `wb::composes_disjoint_patches_and_deterministic_checks_outrank_model_vote` |
+| Prove | kept | `wb::prove_runs_multiple_harnesses_and_reports_comparison` |
+| A check that was repaired is not reported as a failure | kept | `wb::retry_pass_all_fail_blocked_and_live_pass_progress`, `wb::repaired_high_reviewer_finding_emits_no_failure_notice_and_unrepaired_emits_one` |
+| An agent's own commits are kept | kept | `wb::agent_committed_work_completes_merges_and_scans_intermediate_commits`, `wb::agent_committed_work_guardrails_empty_run_and_commit_failures` |
+| Plan critic | kept | `wb::critic_pass_revise_then_pass_and_never_satisfied`, `wb::critic_and_reviewer_json_parsers_validate_schema_and_reject_garbage` |
+| Three reviewers | kept | `wb::reviewers_approve_repair_block_and_use_base_commit_rules`, `wb::unreadable_answer_twice_is_no_verdict_and_blocks_only_with_strict_review` |
+| Test of the tests | kept | `wb::negative_test_fails_on_base_passes_on_base_skipped_and_cleans_up_worktree`, `wb::test_file_path_matcher_covers_defaults_and_custom_patterns` |
+| Policy file with forbidden commands and a size limit for a change | kept | `wb::policy_file_enforces_size_limits_forbidden_commands_and_protected_paths` |
+| Test command found by itself for several languages | kept | `wb::auto_detect_runs_executable_gates_run_sh_and_returns_not_run_for_empty_repo` |
+| Builders that only answer with text can write files | kept | `wb::text_only_builder_applies_clean_blocks_rejects_unsafe_and_skips_when_tools_edited` |
+| A lesson kept from each run | kept | `wb::lessons_ledger_records_redacts_injects_and_clears` |
+| A model per role | kept | `wb::per_role_profiles_route_spec_build_and_review_to_assigned_harnesses` |
+| What a run would load, shown before it starts | kept | `wb::run_preview_shows_rules_policy_checks_and_lessons_without_executing` |
+| Friction ledger and tuning from it | kept | `wb::lessons_ledger_records_redacts_injects_and_clears` |
+| Set of curated skills shipped with the tool | kept | `wb::curated_skills_list_show_and_inject_into_run_and_preview` |
+| Local model found by itself and not on one fixed port | kept | `wb::local_auto_discovers_running_server_on_non_default_port` |
+| Task templates | moved | Moved to factory jobs in `eva-factory` and `eva factory`. |
+| Tool sets per run | moved | Moved to plugins and starter kits named by a factory job. |
+| Protected paths, a named merge target, forbidden commands, and a size limit for a change | kept | `wb::policy_file_enforces_size_limits_forbidden_commands_and_protected_paths`, `wb::protect_pauses_approves_rejects_and_blocks_in_dark_mode`, `wb::merge_into_side_branch_leaves_dirty_checkout_untouched_and_refuses_main_without_allow_main`, `wb::balanced_pauses_on_a_risky_command_turbo_does_not`, `wb::safe_stops_at_a_built_in_protected_path_and_refuses_workers_it_cannot_hold` |
+
+## Older desktop program
+
+| Ability | Verdict | Proof or notes |
+| --- | --- | --- |
+| Look at this computer's hardware | kept | `eva-hardware::test_detect_linux_merges_sysfs_and_nvidia_smi`, `eva-hardware::test_detect_windows_reads_registry`, `eva-hardware::test_detect_apple_reads_metal_or_estimates`, `eva-cli::hardware_json_has_expected_keys` |
+| Recommend a model that fits | kept | `eva-recommend::golden_cases_match_python_exactly`, `eva-recommend::test_apple_matrix`, `eva-recommend::test_other_backends_get_a_fitting_pick`, `eva-cli::recommend_reports_given_and_assumed_facts` |
+| Install an engine | kept | `eva-engines::test_install_unpacks_and_marks`, `eva-engines::test_install_unpacks_a_windows_zip`, `eva-engines::test_install_refuses_to_replace_a_running_engine`, `eva-cli::install_declines_on_no_and_succeeds_with_yes_and_backend_override` |
+| List and download models with checked sums | kept | `eva-catalog::test_shipped_catalog_is_valid`, `eva-catalog::fetch_downloads_and_verifies_over_loopback`, `eva-catalog::fetch_checksum_mismatch_removes_part`, `eva-cli::models_get_fetches_verifies_sends_env_token_and_never_prints_it`, `eva-cli::models_get_refuses_wrong_checksum` |
+| Start and stop a model server | kept | `eva-engines::start_status_logs_and_stop_lifecycle`, `eva-engines::stop_never_kills_reused_pid_and_removes_stale_record`, `eva-cli::serve_start_status_logs_and_stop_plain_and_json` |
+| A key on the model server | kept | `eva-engines::start_generates_key_stores_in_vault_writes_owner_only_file_and_cleans_on_stop`, `eva-cli::serve_requires_key_protects_endpoints_and_cleans_up_key_file`, `eva-cli::refusal_without_key_shows_plain_sentence_in_endpoints_lanes_and_doctor` |
+| Find and attach a running model server | kept | `eva-endpoints::recorded_ollama_is_classified`, `eva-endpoints::recorded_lmstudio_is_classified`, `eva-endpoints::llamacpp_identified_by_header_with_loaded_context`, `eva-endpoints::scan_describes_and_skips_the_managed_port`, `eva-setup::endpoint_scan_offers_first_healthy_local_server`, `eva-cli::endpoints_probes_canned_loopback_server` |
+| Hosted services by address and key | kept | `eva-cli::add_checks_four_outcomes_and_never_leaks_planted_key`, `eva-cli::add_list_and_remove_with_vault_checks_key_and_never_leaks_secret`, `eva-daemon::env_and_vault_lanes_send_bearer_keys_skip_not_ready_and_never_leak_secret`, `eva-router::openai_lane_sends_configured_bearer_key_and_not_ready_lane_is_skipped` |
+| Hosted service that speaks the Messages form | kept | `eva-router::messages_api_lane_sends_headers_system_and_parses_content_blocks` |
+| Import earlier chats of coding agents | kept | `eva-sessions::test_full_turns_omp_and_pi`, `eva-sessions::test_full_turns_claude`, `eva-sessions::test_full_turns_codex_plain_and_zst`, `eva-sessions::test_full_turns_opencode`, `eva-sessions::carry_over_tool_session_and_idempotence`, `eva-cli::history_carry_imports_local_tool_session_and_marks_origin` |
+| Other computers over SSH with the post-quantum rule | kept | `eva-machines::test_parse_kex_algorithm_and_is_pq_kex`, `eva-machines::test_check_reports_pq_kex_on_posix_and_windows`, `eva-machines::test_require_pq_kex_defaults_off_and_passes_kex_option_to_every_ssh_call`, `eva-cli::forward_refuses_classic_kex_when_require_pq_is_on` |
+| Forwards to a model server on another computer | kept | `eva-machines::test_forward_reuses_live_record_and_prefers_saved_port`, `eva-machines::test_forward_argv_binds_loopback_only_and_carries_no_secrets`, `eva-machines::test_list_forwards_open_count_and_unforward_live_stale_and_reused_pid`, `eva-cli::forward_picks_free_port_and_prints_next_step` |
+| Starter kits | kept | `eva-kits::test_shipped_kits_load`, `eva-kits::test_detect_table`, `eva-kits::test_plan_through_project_setup`, `eva-cli::kits_list_suggest_show_and_plan_against_temp_folder` |
+| Packs | kept | `eva-packs::plan_all_builtin_packs_across_hardware_profiles`, `eva-packs::apply_stop_halfway_and_resume_without_repeating_finished_steps`, `eva-packs::two_packs_sharing_a_model_keep_it_until_both_removed_and_never_touch_user_files`, `eva-cli::packs_list_show_plan_setup_and_remove_offline`, `eva-daemon::packs_routes_token_shapes_lifecycle_stop_resume_409_and_shared_remove` |
+| Health checks | kept | `eva-doctor::test_rows_follow_the_contract`, `eva-doctor::test_counts_and_render`, `eva-doctor::test_settings_file_states`, `eva-doctor::test_sign_in_token_states`, `eva-cli::doctor_json_has_expected_keys` |
+| Start with the computer | kept | `eva-setup::linux_full_setup_and_idempotence`, `eva-setup::macos_setup_idempotence_and_uninstall`, `eva-setup::windows_rules_data_dir_inheritance_and_schtasks_autostart`, `eva-setup::pins_systemd_unit_text`, `eva-setup::pins_launchd_plist_text`, `eva-setup::pins_windows_schtasks_command_lines` |
+| Uninstall that leaves another install alone | kept | `eva-setup::linux_foreign_unit_is_never_overwritten_stopped_or_removed`, `eva-setup::macos_and_windows_foreign_units_are_protected`, `xtask::install_sh_uninstall_leaves_other_eva_unit_and_default_data_alone`, `xtask::install_sh_uninstall_macos_launchd_ownership` |
+| Light and dark | kept | `eva-web::preview_desktop_and_phone_light_and_dark_in_headless_browser`, `eva-web::brand_mark_renders_with_nonzero_size_in_light_dark_and_phone_in_headless_browser` |
+| Open a coding agent in a folder with a chosen model | kept | `wb::launch_coding_agent_passes_chosen_model_and_plugin_handoff_safely` |
+| List of running sessions with End | kept | `eva-web::sessions_view_level_gating_detail_end_and_resume_in_headless_browser`, `eva-web::preview_serves_sessions_detail_end_resume_and_custom_mcp_servers` |
+| What each coding agent reads in a folder | kept | `eva-lookaround::inspect_agent_files_identifies_each_agents_instruction_files`, `eva-cli::look_agents_prints_and_emits_json` |
+| Folder trust | kept | `wb::folder_trust_blocks_untrusted_launch_and_persists_trust_and_revoke` |
+| Plugins handed to coding agents | kept | `wb::launch_coding_agent_passes_chosen_model_and_plugin_handoff_safely` |
+| Setup steps that act from the web page | kept | `eva-web::first_steps_actions_run_live_checks_directly_from_web_page` |
+| MCP servers added by command or address | kept | `eva-daemon::custom_mcp_routes_enforce_auth_crud_and_sandbox_approval`, `eva-web::plugins_custom_mcp_servers_crud_and_sandbox_confirm_in_headless_browser` |
+| More kinds of hosted service and a context size per connection | kept | `eva-router::lane_config_supports_provider_kinds_and_custom_context_window` |
+| Pairing through SSH and taking the key back on remove | kept | `eva-machines::remove_machine_revokes_tagged_ssh_key_and_reports_offline_warning` |
+| A daemon with no sign-in token serves nothing but a health line | kept | `eva-daemon::no_token_refuses_every_route_group_and_keeps_health_and_sign_in_shell_open`, `eva-daemon::bearer_unset_or_blank_refuses_everything` |
+
+## Phone program
+
+| Ability | Verdict | Proof or notes |
+| --- | --- | --- |
+| Routes called by the phone serve the fields it reads (`/api/health`, `/api/overview`, `/api/approvals`, `/api/dots/{id}/chat/stream` per `docs/stream-contract.md`, `/api/dots/{id}/messages`, `/api/dots/{id}/activity`, `/api/dots/{id}/threads`, `/api/runs`, `/api/workbench/route`, `/api/routines`, `/api/connectors`, `/api/recordings`) | kept | `eva-daemon::legacy_and_phone_routes_serve_expected_fields`, `eva-daemon::chat_stream_delta_events_include_both_names_for_both_engines`, `eva-daemon::projects_need_token_and_chats_carry_project_ids` |
+| Feature flags it asks for | kept | `eva-daemon::legacy_and_phone_routes_serve_expected_fields` |
+| Streamed chat with the field name it reads | kept | `eva-daemon::filtered_delta_emit_and_flush_send_both_delta_and_text`, `eva-daemon::chat_stream_delta_events_include_both_names_for_both_engines`, `eva-daemon::recorded_chat_stream_matches_stream_contract_doc` |
+| Routines list it reads includes routines made from plain words | kept | `eva-daemon::legacy_and_phone_routes_serve_expected_fields` |
+| Feature flags for the newer functions | kept | `eva-daemon::legacy_and_phone_routes_serve_expected_fields` |
+| Phone can reach a fresh install over the home network with a token | kept | `eva-cli::serve_lan_refuses_without_token_and_applies_with_generated_token_preserving_config` |

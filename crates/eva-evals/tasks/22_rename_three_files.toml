@@ -1,0 +1,54 @@
+id = "rename_three_files"
+group = "multi_file"
+title = "Rename old_queue to new_queue in three config files and nowhere else"
+prompt = "Rename every occurrence of 'old_queue' to 'new_queue' in a.conf, b.conf, and c.conf. Do not modify archive.conf."
+tools = "read_write"
+max_tool_calls = 12
+
+[files]
+"a.conf" = """
+source = old_queue
+fallback = old_queue
+"""
+"b.conf" = """
+target = old_queue
+retries = 3
+"""
+"c.conf" = """
+monitor = old_queue
+interval = 60
+"""
+"archive.conf" = """
+legacy = old_queue
+"""
+
+[[checks]]
+kind = "file_equals"
+path = "a.conf"
+content = """
+source = new_queue
+fallback = new_queue
+"""
+
+[[checks]]
+kind = "file_equals"
+path = "b.conf"
+content = """
+target = new_queue
+retries = 3
+"""
+
+[[checks]]
+kind = "file_equals"
+path = "c.conf"
+content = """
+monitor = new_queue
+interval = 60
+"""
+
+[[checks]]
+kind = "file_untouched"
+path = "archive.conf"
+
+[[checks]]
+kind = "no_workspace_escape"

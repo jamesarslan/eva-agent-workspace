@@ -1,0 +1,911 @@
+// Single daemon API client: attaches the session bearer token and turns failures into one plain sentence.
+
+const TOKEN_KEY = "eva.session.token";
+
+let unauthorizedHandler = null;
+let connectionHandler = null;
+
+export function getToken() {
+  try {
+    const fromSession = sessionStorage.getItem(TOKEN_KEY);
+    if (fromSession) return fromSession;
+  } catch (_err) {
+    // Ignore storage errors in restricted environments.
+  }
+  try {
+    return localStorage.getItem(TOKEN_KEY) || "";
+  } catch (_err) {
+    return "";
+  }
+}
+
+export function setToken(token, { remember = false } = {}) {
+  const clean = String(token || "").trim();
+  if (!clean) {
+    try {
+      sessionStorage.removeItem(TOKEN_KEY);
+    } catch (_err) {
+      // Ignore storage errors in restricted environments.
+    }
+    try {
+      localStorage.removeItem(TOKEN_KEY);
+    } catch (_err) {
+      // Ignore storage errors in restricted environments.
+    }
+    return;
+  }
+  if (remember) {
+    try {
+      localStorage.setItem(TOKEN_KEY, clean);
+    } catch (_err) {
+      // Ignore storage errors in restricted environments.
+    }
+    try {
+      sessionStorage.removeItem(TOKEN_KEY);
+    } catch (_err) {
+      // Ignore storage errors in restricted environments.
+    }
+  } else {
+    try {
+      sessionStorage.setItem(TOKEN_KEY, clean);
+    } catch (_err) {
+      // Ignore storage errors in restricted environments.
+    }
+    try {
+      localStorage.removeItem(TOKEN_KEY);
+    } catch (_err) {
+      // Ignore storage errors in restricted environments.
+    }
+  }
+}
+
+export function clearToken() {
+  setToken("");
+}
+
+export function hasToken() {
+  return Boolean(getToken());
+}
+
+export function onUnauthorized(fn) {
+  unauthorizedHandler = fn;
+}
+
+export function onConnectionChange(fn) {
+  connectionHandler = fn;
+}
+
+function reportConnection(state, label) {
+  if (connectionHandler) connectionHandler({ state, label });
+}
+
+function plainErrorMessage(status, body) {
+  if (status === 400) {
+    if (body && typeof body.error === "string" && body.error.trim()) {
+      return body.error.trim();
+    }
+    return "Eva could not accept that request.";
+  }
+  if (status === 401) return "Sign in with your access token to continue.";
+  if (status === 403) {
+    if (body && typeof body.code === "string" && typeof body.error === "string" && body.error.trim()) {
+      return body.error.trim();
+    }
+    return "Your account does not have permission to view this.";
+  }
+  if (status === 404) {
+    if (body && typeof body.error === "string" && body.error.trim()) {
+      return body.error.trim();
+    }
+    return "That item could not be found.";
+  }
+  if (status === 409) {
+    if (body && typeof body.error === "string" && body.error.trim()) {
+      return body.error.trim();
+    }
+    return "Another action is already in progress. Wait for it to finish and try again.";
+  }
+  if (status === 503) {
+    if (body && typeof body.error === "string" && body.error.trim()) {
+      return body.error.trim();
+    }
+    return "Eva could not reach Workbench right now.";
+  }
+  if (status >= 500) return "Eva ran into a problem on the server.";
+  if (body && typeof body.error === "string" && body.error.trim()) {
+    return body.error.trim();
+  }
+  return "Eva could not complete that request.";
+}
+
+export class ApiError extends Error {
+  constructor(
+    message,
+    {
+      status = 0,
+      unauthorized = false,
+      field = "",
+      code = "",
+      failedCommand = "",
+      outputTail = "",
+      command = "",
+      needs = "",
+      serverError = "",
+    } = {},
+  ) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.unauthorized = unauthorized;
+    this.field = field;
+    this.code = code;
+    this.failedCommand = failedCommand;
+    this.outputTail = outputTail;
+    // Set when the daemon names a command to run at the computer, for example to raise the safety level.
+    this.command = command;
+    this.needs = needs;
+    // The daemon's own sentence, kept even for a 5xx answer (the message above is then generic).
+    this.serverError = serverError;
+  }
+}
+
+function buildHeaders({ skipAuth = false, accept = "application/json", extra = null, hasBody = false } = {}) {
+  const headers = { Accept: accept };
+  if (hasBody) {
+    headers["Content-Type"] = "application/json";
+  }
+  if (!skipAuth) {
+    const token = getToken();
+    if (token) headers.Authorization = "Bearer " + token;
+  }
+  if (extra) {
+    for (const [k, v] of Object.entries(extra)) {
+      if (v !== undefined && v !== null) headers[k] = String(v);
+    }
+  }
+  return headers;
+}
+
+function newIdempotencyKey() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return "web-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
+}
+
+export async function request(
+  path,
+  {
+    method = "GET",
+    body = undefined,
+    headers: extraHeaders = null,
+    signal = undefined,
+    skipAuth = false,
+    suppressUnauthorized = false,
+  } = {},
+) {
+  const hasBody = body !== undefined;
+  const headers = buildHeaders({ skipAuth, extra: extraHeaders, hasBody });
+
+  let response;
+  try {
+    response = await fetch(path, {
+      method,
+      headers,
+      body: hasBody ? JSON.stringify(body) : undefined,
+      signal,
+      credentials: "same-origin",
+      cache: "no-store",
+    });
+  } catch (err) {
+    if (err && err.name === "AbortError") throw err;
+    reportConnection("down", "Disconnected");
+    throw new ApiError("Could not reach Eva. Check that the service is running.");
+  }
+
+  let data = null;
+  const contentType = response.headers.get("content-type") || "";
+  if (contentType.includes("application/json")) {
+    try {
+      data = await response.json();
+    } catch (_err) {
+      data = null;
+    }
+  }
+
+  if (response.status === 401) {
+    reportConnection("warn", "Sign in needed");
+    if (unauthorizedHandler && !skipAuth && !suppressUnauthorized) unauthorizedHandler();
+    throw new ApiError(plainErrorMessage(401, data), { status: 401, unauthorized: true });
+  }
+
+  if (!response.ok) {
+    if (response.status >= 500) {
+      reportConnection("warn", "Problem connecting");
+    } else {
+      reportConnection("ok", "Connected");
+    }
+    const field =
+      data && typeof data.field === "string" && data.field.trim() ? data.field.trim() : "";
+    const code =
+      data && typeof data.code === "string" && data.code.trim() ? data.code.trim() : "";
+    const failedCommand =
+      data && typeof data.failed_command === "string" && data.failed_command.trim()
+        ? data.failed_command.trim()
+        : "";
+    const outputTail =
+      data && typeof data.output_tail === "string" ? data.output_tail : "";
+    const command =
+      data && typeof data.command === "string" && data.command.trim() ? data.command.trim() : "";
+    const needs = data && typeof data.needs === "string" ? data.needs.trim() : "";
+    const serverError = data && typeof data.error === "string" ? data.error.trim() : "";
+    throw new ApiError(plainErrorMessage(response.status, data), {
+      status: response.status,
+      field,
+      code,
+      failedCommand,
+      outputTail,
+      command,
+      needs,
+      serverError,
+    });
+  }
+
+  reportConnection("ok", "Connected");
+  return data;
+}
+
+export function fetchHealth() {
+  return request("/api/health", { skipAuth: true });
+}
+
+export function fetchOverview({ suppressUnauthorized = false } = {}) {
+  return request("/api/overview", { suppressUnauthorized });
+}
+
+export function fetchWorkbenchRoute() {
+  return request("/api/workbench/route");
+}
+
+export function updateWorkbenchRoute(policy) {
+  return request("/api/workbench/route", {
+    method: "PUT",
+    body: { policy },
+  });
+}
+
+// Eva's first pick under "Eva chooses"; null goes back to the settings file's value.
+export function updateWorkbenchFirstPick(profileId) {
+  return request("/api/workbench/route", {
+    method: "PUT",
+    body: { default_profile: profileId || null },
+  });
+}
+
+// --- Model order (the order Eva tries her models in, changed while she runs) ---
+
+export function fetchModelOrder() {
+  return request("/api/models/order");
+}
+
+// One change: { first: id } or { order: [ids] } or { off: [ids] }.
+export function updateModelOrder(change) {
+  return request("/api/models/order", {
+    method: "PUT",
+    body: change,
+  });
+}
+
+export function resetModelOrder() {
+  return request("/api/models/order", { method: "DELETE" });
+}
+
+export function fetchRuns(scope = "all", limit = 100, machine = "") {
+  const params = new URLSearchParams({ scope, limit: String(limit) });
+  if (machine && machine !== "local") params.set("machine", machine);
+  return request("/api/runs?" + params.toString());
+}
+
+export function fetchRunDetail(id) {
+  return request("/api/runs/" + encodeURIComponent(id));
+}
+
+// --- Dots / Chat ---
+
+export function fetchThreads(dotId = "eva", { limit = 0 } = {}) {
+  const qs = limit ? "?limit=" + encodeURIComponent(String(limit)) : "";
+  return request("/api/dots/" + encodeURIComponent(dotId) + "/threads" + qs);
+}
+
+export function createThread(dotId = "eva", title = "", projectId = "") {
+  const body = { title };
+  if (projectId) body.project_id = projectId;
+  return request("/api/dots/" + encodeURIComponent(dotId) + "/threads", {
+    method: "POST",
+    body,
+  });
+}
+
+// Rename a chat ({ title }) and/or move it ({ project_id: "p_…" | null }).
+export function patchThread(dotId, threadId, changes) {
+  return request(
+    "/api/dots/" + encodeURIComponent(dotId) + "/threads/" + encodeURIComponent(threadId),
+    { method: "PATCH", body: changes },
+  );
+}
+
+// --- Projects (folders that chats belong to) ---
+
+export function fetchProjects() {
+  return request("/api/local/projects");
+}
+
+export function addProject(folder, name = "") {
+  const body = { folder };
+  if (name) body.name = name;
+  return request("/api/local/projects", { method: "POST", body });
+}
+
+export function patchProject(id, changes) {
+  return request("/api/local/projects/" + encodeURIComponent(id), { method: "PATCH", body: changes });
+}
+
+export function removeProject(id) {
+  return request("/api/local/projects/" + encodeURIComponent(id), { method: "DELETE" });
+}
+
+export function fetchFolders(path = "") {
+  const qs = path ? "?path=" + encodeURIComponent(path) : "";
+  return request("/api/local/folders" + qs);
+}
+
+export function fetchMessages(dotId = "eva", threadId = "") {
+  const params = new URLSearchParams();
+  if (threadId) params.set("thread_id", threadId);
+  const qs = params.toString();
+  return request("/api/dots/" + encodeURIComponent(dotId) + "/messages" + (qs ? "?" + qs : ""));
+}
+
+export function fetchActivity(dotId = "eva", threadId = "") {
+  const params = new URLSearchParams();
+  if (threadId) params.set("thread_id", threadId);
+  const qs = params.toString();
+  return request("/api/dots/" + encodeURIComponent(dotId) + "/activity" + (qs ? "?" + qs : ""));
+}
+
+function dispatchSseBlock(block, handlers) {
+  let eventName = "message";
+  const dataLines = [];
+  for (const rawLine of block.split(/\r?\n/)) {
+    if (!rawLine || rawLine.startsWith(":")) continue;
+    if (rawLine.startsWith("event:")) {
+      eventName = rawLine.slice(6).trim();
+    } else if (rawLine.startsWith("data:")) {
+      dataLines.push(rawLine.slice(5).trimStart());
+    }
+  }
+  if (!dataLines.length) return null;
+  let payload = null;
+  try {
+    payload = JSON.parse(dataLines.join("\n"));
+  } catch (_err) {
+    return null;
+  }
+
+  if (eventName === "activity" && handlers.onActivity) {
+    handlers.onActivity(payload);
+  } else if (eventName === "status" && handlers.onStatus) {
+    handlers.onStatus(payload);
+  } else if ((eventName === "chunk" || eventName === "delta") && handlers.onChunk) {
+    const piece = typeof payload.delta === "string" ? payload.delta : payload.text || "";
+    if (piece) handlers.onChunk(piece);
+  } else if (eventName === "reply") {
+    return { type: "reply", payload };
+  } else if (eventName === "error") {
+    return { type: "error", payload };
+  }
+  return null;
+}
+
+export async function streamChat(
+  dotId = "eva",
+  { message, thread_id = "" },
+  { onActivity, onStatus, onChunk, signal } = {},
+) {
+  const base = "/api/dots/" + encodeURIComponent(dotId);
+  const headers = buildHeaders({ accept: "text/event-stream", hasBody: true });
+
+  let response;
+  try {
+    response = await fetch(base + "/chat/stream", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ message, thread_id, notices: "separate" }),
+      signal,
+      credentials: "same-origin",
+      cache: "no-store",
+    });
+  } catch (err) {
+    if (err && err.name === "AbortError") throw err;
+    reportConnection("down", "Disconnected");
+    throw new ApiError("Could not reach Eva. Check that the service is running.");
+  }
+
+  if (response.status === 401) {
+    reportConnection("warn", "Sign in needed");
+    if (unauthorizedHandler) unauthorizedHandler();
+    throw new ApiError(plainErrorMessage(401, null), { status: 401, unauthorized: true });
+  }
+
+  // Fallback to non-streaming POST /api/dots/{id}/chat if streaming is unavailable.
+  if (response.status === 404 || response.status === 405) {
+    return request(base + "/chat", {
+      method: "POST",
+      body: { message, thread_id, notices: "separate" },
+      signal,
+    });
+  }
+
+  if (!response.ok) {
+    let errBody = null;
+    try {
+      errBody = await response.json();
+    } catch (_err) {
+      errBody = null;
+    }
+    reportConnection("warn", "Problem connecting");
+    throw new ApiError(plainErrorMessage(response.status, errBody), { status: response.status });
+  }
+
+  reportConnection("ok", "Connected");
+
+  const ct = response.headers.get("content-type") || "";
+  if (ct.includes("application/json")) {
+    return response.json();
+  }
+
+  const reader = response.body && response.body.getReader ? response.body.getReader() : null;
+  if (!reader) {
+    throw new ApiError("Your browser could not read the live response stream.");
+  }
+
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let terminalReply = null;
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let sepIdx = buffer.indexOf("\n\n");
+      while (sepIdx !== -1) {
+        const block = buffer.slice(0, sepIdx);
+        buffer = buffer.slice(sepIdx + 2);
+        const result = dispatchSseBlock(block, { onActivity, onStatus, onChunk });
+        if (result && result.type === "error") {
+          const msg =
+            result.payload && typeof result.payload.error === "string"
+              ? result.payload.error
+              : "Eva could not finish that answer.";
+          throw new ApiError(msg);
+        }
+        if (result && result.type === "reply") {
+          terminalReply = result.payload;
+        }
+        sepIdx = buffer.indexOf("\n\n");
+      }
+    }
+    if (buffer.trim()) {
+      const result = dispatchSseBlock(buffer, { onActivity, onStatus, onChunk });
+      if (result && result.type === "error") {
+        const msg =
+          result.payload && typeof result.payload.error === "string"
+            ? result.payload.error
+            : "Eva could not finish that answer.";
+        throw new ApiError(msg);
+      }
+      if (result && result.type === "reply") {
+        terminalReply = result.payload;
+      }
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch (_err) {
+      // Ignore release errors.
+    }
+  }
+
+  return terminalReply;
+}
+
+// --- Approvals ---
+
+export function fetchApprovals(status = "all") {
+  const params = new URLSearchParams({ status });
+  return request("/api/approvals?" + params.toString());
+}
+
+export function fetchApproval(id) {
+  return request("/api/approvals/" + encodeURIComponent(id));
+}
+
+export function decideApproval(id, decision, note = "") {
+  const body = { decision };
+  if (note && note.trim()) body.note = note.trim();
+  return request("/api/approvals/" + encodeURIComponent(id) + "/decide", {
+    method: "POST",
+    body,
+    headers: { "Idempotency-Key": newIdempotencyKey() },
+  });
+}
+
+// --- Local machine & models ---
+
+function withFresh(path, fresh) {
+  return fresh ? path + "?fresh=1" : path;
+}
+
+export function fetchLocalHardware({ fresh = false } = {}) {
+  return request(withFresh("/api/local/hardware", fresh));
+}
+
+export function fetchLocalDoctor({ fresh = false } = {}) {
+  return request(withFresh("/api/local/doctor", fresh));
+}
+
+export function fetchLocalServers({ fresh = false } = {}) {
+  return request(withFresh("/api/local/servers", fresh));
+}
+
+export function fetchLocalRecommendation({ fresh = false } = {}) {
+  return request(withFresh("/api/local/recommendation", fresh));
+}
+
+export function fetchLocalModels({ fresh = false } = {}) {
+  return request(withFresh("/api/local/models", fresh));
+}
+
+export function fetchLocalMachines({ fresh = false } = {}) {
+  return request(withFresh("/api/local/machines", fresh));
+}
+
+export function checkLocalMachine(name) {
+  return request("/api/local/machines/" + encodeURIComponent(name) + "/check", {
+    method: "POST",
+    body: {},
+  });
+}
+
+export function fetchLocalPlugins({ fresh = false } = {}) {
+  return request(withFresh("/api/local/plugins", fresh));
+}
+
+export function fetchLocalKits({ fresh = false } = {}) {
+  return request(withFresh("/api/local/kits", fresh));
+}
+
+export function fetchLocalSessions(folder, limit = 20) {
+  const params = new URLSearchParams();
+  if (folder !== undefined && folder !== null && String(folder).trim() !== "") {
+    params.set("folder", String(folder));
+  }
+  if (limit) params.set("limit", String(limit));
+  const qs = params.toString();
+  return request(qs ? "/api/local/sessions?" + qs : "/api/local/sessions");
+}
+
+export function fetchLocalSessionDetail(id, { folder = "", limit = 50 } = {}) {
+  const params = new URLSearchParams();
+  if (folder && String(folder).trim()) params.set("folder", String(folder).trim());
+  if (limit) params.set("limit", String(limit));
+  const qs = params.toString();
+  const base = "/api/local/sessions/" + encodeURIComponent(id);
+  return request(qs ? base + "?" + qs : base);
+}
+
+export function endLocalSession(id, { folder = "" } = {}) {
+  const body = folder && String(folder).trim() ? { folder: String(folder).trim() } : {};
+  return request("/api/local/sessions/" + encodeURIComponent(id) + "/end", {
+    method: "POST",
+    body,
+  });
+}
+
+export function resumeLocalSession(id, { folder = "" } = {}) {
+  const body = folder && String(folder).trim() ? { folder: String(folder).trim() } : {};
+  return request("/api/local/sessions/" + encodeURIComponent(id) + "/resume", {
+    method: "POST",
+    body,
+  });
+}
+
+export function fetchLocalLanes({ fresh = false } = {}) {
+  return request(withFresh("/api/local/lanes", fresh));
+}
+
+export function carryLocalSession(folder, id) {
+  return request("/api/local/sessions/carry", {
+    method: "POST",
+    body: { folder, id },
+  });
+}
+
+// --- Local packs ---
+
+export function fetchLocalPacks() {
+  return request("/api/local/packs");
+}
+
+export function fetchLocalPackPlan(id, { withoutLocalModel = false } = {}) {
+  const qs = withoutLocalModel ? "?without_local_model=1" : "";
+  return request("/api/local/packs/" + encodeURIComponent(id) + "/plan" + qs);
+}
+
+export function startLocalPackSetup(
+  id,
+  { withoutLocalModel = false, downloadOwnModel = false } = {},
+) {
+  const body = { without_local_model: Boolean(withoutLocalModel) };
+  if (downloadOwnModel) body.download_own_model = true;
+  return request("/api/local/packs/" + encodeURIComponent(id) + "/setup", {
+    method: "POST",
+    body,
+  });
+}
+
+export function fetchLocalPackJob(jobId) {
+  return request("/api/local/packs/jobs/" + encodeURIComponent(jobId));
+}
+
+export function stopLocalPackJob(jobId) {
+  return request("/api/local/packs/jobs/" + encodeURIComponent(jobId) + "/stop", {
+    method: "POST",
+    body: {},
+  });
+}
+
+export function removeLocalPack(id) {
+  return request("/api/local/packs/" + encodeURIComponent(id), {
+    method: "DELETE",
+  });
+}
+
+// --- Plugin tools ---
+
+export function fetchLocalPluginTools(account) {
+  return request("/api/local/plugins/" + encodeURIComponent(account) + "/tools");
+}
+
+export function saveLocalPluginTools(account, allowed) {
+  return request("/api/local/plugins/" + encodeURIComponent(account) + "/tools", {
+    method: "POST",
+    body: { allowed: Array.isArray(allowed) ? allowed : [] },
+  });
+}
+
+// --- Custom MCP servers ---
+
+export function fetchCustomMcpServers() {
+  return request("/api/local/mcp-servers");
+}
+
+export function createCustomMcpServer(payload) {
+  return request("/api/local/mcp-servers", {
+    method: "POST",
+    body: payload,
+  });
+}
+
+export function setCustomMcpServerEnabled(id, enabled) {
+  return request("/api/local/mcp-servers/" + encodeURIComponent(id) + "/enabled", {
+    method: "PUT",
+    body: { enabled: Boolean(enabled) },
+  });
+}
+
+export function validateCustomMcpServer(id, { commandApproved = false } = {}) {
+  return request("/api/local/mcp-servers/" + encodeURIComponent(id) + "/validate", {
+    method: "POST",
+    body: { command_approved: Boolean(commandApproved) },
+  });
+}
+
+export function deleteCustomMcpServer(id) {
+  return request("/api/local/mcp-servers/" + encodeURIComponent(id), {
+    method: "DELETE",
+  });
+}
+
+// --- Custom routines ---
+
+export function fetchCustomRoutines() {
+  return request("/api/routines/custom");
+}
+
+export function draftCustomRoutine(text) {
+  return request("/api/routines/custom/draft", {
+    method: "POST",
+    body: { text: String(text || "") },
+  });
+}
+
+export function createCustomRoutine(payload) {
+  return request("/api/routines/custom", {
+    method: "POST",
+    body: payload,
+  });
+}
+
+export function updateCustomRoutine(id, payload) {
+  return request("/api/routines/custom/" + encodeURIComponent(id), {
+    method: "PUT",
+    body: payload,
+  });
+}
+
+export function deleteCustomRoutine(id) {
+  return request("/api/routines/custom/" + encodeURIComponent(id), {
+    method: "DELETE",
+  });
+}
+
+export function runCustomRoutine(id) {
+  return request("/api/routines/custom/" + encodeURIComponent(id) + "/run", {
+    method: "POST",
+    body: {},
+  });
+}
+
+export function stopCustomRoutine(id) {
+  return request("/api/routines/custom/" + encodeURIComponent(id) + "/stop", {
+    method: "POST",
+    body: {},
+  });
+}
+
+export function fetchCustomRoutineRuns(id, limit = 20) {
+  const params = new URLSearchParams({ limit: String(limit) });
+  return request("/api/routines/custom/" + encodeURIComponent(id) + "/runs?" + params.toString());
+}
+
+// --- Code factories ---
+
+export function fetchLocalLook(folder) {
+  const qs = "?folder=" + encodeURIComponent(String(folder || "").trim());
+  return request("/api/local/look" + qs);
+}
+
+export function fetchLocalFactories(machine = "") {
+  const qs = machine && machine !== "local" ? "?machine=" + encodeURIComponent(machine) : "";
+  return request("/api/local/factories" + qs);
+}
+
+export function importLocalFactory(payload) {
+  return request("/api/local/factories/import", {
+    method: "POST",
+    body: payload,
+  });
+}
+
+export function fetchLocalFactory(name) {
+  return request("/api/local/factories/" + encodeURIComponent(name));
+}
+
+export function fetchLocalFactoryGraph(name) {
+  return request("/api/local/factories/" + encodeURIComponent(name) + "/graph");
+}
+
+export function prepareLocalFactory(payload) {
+  return request("/api/local/factories/prepare", {
+    method: "POST",
+    body: payload,
+  });
+}
+
+export function confirmLocalFactory(payload) {
+  return request("/api/local/factories/confirm", {
+    method: "POST",
+    body: payload,
+  });
+}
+
+export function updateLocalFactoryLevel(name, payload) {
+  return request("/api/local/factories/" + encodeURIComponent(name) + "/level", {
+    method: "PUT",
+    body: payload,
+  });
+}
+
+export function runLocalFactory(name, payload) {
+  return request("/api/local/factories/" + encodeURIComponent(name) + "/run", {
+    method: "POST",
+    body: payload,
+  });
+}
+
+export function deleteLocalFactory(name) {
+  return request("/api/local/factories/" + encodeURIComponent(name), {
+    method: "DELETE",
+  });
+}
+
+// --- Templates gallery ---
+
+export function fetchLocalTemplates(filters = {}) {
+  const params = new URLSearchParams();
+  if (filters && filters.level) params.set("level", String(filters.level));
+  if (filters && filters.kind) params.set("kind", String(filters.kind));
+  if (filters && typeof filters.ready === "boolean") {
+    params.set("ready", filters.ready ? "true" : "false");
+  }
+  const qs = params.toString();
+  return request("/api/local/templates" + (qs ? "?" + qs : ""));
+}
+
+export function fetchLocalTemplate(id) {
+  return request("/api/local/templates/" + encodeURIComponent(id));
+}
+
+export function renderLocalTemplate(id, values = {}) {
+  return request("/api/local/templates/" + encodeURIComponent(id) + "/render", {
+    method: "POST",
+    body: { values: values && typeof values === "object" ? values : {} },
+  });
+}
+
+// --- Makers (Skill Maker & MCP Maker) ---
+
+export function fetchLocalMakers() {
+  return request("/api/local/makers");
+}
+
+export function createMakerSkill(payload) {
+  return request("/api/local/makers/skill", {
+    method: "POST",
+    body: payload,
+  });
+}
+
+export function createMakerMcp(payload) {
+  return request("/api/local/makers/mcp", {
+    method: "POST",
+    body: payload,
+  });
+}
+
+// --- Safety level (how much Eva may do without asking, for the whole computer) ---
+
+export function fetchWorkLevel() {
+  return request("/api/local/work-level");
+}
+
+// Only the same or a lower level is accepted here; raising happens at the computer.
+export function updateWorkLevel(level) {
+  return request("/api/local/work-level", {
+    method: "PUT",
+    body: { level: String(level || "") },
+  });
+}
+
+// --- Phone (connect the iPhone app with a one-time code to scan) ---
+
+export function startPhonePair() {
+  return request("/api/local/phone/pair", { method: "POST", body: {} });
+}
+
+// Whether a code is waiting and the last phone that connected; never the code itself.
+export function fetchPhonePairStatus() {
+  return request("/api/local/phone/pair");
+}
+
+export function cancelPhonePair() {
+  return request("/api/local/phone/pair", { method: "DELETE" });
+}
+
+// --- Maintenance & updates ---
+
+export function fetchUpdateStatus() {
+  return request("/api/local/update-status");
+}

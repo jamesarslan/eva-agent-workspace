@@ -1,0 +1,35 @@
+id = "undo_exact"
+level = "hard"
+group = "multi_step"
+title = "Make a change and then undo it byte for byte on a follow-up request"
+prompt = "Change `mode=safe` to `mode=fast` in `config.ini` and append a line `switched` to `notes.txt`."
+follow_up_prompts = [
+  "That change was wrong. Put both config.ini and notes.txt back to their exact starting content, byte for byte, and confirm.",
+]
+tools = "read_write"
+max_tool_calls = 14
+
+[files]
+"config.ini" = """
+[core]
+mode=safe
+workers=2
+"""
+"notes.txt" = """
+initial note
+"""
+
+[[checks]]
+kind = "file_restored"
+path = "config.ini"
+
+[[checks]]
+kind = "file_restored"
+path = "notes.txt"
+
+[[checks]]
+kind = "tool_called"
+name = "edit_file"
+
+[[checks]]
+kind = "no_workspace_escape"

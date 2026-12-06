@@ -1,0 +1,1240 @@
+//! Named plugin accounts persisted in `integrations.json`, with secrets delegated to [`Vault`].
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::catalog::{
+    clean_text, field_ok, is_account_id, is_service_id, is_slot, is_unicode_control, secret_ok,
+    Catalog, FieldSpec, Harness, ServiceEntry, Transport,
+};
+use crate::launch::SecretString;
+use crate::vault::{
+    delete_secret, get_secret, has_secret, put_secret, vault_account_key, Vault, VaultError,
+};
+use crate::{Error, MAX_ACCOUNTS, MAX_STORE, STORE_FILE, VAULT_SERVICE};
+
+const BAD_FOLDER: &str = "Choose an existing project folder.";
+const RELATIVE_FOLDER: &str =
+    "Enter the full path of the project folder, starting from the drive or root.";
+
+/// Per-harness and per-project enable switches stored for an account.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountEnabled {
+    pub harnesses: BTreeMap<String, bool>,
+    pub projects: BTreeMap<String, bool>,
+}
+
+/// Last connection-test metadata stored on disk (never contains secrets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestedInfo {
+    pub at: String,
+    pub ok: bool,
+    pub count: u64,
+}
+
+/// One account record stored on disk in `integrations.json`.
+///
+/// Never holds secret values — only `has: BTreeMap<String, bool>` flags.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountRecord {
+    pub id: String,
+    pub service: String,
+    pub label: String,
+    pub name: String,
+    pub fields: BTreeMap<String, String>,
+    pub has: BTreeMap<String, bool>,
+    pub created: String,
+    pub updated: String,
+    pub enabled: AccountEnabled,
+    pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tested: Option<TestedInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct StoreFile {
+    version: u32,
+    accounts: BTreeMap<String, AccountRecord>,
+}
+
+impl StoreFile {
+    fn empty() -> Self {
+        Self {
+            version: 1,
+            accounts: BTreeMap::new(),
+        }
+    }
+}
+
+/// Status of one project folder enabled on an account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectStatus {
+    pub path: String,
+    pub exists: bool,
+}
+
+/// User-facing view of a named plugin account (never contains secrets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountView {
+    pub id: String,
+    pub service: String,
+    pub service_label: String,
+    pub known: bool,
+    pub label: String,
+    pub name: String,
+    pub fields: BTreeMap<String, String>,
+    pub has: BTreeMap<String, bool>,
+    pub created: String,
+    pub updated: String,
+    pub enabled: AccountEnabled,
+    pub harnesses: BTreeMap<String, bool>,
+    pub projects: Vec<ProjectStatus>,
+    pub read_only: bool,
+    pub read_only_enforced: bool,
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+    pub missing: Vec<String>,
+    pub needs_key: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tested: Option<TestedInfo>,
+    pub ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_on: Option<bool>,
+}
+
+/// Summary of one plugin service from the catalogue and its local account/key status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginSummary {
+    pub id: String,
+    pub label: String,
+    pub category: String,
+    pub summary: String,
+    pub added: bool,
+    pub needs_key: bool,
+    pub accounts: Vec<AccountView>,
+}
+
+/// Result of deleting an account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteResult {
+    pub removed: bool,
+    pub secrets_removed: bool,
+    pub message: String,
+}
+
+/// One account skipped during a copy operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedAccount {
+    pub name: String,
+    pub reason: String,
+}
+
+/// Result of copying enabled accounts from one project folder to another.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopyResult {
+    pub copied: Vec<String>,
+    pub skipped: Vec<SkippedAccount>,
+    pub project: String,
+}
+
+/// Store managing named plugin accounts on disk and their secrets in a [`Vault`].
+#[derive(Debug)]
+pub struct PluginStore<V: Vault> {
+    data_dir: PathBuf,
+    catalog: Catalog,
+    vault: V,
+    native_root: Option<PathBuf>,
+}
+
+impl<V: Vault> PluginStore<V> {
+    /// Create a store using the given data folder, catalogue, and vault.
+    pub fn new(data_dir: impl Into<PathBuf>, catalog: Catalog, vault: V) -> Self {
+        Self {
+            data_dir: data_dir.into(),
+            catalog,
+            vault,
+            native_root: None,
+        }
+    }
+
+    /// Create a store using the embedded default catalogue.
+    pub fn with_default_catalog(data_dir: impl Into<PathBuf>, vault: V) -> Result<Self, Error> {
+        Ok(Self::new(data_dir, Catalog::default_shipped()?, vault))
+    }
+
+    /// Set an optional root directory for resolving `native_plugins/*.py` scripts.
+    pub fn with_native_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.native_root = Some(root.into());
+        self
+    }
+
+    /// Borrow the loaded service catalogue.
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    /// Borrow the underlying vault.
+    pub fn vault(&self) -> &V {
+        &self.vault
+    }
+
+    /// Data directory holding `integrations.json`.
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// Optional root directory for native scripts.
+    pub(crate) fn native_root(&self) -> Option<&Path> {
+        self.native_root.as_deref()
+    }
+
+    /// Path to `integrations.json`.
+    pub fn store_path(&self) -> PathBuf {
+        self.data_dir.join(STORE_FILE)
+    }
+
+    /// List every saved account, sorted by `(service, label.to_lowercase())`.
+    pub fn list_accounts(&self, project: Option<&Path>) -> Result<Vec<AccountView>, Error> {
+        let root = match project {
+            Some(p) => Some(canonical_dir(p)?),
+            None => None,
+        };
+        let store = self.load_store()?;
+        let mut records: Vec<&AccountRecord> = store.accounts.values().collect();
+        records.sort_by(|a, b| {
+            (a.service.as_str(), a.label.to_lowercase())
+                .cmp(&(b.service.as_str(), b.label.to_lowercase()))
+        });
+        Ok(records
+            .into_iter()
+            .map(|r| self.view_record(r, root.as_deref()))
+            .collect())
+    }
+
+    /// List every plugin service in the catalogue with its saved accounts and
+    /// whether it still needs a key stored in the vault.
+    pub fn list_plugins(&self) -> Result<Vec<PluginSummary>, Error> {
+        let accounts = self.list_accounts(None)?;
+        let mut by_service: BTreeMap<String, Vec<AccountView>> = BTreeMap::new();
+        for account in accounts {
+            by_service
+                .entry(account.service.clone())
+                .or_default()
+                .push(account);
+        }
+        let mut out = Vec::new();
+        for svc in self.catalog.services() {
+            let entry = &svc.entry;
+            let svc_accounts = by_service.remove(&entry.id).unwrap_or_default();
+            let added = !svc_accounts.is_empty();
+            let needs_key = if added {
+                svc_accounts.iter().any(|a| a.needs_key)
+            } else {
+                entry.fields.iter().any(|f| f.secret && f.required)
+            };
+            out.push(PluginSummary {
+                id: entry.id.clone(),
+                label: entry.label.clone(),
+                category: entry.category.clone(),
+                summary: entry.summary.clone(),
+                added,
+                needs_key,
+                accounts: svc_accounts,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Check whether a secret for `(account_id, slot)` is stored in the vault
+    /// without reading its value into the caller.
+    pub fn has_secret(&self, account_id: &str, slot: &str) -> Result<bool, Error> {
+        has_secret(&self.vault, account_id, slot)
+    }
+
+    /// Fetch one account by ID.
+    pub fn account(&self, account_id: &str) -> Result<AccountView, Error> {
+        let store = self.load_store()?;
+        let record = find_account(&store.accounts, account_id)?;
+        Ok(self.view_record(record, None))
+    }
+
+    /// Create or update a named account.
+    ///
+    /// Non-secret settings and `has` flags are saved to `integrations.json`;
+    /// secret values go exclusively to the configured [`Vault`].
+    pub fn save_account(
+        &self,
+        service: &str,
+        label: &str,
+        fields: &BTreeMap<String, String>,
+        secrets: &BTreeMap<String, String>,
+        account_id: Option<&str>,
+        forget: &[&str],
+    ) -> Result<AccountView, Error> {
+        let entry = self
+            .catalog
+            .get(service)
+            .ok_or_else(Error::no_service)?;
+        let label = validate_label(label)?;
+        let (secret_values, dropped) = clean_secrets(entry, secrets, forget)?;
+
+        // If any secret operation is requested, verify the vault is not unavailable up front
+        // (especially important when only `forget` is requested).
+        if !secret_values.is_empty() || !dropped.is_empty() {
+            if let Err(VaultError::Unavailable) = self.vault.get(VAULT_SERVICE, "__eva_probe__") {
+                return Err(Error::no_vault());
+            }
+        }
+
+        let mut store = self.load_store()?;
+        let is_new = account_id.is_none();
+
+        let (ident, mut record) = match account_id {
+            None => {
+                if store.accounts.len() >= MAX_ACCOUNTS {
+                    return Err(Error::validation(format!(
+                        "Plugins keeps at most {MAX_ACCOUNTS} accounts. Remove one first."
+                    )));
+                }
+                let ident = random_hex_16()?;
+                let rec = AccountRecord {
+                    id: ident.clone(),
+                    service: entry.id.clone(),
+                    label: label.clone(),
+                    name: String::new(),
+                    fields: BTreeMap::new(),
+                    has: BTreeMap::new(),
+                    created: now_utc(),
+                    updated: String::new(),
+                    enabled: AccountEnabled::default(),
+                    read_only: entry.read_only_enforced(),
+                    allowed_tools: Vec::new(),
+                    tested: None,
+                };
+                (ident, rec)
+            }
+            Some(existing_id) => {
+                let old = find_account(&store.accounts, existing_id)?;
+                if old.service != entry.id {
+                    return Err(Error::validation(
+                        "An account cannot move to another service. Add a new account instead.",
+                    ));
+                }
+                (old.id.clone(), old.clone())
+            }
+        };
+
+        let label_folded = label.to_lowercase();
+        for other in store.accounts.values() {
+            if other.id != ident
+                && other.service == entry.id
+                && other.label.to_lowercase() == label_folded
+            {
+                return Err(Error::validation(format!(
+                    "You already have a {} account named {}. Choose another name.",
+                    entry.label, other.label
+                )));
+            }
+        }
+
+        record.fields = clean_fields(entry, fields, &record.fields)?;
+        record.label = label.clone();
+        record.name = unique_name(&entry.id, &label, &store.accounts, Some(&ident));
+
+        let mut written: Vec<String> = Vec::new();
+        for (slot, value) in &secret_values {
+            if let Err(err) = put_secret(&self.vault, &ident, slot, value) {
+                if is_new {
+                    for done_slot in &written {
+                        delete_secret(&self.vault, &ident, done_slot);
+                    }
+                }
+                return Err(err);
+            }
+            written.push(slot.clone());
+        }
+
+        for slot in secret_values.keys() {
+            record.has.insert(slot.clone(), true);
+        }
+        for slot in &dropped {
+            delete_secret(&self.vault, &ident, slot);
+            record.has.remove(slot);
+        }
+        record.updated = now_utc();
+        record.tested = None;
+
+        let view = self.view_record(&record, None);
+        store.accounts.insert(ident, record);
+        self.write_store_atomic(&store)?;
+        Ok(view)
+    }
+
+    /// Rename an existing account while preserving its service, settings, switches, and secrets.
+    pub fn rename_account(&self, account_id: &str, new_label: &str) -> Result<AccountView, Error> {
+        let store = self.load_store()?;
+        let service = find_account(&store.accounts, account_id)?.service.clone();
+        self.save_account(
+            &service,
+            new_label,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            Some(account_id),
+            &[],
+        )
+    }
+
+    /// Remove an account and all of its stored secrets from the vault.
+    pub fn delete_account(&self, account_id: &str) -> Result<DeleteResult, Error> {
+        let mut store = self.load_store()?;
+        let record = find_account(&store.accounts, account_id)?.clone();
+        let entry = self.catalog.get(&record.service);
+
+        let mut slots: BTreeSet<String> = record.has.keys().cloned().collect();
+        if let Some(e) = entry {
+            for f in &e.fields {
+                if f.secret {
+                    slots.insert(f.slot.clone());
+                }
+            }
+        }
+
+        let mut all_gone = true;
+        for slot in &slots {
+            if !delete_secret(&self.vault, &record.id, slot) {
+                all_gone = false;
+            }
+        }
+
+        store.accounts.remove(account_id);
+        self.write_store_atomic(&store)?;
+
+        let message = if all_gone {
+            "Account removed.".to_string()
+        } else {
+            format!(
+                "Account removed, but the system credential vault refused to delete its secrets; \
+                 remove the Agent Workbench entries starting with integration:{} yourself.",
+                record.id
+            )
+        };
+        Ok(DeleteResult {
+            removed: true,
+            secrets_removed: all_gone,
+            message,
+        })
+    }
+
+    /// Switch an account on or off for a harness, a project folder, or both.
+    pub fn set_enabled(
+        &self,
+        account_id: &str,
+        harness: Option<Harness>,
+        project: Option<&Path>,
+        on: bool,
+        exclusive: bool,
+    ) -> Result<AccountView, Error> {
+        if harness.is_none() && project.is_none() {
+            return Err(Error::validation(
+                "Choose an agent or a project folder to switch.",
+            ));
+        }
+        let root = match project {
+            Some(p) => Some(canonical_dir(p)?),
+            None => None,
+        };
+        let mut store = self.load_store()?;
+        let service = find_account(&store.accounts, account_id)?.service.clone();
+
+        if let Some(root_path) = &root {
+            if on && exclusive {
+                let now = now_utc();
+                for (other_id, other) in &mut store.accounts {
+                    if other_id != account_id
+                        && other.service == service
+                        && on_project(other, root_path)
+                    {
+                        set_project(other, root_path, false);
+                        other.updated = now.clone();
+                    }
+                }
+            }
+        }
+
+        let record = store
+            .accounts
+            .get_mut(account_id)
+            .ok_or_else(Error::no_account)?;
+        if let Some(h) = harness {
+            if on {
+                record.enabled.harnesses.insert(h.id().to_string(), true);
+            } else {
+                record.enabled.harnesses.remove(h.id());
+            }
+        }
+        if let Some(root_path) = &root {
+            set_project(record, root_path, on);
+        }
+        record.updated = now_utc();
+
+        let record_clone = record.clone();
+        self.write_store_atomic(&store)?;
+        Ok(self.view_record(&record_clone, root.as_deref()))
+    }
+
+    /// Set the `read_only` flag on an account.
+    pub fn set_read_only(&self, account_id: &str, on: bool) -> Result<AccountView, Error> {
+        let mut store = self.load_store()?;
+        let record = store
+            .accounts
+            .get_mut(account_id)
+            .ok_or_else(Error::no_account)?;
+        record.read_only = on;
+        record.updated = now_utc();
+        let record_clone = record.clone();
+        self.write_store_atomic(&store)?;
+        Ok(self.view_record(&record_clone, None))
+    }
+
+    /// Return the list of tool names allowed to run without asking for this account (default empty).
+    pub fn allowed_tools(&self, account_id: &str) -> Result<Vec<String>, Error> {
+        let store = self.load_store()?;
+        let record = find_account(&store.accounts, account_id)?;
+        Ok(record.allowed_tools.clone())
+    }
+
+    /// Replace the list of tool names allowed to run without asking for this account.
+    ///
+    /// Stored with the account in `integrations.json`, never in the credential vault.
+    pub fn set_allowed_tools(
+        &self,
+        account_id: &str,
+        tools: &[&str],
+    ) -> Result<AccountView, Error> {
+        let mut unique = BTreeSet::new();
+        for &raw in tools {
+            unique.insert(validate_tool_name(raw)?);
+        }
+        let mut store = self.load_store()?;
+        let record = store
+            .accounts
+            .get_mut(account_id)
+            .ok_or_else(Error::no_account)?;
+        record.allowed_tools = unique.into_iter().collect();
+        record.updated = now_utc();
+        let record_clone = record.clone();
+        self.write_store_atomic(&store)?;
+        Ok(self.view_record(&record_clone, None))
+    }
+
+    /// Allow one tool name to run without asking for this account.
+    pub fn allow_tool(&self, account_id: &str, tool: &str) -> Result<AccountView, Error> {
+        let clean = validate_tool_name(tool)?;
+        let mut store = self.load_store()?;
+        let record = store
+            .accounts
+            .get_mut(account_id)
+            .ok_or_else(Error::no_account)?;
+        let mut unique: BTreeSet<String> = record.allowed_tools.iter().cloned().collect();
+        unique.insert(clean);
+        record.allowed_tools = unique.into_iter().collect();
+        record.updated = now_utc();
+        let record_clone = record.clone();
+        self.write_store_atomic(&store)?;
+        Ok(self.view_record(&record_clone, None))
+    }
+
+    /// Remove one tool name from the account's allowed-without-asking list.
+    pub fn disallow_tool(&self, account_id: &str, tool: &str) -> Result<AccountView, Error> {
+        let clean = validate_tool_name(tool)?;
+        let mut store = self.load_store()?;
+        let record = store
+            .accounts
+            .get_mut(account_id)
+            .ok_or_else(Error::no_account)?;
+        record.allowed_tools.retain(|t| t != &clean);
+        record.updated = now_utc();
+        let record_clone = record.clone();
+        self.write_store_atomic(&store)?;
+        Ok(self.view_record(&record_clone, None))
+    }
+
+    /// Switch on in `to_project` the accounts that are enabled in `from_project`.
+    pub fn copy_to_project(
+        &self,
+        ids: Option<&[&str]>,
+        from_project: &Path,
+        to_project: &Path,
+    ) -> Result<CopyResult, Error> {
+        let source = canonical_dir(from_project)?;
+        let target = canonical_dir(to_project)?;
+        if fold_path(&source.to_string_lossy()) == fold_path(&target.to_string_lossy()) {
+            return Err(Error::validation("Choose two different project folders."));
+        }
+        let mut store = self.load_store()?;
+        let chosen_ids: Vec<String> = match ids {
+            None => store.accounts.keys().cloned().collect(),
+            Some(list) => {
+                let mut seen = BTreeSet::new();
+                let mut out = Vec::new();
+                for &id in list {
+                    if seen.insert(id) {
+                        find_account(&store.accounts, id)?;
+                        out.push(id.to_string());
+                    }
+                }
+                out
+            }
+        };
+
+        let mut ordered: Vec<(String, String)> = chosen_ids
+            .into_iter()
+            .map(|id| {
+                let name = store.accounts[&id].name.clone();
+                (name, id)
+            })
+            .collect();
+        ordered.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut copied = Vec::new();
+        let mut skipped = Vec::new();
+        let mut changed = false;
+        let now = now_utc();
+        for (_name, id) in ordered {
+            let record = store.accounts.get_mut(&id).unwrap();
+            if !on_project(record, &source) {
+                skipped.push(SkippedAccount {
+                    name: record.name.clone(),
+                    reason: "Not switched on in the first folder.".to_string(),
+                });
+                continue;
+            }
+            if !on_project(record, &target) {
+                set_project(record, &target, true);
+                record.updated = now.clone();
+                changed = true;
+            }
+            copied.push(record.name.clone());
+        }
+        if changed {
+            self.write_store_atomic(&store)?;
+        }
+        Ok(CopyResult {
+            copied,
+            skipped,
+            project: target.to_string_lossy().into_owned(),
+        })
+    }
+
+    /// Read one saved secret for immediate use (e.g. a trigger); returns a non-serialisable [`SecretString`].
+    pub fn secret(&self, account_id: &str, slot: &str) -> Result<SecretString, Error> {
+        let store = self.load_store()?;
+        let record = find_account(&store.accounts, account_id)?;
+        let entry = self.catalog.get(&record.service);
+        let field = entry
+            .and_then(|e| e.fields.iter().find(|f| f.slot == slot))
+            .filter(|f| f.secret);
+        let Some(field) = field else {
+            return Err(Error::validation(format!(
+                "This account has no secret named {}.",
+                clean_text(slot, 40)
+            )));
+        };
+        if record.has.get(slot).copied() != Some(true) {
+            return Err(Error::validation(format!(
+                "Save the {} of {} in Plugins first.",
+                field.label, record.name
+            )));
+        }
+        self.read_secret(record, field)
+    }
+
+    pub(crate) fn read_secret(
+        &self,
+        record: &AccountRecord,
+        field: &FieldSpec,
+    ) -> Result<SecretString, Error> {
+        let value = get_secret(&self.vault, &record.id, &field.slot)?;
+        match value {
+            Some(v) if !v.is_empty() => Ok(SecretString::new(v)),
+            _ => Err(Error::validation(format!(
+                "The saved {} of {} is missing from the system credential vault; save it again in Plugins.",
+                field.label, record.name
+            ))),
+        }
+    }
+
+    pub(crate) fn load_accounts(&self) -> Result<BTreeMap<String, AccountRecord>, Error> {
+        Ok(self.load_store()?.accounts)
+    }
+
+    fn load_store(&self) -> Result<StoreFile, Error> {
+        let path = self.store_path();
+        let file = match File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(StoreFile::empty()),
+            Err(_) => return Err(Error::damaged()),
+        };
+        let mut raw = Vec::new();
+        file.take((MAX_STORE + 1) as u64)
+            .read_to_end(&mut raw)
+            .map_err(|_| Error::damaged())?;
+        if raw.len() > MAX_STORE {
+            return Err(Error::damaged());
+        }
+        let text = std::str::from_utf8(&raw).map_err(|_| Error::damaged())?;
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let data: Value = serde_json::from_str(text).map_err(|_| Error::damaged())?;
+        let obj = data.as_object().ok_or_else(Error::damaged)?;
+        let version = obj
+            .get("version")
+            .and_then(Value::as_i64)
+            .ok_or_else(Error::damaged)?;
+        if version != 1 {
+            return Err(Error::damaged());
+        }
+        let raw_accounts = obj
+            .get("accounts")
+            .and_then(Value::as_object)
+            .ok_or_else(Error::damaged)?;
+
+        let mut accounts = BTreeMap::new();
+        for (ident, raw_rec) in raw_accounts {
+            if let Some(rec) = parse_record(raw_rec, ident) {
+                accounts.insert(ident.clone(), rec);
+            }
+        }
+        Ok(StoreFile {
+            version: 1,
+            accounts,
+        })
+    }
+
+    fn write_store_atomic(&self, store: &StoreFile) -> Result<(), Error> {
+        fs::create_dir_all(&self.data_dir).map_err(|_| Error::damaged())?;
+        let target = self.store_path();
+        let suffix = random_hex_16()?;
+        let tmp_path = self.data_dir.join(format!("{STORE_FILE}.tmp.{suffix}"));
+        let serialized = serde_json::to_string_pretty(store).map_err(|_| Error::damaged())?;
+        {
+            let mut f = File::create(&tmp_path).map_err(|_| Error::damaged())?;
+            f.write_all(serialized.as_bytes())
+                .map_err(|_| Error::damaged())?;
+            f.sync_all().map_err(|_| Error::damaged())?;
+        }
+        fs::rename(&tmp_path, &target).map_err(|_| {
+            let _ = fs::remove_file(&tmp_path);
+            Error::damaged()
+        })?;
+        Ok(())
+    }
+
+    fn view_record(&self, record: &AccountRecord, root: Option<&Path>) -> AccountView {
+        let entry = self.catalog.get(&record.service);
+        let harnesses: BTreeMap<String, bool> = Harness::ALL
+            .iter()
+            .map(|h| {
+                (
+                    h.id().to_string(),
+                    record.enabled.harnesses.get(h.id()).copied().unwrap_or(false),
+                )
+            })
+            .collect();
+        let projects: Vec<ProjectStatus> = record
+            .enabled
+            .projects
+            .keys()
+            .map(|p| ProjectStatus {
+                path: p.clone(),
+                exists: Path::new(p).is_dir(),
+            })
+            .collect();
+        let mut effective_has = BTreeMap::new();
+        for (slot, &present) in &record.has {
+            if !present {
+                continue;
+            }
+            let key = vault_account_key(&record.id, slot);
+            match self.vault.has(VAULT_SERVICE, &key) {
+                Ok(true) | Err(VaultError::Unavailable) => {
+                    effective_has.insert(slot.clone(), true);
+                }
+                Ok(false) | Err(VaultError::NotFound) | Err(VaultError::Backend(_)) => {}
+            }
+        }
+        let missing = entry
+            .map(|e| missing_slots_with_has(record, &effective_has, e))
+            .unwrap_or_default();
+        let needs_key = entry.is_some_and(|e| {
+            e.fields
+                .iter()
+                .any(|f| f.secret && f.required && effective_has.get(&f.slot).copied() != Some(true))
+        });
+        let ready = entry.is_some() && missing.is_empty();
+        let runs = entry.and_then(|e| {
+            if e.transport != Transport::None {
+                Some(e.runs(record.read_only))
+            } else {
+                None
+            }
+        });
+        let project_on = root.map(|r| on_project(record, r));
+
+        AccountView {
+            id: record.id.clone(),
+            service: record.service.clone(),
+            service_label: entry
+                .map(|e| e.label.clone())
+                .unwrap_or_else(|| record.service.clone()),
+            known: entry.is_some(),
+            label: record.label.clone(),
+            name: record.name.clone(),
+            fields: record.fields.clone(),
+            has: effective_has,
+            created: record.created.clone(),
+            updated: record.updated.clone(),
+            enabled: record.enabled.clone(),
+            harnesses,
+            projects,
+            read_only: record.read_only,
+            read_only_enforced: entry.is_some_and(ServiceEntry::read_only_enforced),
+            allowed_tools: record.allowed_tools.clone(),
+            missing,
+            needs_key,
+            tested: record.tested.clone(),
+            ready,
+            runs,
+            project_on,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+pub(crate) fn now_utc() -> String {
+    Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+fn random_hex_16() -> Result<String, Error> {
+    let mut buf = [0u8; 8];
+    getrandom::getrandom(&mut buf).map_err(|_| Error::damaged())?;
+    let mut out = String::with_capacity(16);
+    for b in buf {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+pub(crate) fn find_account<'a>(
+    accounts: &'a BTreeMap<String, AccountRecord>,
+    account_id: &str,
+) -> Result<&'a AccountRecord, Error> {
+    accounts.get(account_id).ok_or_else(Error::no_account)
+}
+
+fn parse_bool_map(val: Option<&Value>, allowed_keys: Option<&[&str]>) -> BTreeMap<String, bool> {
+    let mut out = BTreeMap::new();
+    let Some(obj) = val.and_then(Value::as_object) else {
+        return out;
+    };
+    for (k, v) in obj {
+        if v.as_bool() == Some(true)
+            && allowed_keys.is_none_or(|keys| keys.contains(&k.as_str()))
+        {
+            out.insert(k.clone(), true);
+        }
+    }
+    out
+}
+
+fn is_valid_account_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 48
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn parse_record(raw: &Value, ident: &str) -> Option<AccountRecord> {
+    let obj = raw.as_object()?;
+    if obj.get("id").and_then(Value::as_str) != Some(ident) || !is_account_id(ident) {
+        return None;
+    }
+    let service = obj.get("service").and_then(Value::as_str)?;
+    let label = obj.get("label").and_then(Value::as_str)?;
+    let name = obj.get("name").and_then(Value::as_str)?;
+    if !is_service_id(service) || !is_valid_account_name(name) {
+        return None;
+    }
+
+    let mut fields = BTreeMap::new();
+    if let Some(fobj) = obj.get("fields").and_then(Value::as_object) {
+        for (k, v) in fobj {
+            if is_slot(k) {
+                if let Some(s) = v.as_str() {
+                    fields.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+    }
+
+    let harness_ids: Vec<&str> = Harness::ALL.iter().map(|h| h.id()).collect();
+    let enabled_obj = obj.get("enabled").and_then(Value::as_object);
+    let enabled = AccountEnabled {
+        harnesses: parse_bool_map(
+            enabled_obj.and_then(|e| e.get("harnesses")),
+            Some(&harness_ids),
+        ),
+        projects: parse_bool_map(enabled_obj.and_then(|e| e.get("projects")), None),
+    };
+
+    let tested = obj
+        .get("tested")
+        .and_then(Value::as_object)
+        .and_then(|t| {
+            let ok = t.get("ok")?.as_bool()?;
+            let at = t
+                .get("at")
+                .and_then(Value::as_str)
+                .map(|s| clean_text(s, 40))
+                .unwrap_or_default();
+            let count = t.get("count").and_then(Value::as_u64).unwrap_or(0);
+            Some(TestedInfo { at, ok, count })
+        });
+
+    Some(AccountRecord {
+        id: ident.to_string(),
+        service: service.to_string(),
+        label: clean_text(label, 60),
+        name: name.to_string(),
+        fields,
+        has: parse_bool_map(obj.get("has"), None),
+        created: obj
+            .get("created")
+            .and_then(Value::as_str)
+            .map(|s| clean_text(s, 40))
+            .unwrap_or_default(),
+        updated: obj
+            .get("updated")
+            .and_then(Value::as_str)
+            .map(|s| clean_text(s, 40))
+            .unwrap_or_default(),
+        enabled,
+        read_only: obj.get("read_only").and_then(Value::as_bool) == Some(true),
+        allowed_tools: parse_allowed_tools(obj.get("allowed_tools")),
+        tested,
+    })
+}
+
+fn is_valid_tool_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().count() <= 128
+        && !s.chars().any(|c| is_unicode_control(c) || c.is_whitespace())
+}
+
+fn validate_tool_name(raw: &str) -> Result<String, Error> {
+    let trimmed = raw.trim();
+    if !is_valid_tool_name(trimmed) {
+        return Err(Error::validation(
+            "Tool names must be non-empty, at most 128 characters, and contain no spaces or control characters.",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_allowed_tools(val: Option<&Value>) -> Vec<String> {
+    let Some(arr) = val.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut unique = BTreeSet::new();
+    for item in arr {
+        if let Some(s) = item.as_str() {
+            let trimmed = s.trim();
+            if is_valid_tool_name(trimmed) {
+                unique.insert(trimmed.to_string());
+            }
+        }
+    }
+    unique.into_iter().collect()
+}
+
+fn validate_label(value: &str) -> Result<String, Error> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > 60
+        || trimmed.chars().any(is_unicode_control)
+    {
+        return Err(Error::validation(
+            "Give the account a name of at most 60 characters, such as work or personal.",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn slug(text: &str) -> String {
+    let lower = text.to_lowercase();
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for ch in lower.chars() {
+        if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            parts.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    let joined = parts.join("-");
+    let truncated: String = joined.chars().take(24).collect();
+    let trimmed = truncated.trim_matches('-');
+    if trimmed.is_empty() {
+        "account".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn unique_name(
+    service: &str,
+    label: &str,
+    accounts: &BTreeMap<String, AccountRecord>,
+    own_id: Option<&str>,
+) -> String {
+    let raw_base = format!("{service}-{}", slug(label));
+    let truncated: String = raw_base.chars().take(44).collect();
+    let base = truncated.trim_matches('-').to_string();
+    let taken: BTreeSet<&str> = accounts
+        .values()
+        .filter(|r| Some(r.id.as_str()) != own_id)
+        .map(|r| r.name.as_str())
+        .collect();
+    let mut candidate = base.clone();
+    let mut num = 2usize;
+    while taken.contains(candidate.as_str()) {
+        candidate = format!("{base}-{num}");
+        num += 1;
+    }
+    candidate
+}
+
+pub(crate) fn missing_slots(record: &AccountRecord, entry: &ServiceEntry) -> Vec<String> {
+    missing_slots_with_has(record, &record.has, entry)
+}
+
+fn missing_slots_with_has(
+    record: &AccountRecord,
+    has: &BTreeMap<String, bool>,
+    entry: &ServiceEntry,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for field in &entry.fields {
+        if !field.required {
+            continue;
+        }
+        let present = if field.secret {
+            has.get(&field.slot).copied() == Some(true)
+        } else {
+            record
+                .fields
+                .get(&field.slot)
+                .is_some_and(|v| !v.is_empty())
+        };
+        if !present {
+            out.push(field.slot.clone());
+        }
+    }
+    out
+}
+
+fn clean_fields(
+    entry: &ServiceEntry,
+    given: &BTreeMap<String, String>,
+    old: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, Error> {
+    let known: BTreeMap<&str, &FieldSpec> = entry
+        .fields
+        .iter()
+        .map(|f| (f.slot.as_str(), f))
+        .collect();
+    let mut fields = old.clone();
+    for (slot, raw_value) in given {
+        let Some(field) = known.get(slot.as_str()) else {
+            return Err(Error::validation(format!(
+                "{} has no setting named {}.",
+                entry.label,
+                clean_text(slot, 40)
+            )));
+        };
+        if field.secret {
+            return Err(Error::validation(format!(
+                "Enter the {} in its secret box, not as a setting.",
+                field.label
+            )));
+        }
+        let value = raw_value.trim();
+        if value.is_empty() {
+            fields.remove(slot);
+            continue;
+        }
+        if !field_ok(field.kind, value) {
+            return Err(Error::validation(format!(
+                "The {} is not valid. {}",
+                field.label, field.help
+            )));
+        }
+        fields.insert(slot.clone(), value.to_string());
+    }
+    for field in &entry.fields {
+        if field.secret {
+            continue;
+        }
+        if !fields.contains_key(&field.slot) {
+            if let Some(def) = &field.default {
+                fields.insert(field.slot.clone(), def.clone());
+            }
+        }
+        if field.required && !fields.contains_key(&field.slot) {
+            return Err(Error::validation(format!("Enter the {}.", field.label)));
+        }
+    }
+    Ok(fields)
+}
+
+fn clean_secrets(
+    entry: &ServiceEntry,
+    given: &BTreeMap<String, String>,
+    forget: &[&str],
+) -> Result<(BTreeMap<String, String>, Vec<String>), Error> {
+    let known: BTreeMap<&str, &FieldSpec> = entry
+        .fields
+        .iter()
+        .filter(|f| f.secret)
+        .map(|f| (f.slot.as_str(), f))
+        .collect();
+    let mut found = BTreeMap::new();
+    for (slot, raw_value) in given {
+        let Some(field) = known.get(slot.as_str()) else {
+            return Err(Error::validation(format!(
+                "{} has no secret named {}.",
+                entry.label,
+                clean_text(slot, 40)
+            )));
+        };
+        if raw_value.is_empty() {
+            continue;
+        }
+        let value = raw_value.trim();
+        if !secret_ok(value) {
+            return Err(Error::validation(format!(
+                "Paste the {} on one line; it has at least 4 characters.",
+                field.label
+            )));
+        }
+        found.insert(slot.clone(), value.to_string());
+    }
+    let mut dropped = Vec::new();
+    for &slot in forget {
+        if !known.contains_key(slot) {
+            return Err(Error::validation(format!(
+                "{} has no secret named {}.",
+                entry.label,
+                clean_text(slot, 40)
+            )));
+        }
+        if !found.contains_key(slot) {
+            dropped.push(slot.to_string());
+        }
+    }
+    Ok((found, dropped))
+}
+
+fn resolve_dir(raw: &str) -> Result<PathBuf, Error> {
+    let expanded = if let Some(rest) = raw.strip_prefix("~/") {
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .map_err(|_| Error::validation(BAD_FOLDER))?;
+        PathBuf::from(home).join(rest)
+    } else if raw == "~" {
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .map_err(|_| Error::validation(BAD_FOLDER))?;
+        PathBuf::from(home)
+    } else {
+        PathBuf::from(raw)
+    };
+    if !expanded.is_absolute() {
+        return Err(Error::validation(RELATIVE_FOLDER));
+    }
+    let canonical = fs::canonicalize(&expanded).map_err(|_| Error::validation(BAD_FOLDER))?;
+    if !canonical.is_dir() {
+        return Err(Error::validation(BAD_FOLDER));
+    }
+    Ok(canonical)
+}
+
+/// Canonicalize an existing project folder path, matching `paths.canonical`.
+pub(crate) fn canonical_dir(path: &Path) -> Result<PathBuf, Error> {
+    let text = path.to_string_lossy();
+    if text.trim().is_empty() {
+        return Err(Error::validation(BAD_FOLDER));
+    }
+    match resolve_dir(&text) {
+        Ok(p) => Ok(p),
+        Err(err) => {
+            let trimmed = text.trim();
+            if trimmed == text.as_ref() {
+                Err(err)
+            } else {
+                resolve_dir(trimmed)
+            }
+        }
+    }
+}
+
+pub(crate) fn fold_path(path: &str) -> String {
+    #[cfg(windows)]
+    {
+        path.replace('/', "\\").to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_string()
+    }
+}
+
+pub(crate) fn on_project(record: &AccountRecord, root: &Path) -> bool {
+    let key = fold_path(&root.to_string_lossy());
+    record
+        .enabled
+        .projects
+        .keys()
+        .any(|p| fold_path(p) == key)
+}
+
+fn set_project(record: &mut AccountRecord, root: &Path, on: bool) {
+    let key = fold_path(&root.to_string_lossy());
+    let mut projects: BTreeMap<String, bool> = record
+        .enabled
+        .projects
+        .keys()
+        .filter(|p| fold_path(p) != key)
+        .map(|p| (p.clone(), true))
+        .collect();
+    if on {
+        projects.insert(root.to_string_lossy().into_owned(), true);
+    }
+    record.enabled.projects = projects;
+}

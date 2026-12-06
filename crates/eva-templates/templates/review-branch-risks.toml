@@ -1,0 +1,20 @@
+id = "review-branch-risks"
+title = "Review a branch and list what is risky"
+description = "Audit changes on a branch against its base and highlight bugs, edge cases, and risks."
+kind = "factory"
+level = "build"
+action = "factory"
+
+
+words = """
+Review the diff between {base_branch} and the current branch without altering code. List the riskiest changes first—covering correctness bugs, security or data-loss risks, missing tests, and breaking assumptions—with exact file and line references.
+"""
+
+[needs]
+code_folder = true
+factory = true
+
+[[blanks]]
+name = "base_branch"
+question = "Which base branch should the diff be compared against?"
+default = "main"
