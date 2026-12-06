@@ -2545,6 +2545,90 @@ pub fn finalize_git_delivery(
     )
 }
 
+/// Build-artifact directory names that `wb` skips when staging untracked changes
+/// in repositories without a `.gitignore` (unless files inside them are already tracked).
+const UNTRACKED_BUILD_ARTIFACT_DIRS: &[&str] = &[
+    "target",
+    "__pycache__",
+    "node_modules",
+    ".pytest_cache",
+    ".mypy_cache",
+];
+
+fn has_tracked_files_under_dir_name(exec_dir: &Path, dir_name: &str) -> bool {
+    let top = format!(":(glob){dir_name}/**");
+    let nested = format!(":(glob)**/{dir_name}/**");
+    Command::new("git")
+        .args([
+            "-C",
+            &exec_dir.to_string_lossy(),
+            "--no-optional-locks",
+            "ls-files",
+            "--",
+            &top,
+            &nested,
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .is_some_and(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+}
+
+/// Stage worktree changes while excluding untracked build-artifact directories
+/// (such as `target/` or `__pycache__/`) when the repository does not track them.
+/// Returns `Ok(true)` if at least one change is staged for commit, or `Ok(false)`
+/// if only excluded build artifacts were dirty.
+pub(crate) fn stage_worktree_changes(exec_dir: &Path) -> Result<bool, String> {
+    let mut pathspecs: Vec<String> = vec![".".to_string()];
+    for dir_name in UNTRACKED_BUILD_ARTIFACT_DIRS {
+        if !has_tracked_files_under_dir_name(exec_dir, dir_name) {
+            pathspecs.push(format!(":(exclude,glob){dir_name}/**"));
+            pathspecs.push(format!(":(exclude,glob)**/{dir_name}/**"));
+        }
+    }
+
+    let add_out = Command::new("git")
+        .args(["-C", &exec_dir.to_string_lossy(), "add", "-A", "--"])
+        .args(&pathspecs)
+        .stdin(Stdio::null())
+        .output();
+    match add_out {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => {
+            let stderr = String::from_utf8_lossy(&o.stderr);
+            let stdout = String::from_utf8_lossy(&o.stdout);
+            return Err(format_git_failure_sentence("stage", &stderr, &stdout));
+        }
+        Err(e) => {
+            return Err(format!("Could not stage changes: {e}."));
+        }
+    }
+
+    let staged_out = Command::new("git")
+        .args([
+            "-C",
+            &exec_dir.to_string_lossy(),
+            "--no-optional-locks",
+            "diff",
+            "--cached",
+            "--name-only",
+        ])
+        .stdin(Stdio::null())
+        .output();
+    match staged_out {
+        Ok(o) if o.status.success() => {
+            Ok(!String::from_utf8_lossy(&o.stdout).trim().is_empty())
+        }
+        Ok(o) => {
+            let stderr = String::from_utf8_lossy(&o.stderr);
+            let stdout = String::from_utf8_lossy(&o.stdout);
+            Err(format_git_failure_sentence("stage", &stderr, &stdout))
+        }
+        Err(e) => Err(format!("Could not verify staged changes: {e}.")),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn finalize_git_delivery_with_opts(
     repo: &Path,
@@ -2593,35 +2677,24 @@ pub fn finalize_git_delivery_with_opts(
     if is_git_worktree {
         let ahead_commits = git_commits_ahead(exec_dir, base_commit);
         let is_dirty = git_worktree_is_dirty(exec_dir).unwrap_or(has_changes);
-        if is_dirty {
-            let add_out = Command::new("git")
-                .args(["-C", &exec_dir.to_string_lossy(), "add", "-A"])
-                .stdin(Stdio::null())
-                .output();
-            match add_out {
-                Ok(o) if o.status.success() => {}
-                Ok(o) => {
-                    let stderr = String::from_utf8_lossy(&o.stderr);
-                    let stdout = String::from_utf8_lossy(&o.stdout);
+        let staged_new_changes = if is_dirty {
+            match stage_worktree_changes(exec_dir) {
+                Ok(has_staged) => has_staged,
+                Err(detail) => {
                     return GitDeliveryResult {
                         status: "failed".into(),
                         delivery_state: "failed".into(),
                         commit_sha: String::new(),
-                        detail: format_git_failure_sentence("stage", &stderr, &stdout),
-                        preserve_worktree: true,
-                    };
-                }
-                Err(e) => {
-                    return GitDeliveryResult {
-                        status: "failed".into(),
-                        delivery_state: "failed".into(),
-                        commit_sha: String::new(),
-                        detail: format!("Could not stage changes: {e}."),
+                        detail,
                         preserve_worktree: true,
                     };
                 }
             }
+        } else {
+            false
+        };
 
+        if staged_new_changes {
             let commit_out = Command::new("git")
                 .args([
                     "-C",
@@ -6724,5 +6797,128 @@ mod tests {
         assert!(!is_single_local_profile("replay"));
         assert!(!is_single_local_profile("omp-claude"));
         assert!(!is_single_local_profile("claude-cli"));
+    }
+
+    #[test]
+    fn finalize_git_delivery_skips_untracked_build_artifacts_without_gitignore() {
+        let (root, repo, base) = init_unicode_space_repo();
+
+        // 1. Repo without .gitignore: source changes commit cleanly while untracked build dirs are skipped.
+        let wt = add_test_worktree(&repo, &base, "wb/skip-artifacts");
+        fs::create_dir_all(wt.join("src")).unwrap();
+        fs::write(wt.join("src/target.rs"), "pub fn ok() -> bool { true }\n").unwrap();
+        fs::create_dir_all(wt.join("target/debug")).unwrap();
+        fs::write(wt.join("target/debug/app"), "fake binary\n").unwrap();
+        fs::create_dir_all(wt.join("pkg/__pycache__")).unwrap();
+        fs::write(wt.join("pkg/__pycache__/mod.pyc"), "pyc bytes\n").unwrap();
+        fs::create_dir_all(wt.join(".pytest_cache/v/cache")).unwrap();
+        fs::write(wt.join(".pytest_cache/v/cache/lastfailed"), "{}\n").unwrap();
+        fs::create_dir_all(wt.join(".mypy_cache")).unwrap();
+        fs::write(wt.join(".mypy_cache/state"), "cached\n").unwrap();
+        fs::create_dir_all(wt.join("node_modules/pkg")).unwrap();
+        fs::write(wt.join("node_modules/pkg/index.js"), "module.exports = {};\n").unwrap();
+
+        let res = finalize_git_delivery(
+            &repo,
+            &wt,
+            true,
+            &base,
+            "wb/skip-artifacts",
+            "run-artifacts-1",
+            "add target helper without build junk",
+            true,
+            CheckOutcome::Pass,
+            false,
+        );
+        assert_eq!(res.status, "completed", "unexpected failure: {}", res.detail);
+        assert_eq!(res.delivery_state, "committed");
+        assert!(!res.commit_sha.is_empty());
+        assert!(!wt.join(".gitignore").exists(), "must not create .gitignore");
+
+        let show = Command::new("git")
+            .args([
+                "-C",
+                &wt.to_string_lossy(),
+                "show",
+                "--pretty=",
+                "--name-only",
+                &res.commit_sha,
+            ])
+            .output()
+            .unwrap();
+        assert!(show.status.success());
+        let committed: Vec<String> = String::from_utf8_lossy(&show.stdout)
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert_eq!(committed, vec!["src/target.rs".to_string()]);
+
+        // 2. Agent already committed real work and verification left only untracked target/ -> keeps agent commit.
+        let wt_agent = add_test_worktree(&repo, &base, "wb/agent-plus-target");
+        fs::write(wt_agent.join("clean.txt"), "agent work\n").unwrap();
+        git_run(&wt_agent, &["add", "clean.txt"]);
+        git_run(&wt_agent, &["commit", "-m", "agent commit"]);
+        let agent_head = git_head(&wt_agent).unwrap();
+        fs::create_dir_all(wt_agent.join("target/debug")).unwrap();
+        fs::write(wt_agent.join("target/debug/bin"), "binary\n").unwrap();
+
+        let res_agent = finalize_git_delivery(
+            &repo,
+            &wt_agent,
+            true,
+            &base,
+            "wb/agent-plus-target",
+            "run-artifacts-2",
+            "agent committed before cargo test",
+            true,
+            CheckOutcome::Pass,
+            false,
+        );
+        assert_eq!(res_agent.status, "completed", "unexpected failure: {}", res_agent.detail);
+        assert_eq!(res_agent.commit_sha, agent_head);
+
+        // 3. If a repo explicitly tracks files under target/, edits to them are still staged and committed.
+        fs::create_dir_all(repo.join("target")).unwrap();
+        fs::write(repo.join("target/fixture.txt"), "v1\n").unwrap();
+        git_run(&repo, &["add", "target/fixture.txt"]);
+        git_run(&repo, &["commit", "-m", "track target fixture"]);
+        let tracked_base = git_head(&repo).unwrap();
+        let wt_tracked = add_test_worktree(&repo, &tracked_base, "wb/tracked-target");
+        fs::write(wt_tracked.join("target/fixture.txt"), "v2\n").unwrap();
+
+        let res_tracked = finalize_git_delivery(
+            &repo,
+            &wt_tracked,
+            true,
+            &tracked_base,
+            "wb/tracked-target",
+            "run-artifacts-3",
+            "update tracked fixture under target",
+            true,
+            CheckOutcome::Pass,
+            false,
+        );
+        assert_eq!(res_tracked.status, "completed", "unexpected failure: {}", res_tracked.detail);
+        assert_eq!(res_tracked.delivery_state, "committed");
+        let show_tracked = Command::new("git")
+            .args([
+                "-C",
+                &wt_tracked.to_string_lossy(),
+                "show",
+                "--pretty=",
+                "--name-only",
+                &res_tracked.commit_sha,
+            ])
+            .output()
+            .unwrap();
+        let committed_tracked: Vec<String> = String::from_utf8_lossy(&show_tracked.stdout)
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert_eq!(committed_tracked, vec!["target/fixture.txt".to_string()]);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

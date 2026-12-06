@@ -9,6 +9,35 @@ pub mod recipe;
 pub mod store;
 
 use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Strip the Windows extended-length verbatim path prefix (`\\?\` or `\\?\UNC\`).
+pub fn strip_verbatim_prefix(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\") {
+        if let Some(unc) = rest
+            .strip_prefix(r"UNC\")
+            .or_else(|| rest.strip_prefix(r"unc\"))
+        {
+            format!(r"\\{unc}")
+        } else {
+            rest.to_string()
+        }
+    } else {
+        path.to_string()
+    }
+}
+
+/// Canonicalize `path` (falling back to `path` as-is) and strip any Windows `\\?\` prefix.
+pub fn clean_canonical_path(path: &Path) -> PathBuf {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = resolved.to_string_lossy();
+    if raw.starts_with(r"\\?\") {
+        PathBuf::from(strip_verbatim_prefix(&raw))
+    } else {
+        resolved
+    }
+}
 
 pub use engine::{
     build_wb_run_plan, parse_wb_capabilities, CommandOutput, FactoryHost, RealFactoryHost,
@@ -56,5 +85,42 @@ impl std::error::Error for FactoryError {}
 impl From<std::io::Error> for FactoryError {
     fn from(err: std::io::Error) -> Self {
         Self(format!("File system operation failed: {err}."))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_verbatim_prefix_handles_drive_unc_and_plain_paths() {
+        assert_eq!(
+            strip_verbatim_prefix(r"\\?\C:\Users\demo\project"),
+            r"C:\Users\demo\project"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(r"\\?\UNC\server\share\project"),
+            r"\\server\share\project"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(r"\\?\unc\server\share\project"),
+            r"\\server\share\project"
+        );
+        assert_eq!(strip_verbatim_prefix("/tmp/project"), "/tmp/project");
+        assert_eq!(
+            strip_verbatim_prefix(r"C:\Users\demo\project"),
+            r"C:\Users\demo\project"
+        );
+    }
+
+    #[test]
+    fn clean_canonical_path_removes_windows_verbatim_prefix() {
+        let dir = std::env::temp_dir();
+        let cleaned = clean_canonical_path(&dir);
+        let text = cleaned.to_string_lossy();
+        assert!(
+            !text.starts_with(r"\\?\"),
+            "clean_canonical_path must not keep verbatim prefix: {text}"
+        );
     }
 }

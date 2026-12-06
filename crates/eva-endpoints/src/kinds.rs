@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 /// Default loopback ports swept by `scan`.
 pub const SWEEP_PORTS: &[u16] = &[
-    11434, 1234, 9931, 8080, 8081, 8000, 1337, 5001, 5000, 13305, 30000, 10240, 9292, 8095,
+    11434, 1234, 9931, 8080, 8081, 8000, 1337, 5001, 5000, 13305, 30000, 10240, 10540, 9292, 8095,
 ];
 
 /// LM Studio control ports checked when no LM Studio API server was found.

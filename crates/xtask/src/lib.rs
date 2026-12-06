@@ -74,6 +74,13 @@ pub fn bundle_filename(version: &str, os: &str, arch: &str) -> String {
     format!("{}{}", bundle_top_dir(version, os, arch), format.extension())
 }
 
+/// Return the default release bundle path under `target/dist/` for `(os, arch)`.
+pub fn default_bundle_path(workspace_root: &Path, os: &str, arch: &str) -> Result<PathBuf, String> {
+    let version = read_eva_version(workspace_root)?;
+    let filename = bundle_filename(&version, os, arch);
+    Ok(workspace_root.join("target/dist").join(filename))
+}
+
 /// Verify that every workspace crate whose name starts with `eva-`, plus `xtask`,
 /// carries the same `[package].version` as `crates/eva-cli/Cargo.toml`.
 pub fn check_workspace_versions(workspace_root: &Path) -> Result<(), String> {
@@ -340,4 +347,29 @@ pub fn run_sizes(
 
     let sizes = collect_binary_sizes(&release_dir, exe_suffix)?;
     Ok(format_sizes_report(&sizes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_bundle_path_matches_host_archive_name() {
+        let root = workspace_root().expect("workspace root");
+        let version = read_eva_version(&root).expect("eva version");
+
+        let win = default_bundle_path(&root, "windows", "x86_64").expect("windows path");
+        assert_eq!(
+            win,
+            root.join("target/dist")
+                .join(format!("eva-{version}-windows-x86_64.zip"))
+        );
+
+        let linux = default_bundle_path(&root, "linux", "x86_64").expect("linux path");
+        assert_eq!(
+            linux,
+            root.join("target/dist")
+                .join(format!("eva-{version}-linux-x86_64.tar.gz"))
+        );
+    }
 }

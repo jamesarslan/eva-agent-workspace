@@ -42,9 +42,7 @@ $env:EVA_TEST_BROWSER = "C:\Program Files\Google\Chrome\Application\chrome.exe"
 cargo test -p eva-web --test web_assets
 ```
 
-The browser starts headless with its own scratch profile. These tests have not been run on
-Windows before; treat a failure as a finding about the test on Windows first, and about the
-product second.
+The browser starts headless with its own scratch profile and is verified passing with Chrome on Windows.
 
 ## 3. Check by hand at the computer
 

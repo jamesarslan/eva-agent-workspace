@@ -16,7 +16,7 @@ For agent work on your own computer, we recommend **Qwen4-35B-A3B-Pi-Agent**: a 
 
 On a smaller computer, `eva recommend` picks a model from Eva's built-in catalog instead; see [Local models](local-models.md).
 
-As reported on the model card, the merged `UD-Q4_K_XL` file scores 92.7% on HumanEval, and on the card's set of 50 tool-calling tasks the merged `UD-IQ4_XS` file scores 88.0%, against 82.0% for the base model at the same size.
+As reported on the v2.0 model card, the merged model scores 81.55% across 992 public coding, reasoning, and agent tasks (matched precision) with +3.10 percentage points on deep-thinking tasks over the base model, and passes 59 of 63 tasks (93.7%) in Eva's built-in `eva-evals` harness suite.
 
 ## Which file fits your computer
 
@@ -62,10 +62,10 @@ llama-server \
   --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0
 ```
 
-Check that Eva sees it. Port `10540` is not one of the ports `eva endpoints` looks at on its own, so give the address:
+Check that Eva sees it. `eva endpoints` scans port `10540` automatically (or you can pass `http://127.0.0.1:10540/v1` directly):
 
 ```sh
-eva endpoints http://127.0.0.1:10540/v1
+eva endpoints
 ```
 
 ```text

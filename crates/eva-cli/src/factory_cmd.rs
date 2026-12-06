@@ -995,8 +995,7 @@ fn run_new(
         runs_per_day: args.runs_per_day,
     };
 
-    let folder_str = fs::canonicalize(&args.folder)
-        .unwrap_or_else(|_| args.folder.clone())
+    let folder_str = eva_factory::clean_canonical_path(&args.folder)
         .to_string_lossy()
         .into_owned();
 
