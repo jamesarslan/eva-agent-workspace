@@ -26,7 +26,7 @@ use crate::line_numbers::{
 use crate::message::{FinishReason, Message, ModelReply, Usage};
 use crate::model::Model;
 use crate::phrases::{
-    invalid_args_finish_phrase, invalid_args_start_phrase, tool_action_phrase, tool_finish_phrase,
+    cut_off_call_finish_phrase, invalid_args_finish_phrase, invalid_args_start_phrase, tool_action_phrase, tool_finish_phrase,
     tool_refusal_phrase, tool_start_phrase, unknown_tool_finish_phrase, unknown_tool_start_phrase,
     unloaded_tool_finish_phrase, unloaded_tool_start_phrase, RefusalKind,
 };
@@ -851,6 +851,9 @@ impl Harness {
         let mut last_no_change_key: Option<(String, String)> = None;
         let mut waited_for_loading = false;
         let mut did_empty_followup = false;
+        // Set when a reply hit the output limit in the middle of a tool call: the next call
+        // thinks less, so the whole limit is there for the call itself.
+        let mut cut_off_call_last_step = false;
 
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -928,6 +931,7 @@ impl Harness {
                 view.push(Message::user(NOT_ASKED_WRAP_UP_SENTENCE));
             }
 
+            let think_less = std::mem::take(&mut cut_off_call_last_step);
             let (mut reply, stream_events, call_meta, retried_for_length) =
                 self.call_model_with_retries(
                     model,
@@ -935,7 +939,7 @@ impl Harness {
                     &mut view,
                     &specs,
                     true,
-                    false,
+                    think_less,
                     cancel,
                     on_event,
                 )?;
@@ -1355,18 +1359,26 @@ impl Harness {
                     Ok(v) => v,
                     Err(e) => {
                         teaching_refusals += 1;
+                        let cut_off = finish_reason == FinishReason::Length;
+                        if cut_off {
+                            cut_off_call_last_step = true;
+                        }
                         let raw_key = (call.name.clone(), call.arguments.clone());
                         let msg = if is_blocked_repeated_failure(&failed_calls, &raw_key) {
                             repeated_failures += 1;
                             REPEATED_FAILURE_NOTICE.to_string()
                         } else {
                             let base_err = cap_teaching_result(
-                                invalid_json_message(
-                                    &call.name,
-                                    &e.to_string(),
-                                    &tool_schema,
-                                    tool.usage_hint(),
-                                ),
+                                if cut_off {
+                                    cut_off_call_message(&call.name)
+                                } else {
+                                    invalid_json_message(
+                                        &call.name,
+                                        &e.to_string(),
+                                        &tool_schema,
+                                        tool.usage_hint(),
+                                    )
+                                },
                                 window_tokens,
                             );
                             record_failure_and_maybe_warn(
@@ -1392,7 +1404,11 @@ impl Harness {
                                 tool_call_id: call.id.clone(),
                                 name: call.name.clone(),
                                 ok: false,
-                                summary: invalid_args_finish_phrase(&call.name, &Value::Null),
+                                summary: if cut_off {
+                                    cut_off_call_finish_phrase(&call.name)
+                                } else {
+                                    invalid_args_finish_phrase(&call.name, &Value::Null)
+                                },
                             },
                         )?;
                         session.append_message(Message::tool_result(
@@ -2655,6 +2671,13 @@ fn required_fields_from_schema(schema: &Value) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// What the model is told when its reply ran into the output limit in the middle of a call.
+fn cut_off_call_message(tool_name: &str) -> String {
+    format!(
+        "The call to {tool_name} was cut off: the reply reached its output limit before the arguments were complete, so nothing ran. Send the call again with shorter arguments; for long text, use several smaller calls."
+    )
 }
 
 fn invalid_json_message(

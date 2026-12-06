@@ -197,7 +197,11 @@ pub fn lane_to_model(
             if lane.limits.timeout_secs > 0 {
                 cfg = cfg.with_timeout(Duration::from_secs(lane.limits.timeout_secs));
             }
-            let max_tokens = lane.effective_max_tokens(opts.default_answer_budget);
+            // Local servers count thinking against `max_tokens`, as Vertex does: the answer
+            // budget plus the lane's room to think.
+            let max_tokens = lane
+                .effective_max_tokens(opts.default_answer_budget)
+                .saturating_add(lane.limits.thinking_headroom_tokens);
             if max_tokens > 0 {
                 cfg = cfg.with_max_tokens(max_tokens);
             }
