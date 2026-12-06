@@ -507,30 +507,41 @@ fn which_in_path(name: &str) -> Option<String> {
         return None;
     }
     let path_var = env::var_os("PATH")?;
+    let dirs: Vec<PathBuf> = env::split_paths(&path_var).collect();
 
     #[cfg(windows)]
-    let exts: Vec<String> = env::var("PATHEXT")
-        .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string())
-        .split(';')
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .collect();
+    {
+        let exts: Vec<String> = env::var("PATHEXT")
+            .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string())
+            .split(';')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect();
+        find_executable_in_dirs(name, &dirs, &exts)
+    }
+    #[cfg(not(windows))]
+    {
+        find_executable_in_dirs(name, &dirs, &[])
+    }
+}
 
-    for dir in env::split_paths(&path_var) {
+fn find_executable_in_dirs(name: &str, dirs: &[PathBuf], pathext: &[String]) -> Option<String> {
+    if name.is_empty() {
+        return None;
+    }
+    let has_ext = Path::new(name).extension().is_some();
+    for dir in dirs {
+        if !has_ext && !pathext.is_empty() {
+            for ext in pathext {
+                let candidate = dir.join(format!("{name}{ext}"));
+                if is_executable(&candidate) {
+                    return Some(candidate.to_string_lossy().into_owned());
+                }
+            }
+        }
         let direct = dir.join(name);
         if is_executable(&direct) {
             return Some(direct.to_string_lossy().into_owned());
-        }
-        #[cfg(windows)]
-        {
-            if Path::new(name).extension().is_none() {
-                for ext in &exts {
-                    let candidate = dir.join(format!("{name}{ext}"));
-                    if is_executable(&candidate) {
-                        return Some(candidate.to_string_lossy().into_owned());
-                    }
-                }
-            }
         }
     }
     None
@@ -962,5 +973,53 @@ fn real_process_identity(pid: u32) -> Option<ProcessIdentity> {
             start_id,
             program,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_executable_in_dirs_prefers_pathext_shim_over_extensionless_file() {
+        let unique = format!(
+            "eva-doctor-which-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = env::temp_dir().join(unique);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let bare = dir.join("agentcli");
+        let cmd_shim = dir.join("agentcli.CMD");
+        fs::write(&bare, "#!/bin/sh\necho bare\n").expect("write bare file");
+        fs::write(&cmd_shim, "@echo off\r\necho 1.2.3\r\n").expect("write cmd shim");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&bare, fs::Permissions::from_mode(0o755));
+            let _ = fs::set_permissions(&cmd_shim, fs::Permissions::from_mode(0o755));
+        }
+
+        let pathext = vec![".EXE".to_string(), ".CMD".to_string()];
+        let found = find_executable_in_dirs("agentcli", &[dir.clone()], &pathext)
+            .expect("should find shim");
+        assert!(
+            found.ends_with("agentcli.CMD"),
+            "expected .CMD shim to take precedence over extensionless file, got: {found}"
+        );
+
+        let fallback = find_executable_in_dirs("agentcli", &[dir.clone()], &[])
+            .expect("should find bare file without pathext");
+        assert!(
+            fallback.ends_with("agentcli"),
+            "expected bare file when pathext is empty, got: {fallback}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

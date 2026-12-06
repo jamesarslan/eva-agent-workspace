@@ -10,7 +10,7 @@ use xtask::notices::generate_notices;
 use xtask::runner::RealRunner;
 use xtask::scan::HostPrivacyInfo;
 use xtask::sizes::format_human_size;
-use xtask::{run_dist, run_sizes, workspace_root};
+use xtask::{default_bundle_path, run_dist, run_sizes, workspace_root};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -45,6 +45,13 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             println!("Checksum: {} ({})", result.sha256, result.sha256_path.display());
             Ok(())
         }
+        [cmd, flag] if cmd == "dist" && flag == "--check" => {
+            let root = workspace_root()?;
+            let path = default_bundle_path(&root, std::env::consts::OS, std::env::consts::ARCH)?;
+            check_bundle(&path)?;
+            println!("Bundle OK: {}", path.display());
+            Ok(())
+        }
         [cmd, flag, bundle] if cmd == "dist" && flag == "--check" => {
             let path = PathBuf::from(bundle);
             check_bundle(&path)?;
@@ -71,7 +78,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         _ => Err(
-            "Usage: cargo run -p xtask -- <dist | dist --check <bundle> | notices [--out <file>] | sizes>."
+            "Usage: cargo run -p xtask -- <dist | dist --check [<bundle>] | notices [--out <file>] | sizes>."
                 .to_string(),
         ),
     }

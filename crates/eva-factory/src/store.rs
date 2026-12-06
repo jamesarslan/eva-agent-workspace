@@ -451,8 +451,7 @@ fn commands_checksum(commands: &[String]) -> String {
 }
 
 fn canonical_folder_key(folder: &Path) -> String {
-    fs::canonicalize(folder)
-        .unwrap_or_else(|_| folder.to_path_buf())
+    crate::clean_canonical_path(folder)
         .to_string_lossy()
         .into_owned()
 }

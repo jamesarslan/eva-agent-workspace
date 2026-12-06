@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::engine::{
-    collect_whole_patch_for_guardrails, commit_identity_args, run_verification_gate, CheckOutcome,
+    collect_whole_patch_for_guardrails, commit_identity_args, run_verification_gate,
+    stage_worktree_changes, CheckOutcome,
 };
 use crate::harnesses::{invoke_profile, InvokeOpts};
 use crate::registry_db::RegistryDb;
@@ -409,8 +410,7 @@ pub fn compose_and_verify_swarm(
     };
 
     let mut commit_sha = String::new();
-    if final_status == "verified" && total_files > 0 {
-        git_out(&int_wt, &["add", "-A"])?;
+    if final_status == "verified" && total_files > 0 && stage_worktree_changes(&int_wt)? {
         let identity = commit_identity_args(&int_wt);
         let message = format!("wb({swarm_id}): {}", manifest.goal.chars().take(60).collect::<String>());
         let mut commit_args: Vec<&str> = identity.iter().map(String::as_str).collect();

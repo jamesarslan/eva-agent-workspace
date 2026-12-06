@@ -44,7 +44,7 @@ pub fn import_factory_from_folder(
         )));
     }
 
-    let canonical_folder = fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    let canonical_folder = crate::clean_canonical_path(folder);
 
     let yaml_path = first_existing_file(&[
         canonical_folder.join("factory.yaml"),
