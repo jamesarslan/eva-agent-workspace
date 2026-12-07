@@ -3178,7 +3178,7 @@ async function waitFor(fn, label, ms = 25000) {
 
 
     let driver_d = r##"
-import { browserDeviceName, pairCodeFromText } from "/ui/api.js";
+import { browserDeviceName, fetchOverview, pairCodeFromText } from "/ui/api.js";
 
 const GOOD = "0123456789abcdef0123456789abcdef";
 const USED = "ffffffffffffffffffffffffffffffff";
@@ -3328,6 +3328,9 @@ async function signOut() {
   byId("signin-submit").click();
   await waitFor(() => errorText().includes("This link was used or has run out."), "plain sentence for a used bare code");
   if (tokenStored()) checks.push("a refused bare code stored a token");
+  // A late "not signed in" answer to some other request leaves that sentence alone.
+  await fetchOverview().catch(() => {});
+  if (!errorText().includes("This link was used or has run out.")) checks.push("a late 401 replaced the refusal sentence");
 
   // 8. A token someone set by hand can look like a code: refused as a code, it still signs in.
   byId("signin-remember").checked = false;
@@ -8479,16 +8482,31 @@ fn work_level_ui_uses_daemon_route_names_and_plain_words() {
 }
 
 /// The text of one top-level JavaScript function: from its signature to the closing brace at
-/// the start of a line.
+/// the start of a line. Works with Windows line endings too, as a Windows checkout has them.
 fn js_function<'a>(source: &'a str, signature: &str) -> &'a str {
     let start = source
         .find(signature)
         .unwrap_or_else(|| panic!("missing function {signature}"));
     let rest = &source[start..];
-    let end = rest
-        .find("\n}\n")
-        .unwrap_or_else(|| panic!("no end found for {signature}"));
-    &rest[..end + 2]
+    let mut end = 0;
+    for line in rest.split_inclusive('\n') {
+        end += line.len();
+        if line.trim_end_matches(['\r', '\n']) == "}" {
+            return &rest[..end];
+        }
+    }
+    panic!("no end found for {signature}")
+}
+
+#[test]
+fn js_function_reads_unix_and_windows_line_endings() {
+    let unix = "const a = 1;\nfunction f() {\n  if (a) {\n    return 1;\n  }\n}\nfunction g() {}\n";
+    assert_eq!(js_function(unix, "function f() {"), "function f() {\n  if (a) {\n    return 1;\n  }\n}\n");
+    let windows = unix.replace('\n', "\r\n");
+    assert_eq!(
+        js_function(&windows, "function f() {"),
+        "function f() {\r\n  if (a) {\r\n    return 1;\r\n  }\r\n}\r\n"
+    );
 }
 
 #[test]

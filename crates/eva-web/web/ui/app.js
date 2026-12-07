@@ -5820,6 +5820,10 @@ function wireShellControls() {
   });
 
   onUnauthorized(() => {
+    // On the sign-in page already, a late answer to an older request changes nothing: the
+    // page keeps its own sentence about the code or token just tried, and a sign-in still
+    // under way keeps its token.
+    if (state.needsSignIn) return;
     clearToken();
     showSignIn("Your session token was not accepted. Sign in again.");
   });
