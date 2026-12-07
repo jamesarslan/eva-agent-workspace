@@ -664,7 +664,7 @@ mod tests {
         };
         assert_eq!(
             body_of("k-secret"),
-            "Held back: the check before delivery found 1 possible secret in the changes. Nothing was committed. Open the run's folder to look, remove it, then retry."
+            "Held back: the check before delivery found 1 possible secret or hidden character in the changes. Nothing was committed. `wb status` with the run's id names the file and line. Remove it, then resume the run."
         );
         assert_eq!(
             body_of("k-commit"),

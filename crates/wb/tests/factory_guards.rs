@@ -823,6 +823,118 @@ fn forbid_command_and_size_limits_and_require_check_and_batch() {
     let _ = fs::remove_dir_all(&root);
 }
 
+fn event_messages(home: &Path, run_id: &str) -> Vec<String> {
+    let st = run_wb(home, &["status", run_id, "--json"], &[]);
+    let sv: Value = serde_json::from_slice(&st.stdout).expect("status json");
+    sv["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["message"].as_str().unwrap_or("").to_string())
+        .collect()
+}
+
+#[test]
+fn a_run_held_back_by_the_last_check_is_delivered_on_resume_without_building_again() {
+    let (root, repo) = init_git_repo("recheck");
+    let home = root.join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    // The build leaves a text file with an invisible character (a real finding) and a binary file
+    // whose bytes happen to hold the same character (not a finding).
+    let files = serde_json::Map::from_iter([
+        ("notes.txt".to_string(), json!("plain\u{200B} text\n")),
+        ("pixels.bin".to_string(), json!("\u{0}PNG\u{200B}\u{0}")),
+    ]);
+    let script = write_script(
+        &root,
+        "first_build.json",
+        json!({ "build": [{ "content": "Wrote notes and a picture.", "write_files": Value::Object(files) }] }),
+    );
+    let out = run_wb(
+        &home,
+        &[
+            "run",
+            "Add notes and a picture",
+            "--repo",
+            &repo.to_string_lossy(),
+            "--workflow",
+            "sdlc",
+            "--mode",
+            "dark",
+            "--profile",
+            "replay",
+            "--min-free-ram-gb",
+            "0.05",
+            "--verify-cmd",
+            CHECK_SCRIPT_VERIFY_CMD,
+            "--json",
+        ],
+        &[("WB_REPLAY_SCRIPT", &script.to_string_lossy())],
+    );
+    assert!(!out.status.success(), "a run with a finding must not report success");
+
+    let list = run_wb(&home, &["status", "--json"], &[]);
+    let lv: Value = serde_json::from_slice(&list.stdout).expect("status list json");
+    let inst = &lv["instances"].as_array().expect("instances")[0];
+    assert_eq!(inst["status"], "blocked");
+    assert_eq!(inst["stage_id"], "guardrails");
+    let run_id = inst["instance_id"].as_str().unwrap().to_string();
+
+    let events = event_messages(&home, &run_id);
+    let found: Vec<&String> = events.iter().filter(|m| m.starts_with("[FOUND]")).collect();
+    assert_eq!(found.len(), 1, "exactly the text file is flagged: {events:?}");
+    assert!(
+        found[0].contains("notes.txt, line 1: invisible or direction character U+200B"),
+        "{found:?}"
+    );
+    assert!(events.iter().any(|m| m.contains("guardrails found 1 security issue(s)")), "{events:?}");
+    assert_eq!(git_in(&repo, &["rev-list", "--count", "HEAD"]), "1", "nothing is delivered");
+
+    // A later build would write this file: it must never appear, because resuming a run the last
+    // check held back does not build again.
+    let rebuild = write_script(
+        &root,
+        "second_build.json",
+        json!({ "build": [{ "content": "Built again.", "write_files": { "rebuilt.txt": "should not exist\n" } }] }),
+    );
+    let rebuild_env = [("WB_REPLAY_SCRIPT", rebuild.to_string_lossy().to_string())];
+    let rebuild_env: Vec<(&str, &str)> = rebuild_env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let worktree = repo.join(".workbench-cli").join("worktrees").join(&run_id);
+    assert!(worktree.join("notes.txt").exists(), "the run's folder is kept");
+
+    // Resumed with the finding still there: checked again, held back again, still no build.
+    let again = run_wb(&home, &["resume", &run_id, "--approve", "--json"], &rebuild_env);
+    assert!(!again.status.success());
+    let events = event_messages(&home, &run_id);
+    assert_eq!(events.iter().filter(|m| m.starts_with("[BUILD")).count(), 1, "{events:?}");
+    assert_eq!(events.iter().filter(|m| m.starts_with("[FOUND]")).count(), 2, "{events:?}");
+    assert!(!worktree.join("rebuilt.txt").exists());
+
+    // The operator removes the character; the binary file stays as it is.
+    fs::write(worktree.join("notes.txt"), "plain text\n").unwrap();
+    let done = run_wb(&home, &["resume", &run_id, "--approve", "--json"], &rebuild_env);
+    assert!(done.status.success(), "stderr={}", String::from_utf8_lossy(&done.stderr));
+    let dv: Value = serde_json::from_slice(&done.stdout).expect("json");
+    assert_eq!(dv["status"], "completed", "{dv}");
+    assert_eq!(dv["check_outcome"], "pass", "{dv}");
+    let commit = dv["commit_sha"].as_str().unwrap_or("");
+    assert!(!commit.is_empty(), "{dv}");
+
+    let events = event_messages(&home, &run_id);
+    assert_eq!(events.iter().filter(|m| m.starts_with("[BUILD")).count(), 1, "{events:?}");
+    assert!(
+        events.iter().any(|m| m.starts_with("[RESUME] Checking the finished work again")),
+        "{events:?}"
+    );
+    let committed = git_in(&repo, &["show", "--name-only", "--format=", commit]);
+    let committed: Vec<&str> = committed.lines().collect();
+    assert!(committed.contains(&"notes.txt") && committed.contains(&"pixels.bin"), "{committed:?}");
+    assert!(!committed.contains(&"rebuilt.txt"), "{committed:?}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[test]
 fn zero_flag_run_events_are_unchanged() {
     let (root, repo) = init_git_repo("zero-flag");

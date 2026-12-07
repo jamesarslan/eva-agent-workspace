@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+
+- **A picture no longer stops a run as a "security issue".** The last check before delivery read every new file as text, so a rendered image, a font or an archive could be held back because a few of its bytes happen to decode to an invisible character. New files that are not text (not valid UTF-8, or holding a NUL byte) are now checked for key prefixes only. Source, scripts, markup and configuration files are always checked in full, whatever bytes they hold.
+- **A run held back by the last check can be delivered without building again.** `wb resume <id> --approve` on such a run now runs the check command, the last check and delivery on the work already in the run's folder. Before, the run kept no restart point at that stage, so the same command started the whole run from the beginning. Resuming with `--reply` or `--profile` builds again as before.
+- When the last check holds a run back, `wb status <id>` now names each file, line and kind of finding (never the text itself), and Eva's notice says "possible secret or hidden character" instead of "possible secret".
+
 ## [0.11.1] - 2026-12-07
 
 ### Added

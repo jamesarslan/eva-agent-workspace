@@ -860,15 +860,15 @@ pub fn guard_detail(note: &str) -> String {
     let findings = parse_guard_findings(clean).unwrap_or(0);
     if findings > 0 {
         return if findings == 1 {
-            "Held back: the check before delivery found 1 possible secret in the changes. Nothing was committed. Open the run's folder to look, remove it, then retry.".into()
+            "Held back: the check before delivery found 1 possible secret or hidden character in the changes. Nothing was committed. `wb status` with the run's id names the file and line. Remove it, then resume the run.".into()
         } else {
             format!(
-                "Held back: the check before delivery found {findings} possible secrets in the changes. Nothing was committed. Open the run's folder to look, remove them, then retry."
+                "Held back: the check before delivery found {findings} possible secrets or hidden characters in the changes. Nothing was committed. `wb status` with the run's id names each file and line. Remove them, then resume the run."
             )
         };
     }
     if lower.contains("hidden character") || lower.contains("possible secret") {
-        return "Held back: the check before delivery found a possible secret or hidden character in the changes. Nothing was committed. Open the run's folder to look, remove it, then retry.".into();
+        return "Held back: the check before delivery found a possible secret or hidden character in the changes. Nothing was committed. `wb status` with the run's id names the file and line. Remove it, then resume the run.".into();
     }
     if lower.contains("this run changed the main branch") {
         return "The run changed the main branch itself, which is not allowed, so its work was not delivered.".into();
@@ -2948,12 +2948,12 @@ pub(crate) mod tests {
         let one_finding = "Guardrails blocked run: 1 findings (tracked+untracked), main_ref_ok=true (worktree preserved)";
         assert_eq!(
             guard_detail(one_finding),
-            "Held back: the check before delivery found 1 possible secret in the changes. Nothing was committed. Open the run's folder to look, remove it, then retry."
+            "Held back: the check before delivery found 1 possible secret or hidden character in the changes. Nothing was committed. `wb status` with the run's id names the file and line. Remove it, then resume the run."
         );
         let three_findings = "Guardrails blocked run: 3 findings (tracked+untracked), main_ref_ok=false (worktree preserved)";
         assert_eq!(
             guard_detail(three_findings),
-            "Held back: the check before delivery found 3 possible secrets in the changes. Nothing was committed. Open the run's folder to look, remove them, then retry."
+            "Held back: the check before delivery found 3 possible secrets or hidden characters in the changes. Nothing was committed. `wb status` with the run's id names each file and line. Remove them, then resume the run."
         );
 
         // Fallback: empty or unrecognized note.
@@ -2968,7 +2968,7 @@ pub(crate) mod tests {
         let newer_findings = "Run blocked: guardrails found 2 security issue(s) in the changes. [2 findings (tracked+untracked), main_ref_ok=true]";
         assert_eq!(
             guard_detail(newer_findings),
-            "Held back: the check before delivery found 2 possible secrets in the changes. Nothing was committed. Open the run's folder to look, remove them, then retry."
+            "Held back: the check before delivery found 2 possible secrets or hidden characters in the changes. Nothing was committed. `wb status` with the run's id names each file and line. Remove them, then resume the run."
         );
     }
 
@@ -3003,7 +3003,7 @@ pub(crate) mod tests {
         assert_eq!(tl[4]["state"], "failed");
         assert_eq!(
             tl[4]["detail"],
-            "Held back: the check before delivery found 2 possible secrets in the changes. Nothing was committed. Open the run's folder to look, remove them, then retry."
+            "Held back: the check before delivery found 2 possible secrets or hidden characters in the changes. Nothing was committed. `wb status` with the run's id names each file and line. Remove them, then resume the run."
         );
 
         // Fallback via instance bubble when no [GUARD] event is recorded.
@@ -3737,7 +3737,7 @@ pub(crate) mod tests {
                 "blocked",
                 "guardrails",
                 format!("[GUARD] Run blocked: guardrails found 1 security issue(s) in the changes. [1 findings (tracked+untracked), main_ref_ok=true] (worktree preserved) {planted}"),
-                "Held back: the check before delivery found 1 possible secret in the changes. Nothing was committed. Open the run's folder to look, remove it, then retry.",
+                "Held back: the check before delivery found 1 possible secret or hidden character in the changes. Nothing was committed. `wb status` with the run's id names the file and line. Remove it, then resume the run.",
             ),
             (
                 "run-20261204-100002-0002",

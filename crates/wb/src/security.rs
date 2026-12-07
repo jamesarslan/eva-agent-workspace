@@ -79,6 +79,52 @@ pub fn scan_text(filename: &str, text: &str) -> Vec<SecurityFinding> {
     findings
 }
 
+/// File endings whose content is always judged as text, whatever bytes it holds: source, scripts,
+/// markup and configuration that people review and programs run.
+const TEXT_FILE_ENDINGS: &[&str] = &[
+    "rs", "py", "js", "mjs", "cjs", "jsx", "ts", "tsx", "c", "h", "cc", "cpp", "hpp", "m", "mm", "cs", "go",
+    "java", "kt", "kts", "swift", "rb", "php", "pl", "lua", "sh", "bash", "zsh", "fish", "ps1", "bat", "cmd",
+    "sql", "html", "htm", "css", "scss", "vue", "svelte", "xml", "svg", "json", "jsonl", "yaml", "yml", "toml",
+    "ini", "cfg", "conf", "env", "md", "txt", "rst", "csv", "tsv", "gradle", "cmake", "mk", "tf", "proto",
+];
+
+/// True when `bytes` should be judged as text: a script or a known text file by name, or content
+/// that is valid UTF-8 without a NUL byte. `bytes` may be the first part of a longer file, so a
+/// character cut off at the very end still counts as text.
+pub fn is_text_content(filename: &str, bytes: &[u8]) -> bool {
+    if bytes.starts_with(b"#!") {
+        return true;
+    }
+    let name = filename.rsplit(['/', '\\']).next().unwrap_or(filename).to_ascii_lowercase();
+    if matches!(name.as_str(), "makefile" | "dockerfile" | "gemfile" | "rakefile" | "justfile") {
+        return true;
+    }
+    if let Some((_, ending)) = name.rsplit_once('.') {
+        if TEXT_FILE_ENDINGS.contains(&ending) {
+            return true;
+        }
+    }
+    if bytes.contains(&0) {
+        return false;
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(_) => true,
+        Err(e) => e.error_len().is_none(),
+    }
+}
+
+/// Check a file given as bytes (a new file in a run's changes). Text is checked in full. A file
+/// that is not text (a picture, a font, an archive) is checked for secret prefixes only: byte
+/// runs in it that happen to decode to an invisible or direction character are chance, not
+/// hidden text, and git shows no line of such a file to a reviewer either.
+pub fn scan_bytes(filename: &str, bytes: &[u8]) -> Vec<SecurityFinding> {
+    let mut findings = scan_text(filename, &String::from_utf8_lossy(bytes));
+    if !is_text_content(filename, bytes) {
+        findings.retain(|f| f.kind != "trojan_unicode");
+    }
+    findings
+}
+
 /// Redact any recognized secret tokens / PEM private keys and strip Trojan-Source BiDi codepoints.
 pub fn redact_secrets(text: &str) -> String {
     let mut cleaned: String = text.chars().filter(|ch| is_trojan_unicode(*ch).is_none()).collect();
@@ -325,6 +371,62 @@ pub fn load_patterns_file(path: &Path) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_is_not_judged_by_the_invisible_character_rule() {
+        // A PNG header, a NUL, then three bytes that decode to U+200B (zero width space).
+        let mut png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00];
+        png.extend_from_slice(&[0xE2, 0x80, 0x8B, 0xFF, 0xFE]);
+        assert!(!is_text_content("proofs/render.png", &png));
+        assert!(scan_bytes("proofs/render.png", &png).is_empty());
+        // The same bytes without a NUL are still not text: they are not valid UTF-8.
+        let no_nul: Vec<u8> = png.iter().copied().filter(|b| *b != 0).collect();
+        assert!(scan_bytes("proofs/render.bin", &no_nul).is_empty());
+    }
+
+    #[test]
+    fn a_secret_prefix_inside_a_binary_file_is_still_found() {
+        let mut blob: Vec<u8> = vec![0x00, 0xFF, 0x10];
+        let leaked = format!("{}{}", "sk-ant-", "api03-abcdefghijklmnopqrstuvwxyz");
+        blob.extend_from_slice(leaked.as_bytes());
+        blob.extend_from_slice(&[0xE2, 0x80, 0x8B, 0x00]);
+        let hits = scan_bytes("assets/blob.bin", &blob);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].kind, "secret_leak");
+    }
+
+    #[test]
+    fn text_files_keep_the_invisible_character_rule() {
+        let poisoned = "let role = \"ad\u{202E}min\";\n".as_bytes().to_vec();
+        let hits = scan_bytes("notes/readme", &poisoned);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].kind, "trojan_unicode");
+
+        // Source and scripts are judged as text even when a stray byte makes them invalid UTF-8
+        // or a NUL is slipped in, so the rule cannot be switched off that way.
+        let mut dressed_up = poisoned.clone();
+        dressed_up.extend_from_slice(&[0xFF, 0x00]);
+        for name in ["js/app.js", "tools/run.sh", "Makefile", "web/index.HTML", ".env"] {
+            assert!(is_text_content(name, &dressed_up), "{name}");
+            assert_eq!(scan_bytes(name, &dressed_up).len(), 1, "{name}");
+        }
+        let mut script = b"#!/bin/sh\n".to_vec();
+        script.extend_from_slice(&dressed_up);
+        assert_eq!(scan_bytes("tools/run", &script).len(), 1);
+        // Without a telling name the dressed-up bytes count as binary.
+        assert!(scan_bytes("data/blob", &dressed_up).is_empty());
+    }
+
+    #[test]
+    fn text_cut_in_the_middle_of_a_character_is_still_text() {
+        let text = "caf\u{00E9} \u{200B}";
+        let bytes = text.as_bytes();
+        let cut = &bytes[..bytes.len() - 1];
+        assert!(std::str::from_utf8(cut).is_err());
+        assert!(is_text_content("notes", cut));
+        let whole = scan_bytes("notes", bytes);
+        assert_eq!(whole.len(), 1);
+    }
 
     #[test]
     fn detects_trojan_bidi_and_secrets() {

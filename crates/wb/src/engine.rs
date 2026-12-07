@@ -1379,6 +1379,18 @@ pub fn resume_run_with_opts(
     let mut cp: CheckpointData = serde_json::from_str(&rec.checkpoint_json)
         .map_err(|_| format!("Run `{}` does not have a resumable checkpoint", rec.instance_id))?;
 
+    // A run the last check before delivery held back has finished work in its folder. Resuming
+    // it runs the check command, that last check and delivery again on the same work, without
+    // building again: the operator removed what was flagged, or it was a false alarm that a
+    // newer wb no longer raises. Operator notes or another harness mean "work on it again", so
+    // those build as before.
+    let recheck_finished_work = rec.status == "blocked"
+        && rec.stage_id == "guardrails"
+        && cp.plan_evidence.starts_with(FINAL_GUARD_BLOCKED_MARK)
+        && !cp.awaiting_guard_approval
+        && reply.is_none()
+        && opts.profile_override.is_none();
+
     // Apply optional live profile / timeout / verify-loop overrides
     if let Some(ref p) = opts.profile_override {
         // `auto` follows the run's stored policy (agy-only: the Antigravity CLI).
@@ -1630,6 +1642,43 @@ pub fn resume_run_with_opts(
     assert_approval_prerequisite(&cp, effective_approve)?;
     cp.approved = true;
     cp.approved_at = Some(now_unix());
+
+    if recheck_finished_work {
+        rec.pid = std::process::id() as i64;
+        rec.status = "running".into();
+        rec.stage_id = "gate".into();
+        rec.stage_label = "GATE".into();
+        rec.progress_pct = 70;
+        rec.bubble = "Checking the finished work again before delivery (no rebuild)...".into();
+        rec.checkpoint_json = serde_json::to_string(&cp).unwrap_or_default();
+        let _ = db.upsert(&rec);
+        let _ = db.append_event(
+            &rec.instance_id,
+            "green",
+            "[RESUME] Checking the finished work again before delivery (no rebuild)",
+        );
+        let repo = normalize_path(&cp.config.repo_path);
+        let mut exec_cfg = cp.config;
+        exec_cfg.timeout_secs = exec_cfg.timeout_secs.max(1800);
+        return finish_execution_phase(
+            &db,
+            rec,
+            exec_cfg,
+            repo,
+            cp.base_commit,
+            cp.main_ref,
+            cp.branch,
+            cp.worktree_path,
+            cp.is_git_worktree,
+            cp.plan_text,
+            cp.critic_report,
+            true,
+            cp.guard_approved,
+            cp.guard_findings,
+            cp.stage_costs,
+            t0,
+        );
+    }
 
     // Approved! Update PID to THIS active worker process immediately before touching DB so stale-PID guard tracks it accurately!
     rec.pid = std::process::id() as i64;
@@ -2066,7 +2115,7 @@ pub fn collect_whole_patch_for_guardrails(exec_dir: &Path, base_commit: &str) ->
         if let Ok(bytes) = fs::read(&p) {
             let cap = bytes.len().min(512 * 1024);
             let txt = String::from_utf8_lossy(&bytes[..cap]);
-            findings.extend(scan_text(rel, &txt));
+            findings.extend(crate::security::scan_bytes(rel, &bytes[..cap]));
             hash_input.push_str("\n--- UNTRACKED ");
             hash_input.push_str(rel);
             hash_input.push('\n');
@@ -2404,6 +2453,39 @@ pub fn main_moved_summary_note(merge_on_approve: bool) -> &'static str {
     } else {
         "Main moved while this run worked, so the branch needs a rebase or merge before delivery."
     }
+}
+
+/// Start of `plan_evidence` in the checkpoint of a run that the last check before delivery held
+/// back. Such a run has finished work in its folder; resuming it checks and delivers that work.
+pub const FINAL_GUARD_BLOCKED_MARK: &str = "final_guard_blocked=";
+
+/// One line per finding of the last check: where it is and what kind, never the text itself.
+pub fn guard_finding_lines(findings: &[crate::security::SecurityFinding], max: usize) -> Vec<String> {
+    let mut lines: Vec<String> = findings
+        .iter()
+        .take(max)
+        .map(|f| {
+            let what = match f.kind.as_str() {
+                "trojan_unicode" => format!("invisible or direction character {}", f.detail),
+                "secret_leak" => {
+                    let prefix = f.detail.split('`').nth(1).unwrap_or("");
+                    if prefix.is_empty() {
+                        "text that looks like a key".to_string()
+                    } else if prefix.starts_with("-----BEGIN") {
+                        "the start of a private key".to_string()
+                    } else {
+                        format!("text that looks like a key (it starts with `{prefix}`)")
+                    }
+                }
+                other => other.to_string(),
+            };
+            format!("{}, line {}: {what}", f.file, f.line)
+        })
+        .collect();
+    if findings.len() > max {
+        lines.push(format!("and {} more", findings.len() - max));
+    }
+    lines
 }
 
 pub fn evaluate_guardrails(
@@ -4280,9 +4362,47 @@ fn finish_execution_phase(
 
     if let Some(msg) = guard.message {
         // Preserve worktree on blocked/failed checks so evidence stays inspectable!
+        // Say where each finding is (file, line and kind; never the text itself), so the operator
+        // can look without guessing.
+        for line in guard_finding_lines(&patch.findings, 8) {
+            let _ = db.append_event_with_envelope(
+                &run_id,
+                "red",
+                &format!("[FOUND] {line}"),
+                "guardrails",
+                "info",
+                "internal",
+            );
+        }
+        // Keep a restart point: the work is finished and sits in the run's folder, so
+        // `wb resume <id> --approve` can check it again and deliver it without building again.
+        let blocked_cp = CheckpointData {
+            run_id: run_id.clone(),
+            config: cfg.clone(),
+            base_commit: base_commit.clone(),
+            main_ref: main_ref.clone(),
+            branch: rec.branch.clone(),
+            worktree_path: exec_dir.clone(),
+            is_git_worktree,
+            plan_text: plan_text.clone(),
+            iteration: 1,
+            approved: true,
+            approved_at: Some(now_unix()),
+            plan_evidence: format!("{FINAL_GUARD_BLOCKED_MARK}{}", guard.findings_count),
+            critic_report: critic_report.clone(),
+            reviewer_reports: last_reviewer_reports.clone(),
+            negative_test_report: last_negative_test.clone(),
+            active_temp_worktree: None,
+            guard_findings: recorded_guard_findings.clone(),
+            awaiting_guard_approval: false,
+            guard_approved,
+            observed_commands: all_observed_commands.clone(),
+            stage_costs: stage_costs.clone(),
+        };
         rec.status = "blocked".into();
         rec.stage_label = "BLOCKED".into();
         rec.bubble = msg.clone();
+        rec.checkpoint_json = serde_json::to_string(&blocked_cp).unwrap_or_default();
         let _ = db.upsert(&rec);
         let _ = db.append_event_with_envelope(
             &run_id,
