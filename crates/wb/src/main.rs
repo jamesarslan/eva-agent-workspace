@@ -1222,6 +1222,16 @@ fn short_suffix(id: &str) -> &str {
     }
 }
 
+/// One run as JSON for `--json` output: the stored record plus `can_recheck` (held back by the
+/// last check with its finished work kept, so `wb resume <id> --approve` delivers without building).
+fn instance_json(rec: &registry_db::InstanceRecord) -> serde_json::Value {
+    let mut v = serde_json::to_value(rec).unwrap_or(serde_json::Value::Null);
+    if let Some(o) = v.as_object_mut() {
+        o.insert("can_recheck".to_string(), json!(engine::can_recheck(rec)));
+    }
+    v
+}
+
 fn print_numbered_list(db: &RegistryDb, filter: &str, limit: usize, as_json: bool) {
     let reconciled = db.reconcile_stale_running();
     let rows = db.list(limit).unwrap_or_default();
@@ -1249,7 +1259,7 @@ fn print_numbered_list(db: &RegistryDb, filter: &str, limit: usize, as_json: boo
                 "version": VERSION,
                 "reconciled_stale": reconciled,
                 "system": mem,
-                "instances": filtered,
+                "instances": filtered.iter().map(instance_json).collect::<Vec<_>>(),
             }))
             .unwrap_or_default()
         );
@@ -3680,7 +3690,7 @@ fn print_run_preview(p: &RunPreview) {
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&json!({
-                            "instance": rec,
+                            "instance": rec.as_ref().map(instance_json),
                             "plan_preview": plan_preview,
                             "critic_report": cp_opt.as_ref().and_then(|c| c.critic_report.clone()),
                             "reviewer_reports": cp_opt.as_ref().map(|c| c.reviewer_reports.clone()).unwrap_or_default(),

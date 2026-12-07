@@ -1384,12 +1384,7 @@ pub fn resume_run_with_opts(
     // building again: the operator removed what was flagged, or it was a false alarm that a
     // newer wb no longer raises. Operator notes or another harness mean "work on it again", so
     // those build as before.
-    let recheck_finished_work = rec.status == "blocked"
-        && rec.stage_id == "guardrails"
-        && cp.plan_evidence.starts_with(FINAL_GUARD_BLOCKED_MARK)
-        && !cp.awaiting_guard_approval
-        && reply.is_none()
-        && opts.profile_override.is_none();
+    let recheck_finished_work = held_back_with_finished_work(&rec, &cp) && reply.is_none() && opts.profile_override.is_none();
 
     // Apply optional live profile / timeout / verify-loop overrides
     if let Some(ref p) = opts.profile_override {
@@ -2458,6 +2453,21 @@ pub fn main_moved_summary_note(merge_on_approve: bool) -> &'static str {
 /// Start of `plan_evidence` in the checkpoint of a run that the last check before delivery held
 /// back. Such a run has finished work in its folder; resuming it checks and delivers that work.
 pub const FINAL_GUARD_BLOCKED_MARK: &str = "final_guard_blocked=";
+
+/// The run was held back by the last check before delivery and keeps its finished work, so
+/// `wb resume <id> --approve` checks and delivers that work again without building
+/// (`can_recheck` in `wb status --json`).
+fn held_back_with_finished_work(rec: &InstanceRecord, cp: &CheckpointData) -> bool {
+    rec.status == "blocked"
+        && rec.stage_id == "guardrails"
+        && cp.plan_evidence.starts_with(FINAL_GUARD_BLOCKED_MARK)
+        && !cp.awaiting_guard_approval
+}
+
+/// [`held_back_with_finished_work`] read from the record's stored checkpoint (false without one).
+pub fn can_recheck(rec: &InstanceRecord) -> bool {
+    serde_json::from_str::<CheckpointData>(&rec.checkpoint_json).is_ok_and(|cp| held_back_with_finished_work(rec, &cp))
+}
 
 /// One line per finding of the last check: where it is and what kind, never the text itself.
 pub fn guard_finding_lines(findings: &[crate::security::SecurityFinding], max: usize) -> Vec<String> {

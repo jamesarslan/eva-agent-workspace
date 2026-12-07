@@ -909,6 +909,23 @@ pub fn guard_detail(note: &str) -> String {
     }
 }
 
+/// What the "Check again and deliver" action of a held-back run's card does, in plain words.
+pub const RECHECK_ACTION_SENTENCE: &str = "Check again and deliver runs the checks again on the finished work, without building again. If the finding is still there, the run is held back again and nothing is delivered.";
+
+/// [`guard_detail`] for the card of a held-back run that wb can check again and deliver
+/// (`can_recheck`): the same explanation, with the last step naming what the card's action does.
+pub fn guard_detail_with_recheck(note: &str) -> String {
+    let detail = guard_detail(note);
+    let head = if let Some(h) = detail.strip_suffix(" Remove it, then resume the run.") {
+        format!("{h} Remove it if it is real.")
+    } else if let Some(h) = detail.strip_suffix(" Remove them, then resume the run.") {
+        format!("{h} Remove them if they are real.")
+    } else {
+        detail
+    };
+    format!("{head} {RECHECK_ACTION_SENTENCE}")
+}
+
 fn block_note_from_events(evs: &[Ev], bubble: &str) -> String {
     if let Some(g) = evs.iter().rev().find(|e| e.base() == "GUARD") {
         return g.rest.clone();

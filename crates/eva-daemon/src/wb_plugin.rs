@@ -34,6 +34,12 @@ pub fn fetch_wb_status(cfg: &WorkbenchPluginConfig) -> Value {
     }
 }
 
+/// `can_recheck` of one run in `wb status <id> --json`: wb can check its finished work again and
+/// deliver it without building. False when wb does not say so (an older wb) or cannot be asked.
+fn wb_can_recheck(wb_bin: &str, run_id: &str) -> bool {
+    run_wb_json(wb_bin, &["status", run_id, "--json"]).is_ok_and(|v| v["instance"]["can_recheck"].as_bool() == Some(true))
+}
+
 pub fn fetch_wb_doctor(cfg: &WorkbenchPluginConfig, profile: &str) -> Value {
     match run_wb_json(&cfg.wb_bin, &["doctor", "--profile", profile, "--json"]) {
         Ok(v) => v,
@@ -458,14 +464,24 @@ fn poll_workbench_with(cfg: &WorkbenchPluginConfig, db: &EvaDb, pictures: Option
             continue;
         }
         let title = workbench_card_title(category, run_id, repo);
-        let body = if category == "blocked" || crate::runs::is_guard_event_reason(reason) {
+        let held_back = category == "blocked" || crate::runs::is_guard_event_reason(reason);
+        // A held-back run whose finished work wb can check again gets the "Check again and
+        // deliver" action; an older wb that does not say so keeps the card as it was.
+        let recheck = kind == "wb_failure" && held_back && wb_can_recheck(&cfg.wb_bin, run_id);
+        let body = if recheck {
+            crate::runs::guard_detail_with_recheck(reason)
+        } else if held_back {
             crate::runs::guard_detail(reason)
         } else if kind == "wb_failure" {
             format_failure_card_body(run_id, repo, reason)
         } else {
             reason.to_string()
         };
-        let payload = json!({ "wb_run_id": run_id, "category": category }).to_string();
+        let mut payload = json!({ "wb_run_id": run_id, "category": category });
+        if recheck {
+            payload["recheck"] = json!(true);
+        }
+        let payload = payload.to_string();
         if db.enqueue_approval_if_new(dedupe_key, "sentinel", kind, &title, &body, &payload)? {
             // v0.9.1: the exact argv a decision would run is stored with the card now.
             crate::approvals_exec::ensure_plan_by_dedupe(db, dedupe_key, &cfg.wb_bin);
@@ -985,6 +1001,112 @@ mod tests {
         let p = poll_workbench_into_inbox(&f.cfg, &f.db).unwrap();
         assert_eq!(p.finished.len(), 1);
         assert!(p.finished[0].ends_with("Run: run-20261206-101500-abcd"), "{}", p.finished[0]);
+    }
+
+    // ---- a held-back run: check again and deliver ------------------------------------------
+
+    #[cfg(unix)]
+    #[test]
+    fn held_back_card_offers_check_again_only_when_wb_says_so_and_approving_resumes_and_keeps_following() {
+        let dir = std::env::temp_dir().join(format!("eva-wb-recheck-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = EvaDb::open(dir.join("eva.db")).unwrap();
+        crate::approvals_exec::init_schema(&db).unwrap();
+        let (can, cannot, older) = ("run-20261207-010000-aaaa", "run-20261207-010000-bbbb", "run-20261207-010000-cccc");
+        let guard = "[GUARD] Run blocked: guardrails found 1 security issue(s) in the changes. [1 findings (tracked+untracked), main_ref_ok=true]";
+        let digest: Vec<Value> = [can, cannot, older]
+            .iter()
+            .map(|r| json!({ "dedupe_key": format!("k-{r}"), "category": "blocked", "run_id": r, "repo": "demo-repo", "reason": guard }))
+            .collect();
+        std::fs::write(dir.join("watch.json"), json!({ "digest": digest }).to_string()).unwrap();
+        std::fs::write(dir.join("list.json"), json!({ "instances": [] }).to_string()).unwrap();
+        std::fs::write(dir.join(format!("status-{can}.json")), json!({ "instance": { "instance_id": can, "status": "blocked", "can_recheck": true } }).to_string()).unwrap();
+        std::fs::write(dir.join(format!("status-{cannot}.json")), json!({ "instance": { "instance_id": cannot, "status": "blocked", "can_recheck": false } }).to_string()).unwrap();
+        // An older wb says nothing about it.
+        std::fs::write(dir.join(format!("status-{older}.json")), json!({ "instance": { "instance_id": older, "status": "blocked" } }).to_string()).unwrap();
+        let calls = dir.join("calls.log");
+        let wb = crate::omp_subagent::write_test_script(
+            &dir,
+            "fake-wb",
+            &format!(
+                "D='{}'\necho \"$*\" >> \"$D/calls.log\"\ncase \"$1\" in\n  status) if [ \"$2\" = \"--json\" ]; then cat \"$D/list.json\"; else cat \"$D/status-$2.json\"; fi;;\n  resume) echo \"Detached resume spawned for \\`$2\\` (pid=6161). Watch live in \\`wb\\` or \\`wb list\\`.\";;\n  *) cat \"$D/watch.json\";;\nesac",
+                dir.display()
+            ),
+            "",
+        );
+        let mut cfg = crate::config::EvaConfig::default();
+        cfg.workbench.wb_bin = wb.display().to_string();
+
+        // Eva started the run that can be checked again, from a chat; it was paired and settled
+        // when it was held back.
+        let thread = db.create_thread("eva", "lamp").unwrap();
+        crate::route::record_launch(&db, "chat", "owner", "/work/demo-repo", "claude-cli", "sdlc", "default", LAMP_TASK, "pid=4141", Some(("eva", &thread.id)));
+        db.open_conn()
+            .unwrap()
+            .execute("UPDATE run_launches SET run_id = ?1, finished_notice_at = ?2", rusqlite::params![can, crate::db::now_iso()])
+            .unwrap();
+
+        poll_workbench_into_inbox(&cfg.workbench, &db).unwrap();
+        let cards = db.list_approvals(50).unwrap();
+        assert_eq!(cards.len(), 3);
+        let card_of = |run: &str| cards.iter().find(|c| c.dedupe_key == format!("k-{run}")).unwrap().clone();
+        let plain = crate::runs::guard_detail(guard);
+        assert!(plain.ends_with("Remove it, then resume the run."), "{plain}");
+
+        let with = card_of(can);
+        assert!(crate::approvals_exec::is_recheck_card(&with));
+        assert_eq!(
+            with.body,
+            "Held back: the check before delivery found 1 possible secret or hidden character in the changes. Nothing was committed. `wb status` with the run's id names the file and line. Remove it if it is real. Check again and deliver runs the checks again on the finished work, without building again. If the finding is still there, the run is held back again and nothing is delivered."
+        );
+        let plan = crate::approvals_exec::plan_for_card(&with, &cfg.workbench.wb_bin);
+        assert_eq!(plan.approve, vec![cfg.workbench.wb_bin.clone(), "resume".into(), can.into(), "--approve".into(), "--bg".into()]);
+        assert!(plan.decline.is_empty(), "dismissing runs nothing");
+        let fx = crate::telegram::card_effect(&with);
+        assert_eq!((fx.approve_label.as_str(), fx.decline_label.as_str()), ("Check again and deliver", "Dismiss"));
+        assert!(crate::telegram::confirm_view(&with, false, 0).is_none(), "dismissing needs no confirm step");
+
+        for run in [cannot, older] {
+            let c = card_of(run);
+            assert!(!crate::approvals_exec::is_recheck_card(&c), "{run}");
+            assert_eq!(c.body, plain, "{run}");
+            assert!(crate::approvals_exec::plan_for_card(&c, &cfg.workbench.wb_bin).is_empty(), "{run}");
+            assert_eq!(crate::telegram::card_effect(&c).approve_label, "Mark handled", "{run}");
+        }
+
+        // Approving the card without the action runs nothing.
+        let who = crate::approvals_exec::Decider { actor: "owner".into(), via: "test".into() };
+        let before = std::fs::read_to_string(&calls).unwrap();
+        let d = crate::approvals_exec::decide(&cfg, &db, &card_of(cannot).id, true, None, &who, None).unwrap();
+        assert!(matches!(d, crate::approvals_exec::Decided::Recorded(_)), "{d:?}");
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), before);
+
+        // Approving the card with the action runs exactly `wb resume <id> --approve --bg`.
+        let d = crate::approvals_exec::decide(&cfg, &db, &with.id, true, None, &who, None).unwrap();
+        let crate::approvals_exec::Decided::Ran(_, row) = d else { panic!("expected the command to run: {d:?}") };
+        assert_eq!(row.state, "done", "{row:?}");
+        let log = std::fs::read_to_string(&calls).unwrap();
+        let resumes: Vec<&str> = log.lines().filter(|l| l.starts_with("resume")).collect();
+        assert_eq!(resumes, vec![format!("resume {can} --approve --bg").as_str()]);
+
+        // The new process is recorded under the run id, with the chat it was asked from.
+        let (pid, run_id, dot): (Option<i64>, Option<String>, Option<String>) = db
+            .open_conn()
+            .unwrap()
+            .query_row("SELECT pid, run_id, dot_id FROM run_launches WHERE source = 'card'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap();
+        assert_eq!((pid, run_id.as_deref(), dot.as_deref()), (Some(6161), Some(can), Some("eva")));
+
+        // When the resumed run is delivered, the finished notice comes in that chat.
+        std::fs::write(dir.join("watch.json"), json!({ "digest": [] }).to_string()).unwrap();
+        let mut done = run_instance(can, 6161, crate::runs::now_epoch() - 7200.0, "completed", "VERIFIED", "Delivered. [check=pass, state=verified, commit=abc1234]");
+        done["updated_at"] = json!(crate::runs::now_epoch());
+        std::fs::write(dir.join("list.json"), json!({ "instances": [done] }).to_string()).unwrap();
+        let p = poll_workbench_into_inbox(&cfg.workbench, &db).unwrap();
+        assert_eq!(p.finished.len(), 1, "{p:?}");
+        assert!(p.finished[0].ends_with(&format!("Run: {can}")), "{}", p.finished[0]);
+        assert_eq!(db.list_messages_for_thread("eva", &thread.id, 20).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ---- pictures of a finished job ---------------------------------------------------------

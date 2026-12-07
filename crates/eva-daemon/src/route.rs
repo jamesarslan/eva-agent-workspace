@@ -668,6 +668,41 @@ pub fn record_launch(
     );
 }
 
+/// Records the new process `wb resume` started for run `run_id` (from the "Check again and
+/// deliver" card), linked by the run id so the finished notice, `check_runs` and `send_file` keep
+/// finding the run. Folder, chat, profile, workflow and policy come from Eva's latest launch of
+/// that run when there is one.
+pub fn record_resume(db: &EvaDb, actor: &str, run_id: &str, output: &str) {
+    let Ok(conn) = db.open_conn() else { return };
+    type Prev = (String, String, String, String, Option<String>, Option<String>);
+    let prev: Option<Prev> = conn
+        .query_row(
+            "SELECT repo, profile, workflow, policy, dot_id, thread_id FROM run_launches WHERE run_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            [run_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .ok();
+    let (repo, profile, workflow, policy, dot_id, thread_id) = prev.unwrap_or_else(|| (String::new(), String::new(), String::new(), POLICY_DEFAULT.to_string(), None, None));
+    let _ = conn.execute(
+        "INSERT INTO run_launches (id, created_at, source, actor, repo, profile, workflow, policy, pid, task_chars, output, dot_id, thread_id, run_id)
+         VALUES (?1, ?2, 'card', ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10, ?11, ?12)",
+        rusqlite::params![
+            uuid::Uuid::new_v4().to_string(),
+            crate::db::now_iso(),
+            actor,
+            repo,
+            profile,
+            workflow,
+            policy,
+            pid_of(output),
+            output.chars().take(2000).collect::<String>(),
+            dot_id,
+            thread_id,
+            run_id
+        ],
+    );
+}
+
 /// Launch records as `runs::Launch` rows (with `policy`), newest first.
 pub fn launches(db: &EvaDb) -> Vec<crate::runs::Launch> {
     let Ok(conn) = db.open_conn() else { return Vec::new() };
