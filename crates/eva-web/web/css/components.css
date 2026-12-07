@@ -1275,6 +1275,21 @@ progress::-moz-progress-bar {
 }
 
 /* Settings: Chat engine & FreeHand panel */
+.harness-agents-block {
+  margin-top: var(--space-5);
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--border);
+  display: grid;
+  gap: var(--space-3);
+}
+
+.harness-agent-end {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
 .harness-status-row {
   display: flex;
   flex-wrap: wrap;
@@ -1317,4 +1332,13 @@ progress::-moz-progress-bar {
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-3);
+}
+
+.first-steps-view .readiness-strip {
+  justify-content: flex-start;
+  margin-bottom: var(--space-4);
+}
+
+.first-steps-view .starter-grid {
+  max-width: 100%;
 }

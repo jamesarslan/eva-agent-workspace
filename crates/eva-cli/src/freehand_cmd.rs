@@ -20,13 +20,13 @@ use serde_json::Value;
 use crate::program_lookup;
 use crate::{emit_error, eva_data_dir, out_line, print_json, Style};
 
-/// Recommended install command for Microsoft FreeHand with ACP support.
+/// Recommended install command for Microsoft FreeHand with ACP + Vertex AI support.
 pub(crate) const FREEHAND_INSTALL_CMD: &str =
-    "uv tool install --python 3.12 git+https://github.com/microsoft/FreeHand";
+    "uv tool install --python 3.12 \"freehand-ai[vertex] @ git+https://github.com/microsoft/FreeHand\"";
 
 /// Upgrade command when a user has PyPI 0.1.3 without `freehand acp`.
 pub(crate) const FREEHAND_UPGRADE_CMD: &str =
-    "uv tool install --python 3.12 --force git+https://github.com/microsoft/FreeHand";
+    "uv tool install --python 3.12 --force \"freehand-ai[vertex] @ git+https://github.com/microsoft/FreeHand\"";
 
 const DEFAULT_LOCAL_CONTEXT_WINDOW: u64 = 262_144;
 const MAX_HOOK_STDIN_BYTES: usize = 512 * 1024;
@@ -122,6 +122,9 @@ struct FreehandStatusOutput {
     acp_warning: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     status_output: Option<String>,
+    vertex_configured: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vertex_model: Option<String>,
     batteries_installed: usize,
     batteries_total: usize,
     skills_installed: usize,
@@ -273,6 +276,7 @@ fn run_freehand_setup(
 
     let login_commands = vec![
         "freehand login",
+        "freehand login vertex --default",
         "freehand login anthropic",
         "freehand login openai",
     ];
@@ -319,9 +323,10 @@ fn run_freehand_setup(
         "  1. Install or update FreeHand (with ACP support): {FREEHAND_INSTALL_CMD}"
     ))?;
     out_line("  2. Sign in directly with FreeHand (Eva never reads or copies auth.json):")?;
-    out_line("       freehand login            (ChatGPT subscription)")?;
-    out_line("       freehand login anthropic  (Anthropic)")?;
-    out_line("       freehand login openai     (OpenAI API)")?;
+    out_line("       freehand login                   (ChatGPT subscription)")?;
+    out_line("       freehand login vertex --default  (Google Vertex AI via gcloud ADC)")?;
+    out_line("       freehand login anthropic         (Anthropic)")?;
+    out_line("       freehand login openai            (OpenAI API)")?;
     out_line("  3. Check setup at any time with: eva freehand status")?;
     Ok(ExitCode::SUCCESS)
 }
@@ -354,13 +359,43 @@ fn find_freehand_binary() -> Option<PathBuf> {
     None
 }
 
-fn inspect_config_json(freehand_home: &Path) -> (Vec<String>, bool) {
+fn has_gcloud_adc_file() -> bool {
+    if let Ok(path) = env::var("GOOGLE_APPLICATION_CREDENTIALS") {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() && Path::new(trimmed).is_file() {
+            return true;
+        }
+    }
+    #[cfg(windows)]
+    if let Some(appdata) = env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+        if PathBuf::from(appdata)
+            .join("gcloud")
+            .join("application_default_credentials.json")
+            .is_file()
+        {
+            return true;
+        }
+    }
+    if let Some(home) = default_user_home() {
+        if home
+            .join(".config")
+            .join("gcloud")
+            .join("application_default_credentials.json")
+            .is_file()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn inspect_config_json(freehand_home: &Path) -> (Vec<String>, bool, bool, Option<String>) {
     let config_path = freehand_home.join("config.json");
     let Ok(raw) = fs::read_to_string(&config_path) else {
-        return (Vec::new(), false);
+        return (Vec::new(), false, false, None);
     };
     let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-        return (Vec::new(), false);
+        return (Vec::new(), false, false, None);
     };
 
     let mcp_servers: Vec<String> = val
@@ -382,7 +417,45 @@ fn inspect_config_json(freehand_home: &Path) -> (Vec<String>, bool) {
             _ => false,
         });
 
-    (mcp_servers, pre_bash_configured)
+    let mut vertex_auth = val
+        .get("auth")
+        .and_then(Value::as_str)
+        .is_some_and(|a| a.eq_ignore_ascii_case("google"));
+    let mut vertex_model = if vertex_auth {
+        val.get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    } else {
+        None
+    };
+
+    if !vertex_auth {
+        if let Some(active) = val.get("active_connection").and_then(Value::as_str) {
+            if let Some(conn) = val
+                .get("connections")
+                .and_then(|c| c.get(active))
+                .and_then(|c| c.get("config"))
+            {
+                if conn
+                    .get("auth")
+                    .and_then(Value::as_str)
+                    .is_some_and(|a| a.eq_ignore_ascii_case("google"))
+                {
+                    vertex_auth = true;
+                    vertex_model = conn
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                }
+            }
+        }
+    }
+
+    (mcp_servers, pre_bash_configured, vertex_auth, vertex_model)
 }
 
 fn count_installed_batteries(freehand_home: &Path) -> (usize, usize, usize, usize) {
@@ -486,7 +559,9 @@ fn run_freehand_status(
         count_installed_batteries(&freehand_home);
     let batteries_installed = skills_installed + commands_installed;
     let batteries_total = skills_total + commands_total;
-    let (mcp_servers, pre_bash_hook_configured) = inspect_config_json(&freehand_home);
+    let (mcp_servers, pre_bash_hook_configured, vertex_auth_in_cfg, vertex_model) =
+        inspect_config_json(&freehand_home);
+    let vertex_configured = vertex_auth_in_cfg && has_gcloud_adc_file();
 
     let output = FreehandStatusOutput {
         freehand_home: freehand_home.display().to_string(),
@@ -496,6 +571,8 @@ fn run_freehand_status(
         acp_supported,
         acp_warning,
         status_output,
+        vertex_configured,
+        vertex_model,
         batteries_installed,
         batteries_total,
         skills_installed,
@@ -522,6 +599,16 @@ fn run_freehand_status(
             out_line(&format!("  ACP protocol: {}", style.green("supported")))?;
         } else if let Some(ref warn) = output.acp_warning {
             out_line(&format!("  ACP protocol: {} — {warn}", style.yellow("missing")))?;
+        }
+        if output.vertex_configured {
+            let m = output
+                .vertex_model
+                .as_deref()
+                .unwrap_or("Vertex AI default");
+            out_line(&format!(
+                "  Vertex AI (gcloud ADC): {} ({m})",
+                style.green("ready")
+            ))?;
         }
         if let Some(ref st) = output.status_output {
             out_line("  FreeHand status:")?;
@@ -1579,5 +1666,35 @@ mod tests {
                 "safe mode should allow `{cmd}`"
             );
         }
+
+        // Freeform mode allows normal work while keeping auth.json blocked.
+        assert_eq!(
+            evaluate_freehand_pre_bash("cargo test -p eva-cli", Some("freeform"), None),
+            PreBashDecision::Allow
+        );
+        assert!(matches!(
+            evaluate_freehand_pre_bash("cat ~/.freehand/auth.json", Some("freeform"), None),
+            PreBashDecision::Block(_)
+        ));
+    }
+
+    #[test]
+    fn inspect_config_detects_vertex_google_auth_and_model() {
+        let dir = env::temp_dir().join(format!(
+            "eva-freehand-vertex-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        fs::write(
+            dir.join("config.json"),
+            r#"{"provider":"openai-chat","auth":"google","model":"google/gemini-example","mcp_servers":{"eva":{"command":"eva","args":["mcp","serve"]}}}"#,
+        )
+        .unwrap();
+        let (mcps, hook, vertex_auth, vertex_model) = inspect_config_json(&dir);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(mcps, vec!["eva".to_string()]);
+        assert!(!hook);
+        assert!(vertex_auth);
+        assert_eq!(vertex_model.as_deref(), Some("google/gemini-example"));
     }
 }

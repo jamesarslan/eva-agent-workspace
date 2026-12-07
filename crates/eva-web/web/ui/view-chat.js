@@ -24,7 +24,12 @@ import {
 } from "./components.js";
 
 export { buildQuestionBatchCard, formatQuestionBatchAnswers, initQuestionDraft };
-import { renderMarkdown } from "./markdown.js";
+import {
+  fetchArtifactDataUrl,
+  getCachedArtifactDataUrl,
+  triggerArtifactDownload,
+} from "./api.js";
+import { artifactFilenameFromUrl, renderMarkdown } from "./markdown.js";
 import {
   FILTER_MIN_CHATS,
   applyHistoryFilter,
@@ -36,12 +41,424 @@ import { runAgentChoices, runFolderChoices } from "./view-runs.js";
 
 export const DEFAULT_THREAD_ID = "__default__";
 
+export const STARTER_FLOWS = [
+  {
+    id: "render-3d-scene",
+    title: "Render a 3D scene",
+    description: "Build and render a 3D scene in Blender and preview the image right in chat.",
+    mode: "freeform",
+    modeLabel: "Freeform",
+    prompt:
+      "Build and render a 3D scene of a sunlit desk with a coffee mug and lamp in Blender, then show me the rendered image.",
+  },
+  {
+    id: "plan-with-choices",
+    title: "Plan with choices",
+    description: "Explore the workspace and ask clear multiple-choice questions before making edits.",
+    mode: "plan",
+    modeLabel: "Plan",
+    prompt:
+      "Help me plan the next improvement for this workspace. Ask me a few quick multiple-choice questions to align on scope and priorities first.",
+  },
+  {
+    id: "run-freeform-task",
+    title: "Run a Freeform task",
+    description: "Work autonomously with all connected tools to investigate and finish a goal.",
+    mode: "freeform",
+    modeLabel: "Freeform",
+    prompt:
+      "Check the workspace health, recent runs, and anything waiting for my attention, then give me a clear summary with recommended next steps.",
+  },
+  {
+    id: "inspect-plugins",
+    title: "Inspect connected plugins",
+    description: "See which connected tools and accounts are ready to use right now.",
+    mode: "chat",
+    modeLabel: "Chat",
+    prompt:
+      "Which connected plugins and accounts are ready right now, and what tasks can we run with them?",
+  },
+];
+
 const EXAMPLE_QUESTIONS = [
   "What are my agents working on right now?",
   "What needs my attention?",
   "What finished today?",
   "What can this computer run?",
 ];
+
+export function buildReadinessStrip({
+  id = "chat-readiness-strip",
+  lanesData = null,
+  lanesUnavailable = false,
+  harnessSettings = null,
+  pluginsData = null,
+} = {}) {
+  const items = [];
+
+  // Models readiness
+  const lanes = !lanesUnavailable && Array.isArray(lanesData && lanesData.lanes) ? lanesData.lanes : null;
+  if (lanes) {
+    const readyModels = lanes.filter((l) => l && l.enabled !== false && l.reachable === true).length;
+    items.push({
+      id: "models",
+      href: "#/models",
+      label: readyModels > 0 ? readyModels + (readyModels === 1 ? " model ready" : " models ready") : "No model ready",
+      state: readyModels > 0 ? "ok" : "warn",
+    });
+  } else {
+    items.push({ id: "models", href: "#/models", label: "Models", state: "idle" });
+  }
+
+  // Connected agents readiness
+  const availAgents =
+    harnessSettings && Array.isArray(harnessSettings.available_agents)
+      ? harnessSettings.available_agents
+      : null;
+  if (availAgents) {
+    const connected = availAgents.filter((a) => a && a.available === true).length;
+    items.push({
+      id: "agents",
+      href: "#/settings",
+      label: connected + (connected === 1 ? " agent connected" : " agents connected"),
+      state: connected > 0 ? "ok" : "idle",
+    });
+  } else {
+    items.push({ id: "agents", href: "#/settings", label: "Connected agents", state: "idle" });
+  }
+
+  // Plugins readiness
+  const pluginsList =
+    pluginsData && Array.isArray(pluginsData.plugins) ? pluginsData.plugins : null;
+  if (pluginsList) {
+    const connectedPlugins = pluginsList.filter(
+      (p) =>
+        p &&
+        (p.status === "connected" ||
+          p.ready === true ||
+          (Array.isArray(p.accounts) && p.accounts.length > 0)),
+    ).length;
+    items.push({
+      id: "plugins",
+      href: "#/plugins",
+      label: connectedPlugins + (connectedPlugins === 1 ? " plugin connected" : " plugins connected"),
+      state: connectedPlugins > 0 ? "ok" : "idle",
+    });
+  } else {
+    items.push({ id: "plugins", href: "#/plugins", label: "Plugins", state: "idle" });
+  }
+
+  // Web Terminal
+  items.push({ id: "terminal", href: "#/terminal", label: "Web Terminal", state: "accent" });
+
+  return el(
+    "div",
+    {
+      class: "readiness-strip",
+      id,
+      attrs: { role: "region", "aria-label": "Workspace readiness" },
+    },
+    items.map((item) =>
+      el(
+        "a",
+        {
+          class: "readiness-chip is-" + item.state,
+          href: item.href,
+          attrs: { "data-readiness-item": item.id },
+        },
+        el("span", {
+          class: "readiness-chip-dot is-" + item.state,
+          attrs: { "aria-hidden": "true" },
+        }),
+        el("span", { text: item.label }),
+      ),
+    ),
+  );
+}
+
+export function buildStarterCards({ id = "chat-starter-cards", onPickStarterFlow = null } = {}) {
+  return el(
+    "div",
+    {
+      class: "starter-grid",
+      id,
+      attrs: { role: "group", "aria-label": "Starter flows" },
+    },
+    STARTER_FLOWS.map((flow) =>
+      el(
+        "button",
+        {
+          class: "starter-card",
+          type: "button",
+          attrs: {
+            "data-starter-id": flow.id,
+            "data-starter-mode": flow.mode,
+          },
+          on: {
+            click: () => {
+              if (onPickStarterFlow) onPickStarterFlow(flow);
+            },
+          },
+        },
+        el(
+          "div",
+          { class: "starter-card-head" },
+          el("span", { class: "starter-card-title", text: flow.title }),
+          chip(flow.modeLabel, flow.mode === "freeform" ? "accent" : ""),
+        ),
+        el("span", { class: "starter-card-desc", text: flow.description }),
+      ),
+    ),
+  );
+}
+
+// --- CSP-safe inline artifact hydration, lightbox dialog & authenticated downloads ---
+
+function setFigureState(img, nextState, statusText = "") {
+  const figure =
+    typeof img.closest === "function" ? img.closest(".chat-artifact-figure") : null;
+  if (!figure) return;
+  figure.setAttribute("data-artifact-state", nextState);
+  const statusEl =
+    typeof figure.querySelector === "function"
+      ? figure.querySelector(".chat-artifact-status")
+      : null;
+  if (statusEl && statusText) {
+    statusEl.textContent = statusText;
+  }
+}
+
+export function hydrateArtifactImages(container) {
+  if (!container || typeof container.querySelectorAll !== "function") return;
+  const imgs = container.querySelectorAll("img[data-artifact-src]");
+  for (const img of imgs) {
+    const src = img.getAttribute("data-artifact-src") || "";
+    if (!src.startsWith("/api/files/artifact?")) continue;
+    if (img.getAttribute("data-artifact-hydrated") === src) {
+      setFigureState(img, "ready");
+      continue;
+    }
+    const cached = getCachedArtifactDataUrl(src);
+    if (cached) {
+      img.src = cached;
+      img.setAttribute("data-artifact-hydrated", src);
+      if (typeof img.removeAttribute === "function") img.removeAttribute("data-artifact-loading");
+      setFigureState(img, "ready");
+      continue;
+    }
+    if (img.getAttribute("data-artifact-loading") === src) continue;
+    img.setAttribute("data-artifact-loading", src);
+    setFigureState(img, "loading", "Loading image…");
+
+    fetchArtifactDataUrl(src)
+      .then(({ dataUrl }) => {
+        if (img.getAttribute("data-artifact-src") !== src) return;
+        img.src = dataUrl;
+        img.setAttribute("data-artifact-hydrated", src);
+        if (typeof img.removeAttribute === "function") img.removeAttribute("data-artifact-loading");
+        setFigureState(img, "ready");
+      })
+      .catch(() => {
+        if (img.getAttribute("data-artifact-src") !== src) return;
+        if (typeof img.removeAttribute === "function") img.removeAttribute("data-artifact-loading");
+        setFigureState(img, "error", "Could not load image.");
+      });
+  }
+}
+
+function ensureChatLightboxDialog() {
+  let dialog =
+    typeof document.getElementById === "function" ? document.getElementById("chat-lightbox") : null;
+  if (dialog) return dialog;
+
+  const closeBtn = el(
+    "button",
+    {
+      class: "btn icon sm quiet",
+      type: "button",
+      id: "chat-lightbox-close",
+      attrs: { "aria-label": "Close image preview" },
+      on: {
+        click: () => {
+          if (typeof dialog.close === "function" && dialog.open) dialog.close();
+          else if (typeof dialog.removeAttribute === "function") dialog.removeAttribute("open");
+        },
+      },
+    },
+    icon("close"),
+  );
+
+  const dlBtn = el("button", {
+    class: "btn sm",
+    type: "button",
+    id: "chat-lightbox-download",
+    text: "Download",
+    on: {
+      click: () => {
+        const url = dlBtn.getAttribute("data-artifact-download") || "";
+        const name = dlBtn.getAttribute("data-artifact-filename") || "download";
+        if (!url) return;
+        dlBtn.disabled = true;
+        dlBtn.textContent = "Downloading…";
+        triggerArtifactDownload(url, name)
+          .catch(() => {
+            const st = document.getElementById("chat-lightbox-status");
+            if (st) {
+              st.hidden = false;
+              st.textContent = "Could not download file.";
+            }
+          })
+          .finally(() => {
+            dlBtn.disabled = false;
+            dlBtn.textContent = "Download";
+          });
+      },
+    },
+  });
+
+  dialog = el(
+    "dialog",
+    {
+      class: "dialog chat-lightbox",
+      id: "chat-lightbox",
+      attrs: { "aria-labelledby": "chat-lightbox-caption" },
+      on: {
+        click: (ev) => {
+          if (ev.target === dialog) {
+            if (typeof dialog.close === "function" && dialog.open) dialog.close();
+            else if (typeof dialog.removeAttribute === "function") dialog.removeAttribute("open");
+          }
+        },
+      },
+    },
+    el(
+      "div",
+      { class: "dialog-head chat-lightbox-head" },
+      el("h2", { class: "dialog-title chat-lightbox-caption", id: "chat-lightbox-caption", text: "Image preview" }),
+      el("div", { class: "chat-lightbox-actions" }, dlBtn, closeBtn),
+    ),
+    el(
+      "div",
+      { class: "dialog-body chat-lightbox-body" },
+      el("p", {
+        class: "chat-lightbox-status",
+        id: "chat-lightbox-status",
+        hidden: true,
+        text: "Loading image…",
+      }),
+      el("img", {
+        class: "chat-lightbox-img",
+        id: "chat-lightbox-img",
+        attrs: { alt: "Full-resolution image preview" },
+      }),
+    ),
+  );
+
+  if (document.body && typeof document.body.append === "function") {
+    document.body.append(dialog);
+  }
+  return dialog;
+}
+
+export function openChatLightbox({ artifactUrl = "", dataUrl = "", caption = "", filename = "" } = {}) {
+  const dialog = ensureChatLightboxDialog();
+  if (!dialog) return;
+
+  const cleanCaption = String(caption || "").trim() || filename || artifactFilenameFromUrl(artifactUrl) || "Image preview";
+  const cleanFilename = String(filename || "").trim() || artifactFilenameFromUrl(artifactUrl) || "image.png";
+
+  const capEl = document.getElementById("chat-lightbox-caption");
+  const dlBtn = document.getElementById("chat-lightbox-download");
+  const imgEl = document.getElementById("chat-lightbox-img");
+  const statusEl = document.getElementById("chat-lightbox-status");
+
+  if (capEl) capEl.textContent = cleanCaption;
+  if (dlBtn) {
+    dlBtn.setAttribute("data-artifact-download", artifactUrl);
+    dlBtn.setAttribute("data-artifact-filename", cleanFilename);
+  }
+
+  const readyDataUrl =
+    (typeof dataUrl === "string" && dataUrl.startsWith("data:") ? dataUrl : "") ||
+    getCachedArtifactDataUrl(artifactUrl);
+
+  if (imgEl) {
+    imgEl.setAttribute("alt", cleanCaption);
+    if (readyDataUrl) {
+      imgEl.src = readyDataUrl;
+      imgEl.hidden = false;
+      if (statusEl) statusEl.hidden = true;
+    } else {
+      imgEl.hidden = true;
+      if (statusEl) {
+        statusEl.hidden = false;
+        statusEl.textContent = "Loading image…";
+      }
+      if (artifactUrl) {
+        fetchArtifactDataUrl(artifactUrl)
+          .then(({ dataUrl: fetched }) => {
+            imgEl.src = fetched;
+            imgEl.hidden = false;
+            if (statusEl) statusEl.hidden = true;
+          })
+          .catch(() => {
+            if (statusEl) {
+              statusEl.hidden = false;
+              statusEl.textContent = "Could not load full-resolution image.";
+            }
+          });
+      }
+    }
+  }
+
+  if (typeof dialog.showModal === "function") {
+    if (!dialog.open) dialog.showModal();
+  } else {
+    dialog.setAttribute("open", "");
+  }
+}
+
+export function handleArtifactClick(ev) {
+  const target = ev && ev.target;
+  if (!target || typeof target.closest !== "function") return;
+
+  const dlEl = target.closest("[data-artifact-download]");
+  if (dlEl) {
+    ev.preventDefault();
+    const url = dlEl.getAttribute("data-artifact-download") || "";
+    const filename = dlEl.getAttribute("data-artifact-filename") || artifactFilenameFromUrl(url);
+    if (!url) return;
+    if (dlEl.getAttribute("data-downloading") === "1") return;
+    dlEl.setAttribute("data-downloading", "1");
+    triggerArtifactDownload(url, filename)
+      .catch(() => {
+        // Error state already surfaced via connection handler when applicable.
+      })
+      .finally(() => {
+        if (typeof dlEl.removeAttribute === "function") dlEl.removeAttribute("data-downloading");
+      });
+    return;
+  }
+
+  const zoomBtn = target.closest(".chat-artifact-img-btn");
+  if (zoomBtn) {
+    ev.preventDefault();
+    const img =
+      typeof zoomBtn.querySelector === "function" ? zoomBtn.querySelector("img.chat-artifact-img") : null;
+    const artifactUrl =
+      zoomBtn.getAttribute("data-artifact-zoom") ||
+      (img && img.getAttribute("data-artifact-src")) ||
+      "";
+    const dataUrl = img && typeof img.src === "string" && img.src.startsWith("data:") ? img.src : "";
+    const caption =
+      zoomBtn.getAttribute("data-artifact-caption") || (img && img.getAttribute("alt")) || "";
+    const filename =
+      zoomBtn.getAttribute("data-artifact-filename") || artifactFilenameFromUrl(artifactUrl);
+    if (artifactUrl || dataUrl) {
+      openChatLightbox({ artifactUrl, dataUrl, caption, filename });
+    }
+  }
+}
 
 function dotDescription(dot) {
   if (!dot) return "";
@@ -1084,17 +1501,240 @@ function buildMessageNotices(notices, { hasPendingApprovals = false, onOpenAppro
   return list.childElementCount ? list : null;
 }
 
-const CHAT_MODES = [
-  { id: "chat", label: "Chat" },
-  { id: "plan", label: "Plan" },
-  { id: "build", label: "Build" },
+export const CHAT_MODES = [
+  { id: "chat", label: "Chat", title: "Conversational Q&A and quick help" },
+  {
+    id: "freeform",
+    label: "Freeform",
+    title: "All-batteries-included autonomous execution with interactive choices",
+  },
+  { id: "plan", label: "Plan", title: "Read-only planning and clarifying questions before changing files" },
+  { id: "build", label: "Build", title: "Full editing, tools, and workbench handoff" },
 ];
 
-const CHAT_ENGINES = [
-  { id: "harness", label: "Eva Native" },
-  { id: "freehand", label: "FreeHand" },
-  { id: "classic", label: "Classic" },
+export const DEFAULT_CHAT_AGENTS = [
+  {
+    id: "harness",
+    label: "Eva Native",
+    kind: "native",
+    available: true,
+    ready: true,
+    detail: "Built-in REST tool harness",
+    supports_chat: true,
+    supports_runs: false,
+    supports_plan: true,
+    login_preset: null,
+    wb_profile: null,
+  },
+  {
+    id: "freehand",
+    label: "FreeHand",
+    kind: "cli",
+    available: true,
+    ready: false,
+    detail: "Interactive FreeHand CLI agent",
+    supports_chat: true,
+    supports_runs: true,
+    supports_plan: true,
+    login_preset: "freehand-login-chatgpt",
+    wb_profile: "freehand",
+  },
 ];
+
+const FALLBACK_QUICK_RUN_WORKFLOWS = [
+  {
+    id: "explain-loop",
+    label: "Plan & review first",
+    description: "Plans read-only, waits for your approval or feedback, then builds.",
+    recommended: true,
+  },
+  {
+    id: "sdlc",
+    label: "Full build & verify",
+    description: "Plan, build, test, and security-scan in an isolated worktree.",
+    recommended: false,
+  },
+  {
+    id: "direct",
+    label: "Fast direct run",
+    description: "Single-pass execution in a worktree.",
+    recommended: false,
+  },
+];
+
+const ENGINE_FALLBACK_LABELS = {
+  harness: "Eva Native",
+  freehand: "FreeHand",
+  omp: "Oh-My-Pi (OMP)",
+  claude: "Claude Code",
+  codex: "Codex CLI",
+  agy: "Antigravity",
+  classic: "Classic",
+};
+
+export function chatCapableAgents(harnessSettings, activeEngine = "") {
+  const raw =
+    harnessSettings && Array.isArray(harnessSettings.available_agents)
+      ? harnessSettings.available_agents
+      : null;
+  let agents;
+  if (raw && raw.length) {
+    agents = raw
+      .filter((a) => a && a.id && a.supports_chat === true && a.available === true)
+      .map((a) => ({
+        id: String(a.id),
+        label: String(a.label || ENGINE_FALLBACK_LABELS[a.id] || a.id),
+        kind: String(a.kind || "cli"),
+        available: true,
+        ready: Boolean(a.ready),
+        detail: typeof a.detail === "string" ? a.detail : "",
+        supports_chat: true,
+        supports_runs: Boolean(a.supports_runs),
+        supports_plan: a.supports_plan !== false,
+        login_preset:
+          typeof a.login_preset === "string" && a.login_preset.trim() ? a.login_preset.trim() : null,
+        wb_profile:
+          typeof a.wb_profile === "string" && a.wb_profile.trim() ? a.wb_profile.trim() : null,
+      }));
+  } else {
+    agents = DEFAULT_CHAT_AGENTS.map((a) => ({ ...a }));
+    const fh = harnessSettings && harnessSettings.freehand;
+    if (fh && typeof fh === "object") {
+      const fhAgent = agents.find((a) => a.id === "freehand");
+      if (fhAgent) {
+        fhAgent.ready = Boolean(
+          fh.available !== false &&
+            (fh.logged_in || fh.vertex_configured || fh.provider === "openai-chat"),
+        );
+        if (fh.vertex_configured) {
+          fhAgent.detail = "Google Vertex AI (gcloud ADC)";
+        }
+        if (fh.provider === "vertex") {
+          fhAgent.login_preset = "freehand-login-vertex";
+        }
+      }
+    }
+  }
+  if (!agents.length) {
+    agents = DEFAULT_CHAT_AGENTS.map((a) => ({ ...a }));
+  }
+  const active = String(activeEngine || "").trim().toLowerCase();
+  if (active && !agents.some((a) => a.id === active)) {
+    const fromRaw = raw ? raw.find((a) => a && String(a.id || "").toLowerCase() === active) : null;
+    agents.push({
+      id: active,
+      label: (fromRaw && fromRaw.label) || ENGINE_FALLBACK_LABELS[active] || active,
+      kind: (fromRaw && fromRaw.kind) || (active === "classic" || active === "harness" ? "native" : "cli"),
+      available: fromRaw ? fromRaw.available !== false : true,
+      ready: fromRaw ? Boolean(fromRaw.ready) : active === "classic" || active === "harness",
+      detail: (fromRaw && fromRaw.detail) || "",
+      supports_chat: true,
+      supports_runs: Boolean(fromRaw && fromRaw.supports_runs),
+      supports_plan: true,
+      login_preset:
+        fromRaw && typeof fromRaw.login_preset === "string" && fromRaw.login_preset.trim()
+          ? fromRaw.login_preset.trim()
+          : null,
+      wb_profile:
+        fromRaw && typeof fromRaw.wb_profile === "string" && fromRaw.wb_profile.trim()
+          ? fromRaw.wb_profile.trim()
+          : null,
+    });
+  }
+  return agents;
+}
+
+export function quickRunWorkflowChoices(harnessSettings) {
+  const raw =
+    harnessSettings &&
+    harnessSettings.wb_options &&
+    Array.isArray(harnessSettings.wb_options.workflows)
+      ? harnessSettings.wb_options.workflows
+      : null;
+  if (raw && raw.length) {
+    return raw
+      .filter((w) => w && w.id)
+      .map((w) => ({
+        id: String(w.id),
+        label: String(w.label || w.id),
+        description: typeof w.description === "string" ? w.description : "",
+        recommended: Boolean(w.recommended),
+      }));
+  }
+  return FALLBACK_QUICK_RUN_WORKFLOWS.map((w) => ({ ...w }));
+}
+
+export function quickRunProfileChoices(harnessSettings, runRoute) {
+  const onlyAgy = Boolean(runRoute && runRoute.policy === "agy-only");
+  const out = [
+    {
+      id: "auto",
+      label: onlyAgy ? "Antigravity (policy locked)" : "Auto (recommended)",
+      available: true,
+    },
+  ];
+  const seen = new Set(["auto"]);
+  const pushProfile = (id, label) => {
+    const clean = String(id || "").trim();
+    if (!clean || seen.has(clean)) return;
+    if (onlyAgy && clean !== "agy-cli") return;
+    seen.add(clean);
+    out.push({ id: clean, label: String(label || clean), available: true });
+  };
+
+  const wbProfiles =
+    harnessSettings &&
+    harnessSettings.wb_options &&
+    Array.isArray(harnessSettings.wb_options.profiles)
+      ? harnessSettings.wb_options.profiles
+      : [];
+  for (const p of wbProfiles) {
+    if (p && p.id && p.available !== false) {
+      pushProfile(p.id, p.label || p.id);
+    }
+  }
+
+  const availAgents =
+    harnessSettings && Array.isArray(harnessSettings.available_agents)
+      ? harnessSettings.available_agents
+      : [];
+  for (const a of availAgents) {
+    if (a && a.available === true && a.supports_runs === true && a.wb_profile) {
+      pushProfile(a.wb_profile, a.label || a.wb_profile);
+    }
+  }
+
+  for (const a of runAgentChoices(runRoute)) {
+    pushProfile(a.id, a.label);
+  }
+
+  return { profiles: out, onlyAgy };
+}
+
+export function quickRunFolderChoices(runRoute, projects = null, activeProjectId = "") {
+  const folders = runFolderChoices(runRoute)
+    .filter((f) => f.usable)
+    .map((f) => ({
+      value: f.kind === "scratch" && !f.exists ? "scratch" : f.path,
+      path: f.path,
+      name: f.name,
+      label: f.label,
+      kind: f.kind,
+    }));
+
+  let defaultValue = folders[0] ? folders[0].value : "";
+  if (activeProjectId && Array.isArray(projects)) {
+    const proj = projects.find((p) => p && p.id === activeProjectId && p.folder);
+    if (proj) {
+      const norm = String(proj.folder).replace(/[/\\]+$/, "");
+      const match = folders.find(
+        (f) => String(f.path || "").replace(/[/\\]+$/, "") === norm,
+      );
+      if (match) defaultValue = match.value;
+    }
+  }
+  return { folders, defaultValue };
+}
 
 function todoGlyph(status) {
   switch (String(status || "pending").toLowerCase()) {
@@ -1203,19 +1843,28 @@ function buildChatControlsBar({
   chatEngine = "",
   harnessSettings = null,
   streaming = false,
+  quickRunOpen = false,
+  showQuickRunBtn = false,
   onChangeChatMode = null,
   onChangeChatEngine = null,
+  onToggleQuickRun = null,
 }) {
   const modeVal = CHAT_MODES.some((m) => m.id === chatMode) ? chatMode : "chat";
-  const engineVal =
+  const rawEngine = String(
     chatEngine ||
-    (harnessSettings && typeof harnessSettings.chat_engine === "string"
-      ? harnessSettings.chat_engine
-      : "");
+      (harnessSettings && typeof harnessSettings.chat_engine === "string"
+        ? harnessSettings.chat_engine
+        : "harness"),
+  )
+    .trim()
+    .toLowerCase();
+  const agents = chatCapableAgents(harnessSettings, rawEngine);
+  const activeEngine = agents.some((a) => a.id === rawEngine) ? rawEngine : agents[0].id;
+  const selectedAgent = agents.find((a) => a.id === activeEngine) || agents[0];
 
   const modeGroup = el(
     "div",
-    { class: "chat-controls-group" },
+    { class: "chat-controls-group chat-controls-mode-group" },
     el("span", { class: "chat-controls-label", text: "Mode" }),
     el(
       "div",
@@ -1233,6 +1882,7 @@ function buildChatControlsBar({
           attrs: {
             "data-chat-mode": m.id,
             "aria-pressed": String(modeVal === m.id),
+            title: m.title || m.label,
           },
           on: {
             click: () => {
@@ -1244,66 +1894,99 @@ function buildChatControlsBar({
     ),
   );
 
-  let engineGroup = null;
-  const fh = harnessSettings && harnessSettings.freehand ? harnessSettings.freehand : null;
-  const showEngines = Boolean(harnessSettings || engineVal);
-  if (showEngines) {
-    const activeEngine = CHAT_ENGINES.some((e) => e.id === engineVal) ? engineVal : "harness";
-    engineGroup = el(
+  const engineGroup = el(
+    "div",
+    { class: "chat-controls-group chat-controls-agent-group" },
+    el("span", { class: "chat-controls-label", text: "Agent" }),
+    el(
       "div",
-      { class: "chat-controls-group" },
-      el("span", { class: "chat-controls-label", text: "Engine" }),
-      el(
-        "div",
-        {
-          class: "chat-engine-pills",
-          id: "chat-engine-pills",
-          attrs: { role: "group", "aria-label": "Chat engine" },
-        },
-        CHAT_ENGINES.map((eng) =>
-          el("button", {
-            class: "chat-pill-btn",
+      {
+        class: "chat-engine-pills",
+        id: "chat-engine-pills",
+        attrs: { role: "group", "aria-label": "Connected chat agent" },
+      },
+      agents.map((eng) => {
+        const isSelected = activeEngine === eng.id;
+        const statusHint = eng.detail
+          ? eng.detail + (eng.ready ? " · Ready" : " · Sign-in may be needed")
+          : eng.ready
+            ? "Ready"
+            : "Sign-in may be needed";
+        return el(
+          "button",
+          {
+            class: "chat-pill-btn chat-agent-pill",
             type: "button",
             disabled: Boolean(streaming),
-            text: eng.label,
             attrs: {
               "data-chat-engine": eng.id,
-              "aria-pressed": String(activeEngine === eng.id),
+              "data-agent-ready": String(Boolean(eng.ready)),
+              "aria-pressed": String(isSelected),
+              title: statusHint,
             },
             on: {
               click: () => {
                 if (onChangeChatEngine) onChangeChatEngine(eng.id);
               },
             },
+          },
+          el("span", {
+            class: "chat-agent-dot " + (eng.ready ? "is-ready" : "is-idle"),
+            attrs: { "aria-hidden": "true" },
           }),
-        ),
-      ),
-    );
-  }
+          el("span", { class: "chat-agent-pill-label", text: eng.label }),
+        );
+      }),
+    ),
+  );
 
-  const links = el(
+  const actionsWrap = el(
     "div",
-    { class: "chat-controls-links" },
-    el("a", { class: "link", id: "chat-open-plugins", href: "#/plugins", text: "Plugins" }),
-    el("a", { class: "link", id: "chat-open-settings", href: "#/settings", text: "Settings" }),
+    { class: "chat-controls-actions" },
+    showQuickRunBtn && onToggleQuickRun
+      ? el("button", {
+          class: "btn sm quiet chat-quick-run-btn" + (quickRunOpen ? " is-open" : ""),
+          id: "chat-quick-run-btn",
+          type: "button",
+          text: quickRunOpen ? "Close run" : "Start run…",
+          attrs: {
+            "aria-expanded": String(Boolean(quickRunOpen)),
+            "aria-controls": "chat-quick-run-panel",
+          },
+          on: { click: () => onToggleQuickRun() },
+        })
+      : null,
+    el(
+      "div",
+      { class: "chat-controls-links" },
+      el("a", { class: "link", id: "chat-open-plugins", href: "#/plugins", text: "Plugins" }),
+      el("a", { class: "link", id: "chat-open-settings", href: "#/settings", text: "Settings" }),
+    ),
   );
 
-  const freehandNeedsSignIn = Boolean(
-    engineVal === "freehand" &&
-      fh &&
-      fh.available !== false &&
-      !fh.logged_in &&
-      fh.provider !== "openai-chat",
+  const fh = harnessSettings && harnessSettings.freehand ? harnessSettings.freehand : null;
+  const freehandMissing = Boolean(activeEngine === "freehand" && fh && fh.available === false);
+  const selectedCliNeedsSignIn = Boolean(
+    selectedAgent &&
+      selectedAgent.kind === "cli" &&
+      !selectedAgent.ready &&
+      !freehandMissing &&
+      (harnessSettings !== null || activeEngine === "freehand"),
   );
-  const freehandMissing = Boolean(engineVal === "freehand" && fh && fh.available === false);
 
   let noteNode = null;
-  if (modeVal === "plan" || freehandNeedsSignIn || freehandMissing) {
+  if (modeVal === "plan" || modeVal === "freeform" || freehandMissing || selectedCliNeedsSignIn) {
     const parts = [];
     if (modeVal === "plan") {
       parts.push(
         el("span", {
           text: "Plan mode: read-only planning and clarifying questions before changing files.",
+        }),
+      );
+    } else if (modeVal === "freeform") {
+      parts.push(
+        el("span", {
+          text: "Freeform mode: autonomous execution using connected tools and plugins, asking at key choices.",
         }),
       );
     }
@@ -1315,12 +1998,20 @@ function buildChatControlsBar({
           text: "FreeHand is not installed yet — see setup in Settings ›",
         }),
       );
-    } else if (freehandNeedsSignIn) {
+    } else if (selectedCliNeedsSignIn) {
+      const fallbackPreset =
+        activeEngine === "freehand" && fh && fh.provider === "vertex"
+          ? "freehand-login-vertex"
+          : selectedAgent.login_preset;
+      const loginHref = fallbackPreset
+        ? "#/terminal?preset=" + encodeURIComponent(fallbackPreset)
+        : "#/terminal";
       parts.push(
         el("a", {
           class: "link",
-          href: "#/terminal?preset=freehand-login-chatgpt",
-          text: "FreeHand is not signed in — open Web Terminal ›",
+          id: "chat-agent-signin-link",
+          href: loginHref,
+          text: selectedAgent.label + " needs sign-in — open Web Terminal ›",
         }),
       );
     }
@@ -1330,11 +2021,345 @@ function buildChatControlsBar({
   return el(
     "div",
     { class: "chat-controls-bar", id: "chat-controls-bar" },
-    modeGroup,
+    el("div", { class: "chat-controls-row" }, modeGroup, actionsWrap),
     engineGroup,
-    links,
     noteNode,
   );
+}
+
+function buildQuickRunNotice(quickRun, onDismissQuickRunNotice) {
+  if (!quickRun || quickRun.open || !quickRun.launched) return null;
+  const launched = quickRun.launched;
+  const href = launched.runId
+    ? "#/runs/" + encodeURIComponent(launched.runId)
+    : "#/runs";
+  const linkLabel = launched.runId ? "Open live run ›" : "Open Runs ›";
+  return el(
+    "div",
+    {
+      class: "chat-quick-run-notice",
+      id: "chat-quick-run-notice",
+      attrs: { role: "status", "aria-live": "polite" },
+    },
+    el(
+      "div",
+      { class: "chat-quick-run-notice-main" },
+      mark("ok"),
+      el("span", {
+        class: "chat-quick-run-notice-text",
+        text: launched.message || "Run started.",
+      }),
+      el("a", { class: "link", id: "chat-quick-run-link", href, text: linkLabel }),
+    ),
+    onDismissQuickRunNotice
+      ? el(
+          "button",
+          {
+            class: "btn icon sm quiet",
+            type: "button",
+            attrs: { "aria-label": "Dismiss run notice" },
+            on: { click: () => onDismissQuickRunNotice() },
+          },
+          icon("close"),
+        )
+      : null,
+  );
+}
+
+function buildQuickRunPanel({
+  quickRun,
+  harnessSettings = null,
+  runRoute = null,
+  projects = null,
+  activeProjectId = "",
+  onChangeQuickRun = null,
+  onSubmitQuickRun = null,
+  onCloseQuickRun = null,
+  onRetryQuickRun = null,
+}) {
+  if (!quickRun || !quickRun.open) return null;
+
+  const busy = Boolean(quickRun.busy);
+  const head = el(
+    "div",
+    { class: "chat-quick-run-head" },
+    el(
+      "div",
+      { class: "chat-quick-run-head-copy" },
+      el("h2", { class: "chat-quick-run-title", id: "chat-quick-run-title", text: "Start a run" }),
+      el("p", {
+        class: "chat-quick-run-sub",
+        text: "Runs in an isolated worktree while you keep chatting.",
+      }),
+    ),
+    el(
+      "button",
+      {
+        class: "btn icon sm quiet",
+        type: "button",
+        id: "chat-quick-run-close",
+        disabled: busy,
+        attrs: { "aria-label": "Close Start a run" },
+        on: { click: () => onCloseQuickRun && onCloseQuickRun() },
+      },
+      icon("close"),
+    ),
+  );
+
+  const card = el(
+    "section",
+    {
+      class: "chat-quick-run-card",
+      id: "chat-quick-run-panel",
+      tabindex: -1,
+      attrs: { "aria-labelledby": "chat-quick-run-title" },
+    },
+    head,
+  );
+
+  if (quickRun.loading && !runRoute) {
+    card.append(skeleton(3, "run choices"));
+    return card;
+  }
+
+  if (quickRun.loadError && !runRoute) {
+    card.append(
+      notice("danger", quickRun.loadError, {
+        title: "Could not load folders",
+        actions: [
+          onRetryQuickRun
+            ? el("button", {
+                class: "btn sm primary",
+                type: "button",
+                text: "Try again",
+                on: { click: () => onRetryQuickRun() },
+              })
+            : null,
+          el("button", {
+            class: "btn sm",
+            type: "button",
+            text: "Cancel",
+            on: { click: () => onCloseQuickRun && onCloseQuickRun() },
+          }),
+        ].filter(Boolean),
+      }),
+    );
+    return card;
+  }
+
+  const { folders, defaultValue: defaultFolder } = quickRunFolderChoices(
+    runRoute,
+    projects,
+    activeProjectId,
+  );
+  const chosenFolder = folders.some((f) => f.value === quickRun.folder)
+    ? quickRun.folder
+    : defaultFolder;
+
+  const { profiles, onlyAgy } = quickRunProfileChoices(harnessSettings, runRoute);
+  const chosenProfile =
+    !onlyAgy && profiles.some((p) => p.id === quickRun.profile)
+      ? quickRun.profile
+      : profiles[0]
+        ? profiles[0].id
+        : "auto";
+
+  const workflows = quickRunWorkflowChoices(harnessSettings);
+  const defaultWorkflow =
+    (workflows.find((w) => w.recommended) || workflows[0] || { id: "explain-loop" }).id;
+  const chosenWorkflow = workflows.some((w) => w.id === quickRun.workflow)
+    ? quickRun.workflow
+    : defaultWorkflow;
+
+  if (!folders.length && runRoute) {
+    card.append(
+      notice(
+        "warn",
+        "No allowed project folder is available on the server yet. Add a project or configure run folders in eva.toml.",
+        { title: "Cannot start a run yet" },
+      ),
+    );
+    return card;
+  }
+
+  const taskInput = el("textarea", {
+    id: "chat-quick-run-task",
+    class: "chat-quick-run-task",
+    rows: 2,
+    value: quickRun.task || "",
+    placeholder: "Describe what you want built, fixed, or investigated…",
+    disabled: busy,
+    attrs: {
+      required: "",
+      ...(quickRun.errorField === "task" ? { "aria-invalid": "true" } : {}),
+    },
+    on: {
+      input: (ev) => {
+        if (onChangeQuickRun) onChangeQuickRun("task", ev.target.value);
+      },
+    },
+  });
+
+  const profileSelect = el(
+    "select",
+    {
+      id: "chat-quick-run-profile",
+      disabled: busy || onlyAgy,
+      on: {
+        change: (ev) => {
+          if (onChangeQuickRun) onChangeQuickRun("profile", ev.target.value);
+        },
+      },
+    },
+    profiles.map((p) =>
+      el("option", {
+        value: p.id,
+        selected: p.id === chosenProfile,
+        text: p.label,
+      }),
+    ),
+  );
+
+  const folderSelect = el(
+    "select",
+    {
+      id: "chat-quick-run-folder",
+      disabled: busy || !folders.length,
+      on: {
+        change: (ev) => {
+          if (onChangeQuickRun) onChangeQuickRun("folder", ev.target.value);
+        },
+      },
+    },
+    folders.map((f) =>
+      el("option", {
+        value: f.value,
+        selected: f.value === chosenFolder,
+        text: f.label,
+      }),
+    ),
+  );
+
+  const workflowField = el(
+    "fieldset",
+    { class: "chat-quick-run-workflows" },
+    el("legend", { class: "field-label", text: "Workflow" }),
+    el(
+      "div",
+      { class: "chat-quick-run-wf-list" },
+      workflows.map((wf) => {
+        const checked = wf.id === chosenWorkflow;
+        return el(
+          "label",
+          {
+            class: "chat-quick-run-wf-option" + (checked ? " is-selected" : ""),
+            attrs: { for: "chat-quick-run-wf-" + wf.id },
+          },
+          el("input", {
+            type: "radio",
+            name: "chat-quick-run-workflow",
+            id: "chat-quick-run-wf-" + wf.id,
+            value: wf.id,
+            checked,
+            disabled: busy,
+            on: {
+              change: () => {
+                if (onChangeQuickRun) onChangeQuickRun("workflow", wf.id);
+              },
+            },
+          }),
+          el(
+            "span",
+            { class: "chat-quick-run-wf-body" },
+            el(
+              "span",
+              { class: "chat-quick-run-wf-top" },
+              el("span", { class: "chat-quick-run-wf-label", text: wf.label }),
+              wf.recommended ? chip("Recommended", "accent") : null,
+            ),
+            wf.description
+              ? el("span", { class: "chat-quick-run-wf-desc", text: wf.description })
+              : null,
+          ),
+        );
+      }),
+    ),
+  );
+
+  const form = el(
+    "form",
+    {
+      class: "chat-quick-run-form",
+      id: "chat-quick-run-form",
+      attrs: { novalidate: "" },
+      on: {
+        submit: (ev) => {
+          ev.preventDefault();
+          if (onSubmitQuickRun) onSubmitQuickRun();
+        },
+      },
+    },
+    quickRun.error
+      ? el(
+          "div",
+          { class: "chat-quick-run-error", id: "chat-quick-run-error" },
+          notice("danger", quickRun.error),
+        )
+      : null,
+    el(
+      "div",
+      { class: "field" },
+      el("label", { class: "field-label", attrs: { for: "chat-quick-run-task" }, text: "Task" }),
+      taskInput,
+    ),
+    el(
+      "div",
+      { class: "chat-quick-run-grid" },
+      el(
+        "div",
+        { class: "field" },
+        el("label", {
+          class: "field-label",
+          attrs: { for: "chat-quick-run-profile" },
+          text: "Agent / Harness",
+        }),
+        profileSelect,
+      ),
+      el(
+        "div",
+        { class: "field" },
+        el("label", {
+          class: "field-label",
+          attrs: { for: "chat-quick-run-folder" },
+          text: "Project / Folder",
+        }),
+        folderSelect,
+      ),
+    ),
+    workflowField,
+    el(
+      "div",
+      { class: "chat-quick-run-actions" },
+      el("button", {
+        class: "btn sm primary",
+        type: "submit",
+        id: "chat-quick-run-submit",
+        disabled: busy || !folders.length,
+        text: busy ? "Launching…" : "Launch run",
+      }),
+      el("button", {
+        class: "btn sm",
+        type: "button",
+        id: "chat-quick-run-cancel",
+        disabled: busy,
+        text: "Cancel",
+        on: { click: () => onCloseQuickRun && onCloseQuickRun() },
+      }),
+    ),
+  );
+
+  card.append(form);
+  return card;
 }
 
 function collectUniqueById(primaryList, singleItem) {
@@ -1591,6 +2616,7 @@ export function patchChatStreaming(streaming) {
       body.hidden = false;
       clear(body);
       body.append(renderMarkdown(streaming.text));
+      hydrateArtifactImages(body);
     } else {
       body.hidden = true;
     }
@@ -1916,12 +2942,21 @@ export function renderChat(
     onFocusProject,
     onPickNewChatProject,
     onChatActions,
-    // Chat mode, engine selector, multi-questions & live todo strip
+    // Chat mode, engine selector, multi-questions, live todo strip & quick run composer
     chatMode = "chat",
     chatEngine = "",
     harnessSettings = null,
+    pluginsData = null,
     onChangeChatMode = null,
     onChangeChatEngine = null,
+    onPickStarterFlow = null,
+    quickRun = null,
+    onToggleQuickRun = null,
+    onChangeQuickRun = null,
+    onSubmitQuickRun = null,
+    onCloseQuickRun = null,
+    onRetryQuickRun = null,
+    onDismissQuickRunNotice = null,
     pendingQuestions = [],
     questionDrafts = {},
     submittingQuestionId = "",
@@ -1985,13 +3020,17 @@ export function renderChat(
   const view = el("div", { class: "chat-view" });
   view.append(el("h1", { class: "sr-only", text: "Chat", tabindex: -1 }));
 
+  const activeThreadObj = newDraft
+    ? null
+    : (Array.isArray(threads) ? threads : []).find((t) => t && t.id === activeThreadId) || null;
+  const activeProjectId = newDraft
+    ? newChatProjectId || ""
+    : (activeThreadObj && activeThreadObj.project_id) || "";
+
   if (Array.isArray(projects)) {
-    const activeThread = newDraft
-      ? null
-      : (Array.isArray(threads) ? threads : []).find((t) => t && t.id === activeThreadId) || null;
     const bar = buildChatProjectBar({
       newDraft,
-      thread: activeThread,
+      thread: activeThreadObj,
       projects,
       newChatProjectId,
       onPickNewChatProject,
@@ -2002,16 +3041,6 @@ export function renderChat(
 
   const strip = buildAttentionStrip(runsData);
   if (strip) view.append(strip);
-
-  const controlsBar = buildChatControlsBar({
-    chatMode,
-    chatEngine,
-    harnessSettings,
-    streaming: Boolean(streaming),
-    onChangeChatMode,
-    onChangeChatEngine,
-  });
-  if (controlsBar) view.append(controlsBar);
 
   const msgList = Array.isArray(messages) ? messages : [];
   const inlineApprovalIds = new Set();
@@ -2098,6 +3127,7 @@ export function renderChat(
   const thread = el("div", {
     class: "chat-thread",
     attrs: { role: "log", "aria-label": "Conversation with " + agentName },
+    on: { click: handleArtifactClick },
   });
 
   if (loading && !msgList.length && !visibleApprovals.length && !streaming) {
@@ -2127,6 +3157,24 @@ export function renderChat(
           }),
         );
       } else {
+        const readinessStrip = buildReadinessStrip({
+          id: "chat-readiness-strip",
+          lanesData,
+          lanesUnavailable,
+          harnessSettings,
+          pluginsData,
+        });
+        const starterCards = buildStarterCards({
+          id: "chat-starter-cards",
+          onPickStarterFlow: (flow) => {
+            if (onPickStarterFlow) {
+              onPickStarterFlow(flow);
+            } else {
+              if (onChangeChatMode && flow.mode) onChangeChatMode(flow.mode);
+              if (onDraftChange) onDraftChange(flow.prompt);
+            }
+          },
+        });
         const prompts = el("div", { class: "chat-prompts" });
         for (const question of EXAMPLE_QUESTIONS) {
           prompts.append(
@@ -2153,6 +3201,8 @@ export function renderChat(
                 agentName +
                   " can check your runs, summarize what is waiting, or help you decide what to do next.",
             }),
+            readinessStrip,
+            starterCards,
             prompts,
           ),
         );
@@ -2303,12 +3353,38 @@ export function renderChat(
   );
 
   const noModelBar = buildNoModelBar(lanesData, lanesUnavailable);
+  const quickRunPanel = buildQuickRunPanel({
+    quickRun,
+    harnessSettings,
+    runRoute,
+    projects,
+    activeProjectId,
+    onChangeQuickRun,
+    onSubmitQuickRun,
+    onCloseQuickRun,
+    onRetryQuickRun,
+  });
+  const quickRunNotice = buildQuickRunNotice(quickRun, onDismissQuickRunNotice);
+  const controlsBar = buildChatControlsBar({
+    chatMode,
+    chatEngine,
+    harnessSettings,
+    streaming: Boolean(streaming),
+    quickRunOpen: Boolean(quickRun && quickRun.open),
+    showQuickRunBtn: Boolean(quickRun),
+    onChangeChatMode,
+    onChangeChatEngine,
+    onToggleQuickRun,
+  });
 
   view.append(
     el(
       "div",
       { class: "chat-composer-wrap" },
       noModelBar,
+      quickRunPanel,
+      quickRunNotice,
+      controlsBar,
       form,
       el("div", { class: "chat-composer-hint", text: "Enter to send · Shift+Enter for a new line" }),
     ),
@@ -2317,6 +3393,7 @@ export function renderChat(
   layout.append(sidebar, view);
   root.append(layout);
   autoResizeTextarea(input);
+  hydrateArtifactImages(thread);
 
   if (hadFocus) {
     input.focus({ preventScroll: true });

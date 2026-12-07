@@ -1,0 +1,1891 @@
+//! Connected vendor CLI chat adapter for Oh-My-Pi (`omp`), Claude Code (`claude`),
+//! OpenAI Codex (`codex`), and Google Antigravity (`agy`).
+//!
+//! Security & compliance guarantees:
+//! - Runs each unmodified vendor CLI using the user's existing sign-in on the machine.
+//! - NEVER reads, copies, proxies, or stores vendor credentials or tokens.
+//! - NEVER passes permission-skip flags (`--yolo`, `--dangerously-skip-permissions`,
+//!   `--approval-mode yolo`, `--dangerously-bypass-approvals-and-sandbox`).
+
+use std::collections::{BTreeSet, HashMap};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use eva_harness::{QuestionBatch, QuestionBatchResponse};
+use serde_json::Value;
+
+use crate::agent::STOPPED_ERR;
+use crate::config::{normalize_chat_mode, ChatEngine, EvaConfig};
+use crate::db::{ChatMessage, DotProfile, EvaDb, MessageNotice, ToolUsageRecord};
+use crate::freehand_chat::resolve_cli_bin;
+use crate::harness_chat::{record_tool_usage, DeltaSink};
+use crate::route::BinEnv;
+use crate::router::Progress;
+
+/// Grace period after a CLI emits a terminal NDJSON event (`agent_end` / `result` / `turn.completed`)
+/// before tearing down any lingering worker subprocess.
+const TERMINAL_EVENT_GRACE: Duration = Duration::from_secs(3);
+
+/// Maximum wall-clock duration for a single CLI chat turn.
+const DEFAULT_CLI_TURN_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Appended in read-only plan mode for `agy` so the plan text is returned directly in chat.
+const AGY_PLAN_SUFFIX: &str = "\n\nRead-only planning mode: write the complete plan text directly in your reply. Do not create or edit files or link only to an external plan file.";
+
+/// Supported connected vendor CLI chat engines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CliAgentKind {
+    Omp,
+    Claude,
+    Codex,
+    Agy,
+}
+
+impl CliAgentKind {
+    pub fn from_chat_engine(engine: ChatEngine) -> Option<Self> {
+        match engine {
+            ChatEngine::Omp => Some(Self::Omp),
+            ChatEngine::Claude => Some(Self::Claude),
+            ChatEngine::Codex => Some(Self::Codex),
+            ChatEngine::Agy => Some(Self::Agy),
+            ChatEngine::Classic | ChatEngine::Harness | ChatEngine::Freehand => None,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Omp => "omp",
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Agy => "agy",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Omp => "Oh-My-Pi (OMP)",
+            Self::Claude => "Claude Code",
+            Self::Codex => "Codex CLI",
+            Self::Agy => "Antigravity",
+        }
+    }
+
+    pub fn binary_name(self) -> &'static str {
+        self.id()
+    }
+}
+
+/// Runtime context for running a connected CLI agent chat turn.
+#[derive(Clone, Default)]
+pub struct AgentCliTurnContext {
+    pub chat_mode: Option<String>,
+    pub local_mcp_url: Option<String>,
+    pub questions: Option<Arc<crate::questions_api::QuestionBroker>>,
+}
+
+/// Tool names recognized as interactive multi-question prompts across OMP, Claude, and Eva.
+pub(crate) fn is_question_tool_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "ask" | "ask_user" | "askuserquestion" | "ask_user_question" | "eva_ask_user"
+    )
+}
+
+fn is_windows_batch_script(bin: &Path) -> bool {
+    bin.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+}
+
+fn sanitize_batch_arg(raw: &str) -> String {
+    raw.replace(['\r', '\n'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn clip_one_line(raw: &str, max_chars: usize) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        collapsed
+    } else {
+        let mut s: String = collapsed.chars().take(max_chars.saturating_sub(1)).collect();
+        s = s.trim_end().to_string();
+        s.push('…');
+        s
+    }
+}
+
+/// Build the safe argv and optional stdin payload for a vendor CLI invocation.
+///
+/// Never includes permission-skip flags (`--yolo`, `--dangerously-skip-permissions`,
+/// `--approval-mode yolo`, `--dangerously-bypass-approvals-and-sandbox`).
+pub fn build_cli_command_args(
+    engine: CliAgentKind,
+    bin: &Path,
+    mode: &str,
+    work_level: eva_worklevel::WorkLevel,
+    prompt: &str,
+) -> (Vec<String>, Option<String>) {
+    let read_only = mode == "plan";
+    match engine {
+        CliAgentKind::Omp => (
+            vec![
+                "-p".to_string(),
+                "--no-session".to_string(),
+                "--mode".to_string(),
+                "json".to_string(),
+            ],
+            Some(prompt.to_string()),
+        ),
+        CliAgentKind::Claude => {
+            let mut argv = vec![
+                "-p".to_string(),
+                "--output-format".to_string(),
+                "stream-json".to_string(),
+                "--verbose".to_string(),
+            ];
+            if read_only {
+                argv.push("--permission-mode".to_string());
+                argv.push("plan".to_string());
+            }
+            (argv, Some(prompt.to_string()))
+        }
+        CliAgentKind::Codex => {
+            let mut argv = vec!["exec".to_string(), "--json".to_string()];
+            if read_only || work_level == eva_worklevel::WorkLevel::Safe {
+                argv.push("--sandbox".to_string());
+                argv.push("read-only".to_string());
+            }
+            argv.push("-".to_string());
+            (argv, Some(prompt.to_string()))
+        }
+        CliAgentKind::Agy => {
+            let batch_mode = cfg!(windows) && is_windows_batch_script(bin);
+            let prompt_arg = if batch_mode {
+                sanitize_batch_arg(prompt)
+            } else {
+                prompt.to_string()
+            };
+            let agy_mode = match (read_only, work_level) {
+                (true, _) => "plan",
+                (false, eva_worklevel::WorkLevel::Safe) => "accept-edits",
+                (false, _) => "auto",
+            };
+            let mut argv = vec![
+                "-p".to_string(),
+                prompt_arg,
+                "--output-format".to_string(),
+                "stream-json".to_string(),
+                "--mode".to_string(),
+                agy_mode.to_string(),
+            ];
+            if work_level == eva_worklevel::WorkLevel::Safe {
+                argv.push("--sandbox".to_string());
+            }
+            let stdin_payload = if batch_mode {
+                Some(prompt.to_string())
+            } else {
+                None
+            };
+            (argv, stdin_payload)
+        }
+    }
+}
+
+/// Build the concise Eva context + mode + workspace + MCP hint prompt for a connected vendor CLI.
+pub fn build_cli_prompt(
+    dot: &DotProfile,
+    engine: CliAgentKind,
+    mode: &str,
+    ws_path: &Path,
+    local_mcp_url: Option<&str>,
+    recent_history: &[(String, String)],
+    user_text: &str,
+) -> String {
+    let mut parts = Vec::new();
+    let mode_line = match mode {
+        "freeform" => "Mode: freeform (autonomous all-batteries-included). Explore and execute end-to-end decisively using available tools, plugins, and Eva MCP batteries; track progress, ask structured questions only on meaningful forks, deliver generated images cleanly (e.g. via eva_send_file when available), and verify your final result.",
+        "plan" => "Mode: plan (READ-ONLY). Inspect files and context without modifying files or running mutating commands. If key details are ambiguous, ask concise structured clarifying questions and finish with a clear, reviewable plan.",
+        "build" => "Mode: build. Implement and verify changes cleanly in the workspace and report exact results.",
+        _ => "Mode: chat. Be concise, direct, and helpful in plain language.",
+    };
+    parts.push(format!(
+        "[Eva Context]\nAssistant: {} ({})\n{}\nWorkspace: {}",
+        dot.name,
+        dot.role,
+        mode_line,
+        ws_path.display()
+    ));
+
+    if let Some(url) = local_mcp_url.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!(
+            "Eva MCP endpoint on this server: {url} (exposes eva_ask_user, eva_todo_update, eva_send_file, eva_runs_start, eva_runs_list, eva_memory_search when configured in your CLI MCP settings)."
+        ));
+    }
+
+    if !recent_history.is_empty() {
+        let mut hist_lines = Vec::new();
+        for (sender, content) in recent_history {
+            let trimmed = content.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let role = if sender == "user" { "User" } else { "Assistant" };
+            hist_lines.push(format!("{role}: {}", clip_one_line(trimmed, 400)));
+        }
+        if !hist_lines.is_empty() {
+            parts.push(format!(
+                "[Recent Thread Context]\n{}",
+                hist_lines.join("\n")
+            ));
+        }
+    }
+
+    let mut prompt = format!("{}\n\nUser request:\n{}", parts.join("\n"), user_text);
+    if engine == CliAgentKind::Agy && mode == "plan" {
+        prompt.push_str(AGY_PLAN_SUFFIX);
+    }
+    prompt
+}
+
+fn summarize_tool_args(tool_name: &str, args: Option<&Value>) -> String {
+    if let Some(obj) = args.and_then(Value::as_object) {
+        for key in [
+            "intent",
+            "description",
+            "command",
+            "cmd",
+            "file_path",
+            "path",
+            "pattern",
+            "query",
+            "url",
+        ] {
+            if let Some(s) = obj
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return clip_one_line(s, 110);
+            }
+        }
+    }
+    clip_one_line(tool_name, 80)
+}
+
+fn extract_json_value(raw: &Value) -> Option<Value> {
+    if let Some(s) = raw.as_str() {
+        serde_json::from_str::<Value>(s).ok()
+    } else if raw.is_object() {
+        Some(raw.clone())
+    } else {
+        None
+    }
+}
+
+/// Pure streaming NDJSON parser for OMP, Claude Code, Codex, and Antigravity CLI output.
+pub struct CliStreamParser {
+    engine: CliAgentKind,
+    pub model_used: String,
+    pub answer: String,
+    pub streamed_any_delta: bool,
+    pub in_thinking: bool,
+    pub tools_used: Vec<ToolUsageRecord>,
+    pub tools_used_omitted: u32,
+    pub tool_outputs: Vec<String>,
+    pub question_batches: Vec<QuestionBatch>,
+    pub error: Option<String>,
+    pub saw_terminal_event: bool,
+    pub parsed_json_events: usize,
+    plain_lines: Vec<String>,
+    seen_question_keys: BTreeSet<String>,
+    active_tools: HashMap<String, (String, String, Instant)>,
+    streamed_item_ids: BTreeSet<String>,
+    agy_text_step: Option<i64>,
+}
+
+/// Snapshot returned by [`CliStreamParser::parse_stream`] for testing and inspection.
+#[cfg(test)]
+#[derive(Debug)]
+pub struct ParsedCliStream {
+    pub model_used: String,
+    pub answer: String,
+    pub deltas: Vec<String>,
+    pub progress_events: Vec<(String, String)>,
+    pub tools_used: Vec<ToolUsageRecord>,
+    pub tool_outputs: Vec<String>,
+    pub question_batches: Vec<QuestionBatch>,
+    pub error: Option<String>,
+    pub saw_terminal_event: bool,
+}
+
+impl CliStreamParser {
+    pub fn new(engine: CliAgentKind) -> Self {
+        Self {
+            engine,
+            model_used: engine.id().to_string(),
+            answer: String::new(),
+            streamed_any_delta: false,
+            in_thinking: false,
+            tools_used: Vec::new(),
+            tools_used_omitted: 0,
+            tool_outputs: Vec::new(),
+            question_batches: Vec::new(),
+            error: None,
+            saw_terminal_event: false,
+            parsed_json_events: 0,
+            plain_lines: Vec::new(),
+            seen_question_keys: BTreeSet::new(),
+            active_tools: HashMap::new(),
+            streamed_item_ids: BTreeSet::new(),
+            agy_text_step: None,
+        }
+    }
+
+    /// Convenience helper for parsing a complete NDJSON transcript cleanly in unit tests.
+    #[cfg(test)]
+    pub fn parse_stream(engine: CliAgentKind, raw: &str) -> ParsedCliStream {
+        let mut parser = Self::new(engine);
+        let deltas = std::cell::RefCell::new(Vec::<String>::new());
+        let progress_events = std::cell::RefCell::new(Vec::<(String, String)>::new());
+        let progress = |stage: &str, text: &str, _model: Option<&str>| {
+            progress_events
+                .borrow_mut()
+                .push((stage.to_string(), text.to_string()));
+        };
+        let on_delta = |chunk: &str| {
+            deltas.borrow_mut().push(chunk.to_string());
+        };
+        for line in raw.lines() {
+            parser.feed_line(line, &progress, &on_delta);
+        }
+        parser.finalize(&on_delta);
+        ParsedCliStream {
+            model_used: parser.model_used,
+            answer: parser.answer,
+            deltas: deltas.into_inner(),
+            progress_events: progress_events.into_inner(),
+            tools_used: parser.tools_used,
+            tool_outputs: parser.tool_outputs,
+            question_batches: parser.question_batches,
+            error: parser.error,
+            saw_terminal_event: parser.saw_terminal_event,
+        }
+    }
+
+    fn set_model(&mut self, raw: &str) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let prefix = self.engine.id();
+        if trimmed.starts_with(&format!("{prefix}/")) {
+            self.model_used = trimmed.to_string();
+        } else {
+            self.model_used = format!("{prefix}/{trimmed}");
+        }
+    }
+
+    fn emit_thinking(&mut self, progress: Progress) {
+        if !self.in_thinking {
+            self.in_thinking = true;
+            progress("thinking", "Thinking…", Some(&self.model_used));
+        }
+    }
+
+    fn emit_delta(&mut self, chunk: &str, on_delta: DeltaSink<'_>) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.in_thinking = false;
+        self.streamed_any_delta = true;
+        self.answer.push_str(chunk);
+        on_delta(chunk);
+    }
+
+    fn emit_block_text(&mut self, text: &str, on_delta: DeltaSink<'_>) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.in_thinking = false;
+        if !self.answer.is_empty() && !self.answer.ends_with('\n') {
+            self.answer.push_str("\n\n");
+            on_delta("\n\n");
+        }
+        self.answer.push_str(trimmed);
+        on_delta(trimmed);
+    }
+
+    fn maybe_record_question(&mut self, tool_name: &str, raw_args: Option<&Value>) {
+        if !is_question_tool_name(tool_name) {
+            return;
+        }
+        let Some(args) = raw_args.and_then(extract_json_value) else {
+            return;
+        };
+        let Some(batch) = eva_harness::questions::normalize_question_tool_args(&args) else {
+            return;
+        };
+        let dedupe_key = format!(
+            "{}:{}",
+            batch.id,
+            batch
+                .questions
+                .iter()
+                .map(|q| q.prompt.as_str())
+                .collect::<Vec<_>>()
+                .join("|")
+        );
+        if self.seen_question_keys.insert(dedupe_key) {
+            self.question_batches.push(batch);
+        }
+    }
+
+    fn start_tool(&mut self, key: String, tool_name: String, desc: String, progress: Progress) {
+        self.in_thinking = false;
+        let clean_desc = if desc.trim().is_empty() {
+            tool_name.clone()
+        } else {
+            clip_one_line(&desc, 110)
+        };
+        self.active_tools
+            .insert(key, (tool_name, clean_desc.clone(), Instant::now()));
+        progress("tools", &clean_desc, Some(&self.model_used));
+    }
+
+    fn record_tool_output(&mut self, val: Option<&Value>) {
+        if self.tool_outputs.len() >= 32 {
+            return;
+        }
+        let Some(v) = val else {
+            return;
+        };
+        let mut collected = String::new();
+        collect_tool_text(v, &mut collected, 0);
+        let trimmed = collected.trim();
+        if !trimmed.is_empty() {
+            let capped: String = trimmed.chars().take(4096).collect();
+            self.tool_outputs.push(capped);
+        }
+    }
+
+    fn finish_tool(
+        &mut self,
+        key: &str,
+        fallback_name: &str,
+        fallback_desc: Option<&str>,
+        failed: bool,
+        progress: Progress,
+    ) {
+        self.in_thinking = false;
+        let (name, desc, duration_ms) = if let Some((n, d, started)) = self.active_tools.remove(key)
+        {
+            (n, d, started.elapsed().as_millis() as u64)
+        } else {
+            let n = if fallback_name.trim().is_empty() {
+                "tool".to_string()
+            } else {
+                fallback_name.trim().to_string()
+            };
+            let d = fallback_desc
+                .map(|s| clip_one_line(s, 110))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| n.clone());
+            (n, d, 0)
+        };
+        record_tool_usage(
+            &mut self.tools_used,
+            &mut self.tools_used_omitted,
+            ToolUsageRecord {
+                name,
+                summary: desc.clone(),
+                duration_ms,
+                failed,
+            },
+        );
+        progress("looked_at", &desc, Some(&self.model_used));
+    }
+
+    /// Feed a single stdout line into the parser.
+    pub fn feed_line(&mut self, raw_line: &str, progress: Progress, on_delta: DeltaSink<'_>) {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !trimmed.starts_with('{') {
+            self.plain_lines.push(raw_line.to_string());
+            return;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            self.plain_lines.push(raw_line.to_string());
+            return;
+        };
+        self.parsed_json_events += 1;
+        match self.engine {
+            CliAgentKind::Omp => self.feed_omp(&v, progress, on_delta),
+            CliAgentKind::Claude => self.feed_claude(&v, progress, on_delta),
+            CliAgentKind::Codex => self.feed_codex(&v, progress, on_delta),
+            CliAgentKind::Agy => self.feed_agy(&v, progress, on_delta),
+        }
+    }
+
+    /// Flush any remaining active tools or plain-text fallback once stdout reaches EOF.
+    pub fn finalize(&mut self, on_delta: DeltaSink<'_>) {
+        if !self.active_tools.is_empty() {
+            let leftover: Vec<(String, String, Instant)> =
+                self.active_tools.drain().map(|(_, v)| v).collect();
+            for (name, summary, started) in leftover {
+                record_tool_usage(
+                    &mut self.tools_used,
+                    &mut self.tools_used_omitted,
+                    ToolUsageRecord {
+                        name,
+                        summary,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        failed: false,
+                    },
+                );
+            }
+        }
+        if self.answer.trim().is_empty()
+            && self.parsed_json_events == 0
+            && !self.plain_lines.is_empty()
+        {
+            let plain = self.plain_lines.join("\n").trim().to_string();
+            if !plain.is_empty() {
+                self.answer = plain.clone();
+                on_delta(&plain);
+            }
+        }
+    }
+
+    fn feed_omp(&mut self, v: &Value, progress: Progress, on_delta: DeltaSink<'_>) {
+        let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "message_update" => {
+                if let Some(ev) = v.get("assistantMessageEvent") {
+                    let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
+                    match ev_type {
+                        "text_delta" => {
+                            if let Some(d) = ev.get("delta").and_then(Value::as_str) {
+                                self.emit_delta(d, on_delta);
+                            }
+                        }
+                        "thinking_delta" => self.emit_thinking(progress),
+                        _ => {}
+                    }
+                }
+            }
+            "text_delta" | "text" => {
+                if let Some(d) = v
+                    .get("delta")
+                    .or_else(|| v.get("text"))
+                    .and_then(Value::as_str)
+                {
+                    self.emit_delta(d, on_delta);
+                }
+            }
+            "thinking" | "thinking_delta" => self.emit_thinking(progress),
+            "tool_execution_start" | "tool_start" => {
+                let name = v
+                    .get("toolName")
+                    .or_else(|| v.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool")
+                    .to_string();
+                let id = v
+                    .get("toolCallId")
+                    .or_else(|| v.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(&name)
+                    .to_string();
+                let args = v
+                    .get("args")
+                    .or_else(|| v.get("arguments"))
+                    .or_else(|| v.get("input"));
+                self.maybe_record_question(&name, args);
+                let desc = v
+                    .get("intent")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| summarize_tool_args(&name, args));
+                self.start_tool(id, name, desc, progress);
+            }
+            "tool_execution_end" | "tool_end" => {
+                let name = v
+                    .get("toolName")
+                    .or_else(|| v.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool");
+                let id = v
+                    .get("toolCallId")
+                    .or_else(|| v.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(name);
+                let failed = v
+                    .get("isError")
+                    .or_else(|| v.get("is_error"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !failed {
+                    self.record_tool_output(v.get("result").or_else(|| v.get("output")));
+                }
+                self.finish_tool(id, name, None, failed, progress);
+            }
+            "message_end" => {
+                if let Some(msg) = v.get("message") {
+                    self.inspect_omp_message(msg, on_delta);
+                }
+            }
+            "agent_end" => {
+                self.saw_terminal_event = true;
+                if let Some(arr) = v.get("messages").and_then(Value::as_array) {
+                    for msg in arr {
+                        self.inspect_omp_message(msg, on_delta);
+                    }
+                }
+            }
+            "error" => {
+                if let Some(msg) = v
+                    .get("message")
+                    .or_else(|| v.get("error"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.error = Some(msg.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn inspect_omp_message(&mut self, msg: &Value, on_delta: DeltaSink<'_>) {
+        if msg.get("role").and_then(Value::as_str) != Some("assistant") {
+            return;
+        }
+        if let Some(m) = msg.get("model").and_then(Value::as_str) {
+            self.set_model(m);
+        }
+        let mut msg_text = String::new();
+        if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+            for b in blocks {
+                let btype = b.get("type").and_then(Value::as_str).unwrap_or("");
+                match btype {
+                    "text" => {
+                        if let Some(t) = b.get("text").and_then(Value::as_str) {
+                            if !msg_text.is_empty() && !msg_text.ends_with('\n') {
+                                msg_text.push('\n');
+                            }
+                            msg_text.push_str(t);
+                        }
+                    }
+                    "toolCall" | "tool_use" | "tool_call" => {
+                        let name = b.get("name").and_then(Value::as_str).unwrap_or("");
+                        let args = b
+                            .get("arguments")
+                            .or_else(|| b.get("input"))
+                            .or_else(|| b.get("args"));
+                        self.maybe_record_question(name, args);
+                    }
+                    _ => {}
+                }
+            }
+        } else if let Some(s) = msg.get("content").and_then(Value::as_str) {
+            msg_text = s.to_string();
+        }
+        let stop = msg.get("stopReason").and_then(Value::as_str).unwrap_or("");
+        let err = msg
+            .get("errorMessage")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if stop.eq_ignore_ascii_case("error") || (!err.is_empty() && msg_text.trim().is_empty()) {
+            self.error = Some(if !err.is_empty() {
+                err.to_string()
+            } else {
+                "OMP returned an error.".to_string()
+            });
+            return;
+        }
+        if !self.streamed_any_delta && !msg_text.trim().is_empty() {
+            if self.answer.trim().is_empty() {
+                self.emit_block_text(&msg_text, on_delta);
+            }
+        }
+    }
+
+    fn feed_claude(&mut self, v: &Value, progress: Progress, on_delta: DeltaSink<'_>) {
+        let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "system" => {
+                if let Some(m) = v.get("model").and_then(Value::as_str) {
+                    self.set_model(m);
+                }
+            }
+            "stream_event" => {
+                let Some(ev) = v.get("event") else {
+                    return;
+                };
+                let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
+                match ev_type {
+                    "content_block_delta" => {
+                        if let Some(delta) = ev.get("delta") {
+                            match delta.get("type").and_then(Value::as_str).unwrap_or("") {
+                                "text_delta" => {
+                                    if let Some(t) = delta.get("text").and_then(Value::as_str) {
+                                        self.emit_delta(t, on_delta);
+                                    }
+                                }
+                                "thinking_delta" => self.emit_thinking(progress),
+                                _ => {}
+                            }
+                        }
+                    }
+                    "content_block_start" => {
+                        if let Some(cb) = ev.get("content_block") {
+                            if cb.get("type").and_then(Value::as_str) == Some("tool_use") {
+                                let name = cb
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("tool")
+                                    .to_string();
+                                let id = cb
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(&name)
+                                    .to_string();
+                                self.start_tool(id, name.clone(), name, progress);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "assistant" => {
+                let Some(msg) = v.get("message") else {
+                    return;
+                };
+                if let Some(m) = msg.get("model").and_then(Value::as_str) {
+                    self.set_model(m);
+                }
+                let Some(blocks) = msg.get("content").and_then(Value::as_array) else {
+                    return;
+                };
+                for b in blocks {
+                    match b.get("type").and_then(Value::as_str).unwrap_or("") {
+                        "text" => {
+                            if !self.streamed_any_delta {
+                                if let Some(t) = b.get("text").and_then(Value::as_str) {
+                                    self.emit_block_text(t, on_delta);
+                                }
+                            }
+                        }
+                        "thinking" => self.emit_thinking(progress),
+                        "tool_use" => {
+                            let name = b
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("tool")
+                                .to_string();
+                            let id = b
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .unwrap_or(&name)
+                                .to_string();
+                            let input = b.get("input").or_else(|| b.get("arguments"));
+                            self.maybe_record_question(&name, input);
+                            let desc = summarize_tool_args(&name, input);
+                            self.start_tool(id, name, desc, progress);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "user" => {
+                let Some(blocks) = v
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .and_then(Value::as_array)
+                else {
+                    return;
+                };
+                for b in blocks {
+                    if b.get("type").and_then(Value::as_str) == Some("tool_result") {
+                        let id = b
+                            .get("tool_use_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("tool");
+                        let failed = b
+                            .get("is_error")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if !failed {
+                            self.record_tool_output(b.get("content"));
+                        }
+                        self.finish_tool(id, "tool", None, failed, progress);
+                    }
+                }
+            }
+            "result" => {
+                self.saw_terminal_event = true;
+                let is_err = v.get("is_error").and_then(Value::as_bool).unwrap_or(false)
+                    || v.get("subtype").and_then(Value::as_str) == Some("error");
+                if is_err {
+                    let msg = v
+                        .get("result")
+                        .or_else(|| v.get("error"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Claude Code returned an error.");
+                    self.error = Some(msg.to_string());
+                } else if self.answer.trim().is_empty() {
+                    if let Some(res) = v.get("result").and_then(Value::as_str) {
+                        self.emit_block_text(res, on_delta);
+                    }
+                }
+            }
+            "error" => {
+                let msg = v
+                    .get("error")
+                    .and_then(|e| {
+                        e.as_str()
+                            .or_else(|| e.get("message").and_then(Value::as_str))
+                    })
+                    .or_else(|| v.get("message").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Claude Code returned an error.");
+                self.error = Some(msg.to_string());
+            }
+            _ => {}
+        }
+    }
+
+    fn feed_codex(&mut self, v: &Value, progress: Progress, on_delta: DeltaSink<'_>) {
+        let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "turn.started" => self.emit_thinking(progress),
+            "item.started" => {
+                let Some(item) = v.get("item") else {
+                    return;
+                };
+                let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+                let id = item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(item_type)
+                    .to_string();
+                match item_type {
+                    "command_execution" => {
+                        let cmd = item
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Running command");
+                        self.start_tool(id, "bash".to_string(), cmd.to_string(), progress);
+                    }
+                    "mcp_tool_call" => {
+                        let tool = item
+                            .get("tool")
+                            .or_else(|| item.get("name"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("mcp_tool")
+                            .to_string();
+                        let args = item.get("arguments").or_else(|| item.get("args"));
+                        self.maybe_record_question(&tool, args);
+                        let desc = summarize_tool_args(&tool, args);
+                        self.start_tool(id, tool, desc, progress);
+                    }
+                    "file_change" => {
+                        self.start_tool(
+                            id,
+                            "file_change".to_string(),
+                            "Updating workspace files".to_string(),
+                            progress,
+                        );
+                    }
+                    "reasoning" => self.emit_thinking(progress),
+                    _ => {}
+                }
+            }
+            "item.updated" | "item.delta" | "response.output_text.delta" => {
+                let delta = v
+                    .get("delta")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        v.get("item")
+                            .and_then(|i| i.get("delta"))
+                            .and_then(Value::as_str)
+                    });
+                if let Some(d) = delta {
+                    if let Some(id) = v
+                        .get("item_id")
+                        .or_else(|| v.get("item").and_then(|i| i.get("id")))
+                        .and_then(Value::as_str)
+                    {
+                        self.streamed_item_ids.insert(id.to_string());
+                    }
+                    self.emit_delta(d, on_delta);
+                }
+            }
+            "item.completed" => {
+                let Some(item) = v.get("item") else {
+                    return;
+                };
+                let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+                let id = item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(item_type);
+                match item_type {
+                    "agent_message" | "message" => {
+                        if self.streamed_item_ids.contains(id) {
+                            return;
+                        }
+                        if let Some(text) = extract_codex_message_text(item) {
+                            self.emit_block_text(&text, on_delta);
+                        }
+                    }
+                    "command_execution" => {
+                        let cmd = item.get("command").and_then(Value::as_str);
+                        let failed = item
+                            .get("exit_code")
+                            .and_then(Value::as_i64)
+                            .is_some_and(|code| code != 0)
+                            || item.get("status").and_then(Value::as_str) == Some("failed");
+                        if !failed {
+                            self.record_tool_output(
+                                item.get("aggregated_output")
+                                    .or_else(|| item.get("output")),
+                            );
+                        }
+                        self.finish_tool(id, "bash", cmd, failed, progress);
+                    }
+                    "mcp_tool_call" => {
+                        let tool = item
+                            .get("tool")
+                            .or_else(|| item.get("name"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("mcp_tool");
+                        let args = item.get("arguments").or_else(|| item.get("args"));
+                        self.maybe_record_question(tool, args);
+                        let failed = item.get("error").is_some_and(|e| !e.is_null())
+                            || item.get("status").and_then(Value::as_str) == Some("failed");
+                        if !failed {
+                            self.record_tool_output(
+                                item.get("result").or_else(|| item.get("output")),
+                            );
+                        }
+                        self.finish_tool(id, tool, None, failed, progress);
+                    }
+                    "file_change" => {
+                        let desc = item
+                            .get("changes")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                let paths: Vec<&str> = arr
+                                    .iter()
+                                    .filter_map(|c| c.get("path").and_then(Value::as_str))
+                                    .take(3)
+                                    .collect();
+                                if paths.is_empty() {
+                                    "Updated files".to_string()
+                                } else {
+                                    format!("Updated {}", paths.join(", "))
+                                }
+                            });
+                        let failed = item.get("status").and_then(Value::as_str) == Some("failed");
+                        self.finish_tool(id, "file_change", desc.as_deref(), failed, progress);
+                    }
+                    _ => {}
+                }
+            }
+            "turn.completed" => {
+                self.saw_terminal_event = true;
+                if let Some(m) = v.get("model").and_then(Value::as_str) {
+                    self.set_model(m);
+                }
+            }
+            "turn.failed" | "error" => {
+                let msg = v
+                    .get("error")
+                    .and_then(|e| {
+                        e.as_str()
+                            .or_else(|| e.get("message").and_then(Value::as_str))
+                    })
+                    .or_else(|| v.get("message").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Codex CLI returned an error.");
+                self.error = Some(msg.to_string());
+            }
+            _ => {
+                if let Some(msg) = v.get("msg") {
+                    if msg.get("type").and_then(Value::as_str) == Some("agent_message") {
+                        if let Some(text) = msg.get("message").and_then(Value::as_str) {
+                            self.emit_block_text(text, on_delta);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn feed_agy(&mut self, v: &Value, progress: Progress, on_delta: DeltaSink<'_>) {
+        match v.get("event").and_then(Value::as_str) {
+            Some("step_update") => {
+                let Some(su) = v.get("step_update") else {
+                    return;
+                };
+                let step_type = su.get("step_type").and_then(Value::as_str).unwrap_or("");
+                let state = su.get("state").and_then(Value::as_str).unwrap_or("");
+                let idx = su.get("step_index").and_then(Value::as_i64).unwrap_or(-1);
+                match step_type {
+                    "tool" => {
+                        let tool_name = su
+                            .get("tool_name")
+                            .and_then(Value::as_str)
+                            .or_else(|| {
+                                su.get("tool_info")
+                                    .and_then(|t| t.get("name"))
+                                    .and_then(Value::as_str)
+                            })
+                            .unwrap_or("tool")
+                            .to_string();
+                        let key = format!("agy-step-{idx}");
+                        if state.eq_ignore_ascii_case("ACTIVE") {
+                            let args = su
+                                .get("tool_info")
+                                .and_then(|t| t.get("parameters").or_else(|| t.get("args")));
+                            self.maybe_record_question(&tool_name, args);
+                            if !self.active_tools.contains_key(&key) {
+                                let desc = summarize_tool_args(&tool_name, args);
+                                self.start_tool(key, tool_name, desc, progress);
+                            }
+                        } else if matches!(
+                            state.to_ascii_uppercase().as_str(),
+                            "DONE" | "COMPLETED" | "SUCCEEDED" | "ERROR" | "FAILED"
+                        ) {
+                            let failed = matches!(
+                                state.to_ascii_uppercase().as_str(),
+                                "ERROR" | "FAILED"
+                            );
+                            if !failed {
+                                self.record_tool_output(su.get("tool_info").and_then(|t| {
+                                    t.get("result").or_else(|| t.get("output"))
+                                }));
+                            }
+                            self.finish_tool(&key, &tool_name, None, failed, progress);
+                        }
+                    }
+                    "thinking" => self.emit_thinking(progress),
+                    "agent_response" => {
+                        if let Some(delta) = su.get("text_delta").and_then(Value::as_str) {
+                            if !delta.is_empty() {
+                                if self.agy_text_step.is_some() && self.agy_text_step != Some(idx) {
+                                    self.answer.push_str("\n\n");
+                                    on_delta("\n\n");
+                                }
+                                self.agy_text_step = Some(idx);
+                                self.emit_delta(delta, on_delta);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some("result") => {
+                self.saw_terminal_event = true;
+                if let Some(r) = v.get("result") {
+                    if let Some(m) = r.get("model").and_then(Value::as_str) {
+                        self.set_model(m);
+                    }
+                    let status = r
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    let err_text = match r.get("error") {
+                        Some(Value::String(s)) => s.trim().to_string(),
+                        Some(Value::Null) | None => String::new(),
+                        Some(other) => other
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("")
+                            .to_string(),
+                    };
+                    let resp_text = r
+                        .get("response")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if !status.is_empty() && !status.eq_ignore_ascii_case("success") {
+                        let detail = if !err_text.is_empty() {
+                            err_text
+                        } else if !resp_text.is_empty() {
+                            resp_text.to_string()
+                        } else {
+                            format!("Antigravity stopped with status `{status}`.")
+                        };
+                        self.error = Some(detail);
+                    } else if !err_text.is_empty() && resp_text.is_empty() {
+                        self.error = Some(err_text);
+                    } else if self.answer.trim().is_empty() && !resp_text.is_empty() {
+                        self.emit_block_text(resp_text, on_delta);
+                    }
+                }
+            }
+            Some("error") => {
+                let msg = v
+                    .get("error")
+                    .and_then(|e| {
+                        e.as_str()
+                            .or_else(|| e.get("message").and_then(Value::as_str))
+                    })
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Antigravity returned an error.");
+                self.error = Some(msg.to_string());
+            }
+            _ => {
+                // Single JSON result fallback (e.g. `{ "status": "SUCCESS", "response": "..." }`).
+                if v.get("status").is_some() || v.get("response").is_some() {
+                    self.saw_terminal_event = true;
+                    if let Some(resp) = v.get("response").and_then(Value::as_str) {
+                        if self.answer.trim().is_empty() {
+                            self.emit_block_text(resp, on_delta);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_tool_text(val: &Value, out: &mut String, depth: usize) {
+    if depth > 4 || out.len() >= 8192 {
+        return;
+    }
+    match val {
+        Value::String(s) => {
+            if !s.trim().is_empty() {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(s);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_tool_text(item, out, depth + 1);
+            }
+        }
+        Value::Object(map) => {
+            for key in ["text", "content", "output", "stdout", "result", "path", "file_path"] {
+                if let Some(sub) = map.get(key) {
+                    collect_tool_text(sub, out, depth + 1);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_codex_message_text(item: &Value) -> Option<String> {
+    if let Some(t) = item
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(t.to_string());
+    }
+    if let Some(arr) = item.get("content").and_then(Value::as_array) {
+        let mut out = Vec::new();
+        for part in arr {
+            if let Some(t) = part
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.push(t);
+            }
+        }
+        if !out.is_empty() {
+            return Some(out.join("\n"));
+        }
+    }
+    None
+}
+
+fn format_question_batches_markdown(batches: &[QuestionBatch]) -> String {
+    let mut lines = Vec::new();
+    for batch in batches {
+        if let Some(title) = batch.title.as_deref().filter(|s| !s.trim().is_empty()) {
+            lines.push(format!("### {title}"));
+        }
+        if let Some(intro) = batch.intro.as_deref().filter(|s| !s.trim().is_empty()) {
+            lines.push(intro.to_string());
+        }
+        for (idx, q) in batch.questions.iter().enumerate() {
+            let prefix = q
+                .header
+                .as_deref()
+                .map(|h| format!("**{h}** — "))
+                .unwrap_or_default();
+            lines.push(format!("{}. {prefix}{}", idx + 1, q.prompt));
+            for opt in &q.options {
+                let rec = if opt.recommended {
+                    " (Recommended)"
+                } else {
+                    ""
+                };
+                match opt.description.as_deref().filter(|d| !d.trim().is_empty()) {
+                    Some(desc) => lines.push(format!("   - {}{rec}: {desc}", opt.label)),
+                    None => lines.push(format!("   - {}{rec}", opt.label)),
+                }
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+fn format_question_response_for_followup(
+    batch: &QuestionBatch,
+    resp: &QuestionBatchResponse,
+) -> String {
+    let mut lines = vec!["The user answered your clarifying questions:".to_string()];
+    for q in &batch.questions {
+        if let Some(ans) = resp.answers.iter().find(|a| a.question_id == q.id) {
+            let mut vals = ans.selected.clone();
+            if let Some(custom) = ans
+                .custom_text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                vals.push(custom.to_string());
+            }
+            if !vals.is_empty() {
+                lines.push(format!("- {}: {}", q.prompt, vals.join(", ")));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+fn terminate_child(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+struct CliInvocationOutcome {
+    answer: String,
+    model_used: String,
+    tools_used: Vec<ToolUsageRecord>,
+    tools_used_omitted: u32,
+    tool_outputs: Vec<String>,
+    question_batches: Vec<QuestionBatch>,
+    cancelled: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn invoke_cli_once(
+    engine: CliAgentKind,
+    bin: &Path,
+    ws_path: &Path,
+    mode: &str,
+    work_level: eva_worklevel::WorkLevel,
+    prompt: &str,
+    progress: Progress,
+    on_delta: DeltaSink<'_>,
+    cancel: &AtomicBool,
+) -> Result<CliInvocationOutcome, String> {
+    let (argv, stdin_payload) = build_cli_command_args(engine, bin, mode, work_level, prompt);
+    let mut cmd = Command::new(bin);
+    cmd.args(&argv)
+        .current_dir(ws_path)
+        .env(eva_worklevel::STARTED_BY_EVA_ENV, "1")
+        .stdin(if stdin_payload.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    if engine == CliAgentKind::Omp && std::env::var_os("PI_INTENT_TRACING").is_none() {
+        cmd.env("PI_INTENT_TRACING", "1");
+    }
+
+    progress(
+        "routing",
+        &format!("Answering with {}", engine.label()),
+        Some(engine.id()),
+    );
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Could not start {}: {e}", engine.label()))?;
+
+    if let Some(payload) = stdin_payload {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(payload.as_bytes());
+            let _ = stdin.flush();
+        }
+    }
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("{} did not provide a stdout pipe.", engine.label()))?;
+    let stderr = child.stderr.take();
+
+    let (line_tx, line_rx) = mpsc::channel::<Option<String>>();
+    thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines() {
+            match line {
+                Ok(l) => {
+                    if line_tx.send(Some(l)).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = line_tx.send(None);
+    });
+
+    let (err_tx, err_rx) = mpsc::channel::<String>();
+    thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(r) = stderr {
+            let _ = r.take(64 * 1024).read_to_string(&mut s);
+        }
+        let _ = err_tx.send(s);
+    });
+
+    let mut parser = CliStreamParser::new(engine);
+    let started = Instant::now();
+    let mut terminal_seen_at: Option<Instant> = None;
+    let mut cancelled = false;
+    let mut timed_out = false;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            terminate_child(&mut child);
+            break;
+        }
+        if started.elapsed() >= DEFAULT_CLI_TURN_TIMEOUT {
+            timed_out = true;
+            terminate_child(&mut child);
+            break;
+        }
+        if let Some(at) = terminal_seen_at {
+            if at.elapsed() >= TERMINAL_EVENT_GRACE {
+                terminate_child(&mut child);
+                break;
+            }
+        }
+        match line_rx.recv_timeout(Duration::from_millis(40)) {
+            Ok(Some(line)) => {
+                parser.feed_line(&line, progress, on_delta);
+                if parser.saw_terminal_event && terminal_seen_at.is_none() {
+                    terminal_seen_at = Some(Instant::now());
+                }
+            }
+            Ok(None) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Ok(Some(_)) = child.try_wait() {
+                    while let Ok(Some(line)) = line_rx.try_recv() {
+                        parser.feed_line(&line, progress, on_delta);
+                    }
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    let status = child.wait().ok();
+    let stderr_text = err_rx.recv_timeout(Duration::from_millis(400)).unwrap_or_default();
+    parser.finalize(on_delta);
+
+    if cancelled {
+        return Ok(CliInvocationOutcome {
+            answer: parser.answer,
+            model_used: parser.model_used,
+            tools_used: parser.tools_used,
+            tools_used_omitted: parser.tools_used_omitted,
+            tool_outputs: parser.tool_outputs,
+            question_batches: parser.question_batches,
+            cancelled: true,
+        });
+    }
+
+    if timed_out {
+        return Err(format!("{} timed out before finishing the reply.", engine.label()));
+    }
+
+    if let Some(err) = parser.error {
+        return Err(format!("{}: {err}", engine.label()));
+    }
+
+    let exit_ok = status.is_some_and(|s| s.success());
+    if !exit_ok && parser.answer.trim().is_empty() && parser.question_batches.is_empty() {
+        let detail = clip_one_line(stderr_text.trim(), 240);
+        if detail.is_empty() {
+            return Err(format!(
+                "{} exited without returning an answer.",
+                engine.label()
+            ));
+        }
+        return Err(format!("{} failed: {detail}", engine.label()));
+    }
+
+    Ok(CliInvocationOutcome {
+        answer: parser.answer,
+        model_used: parser.model_used,
+        tools_used: parser.tools_used,
+        tools_used_omitted: parser.tools_used_omitted,
+        tool_outputs: parser.tool_outputs,
+        question_batches: parser.question_batches,
+        cancelled: false,
+    })
+}
+
+/// Run one Eva chat turn through a connected vendor CLI (`omp`, `claude`, `codex`, `agy`),
+/// persisting messages in SQLite and streaming text & tool progress over SSE.
+#[allow(clippy::too_many_arguments)]
+pub fn run_agent_cli_turn(
+    cfg: &EvaConfig,
+    db: &EvaDb,
+    dot: &DotProfile,
+    dot_id: &str,
+    thread_id: &str,
+    actor: &str,
+    user_text: &str,
+    engine: CliAgentKind,
+    progress: Progress,
+    on_delta: DeltaSink<'_>,
+    cancel: &AtomicBool,
+    ctx: AgentCliTurnContext,
+) -> Result<(ChatMessage, bool), String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(STOPPED_ERR.to_string());
+    }
+
+    let project = crate::projects::project_for_turn(db, thread_id)?;
+    let data_dir = db.data_dir();
+    let ws_path = match &project {
+        Some(p) => p.folder.clone(),
+        None => cfg.agent_workspace(dot_id, &data_dir)?,
+    };
+
+    let bin_env = BinEnv::from_process();
+    let bin = resolve_cli_bin(&bin_env, engine.binary_name()).ok_or_else(|| {
+        format!(
+            "{} (`{}`) is not installed on this server.",
+            engine.label(),
+            engine.binary_name()
+        )
+    })?;
+
+    let mode = ctx
+        .chat_mode
+        .as_deref()
+        .and_then(normalize_chat_mode)
+        .map(str::to_string)
+        .unwrap_or_else(|| cfg.effective_chat_mode());
+    let work_level = eva_worklevel::current_level(&data_dir);
+
+    if let Some(ref broker) = ctx.questions {
+        broker.set_active_thread(dot_id, thread_id);
+        broker.clear_todos(dot_id, thread_id);
+    }
+
+    progress(
+        "context",
+        &format!("Preparing {} workspace", engine.label()),
+        Some(engine.id()),
+    );
+
+    let history_rows = db
+        .list_messages_for_thread(dot_id, thread_id, 4)
+        .unwrap_or_default();
+    let recent_history: Vec<(String, String)> = history_rows
+        .into_iter()
+        .map(|m| (m.sender, m.content))
+        .collect();
+    let _ = db.append_message_in_thread(dot_id, thread_id, "user", "", user_text);
+    let pre_turn_images = crate::artifacts_api::snapshot_artifact_images(&data_dir);
+
+    let prompt = build_cli_prompt(
+        dot,
+        engine,
+        &mode,
+        &ws_path,
+        ctx.local_mcp_url.as_deref(),
+        &recent_history,
+        user_text,
+    );
+
+    let mut outcome = invoke_cli_once(
+        engine, &bin, &ws_path, &mode, work_level, &prompt, progress, on_delta, cancel,
+    )?;
+
+    if outcome.cancelled {
+        if !outcome.answer.trim().is_empty() {
+            progress("saving", "Saving partial reply…", Some(&outcome.model_used));
+            let saved = db.append_message_with_meta(
+                dot_id,
+                thread_id,
+                "assistant",
+                &outcome.model_used,
+                outcome.answer.trim(),
+                &[],
+                &outcome.tools_used,
+                outcome.tools_used_omitted,
+            )?;
+            return Ok((saved, false));
+        }
+        return Err(STOPPED_ERR.to_string());
+    }
+
+    // If the CLI emitted a structured/HTML clarifying question batch (e.g. OMP `ask` or Claude
+    // `AskUserQuestion`), surface it on Eva's QuestionBroker and continue once answered.
+    let mut notices: Vec<MessageNotice> = Vec::new();
+    if let Some(batch) = outcome.question_batches.first().cloned() {
+        if let Some(ref broker) = ctx.questions {
+            let title = batch
+                .title
+                .as_deref()
+                .unwrap_or("Waiting for your answers");
+            progress("questions", title, Some(&outcome.model_used));
+            let cancel_arc = Arc::new(AtomicBool::new(cancel.load(Ordering::Relaxed)));
+            let gate = broker.make_gate(
+                dot_id.to_string(),
+                thread_id.to_string(),
+                cancel_arc,
+                crate::questions_api::DEFAULT_QUESTION_WAIT,
+            );
+            if let Ok(resp) = gate.ask_blocking(batch.clone()) {
+                if !resp.cancelled && !resp.answers.is_empty() && !cancel.load(Ordering::Relaxed) {
+                    let followup_block = format_question_response_for_followup(&batch, &resp);
+                    let followup_prompt = format!("{prompt}\n\n{followup_block}\n\nContinue and complete the request based on these answers.");
+                    if !outcome.answer.trim().is_empty() {
+                        on_delta("\n\n");
+                    }
+                    if let Ok(next) = invoke_cli_once(
+                        engine,
+                        &bin,
+                        &ws_path,
+                        &mode,
+                        work_level,
+                        &followup_prompt,
+                        progress,
+                        on_delta,
+                        cancel,
+                    ) {
+                        if !next.answer.trim().is_empty() {
+                            outcome.answer = next.answer;
+                        }
+                        outcome.model_used = next.model_used;
+                        for rec in next.tools_used {
+                            record_tool_usage(
+                                &mut outcome.tools_used,
+                                &mut outcome.tools_used_omitted,
+                                rec,
+                            );
+                        }
+                        outcome.tools_used_omitted = outcome
+                            .tools_used_omitted
+                            .saturating_add(next.tools_used_omitted);
+                        outcome.tool_outputs.extend(next.tool_outputs);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut final_answer = if !outcome.answer.trim().is_empty() {
+        outcome.answer.trim().to_string()
+    } else if !outcome.question_batches.is_empty() {
+        let rendered = format_question_batches_markdown(&outcome.question_batches);
+        on_delta(&rendered);
+        rendered
+    } else {
+        notices.push(MessageNotice::new(
+            "empty_answer",
+            format!("{} finished without returning text.", engine.label()),
+        ));
+        format!("{} finished without returning text.", engine.label())
+    };
+
+    let extra_refs: Vec<&str> = outcome.tool_outputs.iter().map(String::as_str).collect();
+    let auto_artifacts = crate::artifacts_api::collect_unreferenced_turn_artifacts(
+        &data_dir,
+        db,
+        &pre_turn_images,
+        &extra_refs,
+        &[],
+        &final_answer,
+    );
+    if let Some(suffix) = crate::artifacts_api::format_artifacts_suffix(&auto_artifacts) {
+        final_answer.push_str(&suffix);
+        on_delta(&suffix);
+    }
+
+    progress("saving", "Saving reply…", Some(&outcome.model_used));
+    let saved = db.append_message_with_meta(
+        dot_id,
+        thread_id,
+        "assistant",
+        &outcome.model_used,
+        &final_answer,
+        &notices,
+        &outcome.tools_used,
+        outcome.tools_used_omitted,
+    )?;
+
+    db.append_audit(
+        actor,
+        "chat_dot",
+        &format!(
+            "dot={dot_id} engine={} mode={mode} model={}",
+            engine.id(),
+            outcome.model_used
+        ),
+    );
+    Ok((saved, false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    const FORBIDDEN_FLAGS: &[&str] = &[
+        "--yolo",
+        "--dangerously-skip-permissions",
+        "--dangerously-bypass-approvals-and-sandbox",
+        "--bypass-sandbox",
+    ];
+
+    #[test]
+    fn cli_command_args_never_pass_permission_skip_flags() {
+        let fake_bin = PathBuf::from("/usr/bin/demo-cli");
+        for engine in [
+            CliAgentKind::Omp,
+            CliAgentKind::Claude,
+            CliAgentKind::Codex,
+            CliAgentKind::Agy,
+        ] {
+            for mode in ["chat", "freeform", "plan", "build"] {
+                for level in [
+                    eva_worklevel::WorkLevel::Safe,
+                    eva_worklevel::WorkLevel::Balanced,
+                    eva_worklevel::WorkLevel::Turbo,
+                ] {
+                    let (argv, _stdin) =
+                        build_cli_command_args(engine, &fake_bin, mode, level, "hello");
+                    let joined = argv.join(" ");
+                    for bad in FORBIDDEN_FLAGS {
+                        assert!(
+                            !argv.iter().any(|a| a.eq_ignore_ascii_case(bad)),
+                            "forbidden flag {bad} found in {engine:?} ({mode}, {level:?}): {joined}"
+                        );
+                    }
+                    assert!(
+                        !joined.contains("--approval-mode yolo"),
+                        "forbidden yolo approval mode in {engine:?}: {joined}"
+                    );
+                }
+            }
+        }
+
+        // Verify read-only plan mode sets safe flags for Claude, Codex, and Agy.
+        let (claude_plan, _) = build_cli_command_args(
+            CliAgentKind::Claude,
+            &fake_bin,
+            "plan",
+            eva_worklevel::WorkLevel::Balanced,
+            "plan",
+        );
+        assert!(claude_plan.windows(2).any(|w| w == ["--permission-mode", "plan"]));
+
+        let (codex_plan, _) = build_cli_command_args(
+            CliAgentKind::Codex,
+            &fake_bin,
+            "plan",
+            eva_worklevel::WorkLevel::Balanced,
+            "plan",
+        );
+        assert!(codex_plan.windows(2).any(|w| w == ["--sandbox", "read-only"]));
+        assert_eq!(codex_plan.last().map(String::as_str), Some("-"));
+
+        let (agy_plan, _) = build_cli_command_args(
+            CliAgentKind::Agy,
+            &fake_bin,
+            "plan",
+            eva_worklevel::WorkLevel::Safe,
+            "plan",
+        );
+        assert!(agy_plan.windows(2).any(|w| w == ["--mode", "plan"]));
+        assert!(agy_plan.iter().any(|a| a == "--sandbox"));
+    }
+
+    #[test]
+    fn parses_omp_ndjson_streaming_tools_and_html_ask_questions() {
+        let ndjson = concat!(
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"hmm"}}"#, "\n",
+            r#"{"type":"tool_execution_start","toolCallId":"tc-1","toolName":"read","args":{"path":"README.md"},"intent":"Reading README"}"#, "\n",
+            r#"{"type":"tool_execution_end","toolCallId":"tc-1","toolName":"read","isError":false}"#, "\n",
+            r#"{"type":"tool_execution_start","toolCallId":"tc-2","toolName":"ask","args":{"title":"Workflow","html":"<form><fieldset><legend>Pick workflow</legend><label><input type=\"radio\" name=\"wf\" value=\"explain-loop\" checked> Plan first</label><label><input type=\"radio\" name=\"wf\" value=\"direct\"> Direct</label></fieldset></form>"}}"#, "\n",
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Hello "}}"#, "\n",
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"world!"}}"#, "\n",
+            r#"{"type":"message_end","message":{"role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"Hello world!"}]}}"#, "\n",
+            r#"{"type":"agent_end","messages":[{"role":"assistant","content":[{"type":"text","text":"Hello world!"}]}]}"#, "\n"
+        );
+
+        let parsed = CliStreamParser::parse_stream(CliAgentKind::Omp, ndjson);
+        assert_eq!(parsed.answer, "Hello world!");
+        assert_eq!(parsed.deltas, vec!["Hello ", "world!"]);
+        assert_eq!(parsed.model_used, "omp/claude-sonnet-4-6");
+        assert!(parsed.saw_terminal_event);
+        assert!(parsed.error.is_none());
+        assert!(parsed
+            .tools_used
+            .iter()
+            .any(|t| t.name == "read" && t.summary == "Reading README" && !t.failed));
+        assert!(parsed
+            .progress_events
+            .iter()
+            .any(|(stage, text)| stage == "tools" && text == "Reading README"));
+        assert!(parsed
+            .progress_events
+            .iter()
+            .any(|(stage, _)| stage == "thinking"));
+        assert_eq!(parsed.question_batches.len(), 1);
+        let q = &parsed.question_batches[0].questions[0];
+        assert_eq!(q.prompt, "Pick workflow");
+        assert_eq!(q.options.len(), 2);
+        assert!(q.options[0].recommended);
+    }
+
+    #[test]
+    fn parses_claude_stream_json_deltas_tools_and_ask_user_question() {
+        let ndjson = concat!(
+            r#"{"type":"system","subtype":"init","model":"claude-sonnet-4-6"}"#, "\n",
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"planning"}}}"#, "\n",
+            r#"{"type":"assistant","message":{"model":"claude-sonnet-4-6","content":[{"type":"tool_use","id":"tu-1","name":"Read","input":{"file_path":"src/main.rs"}},{"type":"tool_use","id":"tu-2","name":"AskUserQuestion","input":{"questions":[{"question":"Which target?","header":"Target","options":[{"label":"Local","description":"Run locally","recommended":true},{"label":"Remote"}],"multiSelect":false}]}}]}}"#, "\n",
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu-1","is_error":false}]}}"#, "\n",
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Ready to proceed."}}}"#, "\n",
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"Ready to proceed."}"#, "\n"
+        );
+
+        let parsed = CliStreamParser::parse_stream(CliAgentKind::Claude, ndjson);
+        assert_eq!(parsed.model_used, "claude/claude-sonnet-4-6");
+        assert_eq!(parsed.answer, "Ready to proceed.");
+        assert_eq!(parsed.deltas, vec!["Ready to proceed."]);
+        assert!(parsed.saw_terminal_event);
+        assert!(parsed.error.is_none());
+        assert!(parsed
+            .tools_used
+            .iter()
+            .any(|t| t.name == "Read" && t.summary.contains("src/main.rs")));
+        assert_eq!(parsed.question_batches.len(), 1);
+        assert_eq!(parsed.question_batches[0].questions[0].prompt, "Which target?");
+        assert!(parsed.question_batches[0].questions[0].options[0].recommended);
+    }
+
+    #[test]
+    fn parses_codex_exec_json_events() {
+        let ndjson = concat!(
+            r#"{"type":"thread.started","thread_id":"th-1"}"#, "\n",
+            r#"{"type":"turn.started"}"#, "\n",
+            r#"{"type":"item.started","item":{"id":"cmd-1","type":"command_execution","command":"cargo test"}}"#, "\n",
+            r#"{"type":"item.completed","item":{"id":"cmd-1","type":"command_execution","command":"cargo test","exit_code":0,"status":"completed"}}"#, "\n",
+            r#"{"type":"item.completed","item":{"id":"msg-1","type":"agent_message","text":"All tests passed cleanly."}}"#, "\n",
+            r#"{"type":"turn.completed","usage":{"input_tokens":120,"output_tokens":15}}"#, "\n"
+        );
+
+        let parsed = CliStreamParser::parse_stream(CliAgentKind::Codex, ndjson);
+        assert_eq!(parsed.answer, "All tests passed cleanly.");
+        assert_eq!(parsed.deltas, vec!["All tests passed cleanly."]);
+        assert!(parsed.saw_terminal_event);
+        assert!(parsed.error.is_none());
+        assert_eq!(parsed.tools_used.len(), 1);
+        assert_eq!(parsed.tools_used[0].name, "bash");
+        assert_eq!(parsed.tools_used[0].summary, "cargo test");
+        assert!(!parsed.tools_used[0].failed);
+    }
+
+    #[test]
+    fn parses_agy_stream_json_events() {
+        let ndjson = concat!(
+            r#"{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"path":"Cargo.toml"}}}}"#, "\n",
+            r#"{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"tool","tool_name":"read_file"}}"#, "\n",
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"Checked "}}"#, "\n",
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"Cargo.toml."}}"#, "\n",
+            r#"{"event":"result","result":{"status":"SUCCESS","response":"Checked Cargo.toml."}}"#, "\n"
+        );
+
+        let parsed = CliStreamParser::parse_stream(CliAgentKind::Agy, ndjson);
+        assert_eq!(parsed.answer, "Checked Cargo.toml.");
+        assert_eq!(parsed.deltas, vec!["Checked ", "Cargo.toml."]);
+        assert!(parsed.saw_terminal_event);
+        assert!(parsed.error.is_none());
+        assert_eq!(parsed.tools_used.len(), 1);
+        assert_eq!(parsed.tools_used[0].name, "read_file");
+    }
+
+    #[test]
+    fn freeform_prompt_and_tool_output_collection_work() {
+        let dot = DotProfile {
+            id: "eva".into(),
+            name: "Eva".into(),
+            role: "Orchestrator".into(),
+            capability: "orchestrator".into(),
+            model_tier: "tier0_local_gpu".into(),
+            instructions: String::new(),
+            schedule_cron: String::new(),
+            enabled: true,
+            updated_at: String::new(),
+        };
+        let prompt = build_cli_prompt(
+            &dot,
+            CliAgentKind::Omp,
+            "freeform",
+            Path::new("/tmp/ws"),
+            Some("http://127.0.0.1:4310/api/local/mcp"),
+            &[],
+            "Render a cube",
+        );
+        assert!(prompt.contains("Mode: freeform"));
+        assert!(prompt.contains("eva_send_file"));
+
+        let ndjson = concat!(
+            r#"{"type":"tool_execution_start","toolCallId":"t1","toolName":"blender_render"}"#, "\n",
+            r#"{"type":"tool_execution_end","toolCallId":"t1","toolName":"blender_render","isError":false,"result":"Saved /tmp/cube.png"}"#, "\n",
+            r#"{"type":"agent_end","messages":[{"role":"assistant","content":[{"type":"text","text":"Done."}]}]}"#, "\n"
+        );
+        let parsed = CliStreamParser::parse_stream(CliAgentKind::Omp, ndjson);
+        assert_eq!(parsed.tool_outputs, vec!["Saved /tmp/cube.png"]);
+    }
+}

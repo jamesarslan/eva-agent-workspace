@@ -13,6 +13,15 @@ use crate::{asset, CSP};
 
 const FIXTURE_JSON: &str = include_str!("../testdata/runs.json");
 
+/// Minimal valid 1x1 RGB PNG for preview `/api/files/artifact` image responses.
+const PREVIEW_PNG_1X1: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+    0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x50, 0x58, 0x30, 0x01,
+    0x00, 0x02, 0x34, 0x01, 0x51, 0x9a, 0x95, 0xc7, 0xf3, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+    0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
 struct FixtureData {
     wb_version: String,
     as_of: String,
@@ -2419,6 +2428,49 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         }
     }
 
+    // --- Safe artifact file download/image route (GET /api/files/artifact?path=...) ---
+    if path == "/api/files/artifact" && is_get {
+        let req_path = query_param(query, "path").unwrap_or_default();
+        let clean = req_path.trim();
+        let lower = clean.to_ascii_lowercase();
+        if clean.is_empty()
+            || clean.contains('\0')
+            || clean.split(['/', '\\']).any(|seg| seg == ".." || seg.starts_with('.'))
+            || lower.ends_with("auth.json")
+            || lower.ends_with(".env")
+            || lower.ends_with(".pem")
+            || lower.ends_with(".key")
+        {
+            return write_json(
+                &mut stream,
+                "400 Bad Request",
+                &json!({ "error": "Invalid or disallowed artifact path." }),
+                head_only,
+            );
+        }
+        if lower.ends_with(".png")
+            || lower.ends_with(".jpg")
+            || lower.ends_with(".jpeg")
+            || lower.ends_with(".webp")
+            || lower.ends_with(".gif")
+        {
+            return write_response(
+                &mut stream,
+                "200 OK",
+                "image/png",
+                PREVIEW_PNG_1X1,
+                head_only,
+            );
+        }
+        return write_response(
+            &mut stream,
+            "200 OK",
+            "application/octet-stream",
+            b"demo-artifact-content",
+            head_only,
+        );
+    }
+
     // --- Chat engine & FreeHand settings (GET/PUT /api/settings/harness) ---
     if path == "/api/settings/harness" && is_get {
         let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2430,11 +2482,14 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(eng) = input.get("chat_engine").and_then(Value::as_str) {
             let clean = eng.trim().to_ascii_lowercase();
-            if !matches!(clean.as_str(), "harness" | "freehand" | "classic") {
+            if !matches!(
+                clean.as_str(),
+                "harness" | "freehand" | "omp" | "claude" | "codex" | "agy" | "classic"
+            ) {
                 return write_json(
                     &mut stream,
                     "422 Unprocessable Entity",
-                    &json!({ "error": "Choose harness, freehand, or classic.", "code": "invalid_chat_engine" }),
+                    &json!({ "error": "Choose harness, freehand, omp, claude, codex, agy, or classic.", "code": "invalid_chat_engine" }),
                     false,
                 );
             }
@@ -2442,11 +2497,11 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         }
         if let Some(mode) = input.get("chat_mode").and_then(Value::as_str) {
             let clean = mode.trim().to_ascii_lowercase();
-            if !matches!(clean.as_str(), "chat" | "plan" | "build") {
+            if !matches!(clean.as_str(), "chat" | "freeform" | "plan" | "build") {
                 return write_json(
                     &mut stream,
                     "422 Unprocessable Entity",
-                    &json!({ "error": "Choose chat, plan, or build.", "code": "invalid_chat_mode" }),
+                    &json!({ "error": "Choose chat, freeform, plan, or build.", "code": "invalid_chat_mode" }),
                     false,
                 );
             }
@@ -2567,6 +2622,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                 "enabled": true,
                 "presets": [
                     { "id": "shell", "label": "Shell", "description": "Interactive login shell", "command_preview": "" },
+                    { "id": "freehand-login-vertex", "label": "FreeHand Login (Google Vertex AI)", "description": "Attach Google Cloud ADC to FreeHand for Vertex AI", "command_preview": "freehand login vertex --default" },
                     { "id": "freehand-login-chatgpt", "label": "FreeHand Login (ChatGPT)", "description": "Sign in to FreeHand with ChatGPT", "command_preview": "freehand login --no-browser" },
                     { "id": "freehand-login-anthropic", "label": "FreeHand Login (Anthropic)", "description": "Configure FreeHand with an Anthropic API key", "command_preview": "freehand login anthropic" },
                     { "id": "freehand-status", "label": "FreeHand Status", "description": "Check FreeHand sign-in and provider status", "command_preview": "freehand status" },
@@ -3912,6 +3968,14 @@ fn query_param(query: &str, name: &str) -> Option<String> {
 }
 
 fn canned_reply_markdown(user_text: &str) -> String {
+    let lower = user_text.to_ascii_lowercase();
+    if lower.contains("3d scene") || lower.contains("artifact") || lower.contains("render a ") {
+        return format!(
+            "Rendered your preview for **\"{user_text}\"**.\n\n\
+             ![Rendered scene preview](/api/files/artifact?path=%2Fhome%2Fuser%2Fdemo-repo%2Frender.png)\n\n\
+             You can also grab the source file: [scene.blend](/api/files/artifact?path=%2Fhome%2Fuser%2Fdemo-repo%2Fscene.blend).\n"
+        );
+    }
     format!(
         "Here is a quick summary for **\"{user_text}\"**.\n\n\
          ### Current status\n\n\
@@ -4902,15 +4966,152 @@ fn local_models_json(checked_at: &str) -> Value {
 }
 
 fn preview_harness_settings_json(st: &PreviewState) -> Value {
+    let vertex_configured = st.freehand_provider == "vertex";
+    let freehand_ready = st.freehand_provider == "openai-chat" || vertex_configured;
+    let agy_available = st.route_agy_installed;
+    let fh_detail = if vertex_configured {
+        "Google Vertex AI (gcloud ADC) · google/gemini-4-neon"
+    } else {
+        "FreeHand 0.1.3 with ACP streaming"
+    };
+    let fh_login_preset = if vertex_configured {
+        "freehand-login-vertex"
+    } else {
+        "freehand-login-chatgpt"
+    };
     json!({
         "chat_engine": st.chat_engine,
         "chat_mode": st.chat_mode,
+        "available_agents": [
+            {
+                "id": "harness",
+                "label": "Eva Native",
+                "kind": "native",
+                "available": true,
+                "ready": true,
+                "detail": "Built-in REST tool harness",
+                "supports_chat": true,
+                "supports_runs": false,
+                "supports_plan": true,
+                "login_preset": null,
+                "wb_profile": null
+            },
+            {
+                "id": "freehand",
+                "label": "FreeHand",
+                "kind": "cli",
+                "available": true,
+                "ready": freehand_ready,
+                "detail": fh_detail,
+                "supports_chat": true,
+                "supports_runs": true,
+                "supports_plan": true,
+                "login_preset": fh_login_preset,
+                "wb_profile": "freehand"
+            },
+            {
+                "id": "omp",
+                "label": "Oh-My-Pi (OMP)",
+                "kind": "cli",
+                "available": true,
+                "ready": true,
+                "detail": "Installed on this server",
+                "supports_chat": true,
+                "supports_runs": true,
+                "supports_plan": true,
+                "login_preset": null,
+                "wb_profile": "omp-claude"
+            },
+            {
+                "id": "claude",
+                "label": "Claude Code",
+                "kind": "cli",
+                "available": true,
+                "ready": true,
+                "detail": "Installed on this server",
+                "supports_chat": true,
+                "supports_runs": true,
+                "supports_plan": true,
+                "login_preset": null,
+                "wb_profile": "claude-cli"
+            },
+            {
+                "id": "codex",
+                "label": "Codex CLI",
+                "kind": "cli",
+                "available": true,
+                "ready": true,
+                "detail": "Installed on this server",
+                "supports_chat": true,
+                "supports_runs": true,
+                "supports_plan": true,
+                "login_preset": null,
+                "wb_profile": "codex-cli"
+            },
+            {
+                "id": "agy",
+                "label": "Antigravity",
+                "kind": "cli",
+                "available": agy_available,
+                "ready": agy_available,
+                "detail": if agy_available { "Installed on this server" } else { "Not installed on this server" },
+                "supports_chat": true,
+                "supports_runs": true,
+                "supports_plan": true,
+                "login_preset": null,
+                "wb_profile": "agy-cli"
+            },
+            {
+                "id": "pi",
+                "label": "Pi CLI",
+                "kind": "cli",
+                "available": false,
+                "ready": false,
+                "detail": "Not installed on this server",
+                "supports_chat": false,
+                "supports_runs": true,
+                "supports_plan": true,
+                "login_preset": null,
+                "wb_profile": "pi"
+            }
+        ],
+        "wb_options": {
+            "workflows": [
+                {
+                    "id": "explain-loop",
+                    "label": "Plan & review first",
+                    "description": "Plans read-only, waits for your approval or feedback, then builds.",
+                    "recommended": true
+                },
+                {
+                    "id": "sdlc",
+                    "label": "Full build & verify",
+                    "description": "Plan, build, test, and security-scan in an isolated worktree.",
+                    "recommended": false
+                },
+                {
+                    "id": "direct",
+                    "label": "Fast direct run",
+                    "description": "Single-pass execution in a worktree.",
+                    "recommended": false
+                }
+            ],
+            "profiles": [
+                { "id": "freehand", "label": "FreeHand", "available": true },
+                { "id": "omp-claude", "label": "Oh-My-Pi (OMP)", "available": true },
+                { "id": "claude-cli", "label": "Claude Code", "available": true },
+                { "id": "codex-cli", "label": "Codex CLI", "available": true },
+                { "id": "agy-cli", "label": "Antigravity", "available": agy_available },
+                { "id": "local-api", "label": "Local GPU server (qwen4-35b-a3b-pi)", "available": true }
+            ]
+        },
         "freehand": {
             "available": true,
             "has_acp": true,
             "version": "0.1.3",
-            "logged_in": false,
-            "status_line": "FreeHand 0.1.3 is ready on this computer.",
+            "logged_in": vertex_configured,
+            "vertex_configured": vertex_configured,
+            "status_line": if vertex_configured { "Google Vertex AI (gcloud ADC) is ready on this computer." } else { "FreeHand 0.1.3 is ready on this computer." },
             "install_hint": "uv tool install --python 3.12 git+https://github.com/microsoft/FreeHand",
             "provider": st.freehand_provider,
             "model": st.freehand_model,

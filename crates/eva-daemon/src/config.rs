@@ -17,6 +17,14 @@ pub enum ChatEngine {
     /// Microsoft FreeHand interactive ACP / NDJSON agent harness.
     #[serde(rename = "freehand")]
     Freehand,
+    /// Oh-My-Pi (OMP) CLI agent (`omp -p --no-session --mode json`).
+    Omp,
+    /// Claude Code CLI agent (`claude -p --output-format stream-json --verbose`).
+    Claude,
+    /// OpenAI Codex CLI agent (`codex exec --json -`).
+    Codex,
+    /// Google Antigravity CLI agent (`agy -p --output-format stream-json`).
+    Agy,
 }
 
 impl ChatEngine {
@@ -25,6 +33,10 @@ impl ChatEngine {
             ChatEngine::Classic => "classic",
             ChatEngine::Harness => "harness",
             ChatEngine::Freehand => "freehand",
+            ChatEngine::Omp => "omp",
+            ChatEngine::Claude => "claude",
+            ChatEngine::Codex => "codex",
+            ChatEngine::Agy => "agy",
         }
     }
 
@@ -33,15 +45,20 @@ impl ChatEngine {
             "classic" => Some(ChatEngine::Classic),
             "harness" => Some(ChatEngine::Harness),
             "freehand" => Some(ChatEngine::Freehand),
+            "omp" => Some(ChatEngine::Omp),
+            "claude" => Some(ChatEngine::Claude),
+            "codex" => Some(ChatEngine::Codex),
+            "agy" => Some(ChatEngine::Agy),
             _ => None,
         }
     }
 }
 
-/// Normalize a chat mode string (`"chat"`, `"plan"`, or `"build"`).
+/// Normalize a chat mode string (`"chat"`, `"freeform"`, `"plan"`, or `"build"`).
 pub fn normalize_chat_mode(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "chat" => Some("chat"),
+        "freeform" => Some("freeform"),
         "plan" => Some("plan"),
         "build" => Some("build"),
         _ => None,
@@ -63,7 +80,7 @@ pub struct FreehandConfig {
     /// Optional reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`).
     #[serde(default)]
     pub effort: Option<String>,
-    /// Provider (`openai-responses`, `openai-chat`, `anthropic`, `copilot`).
+    /// Provider (`default`, `vertex`, `openai-responses`, `openai-chat`, `anthropic`, `copilot`).
     #[serde(default)]
     pub provider: Option<String>,
     /// Optional OpenAI-compatible API base URL for `openai-chat` local models.

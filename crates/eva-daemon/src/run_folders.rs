@@ -180,6 +180,52 @@ pub fn ignored_entries(wb: &WorkbenchPluginConfig) -> Vec<String> {
         .collect()
 }
 
+/// Ensure a scratch workspace directory exists AND is a valid git repository with an initial
+/// commit (using repo-local `user.name`/`user.email` so global git config is never modified).
+/// This guarantees `wb run` can always create a worktree in the scratch folder without failing.
+pub fn ensure_git_scratch_dir(dir: &Path) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let real = real_folder(dir).unwrap_or_else(|| dir.to_path_buf());
+
+    let run_git = |args: &[&str]| -> Result<(), String> {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&real)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| format!("failed running git {}: {e}", args.join(" ")))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            Err(format!("git {} failed: {detail}", args.join(" ")))
+        }
+    };
+
+    if !real.join(".git").exists() {
+        run_git(&["init"])?;
+        run_git(&["config", "user.name", "Eva Workspace"])?;
+        run_git(&["config", "user.email", "eva@example.com"])?;
+        run_git(&["commit", "--allow-empty", "-m", "Initial workspace commit"])?;
+    } else {
+        let has_head = std::process::Command::new("git")
+            .args(["rev-parse", "--verify", "HEAD"])
+            .current_dir(&real)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !has_head {
+            let _ = run_git(&["config", "user.name", "Eva Workspace"]);
+            let _ = run_git(&["config", "user.email", "eva@example.com"]);
+            run_git(&["commit", "--allow-empty", "-m", "Initial workspace commit"])?;
+        }
+    }
+
+    Ok(real)
+}
+
 /// Checks the folder a run was asked to start in and returns the real path to start it in.
 /// `scratch` means the scratch folder, which is created when it is missing.
 pub fn check(wb: &WorkbenchPluginConfig, repo: &str) -> Result<PathBuf, Refusal> {
@@ -198,6 +244,7 @@ fn check_in(wb: &WorkbenchPluginConfig, repo: &str, base: &Path, home: &Path) ->
     let target = if asked.eq_ignore_ascii_case(SCRATCH_WORD) {
         let dir = absolute(&wb.effective_scratch_repo().to_string_lossy(), base);
         std::fs::create_dir_all(&dir).map_err(|e| Refusal::Scratch(dir.display().to_string(), e.to_string()))?;
+        let _ = ensure_git_scratch_dir(&dir);
         dir
     } else {
         absolute(asked, base)

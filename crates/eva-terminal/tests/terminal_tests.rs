@@ -787,6 +787,13 @@ fn quick_command_presets_validate_and_spawn_exact_safe_argv() {
         ("freehand".into(), vec!["login".into(), "copilot".into()])
     );
     assert_eq!(
+        QuickCommand::FreehandLoginVertex.resolve_command_with_probe("/bin/bash", &probe),
+        (
+            "freehand".into(),
+            vec!["login".into(), "vertex".into(), "--default".into()]
+        )
+    );
+    assert_eq!(
         QuickCommand::FreehandStatus.resolve_command_with_probe("/bin/bash", &probe),
         ("freehand".into(), vec!["status".into()])
     );

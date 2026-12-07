@@ -326,6 +326,31 @@ pub fn run_dot_turn_with_options(
                 questions: opts.questions,
             },
         ),
+        crate::config::ChatEngine::Omp
+        | crate::config::ChatEngine::Claude
+        | crate::config::ChatEngine::Codex
+        | crate::config::ChatEngine::Agy => {
+            let cli_kind = crate::agent_cli_chat::CliAgentKind::from_chat_engine(engine)
+                .ok_or_else(|| format!("Unsupported CLI chat engine `{}`.", engine.as_str()))?;
+            crate::agent_cli_chat::run_agent_cli_turn(
+                cfg,
+                db,
+                &dot,
+                dot_id,
+                thread_id,
+                actor,
+                user_text,
+                cli_kind,
+                progress,
+                on_delta,
+                cancel,
+                crate::agent_cli_chat::AgentCliTurnContext {
+                    chat_mode: opts.chat_mode,
+                    local_mcp_url: opts.local_mcp_url,
+                    questions: opts.questions,
+                },
+            )
+        }
         crate::config::ChatEngine::Classic => {
             // The classic engine has no file tools, so a chat in a project answers as before; but when
             // the project's folder is gone it says so instead of answering as if nothing were wrong.

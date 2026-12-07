@@ -10412,6 +10412,24 @@ fn preview_serves_harness_questions_plugin_crud_and_terminal_routes() {
     assert_eq!(hs["chat_engine"], "harness");
     assert_eq!(hs["freehand"]["has_acp"], true);
     assert!(!hs["local_lanes"].as_array().unwrap().is_empty());
+    let avail = hs["available_agents"]
+        .as_array()
+        .expect("available_agents array");
+    for expected_id in ["harness", "freehand", "omp", "claude", "codex", "agy", "pi"] {
+        assert!(
+            avail.iter().any(|a| a["id"] == expected_id),
+            "available_agents missing `{expected_id}`: {avail:?}"
+        );
+    }
+    let pi_agent = avail.iter().find(|a| a["id"] == "pi").expect("pi entry");
+    assert_eq!(pi_agent["supports_chat"], false);
+    let wb_opts = hs["wb_options"].as_object().expect("wb_options object");
+    let wf_list = wb_opts["workflows"].as_array().expect("wb_options.workflows");
+    assert!(wf_list.iter().any(|w| w["id"] == "explain-loop" && w["recommended"] == true));
+    assert!(wf_list.iter().any(|w| w["id"] == "sdlc"));
+    assert!(wf_list.iter().any(|w| w["id"] == "direct"));
+    let prof_list = wb_opts["profiles"].as_array().expect("wb_options.profiles");
+    assert!(prof_list.iter().any(|p| p["id"] == "freehand" && p["available"] == true));
 
     let (status, _, body) = http_put(
         addr,
@@ -10424,6 +10442,17 @@ fn preview_serves_harness_questions_plugin_crud_and_terminal_routes() {
     assert_eq!(updated["chat_mode"], "plan");
     assert_eq!(updated["freehand"]["provider"], "openai-chat");
     assert_eq!(updated["freehand"]["effort"], "high");
+
+    for cli_engine in ["omp", "claude", "codex", "agy"] {
+        let (status, _, body) = http_put(
+            addr,
+            "/api/settings/harness",
+            &format!(r#"{{"chat_engine":"{cli_engine}"}}"#),
+        );
+        assert_eq!(status, "HTTP/1.1 200 OK", "engine {cli_engine} must be accepted");
+        let switched: Value = serde_json::from_str(&body).expect("switched harness JSON");
+        assert_eq!(switched["chat_engine"], cli_engine);
+    }
 
     let (status, _, _) = http_put(addr, "/api/settings/harness", r#"{"chat_engine":"bogus"}"#);
     assert_eq!(status, "HTTP/1.1 422 Unprocessable Entity");
@@ -10675,5 +10704,976 @@ console.log("JS_UNIT_OK");
     assert!(
         String::from_utf8_lossy(&out.stdout).contains("JS_UNIT_OK"),
         "expected JS_UNIT_OK output"
+    );
+}
+
+#[test]
+fn chat_composer_control_strip_agents_and_quick_run_contract() {
+    let chat_js = std::str::from_utf8(eva_web::asset("ui/view-chat.js").unwrap().bytes)
+        .expect("utf-8 view-chat.js");
+    let app_js = std::str::from_utf8(eva_web::asset("ui/app.js").unwrap().bytes)
+        .expect("utf-8 app.js");
+    let settings_js = std::str::from_utf8(eva_web::asset("ui/view-settings.js").unwrap().bytes)
+        .expect("utf-8 view-settings.js");
+    let chat_css = std::str::from_utf8(eva_web::asset("css/chat.css").unwrap().bytes)
+        .expect("utf-8 chat.css");
+
+    // 1. #chat-controls-bar is mounted inside .chat-composer-wrap right above the composer form
+    let wrap_pos = chat_js
+        .find(r#"{ class: "chat-composer-wrap" }"#)
+        .expect("view-chat.js must render .chat-composer-wrap");
+    let wrap_tail = &chat_js[wrap_pos..wrap_pos + 320];
+    assert!(
+        wrap_tail.contains("controlsBar") && wrap_tail.contains("form"),
+        "controlsBar must be mounted inside .chat-composer-wrap right above form:\n{wrap_tail}"
+    );
+    for id in [
+        "chat-controls-bar",
+        "chat-mode-pills",
+        "chat-engine-pills",
+        "chat-quick-run-btn",
+        "chat-quick-run-panel",
+        "chat-quick-run-task",
+        "chat-quick-run-profile",
+        "chat-quick-run-folder",
+        "chat-quick-run-submit",
+        "chat-quick-run-notice",
+    ] {
+        assert!(chat_js.contains(id), "view-chat.js missing #{id}");
+    }
+
+    // 2. app.js eagerly loads harness settings on Chat route entry and handles all chat engines
+    let chat_route_pos = app_js
+        .find(r#"} else if (state.route.name === "chat") {"#)
+        .expect("chat route branch in app.js");
+    let chat_route_slice = &app_js[chat_route_pos..chat_route_pos + 260];
+    assert!(
+        chat_route_slice.contains("loadHarnessSettings({ silent: true })"),
+        "Chat route must eagerly call loadHarnessSettings({{ silent: true }}):\n{chat_route_slice}"
+    );
+    for eng in ["harness", "freehand", "omp", "claude", "codex", "agy", "classic"] {
+        assert!(app_js.contains(&format!("\"{eng}\"")), "app.js missing chat engine {eng}");
+    }
+
+    // 3. Settings displays all connected daemon agents from available_agents
+    assert!(settings_js.contains("id: \"settings-connected-agents\""));
+    assert!(settings_js.contains("harnessChatEngineChoices"));
+
+    // 4. Responsive wrapping CSS prevents overflow at 390px phone width
+    assert!(chat_css.contains(".chat-controls-bar") && chat_css.contains("max-width: 100%"));
+    assert!(chat_css.contains(".chat-quick-run-card") && chat_css.contains("minmax(min(100%, 210px), 1fr)"));
+
+    // 5. Node.js ESM unit tests for dynamic agent filtering, fallback, quick run choices, and settings choices
+    let has_node = Command::new("node")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !has_node {
+        return;
+    }
+
+    let web_ui_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("web/ui");
+    let script = format!(
+        r##"
+import assert from "node:assert/strict";
+import {{ pathToFileURL }} from "node:url";
+
+const base = {base:?};
+const load = (name) => import(pathToFileURL(base + "/" + name).href);
+
+const chat = await load("view-chat.js");
+const settings = await load("view-settings.js");
+
+// Fallback while loading always offers Eva Native + FreeHand
+const fallbackAgents = chat.chatCapableAgents(null, "");
+assert.deepEqual(fallbackAgents.map((a) => a.id), ["harness", "freehand"]);
+
+// Dynamic population from available_agents includes all chat-capable available agents and excludes pi/unavailable
+const sampleHarness = {{
+  chat_engine: "harness",
+  chat_mode: "chat",
+  available_agents: [
+    {{ id: "harness", label: "Eva Native", kind: "native", available: true, ready: true, detail: "Built-in", supports_chat: true, supports_runs: false, supports_plan: true, login_preset: null, wb_profile: null }},
+    {{ id: "freehand", label: "FreeHand", kind: "cli", available: true, ready: false, detail: "CLI", supports_chat: true, supports_runs: true, supports_plan: true, login_preset: "freehand-login-chatgpt", wb_profile: "freehand" }},
+    {{ id: "omp", label: "Oh-My-Pi (OMP)", kind: "cli", available: true, ready: true, detail: "CLI", supports_chat: true, supports_runs: true, supports_plan: true, login_preset: null, wb_profile: "omp-claude" }},
+    {{ id: "claude", label: "Claude Code", kind: "cli", available: true, ready: true, detail: "CLI", supports_chat: true, supports_runs: true, supports_plan: true, login_preset: null, wb_profile: "claude-cli" }},
+    {{ id: "codex", label: "Codex CLI", kind: "cli", available: false, ready: false, detail: "Missing", supports_chat: true, supports_runs: true, supports_plan: true, login_preset: null, wb_profile: "codex-cli" }},
+    {{ id: "agy", label: "Antigravity", kind: "cli", available: true, ready: true, detail: "CLI", supports_chat: true, supports_runs: true, supports_plan: true, login_preset: null, wb_profile: "agy-cli" }},
+    {{ id: "pi", label: "Pi CLI", kind: "cli", available: true, ready: true, detail: "Runs only", supports_chat: false, supports_runs: true, supports_plan: true, login_preset: null, wb_profile: "pi" }}
+  ],
+  wb_options: {{
+    workflows: [
+      {{ id: "explain-loop", label: "Plan & review first", description: "Plans first", recommended: true }},
+      {{ id: "sdlc", label: "Full build & verify", description: "Full build", recommended: false }},
+      {{ id: "direct", label: "Fast direct run", description: "Direct", recommended: false }}
+    ],
+    profiles: [
+      {{ id: "freehand", label: "FreeHand", available: true }},
+      {{ id: "omp-claude", label: "Oh-My-Pi (OMP)", available: true }},
+      {{ id: "codex-cli", label: "Codex CLI", available: false }}
+    ]
+  }}
+}};
+
+const dynAgents = chat.chatCapableAgents(sampleHarness, "omp");
+assert.deepEqual(dynAgents.map((a) => a.id), ["harness", "freehand", "omp", "claude", "agy"]);
+assert.equal(dynAgents.find((a) => a.id === "freehand").login_preset, "freehand-login-chatgpt");
+assert.equal(dynAgents.find((a) => a.id === "omp").ready, true);
+
+// Quick run workflow, profile, and active-project folder choices
+const workflows = chat.quickRunWorkflowChoices(sampleHarness);
+assert.deepEqual(workflows.map((w) => w.id), ["explain-loop", "sdlc", "direct"]);
+assert.equal(workflows[0].recommended, true);
+
+const sampleRoute = {{
+  policy: "default",
+  run_profile: "omp-claude",
+  profiles: [
+    {{ id: "omp-claude", label: "Oh-My-Pi (OMP)", installed: true, allowed: true }},
+    {{ id: "agy-cli", label: "Antigravity", installed: true, allowed: true }}
+  ],
+  run_folders: [
+    {{ kind: "default", path: "/home/user/demo-repo", name: "demo-repo", exists: true }},
+    {{ kind: "project", path: "/home/user/web-app", name: "web-app", exists: true }}
+  ]
+}};
+const profChoices = chat.quickRunProfileChoices(sampleHarness, sampleRoute);
+assert.equal(profChoices.onlyAgy, false);
+assert.equal(profChoices.profiles[0].id, "auto");
+assert.ok(profChoices.profiles.some((p) => p.id === "freehand"));
+assert.ok(profChoices.profiles.some((p) => p.id === "omp-claude"));
+assert.ok(!profChoices.profiles.some((p) => p.id === "codex-cli"));
+
+const agyLocked = chat.quickRunProfileChoices(sampleHarness, {{ ...sampleRoute, policy: "agy-only" }});
+assert.equal(agyLocked.onlyAgy, true);
+assert.deepEqual(agyLocked.profiles.map((p) => p.id), ["auto", "agy-cli"]);
+
+const folderChoices = chat.quickRunFolderChoices(
+  sampleRoute,
+  [{{ id: "p_web", name: "web-app", folder: "/home/user/web-app" }}],
+  "p_web"
+);
+assert.equal(folderChoices.defaultValue, "/home/user/web-app");
+
+// Settings harness engine choices include all chat-capable available_agents + classic
+const settingsChoices = settings.harnessChatEngineChoices(sampleHarness);
+assert.deepEqual(settingsChoices.map((c) => c.id), ["harness", "freehand", "omp", "claude", "codex", "agy", "classic"]);
+assert.equal(settingsChoices.find((c) => c.id === "codex").available, false);
+
+// Execute renderChat & renderSettings against a lightweight DOM shim to verify real DOM tree & events
+class MiniNode {{
+  constructor(tag) {{
+    this.tagName = tag;
+    this.children = [];
+    this.attrs = new Map();
+    this.listeners = new Map();
+    this.dataset = {{}};
+    this.style = {{}};
+    this.className = "";
+    this.textContent = "";
+    this.id = "";
+    this.value = "";
+    this.checked = false;
+    this.disabled = false;
+    this.hidden = false;
+    this.scrollHeight = 40;
+  }}
+  append(...nodes) {{
+    for (const n of nodes) {{
+      if (!n) continue;
+      if (n.tagName === "#fragment") {{
+        for (const c of n.children) this.children.push(c);
+      }} else {{
+        this.children.push(n);
+      }}
+    }}
+  }}
+  replaceChildren(...nodes) {{
+    this.children = [];
+    this.append(...nodes);
+  }}
+  setAttribute(k, v) {{
+    const s = String(v);
+    this.attrs.set(k, s);
+    if (k === "id") this.id = s;
+    if (k === "class") this.className = s;
+  }}
+  getAttribute(k) {{
+    if (k === "id" && this.id) return this.id;
+    if (k === "class" && this.className) return this.className;
+    return this.attrs.has(k) ? this.attrs.get(k) : null;
+  }}
+  addEventListener(ev, fn) {{
+    if (!this.listeners.has(ev)) this.listeners.set(ev, []);
+    this.listeners.get(ev).push(fn);
+  }}
+  click() {{
+    for (const fn of this.listeners.get("click") || []) fn({{ target: this, currentTarget: this, preventDefault() {{}} }});
+  }}
+  get childElementCount() {{ return this.children.filter((c) => c instanceof MiniNode && c.tagName !== "#text").length; }}
+  findAll(pred, out = []) {{
+    if (pred(this)) out.push(this);
+    for (const c of this.children) {{
+      if (c instanceof MiniNode) c.findAll(pred, out);
+    }}
+    return out;
+  }}
+  find(pred) {{ return this.findAll(pred)[0] || null; }}
+  cloneNode() {{
+    const copy = new MiniNode(this.tagName);
+    copy.className = this.className;
+    for (const c of this.children) copy.children.push(c instanceof MiniNode ? c.cloneNode(true) : c);
+    return copy;
+  }}
+  querySelector(sel) {{
+    const want = String(sel || "").trim().toUpperCase();
+    return this.find((n) => n.tagName === want);
+  }}
+}}
+const iconSvg = new MiniNode("SVG");
+iconSvg.className = "icon";
+iconSvg.append(new MiniNode("USE"));
+const iconTpl = {{ content: {{ firstElementChild: iconSvg }} }};
+globalThis.Node = MiniNode;
+globalThis.document = {{
+  activeElement: null,
+  createElement: (tag) => new MiniNode(String(tag).toUpperCase()),
+  createDocumentFragment: () => new MiniNode("#fragment"),
+  createTextNode: (t) => {{ const n = new MiniNode("#text"); n.textContent = String(t); return n; }},
+  getElementById: (id) => (id === "icon-tpl" ? iconTpl : null),
+}};
+
+const root = new MiniNode("DIV");
+let switchedTo = "";
+let submittedQuickRun = false;
+
+// First paint (harnessSettings === null): bar still mounts inside .chat-composer-wrap with fallback agents
+chat.renderChat(root, {{
+  loading: false,
+  dots: [{{ id: "eva", name: "Eva", role: "Assistant", enabled: true }}],
+  activeDotId: "eva",
+  threads: [],
+  messages: [],
+  approvals: [],
+  chatMode: "chat",
+  chatEngine: "",
+  harnessSettings: null,
+  onSelectDot: () => {{}},
+  onSelectThread: () => {{}},
+  onNewThread: () => {{}},
+  onDraftChange: () => {{}},
+  onSend: () => {{}},
+  onStop: () => {{}},
+  onRetry: () => {{}},
+}});
+const firstWrap = root.find((n) => n.className.split(" ").includes("chat-composer-wrap"));
+assert.ok(firstWrap, "first paint must render .chat-composer-wrap");
+const firstBar = firstWrap.find((n) => n.id === "chat-controls-bar");
+assert.ok(firstBar, "#chat-controls-bar must be mounted inside .chat-composer-wrap on first paint");
+const firstEngineIds = firstBar.findAll((n) => n.getAttribute("data-chat-engine")).map((n) => n.getAttribute("data-chat-engine"));
+assert.deepEqual(firstEngineIds, ["harness", "freehand"]);
+
+// Loaded state with connected agents + open Quick Run panel
+chat.renderChat(root, {{
+  loading: false,
+  dots: [{{ id: "eva", name: "Eva", role: "Assistant", enabled: true }}],
+  activeDotId: "eva",
+  threads: [{{ id: "th-1", title: "Work", project_id: "p_web" }}],
+  activeThreadId: "th-1",
+  projects: [{{ id: "p_web", name: "web-app", folder: "/home/user/web-app" }}],
+  messages: [],
+  approvals: [],
+  runRoute: sampleRoute,
+  chatMode: "plan",
+  chatEngine: "freehand",
+  harnessSettings: sampleHarness,
+  onChangeChatEngine: (eng) => {{ switchedTo = eng; }},
+  quickRun: {{ open: true, task: "Audit retry tests", profile: "auto", workflow: "explain-loop", folder: "" }},
+  onToggleQuickRun: () => {{}},
+  onChangeQuickRun: () => {{}},
+  onSubmitQuickRun: () => {{ submittedQuickRun = true; }},
+  onCloseQuickRun: () => {{}},
+  onSelectDot: () => {{}},
+  onSelectThread: () => {{}},
+  onNewThread: () => {{}},
+  onDraftChange: () => {{}},
+  onSend: () => {{}},
+  onStop: () => {{}},
+  onRetry: () => {{}},
+}});
+const wrap = root.find((n) => n.className.split(" ").includes("chat-composer-wrap"));
+const barIdx = wrap.children.findIndex((c) => c.id === "chat-controls-bar");
+const formIdx = wrap.children.findIndex((c) => c.className.split(" ").includes("chat-composer"));
+assert.ok(barIdx >= 0 && formIdx > barIdx, "#chat-controls-bar must sit directly above .chat-composer inside .chat-composer-wrap");
+const engineBtns = wrap.findAll((n) => n.getAttribute("data-chat-engine"));
+assert.deepEqual(engineBtns.map((b) => b.getAttribute("data-chat-engine")), ["harness", "freehand", "omp", "claude", "agy"]);
+const ompBtn = engineBtns.find((b) => b.getAttribute("data-chat-engine") === "omp");
+assert.ok(ompBtn.find((n) => n.className.includes("is-ready")), "ready agent pill must have green dot");
+ompBtn.click();
+assert.equal(switchedTo, "omp");
+const signinLink = wrap.find((n) => n.id === "chat-agent-signin-link");
+assert.ok(signinLink && String(signinLink.getAttribute("href") || "").includes("#/terminal?preset=freehand-login-chatgpt"), "freehand needs sign-in link");
+const qrPanel = wrap.find((n) => n.id === "chat-quick-run-panel");
+assert.ok(qrPanel, "quick run panel must render inside composer wrap when open");
+assert.equal(qrPanel.find((n) => n.id === "chat-quick-run-task").value, "Audit retry tests");
+const qrForm = qrPanel.find((n) => n.id === "chat-quick-run-form");
+for (const fn of qrForm.listeners.get("submit") || []) fn({{ preventDefault() {{}} }});
+assert.equal(submittedQuickRun, true);
+
+// Launched quick run notice shows link to live run card
+chat.renderChat(root, {{
+  loading: false,
+  dots: [{{ id: "eva", name: "Eva", role: "Assistant", enabled: true }}],
+  activeDotId: "eva",
+  threads: [],
+  messages: [],
+  approvals: [],
+  harnessSettings: sampleHarness,
+  quickRun: {{ open: false, launched: {{ runId: "run-20261203-170100-new1", folderName: "web-app", message: "Started a run in web-app." }} }},
+  onToggleQuickRun: () => {{}},
+  onSelectDot: () => {{}},
+  onSelectThread: () => {{}},
+  onNewThread: () => {{}},
+  onDraftChange: () => {{}},
+  onSend: () => {{}},
+  onStop: () => {{}},
+  onRetry: () => {{}},
+}});
+const launchedLink = root.find((n) => n.id === "chat-quick-run-link");
+assert.ok(launchedLink && launchedLink.getAttribute("href") === "#/runs/run-20261203-170100-new1", "launched notice must link to live run");
+
+// Settings renders all available_agents including run-only Pi CLI
+const settingsRoot = new MiniNode("DIV");
+settings.renderSettings(settingsRoot, {{
+  harnessSettings: {{ data: sampleHarness }},
+}});
+const connectedBlock = settingsRoot.find((n) => n.id === "settings-connected-agents");
+assert.ok(connectedBlock, "#settings-connected-agents must render in Settings");
+const listedAgents = connectedBlock.findAll((n) => n.getAttribute("data-available-agent")).map((n) => n.getAttribute("data-available-agent"));
+assert.deepEqual(listedAgents, ["harness", "freehand", "omp", "claude", "codex", "agy", "pi"]);
+console.log("CHAT_FLOW_UNIT_OK");
+"##,
+        base = web_ui_dir.to_string_lossy()
+    );
+
+    let out = Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(&script)
+        .output()
+        .expect("run node chat flow unit checks");
+    assert!(
+        out.status.success(),
+        "node chat flow unit checks failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("CHAT_FLOW_UNIT_OK"),
+        "expected CHAT_FLOW_UNIT_OK output"
+    );
+}
+
+#[test]
+fn chat_composer_strip_and_quick_run_in_headless_browser() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("Skipping chat_composer_strip_and_quick_run_in_headless_browser: no headless browser installed");
+        return;
+    };
+
+    let driver = r##"
+    const byId = (id) => document.getElementById(id);
+    const noOverflow = (step) => {
+      if (document.documentElement.scrollWidth > window.innerWidth + 1) {
+        issues.push(step + ": horizontal overflow " + document.documentElement.scrollWidth + " > " + window.innerWidth);
+      }
+    };
+
+    // 1. Wait for eager GET /api/settings/harness to populate connected agents inside .chat-composer-wrap
+    await waitForState(
+      () => Boolean(document.querySelector('.chat-composer-wrap #chat-controls-bar #chat-engine-pills button[data-chat-engine="omp"]')),
+      "connected daemon agents mounted in composer bar"
+    );
+
+    const wrap = document.querySelector(".chat-composer-wrap");
+    const bar = byId("chat-controls-bar");
+    const form = document.querySelector(".chat-composer");
+    if (!wrap || !bar || !wrap.contains(bar)) {
+      issues.push("#chat-controls-bar must render inside .chat-composer-wrap");
+    }
+    if (bar && form && !(bar.compareDocumentPosition(form) & Node.DOCUMENT_POSITION_FOLLOWING)) {
+      issues.push("#chat-controls-bar must appear directly above .chat-composer");
+    }
+
+    const renderedEngines = Array.from(document.querySelectorAll("#chat-engine-pills button[data-chat-engine]"))
+      .map((b) => b.getAttribute("data-chat-engine"));
+    for (const id of ["harness", "freehand", "omp", "claude", "codex", "agy"]) {
+      if (!renderedEngines.includes(id)) issues.push("missing connected agent pill: " + id + " (got " + renderedEngines.join(",") + ")");
+    }
+    if (renderedEngines.includes("pi")) {
+      issues.push("run-only pi agent must not show in chat agent selector");
+    }
+    if (!document.querySelector('button[data-chat-engine="omp"] .chat-agent-dot.is-ready')) {
+      issues.push("ready agent must render green ready dot");
+    }
+    noOverflow("chat initial");
+
+    // 2. One-click switch to OMP and FreeHand (showing sign-in terminal link)
+    document.querySelector('#chat-engine-pills button[data-chat-engine="omp"]')?.click();
+    await waitForState(
+      () => document.querySelector('#chat-engine-pills button[data-chat-engine="omp"]')?.getAttribute("aria-pressed") === "true",
+      "omp selected"
+    );
+    document.querySelector('#chat-engine-pills button[data-chat-engine="freehand"]')?.click();
+    await waitForState(
+      () => Boolean(byId("chat-agent-signin-link")),
+      "freehand sign-in terminal link shown"
+    );
+    const signinHref = byId("chat-agent-signin-link")?.getAttribute("href") || "";
+    if (!signinHref.includes("#/terminal?preset=freehand-login-chatgpt")) {
+      issues.push("unexpected sign-in link href: " + signinHref);
+    }
+    noOverflow("chat after agent switch");
+
+    // 3. Quick Run composer pre-fills current draft and launches via POST /api/wb/launch
+    const chatInput = byId("chat-input");
+    chatInput.value = "Audit retry backoff tests";
+    chatInput.dispatchEvent(new Event("input", { bubbles: true }));
+
+    byId("chat-quick-run-btn")?.click();
+    await waitForState(() => Boolean(byId("chat-quick-run-panel") && byId("chat-quick-run-folder")?.options.length > 0), "quick run panel loaded");
+    if (byId("chat-quick-run-task")?.value !== "Audit retry backoff tests") {
+      issues.push("quick run task not pre-filled from composer draft: " + byId("chat-quick-run-task")?.value);
+    }
+    if (byId("chat-quick-run-profile")?.value !== "auto") {
+      issues.push("quick run profile should default to auto, got " + byId("chat-quick-run-profile")?.value);
+    }
+    if (!byId("chat-quick-run-wf-explain-loop")?.checked) {
+      issues.push("explain-loop should be default recommended workflow");
+    }
+    noOverflow("quick run open");
+
+    byId("chat-quick-run-submit")?.click();
+    await waitForState(() => Boolean(byId("chat-quick-run-notice") && !byId("chat-quick-run-panel")), "quick run launched");
+    const runHref = byId("chat-quick-run-link")?.getAttribute("href") || "";
+    if (!runHref.startsWith("#/runs")) {
+      issues.push("launched notice missing runs link: " + runHref);
+    }
+    noOverflow("quick run launched");
+
+    // 4. Settings displays all connected daemon agents including Pi CLI
+    window.location.hash = "#/settings";
+    await waitForState(() => Boolean(byId("settings-connected-agents")), "settings connected agents rendered");
+    const settingsAgents = Array.from(document.querySelectorAll('#settings-connected-agents [data-available-agent]'))
+      .map((el) => el.getAttribute("data-available-agent"));
+    for (const id of ["harness", "freehand", "omp", "claude", "codex", "agy", "pi"]) {
+      if (!settingsAgents.includes(id)) issues.push("settings missing available agent: " + id);
+    }
+    noOverflow("settings harness panel");
+"##;
+
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::Default,
+        "#/",
+        "/chat-composer-flow.js",
+        driver,
+        "chat-composer-flow-result",
+        &[("1280,800", false), ("390,844", true)],
+        20000,
+    );
+}
+
+#[test]
+fn preview_serves_artifact_freeform_vertex_and_terminal_preset() {
+    let server = PreviewServer::bind("127.0.0.1:0").expect("bind loopback preview");
+    let handle = server.spawn();
+    let addr = handle.addr();
+
+    // 1. Safe PNG artifact endpoint returns valid 1x1 PNG with nosniff + no-store
+    let mut stream = TcpStream::connect(addr).expect("connect to preview");
+    stream
+        .write_all(
+            b"GET /api/files/artifact?path=%2Fhome%2Fuser%2Fdemo-repo%2Frender.png HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .expect("write artifact request");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("read artifact response");
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP separator");
+    let head = std::str::from_utf8(&raw[..sep]).expect("utf-8 headers");
+    let body = &raw[sep + 4..];
+    assert!(head.starts_with("HTTP/1.1 200 OK"), "unexpected status:\n{head}");
+    assert!(head.contains("Content-Type: image/png"), "missing image/png:\n{head}");
+    assert!(head.contains("X-Content-Type-Options: nosniff"), "missing nosniff:\n{head}");
+    assert!(head.contains("Cache-Control: no-store"), "missing no-store:\n{head}");
+    assert!(body.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]), "expected PNG signature");
+
+    // 2. Disallowed traversal & secret artifact paths rejected with 400
+    for bad in [
+        "/api/files/artifact?path=",
+        "/api/files/artifact?path=..%2Fsecret.png",
+        "/api/files/artifact?path=%2Fhome%2Fuser%2F.freehand%2Fauth.json",
+    ] {
+        let (status, _, _) = http_get(addr, bad);
+        assert_eq!(status, "HTTP/1.1 400 Bad Request", "expected 400 for {bad}");
+    }
+
+    // 3. Freeform chat_mode + vertex FreeHand provider accepted and reflected
+    let (status, _, body) = http_put(
+        addr,
+        "/api/settings/harness",
+        r#"{"chat_mode":"freeform","freehand":{"provider":"vertex"}}"#,
+    );
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let updated: Value = serde_json::from_str(&body).expect("valid harness JSON");
+    assert_eq!(updated["chat_mode"], "freeform");
+    assert_eq!(updated["freehand"]["provider"], "vertex");
+    assert_eq!(updated["freehand"]["vertex_configured"], true);
+    assert_eq!(updated["freehand"]["logged_in"], true);
+    let fh_agent = updated["available_agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "freehand")
+        .expect("freehand agent");
+    assert_eq!(fh_agent["ready"], true);
+
+    // 4. Terminal presets include freehand-login-vertex
+    let (status, _, body) = http_get(addr, "/api/local/terminal/presets");
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let presets: Value = serde_json::from_str(&body).expect("presets JSON");
+    assert!(
+        presets["presets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "freehand-login-vertex" && p["command_preview"] == "freehand login vertex --default"),
+        "missing freehand-login-vertex preset: {presets}"
+    );
+
+    // 5. Canned chat reply for 3D scene includes safe relative artifact markdown image & file link
+    let (status, _, sse_body) = http_post(
+        addr,
+        "/api/dots/eva/chat/stream",
+        r#"{"message":"Render a 3D scene","thread_id":"th-main","chat_mode":"freeform"}"#,
+    );
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    assert!(
+        sse_body.contains("/api/files/artifact?path=%2Fhome%2Fuser%2Fdemo-repo%2Frender.png"),
+        "expected inline artifact image in SSE stream"
+    );
+
+    handle.stop();
+}
+
+#[test]
+fn phase4_inline_artifacts_lightbox_freeform_vertex_and_onboarding() {
+    let has_node = Command::new("node")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !has_node {
+        return;
+    }
+
+    let handle = spawn_preview_ready(PreviewScenario::Default);
+    let base_url = format!("http://{}", handle.addr());
+    let web_ui_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("web/ui");
+
+    let script = format!(
+        r##"
+import assert from "node:assert/strict";
+import {{ pathToFileURL }} from "node:url";
+
+const base = {base:?};
+const serverBase = {server_base:?};
+const load = (name) => import(pathToFileURL(base + "/" + name).href);
+
+// Lightweight DOM + FileReader + relative fetch shim targeting live PreviewServer
+class MiniNode {{
+  constructor(tag) {{
+    this.tagName = tag;
+    this.children = [];
+    this.parentNode = null;
+    this.attrs = new Map();
+    this.listeners = new Map();
+    this.dataset = {{}};
+    this.style = {{}};
+    this.className = "";
+    this.textContent = "";
+    this.id = "";
+    this.value = "";
+    this.src = "";
+    this.open = false;
+    this.checked = false;
+    this.disabled = false;
+    this.hidden = false;
+    this.scrollHeight = 40;
+  }}
+  append(...nodes) {{
+    for (const n of nodes) {{
+      if (!n) continue;
+      if (n.tagName === "#fragment") {{
+        for (const c of n.children) {{
+          c.parentNode = this;
+          this.children.push(c);
+        }}
+      }} else {{
+        n.parentNode = this;
+        this.children.push(n);
+      }}
+    }}
+  }}
+  remove() {{
+    if (!this.parentNode) return;
+    this.parentNode.children = this.parentNode.children.filter((c) => c !== this);
+    this.parentNode = null;
+  }}
+  replaceChildren(...nodes) {{
+    this.children = [];
+    this.append(...nodes);
+  }}
+  setAttribute(k, v) {{
+    const s = String(v);
+    this.attrs.set(k, s);
+    if (k === "id") this.id = s;
+    if (k === "class") this.className = s;
+    if (k === "open") this.open = true;
+  }}
+  removeAttribute(k) {{
+    this.attrs.delete(k);
+    if (k === "open") this.open = false;
+  }}
+  getAttribute(k) {{
+    if (k === "id" && this.id) return this.id;
+    if (k === "class" && this.className) return this.className;
+    return this.attrs.has(k) ? this.attrs.get(k) : null;
+  }}
+  addEventListener(ev, fn) {{
+    if (!this.listeners.has(ev)) this.listeners.set(ev, []);
+    this.listeners.get(ev).push(fn);
+  }}
+  showModal() {{ this.open = true; this.attrs.set("open", ""); }}
+  close() {{ this.open = false; this.attrs.delete("open"); }}
+  matches(sel) {{
+    const s = String(sel || "").trim();
+    if (s.startsWith(".")) return this.className.split(/\s+/).includes(s.slice(1));
+    if (s.startsWith("#")) return this.id === s.slice(1);
+    if (s === "img[data-artifact-src]") return this.tagName === "IMG" && this.attrs.has("data-artifact-src");
+    if (s === "[data-artifact-download]") return this.attrs.has("data-artifact-download");
+    if (s === "img.chat-artifact-img") return this.tagName === "IMG" && this.className.split(/\s+/).includes("chat-artifact-img");
+    return this.tagName === s.toUpperCase();
+  }}
+  closest(sel) {{
+    let cur = this;
+    while (cur) {{
+      if (cur.matches(sel)) return cur;
+      cur = cur.parentNode;
+    }}
+    return null;
+  }}
+  findAll(pred, out = []) {{
+    if (pred(this)) out.push(this);
+    for (const c of this.children) {{
+      if (c instanceof MiniNode) c.findAll(pred, out);
+    }}
+    return out;
+  }}
+  find(pred) {{ return this.findAll(pred)[0] || null; }}
+  querySelectorAll(sel) {{ return this.findAll((n) => n.matches(sel)); }}
+  querySelector(sel) {{ return this.querySelectorAll(sel)[0] || null; }}
+  cloneNode() {{
+    const copy = new MiniNode(this.tagName);
+    copy.className = this.className;
+    for (const c of this.children) copy.append(c instanceof MiniNode ? c.cloneNode(true) : c);
+    return copy;
+  }}
+  click() {{
+    let cur = this;
+    const ev = {{ target: this, currentTarget: this, preventDefault() {{}} }};
+    while (cur) {{
+      ev.currentTarget = cur;
+      for (const fn of cur.listeners.get("click") || []) fn(ev);
+      cur = cur.parentNode;
+    }}
+  }}
+  get childElementCount() {{ return this.children.filter((c) => c instanceof MiniNode && c.tagName !== "#text").length; }}
+}}
+
+const bodyNode = new MiniNode("BODY");
+const iconSvg = new MiniNode("SVG");
+iconSvg.className = "icon";
+iconSvg.append(new MiniNode("USE"));
+const iconTpl = {{ content: {{ firstElementChild: iconSvg }} }};
+globalThis.Node = MiniNode;
+globalThis.document = {{
+  body: bodyNode,
+  activeElement: null,
+  createElement: (tag) => new MiniNode(String(tag).toUpperCase()),
+  createDocumentFragment: () => new MiniNode("#fragment"),
+  createTextNode: (t) => {{ const n = new MiniNode("#text"); n.textContent = String(t); return n; }},
+  getElementById: (id) => (id === "icon-tpl" ? iconTpl : bodyNode.find((n) => n.id === id)),
+  querySelector: () => null,
+}};
+globalThis.FileReader = class {{
+  readAsDataURL(blob) {{
+    blob.arrayBuffer().then((buf) => {{
+      const mime = blob.type || "application/octet-stream";
+      this.result = "data:" + mime + ";base64," + Buffer.from(buf).toString("base64");
+      if (this.onload) this.onload();
+    }}).catch((err) => {{ if (this.onerror) this.onerror(err); }});
+  }}
+}};
+
+const realFetch = globalThis.fetch;
+let sawAuthHeader = false;
+globalThis.fetch = (input, init = {{}}) => {{
+  const url = typeof input === "string" && input.startsWith("/") ? serverBase + input : input;
+  if (init && init.headers && init.headers.Authorization === "Bearer demo-token") {{
+    sawAuthHeader = true;
+  }}
+  return realFetch(url, init);
+}};
+
+const api = await load("api.js");
+const md = await load("markdown.js");
+const chat = await load("view-chat.js");
+const settings = await load("view-settings.js");
+const firstSteps = await load("view-first-steps.js");
+
+// 1. Markdown safe artifact parsing: allows ONLY /api/files/artifact?...
+const frag = md.renderMarkdown([
+  "Rendered output:",
+  "",
+  "![Scene preview](/api/files/artifact?path=%2Fhome%2Fuser%2Fdemo-repo%2Frender.png)",
+  "",
+  "Untrusted: ![ext](https://example.com/a.png) ![js](javascript:alert(1)) ![data](data:image/png;base64,AAAA)",
+  "",
+  "File: [scene.blend](/api/files/artifact?path=%2Fhome%2Fuser%2Fdemo-repo%2Fscene.blend)",
+].join("\n"));
+const box = new MiniNode("DIV");
+box.append(frag);
+bodyNode.append(box);
+
+const imgs = box.querySelectorAll("img[data-artifact-src]");
+assert.equal(imgs.length, 1, "only safe /api/files/artifact image may emit <img>");
+assert.equal(box.findAll((n) => n.tagName === "IMG").length, 1, "untrusted image syntaxes must never emit <img>");
+const fig = box.find((n) => n.className.includes("chat-artifact-figure"));
+assert.ok(fig, "must render <figure class='chat-artifact-figure'>");
+assert.equal(fig.getAttribute("data-artifact-state"), "loading");
+const dlBtns = box.querySelectorAll("[data-artifact-download]");
+assert.equal(dlBtns.length, 2, "expected figure download button + non-image file link");
+const fileLink = box.find((n) => n.className.includes("chat-artifact-file-link"));
+assert.ok(fileLink && fileLink.getAttribute("data-artifact-download").includes("scene.blend"));
+
+// 2. Authenticated hydration via FileReader data: URL (strict CSP img-src 'self' data:)
+const memStorage = new Map();
+globalThis.sessionStorage = {{
+  getItem: (k) => memStorage.get(k) || null,
+  setItem: (k, v) => memStorage.set(k, String(v)),
+  removeItem: (k) => memStorage.delete(k),
+}};
+api.setToken("demo-token");
+chat.hydrateArtifactImages(box);
+await new Promise((r) => setTimeout(r, 200));
+assert.equal(sawAuthHeader, true, "artifact fetch must include Authorization Bearer header");
+assert.ok(imgs[0].src.startsWith("data:image/png;base64,"), "hydrated img.src must be data:image/png;base64,... got " + imgs[0].src);
+assert.equal(fig.getAttribute("data-artifact-state"), "ready");
+
+// 3. Clicking zoom button opens native <dialog class="dialog chat-lightbox">
+box.addEventListener("click", chat.handleArtifactClick);
+const zoomBtn = box.find((n) => n.className.includes("chat-artifact-img-btn"));
+zoomBtn.click();
+const lightbox = bodyNode.find((n) => n.id === "chat-lightbox");
+assert.ok(lightbox && lightbox.open === true, "clicking artifact image must open #chat-lightbox dialog");
+const lbImg = lightbox.find((n) => n.id === "chat-lightbox-img");
+assert.ok(lbImg && lbImg.src.startsWith("data:image/png;base64,"));
+lightbox.find((n) => n.id === "chat-lightbox-close").click();
+assert.equal(lightbox.open, false);
+
+// 4. Chat 4-mode pills (including Freeform) + Empty Chat readiness chips & 4 starter cards
+const chatRoot = new MiniNode("DIV");
+bodyNode.append(chatRoot);
+let pickedStarter = null;
+const sampleHarness = {{
+  chat_engine: "freehand",
+  chat_mode: "freeform",
+  available_agents: [
+    {{ id: "harness", label: "Eva Native", kind: "native", available: true, ready: true, detail: "Built-in", supports_chat: true, supports_runs: false, supports_plan: true }},
+    {{ id: "freehand", label: "FreeHand", kind: "cli", available: true, ready: true, detail: "Google Vertex AI (gcloud ADC)", supports_chat: true, supports_runs: true, supports_plan: true, login_preset: "freehand-login-vertex" }}
+  ],
+  freehand: {{ available: true, has_acp: true, logged_in: true, vertex_configured: true, provider: "vertex", version: "0.1.3" }},
+  local_lanes: []
+}};
+chat.renderChat(chatRoot, {{
+  loading: false,
+  dots: [{{ id: "eva", name: "Eva", role: "Assistant", enabled: true }}],
+  activeDotId: "eva",
+  threads: [],
+  messages: [],
+  approvals: [],
+  lanesData: {{ lanes: [{{ id: "l1", enabled: true, reachable: true }}] }},
+  pluginsData: {{ plugins: [{{ id: "blender-server", status: "connected", accounts: [{{ id: "1" }}] }}] }},
+  chatMode: "freeform",
+  chatEngine: "freehand",
+  harnessSettings: sampleHarness,
+  onPickStarterFlow: (f) => {{ pickedStarter = f; }},
+  onSelectDot: () => {{}},
+  onSelectThread: () => {{}},
+  onNewThread: () => {{}},
+  onDraftChange: () => {{}},
+  onSend: () => {{}},
+  onStop: () => {{}},
+  onRetry: () => {{}},
+}});
+const modeIds = chatRoot.findAll((n) => n.getAttribute("data-chat-mode")).map((n) => n.getAttribute("data-chat-mode"));
+assert.deepEqual(modeIds, ["chat", "freeform", "plan", "build"]);
+assert.equal(chatRoot.find((n) => n.getAttribute("data-chat-mode") === "freeform").getAttribute("aria-pressed"), "true");
+assert.ok(chatRoot.find((n) => n.id === "chat-readiness-strip"), "empty chat must render live readiness strip");
+const starterBtns = chatRoot.findAll((n) => n.getAttribute("data-starter-id"));
+assert.deepEqual(starterBtns.map((b) => b.getAttribute("data-starter-id")), [
+  "render-3d-scene",
+  "plan-with-choices",
+  "run-freeform-task",
+  "inspect-plugins",
+]);
+starterBtns[0].click();
+assert.equal(pickedStarter && pickedStarter.mode, "freeform");
+
+// 5. Settings Vertex provider + Freeform default mode + Vertex terminal sign-in link
+const settingsRoot = new MiniNode("DIV");
+settings.renderSettings(settingsRoot, {{ harnessSettings: {{ data: sampleHarness }} }});
+const providerSelect = settingsRoot.find((n) => n.id === "settings-freehand-provider");
+const providerVals = providerSelect.findAll((n) => n.tagName === "OPTION").map((o) => o.value);
+assert.ok(providerVals.includes("default") && providerVals.includes("vertex"), "Settings must include default and vertex FreeHand providers");
+const modeSelect = settingsRoot.find((n) => n.id === "settings-chat-mode");
+assert.ok(modeSelect.findAll((n) => n.tagName === "OPTION").some((o) => o.value === "freeform"), "Settings must include freeform default mode");
+const vertexLink = settingsRoot.find((n) => n.id === "settings-freehand-login-vertex");
+assert.ok(vertexLink && vertexLink.getAttribute("href") === "#/terminal?preset=freehand-login-vertex");
+assert.ok(settingsRoot.find((n) => n.id === "settings-freehand-status").find((n) => n.textContent.includes("Vertex AI ready")));
+
+// 6. First Steps upgraded readiness strip + 4 starter cards + Vertex terminal button
+const fsRoot = new MiniNode("DIV");
+firstSteps.renderFirstSteps(fsRoot, {{
+  hardware: {{ hardware: {{ os: "linux", arch: "x86_64", ram_gib: 32 }} }},
+  doctor: {{ rows: [] }},
+  lanes: {{ lanes: [{{ id: "l1", enabled: true, reachable: true }}] }},
+  packs: {{ packs: [] }},
+  plugins: {{ plugins: [{{ id: "blender-server", status: "connected" }}] }},
+  harnessSettings: sampleHarness,
+}});
+assert.ok(fsRoot.find((n) => n.id === "first-steps-readiness-strip"));
+assert.equal(fsRoot.findAll((n) => n.getAttribute("data-starter-id")).length, 4);
+assert.equal(fsRoot.find((n) => n.id === "first-steps-open-terminal-vertex").getAttribute("href"), "#/terminal?preset=freehand-login-vertex");
+
+console.log("PHASE4_UNIT_OK");
+"##,
+        base = web_ui_dir.to_string_lossy(),
+        server_base = base_url,
+    );
+
+    let out = Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(&script)
+        .output()
+        .expect("run node phase4 checks");
+    handle.stop();
+
+    assert!(
+        out.status.success(),
+        "phase4 node checks failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("PHASE4_UNIT_OK"),
+        "expected PHASE4_UNIT_OK output"
+    );
+}
+
+#[test]
+fn phase4_artifacts_lightbox_freeform_vertex_in_headless_browser() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("Skipping phase4_artifacts_lightbox_freeform_vertex_in_headless_browser: no headless browser installed");
+        return;
+    };
+
+    let driver = r##"
+    const byId = (id) => document.getElementById(id);
+    const noOverflow = (step) => {
+      if (document.documentElement.scrollWidth > window.innerWidth + 1) {
+        issues.push(step + ": horizontal overflow " + document.documentElement.scrollWidth + " > " + window.innerWidth);
+      }
+    };
+
+    // 1. Freeform mode pill present and selectable above composer
+    await waitForState(() => Boolean(document.querySelector('#chat-mode-pills button[data-chat-mode="freeform"]')), "freeform pill mounted");
+    document.querySelector('#chat-mode-pills button[data-chat-mode="freeform"]')?.click();
+    await waitForState(
+      () => document.querySelector('#chat-mode-pills button[data-chat-mode="freeform"]')?.getAttribute("aria-pressed") === "true",
+      "freeform selected"
+    );
+    noOverflow("freeform selected");
+
+    // 2. Send a 3D render prompt -> verify CSP-safe data:image/png hydration & naturalWidth > 0 + lightbox
+    const input = byId("chat-input");
+    input.value = "Render a 3D scene";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    byId("chat-send-btn")?.click();
+
+    await waitForState(
+      () => {
+        const fig = document.querySelector('.chat-artifact-figure[data-artifact-state="ready"]');
+        const img = fig?.querySelector("img.chat-artifact-img");
+        return Boolean(img && img.src.startsWith("data:image/png;base64,") && img.complete && img.naturalWidth > 0);
+      },
+      "inline artifact image hydrated with naturalWidth > 0"
+    );
+    noOverflow("artifact image rendered");
+
+    document.querySelector(".chat-artifact-img-btn")?.click();
+    await waitForState(() => Boolean(byId("chat-lightbox")?.open && byId("chat-lightbox-img")?.naturalWidth > 0), "lightbox opened");
+    noOverflow("lightbox open");
+    byId("chat-lightbox-close")?.click();
+    await waitForState(() => !byId("chat-lightbox")?.open, "lightbox closed");
+
+    // 3. Settings has Vertex AI provider + Freeform default mode + Vertex terminal link
+    window.location.hash = "#/settings";
+    await waitForState(() => Boolean(byId("settings-freehand-provider")), "settings harness loaded");
+    if (!document.querySelector('#settings-freehand-provider option[value="vertex"]')) {
+      issues.push("missing vertex option in #settings-freehand-provider");
+    }
+    if (!document.querySelector('#settings-chat-mode option[value="freeform"]')) {
+      issues.push("missing freeform option in #settings-chat-mode");
+    }
+    if (byId("settings-freehand-login-vertex")?.getAttribute("href") !== "#/terminal?preset=freehand-login-vertex") {
+      issues.push("missing vertex terminal sign-in link in settings");
+    }
+    noOverflow("settings phase 4");
+
+    // 4. First Steps has live readiness strip + 4 starter cards
+    window.location.hash = "#/first-steps";
+    await waitForState(() => Boolean(byId("first-steps-readiness-strip") && byId("first-steps-starter-cards")), "first steps phase 4 loaded");
+    if (document.querySelectorAll("#first-steps-starter-cards [data-starter-id]").length !== 4) {
+      issues.push("first steps expected 4 starter cards");
+    }
+    noOverflow("first steps phase 4");
+"##;
+
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::Default,
+        "#/",
+        "/phase4-flow.js",
+        driver,
+        "phase4-flow-result",
+        &[("1280,800", false), ("390,844", true)],
+        20000,
     );
 }

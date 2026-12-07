@@ -11,7 +11,9 @@
 
 mod activity;
 mod agent;
+mod agent_cli_chat;
 mod approvals_exec;
+mod artifacts_api;
 mod auth_limit;
 mod config;
 mod connectors;
@@ -271,7 +273,7 @@ fn serve_app_asset(st: &AppState, headers: &HeaderMap, path: &str) -> Response {
             .into_response();
     };
     let is_html = item.content_type.starts_with("text/html");
-    let cache = if is_html { "no-store" } else { "no-cache" };
+    let cache = "no-store";
     let hdrs = [
         (header::CONTENT_TYPE, item.content_type),
         (header::CONTENT_SECURITY_POLICY, eva_web::CSP),
@@ -587,7 +589,7 @@ fn parse_chat_turn_overrides(
                 return Err((
                     StatusCode::BAD_REQUEST,
                     Json(json!({
-                        "error": format!("Unknown chat_engine `{raw}` (expected harness|freehand|classic)")
+                        "error": format!("Unknown chat_engine `{raw}` (expected harness|freehand|omp|claude|codex|agy|classic)")
                     })),
                 )
                     .into_response());
@@ -602,7 +604,7 @@ fn parse_chat_turn_overrides(
                 return Err((
                     StatusCode::BAD_REQUEST,
                     Json(json!({
-                        "error": format!("Unknown chat_mode `{raw}` (expected chat|plan|build)")
+                        "error": format!("Unknown chat_mode `{raw}` (expected chat|freeform|plan|build)")
                     })),
                 )
                     .into_response());
@@ -1223,12 +1225,23 @@ async fn api_list_approvals(
     }
 }
 
+fn default_launch_dot_id() -> String {
+    "eva".to_string()
+}
+
 #[derive(Deserialize)]
 struct LaunchWbInput {
+    #[serde(default = "default_launch_dot_id")]
     dot_id: String,
+    #[serde(default, alias = "folder")]
     repo: String,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
     profile: String,
+    #[serde(default)]
     workflow: String,
+    #[serde(default)]
     task: String,
 }
 
@@ -1241,7 +1254,11 @@ async fn api_launch_wb(
         Ok(a) => a,
         Err(e) => return e.into_response(),
     };
-    let Some(dot) = st.db.get_dot(&body.dot_id).ok().flatten() else {
+    let dot_id_clean = {
+        let trimmed = body.dot_id.trim();
+        if trimmed.is_empty() { "eva" } else { trimmed }
+    };
+    let Some(dot) = st.db.get_dot(dot_id_clean).ok().flatten() else {
         return (StatusCode::NOT_FOUND, Json(json!({"error": "Dot not found"}))).into_response();
     };
     let cap = CapabilityLevel::from_str_lossy(&dot.capability);
@@ -1249,33 +1266,174 @@ async fn api_launch_wb(
         st.db.append_audit(&actor, "policy_denied", &format!("dot={} err={e}", dot.id));
         return (StatusCode::FORBIDDEN, Json(json!({ "error": e, "code": "policy_denied" }))).into_response();
     }
-    // The folder limit is enforced inside `launch_wb_task`; asking here first only gives the
-    // refusal its own status and code instead of the launch's 502. Both use the settings with the
-    // switched-on projects' folders (`route::effective_workbench`).
-    let wb = route::effective_workbench(&st.cfg, &st.db);
-    if let Err(r) = run_folders::check(&wb, &body.repo) {
-        st.db.append_audit(&actor, "launch_wb_refused", &format!("dot={} repo={} code={}", dot.id, body.repo, r.code()));
-        return folder_refusal(&r);
+    let task_trimmed = body.task.trim();
+    if task_trimmed.is_empty() {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "error": "Write the task for this run first.", "code": "empty_task" })),
+        )
+            .into_response();
     }
-    let repo = body.repo.clone();
-    let wf = body.workflow.clone();
-    let task = body.task.clone();
+
+    // The folder limit is enforced inside `launch_wb_task`; asking here first gives the
+    // refusal its own status and code instead of the launch's 502. When `repo`/`folder` and
+    // `project_id` are empty or omitted ("No project"), auto-provision `<data_dir>/workspaces/scratch`
+    // as a valid git repo so launching from Chat (`Start run…`) or Runs never fails.
+    let mut wb = route::effective_workbench(&st.cfg, &st.db);
+    let requested_repo = body.repo.trim();
+    let requested_project = body
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let resolved_folder = if requested_repo.is_empty() {
+        if let Some(pid) = requested_project {
+            let proj = crate::projects::list_projects(&st.db)
+                .ok()
+                .and_then(|list| list.into_iter().find(|p| p.id == pid));
+            let Some(proj) = proj else {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "error": "Project not found.", "code": "project_not_found" })),
+                )
+                    .into_response();
+            };
+            if !proj.shown {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "error": route::switched_off_sentence(&proj.name),
+                        "code": "folder_not_allowed"
+                    })),
+                )
+                    .into_response();
+            }
+            let folder_str = proj.folder.clone();
+            match run_folders::check(&wb, &folder_str) {
+                Ok(real) => real.display().to_string(),
+                Err(r) => {
+                    st.db.append_audit(
+                        &actor,
+                        "launch_wb_refused",
+                        &format!("dot={} repo={} code={}", dot.id, folder_str, r.code()),
+                    );
+                    return folder_refusal(&r);
+                }
+            }
+        } else {
+            let scratch_dir = st.db.data_dir().join("workspaces").join("scratch");
+            let real = match run_folders::ensure_git_scratch_dir(&scratch_dir) {
+                Ok(p) => p,
+                Err(e) => {
+                    let r = run_folders::Refusal::Scratch(scratch_dir.display().to_string(), e);
+                    st.db.append_audit(
+                        &actor,
+                        "launch_wb_refused",
+                        &format!("dot={} repo=auto-scratch code={}", dot.id, r.code()),
+                    );
+                    return folder_refusal(&r);
+                }
+            };
+            let s = real.display().to_string();
+            wb.run_folders.push(s.clone());
+            s
+        }
+    } else if requested_repo.eq_ignore_ascii_case(run_folders::SCRATCH_WORD) {
+        match run_folders::check(&wb, requested_repo) {
+            Ok(real) => match run_folders::ensure_git_scratch_dir(&real) {
+                Ok(git_ready) => git_ready.display().to_string(),
+                Err(e) => {
+                    let r = run_folders::Refusal::Scratch(real.display().to_string(), e);
+                    st.db.append_audit(
+                        &actor,
+                        "launch_wb_refused",
+                        &format!("dot={} repo=scratch code={}", dot.id, r.code()),
+                    );
+                    return folder_refusal(&r);
+                }
+            },
+            Err(r) => {
+                st.db.append_audit(
+                    &actor,
+                    "launch_wb_refused",
+                    &format!("dot={} repo={} code={}", dot.id, requested_repo, r.code()),
+                );
+                return folder_refusal(&r);
+            }
+        }
+    } else {
+        match run_folders::check(&wb, requested_repo) {
+            Ok(real) => real.display().to_string(),
+            Err(r) => {
+                st.db.append_audit(
+                    &actor,
+                    "launch_wb_refused",
+                    &format!("dot={} repo={} code={}", dot.id, requested_repo, r.code()),
+                );
+                return folder_refusal(&r);
+            }
+        }
+    };
+
+    let wf = if body.workflow.trim().is_empty() {
+        route::DEFAULT_WORKFLOW.to_string()
+    } else {
+        body.workflow.trim().to_string()
+    };
+    let task = task_trimmed.to_string();
     // v0.9.4: the run route applies here too (under `agy-only` the profile is always `agy-cli`).
     let policy = route::launch_policy(&st.cfg, &st.db, None);
-    let prof = if policy == route::POLICY_AGY_ONLY { route::AGY_PROFILE.to_string() } else { body.profile.clone() };
+    let requested_prof = if body.profile.trim().is_empty() {
+        route::first_pick(&st.cfg, &st.db).0
+    } else {
+        body.profile.trim().to_string()
+    };
+    let prof = if policy == route::POLICY_AGY_ONLY {
+        route::AGY_PROFILE.to_string()
+    } else {
+        requested_prof
+    };
+    let repo_for_wb = resolved_folder.clone();
     let p2 = prof.clone();
+    let wf2 = wf.clone();
+    let task2 = task.clone();
     let work = eva_worklevel::current_level(&st.db.data_dir());
     let res = tokio::task::spawn_blocking(move || {
-        wb_plugin::launch_wb_task(&wb, &repo, &p2, &wf, &task, policy, work)
+        wb_plugin::launch_wb_task(&wb, &repo_for_wb, &p2, &wf2, &task2, policy, work)
     })
     .await
     .unwrap_or_else(|_| Err("launch panicked".into()));
 
     match res {
         Ok(msg) => {
-            route::record_launch(&st.db, "api", &actor, &body.repo, &prof, &body.workflow, policy, &body.task, &msg, None);
-            st.db.append_audit(&actor, "launch_wb_run", &format!("dot={} repo={} profile={prof} policy={policy}", dot.id, body.repo));
-            Json(json!({ "ok": true, "output": msg })).into_response()
+            let run_id = wb_plugin::extract_run_id(&msg);
+            route::record_launch(
+                &st.db,
+                "api",
+                &actor,
+                &resolved_folder,
+                &prof,
+                &wf,
+                policy,
+                &task,
+                &msg,
+                None,
+            );
+            st.db.append_audit(
+                &actor,
+                "launch_wb_run",
+                &format!("dot={} repo={} profile={prof} policy={policy}", dot.id, resolved_folder),
+            );
+            Json(json!({
+                "ok": true,
+                "output": msg,
+                "run_id": run_id,
+                "folder": resolved_folder,
+                "workflow": wf,
+                "agent": prof,
+            }))
+            .into_response()
         }
         Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
     }
@@ -1685,6 +1843,7 @@ fn build_router(state: AppState) -> Router {
             Some(model_order_hook(Arc::clone(&state.cfg), Arc::clone(&state.health_cache))),
         ))
         .merge(local::routes_with_data_dir(Arc::clone(&state.cfg), state.db.data_dir()))
+        .merge(artifacts_api::routes(Arc::clone(&state.cfg), state.db.clone()))
         .merge(freehand_chat::routes(Arc::clone(&state.cfg), state.db.clone()))
         .merge(questions_api::routes(Arc::clone(&state.cfg), Arc::clone(&state.questions)))
         .merge(mcp_server_api::routes(
@@ -2806,6 +2965,66 @@ mod tests {
             "expected 404 for raw traversal, got: {raw_traversal}"
         );
         assert_eq!(api_statuses, [401, 401, 401]);
+    }
+
+    /// `/app/` JS and CSS assets send `Cache-Control: no-store` so proxies and browsers never
+    /// serve stale UI scripts after an upgrade, and legacy `/` redirects new-UI hash routes.
+    #[tokio::test]
+    async fn serve_app_asset_sends_no_store_for_js_and_css_and_legacy_redirects_new_hash_routes() {
+        let dir = std::env::temp_dir().join(format!(
+            "eva-d-cache-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut state = offline_state(&dir);
+        state.api_bearer = Some(Arc::from("t0k"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+
+        let (js_cc, css_cc, html_cc) = tokio::task::spawn_blocking(move || {
+            let r_js = ureq::get(&format!("{base}/app/ui/app.js")).call().unwrap();
+            let r_css = ureq::get(&format!("{base}/app/css/tokens.css")).call().unwrap();
+            let r_html = ureq::get(&format!("{base}/app/")).call().unwrap();
+            (
+                r_js.header("cache-control").unwrap_or("").to_string(),
+                r_css.header("cache-control").unwrap_or("").to_string(),
+                r_html.header("cache-control").unwrap_or("").to_string(),
+            )
+        })
+        .await
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(js_cc, "no-store");
+        assert_eq!(css_cc, "no-store");
+        assert_eq!(html_cc, "no-store");
+
+        // Legacy `/` redirects new-UI hash routes to `/app/<hash>` while leaving `/` and `#/inbox` intact.
+        assert!(DASHBOARD_HTML.contains("location.replace('/app/' + h)"));
+        for route_name in [
+            "'terminal'",
+            "'plugins'",
+            "'settings'",
+            "'first-steps'",
+            "'runs'",
+            "'models'",
+            "'packs'",
+            "'machines'",
+            "'sessions'",
+            "'routines'",
+            "'factories'",
+            "'templates'",
+            "'computer'",
+        ] {
+            assert!(
+                DASHBOARD_HTML.contains(route_name),
+                "legacy dashboard redirect missing {route_name}"
+            );
+        }
+        assert!(
+            !DASHBOARD_HTML.contains("'inbox',\n    'terminal'"),
+            "legacy #/inbox must remain on legacy dashboard"
+        );
     }
 
     /// `/app` routes follow the same Cloudflare Access allowlist as `/`.
@@ -9746,6 +9965,7 @@ for raw in sys.stdin:
                 ("GET", "/api/local/terminal/presets", None),
                 ("GET", "/api/local/terminal/sessions", None),
                 ("POST", "/api/local/plugins/accounts", Some(r#"{"service":"github","label":"x"}"#)),
+                ("GET", "/api/files/artifact?path=/tmp/test.png", None),
             ] {
                 let req = ureq::request(method, &format!("{base}{path}"));
                 let res = match body {
@@ -9817,6 +10037,214 @@ for raw in sys.stdin:
         })
         .await
         .unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn artifact_endpoint_enforces_bearer_auth_mime_headers_svg_sandbox_and_rejections() {
+        let dir = std::env::temp_dir().join(format!(
+            "eva-artifact-http-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let blender_dir = dir.join("blender-workspace");
+        let hidden_dir = blender_dir.join(".secret-dir");
+        std::fs::create_dir_all(&hidden_dir).unwrap();
+
+        let png_bytes: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRdemo";
+        let png = blender_dir.join("render.png");
+        std::fs::write(&png, png_bytes).unwrap();
+
+        let svg = blender_dir.join("diagram.svg");
+        std::fs::write(&svg, b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>").unwrap();
+
+        let blend = blender_dir.join("scene.blend");
+        std::fs::write(&blend, b"BLENDER-v300").unwrap();
+
+        let secret = blender_dir.join("auth.json");
+        std::fs::write(&secret, b"{}").unwrap();
+
+        let hidden_png = hidden_dir.join("inside.png");
+        std::fs::write(&hidden_png, png_bytes).unwrap();
+
+        let huge = blender_dir.join("huge.png");
+        let f = std::fs::File::create(&huge).unwrap();
+        f.set_len(crate::artifacts_api::MAX_ARTIFACT_BYTES + 1).unwrap();
+
+        let mut state = offline_state(&dir);
+        state.api_bearer = Some(Arc::from("artifact-test-bearer"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+
+        let png_url = crate::artifacts_api::artifact_url_for_path(&png);
+        let svg_url = crate::artifacts_api::artifact_url_for_path(&svg);
+        let blend_url = crate::artifacts_api::artifact_url_for_path(&blend);
+        let secret_url = crate::artifacts_api::artifact_url_for_path(&secret);
+        let hidden_url = crate::artifacts_api::artifact_url_for_path(&hidden_png);
+        let huge_url = crate::artifacts_api::artifact_url_for_path(&huge);
+        let trav_url = format!(
+            "/api/files/artifact?path={}",
+            crate::artifacts_api::percent_encode(&format!("{}/../eva.db", blender_dir.display()))
+        );
+        let png_expected = png_bytes.to_vec();
+
+        tokio::task::spawn_blocking(move || {
+            let authed = |path: &str| {
+                ureq::get(&format!("{base}{path}"))
+                    .set("Authorization", "Bearer artifact-test-bearer")
+            };
+
+            // 1. Missing bearer -> 401
+            let unauth = ureq::get(&format!("{base}{png_url}")).call();
+            assert!(matches!(unauth, Err(ureq::Error::Status(401, _))));
+
+            // 2. PNG -> 200 image/png + nosniff + no-store + exact bytes
+            let resp = authed(&png_url).call().unwrap();
+            assert_eq!(resp.status(), 200);
+            assert_eq!(resp.header("content-type"), Some("image/png"));
+            assert_eq!(resp.header("x-content-type-options"), Some("nosniff"));
+            assert_eq!(resp.header("cache-control"), Some("no-store"));
+            assert!(resp.header("content-disposition").is_none());
+            let mut got_bytes = Vec::new();
+            std::io::Read::read_to_end(&mut resp.into_reader(), &mut got_bytes).unwrap();
+            assert_eq!(got_bytes, png_expected);
+
+            // 3. SVG -> 200 image/svg+xml + CSP: sandbox + Content-Disposition: attachment
+            let resp = authed(&svg_url).call().unwrap();
+            assert_eq!(resp.status(), 200);
+            assert_eq!(resp.header("content-type"), Some("image/svg+xml"));
+            assert_eq!(resp.header("content-security-policy"), Some("sandbox"));
+            assert_eq!(resp.header("x-content-type-options"), Some("nosniff"));
+            assert_eq!(resp.header("cache-control"), Some("no-store"));
+            assert!(
+                resp.header("content-disposition")
+                    .unwrap_or("")
+                    .contains("attachment"),
+                "svg must be attachment"
+            );
+
+            // 4. .blend -> 200 application/octet-stream + Content-Disposition: attachment
+            let resp = authed(&blend_url).call().unwrap();
+            assert_eq!(resp.status(), 200);
+            assert_eq!(resp.header("content-type"), Some("application/octet-stream"));
+            assert!(
+                resp.header("content-disposition")
+                    .unwrap_or("")
+                    .contains("attachment"),
+                ".blend must be attachment"
+            );
+
+            // 5. Rejections -> 403 / 413
+            for url in [secret_url, hidden_url, trav_url] {
+                let r = authed(&url).call();
+                assert!(
+                    matches!(r, Err(ureq::Error::Status(403, _))),
+                    "expected 403 for {url}, got {r:?}"
+                );
+            }
+            let r_huge = authed(&huge_url).call();
+            assert!(
+                matches!(r_huge, Err(ureq::Error::Status(413, _))),
+                "expected 413 for >25 MiB artifact, got {r_huge:?}"
+            );
+        })
+        .await
+        .unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wb_launch_auto_provisions_git_scratch_when_repo_and_project_omitted() {
+        let dir = std::env::temp_dir().join(format!(
+            "eva-wb-scratch-launch-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Cross-platform fake `wb` script that logs args and prints a run_id.
+        let args_log = dir.join("wb-launch-args.txt");
+        let fake_wb = if cfg!(windows) {
+            let p = dir.join("fake-wb.cmd");
+            std::fs::write(
+                &p,
+                format!(
+                    "@echo off\r\nif \"%1 %2\"==\"run --help\" (\r\n  echo --safety ^<LEVEL^>\r\n  exit /b 0\r\n)\r\necho %* > \"{}\"\r\necho Detached background factory spawned (pid=4242, run-20261207-220000-ab12, workflow=explain-loop).\r\n",
+                    args_log.display()
+                ),
+            )
+            .unwrap();
+            p
+        } else {
+            let p = dir.join("fake-wb");
+            std::fs::write(
+                &p,
+                format!(
+                    "#!/bin/sh\nif [ \"$1 $2\" = \"run --help\" ]; then echo '--safety <LEVEL>'; exit 0; fi\nprintf '%s\\n' \"$@\" > '{}'\necho 'Detached background factory spawned (pid=4242, run-20261207-220000-ab12, workflow=explain-loop).'\n",
+                    args_log.display()
+                ),
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755));
+            }
+            p
+        };
+
+        let mut state = offline_state(&dir);
+        let mut cfg = (*state.cfg).clone();
+        cfg.workbench.wb_bin = fake_wb.display().to_string();
+        state.cfg = Arc::new(cfg);
+        eva_worklevel::set(
+            &state.db.data_dir(),
+            eva_worklevel::WorkLevel::Balanced,
+            eva_worklevel::SetFrom::Computer,
+        )
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+
+        let expected_scratch = dir.join("workspaces").join("scratch");
+        let resp: Value = tokio::task::spawn_blocking(move || {
+            // Omit `dot_id`, `repo`, `folder`, `project_id`, `profile`, `workflow` — simulates "No project" quick launch.
+            ureq::post(&format!("{base}/api/wb/launch"))
+                .set("Authorization", &format!("Bearer {TEST_BEARER}"))
+                .send_json(json!({
+                    "task": "Create a demo calculator script"
+                }))
+                .unwrap()
+                .into_json()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(resp["run_id"], "run-20261207-220000-ab12", "{resp}");
+        assert_eq!(resp["workflow"], "explain-loop", "{resp}");
+        assert!(
+            resp["agent"].as_str().is_some_and(|s| !s.is_empty()),
+            "{resp}"
+        );
+        assert!(expected_scratch.is_dir(), "scratch dir must be created");
+        assert!(
+            expected_scratch.join(".git").exists(),
+            "scratch dir must be git-initialized"
+        );
+        let git_head = std::process::Command::new("git")
+            .args(["rev-parse", "--verify", "HEAD"])
+            .current_dir(&expected_scratch)
+            .output()
+            .unwrap();
+        assert!(
+            git_head.status.success(),
+            "scratch dir must have an initial commit"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

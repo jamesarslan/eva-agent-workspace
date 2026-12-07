@@ -1,5 +1,92 @@
 // Safe Markdown formatter that builds DOM nodes directly and never parses HTML strings.
 
+const ARTIFACT_PATH_PREFIX = "/api/files/artifact?";
+
+export function safeArtifactUrl(raw) {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith(ARTIFACT_PATH_PREFIX)) return "";
+  if (/[\0\r\n\s\\]/.test(trimmed)) return "";
+  const qs = trimmed.slice(ARTIFACT_PATH_PREFIX.length);
+  if (!qs) return "";
+  try {
+    const params = new URLSearchParams(qs);
+    const p = (params.get("path") || "").trim();
+    if (!p || p.includes("\0")) return "";
+    return trimmed;
+  } catch (_err) {
+    return "";
+  }
+}
+
+export function artifactFilenameFromUrl(artifactUrl) {
+  const safe = safeArtifactUrl(artifactUrl);
+  if (!safe) return "download";
+  try {
+    const params = new URLSearchParams(safe.slice(ARTIFACT_PATH_PREFIX.length));
+    const p = (params.get("path") || "").trim();
+    const parts = p.split(/[/\\]+/).filter(Boolean);
+    return parts.length ? parts[parts.length - 1] : "download";
+  } catch (_err) {
+    return "download";
+  }
+}
+
+function buildArtifactFigure(alt, artifactUrl) {
+  const filename = artifactFilenameFromUrl(artifactUrl);
+  const caption = String(alt || "").trim() || filename;
+
+  const figure = document.createElement("figure");
+  figure.className = "chat-artifact-figure";
+  figure.setAttribute("data-artifact-state", "loading");
+
+  const zoomBtn = document.createElement("button");
+  zoomBtn.type = "button";
+  zoomBtn.className = "chat-artifact-img-btn";
+  zoomBtn.setAttribute("aria-label", "Zoom image: " + caption);
+  zoomBtn.setAttribute("data-artifact-zoom", artifactUrl);
+  zoomBtn.setAttribute("data-artifact-caption", caption);
+  zoomBtn.setAttribute("data-artifact-filename", filename);
+
+  const img = document.createElement("img");
+  img.className = "chat-artifact-img";
+  img.setAttribute("data-artifact-src", artifactUrl);
+  img.setAttribute("alt", caption);
+
+  const status = document.createElement("span");
+  status.className = "chat-artifact-status";
+  status.setAttribute("aria-live", "polite");
+  status.textContent = "Loading image…";
+
+  zoomBtn.append(img, status);
+
+  const figcap = document.createElement("figcaption");
+  figcap.className = "chat-artifact-caption";
+
+  const capText = document.createElement("span");
+  capText.className = "chat-artifact-caption-text";
+  capText.textContent = caption;
+
+  const dlBtn = document.createElement("button");
+  dlBtn.type = "button";
+  dlBtn.className = "btn sm quiet chat-artifact-dl-btn";
+  dlBtn.setAttribute("data-artifact-download", artifactUrl);
+  dlBtn.setAttribute("data-artifact-filename", filename);
+  dlBtn.textContent = "Download";
+
+  figcap.append(capText, dlBtn);
+  figure.append(zoomBtn, figcap);
+  return figure;
+}
+
+function matchStandaloneArtifactImage(trimmedLine) {
+  const m = String(trimmedLine || "").match(/^!\[([^\]]*)\]\(([^)\s]+)\)$/);
+  if (!m) return null;
+  const url = safeArtifactUrl(m[2]);
+  if (!url) return null;
+  return { alt: m[1], url };
+}
+
 function safeLinkUrl(raw) {
   if (typeof raw !== "string") return "";
   const trimmed = raw.trim();
@@ -75,6 +162,26 @@ function appendInline(parent, text) {
       }
     }
 
+    // Markdown image ![alt](url) — strictly allow only safe relative /api/files/artifact?... paths
+    if (src[i] === "!" && src[i + 1] === "[") {
+      const closeBracket = src.indexOf("]", i + 2);
+      if (closeBracket >= i + 2 && src[closeBracket + 1] === "(") {
+        const closeParen = src.indexOf(")", closeBracket + 2);
+        if (closeParen > closeBracket + 2) {
+          const alt = src.slice(i + 2, closeBracket);
+          const rawUrl = src.slice(closeBracket + 2, closeParen);
+          const artifactUrl = safeArtifactUrl(rawUrl);
+          if (artifactUrl) {
+            parent.append(buildArtifactFigure(alt, artifactUrl));
+          } else if (alt.trim() && !isUnsafeScheme(rawUrl)) {
+            pushText(alt.trim());
+          }
+          i = closeParen + 1;
+          continue;
+        }
+      }
+    }
+
     // Markdown link [label](url)
     if (src[i] === "[") {
       const closeBracket = src.indexOf("]", i + 1);
@@ -83,6 +190,20 @@ function appendInline(parent, text) {
         if (closeParen > closeBracket + 2) {
           const label = src.slice(i + 1, closeBracket);
           const rawUrl = src.slice(closeBracket + 2, closeParen);
+          const artifactUrl = safeArtifactUrl(rawUrl);
+          if (artifactUrl) {
+            const filename = artifactFilenameFromUrl(artifactUrl);
+            const a = document.createElement("a");
+            a.className = "link md-link chat-artifact-file-link";
+            a.href = "#";
+            a.setAttribute("role", "button");
+            a.setAttribute("data-artifact-download", artifactUrl);
+            a.setAttribute("data-artifact-filename", filename);
+            appendInline(a, label || filename);
+            parent.append(a);
+            i = closeParen + 1;
+            continue;
+          }
           const url = safeLinkUrl(rawUrl);
           if (url) {
             const a = document.createElement("a");
@@ -151,7 +272,7 @@ function appendInline(parent, text) {
 
     // Advance to next special character
     let next = i + 1;
-    while (next < src.length && !/[\\`[*_~]/.test(src[next])) {
+    while (next < src.length && !/[\\`[*_~!]/.test(src[next])) {
       next += 1;
     }
     pushText(src.slice(i, next));
@@ -250,6 +371,7 @@ function isBlockStarter(lines, idx) {
   if (/^[-*+]\s+/.test(trimmed)) return true;
   if (/^\d+\.\s+/.test(trimmed)) return true;
   if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) return true;
+  if (matchStandaloneArtifactImage(trimmed)) return true;
   if (trimmed.includes("|") && idx + 1 < lines.length && isTableSeparator(lines[idx + 1])) {
     return true;
   }
@@ -298,6 +420,14 @@ export function renderMarkdown(rawText) {
       const hr = document.createElement("hr");
       hr.className = "md-hr";
       frag.append(hr);
+      i += 1;
+      continue;
+    }
+
+    // Standalone safe artifact image figure
+    const standaloneImg = matchStandaloneArtifactImage(trimmed);
+    if (standaloneImg) {
+      frag.append(buildArtifactFigure(standaloneImg.alt, standaloneImg.url));
       i += 1;
       continue;
     }

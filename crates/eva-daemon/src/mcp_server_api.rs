@@ -236,6 +236,21 @@ fn eva_tool_catalog() -> Vec<McpToolDef> {
             false,
         ),
         tool_def(
+            "eva_send_file",
+            "Deliver Rendered Image or File in Web Chat",
+            "Validate a generated image or artifact file (e.g. PNG/WebP render, PDF, .blend, .glb) under Eva's allowed workspace/artifact roots and return an authenticated Web Chat URL and Markdown embed (`![caption](/api/files/artifact?path=...)`). Always include the returned `markdown` verbatim in your reply so the user sees images inline.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Absolute path to the generated file under an allowed workspace, artifact, blender-workspace, or temp folder." },
+                    "caption": { "type": "string", "description": "Optional short caption or alt text for inline display." }
+                },
+                "required": ["path"]
+            }),
+            true,
+            false,
+        ),
+        tool_def(
             "eva_plugins_list",
             "List Connected Plugins",
             "List configured Eva plugin accounts and enabled custom MCP servers (never exposes secrets).",
@@ -527,6 +542,42 @@ impl EvaMcpHandler {
         )))
     }
 
+    fn handle_send_file(&self, args: Value) -> Result<ServerToolResult, McpServerError> {
+        let raw_path = args
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| McpServerError::invalid_params("missing required string 'path'"))?;
+        let caption = args
+            .get("caption")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let data_dir = self.db.data_dir();
+        let validated = match crate::artifacts_api::validate_artifact_path(&data_dir, &self.db, raw_path) {
+            Ok(v) => v,
+            Err(err) => return Ok(ServerToolResult::error_text(err.message)),
+        };
+        let delivered = crate::artifacts_api::delivered_from_validated(&validated, caption);
+        let markdown = crate::artifacts_api::format_artifact_markdown(&delivered);
+        self.db.append_audit(
+            &self.actor,
+            "mcp_send_file",
+            &format!("{} ({} bytes)", validated.file_name, validated.size_bytes),
+        );
+        ServerToolResult::json(&json!({
+            "ok": true,
+            "artifact_url": delivered.artifact_url,
+            "markdown": markdown,
+            "is_image": validated.is_image,
+            "size_bytes": validated.size_bytes,
+            "mime": validated.mime,
+            "file_name": validated.file_name,
+        }))
+    }
+
     fn handle_plugins_list(&self) -> Result<ServerToolResult, McpServerError> {
         let data_dir = self.db.data_dir();
         let mut plugins = Vec::new();
@@ -650,7 +701,8 @@ impl McpServerHandler for EvaMcpHandler {
     fn instructions(&self) -> Option<String> {
         Some(
             "Eva unified MCP server: use eva_ask_user for structured clarifying questions, \
-             eva_todo_update for live checklists, eva_runs_* / eva_projects_list / eva_memory_* / \
+             eva_todo_update for live checklists, eva_send_file to embed rendered images or \
+             deliverable files inline in Web Chat, eva_runs_* / eva_projects_list / eva_memory_* / \
              eva_spaces_save for workspace batteries, and eva_plugins_list / eva_plugin_load / \
              eva_plugin_call to access connected plugins."
                 .to_string(),
@@ -881,6 +933,7 @@ impl McpServerHandler for EvaMcpHandler {
                 }
                 "eva_skills_list" => self.handle_skills_list(),
                 "eva_skills_read" => self.handle_skills_read(arguments),
+                "eva_send_file" => self.handle_send_file(arguments),
                 "eva_plugins_list" => self.handle_plugins_list(),
                 "eva_plugin_load" => {
                     let cfg = Arc::clone(&self.cfg);
@@ -1082,6 +1135,7 @@ mod tests {
 
         let broker_ans = Arc::clone(&broker);
         let base_client = base.clone();
+        let dir_client = dir.clone();
         tokio::task::spawn_blocking(move || {
             // 1. initialize
             let init: Value = ureq::post(&format!("{base_client}/api/local/mcp"))
@@ -1125,6 +1179,7 @@ mod tests {
                 "eva_web_search",
                 "eva_skills_list",
                 "eva_skills_read",
+                "eva_send_file",
                 "eva_plugins_list",
                 "eva_plugin_load",
                 "eva_plugin_call",
@@ -1204,6 +1259,58 @@ mod tests {
                 ask_resp["result"]["structuredContent"]["answers"][0]["selected"][0],
                 "fast"
             );
+
+            // 5. eva_send_file validates a safe PNG and rejects secret files.
+            let blender_dir = dir_client.join("blender-workspace");
+            std::fs::create_dir_all(&blender_dir).unwrap();
+            let render_png = blender_dir.join("render_preview.png");
+            std::fs::write(&render_png, b"\x89PNG\r\n\x1a\nfake-image").unwrap();
+            let secret_json = blender_dir.join("auth.json");
+            std::fs::write(&secret_json, b"{}").unwrap();
+
+            let send_ok: Value = ureq::post(&format!("{base_client}/api/local/mcp"))
+                .send_json(json!({
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "eva_send_file",
+                        "arguments": {
+                            "path": render_png.display().to_string(),
+                            "caption": "Rendered preview"
+                        }
+                    }
+                }))
+                .unwrap()
+                .into_json()
+                .unwrap();
+            assert_eq!(send_ok["result"]["isError"], false, "{send_ok}");
+            let sc = &send_ok["result"]["structuredContent"];
+            assert_eq!(sc["ok"], true);
+            assert_eq!(sc["is_image"], true);
+            assert!(sc["artifact_url"]
+                .as_str()
+                .unwrap()
+                .starts_with("/api/files/artifact?path="));
+            assert!(sc["markdown"]
+                .as_str()
+                .unwrap()
+                .starts_with("![Rendered preview](/api/files/artifact?path="));
+
+            let send_bad: Value = ureq::post(&format!("{base_client}/api/local/mcp"))
+                .send_json(json!({
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "eva_send_file",
+                        "arguments": { "path": secret_json.display().to_string() }
+                    }
+                }))
+                .unwrap()
+                .into_json()
+                .unwrap();
+            assert_eq!(send_bad["result"]["isError"], true, "{send_bad}");
         })
         .await
         .unwrap();

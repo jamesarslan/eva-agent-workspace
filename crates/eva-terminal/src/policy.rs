@@ -90,6 +90,8 @@ pub enum QuickCommand {
     FreehandLoginOpenai,
     /// Sign in to FreeHand with GitHub Copilot (`freehand login copilot`).
     FreehandLoginCopilot,
+    /// Configure FreeHand with Google Cloud Vertex AI ADC (`freehand login vertex --default`).
+    FreehandLoginVertex,
     /// Check FreeHand sign-in and provider status (`freehand status`).
     FreehandStatus,
     /// Run FreeHand environment diagnostics (`freehand doctor`).
@@ -117,6 +119,7 @@ impl QuickCommand {
         QuickCommand::FreehandLoginAnthropic,
         QuickCommand::FreehandLoginOpenai,
         QuickCommand::FreehandLoginCopilot,
+        QuickCommand::FreehandLoginVertex,
         QuickCommand::FreehandStatus,
         QuickCommand::FreehandDoctor,
         QuickCommand::EvaPluginsList,
@@ -132,6 +135,7 @@ impl QuickCommand {
             "freehand-login-anthropic" => Ok(QuickCommand::FreehandLoginAnthropic),
             "freehand-login-openai" => Ok(QuickCommand::FreehandLoginOpenai),
             "freehand-login-copilot" => Ok(QuickCommand::FreehandLoginCopilot),
+            "freehand-login-vertex" => Ok(QuickCommand::FreehandLoginVertex),
             "freehand-status" => Ok(QuickCommand::FreehandStatus),
             "freehand-doctor" => Ok(QuickCommand::FreehandDoctor),
             "eva-plugins-list" => Ok(QuickCommand::EvaPluginsList),
@@ -148,6 +152,7 @@ impl QuickCommand {
             QuickCommand::FreehandLoginAnthropic => "freehand-login-anthropic",
             QuickCommand::FreehandLoginOpenai => "freehand-login-openai",
             QuickCommand::FreehandLoginCopilot => "freehand-login-copilot",
+            QuickCommand::FreehandLoginVertex => "freehand-login-vertex",
             QuickCommand::FreehandStatus => "freehand-status",
             QuickCommand::FreehandDoctor => "freehand-doctor",
             QuickCommand::EvaPluginsList => "eva-plugins-list",
@@ -163,6 +168,7 @@ impl QuickCommand {
             QuickCommand::FreehandLoginAnthropic => "FreeHand Login (Anthropic)",
             QuickCommand::FreehandLoginOpenai => "FreeHand Login (OpenAI)",
             QuickCommand::FreehandLoginCopilot => "FreeHand Login (Copilot)",
+            QuickCommand::FreehandLoginVertex => "FreeHand Login (Vertex AI)",
             QuickCommand::FreehandStatus => "FreeHand Status",
             QuickCommand::FreehandDoctor => "FreeHand Doctor",
             QuickCommand::EvaPluginsList => "Eva Plugins",
@@ -182,6 +188,9 @@ impl QuickCommand {
             }
             QuickCommand::FreehandLoginOpenai => "Configure FreeHand with an OpenAI API key.",
             QuickCommand::FreehandLoginCopilot => "Sign in to FreeHand with GitHub Copilot.",
+            QuickCommand::FreehandLoginVertex => {
+                "Configure FreeHand with Google Cloud Vertex AI using gcloud application default credentials."
+            }
             QuickCommand::FreehandStatus => "Show FreeHand sign-in and active provider status.",
             QuickCommand::FreehandDoctor => "Check FreeHand prerequisites and health.",
             QuickCommand::EvaPluginsList => "List connected Eva plugin accounts.",
@@ -197,6 +206,7 @@ impl QuickCommand {
             QuickCommand::FreehandLoginAnthropic => "freehand login anthropic",
             QuickCommand::FreehandLoginOpenai => "freehand login openai",
             QuickCommand::FreehandLoginCopilot => "freehand login copilot",
+            QuickCommand::FreehandLoginVertex => "freehand login vertex --default",
             QuickCommand::FreehandStatus => "freehand status",
             QuickCommand::FreehandDoctor => "freehand doctor",
             QuickCommand::EvaPluginsList => "eva plugins list",
@@ -247,6 +257,10 @@ impl QuickCommand {
             QuickCommand::FreehandLoginCopilot => (
                 resolve_helper_binary("freehand", probe),
                 vec!["login".into(), "copilot".into()],
+            ),
+            QuickCommand::FreehandLoginVertex => (
+                resolve_helper_binary("freehand", probe),
+                vec!["login".into(), "vertex".into(), "--default".into()],
             ),
             QuickCommand::FreehandStatus => (
                 resolve_helper_binary("freehand", probe),

@@ -284,12 +284,16 @@ fn freehand_setup_is_idempotent_preserves_auth_json_and_writes_local_config() {
     let stdout = String::from_utf8_lossy(&first.stdout);
     assert!(stdout.contains("freehand login"), "stdout:\n{stdout}");
     assert!(
+        stdout.contains("freehand login vertex --default"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
         stdout.contains("freehand login anthropic"),
         "stdout:\n{stdout}"
     );
     assert!(stdout.contains("freehand login openai"), "stdout:\n{stdout}");
     assert!(
-        stdout.contains("uv tool install --python 3.12 git+https://github.com/microsoft/FreeHand"),
+        stdout.contains("uv tool install --python 3.12 \"freehand-ai[vertex] @ git+https://github.com/microsoft/FreeHand\""),
         "stdout:\n{stdout}"
     );
     assert!(

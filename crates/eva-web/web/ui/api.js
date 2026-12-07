@@ -1072,3 +1072,108 @@ export function closeTerminalSession(sessionId) {
     method: "DELETE",
   });
 }
+
+// --- Authenticated safe artifacts (strict CSP img-src 'self' data: compliant) ---
+
+const MAX_ARTIFACT_CACHE = 40;
+const artifactDataUrlCache = new Map();
+const artifactInflight = new Map();
+
+function blobToDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(new ApiError("Could not read downloaded file data."));
+    reader.readAsDataURL(blob);
+  });
+}
+
+export function clearArtifactCache() {
+  artifactDataUrlCache.clear();
+  artifactInflight.clear();
+}
+
+export function getCachedArtifactDataUrl(artifactUrl) {
+  const key = String(artifactUrl || "").trim();
+  const hit = artifactDataUrlCache.get(key);
+  return hit ? hit.dataUrl : "";
+}
+
+export async function fetchArtifactDataUrl(artifactUrl) {
+  const key = String(artifactUrl || "").trim();
+  if (!key.startsWith("/api/files/artifact?")) {
+    throw new ApiError("That file link is not allowed.");
+  }
+  const cached = artifactDataUrlCache.get(key);
+  if (cached) {
+    // Refresh recency in bounded Map
+    artifactDataUrlCache.delete(key);
+    artifactDataUrlCache.set(key, cached);
+    return cached;
+  }
+  if (artifactInflight.has(key)) {
+    return artifactInflight.get(key);
+  }
+
+  const job = (async () => {
+    const headers = buildHeaders({ accept: "*/*", hasBody: false });
+    let response;
+    try {
+      response = await fetch(key, {
+        method: "GET",
+        headers,
+        credentials: "same-origin",
+        cache: "no-store",
+      });
+    } catch (_err) {
+      throw new ApiError("Could not reach Eva to load this file.");
+    }
+    if (response.status === 401) {
+      reportConnection("warn", "Sign in needed");
+      if (unauthorizedHandler) unauthorizedHandler();
+      throw new ApiError(plainErrorMessage(401, null), { status: 401, unauthorized: true });
+    }
+    if (!response.ok) {
+      throw new ApiError("Could not load this file.", { status: response.status });
+    }
+    const blob = await response.blob();
+    const dataUrl = await blobToDataUrl(blob);
+    if (!dataUrl.startsWith("data:")) {
+      throw new ApiError("Unexpected file encoding.");
+    }
+    const entry = {
+      dataUrl,
+      contentType: response.headers.get("content-type") || blob.type || "application/octet-stream",
+    };
+    if (artifactDataUrlCache.size >= MAX_ARTIFACT_CACHE) {
+      const oldest = artifactDataUrlCache.keys().next().value;
+      if (oldest !== undefined) artifactDataUrlCache.delete(oldest);
+    }
+    artifactDataUrlCache.set(key, entry);
+    return entry;
+  })();
+
+  artifactInflight.set(key, job);
+  try {
+    return await job;
+  } finally {
+    artifactInflight.delete(key);
+  }
+}
+
+export async function triggerArtifactDownload(artifactUrl, filename = "download") {
+  const { dataUrl } = await fetchArtifactDataUrl(artifactUrl);
+  const cleanName = String(filename || "download")
+    .trim()
+    .replace(/[/\\<>:"|?*\0]+/g, "_") || "download";
+  const a = document.createElement("a");
+  a.href = dataUrl;
+  a.download = cleanName;
+  a.rel = "noopener noreferrer";
+  document.body.append(a);
+  try {
+    a.click();
+  } finally {
+    a.remove();
+  }
+}

@@ -527,6 +527,32 @@ fn poll_workbench_with(cfg: &WorkbenchPluginConfig, db: &EvaDb, pictures: Option
 ///
 /// The run gets `--safety <safety level>` (the computer's safety level, see `eva-worklevel`).
 ///
+/// Extract a Workbench run ID (`run-YYYYMMDD-HHMMSS-<alnum>`) from `wb run` stdout if present.
+pub fn extract_run_id(output: &str) -> Option<String> {
+    let mut rest = output;
+    while let Some(idx) = rest.find("run-") {
+        let cand = &rest[idx..];
+        let token: String = cand
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect();
+        let parts: Vec<&str> = token.split('-').collect();
+        if parts.len() == 4
+            && parts[0] == "run"
+            && parts[1].len() == 8
+            && parts[1].chars().all(|c| c.is_ascii_digit())
+            && parts[2].len() == 6
+            && parts[2].chars().all(|c| c.is_ascii_digit())
+            && !parts[3].is_empty()
+            && parts[3].chars().all(|c| c.is_ascii_alphanumeric())
+        {
+            return Some(token);
+        }
+        rest = &rest[idx + 4..];
+    }
+    None
+}
+
 /// `repo` must be a folder a run may start in (`crate::run_folders::check`); the real path of
 /// that folder is what `wb` gets as `--repo`. `scratch` means the scratch folder.
 pub fn launch_wb_task(
@@ -1435,5 +1461,14 @@ mod tests {
         let calls = f.status_calls();
         assert!(poll_workbench_into_inbox(&f.cfg, &f.db).unwrap().finished.is_empty());
         assert_eq!(f.status_calls(), calls);
+    }
+
+    #[test]
+    fn extract_run_id_parses_wb_run_identifiers() {
+        assert_eq!(
+            extract_run_id("Spawned run-20261207-220000-ab12 in background (pid=42)."),
+            Some("run-20261207-220000-ab12".to_string())
+        );
+        assert_eq!(extract_run_id("no run id here (run-short)"), None);
     }
 }

@@ -657,11 +657,16 @@ pub fn resolve_delegation_in(
     let no_folder_named = asked_repo.is_none() || model_says_scratch;
     let project_work = looks_like_project_work(user_text, task_text);
     let one_off = project.is_none() && looks_like_one_off(user_text, task_text);
-    let wants_scratch = no_folder_named && (message_asks_scratch(user_text) || (!project_work && (model_says_scratch || one_off)));
+    let default_repo_missing = project.is_none()
+        && (default_repo.is_empty() || !expand_tilde(&default_repo).is_dir());
+    let wants_scratch = no_folder_named
+        && (default_repo_missing
+            || message_asks_scratch(user_text)
+            || (!project_work && (model_says_scratch || one_off)));
     let repo = if wants_scratch {
         let dir = wb.effective_scratch_repo();
         let shown = dir.display().to_string();
-        if let Err(e) = std::fs::create_dir_all(&dir) {
+        if let Err(e) = crate::run_folders::ensure_git_scratch_dir(&dir) {
             refused = Some(format!("Eva could not create the scratch folder {}, so she did not start the run: {e}.", clip(&shown, 80)));
         } else {
             notes.push(format!("This job belongs to no project, so it runs in the scratch folder {}.", repo_name(&shown)));

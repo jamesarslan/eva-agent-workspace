@@ -3,6 +3,7 @@
 import { clear, el } from "./dom.js";
 import { chip, commandBox, mark, notice, panel, skeleton } from "./components.js";
 import { parseDoctorFix } from "./view-computer.js";
+import { buildReadinessStrip, buildStarterCards } from "./view-chat.js";
 
 export const STARTER_QUESTION = "What can you help me with on this computer?";
 
@@ -352,6 +353,12 @@ function buildQuickEngineCard({ harnessSettings = null, engineSaving = false, on
       { class: "first-step-actions" },
       el("a", {
         class: "btn sm",
+        id: "first-steps-open-terminal-vertex",
+        href: "#/terminal?preset=freehand-login-vertex",
+        text: "Sign in with Vertex AI",
+      }),
+      el("a", {
+        class: "btn sm quiet",
         id: "first-steps-open-terminal",
         href: "#/terminal?preset=freehand-login-chatgpt",
         text: "Sign in via Web Terminal",
@@ -395,6 +402,8 @@ export function renderFirstSteps(
     harnessSettings = null,
     harnessSaving = false,
     onSelectChatEngine = null,
+    plugins = null,
+    onPickStarterFlow = null,
   } = {},
 ) {
   clear(root);
@@ -740,7 +749,30 @@ export function renderFirstSteps(
     }),
   );
 
+  page.append(
+    buildReadinessStrip({
+      id: "first-steps-readiness-strip",
+      lanesData: lanes,
+      lanesUnavailable,
+      harnessSettings,
+      pluginsData: plugins,
+    }),
+  );
+
   page.append(list);
+
+  const starterPanel = panel("Try one of these starter flows", { id: "first-steps-starter-panel" });
+  starterPanel.body.append(
+    buildStarterCards({
+      id: "first-steps-starter-cards",
+      onPickStarterFlow: (flow) => {
+        if (onPickStarterFlow) onPickStarterFlow(flow);
+        else if (onAskFirstQuestion && flow && flow.prompt) onAskFirstQuestion(flow.prompt);
+      },
+    }),
+  );
+  page.append(starterPanel.el);
+
   page.append(
     buildQuickEngineCard({
       harnessSettings,

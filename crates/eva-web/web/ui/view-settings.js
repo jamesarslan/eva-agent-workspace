@@ -1578,12 +1578,146 @@ const ENGINE_CHOICES = [
   },
 ];
 
-const FREEHAND_PROVIDERS = [
+export function harnessChatEngineChoices(data) {
+  const avail =
+    data && Array.isArray(data.available_agents) ? data.available_agents.filter((a) => a && a.id) : [];
+  if (!avail.length) {
+    return ENGINE_CHOICES.map((c) => ({
+      ...c,
+      available: true,
+      ready: true,
+      login_preset: null,
+    }));
+  }
+  const fallbackDesc = new Map(ENGINE_CHOICES.map((c) => [c.id, c.description]));
+  const choices = [];
+  const seen = new Set();
+  for (const agent of avail) {
+    if (agent.supports_chat !== true) continue;
+    const id = String(agent.id);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    choices.push({
+      id,
+      title: String(agent.label || id),
+      description:
+        (typeof agent.detail === "string" && agent.detail.trim()) ||
+        fallbackDesc.get(id) ||
+        "Connected chat agent on this server.",
+      available: agent.available !== false,
+      ready: Boolean(agent.ready),
+      login_preset:
+        typeof agent.login_preset === "string" && agent.login_preset.trim()
+          ? agent.login_preset.trim()
+          : null,
+    });
+  }
+  if (!seen.has("classic")) {
+    choices.push({
+      id: "classic",
+      title: "Classic",
+      description: fallbackDesc.get("classic"),
+      available: true,
+      ready: true,
+      login_preset: null,
+    });
+  }
+  return choices;
+}
+
+function agentCapabilitySummary(agent) {
+  const caps = [];
+  if (agent.supports_chat === true) caps.push("Chat");
+  if (agent.supports_plan === true) caps.push("Plan");
+  if (agent.supports_runs === true) caps.push("Runs");
+  return caps.join(", ");
+}
+
+function buildConnectedAgentsOverview(availableAgents) {
+  const agents = Array.isArray(availableAgents) ? availableAgents.filter((a) => a && a.id) : [];
+  if (!agents.length) return null;
+  const installedCount = agents.filter((a) => a.available === true).length;
+  const list = el("div", { class: "rows harness-agents-list" });
+  for (const agent of agents) {
+    const installed = agent.available === true;
+    const ready = installed && agent.ready === true;
+    const markState = ready ? "ok" : installed ? "warn" : "idle";
+    const metaParts = [];
+    if (typeof agent.detail === "string" && agent.detail.trim()) {
+      metaParts.push(agent.detail.trim());
+    }
+    const caps = agentCapabilitySummary(agent);
+    if (caps) metaParts.push(caps);
+    const endNodes = [];
+    if (ready) {
+      endNodes.push(chip("Ready", "ok"));
+    } else if (installed) {
+      endNodes.push(chip("Installed", "warn"));
+    } else {
+      endNodes.push(chip("Not installed"));
+    }
+    if (installed && !ready && typeof agent.login_preset === "string" && agent.login_preset.trim()) {
+      endNodes.push(
+        el("a", {
+          class: "btn sm quiet",
+          href: "#/terminal?preset=" + encodeURIComponent(agent.login_preset.trim()),
+          text: "Sign in",
+        }),
+      );
+    }
+    list.append(
+      el(
+        "div",
+        {
+          class: "row" + (installed ? "" : " is-unavailable"),
+          attrs: {
+            "data-available-agent": String(agent.id),
+            "data-agent-installed": String(installed),
+            "data-agent-ready": String(ready),
+          },
+        },
+        mark(markState),
+        el(
+          "div",
+          { class: "row-main" },
+          el("span", { class: "row-title", text: agent.label || agent.id }),
+          metaParts.length ? el("span", { class: "row-meta", text: metaParts.join(" · ") }) : null,
+        ),
+        el("div", { class: "row-end harness-agent-end" }, endNodes),
+      ),
+    );
+  }
+  return el(
+    "div",
+    { class: "harness-agents-block", id: "settings-connected-agents" },
+    el(
+      "div",
+      { class: "agents-head" },
+      el("h3", { class: "agents-title", text: "Connected daemon agents" }),
+      el("span", {
+        class: "agents-count",
+        text: installedCount + " of " + agents.length + " installed",
+      }),
+    ),
+    list,
+  );
+}
+
+export const FREEHAND_PROVIDERS = [
+  { id: "default", label: "Default (FreeHand active connection)" },
+  { id: "vertex", label: "Google Vertex AI (gcloud ADC)" },
   { id: "openai-responses", label: "ChatGPT plan (openai-responses)" },
   { id: "openai-chat", label: "Local model (openai-chat)" },
   { id: "anthropic", label: "Anthropic API (anthropic)" },
   { id: "openai", label: "OpenAI API (openai)" },
   { id: "copilot", label: "GitHub Copilot (copilot)" },
+];
+
+export const SETTINGS_CHAT_MODES = [
+  { id: "chat", label: "Chat (conversational Q&A)" },
+  { id: "freeform", label: "Freeform (autonomous with all tools)" },
+  { id: "plan", label: "Plan (read-only planning & choices)" },
+  { id: "build", label: "Build (full editing & runs)" },
 ];
 
 const FREEHAND_EFFORTS = [
@@ -1662,20 +1796,36 @@ function buildHarnessPanel(props) {
     }),
   );
 
-  // Active engine selector cards
+  // Active engine selector cards (dynamically populated from available_agents)
+  const engineChoices = harnessChatEngineChoices(data);
   const engineGroup = el("div", {
     class: "choice-list",
     attrs: { role: "radiogroup", "aria-label": "Active chat engine" },
   });
-  for (const choice of ENGINE_CHOICES) {
+  for (const choice of engineChoices) {
     const selected = formState.chat_engine === choice.id;
+    const disabled = Boolean(saving || (!choice.available && !selected));
+    const statusChips = [];
+    if (selected) statusChips.push(chip("Selected", "accent"));
+    if (Array.isArray(data.available_agents) && data.available_agents.length && choice.id !== "classic") {
+      if (!choice.available) {
+        statusChips.push(chip("Not installed"));
+      } else if (choice.ready) {
+        statusChips.push(chip("Ready", "ok"));
+      } else {
+        statusChips.push(chip("Sign-in needed", "warn"));
+      }
+    }
     engineGroup.append(
       el(
         "button",
         {
-          class: "choice-card" + (selected ? " is-selected" : ""),
+          class:
+            "choice-card" +
+            (selected ? " is-selected" : "") +
+            (!choice.available ? " is-unavailable" : ""),
           type: "button",
-          disabled: Boolean(saving),
+          disabled,
           attrs: {
             role: "radio",
             "aria-checked": String(selected),
@@ -1688,7 +1838,7 @@ function buildHarnessPanel(props) {
           { class: "choice-card-head" },
           el("span", { class: "choice-radio", attrs: { "aria-hidden": "true" } }),
           el("span", { class: "choice-title", text: choice.title }),
-          selected ? chip("Selected", "accent") : null,
+          ...statusChips,
         ),
         el("p", { class: "choice-desc", text: choice.description }),
       ),
@@ -1696,7 +1846,13 @@ function buildHarnessPanel(props) {
   }
   p.body.append(engineGroup);
 
+  const connectedAgentsBlock = buildConnectedAgentsOverview(data.available_agents);
+  if (connectedAgentsBlock) {
+    p.body.append(connectedAgentsBlock);
+  }
+
   // FreeHand status badges
+  const fhSignedIn = Boolean(fh.logged_in || fh.vertex_configured);
   const badges = el(
     "div",
     { class: "harness-status-row", id: "settings-freehand-status" },
@@ -1705,8 +1861,11 @@ function buildHarnessPanel(props) {
     fh.available
       ? chip(fh.has_acp ? "ACP ready" : "ACP unavailable", fh.has_acp ? "ok" : "warn")
       : null,
+    fh.available && fh.vertex_configured
+      ? chip("Vertex AI ready (gcloud ADC)", "ok")
+      : null,
     fh.available
-      ? chip(fh.logged_in ? "Signed in" : "Not signed in", fh.logged_in ? "ok" : "")
+      ? chip(fhSignedIn ? "Signed in" : "Not signed in", fhSignedIn ? "ok" : "")
       : null,
     fh.available
       ? chip(
@@ -1822,9 +1981,31 @@ function buildHarnessPanel(props) {
     ),
   );
 
+  const chatModeSelect = el(
+    "select",
+    {
+      id: "settings-chat-mode",
+      disabled: Boolean(saving),
+      on: { change: (ev) => updateField("chat_mode", ev.target.value) },
+    },
+    SETTINGS_CHAT_MODES.map((opt) =>
+      el("option", {
+        value: opt.id,
+        text: opt.label,
+        selected: (formState.chat_mode || "chat") === opt.id,
+      }),
+    ),
+  );
+
   const grid = el(
     "div",
     { class: "harness-config-grid" },
+    el(
+      "div",
+      { class: "field" },
+      el("label", { class: "field-label", attrs: { for: "settings-chat-mode" }, text: "Default chat mode" }),
+      chatModeSelect,
+    ),
     el(
       "div",
       { class: "field" },
@@ -1908,6 +2089,12 @@ function buildHarnessPanel(props) {
         disabled: Boolean(installingBatteries),
         text: installingBatteries ? "Installing…" : "Install FreeHand Batteries",
         on: { click: () => onInstallBatteries && onInstallBatteries() },
+      }),
+      el("a", {
+        class: "btn sm quiet",
+        id: "settings-freehand-login-vertex",
+        href: "#/terminal?preset=freehand-login-vertex",
+        text: "Sign in with Vertex AI (Terminal)",
       }),
       el("a", {
         class: "btn sm quiet",
