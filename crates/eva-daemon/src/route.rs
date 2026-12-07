@@ -124,6 +124,64 @@ pub fn message_asks_agy_only(user_text: &str) -> bool {
     MESSAGE_CUES.iter().any(|c| joined.contains(&format!(" {c} ")))
 }
 
+/// Words in the owner's message or the task that mean work on existing code. A job with one of
+/// them stays in the project even when the model asked for the scratch folder: a one-off job that
+/// lands in the project only leaves files there, while project work that lands in the empty
+/// scratch folder cannot be done at all.
+const PROJECT_WORK_CUES: &[&str] = &[
+    "fix", "fixes", "fixing", "bug", "bugs", "refactor", "regression", "failing", "tests", "unit test", "the checks",
+    "repo", "repository", "codebase", "branch", "commit", "merge", "pull request", "deploy", "migration", "endpoint",
+    "the project", "my project", "our project", "the code", "our code", "the app", "the service", "src",
+];
+
+/// File endings of source and configuration files; a task that names such a file is project work.
+const PROJECT_FILE_ENDINGS: &[&str] = &[
+    "rs", "py", "ts", "tsx", "js", "jsx", "java", "kt", "go", "swift", "rb", "php", "cs", "c", "h", "cpp", "sql", "yml", "yaml",
+    "toml", "css", "html",
+];
+
+fn spaced_words(text: &str) -> String {
+    let low = text.to_lowercase();
+    let words: Vec<&str> = low.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    format!(" {} ", words.join(" "))
+}
+
+/// Ways the owner asks for the scratch folder by name ("from scratch" is not one of them).
+const SCRATCH_CUES: &[&str] = &["scratch folder", "scratch project", "scratch space", "scratch directory", "scratch dir", "scratch repo", "in scratch"];
+
+/// Words that mark a stand-alone job that makes something new: such a job runs in the scratch
+/// folder even when the model names no folder. Kept narrow on purpose; [`PROJECT_WORK_CUES`] win.
+const ONE_OFF_CUES: &[&str] = &[
+    "blender", "3d scene", "3d model", "3d render", "picture of", "image of", "drawing of", "illustration of", "render a picture",
+    "render one picture", "haiku", "poem",
+];
+
+/// The owner's own message asks for the scratch folder by name.
+pub fn message_asks_scratch(user_text: &str) -> bool {
+    let joined = spaced_words(user_text);
+    SCRATCH_CUES.iter().any(|c| joined.contains(&format!(" {c} ")))
+}
+
+/// The message or the task reads like a stand-alone job that makes something new.
+pub fn looks_like_one_off(user_text: &str, task: &str) -> bool {
+    [user_text, task].iter().any(|text| {
+        let joined = spaced_words(text);
+        ONE_OFF_CUES.iter().any(|c| joined.contains(&format!(" {c} ")))
+    })
+}
+
+/// The message or the task reads like work on existing code (see [`PROJECT_WORK_CUES`]).
+pub fn looks_like_project_work(user_text: &str, task: &str) -> bool {
+    [user_text, task].iter().any(|text| {
+        let joined = spaced_words(text);
+        PROJECT_WORK_CUES.iter().any(|c| joined.contains(&format!(" {c} ")))
+            || text.split_whitespace().any(|tok| {
+                let tok = tok.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+                matches!(tok.rsplit_once('.'), Some((name, ending)) if !name.is_empty() && PROJECT_FILE_ENDINGS.contains(&ending))
+            })
+    })
+}
+
 // ------------------------------------------------------------------------------------------------
 // What is installed (resolved the way wb resolves harness binaries)
 // ------------------------------------------------------------------------------------------------
@@ -504,7 +562,13 @@ pub struct Delegation {
 /// - profile: under `agy-only` always `agy-cli` (refused when agy is missing); otherwise a known
 ///   and installed profile, else `wb.default_profile` (pass [`effective_workbench`] so the owner's
 ///   first pick counts).
-/// - repo: an existing folder (absolute or `~/`), else `[workbench] default_repo`.
+/// - repo: an existing folder (absolute or `~/`) when one is named. Otherwise `[workbench]
+///   scratch_repo` (created when missing) when the owner asks for the scratch folder, or when the
+///   job does not read like work on existing code and either the model said `scratch` or the job
+///   reads like a stand-alone one-off. Everything else: `[workbench] default_repo`.
+/// What a job passes as `repo` to run in the scratch folder instead of a project.
+pub const SCRATCH_REPO_WORD: &str = "scratch";
+
 pub fn resolve_delegation(wb: &WorkbenchPluginConfig, stored: Option<&str>, action: &Value, user_text: &str, installed: &Installed) -> Delegation {
     let mut notes = Vec::new();
     let (mut policy, mut policy_from) = match stored.and_then(normalize_policy) {
@@ -554,13 +618,36 @@ pub fn resolve_delegation(wb: &WorkbenchPluginConfig, stored: Option<&str>, acti
 
     let default_repo = wb.default_repo.trim().to_string();
     let asked_repo = action["repo"].as_str().map(str::trim).filter(|s| !s.is_empty());
-    let repo = match asked_repo {
-        Some(r) if (std::path::Path::new(r).is_absolute() || r.starts_with("~/")) && expand_tilde(r).is_dir() => expand_tilde(r).display().to_string(),
-        Some(r) => {
-            notes.push(format!("The folder {} does not exist on the server, so Eva used {}.", clip(r, 80), repo_name(&default_repo)));
-            expand_tilde(&default_repo).display().to_string()
+    // Scratch or project. The owner's own words come first; then work on existing code stays in
+    // the project whatever the model asked; then the model's "scratch", or a one-off job for
+    // which it named no folder.
+    let task_text = action["task"].as_str().unwrap_or("");
+    let model_says_scratch = asked_repo.is_some_and(|r| r.eq_ignore_ascii_case(SCRATCH_REPO_WORD));
+    let no_folder_named = asked_repo.is_none() || model_says_scratch;
+    let project_work = looks_like_project_work(user_text, task_text);
+    let wants_scratch = no_folder_named
+        && (message_asks_scratch(user_text) || (!project_work && (model_says_scratch || looks_like_one_off(user_text, task_text))));
+    let repo = if wants_scratch {
+        let dir = wb.effective_scratch_repo();
+        let shown = dir.display().to_string();
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            refused = Some(format!("Eva could not create the scratch folder {}, so she did not start the run: {e}.", clip(&shown, 80)));
+        } else {
+            notes.push(format!("This job belongs to no project, so it runs in the scratch folder {}.", repo_name(&shown)));
         }
-        None => expand_tilde(&default_repo).display().to_string(),
+        shown
+    } else if model_says_scratch {
+        notes.push(format!("This reads like work on your project, so Eva used {} and not the scratch folder. Say \"in the scratch folder\" to run it there.", repo_name(&default_repo)));
+        expand_tilde(&default_repo).display().to_string()
+    } else {
+        match asked_repo {
+            Some(r) if (std::path::Path::new(r).is_absolute() || r.starts_with("~/")) && expand_tilde(r).is_dir() => expand_tilde(r).display().to_string(),
+            Some(r) => {
+                notes.push(format!("The folder {} does not exist on the server, so Eva used {}.", clip(r, 80), repo_name(&default_repo)));
+                expand_tilde(&default_repo).display().to_string()
+            }
+            None => expand_tilde(&default_repo).display().to_string(),
+        }
     };
     if refused.is_none() && !Path::new(&repo).is_dir() {
         refused = Some(format!("The repository folder {} does not exist on the server, so Eva did not start the run.", clip(&repo, 80)));
@@ -618,6 +705,7 @@ pub fn prompt_catalog(wb: &WorkbenchPluginConfig, policy: &str, installed: &Inst
         }
     }
     s.push_str(&format!("  Default repo: {}", wb.default_repo.trim()));
+    s.push_str("\n  Work on the owner's project or on existing code (fixing, changing, testing, reviewing) runs in the default repo: leave \"repo\" out. Only a stand-alone one-off job that belongs to no project and touches no existing file (a picture, a 3D scene, a quick experiment) uses \"repo\":\"scratch\": it then runs in Eva's scratch folder.");
     s
 }
 
@@ -1057,6 +1145,51 @@ pub(crate) mod tests {
         assert_eq!(d.profile, "omp-gemini");
         assert_eq!(d.repo, repo.display().to_string(), "a relative repo is not trusted");
 
+        // "scratch" runs in the scratch folder, made when missing; the project folder is left alone.
+        let scratch = dir.join("scratch-jobs");
+        let cfg_s = WorkbenchPluginConfig { scratch_repo: scratch.display().to_string(), ..wb_cfg(&repo) };
+        assert!(!scratch.exists());
+        let d = resolve_delegation(&cfg_s, None, &json!({"repo": "Scratch", "task": "x"}), "", &all);
+        assert_eq!(d.repo, scratch.display().to_string());
+        assert!(scratch.is_dir() && d.refused.is_none(), "{:?}", d.refused);
+        assert_eq!(d.notes, vec!["This job belongs to no project, so it runs in the scratch folder scratch-jobs.".to_string()]);
+        // Work on existing code stays in the project even when the model asked for scratch…
+        for (text, task) in [("Fix the failing login test", "x"), ("please do it", "Refactor src/auth.rs"), ("", "Update config.toml for the service"), ("Why does the deploy break?", "look into it")] {
+            let d = resolve_delegation(&cfg_s, None, &json!({"repo": "scratch", "task": task}), text, &all);
+            assert_eq!(d.repo, repo.display().to_string(), "{text} / {task}");
+            assert!(d.notes.len() == 1 && d.notes[0].contains("reads like work on your project") && d.notes[0].contains("demo-repo"), "{:?}", d.notes);
+        }
+        // …and "from scratch" is not a request for the scratch folder.
+        assert!(!message_asks_scratch("Rewrite the login page from scratch"));
+        let d = resolve_delegation(&cfg_s, None, &json!({"task": "Rewrite the login page"}), "Rewrite the login page from scratch", &all);
+        assert_eq!(d.repo, repo.display().to_string());
+        assert!(d.notes.is_empty(), "{:?}", d.notes);
+        // The owner's words, or a one-off job, reach the scratch folder even when the model names no folder.
+        for (text, task) in [("Start a job in the scratch folder: tidy the notes", "tidy the notes"), ("Make a 3D scene of a garden gnome with Blender", "create the scene"), ("do it", "Write a haiku about rain into a text file")] {
+            let d = resolve_delegation(&cfg_s, None, &json!({"task": task}), text, &all);
+            assert_eq!(d.repo, scratch.display().to_string(), "{text} / {task}");
+            assert_eq!(d.notes.len(), 1, "{:?}", d.notes);
+        }
+        // A one-off word inside project work does not move the work, and a named folder always wins.
+        let d = resolve_delegation(&cfg_s, None, &json!({"task": "Fix the Blender export bug"}), "The Blender export is broken, fix it", &all);
+        assert_eq!(d.repo, repo.display().to_string());
+        assert!(d.notes.is_empty(), "{:?}", d.notes);
+        let d = resolve_delegation(&cfg_s, None, &json!({"repo": repo.display().to_string(), "task": "Make a poem"}), "in the scratch folder", &all);
+        assert_eq!(d.repo, repo.display().to_string());
+        // …unless the owner says scratch. One-off jobs are not caught by the cues.
+        let d = resolve_delegation(&cfg_s, None, &json!({"repo": "scratch", "task": "Fix the script"}), "Try a fix in the scratch folder", &all);
+        assert_eq!(d.repo, scratch.display().to_string());
+        for (text, task) in [("Make a 3D scene of a garden gnome and render a picture", "Render a gnome scene with Blender to gnome.png"), ("Write a haiku about rain into a text file", "haiku.txt"), ("Draw a test picture of a prefix tree", "x")] {
+            assert!(!looks_like_project_work(text, task), "{text} / {task}");
+        }
+        // A scratch folder that cannot be made refuses the run; it does not fall back to the project.
+        let blocker = dir.join("a-file");
+        std::fs::write(&blocker, "x").unwrap();
+        let cfg_bad = WorkbenchPluginConfig { scratch_repo: blocker.join("under").display().to_string(), ..wb_cfg(&repo) };
+        let d = resolve_delegation(&cfg_bad, None, &json!({"repo": "scratch", "task": "x"}), "", &all);
+        assert!(d.refused.as_deref().unwrap_or("").contains("could not create the scratch folder"), "{:?}", d.refused);
+        assert_ne!(d.repo, repo.display().to_string());
+
         // agy-only from the message, from the model, from the owner: always agy-cli.
         let a = json!({"profile": "omp-claude", "task": "x"});
         let d = resolve_delegation(&cfg, None, &a, "Do this with agy", &all);
@@ -1102,6 +1235,7 @@ pub(crate) mod tests {
         let inst = Installed::with(&["omp", "agy"]);
         let c = prompt_catalog(&cfg, POLICY_DEFAULT, &inst);
         assert!(c.contains("delegate_forge") && c.contains("Route: Eva chooses"), "{c}");
+        assert!(c.contains(r#""repo":"scratch""#) && c.contains("belongs to no project") && c.contains("leave \"repo\" out"), "{c}");
         assert!(c.contains("- omp-gemini (default):") && c.contains("- agy-cli:") && c.contains("- omp-claude:"), "{c}");
         assert!(c.contains("Not installed: claude-cli, codex-cli, pi."), "{c}");
         assert!(c.contains("Default repo: /home/x/demo-repo") && c.contains("explain-loop = plan"), "{c}");

@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- **A scratch folder for jobs that belong to no project.** A one-off job started from chat, such as a picture, a 3D scene or a quick experiment, now runs in Eva's scratch folder instead of your main project, and Eva says so in the chat. The folder is `~/eva-scratch` unless `[workbench] scratch_repo` in `eva.toml` names another one, and Eva creates it the first time she needs it. Work that names a folder, and work on your main project, runs where it did before. See [docs/who-does-the-work.md](docs/who-does-the-work.md).
+
 ## [0.11.2] - 2026-12-07
 
 ### Added

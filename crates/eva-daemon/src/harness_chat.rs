@@ -1613,7 +1613,7 @@ impl Tool for StartWorkbenchRunTool {
     }
 
     fn description(&self) -> &str {
-        "Start a coding or engineering run in the Workbench (wb) for a task in a repository."
+        "Start a coding or engineering run in the Workbench (wb) for a task in a repository, or for a stand-alone one-off job (see repo)."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -1627,7 +1627,7 @@ impl Tool for StartWorkbenchRunTool {
                 },
                 "repo": {
                     "type": "string",
-                    "description": "Optional absolute or ~/ path to the target repository folder."
+                    "description": "Optional. Leave this out for any work on the owner's project or on existing code (fixing, changing, testing, reviewing): the run then uses the main project. Give an absolute or ~/ path only when the owner named another folder. Give \"scratch\" only for a stand-alone one-off job that makes something new and touches no existing file (a picture, a 3D scene, a quick experiment): it then runs in Eva's scratch folder."
                 },
                 "profile": {
                     "type": "string",

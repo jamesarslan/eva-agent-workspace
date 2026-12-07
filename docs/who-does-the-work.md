@@ -4,6 +4,19 @@ When you ask Eva for a bigger piece of work, such as a change in a code folder, 
 
 The **run route** decides which agent does that work. You can see and change it while Eva runs, without a restart.
 
+## Which folder a run works in
+
+A run works in the folder your message names. When it names none, Eva uses your main project: `default_repo` under `[workbench]` in `eva.toml`.
+
+Some jobs belong to no project: a picture, a 3D scene, a quick experiment. Eva starts those in her **scratch folder** instead, so they do not leave files in your project, and says so in the chat. The scratch folder is `~/eva-scratch` unless you set another one, and Eva creates it the first time she needs it:
+
+```toml
+[workbench]
+scratch_repo = "~/eva-scratch"
+```
+
+Work on existing code never goes there by mistake: when a message reads like project work (it talks about a fix, a bug, tests, a branch, a source file and the like), Eva uses your main project. You can always ask for the scratch folder yourself ("do this in the scratch folder"), and a folder you name always wins. The files a job made there can be listed and sent to you the same way as files from any other job.
+
 ## The two routes
 
 - **Default** ("Eva chooses"): Eva picks the agent for each run from the ones installed on your server. If your message names an agent that is installed, she uses it. Otherwise she uses her **first pick** (see below). If you ask for an agent that is not installed, she uses her first pick and says so in the chat.
