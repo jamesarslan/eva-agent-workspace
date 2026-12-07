@@ -174,6 +174,10 @@ pub struct ResumeOpts {
     pub timeout_override: Option<u64>,
     pub verify_cmd_override: Option<String>,
     pub max_loops_override: Option<u32>,
+    /// Only check the finished work of a held-back run again and deliver it. When the run is not
+    /// in that state (already delivered, never held back, held back for another reason) the
+    /// resume is refused and nothing changes, so a late press can never start a build.
+    pub recheck_only: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1385,6 +1389,9 @@ pub fn resume_run_with_opts(
     // newer wb no longer raises. Operator notes or another harness mean "work on it again", so
     // those build as before.
     let recheck_finished_work = held_back_with_finished_work(&rec, &cp) && reply.is_none() && opts.profile_override.is_none();
+    if opts.recheck_only && !recheck_finished_work {
+        return Err(not_held_back_message(&rec));
+    }
 
     // Apply optional live profile / timeout / verify-loop overrides
     if let Some(ref p) = opts.profile_override {
@@ -2462,6 +2469,14 @@ fn held_back_with_finished_work(rec: &InstanceRecord, cp: &CheckpointData) -> bo
         && rec.stage_id == "guardrails"
         && cp.plan_evidence.starts_with(FINAL_GUARD_BLOCKED_MARK)
         && !cp.awaiting_guard_approval
+}
+
+/// What `wb resume --recheck` says when the run is not held back with finished work.
+pub fn not_held_back_message(rec: &InstanceRecord) -> String {
+    format!(
+        "Run `{}` is not held back with finished work (its status is `{}`), so nothing was checked or built.",
+        rec.instance_id, rec.status
+    )
 }
 
 /// [`held_back_with_finished_work`] read from the record's stored checkpoint (false without one).

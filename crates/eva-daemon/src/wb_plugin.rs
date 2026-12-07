@@ -1060,7 +1060,7 @@ mod tests {
             "Held back: the check before delivery found 1 possible secret or hidden character in the changes. Nothing was committed. `wb status` with the run's id names the file and line. Remove it if it is real. Check again and deliver runs the checks again on the finished work, without building again. If the finding is still there, the run is held back again and nothing is delivered."
         );
         let plan = crate::approvals_exec::plan_for_card(&with, &cfg.workbench.wb_bin);
-        assert_eq!(plan.approve, vec![cfg.workbench.wb_bin.clone(), "resume".into(), can.into(), "--approve".into(), "--bg".into()]);
+        assert_eq!(plan.approve, vec![cfg.workbench.wb_bin.clone(), "resume".into(), can.into(), "--approve".into(), "--recheck".into(), "--bg".into()]);
         assert!(plan.decline.is_empty(), "dismissing runs nothing");
         let fx = crate::telegram::card_effect(&with);
         assert_eq!((fx.approve_label.as_str(), fx.decline_label.as_str()), ("Check again and deliver", "Dismiss"));
@@ -1081,13 +1081,13 @@ mod tests {
         assert!(matches!(d, crate::approvals_exec::Decided::Recorded(_)), "{d:?}");
         assert_eq!(std::fs::read_to_string(&calls).unwrap(), before);
 
-        // Approving the card with the action runs exactly `wb resume <id> --approve --bg`.
+        // Approving the card with the action runs exactly `wb resume <id> --approve --recheck --bg`.
         let d = crate::approvals_exec::decide(&cfg, &db, &with.id, true, None, &who, None).unwrap();
         let crate::approvals_exec::Decided::Ran(_, row) = d else { panic!("expected the command to run: {d:?}") };
         assert_eq!(row.state, "done", "{row:?}");
         let log = std::fs::read_to_string(&calls).unwrap();
         let resumes: Vec<&str> = log.lines().filter(|l| l.starts_with("resume")).collect();
-        assert_eq!(resumes, vec![format!("resume {can} --approve --bg").as_str()]);
+        assert_eq!(resumes, vec![format!("resume {can} --approve --recheck --bg").as_str()]);
 
         // The new process is recorded under the run id, with the chat it was asked from.
         let (pid, run_id, dot): (Option<i64>, Option<String>, Option<String>) = db
