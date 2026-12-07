@@ -982,6 +982,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         }
         features.push("run_start");
         features.push("run_reply");
+        features.push("run_approval_changes");
         return write_json(
             &mut stream,
             "200 OK",
@@ -1454,6 +1455,18 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                     }
                 };
                 let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                // A run's changed folder and agent, checked before anything is decided.
+                let changes = match st.approvals.iter().find(|a| a["id"].as_str() == Some(card_id)) {
+                    Some(card) if approve && card["status"] == "pending" => {
+                        match preview_run_changes(&st, card, &input["overrides"]) {
+                            Ok(c) => c,
+                            Err((status, code, sentence)) => {
+                                return write_json(&mut stream, status, &json!({ "ok": false, "code": code, "error": sentence }), false);
+                            }
+                        }
+                    }
+                    _ => None,
+                };
                 let Some(card) = st
                     .approvals
                     .iter_mut()
@@ -1466,6 +1479,29 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                         false,
                     );
                 };
+                if let Some((repo, profile)) = &changes {
+                    let mut payload: Value = card["action_payload_json"].as_str().and_then(|p| serde_json::from_str(p).ok()).unwrap_or(Value::Null);
+                    let name = repo.rsplit('/').next().unwrap_or(repo).to_string();
+                    let task = payload["run"]["task"].as_str().unwrap_or("").to_string();
+                    let workflow = payload["run"]["workflow"].as_str().unwrap_or("").to_string();
+                    let title = format!("Start a Workbench run in {name}");
+                    let body = format!(
+                        "Repository: {name} ({repo})\nAgent: {}\nWorkflow: {workflow}\nTask: {task}\nYou changed {} before approving.",
+                        preview_profile_label(profile),
+                        match (*repo != payload["run"]["repo"], *profile != payload["run"]["profile"]) {
+                            (true, true) => "the folder and the agent",
+                            (true, false) => "the folder",
+                            _ => "the agent",
+                        }
+                    );
+                    payload["summary"] = json!(title);
+                    payload["detail"] = json!(body);
+                    payload["run"]["repo"] = json!(repo);
+                    payload["run"]["profile"] = json!(profile);
+                    card["title"] = json!(title);
+                    card["body"] = json!(body);
+                    card["action_payload_json"] = json!(payload.to_string());
+                }
                 let new_status = if approve { "approved" } else { "declined" };
                 let decision_word = if approve { "approve" } else { "decline" };
                 card["status"] = json!(new_status);
@@ -3520,22 +3556,50 @@ fn stream_canned_chat(
 
     let lower_text = user_text.to_ascii_lowercase();
     if lower_text.contains("approval") {
-        let should_wait = lower_text.contains("wait");
-        let card_id = if should_wait {
+        // "... workbench run ...": a run waiting for approval, whose folder and agent can change.
+        let is_run = lower_text.contains("workbench run");
+        let should_wait = is_run || lower_text.contains("wait");
+        let card_id = if is_run {
+            "apr-run-wait-01"
+        } else if should_wait {
             "apr-harness-wait-01"
         } else {
             "apr-harness-01"
         };
         let cmd = "cargo test --workspace -- --nocapture --test-threads=1";
-        let payload_json = json!({
-            "tool": "run_command",
-            "summary": "Run a command in demo-repo",
-            "detail": cmd,
-            "workspace": "/home/user/demo-repo",
-            "dot_id": dot_id,
-            "thread_id": thread_id,
-            "turn_id": turn_id,
-        })
+        let run_task = "Make a small terminal game";
+        let (card_title, card_body) = if is_run {
+            (
+                "Start a Workbench run in demo-repo".to_string(),
+                format!("Repository: demo-repo (/home/user/demo-repo)\nAgent: Gemini on Vertex\nWorkflow: explain-loop\nTask: {run_task}"),
+            )
+        } else {
+            ("Run a command in demo-repo".to_string(), format!("Command:\n{cmd}"))
+        };
+        let payload_json = if is_run {
+            let policy = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).route_policy.clone();
+            let profile = if policy == "agy-only" { "agy-cli" } else { PREVIEW_FILE_PROFILE };
+            json!({
+                "tool": "start_workbench_run",
+                "summary": card_title,
+                "detail": card_body,
+                "workspace": "/home/user/demo-repo",
+                "dot_id": dot_id,
+                "thread_id": thread_id,
+                "turn_id": turn_id,
+                "run": { "repo": "/home/user/demo-repo", "profile": profile, "workflow": "explain-loop", "policy": policy, "task": run_task },
+            })
+        } else {
+            json!({
+                "tool": "run_command",
+                "summary": "Run a command in demo-repo",
+                "detail": cmd,
+                "workspace": "/home/user/demo-repo",
+                "dot_id": dot_id,
+                "thread_id": thread_id,
+                "turn_id": turn_id,
+            })
+        }
         .to_string();
         {
             let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -3550,6 +3614,8 @@ fn stream_canned_chat(
                     existing["action_payload_json"] = json!(payload_json);
                     existing["decided_at"] = Value::Null;
                     existing["decision_note"] = Value::Null;
+                    existing["title"] = json!(card_title);
+                    existing["body"] = json!(card_body);
                 }
             } else {
                 st.approvals.push(json!({
@@ -3557,8 +3623,8 @@ fn stream_canned_chat(
                     "dedupe_key": format!("harness-tool:{card_id}"),
                     "source_dot": dot_id,
                     "kind": "harness_tool",
-                    "title": "Run a command in demo-repo",
-                    "body": format!("Command:\n{cmd}"),
+                    "title": card_title,
+                    "body": card_body,
                     "action_payload_json": payload_json,
                     "status": "pending",
                     "created_at": "2026-12-03T16:39:00Z",
@@ -3580,7 +3646,7 @@ fn stream_canned_chat(
             "running": true,
             "outcome": null,
             "step": "Waiting for your approval",
-            "tool": "run_command",
+            "tool": if is_run { "start_workbench_run" } else { "run_command" },
             "model": "demo-model",
             "source": null,
             "started_at": "2026-12-03T16:40:01.000Z",
@@ -3591,7 +3657,8 @@ fn stream_canned_chat(
         });
         write_sse_event(stream, "activity", &approval_activity)?;
         if should_wait {
-            for _ in 0..80 {
+            // A run's card has two choices to make before approving: it waits longer.
+            for _ in 0..(if is_run { 400 } else { 80 }) {
                 let decided = {
                     let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.approvals
@@ -5054,11 +5121,68 @@ fn runs_list_json(fixture: &FixtureData, all_runs: &[Value], query: &str, machin
 }
 
 /// The folders the preview lets a run start in, as `run_folders` of `GET /api/workbench/route`.
-const PREVIEW_RUN_FOLDERS: [(&str, &str, &str); 3] = [
+const PREVIEW_RUN_FOLDERS: [(&str, &str, &str); 4] = [
     ("default", "/home/user/demo-repo", "demo-repo"),
     ("scratch", "/home/user/eva-scratch", "eva-scratch"),
     ("listed", "/home/user/work", "work"),
+    ("project", "/home/user/web-app", "web-app"),
 ];
+
+/// Checks the `overrides` of an approval in the preview the way Eva does: only a waiting
+/// `start_workbench_run` card, only `repo` and `profile`, a run folder and an installed agent the
+/// run route allows. Returns the final (repo, profile) or (status, code, sentence).
+fn preview_run_changes(st: &PreviewState, card: &Value, overrides: &Value) -> Result<Option<(String, String)>, (&'static str, &'static str, String)> {
+    let Some(map) = overrides.as_object() else {
+        return if overrides.is_null() { Ok(None) } else { Err(("400 Bad Request", "bad_overrides", "overrides must be an object with repo and/or profile.".into())) };
+    };
+    if map.keys().any(|k| k != "repo" && k != "profile") {
+        return Err(("400 Bad Request", "bad_overrides", "Only the folder (repo) and the agent (profile) of a run can be changed before approving.".into()));
+    }
+    let payload: Value = card["action_payload_json"].as_str().and_then(|p| serde_json::from_str(p).ok()).unwrap_or(Value::Null);
+    if card["kind"] != "harness_tool" || payload["tool"] != "start_workbench_run" || !payload["run"].is_object() {
+        return Err((
+            "422 Unprocessable Entity",
+            "overrides_not_allowed",
+            "Only a Workbench run's folder and agent can be changed before approving. Nothing was decided.".into(),
+        ));
+    }
+    let run = &payload["run"];
+    let field = |k: &str| map.get(k).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
+    let mut repo = run["repo"].as_str().unwrap_or("").to_string();
+    let mut profile = run["profile"].as_str().unwrap_or("").to_string();
+    if let Some(asked) = field("repo") {
+        let folder = if asked.eq_ignore_ascii_case("scratch") { "/home/user/eva-scratch".to_string() } else { asked.trim_end_matches('/').to_string() };
+        let inside = PREVIEW_RUN_FOLDERS.iter().any(|(_, root, _)| folder == *root || folder.strip_prefix(root).is_some_and(|rest| rest.starts_with('/')));
+        if !inside || folder.split('/').any(|part| part == "..") {
+            return Err((
+                "403 Forbidden",
+                "folder_not_allowed",
+                format!("Eva starts runs only in her default folder, the scratch folder, the folders of projects that are switched on, and the folders listed under `[workbench] run_folders` in eva.toml. Add {folder} to that list and restart Eva, or add it as a project. Nothing was decided."),
+            ));
+        }
+        repo = folder;
+    }
+    if let Some(asked) = field("profile").filter(|p| *p != profile) {
+        if run["policy"] == "agy-only" || st.route_policy == "agy-only" {
+            return Err(("409 Conflict", "agy_only", "Runs are set to Antigravity only, so the agent of this run cannot be changed. Nothing was decided.".into()));
+        }
+        if !PREVIEW_PROFILES.iter().any(|(id, _, _)| *id == asked) {
+            return Err(("422 Unprocessable Entity", "unknown_agent", format!("Eva has no agent called {asked}. Choose one of the agents on the card. Nothing was decided.")));
+        }
+        if !preview_profile_installed(st, &asked) {
+            return Err((
+                "422 Unprocessable Entity",
+                "agent_not_installed",
+                format!("{} is not installed on the server. Choose another agent. Nothing was decided.", preview_profile_label(&asked)),
+            ));
+        }
+        profile = asked;
+    }
+    if repo == run["repo"].as_str().unwrap_or("") && profile == run["profile"].as_str().unwrap_or("") {
+        return Ok(None);
+    }
+    Ok(Some((repo, profile)))
+}
 
 /// The runs the preview shows: the ones started from the form first, then the fixture's, with a
 /// waiting run that got a reply shown as working again.
@@ -5123,7 +5247,7 @@ fn launch_preview_run(fixture: &FixtureData, st: &mut PreviewState, body: &[u8])
         return Err(refusal(
             "403 Forbidden",
             "folder_not_allowed",
-            format!("Eva starts runs only in her default folder, the scratch folder and the folders listed under `[workbench] run_folders` in eva.toml. Add {folder} to that list and restart Eva."),
+            format!("Eva starts runs only in her default folder, the scratch folder, the folders of projects that are switched on, and the folders listed under `[workbench] run_folders` in eva.toml. Add {folder} to that list and restart Eva, or add it as a project."),
         ));
     }
     let workflow = match field("workflow").as_str() {

@@ -548,9 +548,12 @@ export function fetchApproval(id) {
   return request("/api/approvals/" + encodeURIComponent(id));
 }
 
-export function decideApproval(id, decision, note = "") {
+// `overrides`: a waiting Workbench run's changed folder and/or agent ({ repo, profile }), sent only
+// when the person changed something on the card; without it the request is what it always was.
+export function decideApproval(id, decision, note = "", overrides = null) {
   const body = { decision };
   if (note && note.trim()) body.note = note.trim();
+  if (overrides && typeof overrides === "object" && Object.keys(overrides).length) body.overrides = overrides;
   return request("/api/approvals/" + encodeURIComponent(id) + "/decide", {
     method: "POST",
     body,

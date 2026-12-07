@@ -9704,7 +9704,7 @@ fn new_run_form_and_reply_box_use_daemon_routes_labels_and_plain_words() {
 fn preview_starts_runs_in_allowed_folders_and_takes_replies() {
     const WAITING: &str = "run-20261203-150000-c3d4";
     const RUNNING: &str = "run-20261203-160000-a1b2";
-    const LIMIT: &str = "Eva starts runs only in her default folder, the scratch folder and the folders listed under `[workbench] run_folders` in eva.toml.";
+    const LIMIT: &str = "Eva starts runs only in her default folder, the scratch folder, the folders of projects that are switched on, and the folders listed under `[workbench] run_folders` in eva.toml.";
     let handle = spawn_preview_ready(PreviewScenario::Default);
     let addr = handle.addr();
 
@@ -9726,6 +9726,7 @@ fn preview_starts_runs_in_allowed_folders_and_takes_replies() {
             ("default", "/home/user/demo-repo", "demo-repo"),
             ("scratch", "/home/user/eva-scratch", "eva-scratch"),
             ("listed", "/home/user/work", "work"),
+            ("project", "/home/user/web-app", "web-app"),
         ]
     );
     assert!(route["run_folders"].as_array().unwrap().iter().all(|f| f["exists"] == true));
@@ -9744,7 +9745,7 @@ fn preview_starts_runs_in_allowed_folders_and_takes_replies() {
     assert_eq!(launch("nobody", "/home/user/demo-repo", "sdlc", "omp-gemini", "x").0, "HTTP/1.1 404 Not Found");
     for outside in ["/home/user/secret", "/home/user/work-private", "/home/user/work/../secret", "/"] {
         let sentence = assert_refusal(launch("eva", outside, "sdlc", "omp-gemini", "x"), "403 Forbidden", "folder_not_allowed", None);
-        assert!(sentence.starts_with(LIMIT) && sentence.ends_with("to that list and restart Eva."), "{sentence}");
+        assert!(sentence.starts_with(LIMIT) && sentence.ends_with("to that list and restart Eva, or add it as a project."), "{sentence}");
     }
     assert_refusal(launch("eva", "  ", "sdlc", "omp-gemini", "x"), "422 Unprocessable Entity", "folder_missing", None);
     assert_eq!(json_of(&http_get(addr, "/api/runs?scope=all&limit=100").2)["runs"].as_array().unwrap().len(), before, "a refused launch starts nothing");
@@ -9944,7 +9945,7 @@ fn new_run_form_and_reply_box_in_headless_browser() {
     press("new-run-start");
     await waitForState(() => byId("new-run-error"), "server refusal shown");
     forceRepo = "";
-    if (!text("new-run-error").includes("Eva starts runs only in her default folder, the scratch folder and the folders listed under `[workbench] run_folders` in eva.toml. Add /home/user/secret to that list and restart Eva.")) {
+    if (!text("new-run-error").includes("Eva starts runs only in her default folder, the scratch folder, the folders of projects that are switched on, and the folders listed under `[workbench] run_folders` in eva.toml. Add /home/user/secret to that list and restart Eva, or add it as a project.")) {
       issues.push("refusal sentence: " + text("new-run-error"));
     }
     if (!byId("new-run-error").querySelector('[role="alert"]')) issues.push("a refusal must be announced");
@@ -10071,6 +10072,236 @@ fn new_run_form_and_reply_box_in_headless_browser() {
         "/new-run.js",
         driver,
         "new-run-result",
+        &[("1280,800", false), ("390,844", true)],
+        20000,
+    );
+}
+
+#[test]
+fn run_approval_card_offers_folder_and_agent_with_labels_and_plain_words() {
+    let view = web_text("ui/view-chat.js");
+    let app = web_text("ui/app.js");
+    let api = web_text("ui/api.js");
+    let css = web_text("css/chat.css");
+
+    // Only a waiting start_workbench_run card with the daemon's `run` values gets the choices.
+    assert!(view.contains(r#"payload.tool !== "start_workbench_run""#) && view.contains("const run = payload.run;"));
+    // Two selects, each with a visible label tied to it; ids carry the card (it can show twice).
+    for (id, label) in [("approval-run-folder-", "Folder"), ("approval-run-agent-", "Agent")] {
+        assert!(view.contains(&format!(r#""{id}" + suffix"#)), "{id} must carry the card id");
+        assert!(view.contains(&format!(r#"el("label", {{ class: "field-label", attrs: {{ for: {} }}, text: "{label}" }})"#, if label == "Folder" { "folderId" } else { "agentId" })), "label {label}");
+    }
+    assert!(view.contains(r#"const suffix = card.id + (inline ? "-inline" : "");"#));
+    // The folders and agents come from the run route; none is written into the page.
+    assert!(view.contains("runFolderChoices(route)") && view.contains("runAgentChoices(route)"));
+    for id in ["omp-gemini", "claude-cli", "/home/user/work", "eva-scratch"] {
+        assert!(!view.contains(id), "ui/view-chat.js must not name {id}");
+    }
+    // Plain words, and the run route rule said out loud.
+    for words in ["(the folder Eva chose)", "Approving starts the run in ", "Runs are set to Antigravity only, so this run uses Antigravity.", "(not found on the server)"] {
+        assert!(view.contains(words), "ui/view-chat.js must say {words:?}");
+    }
+    assert!(view.contains(r#"disabled: disabled || onlyAgy"#), "under agy-only the agent cannot be changed");
+    // Only what changed is sent, and only with an approval; other clients send nothing new.
+    assert!(view.contains("if (folder && folder !== run.repo) out.repo = folder;") && view.contains("if (agent && agent !== run.profile) out.profile = agent;"));
+    assert!(view.contains(r#"onConfirmDecide(card.id, "approve", "", runOverrides())"#));
+    assert!(app.contains(r#"decision === "approve" ? overrides : null"#));
+    assert!(api.contains("if (overrides && typeof overrides === \"object\" && Object.keys(overrides).length) body.overrides = overrides;"));
+    assert!(app.contains("fetchWorkbenchRoute()") && app.contains("function ensureRunCardRoute()"));
+    // Phone width: the two fields share a row only when there is room, and long paths wrap.
+    assert!(css.contains(".approval-run-choices") && css.contains("minmax(min(100%, 220px), 1fr)"));
+    assert!(css.contains(".approval-run-path") && css.contains("overflow-wrap: anywhere"));
+    // The New run form names project folders as such.
+    assert!(web_text("ui/view-runs.js").contains(r#"label = name + " (project)""#));
+}
+
+#[test]
+fn preview_checks_a_runs_changed_folder_and_agent_like_eva() {
+    let handle = spawn_preview_ready(PreviewScenario::Default);
+    let addr = handle.addr();
+    let decide = |id: &str, body: Value| http_post(addr, &format!("/api/approvals/{id}/decide"), &body.to_string());
+    // A chat turn asks for a run and waits for the decision on its card.
+    let turn = std::thread::spawn(move || {
+        http_post(addr, "/api/dots/eva/chat/stream", &serde_json::json!({ "message": "Start a workbench run that needs approval" }).to_string())
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let card = loop {
+        let card = json_of(&http_get(addr, "/api/approvals/apr-run-wait-01").2)["approval"].clone();
+        if card["status"] == "pending" {
+            break card;
+        }
+        assert!(std::time::Instant::now() < deadline, "the run card did not appear");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let payload: Value = serde_json::from_str(card["action_payload_json"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["run"]["repo"], "/home/user/demo-repo");
+
+    for (overrides, status, code) in [
+        (serde_json::json!({ "repo": "/home/user/secret" }), "403 Forbidden", "folder_not_allowed"),
+        (serde_json::json!({ "repo": "/home/user/work/../secret" }), "403 Forbidden", "folder_not_allowed"),
+        (serde_json::json!({ "profile": "no-such-agent" }), "422 Unprocessable Entity", "unknown_agent"),
+        (serde_json::json!({ "profile": "codex-cli" }), "422 Unprocessable Entity", "agent_not_installed"),
+        (serde_json::json!({ "task": "Something else" }), "400 Bad Request", "bad_overrides"),
+    ] {
+        let sentence = assert_refusal(decide("apr-run-wait-01", serde_json::json!({ "decision": "approve", "overrides": overrides })), status, code, None);
+        assert!(sentence.ends_with("Nothing was decided.") || code == "bad_overrides", "{sentence}");
+    }
+    assert_eq!(json_of(&http_get(addr, "/api/approvals/apr-run-wait-01").2)["approval"]["status"], "pending");
+    // Another kind of card takes no overrides.
+    assert_refusal(
+        decide("apr-20261203-01", serde_json::json!({ "decision": "approve", "overrides": { "repo": "/home/user/work" } })),
+        "422 Unprocessable Entity",
+        "overrides_not_allowed",
+        None,
+    );
+
+    let (status, _, body) = decide("apr-run-wait-01", serde_json::json!({ "decision": "approve", "overrides": { "repo": "/home/user/web-app", "profile": "claude-cli" } }));
+    assert_eq!(status, "HTTP/1.1 200 OK", "{body}");
+    let card = json_of(&body)["card"].clone();
+    assert_eq!(card["title"], "Start a Workbench run in web-app");
+    assert!(card["body"].as_str().unwrap().contains("Agent: Claude subscription"), "{card}");
+    assert!(card["body"].as_str().unwrap().ends_with("You changed the folder and the agent before approving."), "{card}");
+    assert!(turn.join().unwrap().0.starts_with("HTTP/1.1 200"));
+    assert_eq!(json_of(&http_get(addr, "/api/approvals/apr-20261203-01").2)["approval"]["status"], "pending");
+    handle.stop();
+}
+
+#[test]
+fn run_approval_card_folder_and_agent_in_headless_browser() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("Skipping run approval card browser test: no headless browser installed");
+        return;
+    };
+
+    let driver = r##"
+    const byId = (id) => document.getElementById(id);
+    const sent = [];
+    const origFetch = window.fetch.bind(window);
+    window.fetch = (input, init) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (init && init.method === "POST" && url.endsWith("/decide")) sent.push({ url, body: JSON.parse(init.body) });
+      return origFetch(input, init);
+    };
+    function choose(node, value) {
+      node.focus();
+      node.value = value;
+      node.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    function labelled(node) {
+      const label = node && document.querySelector('label[for="' + node.id + '"]');
+      if (!label || !label.textContent.trim()) issues.push("no visible label for " + (node ? node.id : "a select"));
+      return label ? label.textContent.trim() : "";
+    }
+    function noOverflow(step) {
+      if (document.documentElement.scrollWidth > window.innerWidth + 1) {
+        issues.push(step + ": page wider than the window: " + document.documentElement.scrollWidth + " > " + window.innerWidth);
+      }
+      for (const s of document.querySelectorAll(".approval-run-choices select")) {
+        if (s.getBoundingClientRect().right > window.innerWidth + 1) issues.push(step + ": a select runs past the window");
+      }
+    }
+    async function askForRun() {
+      const input = await waitForState(
+        () => document.querySelector(".chat-thread-item") && byId("chat-input"),
+        "chat composer ready",
+      );
+      input.value = "Start a workbench run that needs approval";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      byId("chat-send-btn").click();
+      return waitForState(
+        () => {
+          const card = document.querySelector('.approval-card.is-inline[data-approval-id="apr-run-wait-01"][data-approval-status="pending"]');
+          return card && card.querySelector("select.approval-run-folder") ? card : null;
+        },
+        "run card with its choices",
+      );
+    }
+    // The preview asks with the same card each time: the newest answer holds the card that counts.
+    const live = () => {
+      const all = document.querySelectorAll('.approval-card.is-inline[data-approval-id="apr-run-wait-01"]');
+      return all.length ? all[all.length - 1] : null;
+    };
+
+    // 1. The card offers the folder and the agent, chosen as the run would use them.
+    let card = await askForRun();
+    if (card) {
+      const folder = card.querySelector("select.approval-run-folder");
+      const agent = card.querySelector("select.approval-run-agent");
+      if (labelled(folder) !== "Folder" || labelled(agent) !== "Agent") issues.push("labels must be Folder and Agent");
+      if (folder.value !== "/home/user/demo-repo") issues.push("folder preselected: " + folder.value);
+      if (agent.value !== "omp-gemini") issues.push("agent preselected: " + agent.value);
+      const folderValues = Array.from(folder.options).map((o) => o.value);
+      for (const want of ["/home/user/demo-repo", "/home/user/work", "/home/user/web-app"]) {
+        if (!folderValues.includes(want)) issues.push("folder missing: " + want + " in " + folderValues.join(","));
+      }
+      if (!Array.from(folder.options).some((o) => o.textContent === "web-app (project)")) issues.push("a project folder is named as one");
+      if (Array.from(agent.options).some((o) => o.value === "codex-cli")) issues.push("an agent that is not installed is not offered");
+      if (agent.disabled) issues.push("the agent can be changed under the default route");
+      noOverflow("run card");
+
+      // 2. Change both: the line above Approve follows, and approving sends only those two fields.
+      choose(folder, "/home/user/web-app");
+      choose(agent, "claude-cli");
+      const where = card.querySelector(".approval-run-where").textContent;
+      if (!where.includes("/home/user/web-app") || !where.includes("Claude subscription")) issues.push("where line: " + where);
+      const approve = Array.from(card.querySelectorAll("button")).find((b) => b.textContent.trim() === "Approve");
+      approve?.click();
+      await waitForState(() => live()?.getAttribute("data-approval-status") === "approved", "approved");
+      const want = { decision: "approve", overrides: { repo: "/home/user/web-app", profile: "claude-cli" } };
+      if (sent.length !== 1 || JSON.stringify(sent[0].body) !== JSON.stringify(want)) issues.push("decide body: " + JSON.stringify(sent));
+      const after = live()?.textContent || "";
+      if (!after.includes("Start a Workbench run in web-app") || !after.includes("You changed the folder and the agent before approving.")) {
+        issues.push("the decided card must show the final values: " + after);
+      }
+      if (live()?.querySelector("select")) issues.push("a decided card has no choices");
+    }
+
+    // 3. Approving without touching anything sends what every client always sent.
+    sent.length = 0;
+    card = await askForRun();
+    if (card) {
+      Array.from(card.querySelectorAll("button")).find((b) => b.textContent.trim() === "Approve")?.click();
+      await waitForState(() => live()?.getAttribute("data-approval-status") === "approved", "approved unchanged");
+      if (sent.length !== 1 || JSON.stringify(sent[0].body) !== JSON.stringify({ decision: "approve" })) issues.push("unchanged decide body: " + JSON.stringify(sent));
+      if (!(live()?.textContent || "").includes("Start a Workbench run in demo-repo")) issues.push("unchanged card title");
+    }
+    noOverflow("after deciding");
+
+    // 4. A scratch folder that does not exist yet is asked for by name (the server makes it); a
+    //    route without folders (an older Eva) gives no choices; agy-only offers Antigravity only.
+    const chat = await import("/ui/view-chat.js");
+    const run = { repo: "/home/user/demo-repo", profile: "omp-gemini", workflow: "explain-loop", policy: "default" };
+    const route = {
+      policy: "default",
+      run_profile: "omp-gemini",
+      profiles: [
+        { id: "omp-gemini", label: "Gemini on Vertex", installed: true, allowed: true },
+        { id: "claude-cli", label: "Claude subscription", installed: true, allowed: true },
+        { id: "agy-cli", label: "Antigravity (Gemini subscription)", installed: true, allowed: true },
+      ],
+      run_folders: [
+        { kind: "default", path: "/home/user/demo-repo", name: "demo-repo", exists: true, inside: true },
+        { kind: "scratch", path: "/home/user/eva-scratch", name: "eva-scratch", exists: false, inside: true },
+      ],
+    };
+    const fresh = chat.runCardChoices(run, route);
+    const scratchOption = fresh.folders.find((f) => f.path === "/home/user/eva-scratch");
+    if (!scratchOption || scratchOption.value !== "scratch") issues.push("a missing scratch folder must be asked for by name: " + JSON.stringify(fresh.folders));
+    if (JSON.stringify(chat.runCardOverrides(run, "scratch", "omp-gemini")) !== JSON.stringify({ repo: "scratch" })) issues.push("scratch override");
+    if (chat.runCardOverrides(run, run.repo, run.profile) !== null) issues.push("nothing changed must send no overrides");
+    const agy = chat.runCardChoices({ ...run, profile: "agy-cli", policy: "agy-only" }, route);
+    if (!agy.onlyAgy || agy.agents.map((a) => a.value).join() !== "agy-cli") issues.push("agy-only agents: " + JSON.stringify(agy.agents));
+    const odd = chat.runCardChoices({ ...run, repo: "/home/user/demo-repo/services/api" }, route);
+    if (odd.folders[0].value !== "/home/user/demo-repo/services/api" || !odd.folders[0].label.includes("(the folder Eva chose)")) issues.push("a folder inside an allowed one stays first: " + JSON.stringify(odd.folders));
+"##;
+
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::Default,
+        "#/",
+        "/run-approval-card.js",
+        driver,
+        "run-approval-card-result",
         &[("1280,800", false), ("390,844", true)],
         20000,
     );

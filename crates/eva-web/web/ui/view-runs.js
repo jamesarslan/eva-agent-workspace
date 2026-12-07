@@ -61,14 +61,15 @@ export function runFolderChoices(route) {
     .filter((f) => f && typeof f.path === "string" && f.path)
     .map((f) => {
       const name = f.name || f.path;
-      const kind = f.kind === "default" || f.kind === "scratch" ? f.kind : "listed";
+      const kind = f.kind === "default" || f.kind === "scratch" || f.kind === "project" ? f.kind : "listed";
       // The scratch folder is made the first time a run uses it, so it can be picked before it exists.
       const usable = f.exists !== false || kind === "scratch";
       let label = name;
       if (kind === "default") label = name + " (your main project)";
       else if (kind === "scratch") label = name + " (scratch folder, for one-off jobs)";
+      else if (kind === "project") label = name + " (project)";
       if (!usable) label += " (not found on the server)";
-      return { kind, path: f.path, name, usable, label };
+      return { kind, path: f.path, name, usable, label, exists: f.exists !== false };
     });
 }
 
@@ -276,7 +277,7 @@ function buildNewRunPanel(newRun, { onChange, onSubmit, onCancel, onRetryLoad })
         { class: "hint", id: "new-run-folder-hint" },
         "The run starts in ",
         whereNode,
-        ". Eva starts runs only in these folders; more can be listed under [workbench] run_folders in eva.toml.",
+        ". Eva starts runs only in these folders; more can be listed under [workbench] run_folders in eva.toml, or added as projects.",
       ),
     ),
     el(

@@ -217,6 +217,42 @@ pub fn project_folders(db: &EvaDb) -> HashSet<PathBuf> {
         .collect()
 }
 
+/// The folders of the projects that are switched on, as real paths. Runs may start in them and in
+/// folders inside them (`crate::run_folders`); a switched-off project's folder does not count.
+/// The folder rules of a chat turn are checked again each time, as `project_for_turn` does: a
+/// project folder that is gone, or that a link now turns into the home folder, the top of the
+/// disk or a folder holding Eva's data folder, is left out.
+pub fn switched_on_folders(db: &EvaDb) -> Vec<PathBuf> {
+    let home = Home::current();
+    let data_dir = db.data_dir();
+    list_projects(db)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| p.shown)
+        .filter_map(|p| canonicalize_clean(&p.folder).ok().filter(|c| c.is_dir()))
+        .filter(|c| check_project_folder(c, &home, &data_dir).is_ok())
+        .collect()
+}
+
+/// The project of a chat, as a run started from that chat sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunProject {
+    pub name: String,
+    pub folder: PathBuf,
+    pub switched_on: bool,
+}
+
+/// The project `thread_id` belongs to, for a run started from that chat: its folder is where the
+/// run starts when no folder is named. `None` for a chat in no project (or no chat at all).
+pub fn project_for_runs(db: &EvaDb, thread_id: &str) -> Option<RunProject> {
+    if thread_id.trim().is_empty() {
+        return None;
+    }
+    let project_id = db.get_thread(thread_id).ok()??.project_id?;
+    let project = get_project(db, &project_id).ok()??;
+    Some(RunProject { name: project.name, folder: PathBuf::from(project.folder), switched_on: project.shown })
+}
+
 /// Clean a project name: trimmed, one line, at most 80 characters. `None` when nothing is left.
 pub fn clean_name(raw: &str) -> Option<String> {
     let one_line: String = raw

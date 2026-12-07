@@ -120,17 +120,21 @@ pub struct DelegateOutcome {
 }
 
 /// Resolve repo, profile, workflow, and policy for a Workbench delegation without launching it.
+/// `chat` is `(dot_id, thread_id)` of the chat asking for it: a chat in a project starts its runs
+/// in the project's folder, exactly as [`delegate_forge`] will.
 pub fn preview_delegation(
     cfg: &EvaConfig,
     db: &EvaDb,
     params: &DelegateForgeParams,
     user_text: &str,
     env: &BinEnv,
+    chat: Option<(&str, &str)>,
 ) -> Delegation {
     let installed = Installed::probe(env);
     let stored = route::stored_policy(db).map(|(p, _)| p);
     let action_val = params.to_action_value();
-    route::resolve_delegation(&route::effective_workbench(cfg, db), stored, &action_val, user_text, &installed)
+    let project = chat.and_then(|(_, thread)| crate::projects::project_for_runs(db, thread));
+    route::resolve_delegation_in(&route::effective_workbench(cfg, db), stored, &action_val, user_text, &installed, project.as_ref())
 }
 
 /// Start a Workbench (`wb`) run after checking read-only lane and capability policy. `chat` is

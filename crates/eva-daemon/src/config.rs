@@ -395,6 +395,11 @@ pub struct WorkbenchPluginConfig {
     /// v0.9.4: profile used when the orchestrator names none, or one that is unknown / not installed.
     #[serde(default = "default_wb_profile")]
     pub default_profile: String,
+    /// The folders of the projects that are switched on. Never read from or written to eva.toml:
+    /// `crate::route::effective_workbench` fills it from the database, and `crate::run_folders`
+    /// lets runs start in these folders and inside them.
+    #[serde(skip)]
+    pub project_folders: Vec<PathBuf>,
 }
 
 impl WorkbenchPluginConfig {
@@ -1340,6 +1345,7 @@ impl Default for WorkbenchPluginConfig {
             run_folders: Vec::new(),
             run_policy: default_run_policy(),
             default_profile: default_wb_profile(),
+            project_folders: Vec::new(),
         }
     }
 }
