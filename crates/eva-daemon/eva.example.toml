@@ -45,6 +45,9 @@ watcher_id = "eva-sentinel"
 poll_interval_secs = 15
 stall_secs = 900
 default_repo = "."
+# Folder for one-off jobs that belong to no project (a picture, a 3D scene, an experiment), so they
+# do not write into default_repo. Eva creates it when first used.
+scratch_repo = "~/eva-scratch"
 # v0.9.4 run route: "default" (Eva chooses the agent per task) or "agy-only" (every run uses the
 # agy-cli profile, the Antigravity CLI on your Gemini subscription). Changing it in the app wins.
 run_policy = "default"

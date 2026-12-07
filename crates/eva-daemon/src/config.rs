@@ -378,6 +378,11 @@ pub struct WorkbenchPluginConfig {
     pub stall_secs: u64,
     #[serde(default = "default_repo")]
     pub default_repo: String,
+    /// Folder for one-off jobs that belong to no project (a picture, a 3D scene, an experiment),
+    /// so they do not write into `default_repo`. A job asks for it with `"repo": "scratch"`; the
+    /// folder is created when first used. Empty means the default, `~/eva-scratch`.
+    #[serde(default = "default_scratch_repo")]
+    pub scratch_repo: String,
     /// v0.9.4 run route: `"default"` (Eva chooses the agent per task) or `"agy-only"` (every run uses
     /// `agy-cli`). The owner's runtime choice (stored in the database) wins over this value.
     #[serde(default = "default_run_policy")]
@@ -388,6 +393,12 @@ pub struct WorkbenchPluginConfig {
 }
 
 impl WorkbenchPluginConfig {
+    /// The scratch folder for jobs that belong to no project; never empty.
+    pub fn effective_scratch_repo(&self) -> PathBuf {
+        let trimmed = self.scratch_repo.trim();
+        expand_tilde(if trimmed.is_empty() { DEFAULT_SCRATCH_REPO } else { trimmed })
+    }
+
     /// Default code folder path when configured; `None` when empty/whitespace so callers never
     /// hand an empty path to a program.
 #[allow(dead_code)]
@@ -1226,6 +1237,9 @@ fn default_watcher_id() -> String { "eva-sentinel".into() }
 fn default_poll_secs() -> u64 { 15 }
 fn default_stall_secs() -> u64 { 900 }
 fn default_repo() -> String { ".".into() }
+/// Where one-off jobs that belong to no project run unless `[workbench] scratch_repo` says otherwise.
+pub const DEFAULT_SCRATCH_REPO: &str = "~/eva-scratch";
+fn default_scratch_repo() -> String { DEFAULT_SCRATCH_REPO.into() }
 fn default_run_policy() -> String { "default".into() }
 fn default_wb_profile() -> String { "omp-gemini".into() }
 fn default_brief_hour() -> u32 { 7 }
@@ -1317,6 +1331,7 @@ impl Default for WorkbenchPluginConfig {
             poll_interval_secs: default_poll_secs(),
             stall_secs: default_stall_secs(),
             default_repo: default_repo(),
+            scratch_repo: default_scratch_repo(),
             run_policy: default_run_policy(),
             default_profile: default_wb_profile(),
         }
@@ -1688,6 +1703,7 @@ const WORKBENCH_KEYS: &[&str] = &[
     "poll_interval_secs",
     "stall_secs",
     "default_repo",
+    "scratch_repo",
     "run_policy",
     "default_profile",
 ];
@@ -2937,6 +2953,18 @@ timeout_secs = 45
         assert!(loaded.unknown_keys.is_empty(), "{:?}", loaded.unknown_keys);
         assert_eq!(loaded.config.connectors.slack_channels, vec!["general", "#bugs", "two words"]);
         assert_eq!(clean_slack_channels(&loaded.config.connectors.slack_channels), vec!["general", "bugs"]);
+    }
+
+    #[test]
+    fn the_scratch_folder_has_a_default_and_takes_a_configured_path() {
+        let d = WorkbenchPluginConfig::default();
+        assert_eq!(d.effective_scratch_repo(), expand_tilde("~/eva-scratch"));
+        let blank = WorkbenchPluginConfig { scratch_repo: "  ".into(), ..Default::default() };
+        assert_eq!(blank.effective_scratch_repo(), expand_tilde("~/eva-scratch"));
+        let set = WorkbenchPluginConfig { scratch_repo: "/srv/jobs".into(), ..Default::default() };
+        assert_eq!(set.effective_scratch_repo(), PathBuf::from("/srv/jobs"));
+        let cfg: EvaConfig = toml::from_str("[workbench]\nscratch_repo = \"~/one-off\"\n").unwrap();
+        assert_eq!(cfg.workbench.effective_scratch_repo(), expand_tilde("~/one-off"));
     }
 
     #[test]
