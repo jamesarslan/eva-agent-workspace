@@ -351,12 +351,13 @@ fn has_column(conn: &rusqlite::Connection, table: &str, column: &str) -> Result<
 
 /// `run_launches.dot_id` / `thread_id` (the chat a launch was asked for in, NULL when none) and
 /// `finished_notice_at` (when the "job finished" notice was sent, or the launch was settled without
-/// one). Added in place on older databases. Launches recorded before the upgrade are marked settled
+/// one) and `run_id` (wb's instance id, stored the first time the launch is paired with its run;
+/// NULL until then). Added in place on older databases. Launches recorded before the upgrade are marked settled
 /// in the same transaction, so the first poll after an upgrade does not announce old history.
 fn migrate_launch_origin(conn: &rusqlite::Connection) -> Result<(), String> {
     // Another process opening the same database at the same moment may add a column first: an
     // error is only an error when the column is still missing afterwards.
-    for col in ["dot_id", "thread_id"] {
+    for col in ["dot_id", "thread_id", "run_id"] {
         if !has_column(conn, "run_launches", col)? {
             if let Err(e) = conn.execute(&format!("ALTER TABLE run_launches ADD COLUMN {col} TEXT"), []) {
                 if !has_column(conn, "run_launches", col)? {

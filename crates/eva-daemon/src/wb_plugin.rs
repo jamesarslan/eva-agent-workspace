@@ -127,43 +127,87 @@ const LAUNCH_START_TOLERANCE_SECS: f64 = 300.0;
 /// Characters of the task shown in a notice.
 const FINISHED_TASK_CHARS: usize = 80;
 
-/// A launch record whose finished notice is still open.
-#[derive(Clone, Debug)]
-struct OpenLaunch {
-    id: String,
-    created: f64,
-    pid: i64,
-    repo: String,
-    dot_id: Option<String>,
-    thread_id: Option<String>,
+/// One launch Eva recorded (see `route::record_launch`): for the "job finished" notice,
+/// `check_runs` and `send_file`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LaunchRecord {
+    pub id: String,
+    pub created: f64,
+    pub pid: Option<i64>,
+    /// The folder the run was started in, as recorded (wb's own `repo` field is a name only).
+    pub repo: String,
+    pub dot_id: Option<String>,
+    pub thread_id: Option<String>,
+    /// wb's instance id, stored the first time the launch was paired with its run. From then on
+    /// the run is found by this id, also after `wb resume` or `wb approve` moved it to a new process.
+    pub run_id: Option<String>,
 }
 
-/// Launch records of the last [`FINISHED_NOTICE_MAX_AGE_DAYS`] days that have a process id and no
-/// finished notice yet.
-fn open_launches(db: &EvaDb) -> Result<Vec<OpenLaunch>, String> {
+impl LaunchRecord {
+    /// The wb run this launch started, if wb still lists it: by the stored run id when there is
+    /// one, else by process id and start time (see [`run_for_pid_at`]).
+    pub(crate) fn run<'a>(&self, instances: &'a [Value]) -> Option<&'a Value> {
+        match self.run_id.as_deref().filter(|r| !r.is_empty()) {
+            Some(run_id) => instances.iter().find(|i| i["instance_id"].as_str() == Some(run_id)),
+            None => self.pid.and_then(|pid| run_for_pid_at(pid, self.created, instances)),
+        }
+    }
+}
+
+const LAUNCH_COLS: &str = "id, created_at, pid, repo, dot_id, thread_id, run_id";
+
+fn launch_from(r: &rusqlite::Row) -> rusqlite::Result<LaunchRecord> {
+    Ok(LaunchRecord {
+        id: r.get(0)?,
+        created: crate::runs::parse_iso(&r.get::<_, String>(1)?).unwrap_or(0.0),
+        pid: r.get(2)?,
+        repo: r.get(3)?,
+        dot_id: r.get(4)?,
+        thread_id: r.get(5)?,
+        run_id: r.get(6)?,
+    })
+}
+
+fn launches_since_cutoff(db: &EvaDb, filter: &str, order: &str) -> Result<Vec<LaunchRecord>, String> {
     let conn = db.open_conn()?;
     let cutoff = (chrono::Utc::now() - chrono::Duration::days(FINISHED_NOTICE_MAX_AGE_DAYS))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut stmt = conn
-        .prepare(
-            "SELECT id, created_at, pid, repo, dot_id, thread_id FROM run_launches
-             WHERE finished_notice_at IS NULL AND pid IS NOT NULL AND created_at >= ?1
-             ORDER BY created_at",
-        )
+        .prepare(&format!("SELECT {LAUNCH_COLS} FROM run_launches WHERE created_at >= ?1 {filter} ORDER BY {order}"))
         .map_err(|e| format!("reading launch records failed: {e}"))?;
-    let rows = stmt
-        .query_map([cutoff], |r| {
-            Ok(OpenLaunch {
-                id: r.get(0)?,
-                created: crate::runs::parse_iso(&r.get::<_, String>(1)?).unwrap_or(0.0),
-                pid: r.get(2)?,
-                repo: r.get(3)?,
-                dot_id: r.get(4)?,
-                thread_id: r.get(5)?,
-            })
-        })
-        .map_err(|e| format!("reading launch records failed: {e}"))?;
+    let rows = stmt.query_map([cutoff], launch_from).map_err(|e| format!("reading launch records failed: {e}"))?;
     Ok(rows.flatten().collect())
+}
+
+/// Launch records of the last [`FINISHED_NOTICE_MAX_AGE_DAYS`] days that can be paired with a
+/// run (a process id or a run id) and have no finished notice yet.
+fn open_launches(db: &EvaDb) -> Result<Vec<LaunchRecord>, String> {
+    launches_since_cutoff(db, "AND finished_notice_at IS NULL AND (pid IS NOT NULL OR run_id IS NOT NULL)", "created_at")
+}
+
+/// Launches recorded in the last [`FINISHED_NOTICE_MAX_AGE_DAYS`] days, newest first, whether or
+/// not their finished notice went out.
+pub(crate) fn recent_launches(db: &EvaDb) -> Result<Vec<LaunchRecord>, String> {
+    launches_since_cutoff(db, "", "created_at DESC, rowid DESC")
+}
+
+/// Stores the run id of each launch paired with its run for the first time (by process id and
+/// start time), so later pairings no longer depend on the process id. Updates `launches` too.
+pub(crate) fn remember_run_ids(db: &EvaDb, launches: &mut [LaunchRecord], instances: &[Value]) {
+    for launch in launches.iter_mut().filter(|l| l.run_id.is_none()) {
+        let Some(run_id) = launch.run(instances).and_then(|i| i["instance_id"].as_str()).filter(|r| !r.is_empty()) else {
+            continue;
+        };
+        let run_id = run_id.to_string();
+        let stored = db.open_conn().and_then(|c| {
+            c.execute("UPDATE run_launches SET run_id = ?1 WHERE id = ?2 AND run_id IS NULL", rusqlite::params![run_id, launch.id])
+                .map_err(|e| e.to_string())
+        });
+        match stored {
+            Ok(_) => launch.run_id = Some(run_id),
+            Err(e) => eprintln!("eva-d: storing the run id of launch {} failed: {e}", launch.id),
+        }
+    }
 }
 
 /// Marks a launch's finished notice as settled; `true` only for the one caller that changed it,
@@ -183,14 +227,8 @@ pub(crate) fn json_secs(v: &Value) -> Option<f64> {
     v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
 }
 
-/// The wb run a launch started: same process id, started within [`LAUNCH_START_TOLERANCE_SECS`]
-/// of the launch record (the closest one when several qualify).
-fn run_of_launch<'a>(launch: &OpenLaunch, instances: &'a [Value]) -> Option<&'a Value> {
-    run_for_pid_at(launch.pid, launch.created, instances)
-}
-
 /// The wb run started by process `pid` closest to `created` (epoch seconds), within
-/// [`LAUNCH_START_TOLERANCE_SECS`]. The pairing behind the "job finished" notice and `check_runs`.
+/// [`LAUNCH_START_TOLERANCE_SECS`]. How a launch is paired with its run before its run id is known.
 pub(crate) fn run_for_pid_at(pid: i64, created: f64, instances: &[Value]) -> Option<&Value> {
     instances
         .iter()
@@ -199,43 +237,6 @@ pub(crate) fn run_for_pid_at(pid: i64, created: f64, instances: &[Value]) -> Opt
         .filter(|(_, gap)| *gap <= LAUNCH_START_TOLERANCE_SECS)
         .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
         .map(|(i, _)| i)
-}
-
-/// One launch Eva recorded (see `route::record_launch`), for `check_runs` and `send_file`.
-#[derive(Clone, Debug)]
-pub(crate) struct LaunchRecord {
-    pub created: f64,
-    pub pid: Option<i64>,
-    /// The folder the run was started in, as recorded (wb's own `repo` field is a name only).
-    pub repo: String,
-}
-
-impl LaunchRecord {
-    /// The wb run this launch started, if wb still lists it.
-    pub(crate) fn run<'a>(&self, instances: &'a [Value]) -> Option<&'a Value> {
-        self.pid.and_then(|pid| run_for_pid_at(pid, self.created, instances))
-    }
-}
-
-/// Launches recorded in the last [`FINISHED_NOTICE_MAX_AGE_DAYS`] days, newest first, whether or
-/// not their finished notice went out.
-pub(crate) fn recent_launches(db: &EvaDb) -> Result<Vec<LaunchRecord>, String> {
-    let conn = db.open_conn()?;
-    let cutoff = (chrono::Utc::now() - chrono::Duration::days(FINISHED_NOTICE_MAX_AGE_DAYS))
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let mut stmt = conn
-        .prepare("SELECT created_at, pid, repo FROM run_launches WHERE created_at >= ?1 ORDER BY created_at DESC, rowid DESC")
-        .map_err(|e| format!("reading launch records failed: {e}"))?;
-    let rows = stmt
-        .query_map([cutoff], |r| {
-            Ok(LaunchRecord {
-                created: crate::runs::parse_iso(&r.get::<_, String>(0)?).unwrap_or(0.0),
-                pid: r.get(1)?,
-                repo: r.get(2)?,
-            })
-        })
-        .map_err(|e| format!("reading launch records failed: {e}"))?;
-    Ok(rows.flatten().collect())
 }
 
 /// The task as one short line: first non-empty line, at most [`FINISHED_TASK_CHARS`] characters.
@@ -341,10 +342,10 @@ pub fn finished_notice_text(inst: &Value, launch_repo: &str) -> (String, String)
 /// in the chat it was started from (when known) and one Telegram note (returned); a run that
 /// failed or stopped is settled silently (failures raise their own cards). Runs still going are
 /// left for a later poll.
-fn post_finished_notices(db: &EvaDb, open: &[OpenLaunch], instances: &[Value]) -> Result<Vec<String>, String> {
+fn post_finished_notices(db: &EvaDb, open: &[LaunchRecord], instances: &[Value]) -> Result<Vec<String>, String> {
     let mut notes = Vec::new();
     for launch in open {
-        let Some(inst) = run_of_launch(launch, instances) else {
+        let Some(inst) = launch.run(instances) else {
             continue;
         };
         let status = inst["status"].as_str().unwrap_or("");
@@ -451,12 +452,13 @@ pub fn poll_workbench_into_inbox(cfg: &WorkbenchPluginConfig, db: &EvaDb) -> Res
         }
     }
     let pending_ids = db.list_pending_wb_failure_run_ids()?;
-    let open = open_launches(db)?;
+    let mut open = open_launches(db)?;
     let mut finished = Vec::new();
     if !pending_ids.is_empty() || !open.is_empty() {
         let status_val = fetch_wb_status(cfg);
         let instances = status_val.get("instances").and_then(|v| v.as_array()).cloned().unwrap_or_default();
         close_resolved_failure_cards(db, &pending_ids, &instances)?;
+        remember_run_ids(db, &mut open, &instances);
         finished = post_finished_notices(db, &open, &instances)?;
     }
     Ok(WorkbenchPoll { cards: added, finished })
@@ -961,6 +963,61 @@ mod tests {
         let p = poll_workbench_into_inbox(&f.cfg, &f.db).unwrap();
         assert_eq!(p.finished.len(), 1);
         assert!(p.finished[0].ends_with("Run: run-20261206-101500-abcd"), "{}", p.finished[0]);
+    }
+
+    fn stored_run_id(db: &EvaDb) -> Option<String> {
+        db.open_conn().unwrap().query_row("SELECT run_id FROM run_launches", [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn a_launch_keeps_its_run_when_the_run_moves_to_a_new_process() {
+        let f = FinishedFixture::new("resumed");
+        let thread = f.db.create_thread("eva", "lamp").unwrap();
+        f.launch(4646, Some(("eva", &thread.id)));
+        let started = crate::runs::now_epoch();
+        let ours = "run-20261206-101500-abcd";
+        let other = "run-20261206-101600-eeee";
+
+        // First pairing by process id and start time stores the run id.
+        f.set_instances(vec![run_instance(ours, 4646, started, "running", "BUILD", "")]);
+        assert!(poll_workbench_into_inbox(&f.cfg, &f.db).unwrap().finished.is_empty());
+        assert_eq!(stored_run_id(&f.db).as_deref(), Some(ours));
+
+        // `wb resume` moved our run to a new process, and another run that started close to the
+        // launch now has the old process id. It is not taken for ours.
+        f.set_instances(vec![
+            run_instance(ours, 7777, started, "running", "BUILD", ""),
+            run_instance(other, 4646, started + 60.0, "completed", "VERIFIED", "[check=pass, state=verified, commit=abc1234]"),
+        ]);
+        assert!(poll_workbench_into_inbox(&f.cfg, &f.db).unwrap().finished.is_empty(), "the other run was taken for ours");
+        assert!(f.db.list_messages_for_thread("eva", &thread.id, 20).unwrap().is_empty());
+        let eva_cfg = crate::config::EvaConfig { workbench: f.cfg.clone(), ..Default::default() };
+        let listed = crate::job_files::check_runs_text(&eva_cfg, &f.db, None);
+        assert!(listed.contains(&format!("Run: {ours}")) && listed.contains("still running"), "{listed}");
+        assert!(!listed.contains(other), "{listed}");
+
+        // When our run finishes under its new process, the notice still comes, once.
+        f.set_instances(vec![
+            run_instance(ours, 7777, started, "completed", "VERIFIED", "Delivered. [check=pass, state=verified, commit=abc1234]"),
+            run_instance(other, 4646, started + 60.0, "completed", "VERIFIED", "[check=pass, state=verified, commit=abc1234]"),
+        ]);
+        assert_eq!(poll_workbench_into_inbox(&f.cfg, &f.db).unwrap().finished, vec![CHECKED_TEXT.to_string()]);
+        assert!(poll_workbench_into_inbox(&f.cfg, &f.db).unwrap().finished.is_empty());
+        assert_eq!(f.db.list_messages_for_thread("eva", &thread.id, 20).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_stored_run_id_that_wb_no_longer_lists_does_not_fall_back_to_the_process_id() {
+        let f = FinishedFixture::new("gone");
+        f.launch(4747, Some(("eva", "")));
+        let started = crate::runs::now_epoch();
+        f.set_instances(vec![run_instance("run-20261206-101500-abcd", 4747, started, "running", "BUILD", "")]);
+        poll_workbench_into_inbox(&f.cfg, &f.db).unwrap();
+        assert_eq!(stored_run_id(&f.db).as_deref(), Some("run-20261206-101500-abcd"));
+        // Our run is gone from wb's list; a later run reuses the process id within the window.
+        f.set_instances(vec![run_instance("run-20261206-101700-ffff", 4747, started + 120.0, "completed", "VERIFIED", "[check=pass, state=verified, commit=abc1234]")]);
+        assert!(poll_workbench_into_inbox(&f.cfg, &f.db).unwrap().finished.is_empty());
+        assert_eq!(stored_run_id(&f.db).as_deref(), Some("run-20261206-101500-abcd"));
     }
 
     #[test]
