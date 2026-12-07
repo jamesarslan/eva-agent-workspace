@@ -116,13 +116,15 @@ A folder is a project. Add it once with `eva project add <folder>`: its chats ar
 
 ## What it does
 
-- **Software factory.** `eva look <folder>` inspects a folder read-only and proposes how to check a change. `eva factory new --folder <folder> --name <name> --check "<command>"` saves a recipe (at least one check). `eva factory run <name> "<task>"` starts a `wb` run in its own Git worktree with a worker installed on the machine (Claude Code, Codex, Antigravity, Pi and others). Optional extras: a plan critic, three read-only reviewers, a test that must fail before the fix, and repair loops when checks fail. `wb` never pushes.
-- **Chat that asks first.** When a chat wants to run a command or a plugin tool that is not allowed on its own, it pauses on a card with the exact step. Text from files, web pages and tools is treated as data, never as instructions.
+- **Software factory.** `eva look <folder>` inspects a folder read-only and proposes how to check a change. `eva factory new --folder <folder> --name <name> --check "<command>"` saves a recipe (at least one check). `eva factory run <name> "<task>"` starts a `wb` run in its own Git worktree with a worker installed on the machine (Claude Code, Codex, FreeHand, Antigravity, Pi and others). You can also start a run straight from Chat (**Start run…**) across `explain-loop`, `sdlc` and `direct` workflows; with no project selected, Eva provisions a Git scratch workspace automatically. Optional extras: a plan critic, three read-only reviewers, a test that must fail before the fix, and repair loops when checks fail. `wb` never pushes.
+- **Multi-agent Chat, Microsoft FreeHand, and Freeform mode.** Switch who answers right above the Chat composer — **Eva Native**, **FreeHand** (ACP stdio primary with NDJSON fallback), **Oh-My-Pi (OMP)**, **Claude Code**, **Codex CLI**, or **Antigravity** — with live readiness dots and four modes (**Chat**, **Freeform**, **Plan**, **Build**). FreeHand supports Google Vertex AI (gcloud ADC), ChatGPT/OpenAI, Anthropic, GitHub Copilot, and isolated local OpenAI-compatible models, plus built-in pure-Rust batteries (`eva freehand setup`, `eva freehand status`, `eva hook freehand-pre-bash`, `eva mcp serve`, and `POST /api/local/mcp` with 16 Eva tools, 5 skills, and 5 slash commands).
+- **Chat that asks first, interactive questions, and inline images.** When a chat wants to run a command or a plugin tool that is not allowed on its own, it pauses on a card with the exact step; repeatable tools (such as plugin calls, concrete non-shell commands, file writes/edits, and sending files) also offer **Allow for this chat**, scoped strictly to that thread while keeping new chats and broad shells safe. Structured multi-question cards (`ask_user` and `update_todo`, plus normalizers for OMP and Claude `AskUserQuestion`) work in Web Chat and `eva chat`. Generated images and files are served safely via authenticated `GET /api/files/artifact` and render inline in Web Chat with lightbox zoom under Eva's strict CSP. Text from files, web pages and tools is treated as data, never as instructions.
+- **Interactive Web Terminal (`#/terminal`).** Pure-Rust PTY terminal (`eva-terminal`) built into `eva-d` with single-use 15-second WebSocket attach tickets, origin checks, a default cap of 4 concurrent sessions, environment sanitization, audit logging, and 10 safe quick-command presets for vendor logins (`freehand login`, Vertex AI ADC) and diagnostics (`eva doctor`, `eva plugins list`).
 - **Web interface and phone.** Built into `eva-d`, light and dark, works at phone width, and sends a strict Content Security Policy (`default-src 'none'`) with no requests to other sites. A native iPhone app (chat, approvals inbox, voice notes, an Ops area) is coming to TestFlight as a public beta in the coming weeks; it is not available yet. Today the web interface works in a phone's browser, and `eva phone` at the computer pairs a phone that has the app. See [docs/phone.md](docs/phone.md). When Eva runs on a server, `eva setup --server` there sets it up, lets it listen on the network and prints a one-time link that signs in the browser on your laptop; `eva connect` prints a new link later. See [docs/server.md](docs/server.md).
-- **A server you use from your laptop.** `eva setup --server` puts Eva on the network and ends with a one-time link that signs in the browser on your laptop; `eva connect` makes a new link at any time. In Docker, server mode (`deploy/docker/server-up.sh`) runs Eva as your own user, so she can use the agent tools already installed in your home folder. From the browser you start runs (**New run**), answer the ones that wait for you, and approve a chat's request with the folder and agent you choose. Runs start only in folders you allow. See [Run Eva on a server](docs/server.md).
+- **A server you use from your laptop.** `eva setup --server` puts Eva on the network and ends with a one-time link that signs in the browser on your laptop; `eva connect` makes a new link at any time. In Docker, server mode (`deploy/docker/server-up.sh`) runs Eva as your own user, so she can use the agent tools already installed in your home folder. From the browser you start runs (**New run** or **Start run…** in Chat), answer the ones that wait for you, and approve a chat's request with the folder and agent you choose. Runs start only in folders you allow. See [Run Eva on a server](docs/server.md).
 - **Other computers over SSH.** `eva machines add|pair|check` uses your installed OpenSSH and reports whether a hybrid post-quantum key exchange was negotiated. Factories and runs on other machines show a machine badge.
 - **Local models.** `eva hardware`, `eva recommend`, `eva engines`, `eva models` and `eva serve` go from checking your hardware to a model server on loopback. A server you already run (such as Ollama or `llama-server`) is reused. Models are tried in the order you set; a backup lane can be read-only.
-- **Routines, packs, templates, plugins.** Routines run a request by hand, on a schedule or after a run, and never write files or run commands unattended. Five optional packs, a template gallery, MCP plugins with keys in the credential vault, and read-only import of ChatGPT and Claude exports.
+- **Routines, packs, templates, plugins.** Routines run a request by hand, on a schedule or after a run, and never write files or run commands unattended. Five optional packs, a template gallery, MCP plugins managed in the Web UI or CLI (`eva plugins add|enable|disable|test|allow`) with keys in the credential vault, and read-only import of ChatGPT and Claude exports.
 - **Release bundles and hosting.** `cargo run -p xtask -- dist` builds deterministic archives with `SHA256SUMS`. `Dockerfile`, `docker-compose.yml` and `deploy/` cover Docker, systemd and VPS hosting.
 
 ## Recommended local model
@@ -131,9 +133,9 @@ For agent work on your own computer we recommend Qwen4-35B-A3B-Pi-Agent, an Apac
 
 ## Sign-ins and keys
 
-Vendor command-line tools (such as Claude Code, Codex, Antigravity and `gcloud`) keep their own sign-ins on the machine. Eva runs those tools directly and does not read, copy, proxy or store vendor subscription tokens.
+Vendor command-line tools (such as Claude Code, Codex, FreeHand, Antigravity and `gcloud`) keep their own sign-ins on the machine. Eva runs those tools directly and does not read, copy, proxy or store vendor subscription tokens.
 
-API keys and plugin secrets go into your operating system's credential vault (Secret Service on Linux, Keychain on macOS, Credential Manager on Windows). By default `eva-d` binds to `127.0.0.1:4310`, and nothing is sent off your computer until you configure a remote model lane, an SSH machine or an optional connector. See [docs/privacy-and-security.md](docs/privacy-and-security.md).
+API keys and plugin secrets go into your operating system's credential vault (Secret Service on Linux, Keychain on macOS, Credential Manager on Windows), with an owner-only (`mode 0600`) `<EVA_HOME>/plugin-secrets.json` fallback on headless servers where no system vault is available. By default `eva-d` binds to `127.0.0.1:4310`, and nothing is sent off your computer until you configure a remote model lane, an SSH machine or an optional connector. See [docs/privacy-and-security.md](docs/privacy-and-security.md).
 
 ## Other computers over SSH
 
@@ -175,28 +177,29 @@ The workspace crates are listed in `Cargo.toml`:
 | `crates/eva-catalog` | Reads and validates the built-in model catalog and inspects model files on disk. |
 | `crates/eva-cli` | The `eva` command-line binary. |
 | `crates/eva-control` | Changes the running Eva from the command line (the model order and who does the work for new runs), shared by `eva` and `wb`. |
-| `crates/eva-daemon` | The background service `eva-d` (HTTP API, embedded web UI, chat, router, harness chat mode, routines, runs). |
+| `crates/eva-daemon` | The background service `eva-d` (HTTP/WS API, embedded web UI, multi-agent chat, FreeHand harness, MCP server, artifacts, Web Terminal routes, router, routines, runs). |
 | `crates/eva-doctor` | Independent environment health checks (`id`, `title`, `status`, `detail`, `fix`). |
 | `crates/eva-endpoints` | Finds and checks running model servers on loopback or a given address. |
 | `crates/eva-engines` | Selects, downloads, verifies, and installs local model server builds. |
 | `crates/eva-evals` | Repeatable set of small tasks that measures how well Eva's harness works with a given model. |
 | `crates/eva-factory` | Saved code factory recipes, autonomy levels, folder trust, run limits, and `wb` engine mapping. |
 | `crates/eva-hardware` | Detects local CPU, RAM, and GPU hardware and classifies model memory fit. |
-| `crates/eva-harness` | Agent loop that lets a model work on a task with tools, context-sized prompts, and saved sessions. |
-| `crates/eva-kits` | Project starter kits checked and planned before writing files. |
+| `crates/eva-harness` | Agent loop that lets a model work on a task with tools, structured questions (`ask_user`), checklists (`update_todo`), context-sized prompts, and saved sessions. |
+| `crates/eva-kits` | Project starter kits checked and planned before writing files, plus embedded Microsoft FreeHand skills and slash commands. |
 | `crates/eva-local` | Shared JSON response shapes for `/api/local/*` across interfaces. |
 | `crates/eva-lookaround` | Read-only survey of a code folder: languages, build tools, CI commands, agent rules, risks, and proposed checks (`eva look`). |
 | `crates/eva-machines` | SSH machine identities, remote system detection, key exchange reporting, and loopback forwards. |
-| `crates/eva-mcp` | Connects MCP plugin servers (`stdio` and Streamable HTTP) to `eva-harness` as tools. |
+| `crates/eva-mcp` | MCP client and server (`stdio` and Streamable HTTP) connecting plugin servers to `eva-harness` and exposing Eva workspace tools over MCP. |
 | `crates/eva-model-vertex` | Gemini on Vertex AI client for the harness using the vendor `gcloud` sign-in. |
 | `crates/eva-packs` | Five optional use-case packs planned for your hardware and fetched only when you choose them. |
 | `crates/eva-pair` | Connecting a phone or a browser on another computer: one-time codes, the addresses that reach this computer, the phone's pairing link and its QR code, and the browser's link. |
-| `crates/eva-plugins` | MCP plugin catalog, named accounts, OS vault secret storage, `allowed_tools`, and launch planning. |
+| `crates/eva-plugins` | MCP plugin catalog, named accounts, OS vault and headless fallback secret storage, `allowed_tools`, harness enablement, and launch planning. |
 | `crates/eva-recommend` | Pure model recommendation for a given hardware description. |
 | `crates/eva-router` | Chooses a model lane for each request and fails over in order. |
 | `crates/eva-sessions` | Read-only reader for earlier sessions from other agent tools and ChatGPT/Claude exports. |
 | `crates/eva-setup` | First-time setup, per-user start-up unit registration, side-by-side detection, and removal plans. |
 | `crates/eva-templates` | Template gallery: chat starters, work recipes, and code factory jobs. |
+| `crates/eva-terminal` | Interactive PTY terminal sessions, single-use WebSocket attach tickets, environment sanitization, audit events, and safe quick-command presets. |
 | `crates/eva-turns` | Runs one harness turn over configured model lanes with read-only backup lane enforcement and failover events. |
 | `crates/eva-web` | Embedded static web interface assets and loopback preview server. |
 | `crates/eva-webtools` | Built-in HTML-to-Markdown web page reader, SSRF address checks, and optional Firecrawl-compatible search/reader tools. |

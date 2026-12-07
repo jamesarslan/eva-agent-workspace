@@ -1,6 +1,6 @@
 # Newer Daemon API Routes and Feature Flags
 
-This page lists the daemon routes for the safety level, code factories, looking at a folder, the unified routines list, projects, phone pairing, the model order, the run route, and the feature flags apps read at start.
+This page lists the daemon routes for the safety level, code factories, looking at a folder, the unified routines list, projects, phone pairing, the model order, the run route, harness and FreeHand settings, interactive questions, safe artifacts, Web Terminal, the Eva MCP server, plugin account management, session-scoped tool approvals, and the feature flags apps read at start.
 
 Every route below except `GET /api/health` and `POST /api/pair/claim` requires the sign-in bearer token (`Authorization: Bearer <token>`) and enforces Cloudflare Zero Trust Access when configured.
 
@@ -21,7 +21,7 @@ Response (`200 OK`):
 ```json
 {
   "service": "eva-d",
-  "version": "0.11.0",
+  "version": "0.14.0",
   "status": "ok",
   "features": [
     "chat_stream",
@@ -49,7 +49,16 @@ Response (`200 OK`):
     "work_level",
     "phone_pairing",
     "model_order",
-    "run_route_first_pick"
+    "run_route_first_pick",
+    "run_start",
+    "run_reply",
+    "run_approval_changes",
+    "freehand",
+    "questions",
+    "terminal",
+    "mcp_server",
+    "plugin_crud",
+    "session_tool_allows"
   ],
   "templates": true,
   "sessions": true,
@@ -80,6 +89,12 @@ Newer feature flags:
 - `run_approval_changes` — a chat's approval card for starting a run names the folder and agent it would use (`run` in `action_payload_json`), and `POST /api/approvals/{id}/decide` takes a changed folder and agent as `overrides`. See [Approving a run with another folder or agent](#approving-a-run-with-another-folder-or-agent).
 - `model_order` — the order of the models Eva uses for chat, changeable while she runs, at `GET`/`PUT`/`DELETE /api/models/order`. See [Model order](#model-order).
 - `work_level` — the computer's safety level at `GET`/`PUT /api/local/work-level`, `effective_level` on factories, and `409 above_work_level` refusals.
+- `freehand` — live chat harness/mode switching, connected agent probing, Workbench run options, and FreeHand battery installation at `GET`/`PUT /api/settings/harness` and `POST /api/local/freehand/install-batteries`. See [Harness and FreeHand settings](#harness-and-freehand-settings).
+- `questions` — structured clarifying question prompts in Web Chat at `GET /api/questions` and `POST /api/questions/{id}/answer`. See [Interactive questions](#interactive-questions).
+- `terminal` — interactive pure-Rust PTY Web Terminal REST and WebSocket routes at `/api/local/terminal/*` and `GET /ws/terminal/{id}`. See [Web Terminal](#web-terminal).
+- `mcp_server` — authenticated Streamable HTTP MCP server at `POST /api/local/mcp`. See [Eva MCP server](#eva-mcp-server).
+- `plugin_crud` — inline plugin account creation, editing, deletion, readiness testing, and per-tool allowlist routes under `/api/local/plugins/*`. See [Plugin account management](#plugin-account-management).
+- `session_tool_allows` — thread-scoped **Allow for this chat** approvals (`allow_session: true` on `POST /api/approvals/{id}/decide`) and `GET`/`DELETE /api/dots/{dot_id}/session-allows`. See [Session-scoped tool approvals](#session-scoped-tool-approvals).
 
 ---
 
@@ -1591,11 +1606,13 @@ Content-Type: application/json
 }
 ```
 
-- `dot_id`: the assistant the run is started as. Its capability must allow starting runs (`worktree_write` or `orchestrator`). The web interface sends `eva`; the older dashboard sends `forge`.
-- `repo`: the folder, or `scratch`.
-- `profile`: one of the `profiles` ids of the run route. Under `agy-only` the run uses `agy-cli` whatever is sent.
-- `workflow`: `explain-loop` (plan, then wait for the owner), `sdlc` or `direct`.
+- `dot_id` (optional): the assistant the run is started as (defaults to `eva`). Its capability must allow starting runs (`worktree_write` or `orchestrator`). The web interface sends `eva`; the older dashboard sends `forge`.
+- `repo` (optional): the folder, or `scratch`. When both `repo` (or `folder`) and `project_id` are omitted or empty, Eva automatically provisions a valid Git scratch repository at `<data_dir>/workspaces/scratch` (with repo-local Git author config and an initial empty commit).
+- `profile` (optional): one of the `profiles` ids of the run route. Under `agy-only` the run uses `agy-cli` whatever is sent.
+- `workflow` (optional): `explain-loop` (plan, then wait for the owner), `sdlc` or `direct`.
 - `task`: the task text.
+
+On success (`200 OK`), returns `{ "ok": true, "output": "...", "run_id": "...", "folder": "...", "workflow": "...", "agent": "..." }`.
 
 Response (`200 OK`): `{ "ok": true, "output": "<the line wb printed>" }`. The run shows up in `GET /api/runs` a moment later. The start is written to the audit log (`launch_wb_run`).
 
@@ -1714,3 +1731,165 @@ Response (`200 OK`):
 | `504` | `wb_timeout` | `wb` did not answer in time; the reply may or may not have arrived. |
 
 A reply that was sent writes the audit line `run_reply` (assistant, run, `execute`, number of characters; not the text). A reply that was refused because of the run (`not_found`, `not_waiting`) or by `wb` writes `run_reply_failed` with the code.
+
+---
+
+## Harness and FreeHand settings
+
+Feature flag: `freehand`.
+
+### `GET /api/settings/harness`
+
+Returns the active `chat_engine` (`harness`, `freehand`, `omp`, `claude`, `codex`, `agy`, or `classic`), `chat_mode` (`chat`, `freeform`, `plan`, or `build`), detected `available_agents` (with `available`, `ready`, `supports_chat`, `supports_runs`, `supports_plan`, `login_preset`, and `wb_profile` — without ever reading vendor tokens), `wb_options` (`workflows` and `profiles` for the Chat quick-run launcher), `freehand` capability/Vertex ADC readiness status, and reachable `local_lanes`.
+
+### `PUT /api/settings/harness`
+
+Persists changes to `<EVA_HOME>/eva.toml` and applies them immediately without restarting `eva-d`, writing an audit line `harness_settings_updated`. Accepts any subset of:
+
+```json
+{
+  "chat_engine": "freehand",
+  "chat_mode": "freeform",
+  "freehand": {
+    "provider": "vertex",
+    "model": "google/gemini-4-neon",
+    "effort": "medium",
+    "local_lane": null,
+    "enable_thinking": true
+  }
+}
+```
+
+Valid `freehand.provider` values: `default`, `vertex`, `openai-responses`, `anthropic`, `copilot`, `openai-chat`. Valid `freehand.effort` values: `low`, `medium`, `high`, `xhigh`, `max`.
+
+### `POST /api/local/freehand/install-batteries`
+
+Installs Eva's 5 embedded FreeHand skills, 5 slash commands, `pre_bash` safety hook, and Streamable HTTP Eva MCP server config into `$FREEHAND_HOME` without touching `auth.json`. Writes audit line `freehand_batteries_installed`. Returns `{ "ok": true, "installed_files": [...], "mcp_configured": true, "hooks_configured": true }`.
+
+---
+
+## Interactive questions
+
+Feature flag: `questions`.
+
+Coordinates structured clarifying question batches from `eva-harness` (`ask_user`), FreeHand MCP (`eva_ask_user`), OMP (`ask`, classic and HTML-form), and Claude Code (`AskUserQuestion`).
+
+### `GET /api/questions`
+
+Optional query parameters: `?dot_id=<id>&thread_id=<tid>`. Returns pending question batches:
+
+```json
+{
+  "batches": [
+    {
+      "id": "qb_01example",
+      "title": "Choose output format",
+      "intro": "Pick one option before rendering.",
+      "questions": [
+        {
+          "id": "q1",
+          "header": "Format",
+          "prompt": "Which format should I export?",
+          "multi_select": false,
+          "options": [
+            { "id": "png", "label": "PNG image", "recommended": true },
+            { "id": "glb", "label": "GLB 3D model", "recommended": false }
+          ]
+        }
+      ]
+    }
+  ]
+}
+```
+
+### `POST /api/questions/{id}/answer`
+
+Submits the user's selections (or cancellation) to wake the waiting turn:
+
+```json
+{
+  "cancelled": false,
+  "answers": [
+    { "question_id": "q1", "selected_ids": ["png"], "custom_text": null }
+  ]
+}
+```
+
+Returns `200 OK` with `{ "ok": true, "batch_id": "..." }`, or `404 Not Found` if the batch was already answered or expired.
+
+---
+
+## Safe artifacts
+
+### `GET /api/files/artifact?path=<path>`
+
+Authenticated file and image delivery route for Web Chat inline images and downloads. Protected by the bearer token and Cloudflare Zero Trust Access (when configured).
+
+- **Root confinement**: rejects empty paths, NUL bytes, and `..` traversal before canonicalizing; canonical path must be an existing regular file under `<data_dir>/blender-workspace`, `<data_dir>/artifacts`, `<data_dir>/workspaces`, `<data_dir>/mcp-cache`, `<data_dir>/uploads`, a registered project folder, or the system temp directory.
+- **Dotfile, secret, extension, and size checks**: rejects any relative component starting with `.`, denies secret filenames (`.env`, `*.env`, `secrets.env`, `auth.json`, `plugin-secrets.json`, `credentials.json`, `application_default_credentials.json`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`), enforces a 25 MiB cap (`413 Payload Too Large`), and allows only explicit image (`png`, `jpg`, `jpeg`, `webp`, `gif`), `pdf`, `svg`, and attachment (`blend`, `glb`, `gltf`, `obj`, `stl`, `txt`, `md`, `json`, `csv`, `log`) extensions.
+- **Response headers**: always sets `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`. `.svg` is served with `Content-Security-Policy: sandbox` and `Content-Disposition: attachment`; non-inline attachments use `application/octet-stream` and `Content-Disposition: attachment`.
+
+---
+
+## Web Terminal
+
+Feature flag: `terminal`. Configured under `[terminal]` in `eva.toml` (`enabled`, `max_sessions` default `4`, `idle_timeout_secs` default `1800`, `shell`, `default_cwd`, `allowed_cwd_roots`).
+
+- `GET /api/local/terminal/presets` — returns the 10 built-in safe quick-command presets (`shell`, `freehand-login-chatgpt`, `freehand-login-anthropic`, `freehand-login-openai`, `freehand-login-copilot`, `freehand-login-vertex`, `freehand-status`, `freehand-doctor`, `eva-plugins-list`, `eva-doctor`).
+- `GET /api/local/terminal/sessions` — lists active terminal sessions.
+- `POST /api/local/terminal/sessions` — creates a PTY session (`{ "preset": "shell", "cwd": null, "cols": 120, "rows": 32 }`) and returns `{ "session": { ... }, "ws_url": "/ws/terminal/<id>", "ticket": "<single-use>", "ticket_ttl_secs": 15 }`.
+- `DELETE /api/local/terminal/sessions/{id}` — terminates a session.
+- `GET /ws/terminal/{id}` — WebSocket upgrade enforcing `Origin` == `Host` (anti-CSWSH) and Cloudflare Access (when configured). The client must send `{ "type": "auth", "ticket": "<ticket>" }` as the first text frame within 5 seconds; tickets are single-use with a 15-second TTL. Lifecycle events write `terminal_opened`, `terminal_attached`, `terminal_closed`, `terminal_expired`, and `terminal_rejected` to the audit log.
+
+---
+
+## Eva MCP server
+
+Feature flag: `mcp_server`.
+
+### `POST /api/local/mcp`
+
+Authenticated Streamable HTTP Model Context Protocol (JSON-RPC 2.0) endpoint exposing 16 Eva workspace, question, checklist, web, memory, run, skill, artifact, and federated plugin tools: `eva_ask_user`, `eva_todo_update`, `eva_projects_list`, `eva_runs_list`, `eva_runs_start`, `eva_memory_search`, `eva_memory_remember`, `eva_spaces_save`, `eva_web_read`, `eva_web_search`, `eva_skills_list`, `eva_skills_read`, `eva_send_file`, `eva_plugins_list`, `eva_plugin_load`, and `eva_plugin_call`. Oversized tool outputs are automatically materialized cleanly.
+
+---
+
+## Plugin account management
+
+Feature flag: `plugin_crud`.
+
+- `POST /api/local/plugins/accounts` — add a named account for a catalogue service (stores secrets in the OS vault or owner-only `plugin-secrets.json` fallback, never returning secret values).
+- `PUT /api/local/plugins/accounts/{account}` — update non-secret fields, harness enablement, or credentials on a saved account.
+- `DELETE /api/local/plugins/accounts/{account}` — remove a saved account and delete its stored secrets.
+- `POST /api/local/plugins/accounts/{account}/test` — check account settings, stored credentials, and local launcher readiness.
+- `GET /api/local/plugins/{account}/tools` — list tools offered by the account's MCP server and which are allowed without asking.
+- `POST /api/local/plugins/{account}/tools` — update the account's stored per-tool allowlist.
+
+---
+
+## Session-scoped tool approvals
+
+Feature flag: `session_tool_allows`.
+
+Pending `harness_tool` approval cards for repeatable tools (plugin tools, concrete non-shell commands, `write_file`, `edit_file`, `send_file`) carry `session_allow_key` and `session_allow_label` inside `action_payload_json`. Broad shells, privileged/destructive binaries, and `start_workbench_run` omit these fields.
+
+### Approving for the rest of a chat
+
+Pass `"allow_session": true` (or `"scope": "session"`) on `POST /api/approvals/{id}/decide` with `"decision": "approve"`:
+
+```http
+POST /api/approvals/<id>/decide HTTP/1.1
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{ "decision": "approve", "allow_session": true }
+```
+
+Saves `(dot_id, thread_id, allow_key)` in SQLite (`chat_session_allows`), writes audit line `approval_session_allowed`, defaults `decision_note` to `"Allowed for this chat"`, and includes `"session_allowed": true`, `"session_allow_key"`, and `"session_allow_label"` in the response. Later turns in the same thread run matching calls without prompting; other threads still ask. Never bypasses unattended routines or read-only backup lanes.
+
+### `GET /api/dots/{dot_id}/session-allows?thread_id=<tid>`
+
+Lists active session allowances for that chat thread: `{ "allows": [{ "allow_key": "plugin:blender:execute_blender_code", "label": "Blender: execute_blender_code", "created_at": "..." }] }`.
+
+### `DELETE /api/dots/{dot_id}/session-allows?thread_id=<tid>[&allow_key=<key>]`
+
+Revokes one specific allowance (when `allow_key` is given) or clears all session allowances for that chat thread.

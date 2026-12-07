@@ -1,6 +1,6 @@
 # Web interface
 
-Eva's web interface is built into the binary from plain HTML, CSS, and JavaScript files in `crates/eva-web`. It makes no requests to external hosts and serves a strict Content Security Policy (`default-src 'none'`).
+Eva's web interface is built into the binary from plain HTML, CSS, and JavaScript files in `crates/eva-web`. It makes no requests to external hosts and serves a strict Content Security Policy (`default-src 'none'`). HTML, JavaScript, and CSS assets under `/app/` are served with `Cache-Control: no-store` so browsers and reverse proxies always load fresh files after an upgrade. Opening a legacy `/#<route>` hash (such as `/#/terminal` or `/#/plugins`) automatically redirects to `/app/#<route>`, while `/` and `/#/inbox` stay on the older dashboard.
 
 When `eva-d` is running, run `eva open` or open `http://127.0.0.1:4310/app/`. To explore the interface with neutral sample data without starting a model server, run:
 
@@ -25,7 +25,20 @@ Opening a link from `eva connect` shows the same page with one button, **Connect
 
 ## Chat
 
-The Chat view has a left sidebar for picking an agent (such as **Eva**, **Scout**, or **Builder**), starting a **New chat**, switching between **Earlier chats**, and opening **Bring a chat along**. Pending run approvals appear inline at the top with a summary and **Approve** / **Decline** buttons. When a harness chat turn asks to run a command or use an unapproved plugin tool, an inline approval card appears inside the chat (see [Safety](safety.md)). When it asks to start a Workbench run, the card also has a **Folder** and an **Agent** choice, set to what Eva picked: change either before **Approve**, and the run starts there with that agent. The server checks both and refuses a folder runs may not start in or an agent that is not installed, in plain words, without deciding anything. Under **Antigravity only** the agent cannot be changed and the card says so (see [Who does the work](who-does-the-work.md#changing-the-folder-or-the-agent-before-you-approve)). When an answer comes from a read-only backup model or another lane, a plain-language note appears under the answer explaining what happened. It follows your system appearance by default and supports light and dark themes.
+The Chat view has a left sidebar for picking a specialist agent (**Eva**, **Forge**, **Dispatch**, **Scout**, or **Sentinel** — each given a tailored role prompt dynamically without overwriting your saved custom instructions), starting a **New chat**, switching between **Earlier chats**, and opening **Bring a chat along**. An empty chat shows the live readiness strip (**Models**, **Connected Agents**, **Plugins**, **Web Terminal**) and four clickable starter flows (*Render a 3D scene*, *Plan with choices*, *Run a Freeform task*, and *Inspect connected plugins*).
+
+Directly above the Chat composer sits an always-visible control strip with three controls:
+
+- **Mode (`Chat` | `Freeform` | `Plan` | `Build`)**: **Chat** for conversation and quick help, **Freeform** for lightweight all-batteries-included autonomous execution (explores, uses tools and plugins decisively, tracks a checklist, asks only for meaningful choices, and drives to a verified conclusion), **Plan** for read-only planning and clarifying questions, and **Build** for full editing and Workbench handoff. Clicking a mode pill persists it immediately.
+- **Connected agent picker**: switch live between **Eva Native**, **FreeHand**, **Oh-My-Pi (OMP)**, **Claude Code**, **Codex CLI**, and **Antigravity** (whichever are installed on the server). Green readiness dots show which agents are ready to answer; if a selected CLI agent still needs sign-in, a one-click link opens the **Web Terminal** at its sign-in preset.
+- **Start run…**: opens an inline `wb new`-style quick-run launcher right above the composer (pre-filled with your current draft if non-empty), offering `explain-loop`, `sdlc`, and `direct` workflows, connected agent and local-model profiles, and allowed run folders. Launching with no project selected automatically provisions a valid Git scratch workspace at `<EVA_HOME>/workspaces/scratch`.
+
+Pending run approvals appear inline at the top with a summary and **Approve** / **Decline** buttons. When a harness chat turn asks to run a command or use an unapproved plugin tool, an inline approval card appears inside the chat (see [Safety](safety.md)). Repeatable tools (plugin calls, concrete non-shell commands such as `cargo`, file writes/edits, and sending files) also show **Allow for this chat**, which approves that tool type for the rest of the current chat thread only; when any session allowance is active, a compact chip in Chat lets you review and reset it in one click. When a card asks to start a Workbench run, it also has a **Folder** and an **Agent** choice, set to what Eva picked: change either before **Approve**, and the run starts there with that agent. The server checks both and refuses a folder runs may not start in or an agent that is not installed, in plain words, without deciding anything. Under **Antigravity only** the agent cannot be changed and the card says so (see [Who does the work](who-does-the-work.md#changing-the-folder-or-the-agent-before-you-approve)). When an answer comes from a read-only backup model or another lane, a plain-language note appears under the answer explaining what happened. It follows your system appearance by default and supports light and dark themes.
+
+### Interactive questions and inline images
+
+- **Clarifying question cards and checklists**: when Eva Native (`ask_user`), FreeHand (`eva_ask_user` via MCP), OMP (`ask`, classic or HTML form), or Claude Code (`AskUserQuestion`) asks clarifying questions, Web Chat renders an interactive card with single-choice or multi-choice options (plus optional custom text) and sends your answers to `POST /api/questions/{id}/answer`. Multi-step turns also display a live checklist updated by `update_todo` / `eva_todo_update`.
+- **Inline images, lightbox, and safe downloads**: when a tool, plugin (such as Blender 3D MCP), or Workbench job creates an image or artifact under Eva's allowed folders, Eva delivers it inline in Web Chat — even when Telegram is not set up. Images are fetched through the authenticated `GET /api/files/artifact?path=...` endpoint and hydrated as `data:` URLs (strictly matching Eva's CSP `img-src 'self' data:`). Click any inline image to open a full-resolution lightbox dialog with a **Download** button; non-image artifact links trigger an authenticated download instead of navigating to an unauthenticated URL.
 
 ### Projects in Chat
 
@@ -122,10 +135,25 @@ The Machines view lists other computers attached to Eva over SSH, their last rea
 
 ![Machines view](images/machines.png)
 
+## Web Terminal
+
+The Web Terminal view (`#/terminal`, visible at **Work** and **Build**) provides an interactive terminal session running on the computer `eva-d` runs on, backed by the pure-Rust PTY crate `eva-terminal` (`terminal` health feature).
+
+- **Quick-command presets**: launch a plain interactive shell (`shell`) or one-click vendor sign-ins and diagnostics without typing commands by hand:
+  - `freehand-login-vertex` (`freehand login vertex --default`)
+  - `freehand-login-chatgpt` (`freehand login --no-browser`)
+  - `freehand-login-anthropic` (`freehand login anthropic`)
+  - `freehand-login-openai` (`freehand login openai`)
+  - `freehand-login-copilot` (`freehand login copilot`)
+  - `freehand-status` (`freehand status`) and `freehand-doctor` (`freehand doctor`)
+  - `eva-plugins-list` (`eva plugins list`) and `eva-doctor` (`eva doctor`)
+- **Security and limits**: REST endpoints require your bearer token (and Cloudflare Access when configured); attaching a WebSocket (`/ws/terminal/{id}`) checks `Origin` against `Host` and consumes a single-use ticket (15-second TTL by default) on the first frame. Defaults allow at most 4 concurrent sessions and close idle sessions after 30 minutes, with environment sanitization, optional working-directory root restrictions (`[terminal]` in `eva.toml`), and audit log entries for every session lifecycle event.
+
 ## Plugins
 
 The Plugins view displays available service plugins grouped by purpose (such as Code, Communication, and Planning) alongside a **Starter kits** tab, **Makers**, **Custom MCP servers**, and a search box. Each plugin row shows whether it is added, still needs a key in your credential vault, or has not been added yet, and opens when clicked to show details and setup steps.
 
+- **Inline account and tool management**: when the daemon advertises `plugin_crud`, you can add a new plugin account, edit fields or secrets, remove an account, click **Test** to verify credentials and local launcher readiness, and inspect or toggle which tools on that account may run without asking — all from the browser.
 - **Makers (Skill Maker & MCP Maker)**: guarded generators that stage a reusable skill folder or a local MCP server. New items stay disabled until reviewed, run a secret scan before staging, and require explicit approval before running a sandbox test.
 - **Custom MCP servers**: register and manage your own `stdio` or Streamable HTTP MCP servers. Servers are disabled by default, can be toggled or removed, and support an explicit **Test in sandbox** action that probes available tools in a scrubbed environment.
 
@@ -137,6 +165,7 @@ The Settings view lets you switch between System, Light, and Dark appearance, in
 
 - **Quick Jump (`Ctrl+K` / `Cmd+K`)**: jump directly to any view or settings section from the keyboard without hunting through menus.
 - **Mode Switcher (`Chat` / `Work` / `Build`)**: choose how much of the interface Eva shows — **Chat** for everyday conversation and templates, **Work** to add packs, plugins, routines, factories, machines, the model order and who does the work, or **Build** to add raw paths and folder details.
+- **Chat harness and connected agents**: choose the default chat agent (`Eva Native`, `FreeHand`, `OMP`, `Claude Code`, `Codex CLI`, `Antigravity`, or `classic`) and default chat mode (`Chat`, `Freeform`, `Plan`, `Build`). For **FreeHand**, choose the provider (`Default`, `Google Vertex AI (gcloud ADC)`, `ChatGPT / OpenAI`, `Anthropic`, `Local OpenAI-compatible`, or `GitHub Copilot`), reasoning effort, local model lane, thinking toggle, one-click **Install FreeHand batteries**, and Web Terminal sign-in shortcuts. Below it, **Connected agents** lists every detected agent (including run-only **Pi**) with installed/ready chips and sign-in links.
 - **Models Eva uses, in order** (Work and Build): every model Eva can answer with, in the order she tries them, with the one that **Answers first** at the top and whether each is ready. When the server lists `model_order`, each model has **Use first**, **Move up**, **Move down**, **Leave out** and **Bring back**; a change applies from the next message without a restart, and a reply that is already being written keeps the models it started with. After a change the panel says it came from an app and offers **Back to the order in the file**. A model switched off in Eva's settings file cannot be used first from here; its row shows the `eva lanes on <id>` command to run at the computer, followed by a restart. Eva refuses to leave every model out. Older servers show the same list read-only, with a line saying the order is changed with `eva lanes move` at the computer and a restart.
 - **Who does the work for new runs** (Work and Build): **Eva chooses** or **Antigravity only**, then the agents installed on the server (with the Antigravity version when it is installed). When the server lists `run_route_first_pick`, you can choose **Eva's first pick** among the installed agents, and go back to the settings file's pick with **Use the settings file's first pick**. Under **Antigravity only** the first pick is kept but not used. When the server refuses a change, the panel shows the server's own sentence under **Not changed**.
 - **Phone**: right after the connection panel. **Show a code** makes a one-time code for the iPhone app and shows it with the addresses the phone will try, a countdown, notes on reaching this computer, **Cancel**, and the last phone that connected (or the last browser, when a browser connected last with a code from `eva connect`). Shown when the daemon lists `phone_pairing`. See [Connect the iPhone app](phone.md).

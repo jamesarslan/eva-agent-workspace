@@ -2,49 +2,53 @@
 
 Every `eva` subcommand supports `--json` to print one JSON document and nothing else, and `-h` / `--help` for detailed flags. Commands that ask a confirmation question exit with a failure code (`2`) when there is no terminal and you did not pass `--yes`.
 
-Below is the top-level help from `eva --help`, followed by every command in the same five groups:
+Below is the top-level help from `eva --help` (run `eva help all` for every command), followed by reference sections grouped by area:
 
 ```text
 Eva is a local-first personal AI assistant that runs models on your computer or remote machines.
 
 Usage: eva [OPTIONS] <COMMAND>
 
-Setup:
+Chat (start here):
+  chat        Start an interactive chat with Eva
   setup       Set up Eva on this computer, remove it, or copy the sign-in token
-  packs       List, inspect, plan, set up, or remove use-case packs
-  service     Start, stop, restart, or inspect Eva's background service
   open        Open Eva's web interface in your default browser
   phone       Connect the iPhone app to this computer
   connect     Connect a browser on another computer
-  settings    Show, set, or unset Eva's model and provider settings
-
-This computer:
   doctor      Run health checks on this computer
   level       Show or change how much Eva may do on this computer without asking
-  hardware    Show this computer's processor, memory, and GPUs
-  engines     Inspect, plan, install, or check updates for local model engines
-  machines    Manage saved remote machines over SSH
+  templates   Browse starter templates for chat, work, and code factories
 
-Models:
-  models      List models in the built-in catalog, or fetch one to disk
-  endpoints   Find running model servers on this computer, or check one address
-  recommend   Recommend what local model this computer can run
-  serve       Start, inspect, read logs for, or stop a local model server
-  lanes       List, add, enable, disable, reorder, or remove models; change the order Eva uses now
-
-Agents and chats:
-  run         Run a single task using Eva's harness
-  chat        Start an interactive chat loop using Eva's harness
+More (work and automation):
+  packs       List, inspect, plan, set up, or remove use-case packs
+  plugins     List plugin services and manage saved accounts
+  freehand    Set up or check Microsoft FreeHand skills, safety hooks, and Eva tools
+  mcp         Serve Eva workspace tools and connected plugins over MCP
   project     Add folders as projects that chats belong to; list, switch off, or remove them
   routines    List, add, run, enable, disable, or remove scheduled routines
   route       Show or change who does the work for new runs, and Eva's first pick
-  sessions    List saved harness sessions
+  run         Run a single task with a worker
+  factory     Manage saved code factories and run tasks through wb
+  machines    Manage saved remote machines over SSH
+  look        Inspect a code folder read-only and propose how to check changes
+  kits        List, suggest, inspect, and plan starter kits for a project folder
+  sessions    List saved chat and worker sessions
   history     Read earlier sessions kept by other agent tools on this computer
   import      Import earlier conversations from ChatGPT or Claude data exports
 
-Other:
-  kits        List, suggest, inspect, and plan starter kits for a project folder
-  plugins     List plugin services and manage saved accounts
+Build (tune and manage):
+  lanes       List, add, enable, disable, reorder, or remove models; change the order Eva uses now
+  serve       Start, inspect, read logs for, or stop a local model server
+  service     Start, stop, restart, or inspect Eva's background service
+  settings    Show, set, or unset Eva's model and provider settings
+  models      List models in the built-in catalog, or fetch one to disk
+  endpoints   Find running model servers on this computer, or check one address
+  recommend   Recommend what local model this computer can run
+  engines     Inspect, plan, install, or check updates for local model engines
+  hardware    Show this computer's processor, memory, and GPUs
+  update      Check installed version, install mode, and safe upgrade instructions
+  shortcut    Create, preview, or remove a desktop shortcut for Eva
+  hook        Run fast safety checks for coding agent tool calls
   version     Print the version of eva
   help        Print this message or the help of the given subcommand(s)
 ```
@@ -626,7 +630,7 @@ Key options (shared with `eva chat`):
 
 ### `eva chat`
 
-Start an interactive chat loop using Eva's harness. Accepts the same options as `eva run` without a `<TASK>` argument.
+Start an interactive chat loop using Eva's harness. Accepts the same options as `eva run` without a `<TASK>` argument. When the model calls `ask_user`, `eva chat` renders numbered single- or multi-choice prompts directly in your terminal and sends your choices back to the turn; `update_todo` prints checklist progress inline.
 
 ```sh
 eva chat [OPTIONS]
@@ -833,7 +837,7 @@ blank             Only a short AGENTS.md with the headings every agent reads. No
 
 ### `eva plugins`
 
-List saved plugin accounts, browse the plugin catalogue, inspect MCP tools, manage per-account allowlists, and store account secrets in your operating system's credential vault. See [Plugins](plugins.md).
+List saved plugin accounts, browse the plugin catalogue, inspect MCP tools, test readiness, switch accounts on or off per coding agent, manage per-account allowlists, and store account secrets in your operating system's credential vault (or owner-only `<EVA_HOME>/plugin-secrets.json` fallback on headless servers). See [Plugins](plugins.md).
 
 ```sh
 eva plugins
@@ -842,6 +846,9 @@ eva plugins catalogue [WORD]
 eva plugins add <SERVICE> <ACCOUNT> [--field KEY=VALUE]
 eva plugins remove <SERVICE> <ACCOUNT>
 eva plugins tools <ACCOUNT>
+eva plugins test <ACCOUNT>
+eva plugins enable <ACCOUNT> <HARNESS>
+eva plugins disable <ACCOUNT> <HARNESS>
 eva plugins allow <ACCOUNT> [TOOLS...] [--read-only]
 eva plugins disallow <ACCOUNT> [TOOLS...] [--all]
 ```
@@ -855,6 +862,40 @@ linear               Linear                                            Issues, p
 ...
 ```
 
+### `eva freehand`
+
+Set up or inspect Eva's built-in Microsoft FreeHand batteries (5 embedded skills, 5 slash commands, the `pre_bash` safety hook, and the Eva MCP server entry) in `$FREEHAND_HOME` (default `~/.freehand`), without touching `~/.freehand/auth.json`. See [Models and lanes](models-and-lanes.md#connected-agents-and-freehand).
+
+```sh
+eva freehand setup [--home <DIR>] [--stdio | --eva-url <URL>] [--with-hooks | --no-hooks] \
+  [--local-base-url <URL>] [--local-model <MODEL>] [--context-window <TOKENS>] [--no-thinking] \
+  [--trust <PATH>]...
+eva freehand status [--home <DIR>]
+```
+
+- `setup`: writes Eva's 5 skills (`eva-workspace`, `eva-plan-and-ask`, `eva-verify-and-ship`, `eva-context-hygiene`, `eva-plugins`), 5 slash commands (`/plan`, `/verify`, `/eva-runs`, `/eva-sync`, `/eva-plugins`), merges `hooks.pre_bash` (`eva hook freehand-pre-bash`, unless `--no-hooks`) and `mcp_servers.eva` (`eva mcp serve` over stdio by default, or Streamable HTTP with `--eva-url <URL>` referencing `Bearer ${EVA_TOKEN}`), and optionally writes an isolated local OpenAI-compatible config to `<EVA_HOME>/freehand-local/config.json` when `--local-base-url` and `--local-model` are given.
+- `status`: reports whether `freehand` is installed, its version and ACP support, sign-in and Google Vertex AI (gcloud ADC) readiness (by checking `config.json` and ADC file presence, never reading credentials), how many batteries are installed, configured MCP servers, and whether the `pre_bash` hook is active.
+
+### `eva mcp`
+
+Serve Eva's workspace tools and connected plugins over MCP stdio (`eva mcp serve`) for FreeHand or any other local MCP client. Writes newline-delimited JSON-RPC 2.0 responses to stdout and diagnostics to stderr.
+
+```sh
+eva mcp serve [--workspace <DIR>] [--plugins <all|none|ID...>] [--read-only]
+```
+
+Exposes 14 workspace and plugin federation tools (`eva_projects_list`, `eva_runs_list`, `eva_runs_start`, `eva_runs_reply`, `eva_memory_search`, `eva_memory_remember`, `eva_spaces_save`, `eva_web_read`, `eva_web_search`, `eva_skills_list`, `eva_skills_read`, `eva_plugins_list`, `eva_plugin_load`, `eva_plugin_call`). Passing `--read-only` removes and refuses mutating tools. (When talking to the running daemon over Streamable HTTP at `POST /api/local/mcp`, Eva exposes 16 tools including `eva_ask_user`, `eva_todo_update`, and `eva_send_file`; see [Newer API](api-newer.md#eva-mcp-server).)
+
+### `eva hook`
+
+Run fast safety checks invoked by coding agent tool-call hooks.
+
+```sh
+eva hook freehand-pre-bash
+```
+
+Reads FreeHand's `pre_bash` JSON payload on standard input and enforces Eva's safety rules (such as blocking risky or disallowed shell actions according to the computer's safety level) before a bash command runs.
+
 ### `eva version`
 
 Print the version of `eva`.
@@ -866,5 +907,5 @@ eva version
 Example output:
 
 ```text
-eva 0.11.0
+eva 0.14.0
 ```

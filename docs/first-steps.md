@@ -69,7 +69,7 @@ To see where the token file is stored, run `eva setup token`.
 
 ## 6. Pick who answers
 
-On a fresh install, Eva opens the **First steps** guide. It shows what this computer has and what is still needed before Eva can answer.
+On a fresh install, Eva opens the **First steps** guide. It shows a live readiness strip (**Models**, **Connected Agents**, **Plugins**, and **Web Terminal**), what this computer has, what is still needed before Eva can answer, and four clickable starter flows (*Render a 3D scene*, *Plan with choices*, *Run a Freeform task*, and *Inspect connected plugins*).
 
 ![First steps guide on desktop](images/first-steps.png)
 
@@ -80,12 +80,13 @@ Choose one way for Eva to answer:
 - **Use a pack**: list packs with `eva packs`, preview one with `eva packs plan <id>`, and install it with `eva packs setup <id>`.
 - **Use a local model**: start a local model server with `eva serve`.
 - **Use a model service**: list lanes with `eva lanes` and add one with `eva lanes add <name> --url <address> --model <model>` (or `--service openrouter`).
+- **Use Microsoft FreeHand or a connected CLI agent**: if `freehand`, `omp`, `claude`, `codex`, or `agy` is installed on this computer, pick it right above the Chat composer. For FreeHand, run `eva freehand setup` to install Eva's skills, slash commands, safety hook, and MCP tools, or sign in through the built-in **Web Terminal** (`#/terminal`, for example with the `freehand-login-vertex` or `freehand-login-chatgpt` preset).
 
 ## 7. Say hello
 
-Once a model lane is answering, open **Chat** in the web interface and send a short message.
+Once a model lane or connected agent is answering, open **Chat** in the web interface, pick a starter flow or send a short message, and switch modes (**Chat**, **Freeform**, **Plan**, **Build**) above the composer as needed.
 
-You can also chat from a terminal:
+You can also chat from a terminal (including numbered interactive prompts whenever Eva asks clarifying questions):
 
 ```sh
 eva chat

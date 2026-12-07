@@ -61,7 +61,7 @@
         </svg>
         <span class="brand-name">Eva</span>
       </a>
-      <a class="version-pill" href="https://github.com/jamesarslan/eva-agent-workspace/releases/latest">0.13.0</a>
+      <a class="version-pill" href="https://github.com/jamesarslan/eva-agent-workspace/releases/latest">0.14.0</a>
       <nav class="site-nav" aria-label="Sections">
         <ul>
           <li><a href="#use-cases">Use cases</a></li>
@@ -94,7 +94,7 @@
       <meta itemprop="description" content="A private AI workspace that runs on your own computer: coding agents such as Claude Code and Codex do real work as checked, repeatable jobs on machines you own.">
       <meta itemprop="applicationCategory" content="DeveloperApplication">
       <meta itemprop="operatingSystem" content="Linux, macOS, Windows">
-      <meta itemprop="softwareVersion" content="0.13.0">
+      <meta itemprop="softwareVersion" content="0.14.0">
       <meta itemprop="programmingLanguage" content="Rust">
       <meta itemprop="isAccessibleForFree" content="true">
       <link itemprop="url" href="https://jamesarslan.github.io/eva-agent-workspace/">
@@ -106,8 +106,8 @@
       <div class="wrap">
         <div class="hero-head">
           <a class="announce" href="https://github.com/jamesarslan/eva-agent-workspace/releases/latest">
-            <span class="announce-tag">0.13.0</span>
-            <span>Runs start in your project's folder</span>
+            <span class="announce-tag">0.14.0</span>
+            <span>FreeHand, multi-agent Chat, Freeform mode and Web Terminal</span>
             <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" focusable="false"><path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </a>
           <h1 id="hero-title">A private AI workspace that runs on your own computer.</h1>
@@ -124,7 +124,7 @@
             <div class="cta-row">
               <a class="btn btn-primary" href="https://github.com/jamesarslan/eva-agent-workspace/releases/latest">
                 <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><path d="M8 2.5v8M4.5 7.25 8 10.75l3.5-3.5M3 13.25h10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
-                Download 0.13.0
+                Download 0.14.0
               </a>
               <a class="btn btn-secondary" href="https://github.com/jamesarslan/eva-agent-workspace">
                 Source on GitHub
@@ -243,14 +243,15 @@
               <p>
                 A factory turns a code folder into a repeatable recipe: which worker does the
                 job, and which checks prove it. Each run works in its own Git worktree with a
-                worker already installed on the machine, such as Claude Code, Codex,
+                worker already installed on the machine, such as Claude Code, Codex, FreeHand,
                 Antigravity or Pi. Your project's checks decide, and the work waits on its own
                 branch. <code>wb</code> never pushes.
               </p>
               <p>
-                No terminal needed: in the web interface, <strong>New run</strong> takes a folder
-                on the server and a task, and starts the run. A run that waits for you shows its
-                plan and questions, and takes your reply there.
+                No terminal needed: start a run right from Chat with <strong>Start run…</strong>
+                or from <strong>New run</strong> in Runs, pick a folder on the server and a
+                workflow (<code>explain-loop</code>, <code>sdlc</code> or <code>direct</code>),
+                and answer any waiting plan or clarifying questions in the browser.
               </p>
               <p class="muted small">
                 Optional: a plan critic, three read-only reviewers, a test that must fail
@@ -284,8 +285,10 @@
               <p>
                 When a chat wants to run a command or a plugin tool that is not allowed on its
                 own, it pauses on a card with the exact step. <strong>Approve</strong> runs that
-                one step; <strong>No</strong> skips it, and so does no answer in time. Text from
-                files, web pages and tools is treated as data, never as instructions.
+                one step; repeatable tools (such as plugin calls or concrete non-shell commands)
+                also offer <strong>Allow for this chat</strong>, scoped strictly to that thread;
+                <strong>No</strong> skips it, and so does no answer in time. Text from files,
+                web pages and tools is treated as data, never as instructions.
               </p>
               <p>
                 How far workers may go without asking is one setting for the whole computer,
@@ -424,17 +427,21 @@
           <article class="case case-flip" id="everyday" aria-labelledby="case-everyday" data-reveal>
             <div class="case-text">
               <p class="eyebrow eyebrow-muted">Everyday</p>
-              <h3 id="case-everyday">Routines, packs and plugins</h3>
+              <h3 id="case-everyday">Multi-agent Chat, Freeform, plugins and Web Terminal</h3>
               <p>
-                Routines run a request by hand, on a schedule or after a run, and never write
-                files or run commands unattended. Five optional packs set up a local model and
-                starter kits for one kind of work, and download nothing until you confirm the
-                plan. MCP plugins keep their keys in your operating system's credential vault,
-                and earlier chats come along read-only from ChatGPT and Claude exports.
+                Switch between <strong>Eva Native</strong>, <strong>Microsoft FreeHand</strong>
+                (with Vertex AI ADC, ChatGPT, Anthropic, Copilot or local models),
+                <strong>OMP</strong>, <strong>Claude Code</strong>, <strong>Codex</strong> and
+                <strong>Antigravity</strong> right above the Chat composer, across four modes
+                (<strong>Chat</strong>, <strong>Freeform</strong>, <strong>Plan</strong>,
+                <strong>Build</strong>). Answer interactive choice cards, inspect rendered images
+                inline with lightbox zoom, manage MCP plugins in the browser, or open the built-in
+                <strong>Web Terminal</strong> with safe sign-in and diagnostic presets. Routines
+                stay read-only unattended, and five optional packs download nothing until you confirm.
               </p>
               <div class="cmd">
-                <div class="cmd-head"><span class="cmd-label">A routine, a pack, a plugin</span></div>
-                <pre><code><span class="ln">eva routines add "Every weekday at 7:30, summarize open tasks in demo-repo"</span><span class="ln">eva packs plan coding-helper</span><span class="ln">eva plugins catalogue github</span></code></pre>
+                <div class="cmd-head"><span class="cmd-label">FreeHand batteries, a routine, a plugin</span></div>
+                <pre><code><span class="ln">eva freehand setup</span><span class="ln">eva routines add "Every weekday at 7:30, summarize open tasks in demo-repo"</span><span class="ln">eva plugins catalogue github</span></code></pre>
               </div>
               <p class="case-links">
                 <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/routines.md">Routines</a>
@@ -566,7 +573,7 @@
           <p class="eyebrow">Install</p>
           <h2 id="install-title">Install it on your own computer</h2>
           <p class="section-lead">
-            Version 0.13.0 is the latest release. Pick your system: a release bundle for
+            Version 0.14.0 is the latest release. Pick your system: a release bundle for
             Linux, macOS or Windows, Docker, or a build from source. Nothing here uses
             <code>sudo</code> for Eva itself.
           </p>
@@ -587,13 +594,13 @@
             <ol class="steps">
               <li>
                 <h4>Download</h4>
-                <p>From the <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/latest">latest release</a>, take <code>SHA256SUMS</code> and one archive: <code>eva-0.13.0-macos-aarch64.tar.gz</code> for Apple silicon, or <code>eva-0.13.0-macos-x86_64.tar.gz</code> for Intel.</p>
+                <p>From the <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/latest">latest release</a>, take <code>SHA256SUMS</code> and one archive: <code>eva-0.14.0-macos-aarch64.tar.gz</code> for Apple silicon, or <code>eva-0.14.0-macos-x86_64.tar.gz</code> for Intel.</p>
               </li>
               <li>
                 <h4>Check the download</h4>
                 <div class="cmd">
                   <div class="cmd-head"><span class="cmd-label">In the download folder</span></div>
-                  <pre><code><span class="ln">shasum -a 256 -c SHA256SUMS --ignore-missing</span><span class="out">eva-0.13.0-macos-aarch64.tar.gz: OK</span></code></pre>
+                  <pre><code><span class="ln">shasum -a 256 -c SHA256SUMS --ignore-missing</span><span class="out">eva-0.14.0-macos-aarch64.tar.gz: OK</span></code></pre>
                 </div>
               </li>
               <li>
@@ -612,13 +619,13 @@
             <ol class="steps">
               <li>
                 <h4>Download</h4>
-                <p>From the <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/latest">latest release</a>, take <code>SHA256SUMS</code> and one archive: <code>eva-0.13.0-linux-x86_64.tar.gz</code>, or <code>eva-0.13.0-linux-aarch64.tar.gz</code> for arm64.</p>
+                <p>From the <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/latest">latest release</a>, take <code>SHA256SUMS</code> and one archive: <code>eva-0.14.0-linux-x86_64.tar.gz</code>, or <code>eva-0.14.0-linux-aarch64.tar.gz</code> for arm64.</p>
               </li>
               <li>
                 <h4>Check the download</h4>
                 <div class="cmd">
                   <div class="cmd-head"><span class="cmd-label">In the download folder</span></div>
-                  <pre><code><span class="ln">sha256sum -c SHA256SUMS --ignore-missing</span><span class="out">eva-0.13.0-linux-x86_64.tar.gz: OK</span></code></pre>
+                  <pre><code><span class="ln">sha256sum -c SHA256SUMS --ignore-missing</span><span class="out">eva-0.14.0-linux-x86_64.tar.gz: OK</span></code></pre>
                 </div>
               </li>
               <li>
@@ -636,13 +643,13 @@
             <ol class="steps">
               <li>
                 <h4>Download</h4>
-                <p>From the <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/latest">latest release</a>, take <code>SHA256SUMS</code> and <code>eva-0.13.0-windows-x86_64.zip</code>.</p>
+                <p>From the <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/latest">latest release</a>, take <code>SHA256SUMS</code> and <code>eva-0.14.0-windows-x86_64.zip</code>.</p>
               </li>
               <li>
                 <h4>Check the download</h4>
                 <div class="cmd cmd-ps">
                   <div class="cmd-head"><span class="cmd-label">PowerShell, in the download folder</span></div>
-                  <pre><code><span class="ln">Get-FileHash -Algorithm SHA256 .\eva-0.13.0-windows-x86_64.zip</span></code></pre>
+                  <pre><code><span class="ln">Get-FileHash -Algorithm SHA256 .\eva-0.14.0-windows-x86_64.zip</span></code></pre>
                 </div>
                 <p class="muted small">The hash it prints must match the line for that file in <code>SHA256SUMS</code>.</p>
               </li>
@@ -977,11 +984,11 @@
           </g>
         </svg>
         <h2 id="closing-title">Run your agents on machines you own.</h2>
-        <p>Eva 0.13.0 for Linux, macOS, Windows and Docker. Open source, MIT licence.</p>
+        <p>Eva 0.14.0 for Linux, macOS, Windows and Docker. Open source, MIT licence.</p>
         <div class="cta-row cta-center">
           <a class="btn btn-primary" href="https://github.com/jamesarslan/eva-agent-workspace/releases/latest">
             <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><path d="M8 2.5v8M4.5 7.25 8 10.75l3.5-3.5M3 13.25h10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
-            Download 0.13.0
+            Download 0.14.0
           </a>
           <a class="btn btn-secondary" href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/first-steps.md">Read first steps</a>
         </div>

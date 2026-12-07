@@ -2,14 +2,23 @@
 
 Eva separates local model selection (`eva recommend`, `eva models`, `eva serve`, `eva endpoints` — see [Local models](local-models.md)) from how the background service `eva-d` routes chat and background work across one or more model backends (`eva-router` and `eva-turns`).
 
-## Chat engine: `harness` vs `classic`
+## Chat engine and chat modes
 
-`eva-d` supports two chat engines, controlled by `chat_engine` in `<EVA_HOME>/eva.toml`:
+`eva-d` supports **Eva Native**, **Microsoft FreeHand**, connected CLI agents, and `classic` mode, controlled by `chat_engine` in `<EVA_HOME>/eva.toml` or switched live from Chat and Settings (`PUT /api/settings/harness`, persisted immediately without a restart):
 
-- **`harness`** (written by `eva setup` on new installs): runs chat turns through `eva-turns` and `eva-harness`. Agents can read files, read web pages, use starter-kit skills, use saved MCP plugins, and ask before running commands or unapproved plugin tools.
+- **`harness` (Eva Native)** (written by `eva setup` on new installs): runs chat turns through `eva-turns` and `eva-harness`. Agents can read files, read web pages, use starter-kit skills, ask structured clarifying questions (`ask_user`), track checklists (`update_todo`), deliver rendered images inline (`send_file`), use saved MCP plugins (with automatic loading in `use_plugin_tool`), and ask before running commands or unapproved plugin tools.
+- **`freehand`**: drives **Microsoft FreeHand** (`freehand acp` over stdio primary, `-p - --json` NDJSON fallback) with Eva's embedded skills, slash commands, `pre_bash` safety hook, and MCP server.
+- **`omp`, `claude`, `codex`, `agy`**: drives the installed vendor CLI (`omp`, `claude`, `codex`, or `agy`) directly using safe flags only (plan mode passes read-only/plan flags; permission-skip flags are never passed), streaming progress and normalizing structured question prompts into Web Chat cards.
 - **`classic`** (default when `chat_engine` is omitted from an older `eva.toml`): sends chat messages straight through `eva-router` to the first answering `[[lanes]]` entry and saves the reply, without harness tools, approval cards, or starter-kit skills.
 
-Switch the global setting with `eva settings`:
+Every interactive chat engine supports four **chat modes** (`chat_mode`, switchable right above the composer):
+
+- **`chat`**: conversational Q&A and quick help.
+- **`freeform`**: lightweight all-batteries-included autonomous execution that explores, uses connected tools and plugins decisively, tracks progress with `update_todo`, asks via `ask_user` only for meaningful forks, delivers generated images inline, and drives to a verified conclusion.
+- **`plan`**: read-only planning and clarifying questions before changing anything.
+- **`build`**: full editing, tools, and Workbench handoff.
+
+Switch the global `chat_engine` from the command line with `eva settings`:
 
 ```sh
 eva settings show
@@ -18,6 +27,38 @@ eva settings set chat_engine classic
 ```
 
 You can also override `chat_engine` for a single agent under `[agents.<id>]` in `<EVA_HOME>/eva.toml`.
+
+## Connected agents and FreeHand
+
+Right above the Chat composer (and in **Settings → Chat harness and connected agents**), Eva lists every chat-capable agent installed on the server (`Eva Native`, `FreeHand`, `Oh-My-Pi (OMP)`, `Claude Code`, `Codex CLI`, and `Antigravity`) with a live readiness dot and a one-click **Web Terminal** sign-in link whenever a CLI agent needs authentication.
+
+### Microsoft FreeHand
+
+Install Eva's pure-Rust FreeHand batteries (5 skills, 5 slash commands, `pre_bash` safety hook, and the Eva MCP server entry) from the command line or from Settings (**Install FreeHand batteries**):
+
+```sh
+eva freehand setup
+eva freehand status
+```
+
+Supported FreeHand providers (configured under `[freehand]` in `eva.toml` or in **Settings**):
+
+- **`default`**: uses whatever connection is active in `~/.freehand/config.json`.
+- **`vertex`**: **Google Vertex AI (gcloud ADC)**, set up natively via `freehand login vertex --default` (or the `freehand-login-vertex` preset in the Web Terminal). Eva checks readiness from non-secret `~/.freehand/config.json` and whether the `gcloud` ADC file exists — never reading credential file contents or `~/.freehand/auth.json`.
+- **`openai-responses`**: ChatGPT / OpenAI sign-in (`freehand login --no-browser` or `freehand login openai`).
+- **`anthropic`**: Anthropic API key (`freehand login anthropic`).
+- **`copilot`**: GitHub Copilot (`freehand login copilot`).
+- **`openai-chat`**: isolated local OpenAI-compatible model server (for example `llama-server` or an Eva local lane). Runs under `<EVA_HOME>/freehand-local` with `auth = "none"`, thinking extras enabled by default (`enable_thinking = true`), and zero interference with `~/.freehand/auth.json`.
+
+Example `[freehand]` block in `<EVA_HOME>/eva.toml`:
+
+```toml
+[freehand]
+enabled = true
+provider = "vertex"        # default | vertex | openai-responses | anthropic | copilot | openai-chat
+effort = "medium"          # low | medium | high | xhigh | max
+enable_thinking = true
+```
 
 ## How lanes work
 

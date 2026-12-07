@@ -22,24 +22,24 @@ This index lists every documentation page in `docs/`. For an overview of the rep
 
 ## Using Eva
 
-- [Web interface](web.md) — every view, with desktop and phone-width screenshots.
+- [Web interface](web.md) — every view (including multi-agent Chat, Freeform mode, inline images, and Web Terminal), with desktop and phone-width screenshots.
 - [Run Eva on a server, control it from your laptop](server.md) — `eva setup --server` in one command, `eva connect` and a one-time link for the browser on another computer, pasting the code when the link does not open, Eva in Docker, and what the link is and is not.
 - [Connect the iPhone app](phone.md) — the app is not available yet (it is coming to TestFlight as a public beta); `eva phone` and a code to scan, the ways a phone can reach the computer (same Wi-Fi, VPN, public https, SSH tunnel), a headless server over SSH, and troubleshooting.
 - [Checking Eva on Windows](windows-validation.md) — what CI proves there, what to check by hand, and one known gap.
 - [Projects](projects.md) — folders that chats belong to: adding them, which folders are allowed, what a chat in a project does, switching off and removing.
 - [Routines](routines.md) — scheduled read-only tasks, draft sentence forms, unattended safety rules, outcomes, settings, and limits.
 - [Web reading](web-reading.md) — how Eva reads web pages, why private addresses are refused, and how to connect a page-reading service.
-- [Plugins](plugins.md) — the plugin catalogue, adding accounts, allowing tools, and using plugins in chat.
+- [Plugins](plugins.md) — the plugin catalogue, adding and testing accounts in CLI or Web UI, enabling per harness, allowing tools, and using plugins in chat.
 - [Local models](local-models.md) — step-by-step path from checking hardware to running a local model server.
 - [Recommended local model](recommended-local-model.md) — the fine-tune we recommend for agent work on a computer with a 16 GB graphics card or more: which file fits, starting it with `llama-server`, and making it Eva's first model with a backup.
-- [Models and lanes](models-and-lanes.md) — `chat_engine` (`harness` vs `classic`), how `eva-router` and `eva-turns` choose model lanes, changing the order while Eva runs, read-only backup lanes, and fitting small models.
+- [Models and lanes](models-and-lanes.md) — `chat_engine` (`harness`, `freehand`, connected CLI agents, and `classic`), Microsoft FreeHand setup and providers (including Vertex AI ADC and local models), how `eva-router` and `eva-turns` choose model lanes, changing the order while Eva runs, read-only backup lanes, and fitting small models.
 - [Who does the work](who-does-the-work.md) — the run route (Eva chooses, or Antigravity only with your Gemini subscription), Eva's first pick, and where to change them.
 - [Machines](machines.md) — attaching, pairing, and checking remote computers over SSH.
 - [Bringing chats along](bringing-chats-along.md) — importing ChatGPT and Claude exports and reading earlier sessions from other tools.
 
 ## Safety, security, and internals
 
-- [Safety](safety.md) — what Eva does on its own, how chat asks first, and what `eva doctor` checks.
+- [Safety](safety.md) — what Eva does on its own, how chat asks first, session-scoped "Allow for this chat" approvals, and what `eva doctor` checks.
 - [Measuring the harness](measuring.md) — running `eva-evals` against a local model server, reading reports, and comparing runs.
 - [Privacy and security](privacy-and-security.md) — where data lives, what leaves the computer, and how tokens and the vault work.
 - [Architecture](architecture.md) — crate map and how a chat turn flows.
@@ -48,6 +48,6 @@ This index lists every documentation page in `docs/`. For an overview of the rep
 
 ## For app and contributor work
 
-- [Newer daemon API routes](api-newer.md) — routes and feature flags for the safety level, code factories, projects, phone pairing, the model order and the run route, with request and response examples.
+- [Newer daemon API routes](api-newer.md) — routes and feature flags for the safety level, code factories, projects, phone pairing, the model order, the run route, FreeHand and harness settings, interactive questions, safe artifacts, Web Terminal, the Eva MCP server, plugin CRUD, and session-scoped tool approvals.
 - [Chat stream contract](stream-contract.md) — the events and fields of the streamed chat route that clients may rely on; a test checks the daemon against this page.
 - [Feature parity](parity.md) — the abilities carried over from the programs Eva replaced, each with the tests that prove it; a test checks this page against the workspace.

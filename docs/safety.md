@@ -18,7 +18,7 @@ Use Turbo only on a computer you can afford to lose: a spare machine, a virtual 
 
 - **Raising** happens only at the computer Eva runs on: `eva level balanced`, `eva level turbo`, or the question in `eva setup` (`eva setup --level <level>` for scripts). No web or phone route raises it.
 - **Turbo** also needs the word `turbo` typed at the computer. `eva level turbo` prints what Turbo means and asks for it; without a terminal it is refused unless you pass `--confirm turbo`. `--yes` is never enough: `eva setup --yes --level turbo` is refused with the advice to run `eva level turbo` afterwards.
-- **Lowering** works from anywhere: `eva level safe`, the web app's Settings, or the phone (`PUT /api/local/work-level`, see [Newer API](api-newer.md#work-level)).
+- **Lowering** works from anywhere: `eva level safe`, the web app's Settings, or the phone (`PUT /api/local/work-level`, see [Newer API](api-newer.md#safety-level)).
 
 ### Where it is kept, and the history
 
@@ -193,7 +193,7 @@ When a harness chat turn in `eva-d` wants to run a command or call a plugin tool
 - **The exact step**:
   - For a command (`run_command`): the full command line and arguments.
   - For a plugin tool: the plugin name, the tool name, and its arguments (long values are shortened, and any key whose name contains `secret`, `token`, `password`, `api_key`, `authorization`, or `credential` is shown as `[redacted]`).
-- **Approve** and **No** choices.
+- **Approve**, **Allow for this chat** (when offered for repeatable tools; see below), and **No** choices.
 
 ### Where the card shows
 
@@ -204,8 +204,23 @@ In the older dashboard the card scrolls into view and says how long is left befo
 ### What each answer does
 
 - **Approve**: runs that one step and continues the turn.
+- **Allow for this chat**: runs that step and remembers that specific tool type for the rest of the current chat thread only (see [Allowing a tool for one chat](#allowing-a-tool-for-one-chat)).
 - **No**: skips that step, records a plain notice under the answer (`You said no to: ...`), and tells the model not to try that step again in the same turn. If the model asks for the same step again in that turn, Eva refuses it immediately without showing another card. After 2 refusals in a single turn, Eva stops asking for further approvals in that turn and tells the model to answer with what it has.
 - **No answer in time**: when the waiting time expires, Eva marks the card expired, skips the step, records a plain notice (`Nobody answered in time: ...`), stops waiting for any more approvals in that turn, and lets the model finish with what it has.
+
+### Allowing a tool for one chat
+
+When a chat turn pauses on a repeatable tool, the approval card offers **Allow for this chat** next to **Approve** and **Decline** (and as a matching **Allow in this chat** button on Telegram). Choosing it lets that tool type run without re-prompting in the same chat thread, while keeping every other chat thread and every broad shell safe:
+
+- **Offered for**:
+  - A specific plugin tool (`plugin:<plugin>:<tool>`, for example Blender's `execute_blender_code` while iterating on one 3D scene).
+  - A concrete, non-shell, non-destructive command basename (`cmd:<program>`, for example `cargo` or `git`).
+  - File writes (`write_file`), file edits (`edit_file`), and sending files (`send_file`).
+- **Never offered for**:
+  - Broad shells (`sh`, `bash`, `zsh`, `fish`, `dash`, `ash`, `cmd`, `powershell`, `pwsh`) or generic runners (`eval`, `exec`, `env`, `xargs`).
+  - Privileged or destructive commands (`sudo`, `su`, `doas`, `rm`, `rmdir`, `dd`, `mkfs`, `shutdown`, `reboot`, `kill`, `pkill`, `chmod`, `chown`).
+  - Starting Workbench runs (`start_workbench_run`), unattended routines, or turns answered by a read-only backup lane.
+- **Thread-scoped and revocable**: allowances are stored per `(agent, thread)` in SQLite, recorded in the audit log (`approval_session_allowed`), and deleted when the thread is deleted. A new chat always asks again. When any tool is allowed in the current chat, a chip in Chat lets you reset it in one click (via `GET` / `DELETE /api/dots/{dot}/session-allows`; see [Newer API](api-newer.md#session-scoped-tool-approvals)).
 
 When a step is skipped in chat after a "no" or a timeout, the step summary uses one of three plain wordings (with `<action>` describing the step in plain words, such as `running git status` or `writing notes.txt`):
 
@@ -249,10 +264,10 @@ Web reading adds two more boundaries:
 
 ## Where secrets live
 
-- **Plugin accounts and API keys**: stored in your operating system's credential vault (Secret Service on Linux, Keychain on macOS, Credential Manager on Windows) via `eva-plugins`. They are never written to `integrations.json`.
+- **Plugin accounts and API keys**: stored in your operating system's credential vault (Secret Service on Linux, Keychain on macOS, Credential Manager on Windows) via `eva-plugins`. They are never written to `integrations.json`. On headless servers or containers where no OS credential vault is reachable, Eva falls back to an owner-only (`mode 0600`) `<EVA_HOME>/plugin-secrets.json` file separate from `integrations.json`.
 - **Daemon sign-in token**: stored as `EVA_API_BEARER_TOKEN` in `<EVA_HOME>/secrets.env` with owner-only permissions (`mode 600` on Unix).
 - **Page-reading service key**: referenced only by environment variable name (`web.reader_key_env`), never stored in `settings.toml` or `eva.toml`.
-- **Vendor CLI sign-ins**: stay with each vendor's own command-line tool (such as Claude Code, Codex, Antigravity, and `gcloud`). Eva runs those tools directly and never reads, copies, proxies, or stores vendor subscription tokens.
+- **Vendor CLI sign-ins**: stay with each vendor's own command-line tool (such as Claude Code, Codex, FreeHand, Antigravity, and `gcloud`). Eva runs those tools directly and never reads, copies, proxies, or stores vendor subscription tokens (for FreeHand Vertex AI readiness, Eva checks only whether the `gcloud` ADC file exists and reads non-secret `~/.freehand/config.json`, never `~/.freehand/auth.json` or the ADC file contents).
 
 Eva never prints the sign-in token or vault secrets to your terminal or logs. Use `eva setup token --copy` to place the sign-in token on your clipboard.
 
@@ -267,7 +282,7 @@ When `eva-d` starts with `EVA_API_BEARER_TOKEN` set (from the environment or `se
 - `/sw.js` and `/manifest.webmanifest`;
 - `POST /api/pair/claim`, where the iPhone app hands over a one-time code from `eva phone`, or a browser on another computer one from `eva connect`, and gets the token back. It answers only while a code is waiting (10 minutes, once), and limits wrong tries; see [Connect the iPhone app](phone.md#what-the-code-is-and-what-it-is-not) and [Run Eva on a server](server.md#what-the-link-is-and-what-it-is-not).
 
-Everything else under `/api/` needs the token, including `/api/local/work-level`. The optional local Unix socket serves only `GET /api/health` and `POST /api/evidence/check`; there the socket file's owner-only permission is the check.
+Everything else under `/api/` needs the token, including `/api/local/work-level`, `/api/files/artifact` (root-confined, dotfile and secret-name rejecting, 25 MiB cap, `nosniff`, SVG sandbox), `/api/local/mcp`, and `/api/local/terminal/*`. The interactive Web Terminal WebSocket (`GET /ws/terminal/{id}`) checks `Origin` against `Host` (anti-CSWSH), enforces Cloudflare Access when configured, and requires a single-use 15-second ticket minted by `POST /api/local/terminal/sessions` on its first frame. The optional local Unix socket serves only `GET /api/health` and `POST /api/evidence/check`; there the socket file's owner-only permission is the check.
 
 ## Network listening
 

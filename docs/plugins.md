@@ -19,7 +19,7 @@ eva plugins catalogue
 eva plugins catalogue github
 ```
 
-Account metadata (service ID, account name, non-secret fields, and allowed tool names) is stored in `<EVA_HOME>/integrations.json`. Secrets are never written to that file; they are stored in your operating system's credential vault (Secret Service on Linux, Keychain on macOS, Credential Manager on Windows). If no system vault is available, Eva refuses to save the secret rather than falling back to plain text on disk.
+Account metadata (service ID, account name, non-secret fields, harness enablement, and allowed tool names) is stored in `<EVA_HOME>/integrations.json`. Both `eva` and `eva-d` default to `~/.eva-runtime` when `EVA_HOME` is unset (falling back to `~/.eva` only if `~/.eva` already holds an existing store and `~/.eva-runtime` does not). Secrets are never written to `integrations.json`: they go into your operating system's credential vault (Secret Service on Linux, Keychain on macOS, Credential Manager on Windows). On headless servers, containers, or SSH sessions where no OS credential vault is reachable, Eva falls back cleanly to an owner-only (`mode 0600`) `<EVA_HOME>/plugin-secrets.json` file separate from `integrations.json`.
 
 ## Adding and removing an account
 
@@ -68,7 +68,26 @@ eva plugins disallow work get_issue
 eva plugins disallow work --all
 ```
 
-`<ACCOUNT>` in `tools`, `allow`, and `disallow` accepts the saved account name, label, service ID, or account ID.
+`<ACCOUNT>` in `tools`, `allow`, `disallow`, `enable`, `disable`, and `test` accepts the saved account name, label, service ID, or account ID.
+
+## Testing accounts and enabling per coding agent
+
+Check whether a saved account has its non-secret settings, stored credentials, and local launcher (`npx`, `uvx`, `python`, or HTTPS endpoint) ready:
+
+```sh
+eva plugins test work
+```
+
+Switch a saved plugin account on or off for a specific coding agent (`freehand`, `claude`, `codex`, `omp`, `pi`, `opencode`, `hermes`):
+
+```sh
+eva plugins enable work freehand
+eva plugins disable work freehand
+```
+
+## Managing plugins in the web interface
+
+In **Plugins** (`#/plugins`), when the daemon advertises `plugin_crud`, you can add a new account for any catalogue service, edit non-secret fields or update credentials, run **Test** to check readiness, inspect and toggle allowed tools per account, and remove accounts without leaving the browser.
 
 ## Using plugins in `eva chat` and `eva run`
 
@@ -110,7 +129,7 @@ plugins = ["all"]
 plugins = ["github-work"]
 ```
 
-When an agent calls a plugin tool that is not on the account's allowlist, the chat pauses and shows an inline approval card. See [Safety](safety.md).
+When an agent calls a plugin tool that is not on the account's allowlist, the chat pauses and shows an inline approval card. Calling `use_plugin_tool` in Eva Native automatically loads the plugin account if it has not been loaded yet in that turn, and remembers an approved plugin tool for the rest of the turn. On the approval card, you can click **Approve** for that step or **Allow for this chat** to let that plugin tool run without re-prompting for the rest of the current chat thread (new chats still ask). See [Safety](safety.md#allowing-a-tool-for-one-chat).
 
 ## Blender
 
@@ -123,9 +142,9 @@ eva plugins add blender studio --field blender_path=/Applications/Blender.app/Co
 eva plugins tools blender-studio
 ```
 
-It works on a server with no screen. Tools whose names end in `_for_cli` (such as `execute_blender_code_for_cli` and `get_blendfile_summary_datablocks_for_cli`) start `blender --background` themselves for each call, and `search_api_docs`, `search_manual_docs` and `get_python_api_docs` need no Blender at all. The other tools (such as `execute_blender_code`, `get_objects_summary`, `render_viewport_to_path`, the screenshot tools and the `jump_to_*` tools) work with a Blender that is already running with Blender Lab's MCP add-on turned on, by default on `localhost` port `9876`. Without a screen, start one with `blender --background file.blend --command blender_mcp`.
+It works on a server with no screen. Tools whose names end in `_for_cli` (such as `execute_blender_code_for_cli` and `get_blendfile_summary_datablocks_for_cli`) start `blender --background` themselves for each call, and `search_api_docs`, `search_manual_docs` and `get_python_api_docs` need no Blender at all. The other tools (such as `execute_blender_code`, `get_objects_summary`, `render_viewport_to_path`, the screenshot tools and the `jump_to_*` tools) work with a Blender that is already running with Blender Lab's MCP add-on turned on, by default on `localhost` port `9876`. Without a screen, start one with `blender --background --online-mode --command blender_mcp --host 127.0.0.1 --port 9876` (Blender 5.3+ requires `--online-mode` for the add-on's socket check).
 
-**Warning:** the code tools (`execute_blender_code`, `execute_blender_code_for_cli`) run any Python inside Blender with your rights, so they can read, change or delete your files. Keep them asking. Allow only the documentation and summary tools by name:
+**Warning:** the code tools (`execute_blender_code`, `execute_blender_code_for_cli`) run any Python inside Blender with your rights, so they can read, change or delete your files. Keep them asking permanently (if you are iterating on a scene in one chat, use **Allow for this chat** on the approval card instead of adding them to the permanent allowlist). Allow only the documentation and summary tools by name:
 
 ```sh
 eva plugins allow blender-studio search_api_docs search_manual_docs get_python_api_docs \
@@ -138,7 +157,7 @@ With a running Blender, the same summary tools without `_for_cli`, `get_objects_
 
 Do not use `eva plugins allow blender-studio --read-only` for this server: it marks `render_viewport_to_path`, which writes an image file, and the screenshot tools as read-only, so they would run without asking too.
 
-In chat, the list of plugins Eva can load names it with its one-line summary (as `blender` in `eva-d` chat, by account name such as `blender-studio` in `eva chat` and `eva run`), and she loads its tools when a request needs Blender. Eva waits up to 60 seconds for one tool call, so a long render may need to be split or made smaller.
+In chat, the list of plugins Eva can load names it with its one-line summary (as `blender` in `eva-d` chat, by account name such as `blender-studio` in `eva chat` and `eva run`), and Eva auto-loads its tools when a request needs Blender. Rendered images saved under `<EVA_HOME>/blender-workspace` or `<EVA_HOME>/artifacts` display inline in Web Chat with lightbox zoom (via `send_file`, `eva_send_file`, or automatic turn detection), even when Telegram is not set up. Eva waits up to 60 seconds for one tool call, so a long render may need to be split or made smaller.
 
 ## What each kind of plugin needs on this computer
 
