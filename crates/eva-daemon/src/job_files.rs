@@ -77,7 +77,7 @@ pub fn check_runs_text(cfg: &EvaConfig, db: &EvaDb, run_id: Option<&str>) -> Str
         },
         None => None,
     };
-    let launches = match wb_plugin::recent_launches(db) {
+    let mut launches = match wb_plugin::recent_launches(db) {
         Ok(l) => l,
         Err(_) => return "Eva could not read her list of started jobs just now.".to_string(),
     };
@@ -87,6 +87,7 @@ pub fn check_runs_text(cfg: &EvaConfig, db: &EvaDb, run_id: Option<&str>) -> Str
     let status = wb_plugin::fetch_wb_status(&cfg.workbench);
     let wb_ok = status.get("error").is_none();
     let instances = status.get("instances").and_then(Value::as_array).cloned().unwrap_or_default();
+    wb_plugin::remember_run_ids(db, &mut launches, &instances);
     let now = crate::runs::now_epoch();
     let private = &cfg.runs.private_folders;
 
@@ -331,7 +332,7 @@ pub fn run_folder(cfg: &EvaConfig, db: &EvaDb, run_id: &str) -> Result<(PathBuf,
     let Some(id) = plain_run_id(run_id) else {
         return Err("That does not look like a run id (it looks like run-20261206-101500-abcd), so nothing was sent.".to_string());
     };
-    let launches = wb_plugin::recent_launches(db).map_err(|_| "Eva could not read her list of started jobs, so nothing was sent.".to_string())?;
+    let mut launches = wb_plugin::recent_launches(db).map_err(|_| "Eva could not read her list of started jobs, so nothing was sent.".to_string())?;
     if launches.is_empty() {
         return Err(format!("Eva has not started any job in the last {} days, so there is no job folder to send from.", wb_plugin::FINISHED_NOTICE_MAX_AGE_DAYS));
     }
@@ -340,6 +341,7 @@ pub fn run_folder(cfg: &EvaConfig, db: &EvaDb, run_id: &str) -> Result<(PathBuf,
         return Err("Eva could not read wb's status just now, so she cannot find that job's folder. Nothing was sent.".to_string());
     }
     let instances = status.get("instances").and_then(Value::as_array).cloned().unwrap_or_default();
+    wb_plugin::remember_run_ids(db, &mut launches, &instances);
     let launch = launches
         .iter()
         .find(|l| l.run(&instances).is_some_and(|i| i["instance_id"].as_str() == Some(id)))

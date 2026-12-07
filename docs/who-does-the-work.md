@@ -41,7 +41,7 @@ A command that Eva or one of her workers started can show the route but cannot c
 
 When a run that Eva started ends successfully, she tells you once: a short message in the chat you asked from, and the same text on the message bot when Telegram is set up. It says that the job finished, what it was, in which folder, how long it took, and whether its checks passed. A run that ended without any check having run says "finished, not checked". The message ends with where to look (the Runs view shows what the run did) and the run id. Runs you start yourself with `wb`, and runs that fail (those already raise their own card), get no such message.
 
-The message is sent on the Workbench watcher schedule (`[workbench].poll_interval_secs`), once per run, also across restarts. Runs started before you updated Eva, or more than seven days ago, are not announced.
+The message is sent on the Workbench watcher schedule (`[workbench].poll_interval_secs`), once per run, also across restarts. Runs started before you updated Eva, or more than seven days ago, are not announced. A run that goes on in a new process after `wb resume` or `wb approve` is still the same job: Eva remembers each job's run id once she has seen it.
 
 ## Asking about a job and getting its files
 
