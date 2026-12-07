@@ -17,6 +17,11 @@ services:
     # The server's own network: Eva reaches what the server reaches, and listens on the server's
     # addresses. There is no port list, because nothing is published: Eva binds the port herself.
     network_mode: host
+    # The server's own process list. The run list in your home folder (~/.workbench-cli) is
+    # shared with runs you start outside the container, and `wb` tells whether a run is still
+    # going by looking for its process. In a process list of its own it finds none, and marks a
+    # run that is still working as stopped.
+    pid: host
     # Your own user, so the files Eva writes in your home folder belong to you.
     user: "${EVA_UID:?Set EVA_UID to your user id (id -u), or start with deploy/docker/server-up.sh}:${EVA_GID:?Set EVA_GID to your group id (id -g), or start with deploy/docker/server-up.sh}"
     # Needed only where SELinux is enforcing (Fedora, RHEL and relatives): without it the

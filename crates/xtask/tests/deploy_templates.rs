@@ -478,6 +478,10 @@ fn docker_server_mode_keeps_its_promises() {
         "compose.server.yml must publish no ports: Eva binds the port herself"
     );
     assert!(
+        compose.lines().any(|l| l.trim() == "pid: host"),
+        "compose.server.yml must share the server's process list, or wb marks runs started outside the container as stopped"
+    );
+    assert!(
         has("${EVA_UID:?") && has("${EVA_GID:?"),
         "the user must come from EVA_UID and EVA_GID, and both must be required"
     );
