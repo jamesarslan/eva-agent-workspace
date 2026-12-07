@@ -783,9 +783,19 @@ pub fn run_turn_recorded_streaming(
         rec.progress(stage, text, model);
     };
     let cancel = rec.cancel_flag();
-    let res = agent::run_dot_turn_streaming(
-        cfg, db, dot_id, thread_id, rec.id(), actor, user_text, &progress, on_delta, &cancel,
-    );
+    // A panic inside the turn must still end with an answer. Unwind safety: the turn shares only
+    // the read-only config, the database (each call opens its own connection), the cancel flag and
+    // the recorder, whose lock is taken poison-tolerant; nothing half-written is read afterwards
+    // except through the database.
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        #[cfg(test)]
+        test_hooks::panic_if_asked(user_text);
+        agent::run_dot_turn_streaming(cfg, db, dot_id, thread_id, rec.id(), actor, user_text, &progress, on_delta, &cancel)
+    }));
+    let res = match run {
+        Ok(res) => res,
+        Err(payload) => return crashed_turn_reply(db, dot_id, thread_id, actor, rec, payload.as_ref()),
+    };
     match &res {
         Ok(_) if cancel.load(Ordering::Relaxed) => rec.finish_stopped(),
         Ok((msg, _)) => rec.finish_done(&msg.model_used),
@@ -793,6 +803,63 @@ pub fn run_turn_recorded_streaming(
         Err(e) => rec.finish_failed(e),
     }
     res
+}
+
+/// The reply stored when a chat turn crashed part-way.
+pub const TURN_CRASHED_TEXT: &str = "Sorry, this answer failed part-way, so Eva cannot finish it. Anything it had already started, such as a job, carries on. Send your message again to try once more.";
+
+/// The panic's message, first line only, at most 200 characters.
+pub(crate) fn panic_reason(payload: &(dyn std::any::Any + Send)) -> String {
+    let raw = payload
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "no message".to_string());
+    raw.lines().next().unwrap_or("").chars().take(200).collect()
+}
+
+/// After a panic in a turn: one line in the service log, the plain reply stored in the thread
+/// (and returned, so every caller delivers it as it delivers any answer), and the turn closed as
+/// failed so the thread is free for the next message.
+fn crashed_turn_reply(
+    db: &EvaDb,
+    dot_id: &str,
+    thread_id: &str,
+    actor: &str,
+    rec: &TurnRecorder,
+    payload: &(dyn std::any::Any + Send),
+) -> Result<(ChatMessage, bool), String> {
+    let why = panic_reason(payload);
+    eprintln!("eva-d: chat turn {} crashed (dot={dot_id} thread={thread_id}): {why}", rec.id());
+    db.append_audit(actor, "chat_turn_crashed", &format!("dot={dot_id} thread={thread_id} turn={}", rec.id()));
+    rec.finish_failed("the turn crashed");
+    match db.append_message_in_thread(dot_id, thread_id, "assistant", "", TURN_CRASHED_TEXT) {
+        Ok(saved) => Ok((saved, false)),
+        Err(e) => {
+            eprintln!("eva-d: storing the reply of crashed turn {} failed: {e}", rec.id());
+            Err(TURN_CRASHED_TEXT.to_string())
+        }
+    }
+}
+
+/// Test-only way to make a chat turn panic: a turn whose message is one of the registered texts
+/// panics inside the turn, where a real bug would.
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::sync::Mutex;
+
+    static PANIC_TEXTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    pub(crate) fn panic_on_message(text: &str) {
+        PANIC_TEXTS.lock().unwrap_or_else(|p| p.into_inner()).push(text.to_string());
+    }
+
+    pub(crate) fn panic_if_asked(text: &str) {
+        let hit = PANIC_TEXTS.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|t| t == text);
+        if hit {
+            panic!("forced panic in a chat turn (test)");
+        }
+    }
 }
 
 #[cfg(test)]

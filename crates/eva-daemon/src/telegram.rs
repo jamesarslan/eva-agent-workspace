@@ -1147,11 +1147,13 @@ fn start_job(cfg: &Arc<EvaConfig>, db: &EvaDb, tg: Arc<Tg>, chat_id: i64, job: J
     drop(guard);
     let (cfg, db) = (Arc::clone(cfg), db.clone());
     std::thread::spawn(move || {
+        // Whatever happens below, the bot is free for the next message afterwards.
+        let _free = ActiveSlot;
         let presence = {
             let (tg, board) = (tg.clone(), board.clone());
             std::thread::spawn(move || presence_loop(&tg, chat_id, &board))
         };
-        let reply = run_job(&cfg, &db, chat_id, &job, &board, &cancel);
+        let reply = run_job_guarded(&cfg, &db, chat_id, &job, &board, &cancel);
         board.lock().unwrap_or_else(|p| p.into_inner()).done = true;
         let _ = presence.join();
         if let Err(e) = tg.send_markdown(chat_id, &reply) {
@@ -1163,8 +1165,29 @@ fn start_job(cfg: &Arc<EvaConfig>, db: &EvaDb, tg: Arc<Tg>, chat_id: i64, job: J
                 let _ = tg.edit_html(chat_id, id, "<i>Done.</i>", None);
             }
         }
-        *active().lock().unwrap_or_else(|p| p.into_inner()) = None;
     });
+}
+
+/// Clears the running job when dropped, also when the job's thread panics.
+struct ActiveSlot;
+
+impl Drop for ActiveSlot {
+    fn drop(&mut self) {
+        *active().lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+}
+
+/// [`run_job`] that answers in plain words when the job panics (a chat turn already answers for
+/// itself; this covers the other jobs and anything around them).
+fn run_job_guarded(cfg: &EvaConfig, db: &EvaDb, chat_id: i64, job: &Job, board: &Arc<Mutex<Board>>, cancel: &Arc<AtomicBool>) -> String {
+    // Unwind safety: the job shares the read-only config, the database and two poison-tolerant locks.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(cfg, db, chat_id, job, board, cancel))) {
+        Ok(reply) => reply,
+        Err(payload) => {
+            eprintln!("telegram: job \"{}\" crashed: {}", job.label(), activity::panic_reason(payload.as_ref()));
+            activity::TURN_CRASHED_TEXT.to_string()
+        }
+    }
 }
 
 /// Footer added to a Telegram reply when the Google Vertex sign-in expired.
@@ -1465,6 +1488,41 @@ fn poll_updates_once(cfg: &Arc<EvaConfig>, db: &EvaDb, offset: i64) -> Result<i6
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_telegram_turn_that_panics_answers_and_frees_the_bot() {
+        let dir = std::env::temp_dir().join(format!("eva-tg-panic-{}", uuid::Uuid::new_v4().simple()));
+        let db = EvaDb::open(dir.join("eva.db")).unwrap();
+        activity::init_schema(&db).unwrap();
+        let cfg = EvaConfig::default();
+        let board = Arc::new(Mutex::new(Board {
+            snap: None,
+            label: "Working".into(),
+            started: Instant::now(),
+            msg_id: None,
+            shown: String::new(),
+            last_edit: None,
+            done: false,
+        }));
+        let crash = format!("crash this telegram turn {}", uuid::Uuid::new_v4().simple());
+        activity::test_hooks::panic_on_message(&crash);
+        let reply = run_job_guarded(&cfg, &db, 777, &Job::Turn(crash.clone()), &board, &Arc::new(AtomicBool::new(false)));
+        assert_eq!(reply, activity::TURN_CRASHED_TEXT);
+        let msgs = db.list_messages_for_thread("eva", "", 20).unwrap();
+        assert!(msgs.iter().any(|m| m.sender == "assistant" && m.content == activity::TURN_CRASHED_TEXT), "{msgs:?}");
+
+        // A job thread that dies still frees the bot for the next message.
+        *active().lock().unwrap_or_else(|p| p.into_inner()) =
+            Some(Active { chat_id: 777, stoppable: true, cancel: Arc::new(AtomicBool::new(false)), board: board.clone() });
+        let died = std::thread::spawn(|| {
+            let _free = ActiveSlot;
+            panic!("job thread died (test)");
+        })
+        .join();
+        assert!(died.is_err());
+        assert!(active().lock().unwrap_or_else(|p| p.into_inner()).is_none(), "the bot stayed busy");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn card(kind: &str, payload: &str, status: &str) -> ApprovalCard {
         ApprovalCard {
