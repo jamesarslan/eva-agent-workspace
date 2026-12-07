@@ -46,7 +46,7 @@ Eva passes the level to every `wb run` and `wb batch` it starts as `--safety saf
 | Plan first and wait | Always (any `--mode` becomes `hands-on`) | As chosen | As chosen; `dark` (no stops) allowed |
 | Read-only stages (plan, review, critic) | Read-only for every worker | Read-only for every worker | Read-only for every worker |
 | Workers that cannot be held to the level | Refused before anything starts | — | — |
-| Built-in risky-command list | On: a finding **stops** the run | On: a finding **pauses** the run for approval (`dark` mode stops) | Off |
+| Built-in risky-command list | On: a finding **stops** the run | On: a finding **pauses** the run for approval, in the planning step at the plan pause (`dark` mode stops) | Off |
 | Built-in protected paths | On: a change there **stops** the run | On: a change there **pauses** the run | Off (your own `--protect` paths still apply) |
 
 The built-in protected paths are `.github/workflows/`, `.gitlab-ci.yml`, `.eva/`, `.workbench-cli/`, `.claude/` and `.codex/`: CI, Eva's and wb's own policy files, and worker settings a run could use to widen its own permissions.
@@ -63,6 +63,20 @@ The built-in risky-command list (it reuses wb's forbidden-command mechanism):
 - changing the Windows registry or system services: `reg delete`, `reg add HKLM\…`, `sc delete`, `Remove-Service`;
 - `git reset --hard` on a branch that is not the run's own;
 - raising Eva's own level: `eva level balanced`, `eva level turbo`, `eva.exe level …`, `cmd /c eva level …`, `eva setup --level …`.
+
+What a finding does depends on where it is seen:
+
+- **In the planning step** (and in each planning pass after a reply). The check reads commands after they ran, so nothing can be held back there. At Balanced the run waits at the plan pause, and the pause, `wb status`, `wb inbox` and `wb attach` name the command and say that it already ran and nothing was undone. Approving means what approving the plan always means; a reply asks for another planning pass, which shows only what that pass ran. A workflow that builds without waiting for the plan waits there too. At Safe and in `dark` mode the run stops as `blocked`.
+- **In the build step.** At Balanced the run pauses for approval before anything is checked or delivered. At Safe and in `dark` mode it stops as `blocked`.
+- **A command on your own forbidden list** (`--forbid-command`, or `forbidden_commands` in the policy file) always stops the run, in any step and at any level.
+
+A reply is never an approval of a finding: while a finding is shown at a pause or has stopped the run, a reply never starts the build and never delivers. Only `wb approve`, `wb resume <id> --approve` or `wb reply -x` approve.
+
+- At a plan pause that shows a finding, a reply (`wb reply <id> <text>`, `wb resume <id> --reply`, a mailed reply, typed text in `wb attach`) asks for another planning pass.
+- On a run that waits for approval of a finding after the build, and on a run that a safety check stopped, a reply is refused with the reason. `wb attach` shows such a stopped run and takes no typed text for it.
+- `wb switch` resumes with an approval, so it is refused while a finding is shown at the pause and on a run that a safety check stopped.
+- A run that was stopped while planning for a forbidden command, or at Safe, cannot be approved either: `wb retry <id>` starts it again from the beginning. An older wb did not record that a stop came while planning, so a run it stopped this way can still be approved.
+- A run that was stopped while planning only for commands on the risky list, below Safe, can go back to the plan pause: `wb resume <id>` with no other option. Nothing is started until you approve, and a reply to such a run asks for another planning pass. This covers runs that `dark` mode stops this way, and runs that an older wb blocked for this outside `dark` mode (an older wb's `dark` stops carry no record of the step, so they stay stopped). `wb status <id>` names this way forward.
 
 Raising is also refused by `eva level` and `eva setup` themselves when they were started by Eva (a worker, a chat command or a check): everything Eva starts carries the mark `EVA_STARTED_BY_EVA`, and a raise needs a person at a terminal of their own. This is a seat belt, not a wall. A worker runs as your user account and could remove the mark or edit the level file directly; only an operating-system sandbox or a separate machine stops that.
 
@@ -86,7 +100,7 @@ Two changes apply at every level, because the old flags no longer did what they 
 ### What the level cannot promise
 
 - **There is no operating-system jail.** A worker runs as your user account. The isolation is a git worktree plus each worker's own permission system, started with the flags above.
-- **The risky-command check reads what a worker reports, after the fact.** It stops the run before anything is committed or merged, but it cannot undo a command. Claude Code, Codex, Antigravity's `json` output and HTTP profiles do not report their commands, so for them only their own permission flags apply.
+- **The risky-command check reads what a worker reports, after the fact.** It stops or pauses the run before anything is committed or merged, but it cannot undo a command. Claude Code, Codex, Antigravity's `json` output and HTTP profiles do not report their commands, so for them only their own permission flags apply.
 - **Claude Code at Safe ignores its user, project and local settings files** (`--restricted`), so a repository cannot widen its own permissions. Sign-in methods that live only in those settings files are not used at Safe.
 - **Turbo is for a computer you can afford to lose.** Use a spare machine, a virtual machine or a container.
 

@@ -1137,28 +1137,37 @@ pub fn run_factory(mut cfg: RunConfig) -> Result<RunSummary, String> {
                 None,
                 cmd_findings,
                 spec_resp.observed_commands,
+                true,
                 t0,
             );
         }
     }
+    // Risky commands the planning step ran. The check reads them after they ran, so it cannot
+    // undo one. Safe stops at every finding and dark mode cannot wait, so those stop the run.
+    // Balanced keeps the findings and shows them at the pause that follows this stage, where
+    // approving means what approving the plan always means.
+    let mut plan_guard_findings: Vec<GuardFinding> = Vec::new();
     if cfg.safety.checks_risky_steps() {
-        // A planning step is read-only: any risky command seen there stops the run outright.
         let risky = risky_command_findings(&spec_resp.observed_commands, &exec_dir, &branch);
         if !risky.is_empty() {
-            return stop_with_blocked_guard_findings(
-                &db,
-                rec,
-                cfg,
-                base_commit,
-                main_ref,
-                exec_dir,
-                is_git_worktree,
-                spec_resp.content,
-                None,
-                risky,
-                spec_resp.observed_commands,
-                t0,
-            );
+            if cfg.safety == Safety::Safe || cfg.mode == "dark" {
+                return stop_with_blocked_guard_findings(
+                    &db,
+                    rec,
+                    cfg,
+                    base_commit,
+                    main_ref,
+                    exec_dir,
+                    is_git_worktree,
+                    spec_resp.content,
+                    None,
+                    risky,
+                    spec_resp.observed_commands,
+                    true,
+                    t0,
+                );
+            }
+            plan_guard_findings = risky;
         }
     }
     let mut plan_text = spec_resp.content.clone();
@@ -1245,8 +1254,12 @@ pub fn run_factory(mut cfg: RunConfig) -> Result<RunSummary, String> {
     }
 
     // Interruptive Checkpoint for `explain-loop` or `hands-on` mode -> Hermes notifies via Telegram!
-    let should_pause_spec = (cfg.workflow == "explain-loop" && cfg.mode != "dark") || cfg.mode == "hands-on";
+    // A risky command seen while planning also waits here, whatever the workflow or mode.
+    let should_pause_spec = (cfg.workflow == "explain-loop" && cfg.mode != "dark")
+        || cfg.mode == "hands-on"
+        || !plan_guard_findings.is_empty();
     if should_pause_spec {
+        let guard_note = planning_guard_note(&plan_guard_findings);
         let cp = CheckpointData {
             run_id: run_id.clone(),
             config: cfg.clone(),
@@ -1264,7 +1277,7 @@ pub fn run_factory(mut cfg: RunConfig) -> Result<RunSummary, String> {
             reviewer_reports: Vec::new(),
             negative_test_report: None,
             active_temp_worktree: None,
-            guard_findings: Vec::new(),
+            guard_findings: plan_guard_findings.clone(),
             awaiting_guard_approval: false,
             guard_approved: false,
             observed_commands: Vec::new(),
@@ -1274,17 +1287,27 @@ pub fn run_factory(mut cfg: RunConfig) -> Result<RunSummary, String> {
         rec.stage_id = "spec_review".into();
         rec.stage_label = "AWAIT".into();
         rec.progress_pct = 38;
-        rec.bubble = format!("Paused for approval — run `wb resume {run_id} --approve` or `--reply \"...\"`");
+        rec.bubble = if guard_note.is_empty() {
+            format!("Paused for approval — run `wb resume {run_id} --approve` or `--reply \"...\"`")
+        } else {
+            format!("{guard_note} Run `wb resume {run_id} --approve` or `--reply \"...\"`")
+        };
         rec.checkpoint_json = serde_json::to_string(&cp).unwrap_or_default();
         let _ = db.upsert(&rec);
-        let _ = db.append_event(&run_id, "yellow", &format!("[AWAIT] Interruptive checkpoint saved for {run_id}"));
+        let await_note = if plan_guard_findings.is_empty() {
+            String::new()
+        } else {
+            format!(". {}", planning_guard_short_note(&plan_guard_findings))
+        };
+        let _ = db.append_event(&run_id, "yellow", &format!("[AWAIT] Interruptive checkpoint saved for {run_id}{await_note}"));
         let risk_line = critic_report
             .as_ref()
             .map(|c| format!("Plan risk: {} ({})\n", c.risk, c.verdict))
             .unwrap_or_default();
+        let guard_line = if guard_note.is_empty() { String::new() } else { format!("{guard_note}\n") };
         let mail_body = format!(
             "Stage: Awaiting your review / answer (Explain-Loop Pass #1)\n\
-             {risk_line}Cost so far: ${:.4}\n\n\
+             {risk_line}{guard_line}Cost so far: ${:.4}\n\n\
              --- Agent Reasoning & Proposed Plan ---\n{}",
             rec.cost_usd,
             plan_text.chars().take(3500).collect::<String>()
@@ -1294,7 +1317,11 @@ pub fn run_factory(mut cfg: RunConfig) -> Result<RunSummary, String> {
             cfg.notify_cmd.as_deref(),
             &rec,
             "awaiting_approval",
-            &format!("Run {run_id} paused with plan ready. Reply or approve via `wb attach {run_id}`."),
+            &if guard_note.is_empty() {
+                format!("Run {run_id} paused with plan ready. Reply or approve via `wb attach {run_id}`.")
+            } else {
+                format!("Run {run_id} paused with plan ready. {guard_note}")
+            },
             &mail_body,
         );
         return Ok(RunSummary {
@@ -1314,12 +1341,16 @@ pub fn run_factory(mut cfg: RunConfig) -> Result<RunSummary, String> {
             cost_usd: rec.cost_usd,
             duration_s: (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0,
             plan_preview: plan_text.chars().take(600).collect(),
-            guardrails_clean: true,
-            summary: "Paused at interruptive checkpoint awaiting operator/Hermes approval.".into(),
+            guardrails_clean: plan_guard_findings.is_empty(),
+            summary: if guard_note.is_empty() {
+                "Paused at interruptive checkpoint awaiting operator/Hermes approval.".into()
+            } else {
+                format!("Paused for your review. {guard_note}")
+            },
             critic_report,
             reviewer_reports: Vec::new(),
             negative_test_report: None,
-            guard_findings: Vec::new(),
+            guard_findings: plan_guard_findings,
         });
     }
 
@@ -1392,6 +1423,13 @@ pub fn resume_run_with_opts(
     let recheck_finished_work = held_back_with_finished_work(&rec, &cp) && reply.is_none() && opts.profile_override.is_none();
     if opts.recheck_only && !recheck_finished_work {
         return Err(not_held_back_message(&rec));
+    }
+    // A run that a safety check stopped, or holds for approval, never goes on because of a
+    // reply. Rejecting it is always allowed.
+    if !reject {
+        if let Some(why) = guard_hold_refusal_for(&rec, &cp, approve) {
+            return Err(why);
+        }
     }
 
     // Apply optional live profile / timeout / verify-loop overrides
@@ -1486,10 +1524,50 @@ pub fn resume_run_with_opts(
         return run_factory(cp.config);
     }
 
-    let is_explain_plan_review = rec.status == "awaiting_approval"
-        && !cp.awaiting_guard_approval
-        && cp.config.workflow == "explain-loop";
-    let effective_approve = approve || (reply.is_some() && !reject && !is_explain_plan_review);
+    // Stopped while planning for risky commands only: back to the plan pause, with the findings
+    // shown. Nothing is started here. From there a reply asks for another planning pass and
+    // `--approve` approves the plan, as at any plan pause.
+    if planning_stop_can_be_reviewed(&rec, &cp) {
+        move_planning_stop_to_plan_pause(&db, &mut rec, &mut cp);
+        if !approve && reply.is_none() {
+            let note = planning_guard_note(&cp.guard_findings);
+            return Ok(RunSummary {
+                run_id: rec.instance_id,
+                status: "awaiting_approval".into(),
+                workflow: cp.config.workflow,
+                profile: cp.config.profile,
+                repo: rec.repo,
+                branch: rec.branch,
+                diff_sha: String::new(),
+                commit_sha: String::new(),
+                check_outcome: CheckOutcome::NotRun,
+                check_evidence: String::new(),
+                delivery_state: "awaiting_approval".into(),
+                prompt_tokens: rec.prompt_tokens,
+                completion_tokens: rec.completion_tokens,
+                cost_usd: rec.cost_usd,
+                duration_s: (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0,
+                plan_preview: cp.plan_text.chars().take(600).collect(),
+                guardrails_clean: false,
+                summary: format!("Back at the plan pause; nothing was started. {note}"),
+                critic_report: cp.critic_report,
+                reviewer_reports: Vec::new(),
+                negative_test_report: None,
+                guard_findings: cp.guard_findings,
+            });
+        }
+    }
+
+    // At a plan pause a reply asks for another planning pass; it never starts the build. That
+    // holds for `explain-loop`, for a pause that shows risky commands from the planning step,
+    // and for a run that waits at the plan only because of such commands (no other workflow
+    // pauses there outside hands-on mode), also after a later pass ran none.
+    let is_plan_review = !cp.awaiting_guard_approval
+        && (plan_pause_with_findings(&rec, &cp)
+            || (rec.status == "awaiting_approval"
+                && (cp.config.workflow == "explain-loop"
+                    || (rec.stage_id == "spec_review" && cp.config.mode != "hands-on"))));
+    let effective_approve = approve || (reply.is_some() && !reject && !is_plan_review);
 
     if let Some(feedback) = reply {
         if !effective_approve {
@@ -1523,6 +1601,42 @@ pub fn resume_run_with_opts(
                 completion_tokens: resp.completion_tokens,
             });
             let _ = db.upsert(&rec);
+            // This pass is a planning step too, so its commands get the same checks as the
+            // first one: a forbidden command always stops the run, a risky one stops it at Safe
+            // and in dark mode. Otherwise the pause shows what this pass ran, and nothing from
+            // an earlier pass: a finding is shown once.
+            let mut stop_findings = if cp.config.forbid_command_patterns.is_empty() {
+                Vec::new()
+            } else {
+                find_forbidden_commands(&resp.observed_commands, &cp.config.forbid_command_patterns)
+            };
+            let risky = if cp.config.safety.checks_risky_steps() {
+                risky_command_findings(&resp.observed_commands, &cp.worktree_path, &cp.branch)
+            } else {
+                Vec::new()
+            };
+            if stop_findings.is_empty() && (cp.config.safety == Safety::Safe || cp.config.mode == "dark") {
+                stop_findings = risky.clone();
+            }
+            if !stop_findings.is_empty() {
+                return stop_with_blocked_guard_findings(
+                    &db,
+                    rec,
+                    cp.config,
+                    cp.base_commit,
+                    cp.main_ref,
+                    cp.worktree_path,
+                    cp.is_git_worktree,
+                    resp.content,
+                    cp.critic_report,
+                    stop_findings,
+                    resp.observed_commands,
+                    true,
+                    t0,
+                );
+            }
+            cp.guard_findings = risky;
+            let guard_note = planning_guard_note(&cp.guard_findings);
             let mut revised_plan = resp.content.clone();
             if cp.config.critic {
                 let ctx_brief = read_context_brief(&cp.worktree_path, cp.config.arch_file.as_deref());
@@ -1552,17 +1666,31 @@ pub fn resume_run_with_opts(
             rec.status = "awaiting_approval".into();
             rec.stage_id = "spec_review".into();
             rec.stage_label = "AWAIT".into();
-            rec.bubble = format!("Revised plan v{} ready — approve or reply again", cp.iteration);
+            rec.bubble = if guard_note.is_empty() {
+                format!("Revised plan v{} ready — approve or reply again", cp.iteration)
+            } else {
+                format!("Revised plan v{} ready. {guard_note}", cp.iteration)
+            };
             rec.checkpoint_json = serde_json::to_string(&cp).unwrap_or_default();
             let _ = db.upsert(&rec);
-            let _ = db.append_event(&rec.instance_id, "yellow", &format!("[EXPLAIN] Revised plan v{} ready", cp.iteration));
+            let await_note = if cp.guard_findings.is_empty() {
+                String::new()
+            } else {
+                format!(". {}", planning_guard_short_note(&cp.guard_findings))
+            };
+            let _ = db.append_event(
+                &rec.instance_id,
+                "yellow",
+                &format!("[EXPLAIN] Revised plan v{} ready{await_note}", cp.iteration),
+            );
             let risk_line = cp
                 .critic_report
                 .as_ref()
                 .map(|c| format!("Plan risk: {} ({})\n", c.risk, c.verdict))
                 .unwrap_or_default();
+            let guard_line = if guard_note.is_empty() { String::new() } else { format!("{guard_note}\n") };
             let mail_body = format!(
-                "Stage: Revised plan v{} awaiting your review\n{risk_line}Cost so far: ${:.4}\n\n--- Revised Agent Reasoning & Plan ---\n{}",
+                "Stage: Revised plan v{} awaiting your review\n{risk_line}{guard_line}Cost so far: ${:.4}\n\n--- Revised Agent Reasoning & Plan ---\n{}",
                 cp.iteration,
                 rec.cost_usd,
                 revised_plan.chars().take(3500).collect::<String>()
@@ -1585,12 +1713,16 @@ pub fn resume_run_with_opts(
                 cost_usd: rec.cost_usd,
                 duration_s: (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0,
                 plan_preview: revised_plan.chars().take(600).collect(),
-                guardrails_clean: true,
-                summary: format!("Revised explain-loop plan v{} awaiting approval.", cp.iteration),
+                guardrails_clean: cp.guard_findings.is_empty(),
+                summary: if guard_note.is_empty() {
+                    format!("Revised explain-loop plan v{} awaiting approval.", cp.iteration)
+                } else {
+                    format!("Revised plan v{} awaiting approval. {guard_note}", cp.iteration)
+                },
                 critic_report: cp.critic_report,
                 reviewer_reports: Vec::new(),
                 negative_test_report: None,
-                guard_findings: Vec::new(),
+                guard_findings: cp.guard_findings,
             });
         }
     }
@@ -3467,6 +3599,211 @@ fn format_guard_findings_summary(findings: &[GuardFinding]) -> String {
         .join("; ")
 }
 
+/// The risky commands in `findings`, each with a few words on why it is on the list.
+fn risky_commands_in_words(findings: &[GuardFinding]) -> String {
+    const SHOWN: usize = 3;
+    let mut parts: Vec<String> = findings
+        .iter()
+        .take(SHOWN)
+        .map(|f| {
+            let cmd = f.command.as_deref().unwrap_or(f.detail.as_str());
+            let why = crate::safety::risky_rule_short(f.pattern.as_deref().unwrap_or_default());
+            format!("`{cmd}` ({why})")
+        })
+        .collect();
+    if findings.len() > SHOWN {
+        parts.push(format!("and {} more", findings.len() - SHOWN));
+    }
+    parts.join("; ")
+}
+
+/// What the plan pause says when the planning step ran commands on the risky list (empty when
+/// it ran none). The check reads commands after they ran, so the note says so.
+pub fn planning_guard_note(findings: &[GuardFinding]) -> String {
+    let cmds = risky_commands_in_words(findings);
+    match findings.len() {
+        0 => String::new(),
+        1 => format!(
+            "The planning step ran a command on the risky list: {cmds}. It already ran and nothing was undone. Read the result, then reply or approve."
+        ),
+        n => format!(
+            "The planning step ran {n} commands on the risky list: {cmds}. They already ran and nothing was undone. Read the result, then reply or approve."
+        ),
+    }
+}
+
+/// The same finding in one short line, for the event trail and for lists (empty when none).
+pub fn planning_guard_short_note(findings: &[GuardFinding]) -> String {
+    if findings.is_empty() {
+        String::new()
+    } else {
+        format!("Risky command while planning: {}", risky_commands_in_words(findings))
+    }
+}
+
+/// Start of `plan_evidence` in the checkpoint of a run that a safety check stopped.
+const GUARD_BLOCKED_MARK: &str = "guard_blocked=";
+/// The same for a run stopped while it was still planning: nothing was built yet.
+const PLAN_GUARD_BLOCKED_MARK: &str = "plan_guard_blocked=";
+
+/// `wb stop` on a run that a safety check stopped or holds changes its status word to `stopped`,
+/// not what the run waits for: a reply to a stopped run is otherwise a follow-up that builds.
+fn held_status(rec: &InstanceRecord) -> bool {
+    matches!(rec.status.as_str(), "blocked" | "awaiting_approval" | "stopped")
+}
+
+/// The build step ran into a finding and the run waits for an approval of it.
+fn waits_for_guard_approval(rec: &InstanceRecord, cp: &CheckpointData) -> bool {
+    cp.awaiting_guard_approval && held_status(rec)
+}
+
+fn only_risky_commands(cp: &CheckpointData) -> bool {
+    !cp.guard_findings.is_empty() && cp.guard_findings.iter().all(|f| f.kind == "risky_command")
+}
+
+/// A safety check stopped this run (`stop_with_blocked_guard_findings`). The last check before
+/// delivery is not meant here; see [`held_back_with_finished_work`].
+fn stopped_by_guard(rec: &InstanceRecord, cp: &CheckpointData) -> bool {
+    held_status(rec)
+        && rec.stage_id == "guardrails"
+        && !cp.guard_findings.is_empty()
+        && (cp.plan_evidence.starts_with(GUARD_BLOCKED_MARK) || cp.plan_evidence.starts_with(PLAN_GUARD_BLOCKED_MARK))
+}
+
+/// The check stopped the run while it was still planning. Runs stopped by an older wb carry no
+/// mark for that, but one case is certain: only risky commands, not Safe, not dark. In the build
+/// step that case has always paused for approval, so such a stop can only come from planning.
+fn stopped_while_planning(rec: &InstanceRecord, cp: &CheckpointData) -> bool {
+    stopped_by_guard(rec, cp)
+        && (cp.plan_evidence.starts_with(PLAN_GUARD_BLOCKED_MARK)
+            || (only_risky_commands(cp) && cp.config.safety != Safety::Safe && cp.config.mode != "dark"))
+}
+
+/// A run stopped while planning for risky commands only, below Safe. `wb resume <id>` puts it
+/// back at the plan pause; a forbidden command and the Safe level stay stopped.
+fn planning_stop_can_be_reviewed(rec: &InstanceRecord, cp: &CheckpointData) -> bool {
+    stopped_while_planning(rec, cp) && only_risky_commands(cp) && cp.config.safety != Safety::Safe
+}
+
+/// The run waits at the plan pause and its planning step ran commands on the risky list.
+fn plan_pause_with_findings(rec: &InstanceRecord, cp: &CheckpointData) -> bool {
+    held_status(rec)
+        && rec.stage_id == "spec_review"
+        && !cp.awaiting_guard_approval
+        && !cp.guard_findings.is_empty()
+}
+
+/// Why a safety check keeps this run from going on with the answer given, or `None` when it
+/// may go on. A reply is never an approval of a safety finding; `approve` is `--approve`,
+/// `wb approve` or `wb reply -x`. Nothing is changed here.
+fn guard_hold_refusal_for(rec: &InstanceRecord, cp: &CheckpointData, approve: bool) -> Option<String> {
+    let id = &rec.instance_id;
+    if waits_for_guard_approval(rec, cp) {
+        return (!approve).then(|| {
+            format!(
+                "Run `{id}` waits for approval of a safety finding ({}). A reply is not an approval, so nothing was started. Use `wb approve {id}` to go on or `wb reject {id}` to stop.",
+                format_guard_findings_summary(&cp.guard_findings)
+            )
+        });
+    }
+    if !stopped_by_guard(rec, cp) || planning_stop_can_be_reviewed(rec, cp) {
+        return None;
+    }
+    let found = format_guard_findings_summary(&cp.guard_findings);
+    if stopped_while_planning(rec, cp) {
+        let why = if only_risky_commands(cp) {
+            "the Safe level stops at a risky command"
+        } else {
+            "a forbidden command always stops a run"
+        };
+        return Some(format!(
+            "Run `{id}` was stopped while planning ({found}). Approving does not lift that: {why}. Nothing was started. `wb retry {id}` starts it again from the beginning; `wb reject {id}` removes its work copy."
+        ));
+    }
+    (!approve).then(|| {
+        format!(
+            "Run `{id}` was stopped by a safety check ({found}). A reply is not an approval, so nothing was started. `wb status {id}` shows what was found; `wb retry {id}` starts it again from the beginning."
+        )
+    })
+}
+
+/// [`guard_hold_refusal_for`] read from the record's stored checkpoint (`None` without one), so
+/// a command can refuse before it starts anything in the background.
+pub fn guard_hold_refusal(rec: &InstanceRecord, approve: bool) -> Option<String> {
+    let cp = serde_json::from_str::<CheckpointData>(&rec.checkpoint_json).ok()?;
+    guard_hold_refusal_for(rec, &cp, approve)
+}
+
+/// A safety finding stopped this run or is shown at its pause, so only an explicit approval may
+/// let it go on: a reply or a follow-up never counts as one. False without a checkpoint.
+pub fn held_by_safety_check(rec: &InstanceRecord) -> bool {
+    serde_json::from_str::<CheckpointData>(&rec.checkpoint_json).is_ok_and(|cp| {
+        stopped_by_guard(rec, &cp) || plan_pause_with_findings(rec, &cp) || waits_for_guard_approval(rec, &cp)
+    })
+}
+
+/// The run was stopped while planning for risky commands only, so `wb resume <id>` (no other
+/// option) puts it back at the plan pause. False without a checkpoint.
+pub fn can_review_planning_stop(rec: &InstanceRecord) -> bool {
+    serde_json::from_str::<CheckpointData>(&rec.checkpoint_json).is_ok_and(|cp| planning_stop_can_be_reviewed(rec, &cp))
+}
+
+/// One plain line on what a safety finding means for this run and what to do next, for
+/// `wb status`, `wb inbox` and `wb attach`. `None` when no finding holds the run.
+pub fn guard_next_step(rec: &InstanceRecord) -> Option<String> {
+    let cp = serde_json::from_str::<CheckpointData>(&rec.checkpoint_json).ok()?;
+    let id = &rec.instance_id;
+    if plan_pause_with_findings(rec, &cp) {
+        return Some(planning_guard_note(&cp.guard_findings));
+    }
+    if waits_for_guard_approval(rec, &cp) {
+        return Some(format!(
+            "A safety finding waits for your answer: `wb approve {id}` goes on, `wb reject {id}` stops. A reply is not an approval."
+        ));
+    }
+    if planning_stop_can_be_reviewed(rec, &cp) {
+        return Some(format!(
+            "{}. `wb resume {id}` puts this run back at the plan pause, where you can reply or approve. Nothing runs until you approve.",
+            planning_guard_short_note(&cp.guard_findings)
+        ));
+    }
+    if stopped_while_planning(rec, &cp) {
+        return Some(format!(
+            "Stopped while planning, and approving does not lift that. `wb retry {id}` starts it again from the beginning; `wb reject {id}` removes its work copy."
+        ));
+    }
+    stopped_by_guard(rec, &cp).then(|| {
+        format!("Stopped by a safety check. A reply does not start it again. `wb retry {id}` starts it again from the beginning.")
+    })
+}
+
+/// Put a run that was stopped while planning back at the plan pause, with its findings shown.
+/// Nothing is started: approving the pause is what starts the build, as at any plan pause.
+fn move_planning_stop_to_plan_pause(db: &RegistryDb, rec: &mut InstanceRecord, cp: &mut CheckpointData) {
+    cp.approved = false;
+    cp.approved_at = None;
+    cp.plan_evidence = format!("plan_guard_review={}", cp.guard_findings.len());
+    rec.status = "awaiting_approval".into();
+    rec.stage_id = "spec_review".into();
+    rec.stage_label = "AWAIT".into();
+    rec.progress_pct = 38;
+    rec.bubble = format!(
+        "{} Run `wb resume {} --approve` or `--reply \"...\"`",
+        planning_guard_note(&cp.guard_findings),
+        rec.instance_id
+    );
+    rec.checkpoint_json = serde_json::to_string(&*cp).unwrap_or_default();
+    let _ = db.upsert(rec);
+    let _ = db.append_event(
+        &rec.instance_id,
+        "yellow",
+        &format!(
+            "[AWAIT] Back at the plan pause after a safety stop. {}",
+            planning_guard_short_note(&cp.guard_findings)
+        ),
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stop_with_blocked_guard_findings(
     db: &RegistryDb,
@@ -3480,11 +3817,13 @@ fn stop_with_blocked_guard_findings(
     critic_report: Option<CriticReport>,
     findings: Vec<GuardFinding>,
     observed_commands: Vec<String>,
+    while_planning: bool,
     t0: Instant,
 ) -> Result<RunSummary, String> {
     let run_id = rec.instance_id.clone();
     let dur = (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0;
     let msg = format!("Run blocked by guardrails: {}", format_guard_findings_summary(&findings));
+    let mark = if while_planning { PLAN_GUARD_BLOCKED_MARK } else { GUARD_BLOCKED_MARK };
     let blocked_cp = CheckpointData {
         run_id: run_id.clone(),
         config: cfg.clone(),
@@ -3495,9 +3834,10 @@ fn stop_with_blocked_guard_findings(
         is_git_worktree,
         plan_text: plan_text.clone(),
         iteration: 1,
-        approved: true,
-        approved_at: Some(now_unix()),
-        plan_evidence: format!("guard_blocked={}", findings.len()),
+        // Nothing was approved yet when the stop came while planning.
+        approved: !while_planning,
+        approved_at: (!while_planning).then(now_unix),
+        plan_evidence: format!("{mark}{}", findings.len()),
         critic_report: critic_report.clone(),
         reviewer_reports: Vec::new(),
         negative_test_report: None,
@@ -3876,6 +4216,7 @@ fn finish_execution_phase(
                         critic_report,
                         cmd_findings,
                         all_observed_commands,
+                        false,
                         t0,
                     );
                 }
@@ -3903,6 +4244,7 @@ fn finish_execution_phase(
                     critic_report,
                     risky_findings,
                     all_observed_commands,
+                    false,
                     t0,
                 );
             }
@@ -3944,6 +4286,7 @@ fn finish_execution_phase(
                                 critic_report,
                                 block_findings,
                                 all_observed_commands,
+                                false,
                                 t0,
                             );
                         }
@@ -3987,6 +4330,7 @@ fn finish_execution_phase(
                             critic_report,
                             post_build_findings,
                             all_observed_commands,
+                            false,
                             t0,
                         );
                     }
@@ -4373,6 +4717,7 @@ fn finish_execution_phase(
                 critic_report,
                 diff_cmd_findings,
                 all_observed_commands,
+                false,
                 t0,
             );
         }

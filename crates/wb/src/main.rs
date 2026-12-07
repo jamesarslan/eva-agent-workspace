@@ -284,6 +284,10 @@ enum Commands {
     },
 
     /// Resume a paused, failed, stopped, or completed checkpoint (`awaiting_approval` / `needs_input` / `failed` / `stopped` / `completed`)
+    ///
+    /// With no other option it takes one more kind of run: a `blocked` run that stopped only because its planning step ran a
+    /// risky command (not at the Safe level) goes back to the plan pause, where you can reply or approve; nothing is started.
+    /// A reply never continues a run that a safety check stopped or holds for approval.
     Resume {
         /// Run ID or unique suffix
         id: String,
@@ -555,6 +559,8 @@ enum Commands {
     },
 
     /// Shortcut: send feedback or follow-up instructions to ANY instance (detaches to bg by default; quotes optional!)
+    ///
+    /// A reply alone never approves a safety finding: a run that a safety check stopped or holds is not started by it.
     Reply {
         /// Instance number from `wb list`, run ID, or suffix
         target: String,
@@ -1461,9 +1467,26 @@ fn interactive_attach(target: Option<String>) -> Result<(), String> {
                     cp.iteration, cp.plan_text
                 );
             }
+            if !cp.guard_findings.is_empty() {
+                println!("  Safety findings:");
+                for f in &cp.guard_findings {
+                    println!("    - [{}] {}", f.kind, f.detail);
+                }
+            }
+        }
+        let safety_next = engine::guard_next_step(&rec);
+        if let Some(next) = &safety_next {
+            println!("  Safety: {next}");
         }
 
         let is_waiting = matches!(rec.status.as_str(), "awaiting_approval" | "needs_input");
+        if !is_waiting && engine::held_by_safety_check(&rec) {
+            // A run that a safety check stopped is not followed up from here: typed text would
+            // be taken as an approval. The line above says what can be done with it.
+            println!("----------------------------------------------------------------");
+            println!("  Nothing was started. Detached from `{}`.", short_suffix(&run_id));
+            return Ok(());
+        }
         let has_checkpoint = !rec.checkpoint_json.trim().is_empty();
         if !is_waiting && !has_checkpoint {
             println!("Instance is `{}` and has no resumable context. Run `wb retry {} --bg` to start fresh.", rec.status, short_suffix(&run_id));
@@ -1903,6 +1926,8 @@ fn run_inbox(as_json: bool) -> Result<(), String> {
                     "plan_risk": cp.as_ref().and_then(|c| c.critic_report.as_ref()).map(|cr| cr.risk.clone()),
                     "critic_report": cp.as_ref().and_then(|c| c.critic_report.clone()),
                     "reasoning_preview": cp.as_ref().map(|c| c.plan_text.chars().take(400).collect::<String>()).unwrap_or_default(),
+                    "guard_findings": cp.as_ref().map(|c| c.guard_findings.clone()).unwrap_or_default(),
+                    "safety_note": engine::guard_next_step(r),
                     "actions_taken": events.into_iter().map(|e| e.message).collect::<Vec<_>>(),
                 })
             })
@@ -1968,6 +1993,14 @@ fn run_inbox(as_json: bool) -> Result<(), String> {
             println!("      Plan Risk: {} (critic: {})", cr.risk, cr.verdict);
         }
         println!("      Action   : {}", last_action.chars().take(95).collect::<String>());
+        // The note for a plan pause names its commands itself; a finding after the build is
+        // listed here.
+        for f in cp.iter().filter(|c| c.awaiting_guard_approval).flat_map(|c| c.guard_findings.iter()) {
+            println!("      Safety   : [{}] {}", f.kind, f.detail);
+        }
+        if let Some(next) = engine::guard_next_step(r) {
+            println!("      Safety   : {next}");
+        }
         println!("      Reasoning: {reasoning_snippet}");
         println!();
     }
@@ -2045,6 +2078,11 @@ fn process_inbound_email_replies() -> Result<usize, String> {
                 triggered += 1;
             }
             notify::MailAction::Reply { feedback } => {
+                // A mailed reply is never an approval of a safety finding.
+                if let Some(why) = engine::guard_hold_refusal(&rec, false) {
+                    println!("[IMAP] Skipping reply for `{}`: {why}", rec.instance_id);
+                    continue;
+                }
                 let fwd = vec![
                     "resume".into(),
                     rec.instance_id.clone(),
@@ -2964,11 +3002,19 @@ fn print_run_preview(p: &RunPreview) {
             bg,
             json: as_json,
         }) => {
-            if !approve && !reject && reply.is_none() {
-                eprintln!("Specify one of: --approve, --reject, or --reply \"feedback\"");
-                std::process::exit(2);
-            }
             let db = RegistryDb::open_default().expect("registry open");
+            if !approve && !reject && reply.is_none() {
+                // With no option, only a run stopped while planning for a risky command is taken:
+                // it goes back to the plan pause.
+                let reviewable = resolve_target_id(&db, &id)
+                    .ok()
+                    .and_then(|rid| db.get(&rid).ok().flatten())
+                    .is_some_and(|rec| engine::can_review_planning_stop(&rec));
+                if !reviewable {
+                    eprintln!("Specify one of: --approve, --reject, or --reply \"feedback\"");
+                    std::process::exit(2);
+                }
+            }
             let resolved_id = match resolve_target_id(&db, &id) {
                 Ok(x) => x,
                 Err(e) => {
@@ -2976,6 +3022,19 @@ fn print_run_preview(p: &RunPreview) {
                     std::process::exit(1);
                 }
             };
+            if !reject {
+                // Checked here as well as in the resume itself, so a detached resume is refused
+                // before anything is spawned and the caller sees the reason.
+                let refusal = db.get(&resolved_id).ok().flatten().and_then(|rec| engine::guard_hold_refusal(&rec, approve));
+                if let Some(why) = refusal {
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&json!({"error": why})).unwrap_or_default());
+                    } else {
+                        eprintln!("wb resume failed: {why}");
+                    }
+                    std::process::exit(1);
+                }
+            }
             if recheck {
                 // Checked here as well as in the resume itself, so a detached resume is refused
                 // before anything is spawned and the caller sees the reason.
@@ -3314,6 +3373,16 @@ fn print_run_preview(p: &RunPreview) {
                 (None, false) => Some(comment.join(" ")),
                 (None, true) => None,
             };
+            // Refused here as well as in the resume itself, so nothing is spawned in the
+            // background for a run that approval cannot continue.
+            if let Some(why) = db.get(&id).ok().flatten().and_then(|rec| engine::guard_hold_refusal(&rec, true)) {
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&json!({"error": why})).unwrap_or_default());
+                } else {
+                    eprintln!("wb approve failed: {why}");
+                }
+                std::process::exit(1);
+            }
             let run_detached = bg || (!fg && !as_json);
             if run_detached {
                 let mut fwd = vec!["resume".into(), id.clone(), "--approve".into()];
@@ -3407,6 +3476,15 @@ fn print_run_preview(p: &RunPreview) {
                     eprintln!("wb switch refused: {e}");
                     std::process::exit(1);
                 }
+            }
+            // Switching resumes with an approval. A run that a safety check stopped or holds
+            // needs that approval from the operator, in so many words.
+            if engine::held_by_safety_check(&rec) {
+                eprintln!(
+                    "wb switch refused: a safety check holds run `{id}`, and switching would approve it. {}",
+                    engine::guard_next_step(&rec).unwrap_or_default()
+                );
+                std::process::exit(1);
             }
             let was_running = rec.status == "running";
             if was_running && rec.pid > 0 {
@@ -3648,9 +3726,22 @@ fn print_run_preview(p: &RunPreview) {
                 }
             };
             let fb_text = feedback.join(" ");
-            let rec_status = db.get(&id).ok().flatten().map(|r| r.status).unwrap_or_default();
-            // On an already-completed or stopped run, a reply acts as an immediate follow-up execution
-            let should_approve = execute || matches!(rec_status.as_str(), "completed" | "merged" | "stopped");
+            let rec_opt = db.get(&id).ok().flatten();
+            let rec_status = rec_opt.as_ref().map(|r| r.status.clone()).unwrap_or_default();
+            // On an already-completed or stopped run, a reply acts as an immediate follow-up execution.
+            // Not when a safety check stopped the run or holds it: only `-x` approves there.
+            let held = rec_opt.as_ref().is_some_and(engine::held_by_safety_check);
+            let should_approve = execute || (!held && matches!(rec_status.as_str(), "completed" | "merged" | "stopped"));
+            // A reply is never an approval of a safety finding. Refused here as well as in the
+            // resume itself, so nothing is spawned and the caller sees the reason.
+            if let Some(why) = rec_opt.as_ref().and_then(|rec| engine::guard_hold_refusal(rec, execute)) {
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&json!({"error": why})).unwrap_or_default());
+                } else {
+                    eprintln!("wb reply failed: {why}");
+                }
+                std::process::exit(1);
+            }
             let run_detached = bg || (!fg && !as_json);
             if run_detached {
                 let mut fwd = vec!["resume".into(), id.clone(), "--reply".into(), fb_text.clone()];
@@ -3728,6 +3819,7 @@ fn print_run_preview(p: &RunPreview) {
                             "reviewer_reports": cp_opt.as_ref().map(|c| c.reviewer_reports.clone()).unwrap_or_default(),
                             "negative_test_report": cp_opt.as_ref().and_then(|c| c.negative_test_report.clone()),
                             "guard_findings": cp_opt.as_ref().map(|c| c.guard_findings.clone()).unwrap_or_default(),
+                            "safety_note": rec.as_ref().and_then(engine::guard_next_step),
                             "guard_config": cp_opt.as_ref().map(|c| json!({
                                 "protect_patterns": c.config.protect_patterns,
                                 "forbid_command_patterns": c.config.forbid_command_patterns,
@@ -3752,6 +3844,9 @@ fn print_run_preview(p: &RunPreview) {
                     }
                     if let Some(cp) = &cp_opt {
                         print_optional_check_reports(cp);
+                    }
+                    if let Some(next) = engine::guard_next_step(&r) {
+                        println!("Safety: {next}");
                     }
                     if !plan_preview.is_empty() {
                         println!("\n--- Latest Output / Plan ---\n{plan_preview}\n");
