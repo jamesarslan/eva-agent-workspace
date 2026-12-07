@@ -4143,6 +4143,288 @@ for raw in sys.stdin:
             .unwrap_or(false)
     }
 
+    /// The older page (`/`) shows an approval that its own chat turn asks for in the chat, not
+    /// only in Inbox.
+    #[test]
+    fn older_page_chat_stream_renders_and_decides_turn_approvals() {
+        let page = DASHBOARD_HTML;
+        let has = |needle: &str, why: &str| assert!(page.contains(needle), "{why}: missing `{needle}`");
+        // The stream handler notes the approval id carried by `status` and `activity` events.
+        has("noteStreamApproval(t, ev.data.stage === 'approval' ? ev.data.approval_id : '')", "status event");
+        has("noteStreamApproval(t, ev.data.state === 'approval' ? ev.data.approval_id : '')", "activity event");
+        // A dropped stream or a reload follows the same approval through the activity route.
+        has("noteStreamApproval(t, a.state === 'approval' ? a.approval_id : '')", "activity poll");
+        // It loads that one card and keeps it only for this assistant and this turn.
+        has("api(`/api/approvals/${enc(x.id)}`)", "card fetch");
+        has("p.turn_id === t.turnId", "turn match");
+        // The card renders inline with the turn, and above its reply once the turn ends.
+        has("apprListHtml(t.approvals)", "card in the turn");
+        has("apprListHtml(apprAfterReply[m.id])", "card above the reply");
+        has("MD.render(splitGate(c.body).text)", "same summary as Inbox");
+        // Its buttons decide it through the route Inbox uses, with the page's own sign-in.
+        has(r#"data-act="chat-decide""#, "decide buttons");
+        has("'chat-decide': el => chatDecide(el.dataset.id, el.dataset.d)", "button handler");
+        has(
+            "api(`/api/approvals/${enc(id)}/decide`, { method: 'POST', body: { decision }, idem: newKey() })",
+            "decide route",
+        );
+        // Once decided, the outcome replaces the buttons.
+        has("apprOutcome(c)", "outcome");
+        // It does not wait unseen: the tab title says so and the page's notifications are used,
+        // without a new permission prompt.
+        has("Waiting for your approval · ", "tab title");
+        has("emitEvent(Object.assign(approvalEvent(card)", "notification");
+        assert_eq!(page.matches("Notification.requestPermission").count(), 1, "no new permission prompt");
+    }
+
+    fn mock_echo_call(id: &str, word: &str) -> MockReply {
+        MockReply::Immediate {
+            status: 200,
+            content_type: "text/event-stream",
+            body: openai_sse_tool_call(id, "run_command", &format!(r#"{{"program":"echo","args":["{word}"]}}"#)),
+        }
+    }
+
+    fn mock_answer(text: &str) -> MockReply {
+        MockReply::Immediate { status: 200, content_type: "text/event-stream", body: openai_sse_text(&[text]) }
+    }
+
+    /// A daemon on loopback whose `forge` asks before running a command and waits `wait_secs`.
+    async fn serve_forge_with_approvals(dir: &std::path::Path, mock_url: &str, wait_secs: u64) -> (String, EvaDb) {
+        let ws = dir.join("demo-repo");
+        std::fs::create_dir_all(&ws).unwrap();
+        let mut cfg = EvaConfig::default();
+        cfg.chat_engine = config::ChatEngine::Harness;
+        cfg.chat.approval_wait_secs = wait_secs;
+        cfg.agents.insert(
+            "forge".into(),
+            config::AgentConfig {
+                chat_engine: Some(config::ChatEngine::Harness),
+                workspace: Some(ws.display().to_string()),
+                kits: Some(Vec::new()),
+                plugins: Some(Vec::new()),
+            },
+        );
+        cfg.lanes = vec![make_openai_lane("local", "Loopback", mock_url, "m-older-page", false)];
+        let db = EvaDb::open(dir.join("eva.db")).unwrap();
+        activity::recover_interrupted(&db).unwrap();
+        approvals_exec::recover(&db).unwrap();
+        let state = AppState {
+            cfg: Arc::new(cfg),
+            db: db.clone(),
+            health_cache: Arc::new(RwLock::new(CachedSystemHealth::default())),
+            api_bearer: test_bearer(),
+            local_socket: false,
+            auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()),
+            phone: Default::default(),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+        (base, db)
+    }
+
+    /// The older page in a real browser against a real daemon. A chat turn that asks for approval
+    /// shows a card in the chat, scrolled into view, with the time left and a marker in the tab
+    /// title; Approve and Deny on the card decide it through the decide route; a decision made elsewhere
+    /// and a timeout update the card; an approval from another chat never shows there.
+    #[tokio::test]
+    async fn older_page_chat_shows_and_decides_turn_approval_in_headless_browser() {
+        let Some(browser_bin) = eva_web::headless::find_headless_browser() else {
+            eprintln!("skipping headless browser test: no chromium/chrome found");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("eva-older-page-appr-{}", uuid::Uuid::new_v4().simple()));
+        let (mock_a, _) = spawn_mock_openai(|idx, _| match idx {
+            0 => mock_echo_call("call_1", "approve-me"),
+            1 => mock_answer("Ran it after your approval."),
+            2 => mock_echo_call("call_2", "deny-me"),
+            3 => mock_answer("Went on without it."),
+            4 => mock_echo_call("call_4", "deny-by-button"),
+            _ => mock_answer("Skipped it as you asked."),
+        })
+        .await;
+        let (mock_b, _) = spawn_mock_openai(|idx, _| match idx {
+            0 => mock_echo_call("call_3", "nobody-answers"),
+            _ => mock_answer("Nobody answered, so it was skipped."),
+        })
+        .await;
+        let (base_a, db_a) = serve_forge_with_approvals(&dir.join("a"), &mock_a, 60).await;
+        let (base_b, _db_b) = serve_forge_with_approvals(&dir.join("b"), &mock_b, 3).await;
+        // A pending approval from another chat of the same assistant, waiting in Inbox.
+        let other_id = db_a
+            .create_harness_approval(
+                "forge",
+                "Run a command in demo-repo",
+                "Command:\necho from-another-chat",
+                &json!({ "tool": "run_command", "dot_id": "forge", "thread_id": "th-other", "turn_id": "turn-of-another-chat" })
+                    .to_string(),
+            )
+            .unwrap();
+
+        tokio::task::spawn_blocking(move || {
+            use eva_web::headless::{CdpSession, HEADLESS_TEST_TIMEOUT};
+            let mut cdp = CdpSession::launch(browser_bin, std::time::Instant::now() + HEADLESS_TEST_TIMEOUT)
+                .expect("launch headless browser");
+            // The page's own sign-in: the token it keeps in localStorage, set before its scripts run.
+            cdp.send_command(
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({ "source": format!("try {{ localStorage.setItem('eva_api_token', '{TEST_BEARER}'); }} catch (_) {{}}") }),
+                std::time::Instant::now() + Duration::from_secs(10),
+                "set the sign-in token",
+            )
+            .unwrap();
+            let wait = |cdp: &mut CdpSession, expr: &str, what: &str| -> Value {
+                let t = Duration::from_secs(25);
+                cdp.wait_for_expression(expr, what, 1280, 800, false, std::time::Instant::now() + t, t)
+                    .unwrap_or_else(|e| panic!("{e}"))
+            };
+            let json_of = |v: Value| -> Value { serde_json::from_str(v.as_str().expect("JSON text")).unwrap() };
+            let eval = |cdp: &mut CdpSession, expr: &str| {
+                cdp.eval_promise(expr, std::time::Instant::now() + Duration::from_secs(10), expr).unwrap();
+            };
+            let ready = "typeof state === 'object' && state.loadedOnce && typeof sendMessage === 'function' \
+                         && (state.overviewError ? 'error: ' + state.overviewError : 'ready')";
+            let pending_card = r#"(() => {
+              const c = document.querySelector('#chat-col .appr[data-status="pending"]');
+              if (!c || !c.querySelector('.appr-title')) return null;
+              return JSON.stringify({
+                id: c.dataset.apprId,
+                text: c.textContent.replace(/\s+/g, ' '),
+                time: (c.querySelector('[data-until]') || {}).textContent || '',
+                buttons: [...c.querySelectorAll('button')].map(b => b.textContent.trim()),
+                cards: document.querySelectorAll('#chat-col .appr').length,
+                title: document.title,
+              });
+            })()"#;
+            let in_view = r#"(() => {
+              const c = document.querySelector('#chat-col .appr[data-status="pending"]');
+              if (!c) return false;
+              const r = c.getBoundingClientRect(), s = document.querySelector('#chat-scroll').getBoundingClientRect();
+              return r.top >= s.top - 1 && r.top < s.bottom;
+            })()"#;
+            let decided_card = |id: &str, status: &str, reply: &str| {
+                format!(
+                    r#"(() => {{
+                      if (state.turn) return null;
+                      const c = document.querySelector('#chat-col .appr[data-appr-id="{id}"]');
+                      if (!c || c.dataset.status !== '{status}') return null;
+                      const r = [...document.querySelectorAll('#chat-col .m-asst')].find(m => m.textContent.includes('{reply}'));
+                      if (!r) return null;
+                      return JSON.stringify({{
+                        text: c.textContent.replace(/\s+/g, ' '),
+                        buttons: c.querySelectorAll('button').length,
+                        above_reply: !!(c.compareDocumentPosition(r) & Node.DOCUMENT_POSITION_FOLLOWING),
+                        title: document.title,
+                      }});
+                    }})()"#
+                )
+            };
+
+            // 1) The card shows in the chat while the turn waits, and Approve on it decides it.
+            let url_a = format!("{base_a}/#/chat/forge");
+            let t = Duration::from_secs(25);
+            let st = cdp.open_and_wait(&url_a, 1280, 800, false, ready, "older page ready", t).unwrap();
+            assert_eq!(st, "ready", "the older page signed in and loaded");
+            eval(&mut cdp, "sendMessage('Run echo approve-me in the demo folder'); true");
+            let card = json_of(wait(&mut cdp, pending_card, "approval card in the chat"));
+            let id1 = card["id"].as_str().unwrap().to_string();
+            assert_ne!(id1, other_id);
+            let text = card["text"].as_str().unwrap();
+            assert!(text.contains("Run a command in demo-repo"), "{text}");
+            assert!(text.contains("echo approve-me"), "the same summary as Inbox: {text}");
+            assert!(card["time"].as_str().unwrap().contains("left to answer"), "{card}");
+            assert_eq!(card["buttons"], json!(["Approve", "Deny"]));
+            assert_eq!(card["cards"], 1, "only this turn's approval shows: {card}");
+            assert!(card["title"].as_str().unwrap().contains("Waiting for your approval"), "{card}");
+            wait(&mut cdp, in_view, "approval card scrolled into view");
+
+            // An approval of another chat never shows here, even if its id reaches this turn.
+            eval(&mut cdp, &format!("noteTurnApproval(state.turn, '{other_id}'); true"));
+            wait(
+                &mut cdp,
+                &format!("state.turn && !state.turn.approvals.some(x => x.id === '{other_id}')"),
+                "approval of another chat dropped",
+            );
+            let shown: Value = cdp
+                .eval_promise(
+                    &format!("document.querySelectorAll('#chat-col [data-appr-id=\"{other_id}\"]').length"),
+                    std::time::Instant::now() + Duration::from_secs(10),
+                    "approval of another chat",
+                )
+                .unwrap();
+            assert_eq!(shown, 0);
+
+            eval(&mut cdp, r#"document.querySelector('#chat-col .appr [data-act="chat-decide"][data-d="approve"]').click(); true"#);
+            let done = json_of(wait(&mut cdp, &decided_card(&id1, "approved", "Ran it after your approval."), "approved card above the reply"));
+            assert!(done["text"].as_str().unwrap().contains("Approved"), "{done}");
+            assert_eq!(done["buttons"], 0, "a decided card has no buttons: {done}");
+            assert_eq!(done["above_reply"], true, "{done}");
+            assert!(!done["title"].as_str().unwrap().contains("Waiting for your approval"), "{done}");
+            let saved: Value = authed_get(&format!("{base_a}/api/approvals/{id1}")).call().unwrap().into_json().unwrap();
+            assert_eq!(saved["approval"]["status"], "approved");
+            assert_eq!(saved["approval"]["decided_via"], "dashboard", "decided by the page's button");
+
+            // 2) Decided elsewhere (Inbox, the phone, the message bot): the card follows.
+            eval(&mut cdp, "sendMessage('Run echo deny-me in the demo folder'); true");
+            let pending_other = pending_card.replace(
+                r#"'#chat-col .appr[data-status="pending"]'"#,
+                &format!(r#"'#chat-col .appr[data-status="pending"]:not([data-appr-id="{id1}"])'"#),
+            );
+            let card2 = json_of(wait(&mut cdp, &pending_other, "second approval card"));
+            let id2 = card2["id"].as_str().unwrap().to_string();
+            assert!(card2["text"].as_str().unwrap().contains("echo deny-me"), "{card2}");
+            assert_eq!(card2["cards"], 2, "the first card stays above its reply: {card2}");
+            let resp = authed_post(&format!("{base_a}/api/approvals/{id2}/decide"))
+                .set("Content-Type", "application/json")
+                .send_string(r#"{"decision":"decline"}"#)
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            let denied = json_of(wait(&mut cdp, &decided_card(&id2, "declined", "Went on without it."), "denied card"));
+            assert!(denied["text"].as_str().unwrap().contains("Denied"), "{denied}");
+            assert_eq!(denied["buttons"], 0, "{denied}");
+            assert!(!denied["title"].as_str().unwrap().contains("Waiting for your approval"), "{denied}");
+
+            // 3) Deny on the card decides it through the decide route too.
+            eval(&mut cdp, "sendMessage('Run echo deny-by-button in the demo folder'); true");
+            let pending_third = pending_card.replace(
+                r#"'#chat-col .appr[data-status="pending"]'"#,
+                &format!(r#"'#chat-col .appr[data-status="pending"]:not([data-appr-id="{id1}"]):not([data-appr-id="{id2}"])'"#),
+            );
+            let card3 = json_of(wait(&mut cdp, &pending_third, "third approval card"));
+            let id3 = card3["id"].as_str().unwrap().to_string();
+            assert!(card3["text"].as_str().unwrap().contains("echo deny-by-button"), "{card3}");
+            eval(
+                &mut cdp,
+                &format!(r#"document.querySelector('#chat-col .appr[data-appr-id="{id3}"] [data-act="chat-decide"][data-d="decline"]').click(); true"#),
+            );
+            let denied3 = json_of(wait(&mut cdp, &decided_card(&id3, "declined", "Skipped it as you asked."), "card denied on the page"));
+            assert!(denied3["text"].as_str().unwrap().contains("Denied from the dashboard"), "{denied3}");
+            assert_eq!(denied3["buttons"], 0, "{denied3}");
+            let saved: Value = authed_get(&format!("{base_a}/api/approvals/{id3}")).call().unwrap().into_json().unwrap();
+            assert_eq!(saved["approval"]["status"], "declined");
+            assert_eq!(saved["approval"]["decided_via"], "dashboard", "decided by the page's button");
+
+            // 4) Nobody answers in time: the card says so and its buttons go away.
+            let url_b = format!("{base_b}/#/chat/forge");
+            let st = cdp.open_and_wait(&url_b, 1280, 800, false, ready, "older page ready (short wait)", t).unwrap();
+            assert_eq!(st, "ready");
+            eval(&mut cdp, "sendMessage('Run echo nobody-answers in the demo folder'); true");
+            let expired_any = r#"(() => {
+              if (state.turn) return null;
+              const c = document.querySelector('#chat-col .appr[data-status="expired"]');
+              return c ? JSON.stringify({ text: c.textContent.replace(/\s+/g, ' '), buttons: c.querySelectorAll('button').length, title: document.title }) : null;
+            })()"#;
+            let expired = json_of(wait(&mut cdp, expired_any, "expired card"));
+            assert!(expired["text"].as_str().unwrap().contains("Nobody answered in time"), "{expired}");
+            assert_eq!(expired["buttons"], 0, "{expired}");
+            assert!(!expired["title"].as_str().unwrap().contains("Waiting for your approval"), "{expired}");
+        })
+        .await
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn wait_for_pending_harness_card(base: &str) -> Value {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while std::time::Instant::now() < deadline {
@@ -4292,12 +4574,17 @@ for raw in sys.stdin:
         assert!(card1["body"].as_str().unwrap().contains("echo first-cmd"));
         let payload1: Value =
             serde_json::from_str(card1["action_payload_json"].as_str().unwrap()).unwrap();
-        for key in ["tool", "summary", "detail", "workspace", "dot_id", "thread_id", "turn_id"] {
+        for key in ["tool", "summary", "detail", "workspace", "dot_id", "thread_id", "turn_id", "expires_at"] {
             assert!(payload1.get(key).is_some(), "missing payload key {key}: {payload1}");
         }
         assert_eq!(payload1["tool"], "run_command");
         assert_eq!(payload1["dot_id"], "forge");
         assert_eq!(payload1["thread_id"], "th-a1");
+        // When the wait ends: the card's time plus `approval_wait_secs` (15 here), never later.
+        let made = chrono::DateTime::parse_from_rfc3339(card1["created_at"].as_str().unwrap()).unwrap();
+        let ends = chrono::DateTime::parse_from_rfc3339(payload1["expires_at"].as_str().unwrap()).unwrap();
+        let wait = (ends - made).num_seconds();
+        assert!((14..=15).contains(&wait), "expires_at should be 15 s after created_at, got {wait} s");
 
         // Activity endpoint reports state="approval", step="Waiting for your approval", approval_id=id1.
         // The card is saved a moment before the activity changes, so give the change a short

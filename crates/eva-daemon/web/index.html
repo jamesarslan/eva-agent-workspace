@@ -259,6 +259,18 @@ details.disclose { position: relative; }
 .turn-status .el { font-variant-numeric: tabular-nums; }
 .turn-status .failover { color: var(--warn); }
 .turn-note { margin-top: 8px; }
+/* An approval the chat turn asks for, shown in the chat. */
+.appr { display: flex; flex-direction: column; gap: 8px; border: 1.5px solid var(--sep); }
+.appr.pending { border-color: var(--warn); box-shadow: 0 0 0 3px var(--warn-tint); }
+.appr .appr-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; color: var(--text2); }
+.appr .appr-head .appr-who { flex: 1; min-width: 0; font-weight: 600; }
+.appr.pending .appr-head > .ic { color: var(--warn); }
+.appr .appr-title { font-weight: 600; font-size: 16px; overflow-wrap: anywhere; }
+.appr .appr-body { font-size: 14.5px; }
+.appr .appr-time { margin: 0; font-size: 13.5px; color: var(--warn); font-variant-numeric: tabular-nums; }
+.appr .appr-outcome { margin: 0; font-weight: 600; }
+.appr .appr-note { margin: 0; font-size: 13.5px; color: var(--text2); overflow-wrap: anywhere; }
+.appr .banner { margin: 0; }
 /* v0.9.0 live line: one calm line for the current step; finished steps on tap / hover. */
 .live-line { min-width: 0; flex: 1; }
 .live-line > summary { list-style: none; cursor: pointer; display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; border-radius: 6px; }
@@ -1108,6 +1120,7 @@ async function loadOverview() {
       // A server upgraded under an open tab: read its features again.
       if (state.health && r.data.version && state.health.version !== r.data.version) loadHealth().then(() => { if (state.area === 'ops') renderOps(true); renderSide(); });
       if (!state.approvals || state.approvalsFromOverview) { state.approvals = r.data.approvals || []; state.approvalsFromOverview = true; }
+      syncTurnApprovals(r.data.approvals);
       try { watchOverview(r.data); } catch (e) { console.warn('notify: overview diff failed', e); }
     } else {
       state.overviewError = r.status === 401 ? 'This server needs an API token. Enter it to continue.' : (r.error || 'Could not load the overview.');
@@ -1124,6 +1137,7 @@ async function loadApprovals() {
   if (r.ok && r.data && Array.isArray(r.data.approvals)) { state.approvals = r.data.approvals; state.approvalsFromOverview = false; state.approvalsError = null; }
   else if (r.status === 404 || r.status === 405) { state.approvals = (state.overview && state.overview.approvals) || []; state.approvalsFromOverview = true; }
   else if (!state.approvals) state.approvalsError = r.error;
+  syncTurnApprovals(state.approvals);
   if (state.area === 'inbox' && !userIsTyping('#view-inbox')) renderInbox();
   renderSide();
 }
@@ -1159,6 +1173,7 @@ async function recoverTurn(dot, tid, msgs) {
   const lastUser = [...msgs].reverse().find(m => m.sender === 'user');
   const t = { dot, tid, key: convKey(dot, tid), text: lastUser ? lastUser.content : '', startedAt: toMs(a.started_at) || Date.now(), status: null, phase: 'sending', error: null, act: a, turnId: a.turn_id, recovered: true, baseline: Math.max(0, msgs.length - 1) };
   state.turn = t;
+  noteStreamApproval(t, a.state === 'approval' ? a.approval_id : '');
   rerenderTurn(t); updateSendBtn();
   interruptTurn(t);
 }
@@ -1359,11 +1374,12 @@ function messageHtml(m) {
   if (m.sender === 'user') return `<div class="m-user">${esc(m.content)}</div>`;
   if (m.sender === 'system') return `<div class="m-sys">${esc(MD.plain(m.content))}</div>`;
   const model = modelLabel(m.model_used);
-  return `<article class="m-asst"><div class="md">${MD.render(m.content)}</div>
+  return `${apprListHtml(apprAfterReply[m.id])}<article class="m-asst"><div class="md">${MD.render(m.content)}</div>
     <div class="m-foot">${model ? `<span class="mono">${esc(model)}</span><span aria-hidden="true">·</span>` : ''}<time datetime="${esc(m.created_at)}" title="${esc(absTime(m.created_at))}">${esc(ago(m.created_at))}</time></div></article>`;
 }
 function turnHtml(t) {
   let html = t.recovered ? '' : `<div class="m-user ${t.phase === 'failed' ? 'failed' : ''}">${esc(t.text)}</div>`;
+  html += apprListHtml(t.approvals);
   const a = t.act;
   if (t.phase === 'interrupted' && a && a.running) {
     html += `<div class="turn-status" role="status" aria-live="polite">${statusInner(t.status || {}, t.startedAt, t)}</div>`;
@@ -1445,6 +1461,7 @@ async function sendMessage(text) {
 function failTurn(t, msg) {
   if (state.turn !== t) return;
   t.phase = 'failed'; t.error = msg;
+  settleTurnApprovals(t, '');
   rerenderTurn(t);
   updateSendBtn();
   notifyChat(t, false, msg);
@@ -1492,8 +1509,8 @@ async function streamTurn(t) {
         const ev = parseSse(buf.slice(0, idx));
         buf = buf.slice(idx + 2);
         if (!ev) continue;
-        if (ev.event === 'status') { t.status = ev.data; updateTurnStatus(t); }
-        else if (ev.event === 'activity') { if (!t.act || (ev.data.seq || 0) >= (t.act.seq || 0)) { t.act = ev.data; t.turnId = ev.data.turn_id; updateTurnStatus(t); } }
+        if (ev.event === 'status') { t.status = ev.data; noteStreamApproval(t, ev.data.stage === 'approval' ? ev.data.approval_id : ''); updateTurnStatus(t); }
+        else if (ev.event === 'activity') { if (!t.act || (ev.data.seq || 0) >= (t.act.seq || 0)) { t.act = ev.data; t.turnId = ev.data.turn_id; noteStreamApproval(t, ev.data.state === 'approval' ? ev.data.approval_id : ''); updateTurnStatus(t); } }
         else if (ev.event === 'reply' || ev.event === 'error') terminal = ev;
       }
     }
@@ -1554,6 +1571,7 @@ async function finishTurn(t, data) {
   if (reply && !c.messages.some(m => m.id === reply.id)) {
     c.messages.push({ id: 'local-u', sender: 'user', content: t.text, created_at: new Date().toISOString() }, reply);
   }
+  settleTurnApprovals(t, reply && reply.id);
   if (state.turn === t) state.turn = null;
   // After the first long turn, offer notifications once (calmly, under the reply).
   if (Date.now() - t.startedAt >= LONG_TURN_MS && shouldAskNotify()) state.notifyAskKey = t.key;
@@ -1573,7 +1591,7 @@ function interruptTurn(t) {
     const a = ar.ok && ar.data && ar.data.activity;
     if (a && (!t.turnId || a.turn_id === t.turnId) && toMs(a.started_at) >= t.startedAt - 15000) {
       t.turnId = a.turn_id;
-      if (!t.act || a.seq !== t.act.seq || a.running !== t.act.running) { t.act = a; rerenderTurn(t); }
+      if (!t.act || a.seq !== t.act.seq || a.running !== t.act.running) { t.act = a; noteStreamApproval(t, a.state === 'approval' ? a.approval_id : ''); rerenderTurn(t); }
       if (a.running) until = Math.max(until, Date.now() + 60000);
     }
     const r = await api(`/api/dots/${enc(t.dot)}/messages?thread_id=${enc(t.tid)}`);
@@ -1583,6 +1601,7 @@ function interruptTurn(t) {
       const grew = t.baseline == null ? (last && last.sender === 'assistant' && toMs(last.created_at) >= t.startedAt - 5000) : msgs.length >= t.baseline + 2 || (msgs.length >= 60 && last && last.sender === 'assistant' && toMs(last.created_at) >= t.startedAt - 5000);
       if (grew && last && last.sender !== 'user') {
         state.conv[t.key] = { messages: msgs, loaded: true, sig: '' };
+        settleTurnApprovals(t, last.id);
         state.turn = null; rerenderTurn(t); updateSendBtn(); loadThreads(t.dot);
         if (isHidden() || t.key !== convKey(state.dot, curTid()) || state.area !== 'chat') notifyChat(t, true, last.content);
         else toast('Reply saved', 'ok');
@@ -1594,6 +1613,169 @@ function interruptTurn(t) {
     setTimeout(poll, 4000);
   };
   setTimeout(poll, 3000);
+}
+
+// ---------- approvals the chat turn asks for ----------
+// A turn that needs your approval says so in its own stream: a `status` event with stage
+// "approval" and an `activity` event with state "approval", both with `approval_id`. After a
+// reload or a dropped stream the activity route says the same. The card is loaded with
+// GET /api/approvals/{id} and shown in the chat; its buttons decide it through
+// POST /api/approvals/{id}/decide, the route Inbox uses. A card shows only when it belongs to the
+// same assistant and the same turn. When the turn ends, its cards stay above the reply until the
+// page is reloaded.
+const apprAfterReply = {};   // assistant message id -> the approvals its turn asked for
+const allTurnApprovals = () => [...((state.turn && state.turn.approvals) || []), ...Object.values(apprAfterReply).flat()];
+const apprPending = x => !!(x.card && x.card.status === 'pending');
+const apprListHtml = list => (list || []).map(apprCardHtml).join('');
+function noteStreamApproval(t, id) {
+  id = typeof id === 'string' ? id.trim() : '';
+  if (id) noteTurnApproval(t, id);
+  // Load again what is not loaded yet, and what the turn stopped waiting for: it was decided or
+  // its time ran out.
+  (t.approvals || []).forEach(x => { if (!x.card || (x.id !== id && apprPending(x))) loadTurnApproval(t, x); });
+}
+function noteTurnApproval(t, id) {
+  if (!t || !id) return;
+  const list = t.approvals || (t.approvals = []);
+  if (list.some(x => x.id === id)) return;
+  const x = { id, t, card: null, seenAt: Date.now(), deadline: 0, busy: '', loadError: '', decideError: '', loading: false, announced: false, nextCheck: 0 };
+  list.push(x);
+  loadTurnApproval(t, x);
+}
+async function loadTurnApproval(t, x) {
+  if (x.loading) return;
+  x.loading = true;
+  const r = await api(`/api/approvals/${enc(x.id)}`);
+  x.loading = false;
+  const card = r.ok && r.data && r.data.approval;
+  if (!card) {
+    if (!x.card) { x.loadError = r.error || 'Could not load it.'; apprChanged(t, x); }
+    return;
+  }
+  if (!apprBelongs(t, card)) {
+    t.approvals = (t.approvals || []).filter(y => y !== x);
+    apprChanged(t, null);
+    return;
+  }
+  setTurnApproval(t, x, card);
+}
+// Only an approval asked for by this assistant in this turn.
+function apprBelongs(t, card) {
+  const p = payloadOf(card) || {};
+  if (card.kind !== 'harness_tool' || card.source_dot !== t.dot) return false;
+  return !p.turn_id || !t.turnId || p.turn_id === t.turnId;
+}
+function setTurnApproval(t, x, card) {
+  const was = x.card ? x.card.status : '';
+  x.card = card; x.loadError = '';
+  if (card.status === 'pending' && !x.deadline) x.deadline = apprDeadline(card, x.seenAt);
+  // Inbox's copy follows, so "Open in Inbox" finds the card before the next poll.
+  const i = (state.approvals || []).findIndex(c => c.id === card.id);
+  if (i >= 0) state.approvals[i] = card;
+  else if (state.approvals) state.approvals.unshift(card);
+  const reveal = card.status === 'pending' && !x.announced;
+  if (reveal) x.announced = true;
+  apprChanged(t, x, reveal);
+  // The Inbox count in the title and the sidebar catches up now rather than at the next poll.
+  if (reveal) { announceTurnApproval(t, card); loadOverview(); }
+  if (was === 'pending' && card.status !== 'pending') {
+    closeOsNotifications('eva-approval-' + card.id);
+    loadOverview();
+    if (state.approvals && !state.approvalsFromOverview) loadApprovals();
+  }
+}
+// When no answer counts as no: the server's end time, or the length of the wait counted from when
+// this page heard of it if that comes first (this computer's clock may be ahead of the server's).
+function apprDeadline(card, seenAt) {
+  const end = toMs((payloadOf(card) || {}).expires_at), made = toMs(card.created_at);
+  if (end == null) return 0;
+  return made != null && end > made ? Math.min(end, seenAt + (end - made)) : end;
+}
+function apprTimeText(until) {
+  const s = Math.ceil((until - Date.now()) / 1000);
+  return s > 0 ? `${dur(s)} left to answer. No answer counts as no.` : 'Time is up. No answer counts as no.';
+}
+// The time left on each card, and a check with the server once it has run out.
+function tickApprovals() {
+  $$('[data-until]').forEach(el => { el.textContent = apprTimeText(+el.dataset.until); });
+  const now = Date.now();
+  allTurnApprovals().forEach(x => {
+    if (apprPending(x) && x.deadline && now >= Math.max(x.deadline + 1500, x.nextCheck)) { x.nextCheck = now + 5000; loadTurnApproval(x.t, x); }
+  });
+}
+// The turn ended: its cards move above its reply (when there is one), and any card still waiting
+// here is loaded again, since the server closed it when the turn ended.
+function settleTurnApprovals(t, replyId) {
+  const list = t.approvals || [];
+  if (!list.length) return;
+  if (replyId) { apprAfterReply[replyId] = list; t.approvals = []; }
+  list.forEach(x => { if (!x.card || apprPending(x)) loadTurnApproval(t, x); });
+}
+// A decision made in Inbox, or anywhere else, shows on the chat card once a list of cards has it.
+function syncTurnApprovals(cards) {
+  const byId = new Map((Array.isArray(cards) ? cards : []).map(c => [c.id, c]));
+  allTurnApprovals().forEach(x => { const c = byId.get(x.id); if (apprPending(x) && c && c.status && c.status !== 'pending') setTurnApproval(x.t, x, c); });
+}
+function apprChanged(t, x, reveal) {
+  applyTabSignals();
+  if (!t || state.area !== 'chat' || t.key !== convKey(state.dot, curTid())) return;
+  renderChatBody(state.turn === t);
+  if (!reveal || !x) return;
+  const el = $$('#chat-col [data-appr-id]').find(e => e.dataset.apprId === x.id);
+  if (el) el.scrollIntoView({ block: 'nearest', behavior: reduceMotion() ? 'auto' : 'smooth' });
+}
+// Through the page's notifications, under the same key as the Inbox announcement, so it comes once.
+function announceTurnApproval(t, card) {
+  const hash = chatHash(t.dot, t.tid);
+  emitEvent(Object.assign(approvalEvent(card), { title: `${dotInfo(t.dot).name} needs your approval`, privateBody: 'Open the chat to answer it.', hash, tag: 'eva-approval-' + card.id, icon: 'hand', tone: 'warn', seen: [hash], onScreen: null }));
+}
+function apprOutcome(c) {
+  const st = String(c.status || '').toLowerCase();
+  const via = c.decided_via ? ` from ${VIA[c.decided_via] || c.decided_via}` : '';
+  const name = dotInfo(c.source_dot).name;
+  if (st === 'approved' || st === 'executed') return `Approved${via}. ${name} went on with this step.`;
+  if (st === 'declined') return `Denied${via}. ${name} skipped this step.`;
+  if (st === 'expired') {
+    const note = String(c.decision_note || '').trim();
+    return !note || /timed out/i.test(note) ? 'Nobody answered in time, so it counted as no. Nothing was run.' : `${note} Nothing was run.`;
+  }
+  return humanize(st) || 'Decided';
+}
+function apprCardHtml(x) {
+  const c = x.card;
+  if (!c) {
+    if (!x.loadError) return '';
+    return `<section class="card appr pending" data-appr-id="${esc(x.id)}" data-status="unknown" role="group" aria-label="Approval">${banner('warn', 'Waiting for your approval', `Could not load what it is about: ${esc(x.loadError)}`, `<a class="btn" href="#/inbox/c/${enc(x.id)}">${ic('inbox', 's')}Open in Inbox</a>`)}</section>`;
+  }
+  const st = String(c.status || '').toLowerCase(), pending = st === 'pending';
+  const t = cardTitle(c), name = dotInfo(c.source_dot).name;
+  const body = MD.render(splitGate(c.body).text);
+  let h = `<section class="card appr${pending ? ' pending' : ''}" data-appr-id="${esc(c.id)}" data-status="${esc(st)}" role="group" aria-label="${esc('Approval: ' + t.text)}">
+    <div class="appr-head">${ic(pending ? 'hand' : 'seal')}<span class="appr-who">${esc(pending ? `${name} needs your approval` : `${name} asked for approval`)}</span>${pending ? statusBadge(st) : ''}</div>
+    <div class="appr-title">${titleHtml(t)}</div>${body ? `<div class="md appr-body">${body}</div>` : ''}`;
+  if (pending) {
+    h += x.deadline ? `<p class="appr-time" data-until="${x.deadline}">${esc(apprTimeText(x.deadline))}</p>` : '<p class="appr-time">No answer in time counts as no.</p>';
+    if (x.decideError) h += banner('bad', 'Your answer was not recorded', esc(x.decideError));
+    const off = x.busy ? 'disabled' : '';
+    h += `<div class="actions"><button class="btn primary" data-act="chat-decide" data-id="${esc(c.id)}" data-d="approve" ${off}>${x.busy === 'approve' ? '<span class="spin"></span>' : ic('check', 's')}Approve</button><button class="btn danger" data-act="chat-decide" data-id="${esc(c.id)}" data-d="decline" ${off}>${x.busy === 'decline' ? '<span class="spin"></span>' : ic('x', 's')}Deny</button><a class="btn plain" href="#/inbox/c/${enc(c.id)}">Open in Inbox</a></div>`;
+  } else {
+    h += `<p class="appr-outcome">${esc(apprOutcome(c))}</p>`;
+    if (c.decision_note && st !== 'expired') h += `<p class="appr-note">Note: ${esc(c.decision_note)}</p>`;
+  }
+  return h + '</section>';
+}
+// Never decides on its own: only the owner's click on Approve or Deny.
+async function chatDecide(id, decision) {
+  const x = allTurnApprovals().find(y => y.id === id);
+  if (!x || !apprPending(x) || x.busy || !['approve', 'decline'].includes(decision)) return;
+  x.busy = decision; x.decideError = '';
+  apprChanged(x.t, x);
+  const r = await api(`/api/approvals/${enc(id)}/decide`, { method: 'POST', body: { decision }, idem: newKey() });
+  x.busy = '';
+  if (!r.ok) x.decideError = r.error || 'Try again.';
+  const card = r.data && r.data.card;
+  if (card) setTurnApproval(x.t, x, card);
+  else { apprChanged(x.t, x); loadTurnApproval(x.t, x); }
 }
 
 function selectDot(id) {
@@ -1766,10 +1948,10 @@ function payloadRows(card, runId) {
   const order = ['wb_run_id', 'run_id', 'category', 'repo', 'to', 'cc', 'bcc', 'subject', 'channel', 'thread_ts'];
   const keys = Object.keys(p).filter(k => !((k === 'wb_run_id' || k === 'run_id') && p[k] === runId)).sort((a, b) => ((order.indexOf(a) + 1) || 99) - ((order.indexOf(b) + 1) || 99) || a.localeCompare(b));
   if (!keys.length) return '';
-  const label = k => ({ wb_run_id: 'Run', run_id: 'Run', repo: 'Repository', to: 'To', cc: 'Cc', bcc: 'Bcc', thread_ts: 'Thread' })[k] || humanize(k);
+  const label = k => ({ wb_run_id: 'Run', run_id: 'Run', repo: 'Repository', to: 'To', cc: 'Cc', bcc: 'Bcc', thread_ts: 'Thread', expires_at: 'Counts as no after' })[k] || humanize(k);
   return `<div class="group">${keys.map(k => {
     const v = p[k];
-    const s = typeof v === 'string' ? (k === 'category' ? humanize(v) : v) : JSON.stringify(v, null, 2);
+    const s = typeof v === 'string' ? (k === 'category' ? humanize(v) : k === 'expires_at' ? absTime(v) || v : v) : JSON.stringify(v, null, 2);
     const mono = typeof v !== 'string' || /(^id$|_id$|_ts$|^sha$)/.test(k) || /^(run-|\/|~\/)/.test(s);
     return `<div class="row kv ${s.length > 26 ? 'stack' : ''}"><span class="k">${esc(label(k))}</span><span class="v ${mono ? 'mono' : ''}">${esc(s)}</span></div>`;
   }).join('')}</div>`;
@@ -1812,7 +1994,7 @@ function renderCard(id) {
     html += `<div class="gtitle">Your decision</div>
       <label class="field"><span class="sr">Note</span><textarea class="textarea" rows="2" style="min-height:64px" data-bind="decide-note" data-id="${esc(id)}" placeholder="Optional note">${esc(d.note)}</textarea></label>
       <div class="actions"><button class="btn primary grow" data-act="decide" data-id="${esc(id)}" data-d="approve" ${d.busy ? 'disabled' : ''}>${d.busy === 'approve' ? '<span class="spin"></span>' : ic('check', 's')}Approve</button><button class="btn danger grow" data-act="decide" data-id="${esc(id)}" data-d="decline" ${d.busy ? 'disabled' : ''}>${d.busy === 'decline' ? '<span class="spin"></span>' : ic('x', 's')}Decline</button></div>
-      <p class="gfoot">${execs ? (cmdA ? `Approve runs <code class="mono">${esc(cmdA)}</code>, decline runs <code class="mono">${esc(cmdD)}</code> on the server.` : 'No run id is attached, so nothing runs on the server; the decision is only recorded.') : 'Records your decision on the server. Nothing runs or is sent from this screen.'}</p>`;
+      <p class="gfoot">${execs ? (cmdA ? `Approve runs <code class="mono">${esc(cmdA)}</code>, decline runs <code class="mono">${esc(cmdD)}</code> on the server.` : 'No run id is attached, so nothing runs on the server; the decision is only recorded.') : card.kind === 'harness_tool' ? 'Approve lets the chat that asked run this step; decline makes it skip the step.' : 'Records your decision on the server. Nothing runs or is sent from this screen.'}</p>`;
   }
   html += `<p class="footline"><span>Card</span><span class="mono">${esc(card.id)}</span></p>`;
   col.innerHTML = html;
@@ -1878,6 +2060,7 @@ async function decide(id, decision) {
   let body = `<p><strong>${titleHtml(t)}</strong></p>`;
   if (cmd) body += `<p>This runs on the server:</p><code class="cmd">${esc(cmd)}</code>`;
   else if (card.kind === 'wb_approval') body += `<p>No run id is attached, so nothing runs on the server. The decision is only recorded.</p>`;
+  else if (card.kind === 'harness_tool') body += `<p>${approve ? 'The chat that asked goes on and runs this step.' : 'The chat that asked skips this step.'}</p>`;
   else body += `<p>${approve ? 'Records your approval on the server. Nothing runs or is sent from this screen.' : 'Records that you declined. Nothing runs or is sent.'}</p>`;
   if (d.note.trim()) body += `<p class="muted small">Note: ${esc(d.note.trim())}</p>`;
   body += `<p class="muted small">This can’t be undone.</p>`;
@@ -3699,7 +3882,9 @@ function watchOverview(ov) {
   const cur = overviewSnapshot(ov), prev = ovPrev;
   ovPrev = cur;
   if (!prev) return;
-  const fresh = [...cur.cards.values()].filter(c => !prev.cards.has(c.id));
+  // A card the chat already shows was announced there.
+  const inChat = new Set(allTurnApprovals().map(x => x.id));
+  const fresh = [...cur.cards.values()].filter(c => !prev.cards.has(c.id) && !inChat.has(c.id));
   if (fresh.length) emitApprovals(fresh);
   for (const [id, x] of cur.runs) {
     const p = prev.runs.get(id);
@@ -3740,8 +3925,10 @@ function drawIcon(size, count, square) {
 const appIconUrl = () => appIcon || (appIcon = drawIcon(128, 0));
 function setBaseTitle(t) { tabBase = t || 'Eva'; applyTabSignals(); }
 function applyTabSignals() {
-  const n = state.overview ? pendingCount() : 0;
-  const title = (n ? `(${n > 99 ? '99+' : n}) ` : '') + tabBase;
+  // A chat turn waiting for an answer counts at once; the overview catches up on its next poll.
+  const waiting = allTurnApprovals().filter(apprPending).length;
+  const n = Math.max(state.overview ? pendingCount() : 0, waiting);
+  const title = (n ? `(${n > 99 ? '99+' : n}) ` : '') + (waiting ? 'Waiting for your approval · ' : '') + tabBase;
   if (document.title !== title) document.title = title;
   if (n !== iconCount) { const url = drawIcon(64, n); if (url) { $('#favicon').href = url; iconCount = n; } }
 }
@@ -3850,6 +4037,7 @@ const ACT = {
   'retry-overview': () => { state.overviewError = null; state.loadedOnce = false; renderShellBits(); loadOverview().then(() => route()); },
   'refresh-inbox': () => { loadApprovals(); loadOverview(); },
   'decide': el => decide(el.dataset.id, el.dataset.d),
+  'chat-decide': el => chatDecide(el.dataset.id, el.dataset.d),
   'exec-check': el => execAction(el.dataset.id, 'check'),
   'exec-done': el => execAction(el.dataset.id, 'done'),
   'exec-retry': el => execAction(el.dataset.id, 'retry'),
@@ -3946,7 +4134,7 @@ document.addEventListener('click', e => {
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && popBtn) { const b = popBtn; closePop(); b.focus(); } });
 window.addEventListener('resize', () => { if (popBtn) { if (isDesktop() && popBtn.offsetParent) renderPop(); else closePop(); } });
 // One ticker for every elapsed-time label.
-setInterval(() => { $$('[data-since]').forEach(el => { el.textContent = elapsedText(+el.dataset.since); }); }, 1000);
+setInterval(() => { $$('[data-since]').forEach(el => { el.textContent = elapsedText(+el.dataset.since); }); tickApprovals(); }, 1000);
 // The live line's "· N min" / "Waiting for …" text depends on the clock, not only on new events.
 setInterval(() => { const t = state.turn, el = $('#chat-col .ll-label'); if (t && t.act && el) { el.textContent = liveLabel(t.act); el.classList.toggle('warn', liveWarn(t.act)); } }, 5000);
 // Keep the finished-steps list open across re-renders once the owner opened it.
