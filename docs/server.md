@@ -113,6 +113,36 @@ The same by hand: for a server where you want to do one step at a time, or where
 
    **Stay signed in on this browser** starts switched off when the address in the browser is another computer's (anything but `127.0.0.1` or `localhost`). Left off, the browser forgets the sign-in when you close the tab, and you connect again with a new `eva connect`. Switch it on for a laptop only you use.
 
+## Work from the browser
+
+Once the browser is connected, everything below happens in it. Nothing needs a terminal on the server.
+
+- **Start a run.** Open **Runs** and press **New run**. Pick a folder on the server, write the task, choose **Look into it and ask me first** (the agent plans and waits for your answer before it changes anything) or **Make the change**, and pick the agent. The agent starts as Eva's first pick; change that in Settings.
+- **Answer a run that waits for you.** A waiting run shows its plan and questions. **Reply** sends your answer or notes back to the agent. **Reply and do it** asks once more, then tells the agent to go ahead and make the changes.
+- **Approve from the chat.** When a chat asks to start a run, its approval card shows in the chat, in both the web interface and the older page at `/`. In the web interface the card has a **Folder** and an **Agent** choice, so you can move the run before you approve it. Inbox lists the same cards.
+- **A chat in a project works in the project.** A run started from a chat that belongs to a project starts in the project's folder, unless you name another folder or the scratch folder. See [Projects](projects.md).
+
+### Where a run may start
+
+Eva starts a run only in one of these folders, or in a folder inside one:
+
+- your main project (`[workbench] default_repo` in `eva.toml`);
+- the scratch folder for one-off jobs (`[workbench] scratch_repo`, `~/eva-scratch` unless set);
+- the folder of a project that is switched on;
+- a folder listed under `[workbench] run_folders`.
+
+```toml
+[workbench]
+default_repo = "/home/user/demo-repo"
+run_folders = ["/home/user/work", "~/experiments"]
+```
+
+If `default_repo` is your home folder or the root of the disk (as `"."` can be for a service started there), only that folder itself counts, not the folders inside it: list those, or add them as projects. For any other folder Eva starts nothing and says which setting to change. [Who does the work](who-does-the-work.md#the-folders-a-run-may-start-in) has the details.
+
+### Upgrading from 0.11
+
+Before 0.12, a run could start in any folder on the server. If you start runs in folders other than your main project, list them under `run_folders` or add them as projects before you upgrade. Otherwise runs started there from chat, the browser or the message bot are refused, with a sentence that names the setting. Runs you start yourself with `wb run` in a terminal are not affected.
+
 ## When the link does not open
 
 The link is only an address of Eva's web interface with the code at the end. If none of the printed addresses works from the laptop, you can still use the code:

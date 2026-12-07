@@ -31,6 +31,8 @@ You can override the release metadata endpoint (for example, an internal mirror)
 
 After upgrading or rolling back binaries, restart the daemon so the running `eva-d` matches the `eva` CLI. `eva service status` warns you if the running daemon reports a different version than the CLI.
 
+> **Upgrading from 0.11 to 0.12 or later:** Eva now starts runs only in allowed folders: your main project, the scratch folder, the folders of switched-on projects, and folders listed under `[workbench] run_folders`. If you start runs anywhere else, list those folders first. See [Upgrading from 0.11](server.md#upgrading-from-011).
+
 ### Native bundles (`install.sh` / `install.ps1`)
 
 Release bundles install `eva`, `eva-d`, `wb`, and `eva-evals` into `~/.local/bin` on Linux/macOS or `%LOCALAPPDATA%\Programs\Eva` on Windows. Both `install.sh` and `install.ps1` verify `SHA256SUMS` before copying files and save every replaced binary next to the new one with a `.previous` suffix.
