@@ -14,9 +14,9 @@ use eva_packs::{
 };
 use eva_setup::{
     apply, is_autostart_registered_for, pick_local_model, plan_setup, plan_uninstall,
-    system_service_restart_for, ApplyReport, Platform, RealHost, SetupHost, SetupOptions,
-    SetupPlan, StepAction, StepId, StepOutcome, UninstallOptions, CONFIG_FILE_NAME, TOKEN_ENV_KEY,
-    TOKEN_FILE_NAME,
+    system_service_restart_for, ApplyReport, ChatEngineChoice, FreehandDetection, Platform,
+    RealHost, SetupHost, SetupOptions, SetupPlan, StepAction, StepId, StepOutcome,
+    UninstallOptions, CONFIG_FILE_NAME, TOKEN_ENV_KEY, TOKEN_FILE_NAME,
 };
 use eva_worklevel::{SetFrom, WorkLevel};
 use serde::Serialize;
@@ -156,6 +156,10 @@ pub(crate) struct SetupArgs {
     #[arg(long, value_name = "LEVEL")]
     pub(crate) level: Option<String>,
 
+    /// Chat engine to write into eva.toml: harness (Eva built-in) or freehand (Microsoft FreeHand).
+    #[arg(long, value_name = "harness|freehand")]
+    pub(crate) harness: Option<String>,
+
     /// Set this computer up as a server: also let Eva listen on the network, restart it, and
     /// print a one-time link that signs in the browser on another computer.
     #[arg(long)]
@@ -211,6 +215,8 @@ struct SetupJsonOutput {
     next_commands: Vec<String>,
     /// The safety level this setup sets (or would set, on a dry run).
     work_level: &'static str,
+    /// Chat engine configured by this setup (`"harness"` or `"freehand"`).
+    chat_engine: &'static str,
     /// With `--server`: where Eva listens on the network and what to run next. Never the token.
     #[serde(skip_serializing_if = "Option::is_none")]
     server: Option<ServerJson>,
@@ -422,6 +428,9 @@ impl SetupHost for CliSetupHost {
     fn run_doctor(&self) -> Result<Vec<eva_doctor::Row>, eva_doctor::DoctorError> {
         self.inner.run_doctor()
     }
+    fn detect_freehand(&self) -> Option<FreehandDetection> {
+        self.inner.detect_freehand()
+    }
 }
 
 fn attach_managed_server_vault_key(data_dir: &Path) -> Result<(), String> {
@@ -528,6 +537,7 @@ pub(crate) fn run_setup(args: SetupArgs, json: bool, style: &Style) -> io::Resul
                 args.no_autostart,
                 args.pack.as_deref(),
                 args.level.as_deref(),
+                args.harness.as_deref(),
                 is_tty,
                 &mut reader,
                 json,
@@ -582,6 +592,7 @@ fn run_install<R: BufRead>(
         no_autostart,
         pack_id,
         level_arg,
+        None,
         is_tty,
         reader,
         json,
@@ -600,6 +611,7 @@ fn run_install_with<R: BufRead>(
     no_autostart: bool,
     pack_id: Option<&str>,
     level_arg: Option<&str>,
+    harness_arg: Option<&str>,
     is_tty: bool,
     reader: &mut R,
     json: bool,
@@ -609,12 +621,25 @@ fn run_install_with<R: BufRead>(
     if server.as_ref().is_some_and(|ask| ask.side.started_by_eva) {
         return emit_error(SERVER_STARTED_BY_EVA, json, 2);
     }
+    let chat_engine = match harness_arg {
+        None => ChatEngineChoice::Harness,
+        Some(raw) => match ChatEngineChoice::parse(raw) {
+            Some(choice) => choice,
+            None => {
+                return emit_error(
+                    &format!("Unknown --harness value '{raw}'. Choose 'harness' or 'freehand'."),
+                    json,
+                    2,
+                );
+            }
+        },
+    };
     let work_level =
         match choose_work_level(data_dir, level_arg, yes, dry_run, is_tty, reader, json) {
             Ok(l) => l,
             Err(msg) => return emit_error(&msg, json, 2),
         };
-    let mut opts = SetupOptions::new(data_dir, daemon_bin);
+    let mut opts = SetupOptions::new(data_dir, daemon_bin).with_chat_engine(chat_engine);
     opts.install_autostart = !no_autostart;
 
     let plan = plan_setup(host, &opts);
@@ -673,6 +698,7 @@ fn run_install_with<R: BufRead>(
                 attention: Vec::new(),
                 token_path: token_path.display().to_string(),
                 work_level: work_level.as_str(),
+                chat_engine: chat_engine.as_str(),
                 next_commands: next_commands_for(
                     !no_autostart,
                     host.platform(),
@@ -685,6 +711,7 @@ fn run_install_with<R: BufRead>(
         }
         print_plan(&plan, "Setup plan (dry run — no changes will be made):", style)?;
         print_work_level_line(work_level)?;
+        print_harness_options(&plan, chat_engine, style)?;
         print_server_plan(server_plan.as_ref(), server.as_mut())?;
         if let Some(ref p) = pack_plan {
             out_line("")?;
@@ -696,6 +723,7 @@ fn run_install_with<R: BufRead>(
     if !json {
         print_plan(&plan, "Setup plan:", style)?;
         print_work_level_line(work_level)?;
+        print_harness_options(&plan, chat_engine, style)?;
         print_server_plan(server_plan.as_ref(), server.as_mut())?;
         if let Some(ref p) = pack_plan {
             out_line("")?;
@@ -726,6 +754,7 @@ fn run_install_with<R: BufRead>(
                         attention: Vec::new(),
                         token_path: token_path.display().to_string(),
                         work_level: work_level.as_str(),
+                        chat_engine: chat_engine.as_str(),
                         next_commands: next_commands_for(
                             !no_autostart,
                             host.platform(),
@@ -812,6 +841,7 @@ fn run_install_with<R: BufRead>(
             token_path: token_path.display().to_string(),
             next_commands,
             work_level: work_level.as_str(),
+            chat_engine: chat_engine.as_str(),
             server: server_json,
         })?;
         if code != ExitCode::SUCCESS {
@@ -1578,6 +1608,47 @@ fn print_work_level_line(level: WorkLevel) -> io::Result<()> {
     ))
 }
 
+fn print_harness_options(
+    plan: &SetupPlan,
+    selected: ChatEngineChoice,
+    style: &Style,
+) -> io::Result<()> {
+    if plan.harnesses.is_empty() {
+        return Ok(());
+    }
+    out_line("Recommended chat options (choose with `--harness harness|freehand`):")?;
+    for opt in &plan.harnesses {
+        let mut tags = Vec::new();
+        if opt.id == selected.as_str() {
+            tags.push("selected");
+        }
+        if opt.recommended {
+            tags.push("recommended");
+        }
+        if opt.available {
+            tags.push("ready");
+        } else {
+            tags.push("not installed");
+        }
+        let badge = if opt.id == selected.as_str() {
+            style.green(&format!("[{}]", tags.join(", ")))
+        } else {
+            style.dim(&format!("[{}]", tags.join(", ")))
+        };
+        out_line(&format!("  - {} ({}) {badge}", opt.label, opt.id))?;
+        if let Some(ref detail) = opt.detail {
+            out_line(&format!("      {}", style.dim(detail)))?;
+        }
+    }
+    if selected == ChatEngineChoice::Freehand || plan.freehand.as_ref().is_some_and(|f| f.ready) {
+        out_line(&format!(
+            "  {}",
+            style.dim("Tip: run `eva freehand setup` to install Eva skills, hooks, and MCP tools for FreeHand.")
+        ))?;
+    }
+    Ok(())
+}
+
 fn print_plan(plan: &SetupPlan, heading: &str, style: &Style) -> io::Result<()> {
     out_line(heading)?;
     for (i, step) in plan.steps.iter().enumerate() {
@@ -2146,6 +2217,7 @@ y
             no_autostart,
             None,
             None,
+            None,
             false,
             &mut empty,
             json,
@@ -2351,6 +2423,7 @@ Waiting for the browser to connect (press Ctrl-C to stop)...
             token_path: String::new(),
             next_commands: Vec::new(),
             work_level: "safe",
+            chat_engine: "harness",
             server: None,
         };
         let doc = serde_json::to_value(&plain).unwrap();

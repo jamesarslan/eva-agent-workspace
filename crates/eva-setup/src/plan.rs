@@ -12,10 +12,11 @@ use crate::service::query_windows_task;
 use crate::units::{
     derived_launchd_label, derived_systemd_unit_name, derived_windows_task_name,
     launchd_plist_path_for, parse_launchd_plist_target, parse_systemd_unit_target,
-    render_default_config_on_port, render_launchd_plist_with_label, render_systemd_unit,
+    render_config_with_options, render_launchd_plist_with_label, render_systemd_unit,
     systemd_unit_path_for, windows_create_task_args_for, windows_delete_task_args_for,
-    LocalModelChoice, DEFAULT_BIND_HOST, DEFAULT_BIND_PORT, LAUNCHD_LABEL, PORT_SEARCH_LIMIT,
-    SYSTEMD_UNIT_NAME, WINDOWS_TASK_NAME,
+    ChatEngineChoice, FreehandConfigOptions, FreehandDetection, HarnessOption, LocalModelChoice,
+    DEFAULT_BIND_HOST, DEFAULT_BIND_PORT, LAUNCHD_LABEL, PORT_SEARCH_LIMIT, SYSTEMD_UNIT_NAME,
+    WINDOWS_TASK_NAME,
 };
 
 fn default_bind_port() -> u16 {
@@ -43,6 +44,12 @@ pub struct SetupOptions {
     pub daemon_bin: PathBuf,
     /// Whether to install a user-level start-up unit so Eva starts with the computer.
     pub install_autostart: bool,
+    /// Chat engine written to `eva.toml` (`"harness"` or `"freehand"`).
+    #[serde(default)]
+    pub chat_engine: ChatEngineChoice,
+    /// Optional `[freehand]` configuration block written to `eva.toml`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freehand: Option<FreehandConfigOptions>,
 }
 
 impl SetupOptions {
@@ -51,7 +58,21 @@ impl SetupOptions {
             data_dir: data_dir.into(),
             daemon_bin: daemon_bin.into(),
             install_autostart: true,
+            chat_engine: ChatEngineChoice::Harness,
+            freehand: None,
         }
+    }
+
+    /// Choose the chat engine written to `eva.toml` (`harness` or `freehand`).
+    pub fn with_chat_engine(mut self, chat_engine: ChatEngineChoice) -> Self {
+        self.chat_engine = chat_engine;
+        self
+    }
+
+    /// Provide explicit `[freehand]` settings to write to `eva.toml`.
+    pub fn with_freehand(mut self, freehand: FreehandConfigOptions) -> Self {
+        self.freehand = Some(freehand);
+        self
     }
 }
 
@@ -83,6 +104,7 @@ pub enum StepId {
     AuthToken,
     AutoStart,
     LocalModelScan,
+    HarnessScan,
     DoctorCheck,
     RemoveAutoStart,
     RemoveDataDir,
@@ -96,6 +118,7 @@ impl StepId {
             StepId::AuthToken => "auth_token",
             StepId::AutoStart => "auto_start",
             StepId::LocalModelScan => "local_model_scan",
+            StepId::HarnessScan => "harness_scan",
             StepId::DoctorCheck => "doctor_check",
             StepId::RemoveAutoStart => "remove_auto_start",
             StepId::RemoveDataDir => "remove_data_dir",
@@ -124,6 +147,10 @@ pub enum StepAction {
         local_model: Option<LocalModelChoice>,
         #[serde(default = "default_bind_port")]
         port: u16,
+        #[serde(default)]
+        chat_engine: ChatEngineChoice,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        freehand: Option<FreehandConfigOptions>,
     },
     CreateAuthToken {
         path: PathBuf,
@@ -195,6 +222,12 @@ impl fmt::Display for PlanStep {
 pub struct SetupPlan {
     pub platform: Platform,
     pub steps: Vec<PlanStep>,
+    /// Detected Microsoft FreeHand binary on this host, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freehand: Option<FreehandDetection>,
+    /// Available chat harnesses surfaced by setup (native `eva-harness` and optional `freehand`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub harnesses: Vec<HarnessOption>,
 }
 
 impl fmt::Display for SetupPlan {
@@ -321,6 +354,38 @@ fn is_healthy_local(ep: &DescribedEndpoint) -> bool {
     ep.auth == AuthState::None && !ep.models.is_empty() && ep.protocols.chat != Some(false)
 }
 
+/// Build the ordered list of chat harnesses surfaced during setup (`eva-harness` + optional
+/// Microsoft FreeHand when detected).
+pub fn available_harnesses(freehand: Option<&FreehandDetection>) -> Vec<HarnessOption> {
+    let mut out = vec![HarnessOption {
+        id: "harness".to_string(),
+        label: "Eva built-in harness (eva-harness)".to_string(),
+        available: true,
+        recommended: true,
+        detail: Some("Built-in Rust tool loop over configured HTTP model lanes.".to_string()),
+    }];
+    match freehand {
+        Some(fh) => out.push(HarnessOption {
+            id: "freehand".to_string(),
+            label: "Microsoft FreeHand".to_string(),
+            available: fh.ready,
+            recommended: fh.ready,
+            detail: Some(fh.note.clone()),
+        }),
+        None => out.push(HarnessOption {
+            id: "freehand".to_string(),
+            label: "Microsoft FreeHand".to_string(),
+            available: false,
+            recommended: false,
+            detail: Some(
+                "Optional recommended CLI harness (not detected on PATH; install with `uv tool install --python 3.12 git+https://github.com/microsoft/FreeHand`)."
+                    .to_string(),
+            ),
+        }),
+    }
+    out
+}
+
 /// Work out a first-time setup plan without changing anything on the machine.
 pub fn plan_setup(host: &dyn SetupHost, opts: &SetupOptions) -> SetupPlan {
     let platform = host.platform();
@@ -332,7 +397,11 @@ pub fn plan_setup(host: &dyn SetupHost, opts: &SetupOptions) -> SetupPlan {
     let scan = host.scan_endpoints();
     let local_model = pick_local_model(&scan);
 
-    let mut steps = Vec::with_capacity(6);
+    // Detect optional Microsoft FreeHand CLI alongside native `eva-harness`.
+    let detected_freehand = host.detect_freehand();
+    let harnesses = available_harnesses(detected_freehand.as_ref());
+
+    let mut steps = Vec::with_capacity(7);
 
     // Step 1: Data folder
     steps.push(plan_data_dir(host, platform, &opts.data_dir));
@@ -390,6 +459,19 @@ pub fn plan_setup(host: &dyn SetupHost, opts: &SetupOptions) -> SetupPlan {
                 config_path.display()
             ),
         };
+        let freehand_cfg = opts.freehand.clone().or_else(|| {
+            if opts.chat_engine == ChatEngineChoice::Freehand {
+                Some(FreehandConfigOptions {
+                    enabled: true,
+                    model: None,
+                    effort: None,
+                    provider: None,
+                    local_lane: local_model.as_ref().map(|_| "local".to_string()),
+                })
+            } else {
+                None
+            }
+        });
         steps.push(PlanStep {
             id: StepId::ConfigFile,
             description,
@@ -400,6 +482,8 @@ pub fn plan_setup(host: &dyn SetupHost, opts: &SetupOptions) -> SetupPlan {
                 path: config_path,
                 local_model: local_model.clone(),
                 port,
+                chat_engine: opts.chat_engine,
+                freehand: freehand_cfg,
             },
         });
     }
@@ -462,6 +546,40 @@ pub fn plan_setup(host: &dyn SetupHost, opts: &SetupOptions) -> SetupPlan {
         action: StepAction::NoOp,
     });
 
+    // Optional harness note when Microsoft FreeHand is detected or explicitly selected.
+    if let Some(ref fh) = detected_freehand {
+        let harness_note = if opts.chat_engine == ChatEngineChoice::Freehand {
+            format!(
+                "{} Configured as the chat engine (`chat_engine = \"freehand\"`) alongside Eva's built-in harness.",
+                fh.note
+            )
+        } else if fh.ready {
+            format!(
+                "{} Available as an optional recommended chat harness alongside Eva's built-in harness (`chat_engine = \"freehand\"`).",
+                fh.note
+            )
+        } else {
+            fh.note.clone()
+        };
+        steps.push(PlanStep {
+            id: StepId::HarnessScan,
+            description: harness_note,
+            done: false,
+            skipped: false,
+            note: true,
+            action: StepAction::NoOp,
+        });
+    } else if opts.chat_engine == ChatEngineChoice::Freehand {
+        steps.push(PlanStep {
+            id: StepId::HarnessScan,
+            description: "Selected Microsoft FreeHand (`chat_engine = \"freehand\"`), though `freehand` was not detected on PATH yet.".to_string(),
+            done: false,
+            skipped: false,
+            note: true,
+            action: StepAction::NoOp,
+        });
+    }
+
     // Step 6: Closing check with eva-doctor
     steps.push(PlanStep {
         id: StepId::DoctorCheck,
@@ -472,7 +590,12 @@ pub fn plan_setup(host: &dyn SetupHost, opts: &SetupOptions) -> SetupPlan {
         action: StepAction::RunDoctor,
     });
 
-    SetupPlan { platform, steps }
+    SetupPlan {
+        platform,
+        steps,
+        freehand: detected_freehand,
+        harnesses,
+    }
 }
 
 fn find_free_port(host: &dyn SetupHost, addr: &str, preferred: u16, max_offset: u16) -> Option<u16> {
@@ -1164,7 +1287,12 @@ pub fn plan_uninstall(host: &dyn SetupHost, opts: &UninstallOptions) -> SetupPla
     };
     steps.push(remove_data);
 
-    SetupPlan { platform, steps }
+    SetupPlan {
+        platform,
+        steps,
+        freehand: None,
+        harnesses: Vec::new(),
+    }
 }
 
 /// Apply a [`SetupPlan`] step by step against `host`, reporting each step's result.
@@ -1222,7 +1350,17 @@ fn apply_step(host: &dyn SetupHost, platform: Platform, step: &PlanStep) -> Step
             path,
             local_model,
             port,
-        } => apply_write_config(host, step, path, local_model.as_ref(), *port),
+            chat_engine,
+            freehand,
+        } => apply_write_config(
+            host,
+            step,
+            path,
+            local_model.as_ref(),
+            *port,
+            *chat_engine,
+            freehand.as_ref(),
+        ),
         StepAction::CreateAuthToken { path } => apply_create_token(host, platform, step, path),
         StepAction::InstallAutoStart {
             unit_path,
@@ -1381,6 +1519,8 @@ fn apply_write_config(
     path: &Path,
     local_model: Option<&LocalModelChoice>,
     port: u16,
+    chat_engine: ChatEngineChoice,
+    freehand: Option<&FreehandConfigOptions>,
 ) -> StepResult {
     // Defensive guard: never overwrite an existing configuration file even on re-apply.
     if host.exists(path) {
@@ -1396,7 +1536,7 @@ fn apply_write_config(
         };
     }
 
-    let content = render_default_config_on_port(local_model, port);
+    let content = render_config_with_options(local_model, port, chat_engine, freehand);
     match host.write_file(path, &content, false) {
         Ok(()) => StepResult {
             id: step.id,

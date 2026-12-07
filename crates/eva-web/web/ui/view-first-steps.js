@@ -307,6 +307,72 @@ function buildWorkLevelStepBody(workLevel, onOpenWorkLevel) {
   ];
 }
 
+function buildQuickEngineCard({ harnessSettings = null, engineSaving = false, onSelectChatEngine = null }) {
+  const activeEngine =
+    (harnessSettings && typeof harnessSettings.chat_engine === "string" && harnessSettings.chat_engine) ||
+    "harness";
+  const fh = harnessSettings && harnessSettings.freehand ? harnessSettings.freehand : null;
+
+  const p = panel("Assistant engine & quick setup", { id: "first-steps-engine-panel" });
+  const content = el(
+    "div",
+    { class: "first-steps-engine-card" },
+    el("p", {
+      class: "first-step-line",
+      text: "Choose how Eva runs your conversations, sign in from the built-in Web Terminal, or connect your plugins.",
+    }),
+    el(
+      "div",
+      {
+        class: "first-steps-engine-choices",
+        attrs: { role: "group", "aria-label": "Choose assistant engine" },
+      },
+      el("button", {
+        class: "btn sm" + (activeEngine === "harness" ? " primary" : ""),
+        type: "button",
+        disabled: Boolean(engineSaving),
+        text: activeEngine === "harness" ? "Eva Native (Active)" : "Use Eva Native",
+        attrs: { "data-first-steps-engine": "harness", "aria-pressed": String(activeEngine === "harness") },
+        on: { click: () => onSelectChatEngine && onSelectChatEngine("harness") },
+      }),
+      el("button", {
+        class: "btn sm" + (activeEngine === "freehand" ? " primary" : ""),
+        type: "button",
+        disabled: Boolean(engineSaving),
+        text: activeEngine === "freehand" ? "FreeHand (Active)" : "Use FreeHand",
+        attrs: { "data-first-steps-engine": "freehand", "aria-pressed": String(activeEngine === "freehand") },
+        on: { click: () => onSelectChatEngine && onSelectChatEngine("freehand") },
+      }),
+    ),
+    fh && fh.status_line
+      ? el("p", { class: "first-step-meta", text: fh.status_line })
+      : null,
+    el(
+      "div",
+      { class: "first-step-actions" },
+      el("a", {
+        class: "btn sm",
+        id: "first-steps-open-terminal",
+        href: "#/terminal?preset=freehand-login-chatgpt",
+        text: "Sign in via Web Terminal",
+      }),
+      el("a", {
+        class: "btn sm quiet",
+        id: "first-steps-open-plugins",
+        href: "#/plugins",
+        text: "Set up Plugins",
+      }),
+      el("a", {
+        class: "btn sm quiet",
+        href: "#/settings",
+        text: "Engine settings",
+      }),
+    ),
+  );
+  p.body.append(content);
+  return p.el;
+}
+
 export function renderFirstSteps(
   root,
   {
@@ -326,6 +392,9 @@ export function renderFirstSteps(
     onRetry,
     workLevel = null,
     onOpenWorkLevel,
+    harnessSettings = null,
+    harnessSaving = false,
+    onSelectChatEngine = null,
   } = {},
 ) {
   clear(root);
@@ -672,6 +741,13 @@ export function renderFirstSteps(
   );
 
   page.append(list);
+  page.append(
+    buildQuickEngineCard({
+      harnessSettings,
+      engineSaving: harnessSaving,
+      onSelectChatEngine,
+    }),
+  );
   root.append(page);
   return evalResult;
 }

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use eva_harness::{Tool, ToolContext, ToolKind, ToolOutput};
 use eva_mcp::{McpClient, McpTool, McpToolDef};
-use eva_plugins::{AccountView, PluginStore, ServiceReach, SystemVault};
+use eva_plugins::{AccountView, PluginStore, ServiceReach};
 use serde_json::{json, Value};
 
 use crate::plugins_cmd::{find_account_any, CliProgramLookup};
@@ -67,8 +67,7 @@ impl PluginBridge {
             return Ok(None);
         }
 
-        let store = PluginStore::with_default_catalog(&data_dir, SystemVault::new())
-            .map_err(|e| e.to_string())?;
+        let store = PluginStore::open_default(&data_dir).map_err(|e| e.to_string())?;
 
         let mut selected = Vec::new();
         let mut seen_ids = BTreeSet::new();
@@ -255,8 +254,7 @@ impl PluginBridge {
                 .or_default()
                 .insert(tool_name.to_string());
         }
-        let store = PluginStore::with_default_catalog(&self.data_dir, SystemVault::new())
-            .map_err(|e| e.to_string())?;
+        let store = PluginStore::open_default(&self.data_dir).map_err(|e| e.to_string())?;
         store
             .allow_tool(account_id, tool_name)
             .map_err(|e| e.to_string())?;
@@ -283,8 +281,7 @@ impl PluginBridge {
             }
         }
 
-        let store = PluginStore::with_default_catalog(&self.data_dir, SystemVault::new())
-            .map_err(|e| e.to_string())?;
+        let store = PluginStore::open_default(&self.data_dir).map_err(|e| e.to_string())?;
         let config = store
             .mcp_config(&account_id, &CliProgramLookup)
             .map_err(|e| e.to_string())?;

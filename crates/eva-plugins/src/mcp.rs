@@ -10,6 +10,7 @@ use crate::catalog::{
     bearer_slot, expand_local_path, is_native_script, placeholder_slot, FieldKind, FieldSpec,
     ServiceEntry, ServiceReach, Transport,
 };
+use crate::launch::{FreehandAcpServer, FreehandNameValue};
 use crate::store::{find_account, AccountRecord, PluginStore};
 use crate::vault::{get_secret, Vault};
 use crate::Error;
@@ -380,6 +381,54 @@ impl<V: Vault> PluginStore<V> {
                 "The saved {} for {} is missing from the system credential vault; save it again in Plugins.",
                 field.label, entry.label
             ))),
+        }
+    }
+}
+
+/// Convert an `eva-mcp` [`PluginConfig`] (including any resolved secret env/headers) into a
+/// FreeHand ACP `mcpServers` entry (`{ name, type: "stdio"|"http", ... }`) suitable for passing
+/// over private ACP `session/new` / `session/load` stdio pipes.
+///
+/// Never write the returned entry to disk or logs because it carries resolved secret values.
+pub fn freehand_acp_entry_from_config(config: &PluginConfig) -> FreehandAcpServer {
+    match &config.transport {
+        TransportConfig::Stdio {
+            command,
+            args,
+            env,
+            secret_env,
+        } => {
+            let mut merged: BTreeMap<String, String> = env.clone();
+            for (k, v) in secret_env {
+                merged.insert(k.clone(), v.expose().to_string());
+            }
+            FreehandAcpServer::Stdio {
+                name: config.id.clone(),
+                command: command.clone(),
+                args: args.clone(),
+                env: merged
+                    .into_iter()
+                    .map(|(name, value)| FreehandNameValue { name, value })
+                    .collect(),
+            }
+        }
+        TransportConfig::Http {
+            url,
+            headers,
+            secret_headers,
+        } => {
+            let mut merged: BTreeMap<String, String> = headers.clone();
+            for (k, v) in secret_headers {
+                merged.insert(k.clone(), v.expose().to_string());
+            }
+            FreehandAcpServer::Http {
+                name: config.id.clone(),
+                url: url.clone(),
+                headers: merged
+                    .into_iter()
+                    .map(|(name, value)| FreehandNameValue { name, value })
+                    .collect(),
+            }
         }
     }
 }

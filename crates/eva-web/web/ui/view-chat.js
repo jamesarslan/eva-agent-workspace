@@ -10,7 +10,20 @@ import {
   isHeldBack,
   needsAttention,
 } from "./dom.js";
-import { chip, commandBox, empty, icon, mark, notice, skeleton } from "./components.js";
+import {
+  buildQuestionBatchCard,
+  chip,
+  commandBox,
+  empty,
+  formatQuestionBatchAnswers,
+  icon,
+  initQuestionDraft,
+  mark,
+  notice,
+  skeleton,
+} from "./components.js";
+
+export { buildQuestionBatchCard, formatQuestionBatchAnswers, initQuestionDraft };
 import { renderMarkdown } from "./markdown.js";
 import {
   FILTER_MIN_CHATS,
@@ -1071,6 +1084,296 @@ function buildMessageNotices(notices, { hasPendingApprovals = false, onOpenAppro
   return list.childElementCount ? list : null;
 }
 
+const CHAT_MODES = [
+  { id: "chat", label: "Chat" },
+  { id: "plan", label: "Plan" },
+  { id: "build", label: "Build" },
+];
+
+const CHAT_ENGINES = [
+  { id: "harness", label: "Eva Native" },
+  { id: "freehand", label: "FreeHand" },
+  { id: "classic", label: "Classic" },
+];
+
+function todoGlyph(status) {
+  switch (String(status || "pending").toLowerCase()) {
+    case "done":
+    case "completed":
+      return "✓";
+    case "in_progress":
+    case "in-progress":
+    case "running":
+      return "◐";
+    case "skipped":
+    case "cancelled":
+      return "–";
+    default:
+      return "○";
+  }
+}
+
+function todoCssState(status) {
+  switch (String(status || "pending").toLowerCase()) {
+    case "done":
+    case "completed":
+      return "is-done";
+    case "in_progress":
+    case "in-progress":
+    case "running":
+      return "is-in-progress";
+    case "skipped":
+    case "cancelled":
+      return "is-skipped";
+    default:
+      return "is-pending";
+  }
+}
+
+export function buildTodoStrip(todos, { collapsed = false, onToggle = null } = {}) {
+  const list = Array.isArray(todos) ? todos.filter((t) => t && t.title) : [];
+  if (!list.length) return null;
+  const doneCount = list.filter((t) => todoCssState(t.status) === "is-done").length;
+  const activeItem = list.find((t) => todoCssState(t.status) === "is-in-progress") || null;
+
+  const ul = el("ul", { class: "chat-todo-list", hidden: Boolean(collapsed) });
+  for (const item of list) {
+    const css = todoCssState(item.status);
+    ul.append(
+      el(
+        "li",
+        { class: "chat-todo-item " + css, attrs: { "data-todo-status": String(item.status || "pending") } },
+        el("span", { class: "chat-todo-glyph", text: todoGlyph(item.status), attrs: { "aria-hidden": "true" } }),
+        el("span", { class: "chat-todo-title", text: item.title }),
+      ),
+    );
+  }
+
+  let isCollapsed = Boolean(collapsed);
+  const caret = el("span", {
+    class: "chat-todo-caret",
+    text: isCollapsed ? "▸" : "▾",
+    attrs: { "aria-hidden": "true" },
+  });
+
+  const toggleBtn = el(
+    "button",
+    {
+      class: "chat-todo-toggle",
+      type: "button",
+      attrs: { "aria-expanded": String(!isCollapsed) },
+      on: {
+        click: () => {
+          isCollapsed = !isCollapsed;
+          ul.hidden = isCollapsed;
+          caret.textContent = isCollapsed ? "▸" : "▾";
+          toggleBtn.setAttribute("aria-expanded", String(!isCollapsed));
+          if (onToggle) onToggle(isCollapsed);
+        },
+      },
+    },
+    el(
+      "span",
+      { class: "chat-todo-summary" },
+      caret,
+      el("span", { text: "Tasks" }),
+      chip(doneCount + "/" + list.length, doneCount === list.length ? "ok" : "accent"),
+      activeItem ? el("span", { class: "chat-todo-current", text: activeItem.title }) : null,
+    ),
+  );
+
+  return el(
+    "section",
+    {
+      class: "chat-todo-strip",
+      id: "chat-todo-strip",
+      attrs: {
+        "aria-label": "Current task checklist",
+        "data-todo-count": String(list.length),
+        "data-todo-done": String(doneCount),
+      },
+    },
+    toggleBtn,
+    ul,
+  );
+}
+
+function buildChatControlsBar({
+  chatMode = "chat",
+  chatEngine = "",
+  harnessSettings = null,
+  streaming = false,
+  onChangeChatMode = null,
+  onChangeChatEngine = null,
+}) {
+  const modeVal = CHAT_MODES.some((m) => m.id === chatMode) ? chatMode : "chat";
+  const engineVal =
+    chatEngine ||
+    (harnessSettings && typeof harnessSettings.chat_engine === "string"
+      ? harnessSettings.chat_engine
+      : "");
+
+  const modeGroup = el(
+    "div",
+    { class: "chat-controls-group" },
+    el("span", { class: "chat-controls-label", text: "Mode" }),
+    el(
+      "div",
+      {
+        class: "chat-mode-pills",
+        id: "chat-mode-pills",
+        attrs: { role: "group", "aria-label": "Chat mode" },
+      },
+      CHAT_MODES.map((m) =>
+        el("button", {
+          class: "chat-pill-btn",
+          type: "button",
+          disabled: Boolean(streaming),
+          text: m.label,
+          attrs: {
+            "data-chat-mode": m.id,
+            "aria-pressed": String(modeVal === m.id),
+          },
+          on: {
+            click: () => {
+              if (onChangeChatMode) onChangeChatMode(m.id);
+            },
+          },
+        }),
+      ),
+    ),
+  );
+
+  let engineGroup = null;
+  const fh = harnessSettings && harnessSettings.freehand ? harnessSettings.freehand : null;
+  const showEngines = Boolean(harnessSettings || engineVal);
+  if (showEngines) {
+    const activeEngine = CHAT_ENGINES.some((e) => e.id === engineVal) ? engineVal : "harness";
+    engineGroup = el(
+      "div",
+      { class: "chat-controls-group" },
+      el("span", { class: "chat-controls-label", text: "Engine" }),
+      el(
+        "div",
+        {
+          class: "chat-engine-pills",
+          id: "chat-engine-pills",
+          attrs: { role: "group", "aria-label": "Chat engine" },
+        },
+        CHAT_ENGINES.map((eng) =>
+          el("button", {
+            class: "chat-pill-btn",
+            type: "button",
+            disabled: Boolean(streaming),
+            text: eng.label,
+            attrs: {
+              "data-chat-engine": eng.id,
+              "aria-pressed": String(activeEngine === eng.id),
+            },
+            on: {
+              click: () => {
+                if (onChangeChatEngine) onChangeChatEngine(eng.id);
+              },
+            },
+          }),
+        ),
+      ),
+    );
+  }
+
+  const links = el(
+    "div",
+    { class: "chat-controls-links" },
+    el("a", { class: "link", id: "chat-open-plugins", href: "#/plugins", text: "Plugins" }),
+    el("a", { class: "link", id: "chat-open-settings", href: "#/settings", text: "Settings" }),
+  );
+
+  const freehandNeedsSignIn = Boolean(
+    engineVal === "freehand" &&
+      fh &&
+      fh.available !== false &&
+      !fh.logged_in &&
+      fh.provider !== "openai-chat",
+  );
+  const freehandMissing = Boolean(engineVal === "freehand" && fh && fh.available === false);
+
+  let noteNode = null;
+  if (modeVal === "plan" || freehandNeedsSignIn || freehandMissing) {
+    const parts = [];
+    if (modeVal === "plan") {
+      parts.push(
+        el("span", {
+          text: "Plan mode: read-only planning and clarifying questions before changing files.",
+        }),
+      );
+    }
+    if (freehandMissing) {
+      parts.push(
+        el("a", {
+          class: "link",
+          href: "#/settings",
+          text: "FreeHand is not installed yet — see setup in Settings ›",
+        }),
+      );
+    } else if (freehandNeedsSignIn) {
+      parts.push(
+        el("a", {
+          class: "link",
+          href: "#/terminal?preset=freehand-login-chatgpt",
+          text: "FreeHand is not signed in — open Web Terminal ›",
+        }),
+      );
+    }
+    noteNode = el("p", { class: "chat-controls-note", id: "chat-controls-note" }, parts);
+  }
+
+  return el(
+    "div",
+    { class: "chat-controls-bar", id: "chat-controls-bar" },
+    modeGroup,
+    engineGroup,
+    links,
+    noteNode,
+  );
+}
+
+function collectUniqueById(primaryList, singleItem) {
+  const out = [];
+  const seen = new Set();
+  if (Array.isArray(primaryList)) {
+    for (const item of primaryList) {
+      if (!item || typeof item !== "object") continue;
+      const key = item.id ? String(item.id) : "";
+      if (key && seen.has(key)) continue;
+      if (key) seen.add(key);
+      out.push(item);
+    }
+  }
+  if (singleItem && typeof singleItem === "object") {
+    const key = singleItem.id ? String(singleItem.id) : "";
+    if (!key || !seen.has(key)) {
+      out.push(singleItem);
+    }
+  }
+  return out;
+}
+
+function messageApprovalsList(msg) {
+  return collectUniqueById(msg && msg.approvals, msg && msg.approval);
+}
+
+function messageQuestionsList(msg) {
+  return collectUniqueById(msg && msg.questions, null);
+}
+
+function streamingApprovalsList(streaming) {
+  return collectUniqueById(streaming && streaming.approvals, streaming && streaming.approval);
+}
+
+function streamingQuestionsList(streaming) {
+  return collectUniqueById(streaming && streaming.questions, null);
+}
+
 function buildMessageItem(
   msg,
   agentName = "Eva",
@@ -1080,6 +1383,7 @@ function buildMessageItem(
     streaming = false,
     onContinue = null,
     approvalProps = null,
+    questionProps = null,
   } = {},
 ) {
   const isUser = msg.sender === "user";
@@ -1115,10 +1419,30 @@ function buildMessageItem(
         )
       : null;
 
-  const inlineApproval =
-    !isUser && msg.approval && approvalProps
-      ? buildApprovalCard(msg.approval, { ...approvalProps, inline: true })
-      : null;
+  const inlineApprovals =
+    !isUser && approvalProps
+      ? messageApprovalsList(msg).map((card) =>
+          buildApprovalCard(card, { ...approvalProps, inline: true }),
+        )
+      : [];
+
+  const inlineQuestions = !isUser
+    ? messageQuestionsList(msg)
+        .map((batch) =>
+          buildQuestionBatchCard(batch, {
+            inline: true,
+            draft: questionProps && questionProps.draftsById ? questionProps.draftsById[batch.id] : null,
+            submitting: Boolean(
+              questionProps && questionProps.submittingId && questionProps.submittingId === batch.id,
+            ),
+            error:
+              questionProps && questionProps.errorsById ? questionProps.errorsById[batch.id] || "" : "",
+            onChangeDraft: questionProps ? questionProps.onChangeDraft : null,
+            onSubmit: questionProps ? questionProps.onSubmit : null,
+          }),
+        )
+        .filter(Boolean)
+    : [];
 
   const whatEvaDid = !isUser
     ? buildWhatEvaDid(msg.tools_used, msg.tools_used_omitted || 0, msg.steps, msg.notices)
@@ -1128,7 +1452,8 @@ function buildMessageItem(
     "article",
     { class: "chat-msg " + (isUser ? "is-user" : "is-assistant") },
     el("span", { class: "chat-msg-label", text: label }),
-    inlineApproval,
+    ...inlineApprovals,
+    ...inlineQuestions,
     bubble,
     whatEvaDid,
     statusBar,
@@ -1136,7 +1461,13 @@ function buildMessageItem(
   );
 }
 
-function buildStreamingItem(streaming, agentName = "Eva", approvalProps = null) {
+function buildStreamingItem(
+  streaming,
+  agentName = "Eva",
+  approvalProps = null,
+  questionProps = null,
+  { todosCollapsed = false, onToggleTodos = null } = {},
+) {
   const body = el("div", {
     class: "chat-bubble md-body",
     id: "chat-streaming-body",
@@ -1146,14 +1477,45 @@ function buildStreamingItem(streaming, agentName = "Eva", approvalProps = null) 
     body.append(renderMarkdown(streaming.text));
   }
 
+  const liveTodosHost = el("div", { id: "chat-streaming-todos" });
+  const todoStrip = buildTodoStrip(streaming.todos, {
+    collapsed: todosCollapsed,
+    onToggle: onToggleTodos,
+  });
+  if (todoStrip) liveTodosHost.append(todoStrip);
+
   const liveStepsHost = el("div", { id: "chat-streaming-steps" });
   const liveSteps = buildWhatEvaDid(null, 0, streaming.finishedSteps);
   if (liveSteps) liveStepsHost.append(liveSteps);
 
-  const inlineApproval =
-    streaming.approval && approvalProps
-      ? buildApprovalCard(streaming.approval, { ...approvalProps, inline: true })
-      : null;
+  const approvals = streamingApprovalsList(streaming);
+  const inlineApprovals = approvalProps
+    ? approvals.map((card) => buildApprovalCard(card, { ...approvalProps, inline: true }))
+    : [];
+
+  const questions = streamingQuestionsList(streaming);
+  const inlineQuestions = questions
+    .map((batch) =>
+      buildQuestionBatchCard(batch, {
+        inline: true,
+        draft: questionProps && questionProps.draftsById ? questionProps.draftsById[batch.id] : null,
+        submitting: Boolean(
+          questionProps && questionProps.submittingId && questionProps.submittingId === batch.id,
+        ),
+        error:
+          questionProps && questionProps.errorsById ? questionProps.errorsById[batch.id] || "" : "",
+        onChangeDraft: questionProps ? questionProps.onChangeDraft : null,
+        onSubmit: questionProps ? questionProps.onSubmit : null,
+      }),
+    )
+    .filter(Boolean);
+
+  const hasPendingApproval = approvals.some(
+    (a) => String((a && a.status) || "").toLowerCase() === "pending",
+  );
+  const hasPendingQuestion = questions.some(
+    (b) => String((b && b.status) || "pending").toLowerCase() === "pending",
+  );
 
   return el(
     "article",
@@ -1162,10 +1524,12 @@ function buildStreamingItem(streaming, agentName = "Eva", approvalProps = null) 
     el(
       "div",
       { class: "chat-activity-live", attrs: { "aria-live": "polite" } },
-      mark(streaming.approval && streaming.approval.status === "pending" ? "warn" : "busy"),
+      mark(hasPendingApproval || hasPendingQuestion ? "warn" : "busy"),
       el("span", { class: "chat-activity-text", text: streaming.activityText || "Thinking…" }),
     ),
-    inlineApproval,
+    liveTodosHost,
+    ...inlineApprovals,
+    ...inlineQuestions,
     body,
     liveStepsHost,
   );
@@ -1174,17 +1538,34 @@ function buildStreamingItem(streaming, agentName = "Eva", approvalProps = null) 
 export function patchChatStreaming(streaming) {
   const node = document.getElementById("chat-streaming-msg");
   if (!node || !streaming) return false;
-  // If an inline approval appeared or changed status, fall back to full render so the card mounts cleanly.
-  const approvalEl = node.querySelector(".approval-card.is-inline");
-  const hasApprovalEl = Boolean(approvalEl);
-  if (Boolean(streaming.approval) !== hasApprovalEl) return false;
-  if (
-    approvalEl &&
-    streaming.approval &&
-    approvalEl.getAttribute("data-approval-status") !==
-      String(streaming.approval.status || "").toLowerCase()
-  ) {
-    return false;
+
+  // Verify every inline approval by BOTH id and status so a second prompt is never dropped.
+  const expectedApprovals = streamingApprovalsList(streaming);
+  const approvalEls = Array.from(node.querySelectorAll(".approval-card.is-inline"));
+  if (approvalEls.length !== expectedApprovals.length) return false;
+  for (let i = 0; i < expectedApprovals.length; i += 1) {
+    const elCard = approvalEls[i];
+    const want = expectedApprovals[i];
+    if (elCard.getAttribute("data-approval-id") !== String(want.id || "")) return false;
+    if (
+      elCard.getAttribute("data-approval-status") !== String(want.status || "").toLowerCase()
+    ) {
+      return false;
+    }
+  }
+
+  // Verify every inline question batch by BOTH id and status so new/answered batches mount cleanly.
+  const expectedQuestions = streamingQuestionsList(streaming);
+  const questionEls = Array.from(node.querySelectorAll(".question-batch-card.is-inline"));
+  if (questionEls.length !== expectedQuestions.length) return false;
+  for (let i = 0; i < expectedQuestions.length; i += 1) {
+    const elCard = questionEls[i];
+    const want = expectedQuestions[i];
+    const wantStatus = String(
+      want.status || (want.response ? (want.response.cancelled ? "cancelled" : "answered") : "pending"),
+    ).toLowerCase();
+    if (elCard.getAttribute("data-question-batch-id") !== String(want.id || "")) return false;
+    if (elCard.getAttribute("data-question-batch-status") !== wantStatus) return false;
   }
 
   const textEl = node.querySelector(".chat-activity-text");
@@ -1194,6 +1575,16 @@ export function patchChatStreaming(streaming) {
       textEl.textContent = nextText;
     }
   }
+
+  const todosHost = document.getElementById("chat-streaming-todos");
+  if (todosHost) {
+    const prevToggle = todosHost.querySelector(".chat-todo-toggle");
+    const wasCollapsed = prevToggle ? prevToggle.getAttribute("aria-expanded") === "false" : false;
+    clear(todosHost);
+    const todoStrip = buildTodoStrip(streaming.todos, { collapsed: wasCollapsed });
+    if (todoStrip) todosHost.append(todoStrip);
+  }
+
   const body = document.getElementById("chat-streaming-body");
   if (body) {
     if (streaming.text) {
@@ -1525,6 +1916,20 @@ export function renderChat(
     onFocusProject,
     onPickNewChatProject,
     onChatActions,
+    // Chat mode, engine selector, multi-questions & live todo strip
+    chatMode = "chat",
+    chatEngine = "",
+    harnessSettings = null,
+    onChangeChatMode = null,
+    onChangeChatEngine = null,
+    pendingQuestions = [],
+    questionDrafts = {},
+    submittingQuestionId = "",
+    questionErrors = {},
+    onChangeQuestionDraft = null,
+    onSubmitQuestionBatch = null,
+    todosCollapsed = false,
+    onToggleTodos = null,
   },
 ) {
   const prevInput = document.getElementById("chat-input");
@@ -1598,14 +2003,47 @@ export function renderChat(
   const strip = buildAttentionStrip(runsData);
   if (strip) view.append(strip);
 
+  const controlsBar = buildChatControlsBar({
+    chatMode,
+    chatEngine,
+    harnessSettings,
+    streaming: Boolean(streaming),
+    onChangeChatMode,
+    onChangeChatEngine,
+  });
+  if (controlsBar) view.append(controlsBar);
+
   const msgList = Array.isArray(messages) ? messages : [];
   const inlineApprovalIds = new Set();
   for (const m of msgList) {
-    if (m && m.approval && m.approval.id) inlineApprovalIds.add(m.approval.id);
+    for (const a of messageApprovalsList(m)) {
+      if (a && a.id) inlineApprovalIds.add(a.id);
+    }
   }
-  if (streaming && streaming.approval && streaming.approval.id) {
-    inlineApprovalIds.add(streaming.approval.id);
+  for (const a of streamingApprovalsList(streaming)) {
+    if (a && a.id) inlineApprovalIds.add(a.id);
   }
+
+  const questionProps = {
+    draftsById: questionDrafts || {},
+    submittingId: submittingQuestionId || "",
+    errorsById: questionErrors || {},
+    onChangeDraft: onChangeQuestionDraft,
+    onSubmit: onSubmitQuestionBatch,
+  };
+
+  const inlineQuestionIds = new Set();
+  for (const m of msgList) {
+    for (const q of messageQuestionsList(m)) {
+      if (q && q.id) inlineQuestionIds.add(q.id);
+    }
+  }
+  for (const q of streamingQuestionsList(streaming)) {
+    if (q && q.id) inlineQuestionIds.add(q.id);
+  }
+  const standaloneQuestions = (Array.isArray(pendingQuestions) ? pendingQuestions : []).filter(
+    (b) => b && b.id && !inlineQuestionIds.has(b.id),
+  );
 
   const approvalProps = {
     dots,
@@ -1730,12 +2168,13 @@ export function renderChat(
           streaming: Boolean(streaming),
           onContinue,
           approvalProps,
+          questionProps,
         }),
       );
       if (msg && msg.sender === "user") {
         const next = msgList[i + 1];
         const hasReply = Boolean(next && next.sender === "assistant");
-        const isLastAndPending = !next && Boolean(streaming || activeWaitingCard);
+        const isLastAndPending = !next && Boolean(streaming || activeWaitingCard || standaloneQuestions.length);
         if (!hasReply && !isLastAndPending) {
           thread.append(el("p", { class: "chat-no-answer", text: "No answer was written" }));
         }
@@ -1753,8 +2192,36 @@ export function renderChat(
       );
     }
 
+    if (standaloneQuestions.length) {
+      for (const batch of standaloneQuestions) {
+        const card = buildQuestionBatchCard(batch, {
+          inline: true,
+          draft: questionProps.draftsById[batch.id] || null,
+          submitting: questionProps.submittingId === batch.id,
+          error: questionProps.errorsById[batch.id] || "",
+          onChangeDraft: questionProps.onChangeDraft,
+          onSubmit: questionProps.onSubmit,
+        });
+        if (card) {
+          thread.append(
+            el(
+              "article",
+              { class: "chat-msg is-assistant" },
+              el("span", { class: "chat-msg-label", text: agentName }),
+              card,
+            ),
+          );
+        }
+      }
+    }
+
     if (streaming) {
-      thread.append(buildStreamingItem(streaming, agentName, approvalProps));
+      thread.append(
+        buildStreamingItem(streaming, agentName, approvalProps, questionProps, {
+          todosCollapsed,
+          onToggleTodos,
+        }),
+      );
     }
   }
 
@@ -1784,13 +2251,23 @@ export function renderChat(
     },
   });
 
-  const waitingOnApproval = Boolean(
-    streaming && streaming.approval && streaming.approval.status === "pending",
+  const hasPendingApproval = Boolean(
+    streamingApprovalsList(streaming).some(
+      (a) => String((a && a.status) || "").toLowerCase() === "pending",
+    ),
   );
+  const hasPendingQuestions = Boolean(
+    streamingQuestionsList(streaming).some(
+      (b) => String((b && b.status) || "pending").toLowerCase() === "pending",
+    ),
+  );
+  const waitingOnApproval = hasPendingApproval || hasPendingQuestions;
   const stopLabel = waitingOnApproval ? "Stop waiting" : "Stop";
-  const stopDesc = waitingOnApproval
+  const stopDesc = hasPendingApproval
     ? "Stop waiting for approval and cancel this turn"
-    : "Stop this answer";
+    : hasPendingQuestions
+      ? "Stop waiting for your answers and cancel this turn"
+      : "Stop this answer";
 
   const actionBtn = streaming
     ? el("button", {

@@ -48,7 +48,10 @@ pub fn validate_policy(policy: &str) -> Result<&'static str, String> {
 }
 
 pub fn is_single_local_profile(profile: &str) -> bool {
-    matches!(profile, "local-api" | "local-qwen" | "local-auto" | "pi-local" | "pi-local-qwen")
+    matches!(
+        profile,
+        "local-api" | "local-qwen" | "local-auto" | "pi-local" | "pi-local-qwen" | "freehand-local"
+    )
 }
 
 pub fn is_agy_profile(profile: &str) -> bool {
@@ -75,7 +78,16 @@ pub fn policy_violation(policy: &str, profile: &str) -> Option<String> {
     match validate_policy(policy) {
         Err(e) => Some(e),
         Ok(POLICY_LOCAL_ONLY)
-            if !matches!(profile, "local-api" | "local-qwen" | "local-auto" | "pi-local" | "pi-local-qwen" | "replay") =>
+            if !matches!(
+                profile,
+                "local-api"
+                    | "local-qwen"
+                    | "local-auto"
+                    | "pi-local"
+                    | "pi-local-qwen"
+                    | "freehand-local"
+                    | "replay"
+            ) =>
         {
             Some(format!("policy `strict-client-local-only` blocks remote/cloud profile `{profile}`"))
         }
@@ -175,6 +187,7 @@ pub fn probe_all_clis() -> Vec<CliProbe> {
         ("pi", "Pi Coding Agent", "pi"),
         ("omp", "Oh-My-Pi (OMP)", "omp"),
         ("codex", "OpenAI Codex CLI", "codex"),
+        ("freehand", "Microsoft FreeHand", "freehand"),
         ("hermes", "Hermes Agent", "hermes"),
         ("git", "Git", "git"),
     ];
@@ -553,6 +566,7 @@ pub struct RouteEnv<'a> {
     pub claude_bin: Option<&'a Path>,
     pub pi_bin: Option<&'a Path>,
     pub agy_bin: Option<&'a Path>,
+    pub freehand_bin: Option<&'a Path>,
 }
 
 pub fn format_auto_selection_line(chosen: &str, skipped: &[AutoSkipped]) -> String {
@@ -586,12 +600,14 @@ pub fn resolve_route(
     let claude_bin = resolve_bin("claude");
     let pi_bin = resolve_bin("pi");
     let agy_bin = resolve_bin("agy");
+    let freehand_bin = resolve_bin("freehand");
     let env = RouteEnv {
         omp_bin: omp_bin.as_deref(),
         omp_caps: omp_caps.as_ref(),
         claude_bin: claude_bin.as_deref(),
         pi_bin: pi_bin.as_deref(),
         agy_bin: agy_bin.as_deref(),
+        freehand_bin: freehand_bin.as_deref(),
     };
     resolve_route_with_route_env(requested_profile, model_override, read_only, policy, &env)
 }
@@ -609,12 +625,14 @@ pub fn resolve_route_with_env(
     let omp_bin = omp_caps_opt.and_then(|_| resolve_bin("omp"));
     let claude_bin = resolve_bin("claude");
     let pi_bin = resolve_bin("pi");
+    let freehand_bin = resolve_bin("freehand");
     let env = RouteEnv {
         omp_bin: omp_bin.as_deref(),
         omp_caps: omp_caps_opt,
         claude_bin: claude_bin.as_deref(),
         pi_bin: pi_bin.as_deref(),
         agy_bin,
+        freehand_bin: freehand_bin.as_deref(),
     };
     resolve_route_with_route_env(requested_profile, model_override, read_only, policy, &env)
 }
@@ -909,6 +927,60 @@ fn resolve_single_profile_route(
             res.resolved_argv = argv;
             res.fallback_decision = "single adapter (no cross-provider fallback)".into();
         }
+        "freehand" | "freehand-chatgpt" | "freehand-claude" | "freehand-copilot"
+        | "freehand-local" => {
+            res.harness = "freehand".into();
+            res.approval_mode = if read_only {
+                "plan (EVA_FREEHAND_MODE=plan)".into()
+            } else {
+                "worktree-write".into()
+            };
+            if let Some(p) = env.freehand_bin {
+                res.binary_path = p.to_string_lossy().to_string();
+                res.harness_version = probe_cli_version(p);
+            } else {
+                res.ready = false;
+                res.blocking_reason = Some("`freehand` CLI not found on PATH".into());
+            }
+            let provider = match effective_profile {
+                "freehand-chatgpt" => Some("openai-responses"),
+                "freehand-claude" => Some("anthropic"),
+                "freehand-copilot" => Some("copilot"),
+                "freehand-local" => Some("openai-chat"),
+                _ => None,
+            };
+            let api_key_env = if effective_profile == "freehand-local" {
+                Some(FREEHAND_NO_KEY_ENV)
+            } else {
+                None
+            };
+            let argv_opts = FreehandArgvOpts {
+                model: if model_override.is_empty() {
+                    None
+                } else {
+                    Some(model_override)
+                },
+                effort: None,
+                provider,
+                api_base: None,
+                api_key_env,
+                resume_session_id: None,
+            };
+            res.resolved_argv = build_freehand_argv(&argv_opts).unwrap_or_default();
+            if res.effective_model.is_empty() {
+                res.effective_model = match effective_profile {
+                    "freehand-local" => "local-openai-chat".into(),
+                    "freehand-claude" => "anthropic-default".into(),
+                    "freehand-copilot" => "copilot-default".into(),
+                    _ => "freehand-default".into(),
+                };
+            }
+            res.fallback_decision = if effective_profile == "freehand-local" {
+                "FreeHand local openai-chat via isolated FREEHAND_HOME (remote fallback disabled)".into()
+            } else {
+                "single adapter (Microsoft FreeHand CLI)".into()
+            };
+        }
         "local-api" | "local-qwen" => {
             res.harness = "local-http".into();
             res.harness_version = "openai-compat".into();
@@ -943,6 +1015,8 @@ pub fn harness_badge(profile: &str) -> &'static str {
         "pi-openrouter" | "deepseek-flash" | "openrouter" => "DEEPSEEK",
         "omp-yolo" | "omp" | "omp-claude" | "omp-codex" | "omp-gemini" | "omp-pareto" | "omp-ergo" => "OMP",
         "codex-cli" | "codex" => "CODEX",
+        "freehand" | "freehand-chatgpt" | "freehand-claude" | "freehand-copilot"
+        | "freehand-local" => "FREEHAND",
         "dream-team" | "hybrid" => "HYBRID",
         "replay" => "REPLAY",
         _ => "AGENT",
@@ -1051,6 +1125,11 @@ pub fn invoke_profile(opts: &InvokeOpts) -> Result<HarnessResponse, String> {
         "omp-pareto" => invoke_omp(opts, Some("openrouter-pareto")),
         "omp-ergo" => invoke_omp_with_failover(opts, &["amazon-ergo", "gemini-vertex"]),
         "codex-cli" | "codex" => invoke_codex(opts),
+        "freehand" => invoke_freehand(opts, None, false),
+        "freehand-chatgpt" => invoke_freehand(opts, Some("openai-responses"), false),
+        "freehand-claude" => invoke_freehand(opts, Some("anthropic"), false),
+        "freehand-copilot" => invoke_freehand(opts, Some("copilot"), false),
+        "freehand-local" => invoke_freehand(opts, Some("openai-chat"), true),
         "dream-team" | "hybrid" => {
             // Hybrid routing: read-only critics/reviews try free local first, write builds try frontier agy/claude/openrouter
             if opts.read_only {
@@ -1782,6 +1861,604 @@ fn invoke_codex(opts: &InvokeOpts) -> Result<HarnessResponse, String> {
     run_cli_and_parse_with_stdin(cmd, "codex", "codex", opts.timeout_secs, stdin_payload, opts.run_id.as_deref())
 }
 
+// ---------------- Microsoft FreeHand (`freehand -p - --json`) ----------------
+
+/// Environment variable name passed via `--api-key-env` when invoking local OpenAI-compatible
+/// servers without sending any ambient `OPENAI_API_KEY`.
+pub const FREEHAND_NO_KEY_ENV: &str = "FREEHAND_NO_KEY";
+
+/// Default context window written to the isolated `freehand-local` configuration.
+pub const FREEHAND_DEFAULT_LOCAL_CONTEXT_WINDOW: u64 = 131_072;
+
+const FREEHAND_ALLOWED_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
+const FREEHAND_PLAN_PROMPT_NOTICE: &str =
+    "READ-ONLY PLANNING MODE (EVA_FREEHAND_MODE=plan): Inspect the repository without modifying, creating, or deleting any files or running mutating commands. Output your complete plan directly in your final reply.";
+
+/// Cumulative token/cost usage reported in FreeHand's `result.usage` payload.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FreehandUsage {
+    pub model_calls: i64,
+    pub tool_calls: i64,
+    pub input_tokens: i64,
+    pub cached_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub output_tokens: i64,
+    pub cost_usd: f64,
+}
+
+impl FreehandUsage {
+    /// Compute per-turn usage delta from a cumulative `result.usage` snapshot on a resumed session.
+    pub fn delta_since(&self, prior: &FreehandUsage) -> FreehandUsage {
+        FreehandUsage {
+            model_calls: (self.model_calls - prior.model_calls).max(0),
+            tool_calls: (self.tool_calls - prior.tool_calls).max(0),
+            input_tokens: (self.input_tokens - prior.input_tokens).max(0),
+            cached_tokens: (self.cached_tokens - prior.cached_tokens).max(0),
+            cache_write_tokens: (self.cache_write_tokens - prior.cache_write_tokens).max(0),
+            output_tokens: (self.output_tokens - prior.output_tokens).max(0),
+            cost_usd: (self.cost_usd - prior.cost_usd).max(0.0),
+        }
+    }
+
+    pub fn prompt_tokens_total(&self) -> i64 {
+        self.input_tokens
+            .saturating_add(self.cached_tokens)
+            .saturating_add(self.cache_write_tokens)
+            .max(0)
+    }
+}
+
+/// Parsed result of one `freehand -p - --json` invocation.
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct FreehandTurnResult {
+    pub response: HarnessResponse,
+    /// Session ID captured strictly from the opening `{"type":"session","id":...}` event
+    /// (never from `result.session`, which is a directory path).
+    pub session_id: Option<String>,
+    /// Accumulated `{"type":"reasoning","delta":...}` text, if emitted.
+    pub reasoning: String,
+    /// Cumulative usage reported on `result.usage` (pass into the next resumed turn to compute deltas).
+    pub cumulative_usage: FreehandUsage,
+    /// Raw terminal status (`done` on fresh runs, `replied` on resumed runs).
+    pub status: String,
+}
+
+/// CLI flag inputs for building a `freehand -p - --json` argument vector.
+#[derive(Clone, Debug, Default)]
+pub struct FreehandArgvOpts<'a> {
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+    pub provider: Option<&'a str>,
+    pub api_base: Option<&'a str>,
+    pub api_key_env: Option<&'a str>,
+    pub resume_session_id: Option<&'a str>,
+}
+
+/// True only for a FreeHand session ID token (never a filesystem path such as `result.session`).
+pub fn is_valid_freehand_session_id(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.contains('/') || s.contains('\\') || s.contains("..") {
+        return false;
+    }
+    s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Build the documented CLI argv for `freehand -p - --json` (prompt piped on stdin).
+///
+/// On `--resume <session_id>`, rejects directory paths and omits `--provider`, `--api-base`, and
+/// `--api-key-env` because FreeHand ignores provider overrides on resume. Rejects invalid effort
+/// levels (such as `"none"`, which causes FreeHand CLI exit code 2).
+pub fn build_freehand_argv(opts: &FreehandArgvOpts<'_>) -> Result<Vec<String>, String> {
+    let mut argv = vec!["-p".to_string(), "-".to_string(), "--json".to_string()];
+
+    if let Some(sid) = opts.resume_session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if !is_valid_freehand_session_id(sid) {
+            return Err(format!(
+                "invalid FreeHand resume session id `{sid}`: must be a session ID from the opening session event, not a directory path"
+            ));
+        }
+        argv.push("--resume".to_string());
+        argv.push(sid.to_string());
+    } else {
+        if let Some(provider) = opts.provider.map(str::trim).filter(|s| !s.is_empty()) {
+            argv.push("--provider".to_string());
+            argv.push(provider.to_string());
+        }
+        if let Some(api_base) = opts.api_base.map(str::trim).filter(|s| !s.is_empty()) {
+            argv.push("--api-base".to_string());
+            argv.push(api_base.to_string());
+        }
+        if let Some(key_env) = opts.api_key_env.map(str::trim).filter(|s| !s.is_empty()) {
+            argv.push("--api-key-env".to_string());
+            argv.push(key_env.to_string());
+        }
+    }
+
+    if let Some(model) = opts.model.map(str::trim).filter(|s| !s.is_empty()) {
+        argv.push("--model".to_string());
+        argv.push(model.to_string());
+    }
+
+    if let Some(effort) = opts.effort.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = effort.to_ascii_lowercase();
+        if !FREEHAND_ALLOWED_EFFORTS.contains(&lower.as_str()) {
+            return Err(format!(
+                "invalid FreeHand effort `{effort}`; use one of {}",
+                FREEHAND_ALLOWED_EFFORTS.join(", ")
+            ));
+        }
+        argv.push("--effort".to_string());
+        argv.push(lower);
+    }
+
+    Ok(argv)
+}
+
+/// True when `model` is a local Qwen3 / Qwen4 model slug whose `llama.cpp` Jinja template crashes
+/// unless `request_extra.chat_template_kwargs.enable_thinking = true` is provided alongside
+/// FreeHand's automatic `reasoning_effort`.
+pub fn freehand_model_needs_qwen_thinking_extra(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.contains("qwen3") || lower.contains("qwen4")
+}
+
+/// Default isolated Eva-managed `FREEHAND_HOME` for `freehand-local` (never `~/.freehand`).
+pub fn default_freehand_local_home() -> PathBuf {
+    if let Ok(eva_home) = std::env::var("EVA_HOME") {
+        let trimmed = eva_home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("freehand-local");
+        }
+    }
+    crate::vault::home_dir()
+        .join(".workbench-cli")
+        .join("freehand-local")
+}
+
+/// Generate an isolated Eva-managed `FREEHAND_HOME/config.json` for `freehand-local`.
+///
+/// Writes `"provider": "openai-chat"`, `"auth": "none"`, `"api_base"`, `"model"`,
+/// `"context_window"`, `"compaction": {"enabled": true}`, `"projects": { "<repo_root>": "trusted" }`,
+/// and auto-injects `"request_extra": {"chat_template_kwargs": {"enable_thinking": true}}` when
+/// `model` matches `qwen3`/`qwen4`. Never reads or writes `~/.freehand/auth.json`.
+pub fn write_freehand_local_config(
+    freehand_home: &Path,
+    api_base: &str,
+    model: &str,
+    context_window: u64,
+    repo_root: &Path,
+) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(freehand_home).map_err(|e| {
+        format!(
+            "failed creating isolated FreeHand home {}: {e}",
+            freehand_home.display()
+        )
+    })?;
+    let cfg_path = freehand_home.join("config.json");
+
+    // Preserve any previously trusted project paths inside this isolated FREEHAND_HOME.
+    let mut projects = serde_json::Map::new();
+    if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
+        if let Ok(prev) = serde_json::from_str::<Value>(&raw) {
+            if let Some(prev_projects) = prev.get("projects").and_then(Value::as_object) {
+                for (k, v) in prev_projects {
+                    projects.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+    let trusted_key = std::fs::canonicalize(repo_root)
+        .unwrap_or_else(|_| repo_root.to_path_buf())
+        .to_string_lossy()
+        .to_string();
+    projects.insert(trusted_key, Value::String("trusted".to_string()));
+
+    let mut doc = serde_json::Map::new();
+    doc.insert("provider".into(), Value::String("openai-chat".into()));
+    doc.insert("auth".into(), Value::String("none".into()));
+    doc.insert("api_base".into(), Value::String(api_base.trim().into()));
+    doc.insert("model".into(), Value::String(model.trim().into()));
+    doc.insert(
+        "context_window".into(),
+        Value::Number(serde_json::Number::from(context_window.max(4096))),
+    );
+    doc.insert("compaction".into(), json!({ "enabled": true }));
+    doc.insert("projects".into(), Value::Object(projects));
+    if freehand_model_needs_qwen_thinking_extra(model) {
+        doc.insert(
+            "request_extra".into(),
+            json!({
+                "chat_template_kwargs": {
+                    "enable_thinking": true
+                }
+            }),
+        );
+    }
+
+    let rendered = serde_json::to_string_pretty(&Value::Object(doc))
+        .map_err(|e| format!("failed serializing FreeHand local config: {e}"))?;
+    std::fs::write(&cfg_path, format!("{rendered}\n")).map_err(|e| {
+        format!(
+            "failed writing FreeHand local config {}: {e}",
+            cfg_path.display()
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(cfg_path)
+}
+
+fn parse_freehand_usage(val: Option<&Value>) -> FreehandUsage {
+    let Some(u) = val else {
+        return FreehandUsage::default();
+    };
+    FreehandUsage {
+        model_calls: u["model_calls"].as_i64().unwrap_or(0).max(0),
+        tool_calls: u["tool_calls"].as_i64().unwrap_or(0).max(0),
+        input_tokens: u["input_tokens"].as_i64().unwrap_or(0).max(0),
+        cached_tokens: u["cached_tokens"].as_i64().unwrap_or(0).max(0),
+        cache_write_tokens: u["cache_write_tokens"].as_i64().unwrap_or(0).max(0),
+        output_tokens: u["output_tokens"].as_i64().unwrap_or(0).max(0),
+        cost_usd: u["cost_usd"].as_f64().unwrap_or(0.0).max(0.0),
+    }
+}
+
+fn freehand_result_error(status: &str, summary: &str) -> String {
+    let clean: String = summary.trim().chars().take(350).collect();
+    let low = clean.to_ascii_lowercase();
+    match status {
+        "stopped_usage_limit" => format!(
+            "freehand rate limit / quota exhausted (stopped_usage_limit): {}",
+            if clean.is_empty() { "usage limit reached" } else { &clean }
+        ),
+        "context_full" => format!(
+            "missing capability: freehand context window full (context_full): {}",
+            if clean.is_empty() { "context window exceeded" } else { &clean }
+        ),
+        "stopped_refusal" => format!(
+            "freehand permission denied (stopped_refusal): {}",
+            if clean.is_empty() { "request refused" } else { &clean }
+        ),
+        "error" => {
+            if low.contains("401")
+                || low.contains("login")
+                || low.contains("auth")
+                || low.contains("unauthenticated")
+                || low.contains("unauthorized")
+                || low.contains("api key")
+                || low.contains("token expired")
+            {
+                format!(
+                    "freehand authentication required: {}",
+                    if clean.is_empty() { "run `freehand login`" } else { &clean }
+                )
+            } else if is_rate_limit_error(&low) {
+                format!("freehand rate_limit_error: {clean}")
+            } else if low.contains("403") || low.contains("forbidden") || low.contains("refusal") {
+                format!("freehand permission denied: {clean}")
+            } else {
+                format!(
+                    "freehand error: {}",
+                    if clean.is_empty() { "unknown error" } else { &clean }
+                )
+            }
+        }
+        other => format!(
+            "freehand error ({other}): {}",
+            if clean.is_empty() { other } else { &clean }
+        ),
+    }
+}
+
+/// Parse FreeHand `-p - --json` NDJSON output (`JSON_SCHEMA = 1`).
+///
+/// Captures `session_id` strictly from the opening `{"type":"session","id":...}` event (never
+/// `result.session`, which is a directory path), collects `reasoning` and `text` deltas, extracts
+/// `tool_start.args.command` into `observed_commands`, maps `result.status` onto Eva's error
+/// classes, and computes per-turn usage deltas when `prior_usage` is supplied for resumed turns.
+pub fn parse_freehand_ndjson(
+    raw_stdout: &str,
+    model_hint: &str,
+    elapsed: f64,
+    prior_usage: Option<&FreehandUsage>,
+) -> Result<FreehandTurnResult, String> {
+    let trimmed = raw_stdout.trim();
+    if trimmed.is_empty() {
+        return Err("freehand returned empty output".into());
+    }
+
+    let mut session_id: Option<String> = None;
+    let mut reasoning = String::new();
+    let mut streamed_text = String::new();
+    let mut observed_commands: Vec<String> = Vec::new();
+    let mut terminal_result: Option<Value> = None;
+
+    for line in trimmed.lines() {
+        let l = line.trim();
+        if !l.starts_with('{') {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(l) else {
+            continue;
+        };
+        let Some(ev_type) = v.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        match ev_type {
+            "session" => {
+                if let Some(id) = v.get("id").and_then(Value::as_str) {
+                    let clean_id = id.trim();
+                    if is_valid_freehand_session_id(clean_id) {
+                        session_id = Some(clean_id.to_string());
+                    }
+                }
+            }
+            "reasoning" => {
+                if let Some(delta) = v.get("delta").and_then(Value::as_str) {
+                    reasoning.push_str(delta);
+                }
+            }
+            "text" => {
+                if let Some(delta) = v.get("delta").and_then(Value::as_str) {
+                    streamed_text.push_str(delta);
+                }
+            }
+            "tool_start" => {
+                if let Some(cmd) = v
+                    .get("args")
+                    .and_then(|a| a.get("command"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    observed_commands.push(cmd.to_string());
+                }
+            }
+            "tool_end" => {}
+            "result" => {
+                terminal_result = Some(v);
+            }
+            _ => {}
+        }
+    }
+
+    let elapsed_s = (elapsed.max(0.01) * 100.0).round() / 100.0;
+    if let Some(res) = terminal_result {
+        let status = res
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("error")
+            .trim()
+            .to_string();
+        let summary = res
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let cumulative_usage = parse_freehand_usage(res.get("usage"));
+
+        if !matches!(status.as_str(), "done" | "replied") {
+            return Err(freehand_result_error(&status, summary));
+        }
+
+        let turn_usage = match prior_usage {
+            Some(prev) => cumulative_usage.delta_since(prev),
+            None => cumulative_usage.clone(),
+        };
+        let content = if !streamed_text.trim().is_empty() {
+            streamed_text.trim().to_string()
+        } else if !summary.is_empty() {
+            summary.to_string()
+        } else {
+            "(completed via tool edits)".to_string()
+        };
+        let p_tok = turn_usage.prompt_tokens_total();
+        let c_tok = if turn_usage.output_tokens > 0 {
+            turn_usage.output_tokens
+        } else {
+            (content.len() as i64 / 4).max(1)
+        };
+        let cost = (turn_usage.cost_usd * 1_000_000.0).round() / 1_000_000.0;
+        let model = res
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(model_hint)
+            .to_string();
+
+        return Ok(FreehandTurnResult {
+            response: HarnessResponse {
+                content,
+                model,
+                provider: "freehand".into(),
+                prompt_tokens: p_tok,
+                completion_tokens: c_tok,
+                elapsed_s,
+                tok_per_s: ((c_tok as f64 / elapsed.max(0.01)) * 10.0).round() / 10.0,
+                cost_usd: cost,
+                observed_commands,
+            },
+            session_id,
+            reasoning,
+            cumulative_usage,
+            status,
+        });
+    }
+
+    // Stream cut before terminal `result`: return streamed assistant text if any, else fail cleanly.
+    if !streamed_text.trim().is_empty() {
+        let content = streamed_text.trim().to_string();
+        let c_tok = (content.len() as i64 / 4).max(1);
+        return Ok(FreehandTurnResult {
+            response: HarnessResponse {
+                content,
+                model: model_hint.to_string(),
+                provider: "freehand".into(),
+                prompt_tokens: 0,
+                completion_tokens: c_tok,
+                elapsed_s,
+                tok_per_s: ((c_tok as f64 / elapsed.max(0.01)) * 10.0).round() / 10.0,
+                cost_usd: 0.0,
+                observed_commands,
+            },
+            session_id,
+            reasoning,
+            cumulative_usage: FreehandUsage::default(),
+            status: "partial".into(),
+        });
+    }
+
+    Err(format!(
+        "freehand exited without a result event: {}",
+        trimmed.chars().take(350).collect::<String>()
+    ))
+}
+
+fn compose_freehand_prompt(opts: &InvokeOpts) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if opts.read_only {
+        parts.push(FREEHAND_PLAN_PROMPT_NOTICE.to_string());
+    }
+    if !opts.system_prompt.trim().is_empty() {
+        parts.push(opts.system_prompt.trim().to_string());
+    }
+    parts.push(opts.prompt.clone());
+    parts.join("\n\n")
+}
+
+fn invoke_freehand(
+    opts: &InvokeOpts,
+    provider: Option<&str>,
+    is_local: bool,
+) -> Result<HarnessResponse, String> {
+    let bin = resolve_bin("freehand").ok_or("missing capability: `freehand` CLI not found on PATH")?;
+    let turn = invoke_freehand_with_bin(opts, &bin, provider, is_local, None, None, None, None)?;
+    Ok(turn.response)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn invoke_freehand_with_bin(
+    opts: &InvokeOpts,
+    bin: &Path,
+    provider: Option<&str>,
+    is_local: bool,
+    effort: Option<&str>,
+    resume_session_id: Option<&str>,
+    prior_usage: Option<&FreehandUsage>,
+    local_home_override: Option<&Path>,
+) -> Result<FreehandTurnResult, String> {
+    let mut cmd = Command::new(bin);
+    cmd.current_dir(&opts.cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    if opts.read_only {
+        cmd.env("EVA_FREEHAND_MODE", "plan");
+    }
+
+    let (effective_model, argv) = if is_local {
+        let (api_base, model_name) = if !opts.local_url.trim().is_empty() {
+            let mdl = if opts.model_override.trim().is_empty() {
+                "local-model".to_string()
+            } else {
+                opts.model_override.trim().to_string()
+            };
+            (opts.local_url.trim().to_string(), mdl)
+        } else {
+            let ep = crate::system::resolve_default_local_auto_endpoint()?;
+            let first = ep.models.into_iter().next();
+            let mdl = if !opts.model_override.trim().is_empty() {
+                opts.model_override.trim().to_string()
+            } else {
+                first.unwrap_or_else(|| "local-model".to_string())
+            };
+            (ep.url, mdl)
+        };
+
+        let fh_home = local_home_override
+            .map(Path::to_path_buf)
+            .unwrap_or_else(default_freehand_local_home);
+        write_freehand_local_config(
+            &fh_home,
+            &api_base,
+            &model_name,
+            FREEHAND_DEFAULT_LOCAL_CONTEXT_WINDOW,
+            &opts.cwd,
+        )?;
+        cmd.env("FREEHAND_HOME", &fh_home);
+        // Never leak ambient OPENAI_API_KEY to local servers.
+        cmd.env_remove("OPENAI_API_KEY");
+        cmd.env_remove(FREEHAND_NO_KEY_ENV);
+
+        // Omit `--provider` when `config.json` already pins `"provider": "openai-chat"` so
+        // FreeHand keeps `request_extra` (Qwen llama.cpp thinking fix) from PROVIDER_SETTINGS.
+        let argv = build_freehand_argv(&FreehandArgvOpts {
+            model: Some(model_name.as_str()),
+            effort,
+            provider: None,
+            api_base: None,
+            api_key_env: None,
+            resume_session_id,
+        })?;
+        (model_name, argv)
+    } else {
+        let model_opt = if opts.model_override.trim().is_empty() {
+            None
+        } else {
+            Some(opts.model_override.trim())
+        };
+        let argv = build_freehand_argv(&FreehandArgvOpts {
+            model: model_opt,
+            effort,
+            provider,
+            api_base: None,
+            api_key_env: None,
+            resume_session_id,
+        })?;
+        let hint = model_opt.unwrap_or("freehand-default").to_string();
+        (hint, argv)
+    };
+
+    cmd.args(&argv);
+    let prompt = compose_freehand_prompt(opts);
+    let cap = run_cli_capture(
+        cmd,
+        "freehand",
+        &effective_model,
+        opts.timeout_secs,
+        Some(&prompt),
+        opts.run_id.as_deref(),
+        None,
+    )?;
+
+    if !cap.success && cap.stdout.trim().is_empty() {
+        let tail: String = cap
+            .stderr
+            .chars()
+            .rev()
+            .take(350)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        return Err(format!("freehand failed (rc={:?}): {tail}", cap.code));
+    }
+
+    let mut parsed = parse_freehand_ndjson(&cap.stdout, &effective_model, cap.elapsed, prior_usage)?;
+    if parsed.response.observed_commands.is_empty() && !cap.observed_commands.is_empty() {
+        parsed.response.observed_commands = cap.observed_commands;
+    }
+    Ok(parsed)
+}
+
 fn run_cli_and_parse_with_stdin(
     cmd: Command,
     harness: &str,
@@ -2047,6 +2724,7 @@ pub fn classify_harness_error(err: &str) -> HarnessErrorKind {
         || low.contains("unknown flag")
         || low.contains("preset not found")
         || low.contains("not found on path")
+        || low.contains("context_full")
     {
         return HarnessErrorKind::MissingCapability;
     }
@@ -2065,12 +2743,13 @@ pub fn classify_harness_error(err: &str) -> HarnessErrorKind {
         || low.contains("forbidden")
         || low.contains("http 403")
         || low.contains("status 403")
+        || low.contains("stopped_refusal")
         || low.contains("policy `strict-client-local-only`")
         || low.contains("policy `agy-only`")
     {
         return HarnessErrorKind::PermissionDenied;
     }
-    if is_rate_limit_error(&low) {
+    if is_rate_limit_error(&low) || low.contains("stopped_usage_limit") {
         return HarnessErrorKind::RateLimit;
     }
     HarnessErrorKind::SubprocessError
@@ -2141,6 +2820,9 @@ fn is_auth_error(low: &str) -> bool {
         || low.contains("authentication required")
         || low.contains("not authenticated")
         || low.contains("unauthenticated")
+        || low.contains("http 401")
+        || low.contains("status 401")
+        || low.contains("freehand login")
 }
 
 fn looks_like_provider_error(text: &str) -> bool {
@@ -3165,5 +3847,321 @@ echo '{{"type":"message_end","message":{{"role":"assistant","model":"fake-'"$pre
         assert_eq!(sanitize_batch_arg("line1\nline2\r\nline3\rline4"), "line1 line2 line3 line4");
         assert_eq!(sanitize_batch_arg("no\0nul\nkept"), "nonul kept");
         assert_eq!(sanitize_batch_arg("plain single line"), "plain single line");
+    }
+
+    // ---------------- Microsoft FreeHand harness tests ----------------
+
+    #[test]
+    fn probe_all_clis_includes_microsoft_freehand() {
+        let probes = probe_all_clis();
+        let fh = probes
+            .iter()
+            .find(|p| p.id == "freehand")
+            .expect("freehand entry in probe_all_clis");
+        assert_eq!(fh.name, "Microsoft FreeHand");
+        assert_eq!(fh.binary, "freehand");
+    }
+
+    #[test]
+    fn freehand_local_profile_is_local_only_compatible() {
+        assert!(is_single_local_profile("freehand-local"));
+        assert!(!is_single_local_profile("freehand"));
+        assert!(!is_single_local_profile("freehand-claude"));
+
+        assert_eq!(policy_violation(POLICY_LOCAL_ONLY, "freehand-local"), None);
+        assert!(policy_violation(POLICY_LOCAL_ONLY, "freehand").is_some());
+        assert!(policy_violation(POLICY_LOCAL_ONLY, "freehand-chatgpt").is_some());
+        assert!(policy_violation(POLICY_LOCAL_ONLY, "freehand-claude").is_some());
+        assert!(policy_violation(POLICY_LOCAL_ONLY, "freehand-copilot").is_some());
+
+        for p in [
+            "freehand",
+            "freehand-chatgpt",
+            "freehand-claude",
+            "freehand-copilot",
+            "freehand-local",
+        ] {
+            assert_eq!(harness_badge(p), "FREEHAND", "{p}");
+        }
+    }
+
+    #[test]
+    fn freehand_argv_builder_handles_new_run_resume_and_validation() {
+        let new_argv = build_freehand_argv(&FreehandArgvOpts {
+            model: Some("gpt-6-sol"),
+            effort: Some("high"),
+            provider: Some("openai-chat"),
+            api_base: Some("http://127.0.0.1:8080/v1"),
+            api_key_env: Some(FREEHAND_NO_KEY_ENV),
+            resume_session_id: None,
+        })
+        .unwrap();
+        assert_eq!(
+            new_argv,
+            vec![
+                "-p",
+                "-",
+                "--json",
+                "--provider",
+                "openai-chat",
+                "--api-base",
+                "http://127.0.0.1:8080/v1",
+                "--api-key-env",
+                "FREEHAND_NO_KEY",
+                "--model",
+                "gpt-6-sol",
+                "--effort",
+                "high",
+            ]
+        );
+
+        // Resume omits provider/api-base/api-key-env and keeps --resume + --model + --effort.
+        let resume_argv = build_freehand_argv(&FreehandArgvOpts {
+            model: Some("gpt-6-sol"),
+            effort: Some("medium"),
+            provider: Some("openai-chat"),
+            api_base: Some("http://127.0.0.1:8080/v1"),
+            api_key_env: Some(FREEHAND_NO_KEY_ENV),
+            resume_session_id: Some("20261207-120000-abc123"),
+        })
+        .unwrap();
+        assert_eq!(
+            resume_argv,
+            vec![
+                "-p",
+                "-",
+                "--json",
+                "--resume",
+                "20261207-120000-abc123",
+                "--model",
+                "gpt-6-sol",
+                "--effort",
+                "medium",
+            ]
+        );
+
+        // Passing a full session path from `result.session` MUST be rejected!
+        let path_err = build_freehand_argv(&FreehandArgvOpts {
+            resume_session_id: Some("/home/user/.freehand/sessions/20261207-120000-abc123"),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(path_err.contains("not a directory path"), "{path_err}");
+
+        // `--effort none` causes FreeHand exit 2 and MUST be rejected upfront.
+        let eff_err = build_freehand_argv(&FreehandArgvOpts {
+            effort: Some("none"),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(eff_err.contains("invalid FreeHand effort"), "{eff_err}");
+    }
+
+    #[test]
+    fn freehand_ndjson_parses_session_id_only_from_session_event_and_computes_usage_delta() {
+        let turn1 = concat!(
+            r#"{"type":"session","schema":1,"id":"20261207-120000-abc123","path":"/home/user/.freehand/sessions/20261207-120000-abc123","version":"0.1.3","resumed":false}"#, "\n",
+            r#"{"type":"model_call","turn":1}"#, "\n",
+            r#"{"type":"reasoning","delta":"Checking "}"#, "\n",
+            r#"{"type":"reasoning","delta":"git status."}"#, "\n",
+            r#"{"type":"tool_start","name":"bash","args":{"command":"git status -s","description":"Check working tree"}}"#, "\n",
+            r#"{"type":"tool_end","name":"bash","result":"M src/lib.rs\n[exit 0, 0.1s]"}"#, "\n",
+            r#"{"type":"text","delta":"All clean "}"#, "\n",
+            r#"{"type":"text","delta":"and ready."}"#, "\n",
+            r#"{"type":"result","status":"done","summary":"All clean and ready.","session":"/home/user/.freehand/sessions/20261207-120000-abc123","model":"gpt-6-sol","usage":{"model_calls":2,"tool_calls":1,"input_tokens":1000,"cached_tokens":200,"cache_write_tokens":0,"output_tokens":150,"cost_usd":0.012}}"#, "\n"
+        );
+
+        let r1 = parse_freehand_ndjson(turn1, "fallback", 2.0, None).unwrap();
+        assert_eq!(r1.session_id.as_deref(), Some("20261207-120000-abc123"));
+        assert_eq!(r1.reasoning, "Checking git status.");
+        assert_eq!(r1.response.content, "All clean and ready.");
+        assert_eq!(r1.response.model, "gpt-6-sol");
+        assert_eq!(r1.response.provider, "freehand");
+        assert_eq!(r1.response.observed_commands, vec!["git status -s"]);
+        assert_eq!(r1.response.prompt_tokens, 1200);
+        assert_eq!(r1.response.completion_tokens, 150);
+        assert!((r1.response.cost_usd - 0.012).abs() < 1e-6);
+        assert_eq!(r1.status, "done");
+
+        // Resumed turn: emits `status: "replied"` and CUMULATIVE usage -> parser returns per-turn delta!
+        let turn2 = concat!(
+            r#"{"type":"session","schema":1,"id":"20261207-120000-abc123","path":"/home/user/.freehand/sessions/20261207-120000-abc123","version":"0.1.3","resumed":true}"#, "\n",
+            r#"{"type":"text","delta":"Follow-up complete."}"#, "\n",
+            r#"{"type":"result","status":"replied","summary":"Follow-up complete.","session":"/home/user/.freehand/sessions/20261207-120000-abc123","model":"gpt-6-sol","usage":{"model_calls":3,"tool_calls":1,"input_tokens":1450,"cached_tokens":500,"cache_write_tokens":50,"output_tokens":230,"cost_usd":0.020}}"#, "\n"
+        );
+        let r2 = parse_freehand_ndjson(turn2, "fallback", 1.5, Some(&r1.cumulative_usage)).unwrap();
+        assert_eq!(r2.status, "replied");
+        assert_eq!(r2.response.prompt_tokens, (1450 - 1000) + (500 - 200) + 50);
+        assert_eq!(r2.response.completion_tokens, 230 - 150);
+        assert!((r2.response.cost_usd - 0.008).abs() < 1e-6);
+
+        // If `session` event is absent, NEVER capture `result.session` directory path!
+        let no_session_ev = r#"{"type":"result","status":"done","summary":"OK","session":"/home/user/.freehand/sessions/20261207-120000-abc123","model":"gpt-6-sol","usage":{"input_tokens":10,"output_tokens":5,"cost_usd":0.0}}"#;
+        let r3 = parse_freehand_ndjson(no_session_ev, "fallback", 1.0, None).unwrap();
+        assert_eq!(r3.session_id, None);
+    }
+
+    #[test]
+    fn freehand_result_status_maps_to_expected_error_kinds() {
+        let cases = [
+            (
+                r#"{"type":"result","status":"stopped_usage_limit","summary":"Usage cap reached","session":"/tmp/s","model":"gpt-6-sol"}"#,
+                HarnessErrorKind::RateLimit,
+            ),
+            (
+                r#"{"type":"result","status":"error","summary":"HTTP 401 unauthorized: run freehand login","session":"/tmp/s","model":"gpt-6-sol"}"#,
+                HarnessErrorKind::AuthExpired,
+            ),
+            (
+                r#"{"type":"result","status":"context_full","summary":"Context window full","session":"/tmp/s","model":"gpt-6-sol"}"#,
+                HarnessErrorKind::MissingCapability,
+            ),
+            (
+                r#"{"type":"result","status":"stopped_refusal","summary":"Model refused request","session":"/tmp/s","model":"gpt-6-sol"}"#,
+                HarnessErrorKind::PermissionDenied,
+            ),
+            (
+                r#"{"type":"result","status":"stopped_max_turns","summary":"Reached max turns","session":"/tmp/s","model":"gpt-6-sol"}"#,
+                HarnessErrorKind::SubprocessError,
+            ),
+        ];
+
+        for (line, expected) in cases {
+            let err = parse_freehand_ndjson(line, "m", 1.0, None).unwrap_err();
+            assert_eq!(
+                classify_harness_error(&err),
+                expected,
+                "for line={line}, err={err}"
+            );
+        }
+    }
+
+    #[test]
+    fn freehand_local_config_injects_qwen_thinking_extra_and_never_touches_auth_json() {
+        let tmp = std::env::temp_dir().join(format!(
+            "wb-freehand-local-cfg-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let repo = tmp.join("demo-repo");
+        let fh_home = tmp.join("freehand-local");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let cfg_path = write_freehand_local_config(
+            &fh_home,
+            "http://127.0.0.1:8080/v1",
+            "qwen4-35b-a3b-pi",
+            262_144,
+            &repo,
+        )
+        .unwrap();
+        assert!(!fh_home.join("auth.json").exists());
+
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(doc["provider"], "openai-chat");
+        assert_eq!(doc["auth"], "none");
+        assert_eq!(doc["api_base"], "http://127.0.0.1:8080/v1");
+        assert_eq!(doc["model"], "qwen4-35b-a3b-pi");
+        assert_eq!(doc["context_window"], 262_144);
+        assert_eq!(doc["compaction"]["enabled"], true);
+        assert_eq!(
+            doc["request_extra"]["chat_template_kwargs"]["enable_thinking"],
+            true
+        );
+        let canon_repo = std::fs::canonicalize(&repo)
+            .unwrap_or(repo.clone())
+            .to_string_lossy()
+            .to_string();
+        assert_eq!(doc["projects"][&canon_repo], "trusted");
+
+        // Qwen3 also receives request_extra; non-Qwen models omit it.
+        assert!(freehand_model_needs_qwen_thinking_extra("Qwen3.5-9B"));
+        assert!(freehand_model_needs_qwen_thinking_extra("qwen4-35b-a3b-pi"));
+        assert!(!freehand_model_needs_qwen_thinking_extra("llama-3.3-70b"));
+
+        let fh_home_plain = tmp.join("freehand-local-plain");
+        let cfg_plain = write_freehand_local_config(
+            &fh_home_plain,
+            "http://127.0.0.1:8080/v1",
+            "llama-3.3-70b",
+            65_536,
+            &repo,
+        )
+        .unwrap();
+        let plain_doc: Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_plain).unwrap()).unwrap();
+        assert!(plain_doc.get("request_extra").is_none());
+        assert!(!fh_home_plain.join("auth.json").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn freehand_route_preflight_reports_plan_mode_and_missing_binary() {
+        let fake_fh = PathBuf::from("/opt/fake/bin/freehand");
+        let env_present = RouteEnv {
+            omp_bin: None,
+            omp_caps: None,
+            claude_bin: None,
+            pi_bin: None,
+            agy_bin: None,
+            freehand_bin: Some(&fake_fh),
+        };
+        let plan_route =
+            resolve_route_with_route_env("freehand-claude", "claude-sonnet", true, POLICY_DEFAULT, &env_present);
+        assert!(plan_route.ready);
+        assert_eq!(plan_route.harness, "freehand");
+        assert!(plan_route.approval_mode.contains("EVA_FREEHAND_MODE=plan"));
+        assert!(plan_route.resolved_argv.windows(2).any(|w| w == ["--provider", "anthropic"]));
+        assert!(plan_route.resolved_argv.windows(2).any(|w| w == ["--model", "claude-sonnet"]));
+
+        let local_route = resolve_route_with_route_env(
+            "freehand-local",
+            "qwen4-35b-a3b-pi",
+            false,
+            POLICY_LOCAL_ONLY,
+            &env_present,
+        );
+        assert!(local_route.ready);
+        assert_eq!(local_route.harness, "freehand");
+
+        let env_missing = RouteEnv {
+            omp_bin: None,
+            omp_caps: None,
+            claude_bin: None,
+            pi_bin: None,
+            agy_bin: None,
+            freehand_bin: None,
+        };
+        let missing =
+            resolve_route_with_route_env("freehand", "", false, POLICY_DEFAULT, &env_missing);
+        assert!(!missing.ready);
+        assert!(missing.blocking_reason.unwrap().contains("`freehand`"));
+    }
+
+    #[test]
+    fn freehand_planning_prompt_prepends_read_only_guard_notice() {
+        let mut opts = InvokeOpts {
+            profile: "freehand".into(),
+            cwd: std::env::temp_dir(),
+            system_prompt: "System context".into(),
+            prompt: "Plan the refactor".into(),
+            read_only: true,
+            model_override: String::new(),
+            local_url: String::new(),
+            claude_config_dir: String::new(),
+            timeout_secs: 30,
+            run_id: None,
+            policy: POLICY_DEFAULT.into(),
+            safety: Safety::Balanced,
+            check_commands: Vec::new(),
+        };
+        let ro_prompt = compose_freehand_prompt(&opts);
+        assert!(ro_prompt.contains("EVA_FREEHAND_MODE=plan"));
+        assert!(ro_prompt.contains("Plan the refactor"));
+
+        opts.read_only = false;
+        let rw_prompt = compose_freehand_prompt(&opts);
+        assert!(!rw_prompt.contains("EVA_FREEHAND_MODE=plan"));
+        assert!(rw_prompt.contains("Plan the refactor"));
     }
 }

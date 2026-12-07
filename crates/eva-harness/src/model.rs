@@ -238,12 +238,14 @@ impl OpenAiClient {
             let api_tools: Vec<Value> = tools
                 .iter()
                 .map(|t| {
+                    let mut parameters = t.parameters_schema.clone();
+                    normalize_boolean_subschemas(&mut parameters);
                     json!({
                         "type": "function",
                         "function": {
                             "name": t.name,
                             "description": t.description,
-                            "parameters": t.parameters_schema,
+                            "parameters": parameters,
                         }
                     })
                 })
@@ -1199,6 +1201,71 @@ fn send_non_streaming_response(raw: &str, tx: &mpsc::Sender<StreamItem>) {
     }
 
     let _ = tx.send(StreamItem::Done);
+}
+
+/// Convert boolean JSON subschemas (`true` -> `{}`, `false` -> `{"not": {}}`) recursively in
+/// subschema positions so local OpenAI-compatible servers (such as `llama.cpp`) accept schemas
+/// emitted by MCP or plugin tools without rejecting boolean schemas.
+fn normalize_boolean_subschemas(schema: &mut Value) {
+    match schema {
+        Value::Bool(true) => {
+            *schema = Value::Object(serde_json::Map::new());
+        }
+        Value::Bool(false) => {
+            let mut not_map = serde_json::Map::new();
+            not_map.insert("not".to_string(), Value::Object(serde_json::Map::new()));
+            *schema = Value::Object(not_map);
+        }
+        Value::Object(map) => {
+            for key in [
+                "properties",
+                "patternProperties",
+                "$defs",
+                "definitions",
+                "dependentSchemas",
+            ] {
+                if let Some(Value::Object(entries)) = map.get_mut(key) {
+                    for sub in entries.values_mut() {
+                        normalize_boolean_subschemas(sub);
+                    }
+                }
+            }
+            for key in [
+                "additionalProperties",
+                "additionalItems",
+                "contains",
+                "propertyNames",
+                "not",
+                "if",
+                "then",
+                "else",
+                "unevaluatedProperties",
+                "unevaluatedItems",
+            ] {
+                if let Some(sub) = map.get_mut(key) {
+                    normalize_boolean_subschemas(sub);
+                }
+            }
+            if let Some(items) = map.get_mut("items") {
+                match items {
+                    Value::Array(arr) => {
+                        for sub in arr.iter_mut() {
+                            normalize_boolean_subschemas(sub);
+                        }
+                    }
+                    other => normalize_boolean_subschemas(other),
+                }
+            }
+            for key in ["anyOf", "oneOf", "allOf", "prefixItems"] {
+                if let Some(Value::Array(arr)) = map.get_mut(key) {
+                    for sub in arr.iter_mut() {
+                        normalize_boolean_subschemas(sub);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]

@@ -20,7 +20,7 @@
 //!   `download_own_model` is `true`, sets `force_own_model` so the pack downloads its own model
 //!   even if a local model server is already answering on this computer.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,7 +29,7 @@ use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::Router;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -109,6 +109,62 @@ pub fn build_update_status(data_dir: &Path, exe_path: Option<&Path>) -> UpdateSt
     }
 }
 
+/// Request body for `POST /api/local/plugins/accounts`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CreatePluginAccountInput {
+    pub service: String,
+    pub label: String,
+    #[serde(default)]
+    pub fields: BTreeMap<String, String>,
+    #[serde(default)]
+    pub secrets: BTreeMap<String, String>,
+    #[serde(default)]
+    pub read_only: Option<bool>,
+    #[serde(default)]
+    pub enabled_harnesses: Option<Vec<String>>,
+    #[serde(default)]
+    pub allow_read_only_tools: Option<bool>,
+}
+
+/// Request body for `PUT /api/local/plugins/accounts/{account}`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UpdatePluginAccountInput {
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub fields: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub secrets: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub read_only: Option<bool>,
+    #[serde(default)]
+    pub enabled_harnesses: Option<Vec<String>>,
+    #[serde(default)]
+    pub enabled_projects: Option<Vec<String>>,
+    #[serde(default)]
+    pub allowed_tools: Option<Vec<String>>,
+}
+
+/// Response body for `POST /api/local/plugins/accounts/{account}/test`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginAccountTestReport {
+    pub ok: bool,
+    pub ready: bool,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_count: Option<usize>,
+}
+
+fn map_plugin_err(e: eva_plugins::Error) -> eva_local::LocalError {
+    match e.kind() {
+        eva_plugins::ErrorKind::NoAccount => eva_local::LocalError::NotFound(e.to_string()),
+        eva_plugins::ErrorKind::NoService
+        | eva_plugins::ErrorKind::BadAgent
+        | eva_plugins::ErrorKind::Validation => eva_local::LocalError::BadRequest(e.to_string()),
+        _ => eva_local::LocalError::from(e),
+    }
+}
+
 /// Probe one plugin account's tools using an injected [`eva_plugins::PluginStore`] and
 /// [`eva_plugins::ProgramLookup`], closing the MCP server immediately after listing tools.
 pub fn probe_plugin_tools_with_store<V: eva_plugins::Vault>(
@@ -116,19 +172,13 @@ pub fn probe_plugin_tools_with_store<V: eva_plugins::Vault>(
     account_id: &str,
     programs: &dyn eva_plugins::ProgramLookup,
 ) -> Result<PluginToolsReport, eva_local::LocalError> {
-    let acct = store.account(account_id).map_err(|e| {
-        if e.kind() == eva_plugins::ErrorKind::NoAccount {
-            eva_local::LocalError::NotFound(e.to_string())
-        } else {
-            eva_local::LocalError::from(e)
-        }
-    })?;
+    let acct = store.find_account_any(account_id).map_err(map_plugin_err)?;
 
     let checked_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let plugin_name = acct.service_label.clone();
     let allowed_set: BTreeSet<String> = acct.allowed_tools.iter().cloned().collect();
 
-    let mut cfg = match store.mcp_config(account_id, programs) {
+    let mut cfg = match store.mcp_config(&acct.id, programs) {
         Ok(c) => c,
         Err(e) => {
             return Ok(PluginToolsReport {
@@ -224,15 +274,244 @@ pub fn set_plugin_allowed_tools_with_store<V: eva_plugins::Vault>(
     allowed: &[String],
     programs: &dyn eva_plugins::ProgramLookup,
 ) -> Result<PluginToolsReport, eva_local::LocalError> {
+    let acct = store.find_account_any(account_id).map_err(map_plugin_err)?;
     let refs: Vec<&str> = allowed.iter().map(String::as_str).collect();
-    store.set_allowed_tools(account_id, &refs).map_err(|e| {
-        if e.kind() == eva_plugins::ErrorKind::NoAccount {
-            eva_local::LocalError::NotFound(e.to_string())
-        } else {
-            eva_local::LocalError::from(e)
+    store
+        .set_allowed_tools(&acct.id, &refs)
+        .map_err(map_plugin_err)?;
+    probe_plugin_tools_with_store(store, &acct.id, programs)
+}
+
+fn find_local_account_in_report(
+    report: &eva_local::PluginsReport,
+    account_id: &str,
+) -> Option<eva_local::LocalPluginAccount> {
+    report
+        .plugins
+        .iter()
+        .flat_map(|p| p.accounts.iter())
+        .find(|a| a.id == account_id)
+        .cloned()
+}
+
+fn apply_harnesses<V: eva_plugins::Vault>(
+    store: &eva_plugins::PluginStore<V>,
+    account_id: &str,
+    desired: &[String],
+) -> Result<(), eva_local::LocalError> {
+    let mut target_set = BTreeSet::new();
+    for raw in desired {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("eva") {
+            continue;
         }
-    })?;
-    probe_plugin_tools_with_store(store, account_id, programs)
+        let h = eva_plugins::Harness::parse(trimmed).map_err(map_plugin_err)?;
+        target_set.insert(h);
+    }
+    for h in eva_plugins::Harness::ALL {
+        let want = target_set.contains(&h);
+        store
+            .set_harness_enabled(account_id, h, want)
+            .map_err(map_plugin_err)?;
+    }
+    Ok(())
+}
+
+/// Create a plugin account in `data_dir` (storing secrets strictly in [`eva_plugins::ChainedVault`]).
+pub fn create_plugin_account_in_dir(
+    data_dir: &Path,
+    input: CreatePluginAccountInput,
+) -> Result<eva_local::LocalPluginAccount, eva_local::LocalError> {
+    let store = eva_plugins::PluginStore::open_default(data_dir).map_err(map_plugin_err)?;
+    let created = store
+        .save_account(
+            input.service.trim(),
+            input.label.trim(),
+            &input.fields,
+            &input.secrets,
+            None,
+            &[],
+        )
+        .map_err(map_plugin_err)?;
+
+    if let Some(ro) = input.read_only {
+        store
+            .set_read_only(&created.id, ro)
+            .map_err(map_plugin_err)?;
+    }
+
+    let harnesses = input
+        .enabled_harnesses
+        .unwrap_or_else(|| vec!["eva".to_string(), "freehand".to_string()]);
+    apply_harnesses(&store, &created.id, &harnesses)?;
+
+    if input.allow_read_only_tools == Some(true) {
+        if let Ok(mut cfg) = store.mcp_config_system(&created.id) {
+            cfg.timeouts.initialize = cfg.timeouts.initialize.min(Duration::from_secs(8));
+            cfg.timeouts.list_tools = cfg.timeouts.list_tools.min(Duration::from_secs(8));
+            cfg.timeouts.shutdown = cfg.timeouts.shutdown.min(Duration::from_secs(3));
+            if let Ok(client) = eva_mcp::McpClient::connect(&cfg) {
+                if let Ok(defs) = client.list_tools() {
+                    let ro_names = eva_plugins::read_only_tool_names(&defs);
+                    if !ro_names.is_empty() {
+                        let refs: Vec<&str> = ro_names.iter().map(String::as_str).collect();
+                        let _ = store.set_allowed_tools(&created.id, &refs);
+                    }
+                }
+                let _ = client.shutdown();
+            }
+        }
+    }
+
+    let report = eva_local::plugins_with_vault(data_dir, eva_plugins::ChainedVault::for_dir(data_dir))?;
+    find_local_account_in_report(&report, &created.id)
+        .ok_or_else(|| eva_local::LocalError::NotFound("Created account not found after save.".into()))
+}
+
+/// Update an existing plugin account in `data_dir` (accepting id, name, or unique service slug).
+pub fn update_plugin_account_in_dir(
+    data_dir: &Path,
+    account_query: &str,
+    input: UpdatePluginAccountInput,
+) -> Result<eva_local::LocalPluginAccount, eva_local::LocalError> {
+    let store = eva_plugins::PluginStore::open_default(data_dir).map_err(map_plugin_err)?;
+    let existing = store
+        .find_account_any(account_query)
+        .map_err(map_plugin_err)?;
+
+    let new_label = input
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&existing.label);
+    let fields = input.fields.unwrap_or_default();
+    let secrets = input.secrets.unwrap_or_default();
+    if new_label != existing.label || !fields.is_empty() || !secrets.is_empty() {
+        store
+            .save_account(
+                &existing.service,
+                new_label,
+                &fields,
+                &secrets,
+                Some(&existing.id),
+                &[],
+            )
+            .map_err(map_plugin_err)?;
+    }
+
+    if let Some(ro) = input.read_only {
+        store
+            .set_read_only(&existing.id, ro)
+            .map_err(map_plugin_err)?;
+    }
+
+    if let Some(harnesses) = input.enabled_harnesses {
+        apply_harnesses(&store, &existing.id, &harnesses)?;
+    }
+
+    if let Some(projects) = input.enabled_projects {
+        let mut desired_projects = BTreeSet::new();
+        for p in &projects {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() {
+                desired_projects.insert(trimmed.to_string());
+                let path = crate::config::expand_tilde(trimmed);
+                store
+                    .set_enabled(&existing.id, None, Some(&path), true, false)
+                    .map_err(map_plugin_err)?;
+            }
+        }
+        for prev in &existing.projects {
+            if !desired_projects.contains(&prev.path) {
+                let path = Path::new(&prev.path);
+                if path.is_dir() {
+                    let _ = store.set_enabled(&existing.id, None, Some(path), false, false);
+                }
+            }
+        }
+    }
+
+    if let Some(tools) = input.allowed_tools {
+        let refs: Vec<&str> = tools.iter().map(String::as_str).collect();
+        store
+            .set_allowed_tools(&existing.id, &refs)
+            .map_err(map_plugin_err)?;
+    }
+
+    let report = eva_local::plugins_with_vault(data_dir, eva_plugins::ChainedVault::for_dir(data_dir))?;
+    find_local_account_in_report(&report, &existing.id)
+        .ok_or_else(|| eva_local::LocalError::NotFound("Updated account not found after save.".into()))
+}
+
+/// Delete a plugin account and its vault secrets from `data_dir`.
+pub fn delete_plugin_account_in_dir(
+    data_dir: &Path,
+    account_query: &str,
+) -> Result<(), eva_local::LocalError> {
+    let store = eva_plugins::PluginStore::open_default(data_dir).map_err(map_plugin_err)?;
+    let existing = store
+        .find_account_any(account_query)
+        .map_err(map_plugin_err)?;
+    store.delete_account(&existing.id).map_err(map_plugin_err)?;
+    Ok(())
+}
+
+/// Verify plugin account readiness and (when a tool server is ready) probe its MCP tools.
+pub fn test_plugin_account_in_dir(
+    data_dir: &Path,
+    account_query: &str,
+) -> Result<PluginAccountTestReport, eva_local::LocalError> {
+    let store = eva_plugins::PluginStore::open_default(data_dir).map_err(map_plugin_err)?;
+    let readiness = store
+        .test_account_ready_system(account_query)
+        .map_err(map_plugin_err)?;
+
+    if !readiness.ready {
+        let _ = store.record_tested(&readiness.account_id, false, 0);
+        return Ok(PluginAccountTestReport {
+            ok: false,
+            ready: false,
+            detail: readiness.summary,
+            tools_count: None,
+        });
+    }
+
+    if readiness.transport == eva_plugins::Transport::None {
+        let _ = store.record_tested(&readiness.account_id, true, 0);
+        return Ok(PluginAccountTestReport {
+            ok: true,
+            ready: true,
+            detail: readiness.summary,
+            tools_count: None,
+        });
+    }
+
+    let probe = probe_plugin_tools_with_store(&store, &readiness.account_id, &eva_plugins::PathLookup)?;
+    if probe.reachable {
+        let count = probe.tools.len();
+        let _ = store.record_tested(&readiness.account_id, true, count as u64);
+        Ok(PluginAccountTestReport {
+            ok: true,
+            ready: true,
+            detail: format!(
+                "{} connected cleanly ({count} tool{} available).",
+                readiness.service_label,
+                if count == 1 { "" } else { "s" }
+            ),
+            tools_count: Some(count),
+        })
+    } else {
+        let _ = store.record_tested(&readiness.account_id, false, 0);
+        Ok(PluginAccountTestReport {
+            ok: false,
+            ready: true,
+            detail: probe
+                .error
+                .unwrap_or_else(|| format!("{} did not answer the connection test.", readiness.service_label)),
+            tools_count: Some(0),
+        })
+    }
 }
 
 /// Injectable backend for `/api/local/*` handlers so tests can supply deterministic fakes
@@ -258,6 +537,36 @@ pub trait LocalProvider: Send + Sync + 'static {
         account_id: &str,
         allowed: Vec<String>,
     ) -> Result<PluginToolsReport, eva_local::LocalError>;
+    fn create_plugin_account(
+        &self,
+        _input: CreatePluginAccountInput,
+    ) -> Result<eva_local::LocalPluginAccount, eva_local::LocalError> {
+        Err(eva_local::LocalError::BadRequest(
+            "Creating plugin accounts is not supported by this provider.".into(),
+        ))
+    }
+    fn update_plugin_account(
+        &self,
+        _account_id: &str,
+        _input: UpdatePluginAccountInput,
+    ) -> Result<eva_local::LocalPluginAccount, eva_local::LocalError> {
+        Err(eva_local::LocalError::BadRequest(
+            "Updating plugin accounts is not supported by this provider.".into(),
+        ))
+    }
+    fn delete_plugin_account(&self, _account_id: &str) -> Result<(), eva_local::LocalError> {
+        Err(eva_local::LocalError::BadRequest(
+            "Deleting plugin accounts is not supported by this provider.".into(),
+        ))
+    }
+    fn test_plugin_account(
+        &self,
+        _account_id: &str,
+    ) -> Result<PluginAccountTestReport, eva_local::LocalError> {
+        Err(eva_local::LocalError::BadRequest(
+            "Testing plugin accounts is not supported by this provider.".into(),
+        ))
+    }
     fn kits(&self, fresh: bool) -> eva_local::KitsReport;
     fn suggest_kits(
         &self,
@@ -385,7 +694,9 @@ pub fn pack_setup_context_from_lanes(
 #[derive(Debug)]
 pub struct RealLocalProvider {
     cfg: Arc<EvaConfig>,
+    data_dir: PathBuf,
     models_dir: Option<PathBuf>,
+    cache: eva_local::LocalCache,
     packs: Arc<eva_local::PackJobManager>,
     #[cfg(test)]
     hardware_override: Option<eva_hardware::HardwareInfo>,
@@ -394,17 +705,23 @@ pub struct RealLocalProvider {
 }
 
 impl RealLocalProvider {
+    #[allow(dead_code)]
     pub fn new(cfg: Arc<EvaConfig>) -> Self {
-        let data_dir = eva_local::default_data_dir();
+        Self::with_data_dir(cfg, crate::config::default_data_dir())
+    }
+
+    pub fn with_data_dir(cfg: Arc<EvaConfig>, data_dir: PathBuf) -> Self {
         let models_dir = eva_local::default_models_dir();
         let packs = Arc::new(eva_local::PackJobManager::new(
             Arc::new(eva_local::RealPackHost::new()),
-            data_dir,
+            data_dir.clone(),
             models_dir,
         ));
         Self {
             cfg,
+            data_dir,
             models_dir: None,
+            cache: eva_local::LocalCache::new(),
             packs,
             #[cfg(test)]
             hardware_override: None,
@@ -423,12 +740,14 @@ impl RealLocalProvider {
     ) -> Self {
         let packs = Arc::new(eva_local::PackJobManager::new(
             host,
-            data_dir,
+            data_dir.clone(),
             models_dir.clone(),
         ));
         Self {
             cfg,
+            data_dir,
             models_dir: Some(models_dir),
+            cache: eva_local::LocalCache::new(),
             packs,
             hardware_override: Some(hardware),
             lanes_override: Some(eva_local::LanesReport {
@@ -499,26 +818,26 @@ impl LocalProvider for RealLocalProvider {
     }
 
     fn machines(&self, fresh: bool) -> eva_local::MachinesReport {
-        eva_local::machines(fresh)
+        let mgr = eva_machines::Machines::new(self.data_dir.clone(), eva_machines::SystemHost::new());
+        self.cache.machines_with(&mgr, fresh)
     }
 
     fn check_machine(
         &self,
         name: &str,
     ) -> Result<eva_local::MachineCheckReport, eva_local::LocalError> {
-        eva_local::check_machine(name)
+        let mgr = eva_machines::Machines::new(self.data_dir.clone(), eva_machines::SystemHost::new());
+        let res = self.cache.check_machine_with(&mgr, name);
+        eva_local::invalidate_machines_cache();
+        res
     }
 
     fn plugins(&self, fresh: bool) -> Result<eva_local::PluginsReport, eva_local::LocalError> {
-        eva_local::plugins(fresh)
+        self.cache.plugins_with(&self.data_dir, fresh)
     }
 
     fn plugin_tools(&self, account_id: &str) -> Result<PluginToolsReport, eva_local::LocalError> {
-        let data_dir = eva_local::default_data_dir();
-        let store = eva_plugins::PluginStore::with_default_catalog(
-            data_dir,
-            eva_plugins::SystemVault::new(),
-        )?;
+        let store = eva_plugins::PluginStore::open_default(&self.data_dir).map_err(map_plugin_err)?;
         probe_plugin_tools_with_store(&store, account_id, &eva_plugins::PathLookup)
     }
 
@@ -527,12 +846,49 @@ impl LocalProvider for RealLocalProvider {
         account_id: &str,
         allowed: Vec<String>,
     ) -> Result<PluginToolsReport, eva_local::LocalError> {
-        let data_dir = eva_local::default_data_dir();
-        let store = eva_plugins::PluginStore::with_default_catalog(
-            data_dir,
-            eva_plugins::SystemVault::new(),
-        )?;
-        set_plugin_allowed_tools_with_store(&store, account_id, &allowed, &eva_plugins::PathLookup)
+        let store = eva_plugins::PluginStore::open_default(&self.data_dir).map_err(map_plugin_err)?;
+        let res = set_plugin_allowed_tools_with_store(&store, account_id, &allowed, &eva_plugins::PathLookup);
+        self.cache.invalidate_plugins();
+        eva_local::invalidate_plugins_cache();
+        res
+    }
+
+    fn create_plugin_account(
+        &self,
+        input: CreatePluginAccountInput,
+    ) -> Result<eva_local::LocalPluginAccount, eva_local::LocalError> {
+        let res = create_plugin_account_in_dir(&self.data_dir, input);
+        self.cache.invalidate_plugins();
+        eva_local::invalidate_plugins_cache();
+        res
+    }
+
+    fn update_plugin_account(
+        &self,
+        account_id: &str,
+        input: UpdatePluginAccountInput,
+    ) -> Result<eva_local::LocalPluginAccount, eva_local::LocalError> {
+        let res = update_plugin_account_in_dir(&self.data_dir, account_id, input);
+        self.cache.invalidate_plugins();
+        eva_local::invalidate_plugins_cache();
+        res
+    }
+
+    fn delete_plugin_account(&self, account_id: &str) -> Result<(), eva_local::LocalError> {
+        let res = delete_plugin_account_in_dir(&self.data_dir, account_id);
+        self.cache.invalidate_plugins();
+        eva_local::invalidate_plugins_cache();
+        res
+    }
+
+    fn test_plugin_account(
+        &self,
+        account_id: &str,
+    ) -> Result<PluginAccountTestReport, eva_local::LocalError> {
+        let res = test_plugin_account_in_dir(&self.data_dir, account_id);
+        self.cache.invalidate_plugins();
+        eva_local::invalidate_plugins_cache();
+        res
     }
 
     fn kits(&self, fresh: bool) -> eva_local::KitsReport {
@@ -949,6 +1305,87 @@ async fn api_plugin_tools_set(
     }
 }
 
+async fn api_plugin_account_create(
+    State(s): State<LocalState>,
+    headers: HeaderMap,
+    Json(body): Json<CreatePluginAccountInput>,
+) -> Response {
+    if let Err(e) = owner(&s.cfg, &headers) {
+        return e;
+    }
+    let provider = Arc::clone(&s.provider);
+    match tokio::task::spawn_blocking(move || provider.create_plugin_account(body)).await {
+        Ok(Ok(account)) => (StatusCode::OK, Json(json!({ "ok": true, "account": account }))).into_response(),
+        Ok(Err(e)) => local_err(e),
+        Err(_) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Creating the plugin account failed.",
+        ),
+    }
+}
+
+async fn api_plugin_account_update(
+    State(s): State<LocalState>,
+    headers: HeaderMap,
+    AxumPath(account): AxumPath<String>,
+    Json(body): Json<UpdatePluginAccountInput>,
+) -> Response {
+    if let Err(e) = owner(&s.cfg, &headers) {
+        return e;
+    }
+    let provider = Arc::clone(&s.provider);
+    match tokio::task::spawn_blocking(move || provider.update_plugin_account(&account, body)).await {
+        Ok(Ok(account)) => (StatusCode::OK, Json(json!({ "ok": true, "account": account }))).into_response(),
+        Ok(Err(e)) => local_err(e),
+        Err(_) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Updating the plugin account failed.",
+        ),
+    }
+}
+
+async fn api_plugin_account_delete(
+    State(s): State<LocalState>,
+    headers: HeaderMap,
+    AxumPath(account): AxumPath<String>,
+) -> Response {
+    if let Err(e) = owner(&s.cfg, &headers) {
+        return e;
+    }
+    let provider = Arc::clone(&s.provider);
+    match tokio::task::spawn_blocking(move || provider.delete_plugin_account(&account)).await {
+        Ok(Ok(())) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
+        Ok(Err(e)) => local_err(e),
+        Err(_) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Removing the plugin account failed.",
+        ),
+    }
+}
+
+async fn api_plugin_account_test(
+    State(s): State<LocalState>,
+    headers: HeaderMap,
+    AxumPath(account): AxumPath<String>,
+) -> Response {
+    if let Err(e) = owner(&s.cfg, &headers) {
+        return e;
+    }
+    let provider = Arc::clone(&s.provider);
+    match tokio::task::spawn_blocking(move || provider.test_plugin_account(&account)).await {
+        Ok(Ok(report)) => Json(report).into_response(),
+        Ok(Err(e)) => local_err(e),
+        Err(_) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Testing the plugin account failed.",
+        ),
+    }
+}
+
 async fn api_kits(
     State(s): State<LocalState>,
     headers: HeaderMap,
@@ -1200,9 +1637,18 @@ async fn api_pack_remove(
     }
 }
 
-/// Mount all `/api/local/*` routes using the real host provider.
+/// Mount all `/api/local/*` routes using the real host provider with the default data directory.
+#[allow(dead_code)]
 pub fn routes<S: Clone + Send + Sync + 'static>(cfg: Arc<EvaConfig>) -> Router<S> {
-    let provider = Arc::new(RealLocalProvider::new(Arc::clone(&cfg)));
+    routes_with_data_dir(cfg, crate::config::default_data_dir())
+}
+
+/// Mount all `/api/local/*` routes bound strictly to the daemon's `data_dir` (eliminating data-dir split-brain).
+pub fn routes_with_data_dir<S: Clone + Send + Sync + 'static>(
+    cfg: Arc<EvaConfig>,
+    data_dir: PathBuf,
+) -> Router<S> {
+    let provider = Arc::new(RealLocalProvider::with_data_dir(Arc::clone(&cfg), data_dir));
     routes_with_provider(cfg, provider)
 }
 
@@ -1221,6 +1667,15 @@ pub fn routes_with_provider<S: Clone + Send + Sync + 'static>(
         .route("/api/local/machines", get(api_machines))
         .route("/api/local/machines/{name}/check", post(api_machine_check))
         .route("/api/local/plugins", get(api_plugins))
+        .route("/api/local/plugins/accounts", post(api_plugin_account_create))
+        .route(
+            "/api/local/plugins/accounts/{account}",
+            put(api_plugin_account_update).delete(api_plugin_account_delete),
+        )
+        .route(
+            "/api/local/plugins/accounts/{account}/test",
+            post(api_plugin_account_test),
+        )
         .route(
             "/api/local/plugins/{account}/tools",
             get(api_plugin_tools).post(api_plugin_tools_set),
@@ -1830,6 +2285,10 @@ mod tests {
             local_socket: false,
             auth_limiter: Arc::new(crate::auth_limit::AuthRateLimiter::default()),
             phone: Default::default(),
+            questions: Arc::new(crate::questions_api::QuestionBroker::new()),
+            terminal: Arc::new(eva_terminal::TerminalManager::new(
+                eva_terminal::TerminalConfig::default(),
+            )),
         };
         routes_with_provider(cfg, provider).route_layer(axum::middleware::from_fn_with_state(
             app_state,
@@ -2234,6 +2693,13 @@ mod tests {
         );
         std::fs::write(claude_dir.join("sess-no-leak.jsonl"), transcript).unwrap();
 
+        let secret_marker = "test-token-value-must-not-leak-0001";
+        let _ = eva_plugins::Vault::put(
+            &eva_plugins::FileVault::new(data_dir.join("vault.json")),
+            "eva.plugins",
+            "0123456789abcdef:token",
+            secret_marker,
+        );
         let cfg = Arc::new(EvaConfig::default());
         let provider = Arc::new(TempBackedProvider { data_dir, home_dir });
         let app: Router = routes_with_provider(cfg, provider);
@@ -2252,7 +2718,8 @@ mod tests {
         .await
         .unwrap();
 
-        assert!(!plugins_raw.contains("0123456789abcdef"));
+        assert!(!plugins_raw.contains(secret_marker));
+        assert!(!plugins_raw.contains(private_body));
         let plugins_report: eva_local::PluginsReport = serde_json::from_str(&plugins_raw).unwrap();
         let item = plugins_report
             .plugins
@@ -2260,6 +2727,9 @@ mod tests {
             .find(|p| p.id == "github")
             .unwrap();
         assert!(item.added);
+        assert_eq!(item.account_id.as_deref(), Some("0123456789abcdef"));
+        assert_eq!(item.accounts.len(), 1);
+        assert_eq!(item.accounts[0].id, "0123456789abcdef");
         assert!(!item.needs_key);
         assert_eq!(item.key_state, eva_local::PluginKeyState::Unknown);
         let gitlab = plugins_report
@@ -3681,6 +4151,153 @@ api_key_vault = "lane:present"
         assert_eq!(parsed.current_version, env!("CARGO_PKG_VERSION"));
         assert!(parsed.config_path.ends_with("eva.toml"));
         assert!(parsed.backup_hint.contains("*.previous"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn plugin_account_crud_lifecycle_and_cache_invalidation() {
+        let dir = std::env::temp_dir().join(format!(
+            "eva-plugin-crud-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = Arc::new(EvaConfig::default());
+        let app: Router = routes_with_data_dir(Arc::clone(&cfg), dir.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let dir_check = dir.clone();
+        let secret_val = "test-crud-token-never-in-json-0002";
+        tokio::task::spawn_blocking(move || {
+            // Prime cache BEFORE creating an account.
+            let before: Value = ureq::get(&format!("{base}/api/local/plugins"))
+                .call()
+                .unwrap()
+                .into_json()
+                .unwrap();
+            let gh_before = before["plugins"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["id"] == "github")
+                .unwrap();
+            assert_eq!(gh_before["added"], false);
+
+            // Create account via POST /api/local/plugins/accounts.
+            let created: Value = ureq::post(&format!("{base}/api/local/plugins/accounts"))
+                .send_json(json!({
+                    "service": "github",
+                    "label": "Demo Work",
+                    "secrets": { "token": secret_val },
+                    "read_only": true,
+                    "enabled_harnesses": ["eva", "freehand"]
+                }))
+                .unwrap()
+                .into_json()
+                .unwrap();
+            assert_eq!(created["ok"], true);
+            let account_id = created["account"]["id"].as_str().unwrap().to_string();
+            assert_eq!(account_id.len(), 16);
+            assert_eq!(created["account"]["label"], "Demo Work");
+            assert!(
+                created["account"]["enabled_harnesses"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v == "freehand")
+            );
+
+            // Secret must NEVER appear in integrations.json or API response.
+            let raw_integrations =
+                std::fs::read_to_string(dir_check.join("integrations.json")).unwrap();
+            assert!(!raw_integrations.contains(secret_val));
+
+            // Subsequent GET /api/local/plugins (WITHOUT ?fresh=1) sees the account immediately!
+            let after_create_raw = ureq::get(&format!("{base}/api/local/plugins"))
+                .call()
+                .unwrap()
+                .into_string()
+                .unwrap();
+            assert!(!after_create_raw.contains(secret_val));
+            let after_create: Value = serde_json::from_str(&after_create_raw).unwrap();
+            let gh_after = after_create["plugins"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["id"] == "github")
+                .unwrap();
+            assert_eq!(gh_after["added"], true);
+            assert_eq!(gh_after["account_id"], account_id);
+
+            // Lookup via service slug ("github") on /tools does NOT 404 (find_account_any fix).
+            let tools_by_slug = ureq::get(&format!("{base}/api/local/plugins/github/tools"))
+                .call()
+                .unwrap();
+            assert_eq!(tools_by_slug.status(), 200);
+            let tools_json: Value = tools_by_slug.into_json().unwrap();
+            assert_eq!(tools_json["account_id"], account_id);
+
+            // Update account via PUT /api/local/plugins/accounts/{id}.
+            let updated: Value =
+                ureq::put(&format!("{base}/api/local/plugins/accounts/{account_id}"))
+                    .send_json(json!({
+                        "label": "Demo Updated",
+                        "read_only": false,
+                        "enabled_harnesses": ["eva", "freehand", "claude"]
+                    }))
+                    .unwrap()
+                    .into_json()
+                    .unwrap();
+            assert_eq!(updated["ok"], true);
+            assert_eq!(updated["account"]["label"], "Demo Updated");
+            assert_eq!(updated["account"]["read_only"], false);
+            let harnesses: Vec<&str> = updated["account"]["enabled_harnesses"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            assert!(harnesses.contains(&"freehand"));
+            assert!(harnesses.contains(&"claude"));
+
+            // Test account endpoint returns structured status report.
+            let tested: Value = ureq::post(&format!(
+                "{base}/api/local/plugins/accounts/{account_id}/test"
+            ))
+            .send_json(json!({}))
+            .unwrap()
+            .into_json()
+            .unwrap();
+            assert!(tested.get("ok").and_then(Value::as_bool).is_some());
+            assert!(tested.get("ready").and_then(Value::as_bool).is_some());
+            assert!(tested.get("detail").and_then(Value::as_str).is_some());
+
+            // Delete account + verify cache busted immediately.
+            let deleted: Value =
+                ureq::delete(&format!("{base}/api/local/plugins/accounts/{account_id}"))
+                    .call()
+                    .unwrap()
+                    .into_json()
+                    .unwrap();
+            assert_eq!(deleted["ok"], true);
+
+            let after_delete: Value = ureq::get(&format!("{base}/api/local/plugins"))
+                .call()
+                .unwrap()
+                .into_json()
+                .unwrap();
+            let gh_gone = after_delete["plugins"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["id"] == "github")
+                .unwrap();
+            assert_eq!(gh_gone["added"], false);
+        })
+        .await
+        .unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -200,3 +200,428 @@ export function errorWithCommand(text, command, { kind = "danger", title } = {})
   }
   return box;
 }
+
+// --- Multi-question batch card (shared by Chat and waiting Runs) ---
+
+export function initQuestionDraft(batch) {
+  const draft = {};
+  const questions = Array.isArray(batch && batch.questions) ? batch.questions : [];
+  for (const q of questions) {
+    if (!q || !q.id) continue;
+    const options = Array.isArray(q.options) ? q.options : [];
+    const recommended = options
+      .filter((o) => o && o.recommended === true && (o.id || o.label))
+      .map((o) => String(o.id || o.label));
+    const selected = q.multi_select ? recommended : recommended.slice(0, 1);
+    draft[q.id] = {
+      selected,
+      customText: "",
+      useOther: false,
+    };
+  }
+  return draft;
+}
+
+export function formatQuestionBatchAnswers(batch, response) {
+  if (!batch || !response) return "";
+  if (response.cancelled) return "Skipped questions.";
+  const questions = Array.isArray(batch.questions) ? batch.questions : [];
+  const answers = Array.isArray(response.answers) ? response.answers : [];
+  const byId = new Map(answers.map((a) => [String(a.question_id || ""), a]));
+  const lines = [];
+  for (const q of questions) {
+    if (!q || !q.id) continue;
+    const ans = byId.get(String(q.id));
+    if (!ans) continue;
+    const options = Array.isArray(q.options) ? q.options : [];
+    const optLabel = (id) => {
+      const found = options.find((o) => o && (String(o.id) === String(id) || String(o.label) === String(id)));
+      return found && found.label ? found.label : String(id);
+    };
+    const parts = [];
+    if (Array.isArray(ans.selected) && ans.selected.length) {
+      parts.push(ans.selected.map(optLabel).join(", "));
+    }
+    if (typeof ans.custom_text === "string" && ans.custom_text.trim()) {
+      parts.push(ans.custom_text.trim());
+    }
+    if (parts.length) {
+      const heading = q.header ? q.header + ": " + (q.prompt || "") : q.prompt || q.id;
+      lines.push("- " + heading + " -> " + parts.join(" · "));
+    }
+  }
+  return lines.join("\n");
+}
+
+function questionAnswerDisplay(q, response) {
+  if (!response || response.cancelled) return "Skipped";
+  const answers = Array.isArray(response.answers) ? response.answers : [];
+  const ans = answers.find((a) => a && String(a.question_id) === String(q.id));
+  if (!ans) return "No answer";
+  const options = Array.isArray(q.options) ? q.options : [];
+  const labelFor = (val) => {
+    const found = options.find((o) => o && (String(o.id) === String(val) || String(o.label) === String(val)));
+    return found && found.label ? found.label : String(val);
+  };
+  const parts = [];
+  if (Array.isArray(ans.selected) && ans.selected.length) {
+    parts.push(ans.selected.map(labelFor).join(", "));
+  }
+  if (typeof ans.custom_text === "string" && ans.custom_text.trim()) {
+    parts.push(ans.custom_text.trim());
+  }
+  return parts.length ? parts.join(" · ") : "No answer";
+}
+
+export function buildQuestionBatchCard(
+  batch,
+  {
+    draft = null,
+    submitting = false,
+    error = "",
+    inline = false,
+    submitLabel = "Submit answers",
+    cancelLabel = "Skip / Cancel",
+    hideCancel = false,
+    onChangeDraft = null,
+    onSubmit = null,
+  } = {},
+) {
+  if (!batch || typeof batch !== "object") return null;
+  const batchId = String(batch.id || "questions");
+  const questions = Array.isArray(batch.questions) ? batch.questions.filter((q) => q && q.id) : [];
+  const response = batch.response || batch._response || null;
+  const rawStatus = String(
+    batch.status || (response ? (response.cancelled ? "cancelled" : "answered") : "pending"),
+  ).toLowerCase();
+  const isPending = rawStatus === "pending";
+  const isCancelled = rawStatus === "cancelled" || rawStatus === "skipped";
+
+  const statusChip = isPending
+    ? chip("Waiting for your answers", "warn")
+    : isCancelled
+      ? chip("Skipped", "")
+      : chip("Answered", "ok");
+
+  const card = el(
+    "section",
+    {
+      class:
+        "question-batch-card" +
+        (inline ? " is-inline" : "") +
+        (isPending ? "" : " is-answered"),
+      attrs: {
+        "aria-label": batch.title || "Questions for you",
+        "data-question-batch-id": batchId,
+        "data-question-batch-status": rawStatus,
+      },
+    },
+    el(
+      "div",
+      { class: "question-batch-head" },
+      el("span", {
+        class: "question-batch-title",
+        text: batch.title || (questions.length === 1 ? "Quick question" : "A few quick questions"),
+      }),
+      statusChip,
+    ),
+  );
+
+  if (batch.intro && String(batch.intro).trim()) {
+    card.append(el("p", { class: "question-batch-intro", text: String(batch.intro).trim() }));
+  }
+
+  // Answered / cancelled compact summary view
+  if (!isPending) {
+    const summaryList = el("dl", { class: "question-summary-list" });
+    for (const q of questions) {
+      const dt = el(
+        "dt",
+        { class: "question-summary-q" },
+        q.header ? el("span", { class: "question-header-badge", text: q.header }) : null,
+        el("span", { text: q.prompt || q.id }),
+      );
+      const dd = el("dd", {
+        class: "question-summary-a",
+        text: questionAnswerDisplay(q, response),
+      });
+      summaryList.append(dt, dd);
+    }
+    card.append(summaryList);
+    return card;
+  }
+
+  // Interactive pending multi-question form
+  const stateDraft = draft && typeof draft === "object" ? draft : initQuestionDraft(batch);
+  const ensureEntry = (q) => {
+    if (!stateDraft[q.id]) {
+      const init = initQuestionDraft({ questions: [q] });
+      stateDraft[q.id] = init[q.id] || { selected: [], customText: "", useOther: false };
+    }
+    return stateDraft[q.id];
+  };
+  const notifyDraft = () => {
+    if (onChangeDraft) onChangeDraft(batchId, stateDraft);
+  };
+
+  const validationBox = el("div", {
+    class: "question-validation-error",
+    id: "qb-val-" + batchId,
+    hidden: true,
+    attrs: { role: "alert" },
+  });
+
+  const form = el("form", {
+    class: "question-batch-form",
+    attrs: { novalidate: "" },
+    on: {
+      submit: (ev) => {
+        ev.preventDefault();
+        if (submitting || !onSubmit) return;
+        const answers = [];
+        let firstMissingEl = null;
+        for (const q of questions) {
+          const entry = ensureEntry(q);
+          const selected = Array.isArray(entry.selected) ? entry.selected.filter(Boolean) : [];
+          const customText = typeof entry.customText === "string" ? entry.customText.trim() : "";
+          const hasOptions = Array.isArray(q.options) && q.options.length > 0;
+          const valid = selected.length > 0 || customText.length > 0;
+          if (!valid) {
+            if (!firstMissingEl) {
+              firstMissingEl = form.querySelector('[data-question-id="' + q.id + '"]');
+            }
+          }
+          answers.push({
+            question_id: String(q.id),
+            selected: hasOptions ? selected : [],
+            custom_text: customText ? customText : null,
+          });
+        }
+        if (firstMissingEl) {
+          validationBox.textContent =
+            "Please answer every question before submitting, or choose Skip / Cancel.";
+          validationBox.hidden = false;
+          const focusable = firstMissingEl.querySelector("input, textarea");
+          if (focusable) focusable.focus({ preventScroll: false });
+          return;
+        }
+        validationBox.hidden = true;
+        onSubmit(batchId, { cancelled: false, answers });
+      },
+    },
+  });
+
+  questions.forEach((q, qIndex) => {
+    const entry = ensureEntry(q);
+    const options = Array.isArray(q.options) ? q.options.filter((o) => o && (o.id || o.label)) : [];
+    const isMulti = Boolean(q.multi_select);
+    const allowOther = q.allow_other !== false;
+    const fieldName = "qb-" + batchId + "-" + q.id;
+
+    const fieldset = el(
+      "fieldset",
+      {
+        class: "question-item",
+        attrs: { "data-question-id": String(q.id) },
+      },
+      el(
+        "legend",
+        { class: "question-item-head" },
+        questions.length > 1
+          ? el("span", { class: "question-index", text: String(qIndex + 1) + "." })
+          : null,
+        q.header ? el("span", { class: "question-header-badge", text: q.header }) : null,
+        el("span", { class: "question-prompt", text: q.prompt || "" }),
+        isMulti ? el("span", { class: "question-multi-hint", text: "Select one or more" }) : null,
+      ),
+    );
+
+    if (options.length > 0) {
+      const optList = el("div", { class: "question-options" });
+      const optionRows = [];
+      let otherRadioEl = null;
+      let otherTextEl = null;
+
+      const syncOptionClasses = () => {
+        for (const row of optionRows) {
+          row.labelEl.classList.toggle("is-selected", row.inputEl.checked);
+        }
+        if (otherRadioEl && otherRadioEl.parentElement) {
+          otherRadioEl.parentElement.classList.toggle("is-selected", otherRadioEl.checked);
+        }
+      };
+
+      for (const opt of options) {
+        const optVal = String(opt.id || opt.label);
+        const isChecked = entry.selected.includes(optVal);
+        const inputEl = el("input", {
+          type: isMulti ? "checkbox" : "radio",
+          name: fieldName,
+          value: optVal,
+          checked: isChecked,
+          disabled: Boolean(submitting),
+          class: "question-option-input",
+          on: {
+            change: () => {
+              validationBox.hidden = true;
+              if (isMulti) {
+                const next = new Set(entry.selected);
+                if (inputEl.checked) next.add(optVal);
+                else next.delete(optVal);
+                entry.selected = Array.from(next);
+              } else {
+                entry.selected = inputEl.checked ? [optVal] : [];
+                entry.useOther = false;
+                if (otherRadioEl) otherRadioEl.checked = false;
+              }
+              syncOptionClasses();
+              notifyDraft();
+            },
+          },
+        });
+        const labelEl = el(
+          "label",
+          { class: "question-option" + (isChecked ? " is-selected" : "") },
+          inputEl,
+          el(
+            "span",
+            { class: "question-option-body" },
+            el(
+              "span",
+              { class: "question-option-top" },
+              el("span", { class: "question-option-label", text: opt.label || optVal }),
+              opt.recommended === true ? chip("Recommended", "accent") : null,
+            ),
+            opt.description
+              ? el("span", { class: "question-option-desc", text: opt.description })
+              : null,
+          ),
+        );
+        optionRows.push({ labelEl, inputEl });
+        optList.append(labelEl);
+      }
+
+      if (allowOther) {
+        otherRadioEl = el("input", {
+          type: isMulti ? "checkbox" : "radio",
+          name: fieldName,
+          value: "__other__",
+          checked: Boolean(entry.useOther),
+          disabled: Boolean(submitting),
+          class: "question-option-input",
+          on: {
+            change: () => {
+              validationBox.hidden = true;
+              entry.useOther = otherRadioEl.checked;
+              if (!isMulti && otherRadioEl.checked) {
+                entry.selected = [];
+                for (const row of optionRows) row.inputEl.checked = false;
+              }
+              syncOptionClasses();
+              if (otherRadioEl.checked && otherTextEl) {
+                otherTextEl.focus({ preventScroll: true });
+              }
+              notifyDraft();
+            },
+          },
+        });
+        otherTextEl = el("input", {
+          type: "text",
+          class: "question-other-input",
+          value: entry.customText || "",
+          disabled: Boolean(submitting),
+          placeholder: q.placeholder || "Other (write your own answer…)",
+          attrs: { "aria-label": "Custom answer for " + (q.header || q.prompt || q.id) },
+          on: {
+            input: (ev) => {
+              validationBox.hidden = true;
+              entry.customText = ev.target.value;
+              if (ev.target.value.trim()) {
+                entry.useOther = true;
+                if (otherRadioEl) otherRadioEl.checked = true;
+                if (!isMulti) {
+                  entry.selected = [];
+                  for (const row of optionRows) row.inputEl.checked = false;
+                }
+                syncOptionClasses();
+              }
+              notifyDraft();
+            },
+          },
+        });
+        const otherRow = el(
+          "div",
+          { class: "question-option question-other-row" + (entry.useOther ? " is-selected" : "") },
+          otherRadioEl,
+          el(
+            "div",
+            { class: "question-other-wrap" },
+            el("span", { class: "question-option-label", text: "Other" }),
+            otherTextEl,
+          ),
+        );
+        optList.append(otherRow);
+      }
+
+      fieldset.append(optList);
+    } else {
+      fieldset.append(
+        el("input", {
+          type: "text",
+          class: "question-text-input",
+          value: entry.customText || "",
+          disabled: Boolean(submitting),
+          placeholder: q.placeholder || "Type your answer…",
+          attrs: { "aria-label": q.prompt || q.header || "Answer" },
+          on: {
+            input: (ev) => {
+              validationBox.hidden = true;
+              entry.customText = ev.target.value;
+              notifyDraft();
+            },
+          },
+        }),
+      );
+    }
+
+    form.append(fieldset);
+  });
+
+  form.append(validationBox);
+  if (error) {
+    form.append(notice("danger", error));
+  }
+
+  form.append(
+    el(
+      "div",
+      { class: "question-batch-actions" },
+      el("button", {
+        class: "btn sm primary",
+        type: "submit",
+        disabled: Boolean(submitting),
+        text: submitting ? "Sending…" : submitLabel,
+        attrs: { "data-question-submit": batchId },
+      }),
+      !hideCancel
+        ? el("button", {
+            class: "btn sm",
+            type: "button",
+            disabled: Boolean(submitting),
+            text: cancelLabel,
+            attrs: { "data-question-cancel": batchId },
+            on: {
+              click: () => {
+                if (!submitting && onSubmit) {
+                  onSubmit(batchId, { cancelled: true, answers: [] });
+                }
+              },
+            },
+          })
+        : null,
+    ),
+  );
+
+  card.append(form);
+  return card;
+}

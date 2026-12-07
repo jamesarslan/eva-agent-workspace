@@ -1,0 +1,692 @@
+//! Security policies, configuration, shell resolution, working-directory sanitization, and safe
+//! quick-command presets for Eva's web terminal.
+
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::TerminalError;
+
+/// Default maximum number of concurrent interactive terminal sessions.
+pub const DEFAULT_MAX_SESSIONS: usize = 4;
+/// Default idle timeout before an inactive session is reaped (30 minutes).
+pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 1800;
+/// Default time-to-live for a single-use WebSocket attach ticket (15 seconds).
+pub const DEFAULT_TICKET_TTL_SECS: u64 = 15;
+
+fn default_enabled() -> bool {
+    true
+}
+
+fn default_max_sessions() -> usize {
+    DEFAULT_MAX_SESSIONS
+}
+
+fn default_idle_timeout_secs() -> u64 {
+    DEFAULT_IDLE_TIMEOUT_SECS
+}
+
+fn default_ticket_ttl_secs() -> u64 {
+    DEFAULT_TICKET_TTL_SECS
+}
+
+/// Configuration for [`crate::TerminalManager`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalConfig {
+    /// Whether interactive web terminal sessions are permitted.
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    /// Hard cap on simultaneously open terminal sessions.
+    #[serde(default = "default_max_sessions")]
+    pub max_sessions: usize,
+    /// Seconds of inactivity before an open session is automatically closed (`0` disables idle
+    /// reaping for attached sessions; expired unattached tickets are still reaped).
+    #[serde(default = "default_idle_timeout_secs")]
+    pub idle_timeout_secs: u64,
+    /// Seconds a single-use WebSocket attach ticket remains valid after session creation.
+    #[serde(default = "default_ticket_ttl_secs")]
+    pub ticket_ttl_secs: u64,
+    /// Default working directory used when a request does not specify one.
+    #[serde(default)]
+    pub default_cwd: Option<PathBuf>,
+    /// Default shell override (if unset, resolved from the operating system safely).
+    #[serde(default)]
+    pub shell: Option<String>,
+    /// Optional allowlist of directory roots that terminal working directories must stay inside.
+    /// When empty, any existing directory without `..` traversal segments is permitted.
+    #[serde(default)]
+    pub allowed_cwd_roots: Vec<PathBuf>,
+}
+
+impl Default for TerminalConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_enabled(),
+            max_sessions: default_max_sessions(),
+            idle_timeout_secs: default_idle_timeout_secs(),
+            ticket_ttl_secs: default_ticket_ttl_secs(),
+            default_cwd: None,
+            shell: None,
+            allowed_cwd_roots: Vec::new(),
+        }
+    }
+}
+
+/// Safe, fixed-argument presets exposed in the Web Terminal toolbar so users can run interactive
+/// sign-ins and diagnostics without crafting raw shell commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum QuickCommand {
+    /// Interactive login shell.
+    Shell,
+    /// Sign in to FreeHand with a ChatGPT account (`freehand login --no-browser`).
+    FreehandLoginChatgpt,
+    /// Configure FreeHand with an Anthropic API key (`freehand login anthropic`).
+    FreehandLoginAnthropic,
+    /// Configure FreeHand with an OpenAI API key (`freehand login openai`).
+    FreehandLoginOpenai,
+    /// Sign in to FreeHand with GitHub Copilot (`freehand login copilot`).
+    FreehandLoginCopilot,
+    /// Check FreeHand sign-in and provider status (`freehand status`).
+    FreehandStatus,
+    /// Run FreeHand environment diagnostics (`freehand doctor`).
+    FreehandDoctor,
+    /// List configured Eva plugins (`eva plugins list`).
+    EvaPluginsList,
+    /// Run Eva environment diagnostics (`eva doctor`).
+    EvaDoctor,
+}
+
+/// User-facing metadata describing a [`QuickCommand`] for the Web Terminal toolbar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickCommandInfo {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub description: &'static str,
+    pub command_preview: &'static str,
+}
+
+impl QuickCommand {
+    /// Every supported quick-command preset in toolbar display order.
+    pub const ALL: &'static [QuickCommand] = &[
+        QuickCommand::Shell,
+        QuickCommand::FreehandLoginChatgpt,
+        QuickCommand::FreehandLoginAnthropic,
+        QuickCommand::FreehandLoginOpenai,
+        QuickCommand::FreehandLoginCopilot,
+        QuickCommand::FreehandStatus,
+        QuickCommand::FreehandDoctor,
+        QuickCommand::EvaPluginsList,
+        QuickCommand::EvaDoctor,
+    ];
+
+    /// Parse a preset identifier (kebab-case or snake_case, case-insensitive).
+    pub fn parse(raw: &str) -> Result<Self, TerminalError> {
+        let key = raw.trim().to_ascii_lowercase().replace('_', "-");
+        match key.as_str() {
+            "shell" => Ok(QuickCommand::Shell),
+            "freehand-login-chatgpt" => Ok(QuickCommand::FreehandLoginChatgpt),
+            "freehand-login-anthropic" => Ok(QuickCommand::FreehandLoginAnthropic),
+            "freehand-login-openai" => Ok(QuickCommand::FreehandLoginOpenai),
+            "freehand-login-copilot" => Ok(QuickCommand::FreehandLoginCopilot),
+            "freehand-status" => Ok(QuickCommand::FreehandStatus),
+            "freehand-doctor" => Ok(QuickCommand::FreehandDoctor),
+            "eva-plugins-list" => Ok(QuickCommand::EvaPluginsList),
+            "eva-doctor" => Ok(QuickCommand::EvaDoctor),
+            _ => Err(TerminalError::UnknownQuickCommand(raw.trim().to_string())),
+        }
+    }
+
+    /// Stable kebab-case identifier used in API requests and audit logs.
+    pub fn id(self) -> &'static str {
+        match self {
+            QuickCommand::Shell => "shell",
+            QuickCommand::FreehandLoginChatgpt => "freehand-login-chatgpt",
+            QuickCommand::FreehandLoginAnthropic => "freehand-login-anthropic",
+            QuickCommand::FreehandLoginOpenai => "freehand-login-openai",
+            QuickCommand::FreehandLoginCopilot => "freehand-login-copilot",
+            QuickCommand::FreehandStatus => "freehand-status",
+            QuickCommand::FreehandDoctor => "freehand-doctor",
+            QuickCommand::EvaPluginsList => "eva-plugins-list",
+            QuickCommand::EvaDoctor => "eva-doctor",
+        }
+    }
+
+    /// Plain-word button label for the Web Terminal UI.
+    pub fn label(self) -> &'static str {
+        match self {
+            QuickCommand::Shell => "Shell",
+            QuickCommand::FreehandLoginChatgpt => "FreeHand Login (ChatGPT)",
+            QuickCommand::FreehandLoginAnthropic => "FreeHand Login (Anthropic)",
+            QuickCommand::FreehandLoginOpenai => "FreeHand Login (OpenAI)",
+            QuickCommand::FreehandLoginCopilot => "FreeHand Login (Copilot)",
+            QuickCommand::FreehandStatus => "FreeHand Status",
+            QuickCommand::FreehandDoctor => "FreeHand Doctor",
+            QuickCommand::EvaPluginsList => "Eva Plugins",
+            QuickCommand::EvaDoctor => "Eva Doctor",
+        }
+    }
+
+    /// Short plain-word explanation of what this preset runs.
+    pub fn description(self) -> &'static str {
+        match self {
+            QuickCommand::Shell => "Open an interactive shell session.",
+            QuickCommand::FreehandLoginChatgpt => {
+                "Sign in to FreeHand with ChatGPT without launching a server browser (forward port 1455 over SSH if connecting remotely)."
+            }
+            QuickCommand::FreehandLoginAnthropic => {
+                "Configure FreeHand with an Anthropic API key."
+            }
+            QuickCommand::FreehandLoginOpenai => "Configure FreeHand with an OpenAI API key.",
+            QuickCommand::FreehandLoginCopilot => "Sign in to FreeHand with GitHub Copilot.",
+            QuickCommand::FreehandStatus => "Show FreeHand sign-in and active provider status.",
+            QuickCommand::FreehandDoctor => "Check FreeHand prerequisites and health.",
+            QuickCommand::EvaPluginsList => "List connected Eva plugin accounts.",
+            QuickCommand::EvaDoctor => "Check Eva's local setup and connected tools.",
+        }
+    }
+
+    /// Safe human-readable preview of the command that will be executed.
+    pub fn command_preview(self) -> &'static str {
+        match self {
+            QuickCommand::Shell => "<shell>",
+            QuickCommand::FreehandLoginChatgpt => "freehand login --no-browser",
+            QuickCommand::FreehandLoginAnthropic => "freehand login anthropic",
+            QuickCommand::FreehandLoginOpenai => "freehand login openai",
+            QuickCommand::FreehandLoginCopilot => "freehand login copilot",
+            QuickCommand::FreehandStatus => "freehand status",
+            QuickCommand::FreehandDoctor => "freehand doctor",
+            QuickCommand::EvaPluginsList => "eva plugins list",
+            QuickCommand::EvaDoctor => "eva doctor",
+        }
+    }
+
+    /// Toolbar metadata for this preset.
+    pub fn info(self) -> QuickCommandInfo {
+        QuickCommandInfo {
+            id: self.id(),
+            label: self.label(),
+            description: self.description(),
+            command_preview: self.command_preview(),
+        }
+    }
+
+    /// Toolbar metadata for every preset.
+    pub fn all_infos() -> Vec<QuickCommandInfo> {
+        Self::ALL.iter().copied().map(Self::info).collect()
+    }
+
+    /// Resolve the exact `(program, args)` tuple to spawn for this preset.
+    pub fn resolve_command(self, shell: &str) -> (String, Vec<String>) {
+        self.resolve_command_with_probe(shell, &OsEnvProbe)
+    }
+
+    /// Resolve `(program, args)` using a custom [`EnvProbe`] for deterministic testing.
+    pub fn resolve_command_with_probe(
+        self,
+        shell: &str,
+        probe: &dyn EnvProbe,
+    ) -> (String, Vec<String>) {
+        match self {
+            QuickCommand::Shell => (shell.to_string(), Vec::new()),
+            QuickCommand::FreehandLoginChatgpt => (
+                resolve_helper_binary("freehand", probe),
+                vec!["login".into(), "--no-browser".into()],
+            ),
+            QuickCommand::FreehandLoginAnthropic => (
+                resolve_helper_binary("freehand", probe),
+                vec!["login".into(), "anthropic".into()],
+            ),
+            QuickCommand::FreehandLoginOpenai => (
+                resolve_helper_binary("freehand", probe),
+                vec!["login".into(), "openai".into()],
+            ),
+            QuickCommand::FreehandLoginCopilot => (
+                resolve_helper_binary("freehand", probe),
+                vec!["login".into(), "copilot".into()],
+            ),
+            QuickCommand::FreehandStatus => (
+                resolve_helper_binary("freehand", probe),
+                vec!["status".into()],
+            ),
+            QuickCommand::FreehandDoctor => (
+                resolve_helper_binary("freehand", probe),
+                vec!["doctor".into()],
+            ),
+            QuickCommand::EvaPluginsList => (
+                resolve_helper_binary("eva", probe),
+                vec!["plugins".into(), "list".into()],
+            ),
+            QuickCommand::EvaDoctor => (resolve_helper_binary("eva", probe), vec!["doctor".into()]),
+        }
+    }
+}
+
+fn resolve_helper_binary(name: &str, probe: &dyn EnvProbe) -> String {
+    if let Some(found) = probe.find_in_path(name) {
+        return found.to_string_lossy().into_owned();
+    }
+    let exe_name = format!("{name}{}", env::consts::EXE_SUFFIX);
+    if name == "eva" {
+        if let Some(dir) = probe.current_exe_dir() {
+            let sibling = dir.join(&exe_name);
+            if probe.is_executable_file(&sibling) {
+                return sibling.to_string_lossy().into_owned();
+            }
+        }
+    }
+    if let Some(home) = probe.home_dir() {
+        let candidates = if name == "freehand" {
+            vec![home.join(".local/bin").join(&exe_name)]
+        } else {
+            vec![
+                home.join(".cargo/bin").join(&exe_name),
+                home.join(".local/bin").join(&exe_name),
+            ]
+        };
+        for candidate in candidates {
+            if probe.is_executable_file(&candidate) {
+                return candidate.to_string_lossy().into_owned();
+            }
+        }
+    }
+    name.to_string()
+}
+
+/// Host environment probe trait so shell and path resolution can be tested deterministically
+/// without mutating process environment variables or touching the OS.
+pub trait EnvProbe: Send + Sync {
+    fn env_var(&self, name: &str) -> Option<String>;
+    fn is_executable_file(&self, path: &Path) -> bool;
+    fn find_in_path(&self, binary: &str) -> Option<PathBuf>;
+    fn home_dir(&self) -> Option<PathBuf>;
+    fn current_dir(&self) -> Option<PathBuf>;
+    fn current_exe_dir(&self) -> Option<PathBuf>;
+}
+
+/// Real host [`EnvProbe`] backed by `std::env` and `std::fs`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct OsEnvProbe;
+
+impl EnvProbe for OsEnvProbe {
+    fn env_var(&self, name: &str) -> Option<String> {
+        env::var(name).ok().filter(|v| !v.trim().is_empty())
+    }
+
+    fn is_executable_file(&self, path: &Path) -> bool {
+        let Ok(meta) = fs::metadata(path) else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            meta.is_file() && (meta.permissions().mode() & 0o111) != 0
+        }
+        #[cfg(not(unix))]
+        {
+            meta.is_file()
+        }
+    }
+
+    fn find_in_path(&self, binary: &str) -> Option<PathBuf> {
+        let path_var = env::var_os("PATH")?;
+        let has_ext = Path::new(binary).extension().is_some();
+        for dir in env::split_paths(&path_var) {
+            let direct = dir.join(binary);
+            if self.is_executable_file(&direct) {
+                return Some(direct);
+            }
+            #[cfg(windows)]
+            if !has_ext {
+                for ext in [".exe", ".cmd", ".bat", ".com"] {
+                    let with_ext = dir.join(format!("{binary}{ext}"));
+                    if self.is_executable_file(&with_ext) {
+                        return Some(with_ext);
+                    }
+                }
+            }
+        }
+        let _ = has_ext;
+        None
+    }
+
+    fn home_dir(&self) -> Option<PathBuf> {
+        env::var_os("HOME")
+            .or_else(|| env::var_os("USERPROFILE"))
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+
+    fn current_dir(&self) -> Option<PathBuf> {
+        env::current_dir().ok()
+    }
+
+    fn current_exe_dir(&self) -> Option<PathBuf> {
+        env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+    }
+}
+
+/// Validate a shell binary name or path, rejecting control characters and shell metacharacters.
+pub fn validate_shell_name(raw: &str) -> Result<String, TerminalError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(TerminalError::InvalidShell("shell name is empty.".into()));
+    }
+    if trimmed.starts_with('-') {
+        return Err(TerminalError::InvalidShell(
+            "shell name cannot start with `-`.".into(),
+        ));
+    }
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                ';' | '|' | '&' | '`' | '$' | '<' | '>' | '(' | ')' | '\n' | '\r'
+            )
+    }) {
+        return Err(TerminalError::InvalidShell(
+            "shell contains disallowed control or shell characters.".into(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Resolve the interactive shell for this host.
+///
+/// Precedence:
+/// 1. Explicit `request_shell` override (if provided)
+/// 2. Configured `config_shell` (if provided)
+/// 3. Unix: `$SHELL` -> `/bin/bash` -> `/bin/sh`
+/// 4. Windows: `pwsh` -> `powershell.exe` -> `cmd.exe`
+pub fn resolve_shell(
+    request_shell: Option<&str>,
+    config_shell: Option<&str>,
+) -> Result<String, TerminalError> {
+    resolve_shell_with_probe(request_shell, config_shell, &OsEnvProbe, cfg!(windows))
+}
+
+/// Platform-parameterized shell resolver for deterministic unit tests across Unix and Windows.
+pub fn resolve_shell_with_probe(
+    request_shell: Option<&str>,
+    config_shell: Option<&str>,
+    probe: &dyn EnvProbe,
+    is_windows: bool,
+) -> Result<String, TerminalError> {
+    if let Some(shell) = request_shell {
+        return validate_shell_name(shell);
+    }
+    if let Some(shell) = config_shell {
+        return validate_shell_name(shell);
+    }
+
+    if is_windows {
+        for candidate in ["pwsh.exe", "pwsh", "powershell.exe"] {
+            if let Some(found) = probe.find_in_path(candidate) {
+                return Ok(found.to_string_lossy().into_owned());
+            }
+        }
+        return Ok("cmd.exe".to_string());
+    }
+
+    if let Some(env_shell) = probe.env_var("SHELL") {
+        if let Ok(valid) = validate_shell_name(&env_shell) {
+            let p = Path::new(&valid);
+            if probe.is_executable_file(p) || probe.find_in_path(&valid).is_some() {
+                return Ok(valid);
+            }
+        }
+    }
+    if probe.is_executable_file(Path::new("/bin/bash")) {
+        return Ok("/bin/bash".to_string());
+    }
+    Ok("/bin/sh".to_string())
+}
+
+/// Strip Windows verbatim drive prefix (`\\?\C:\...` -> `C:\...`) so `cmd.exe` and other Windows
+/// programs accept the resolved working directory cleanly.
+fn strip_verbatim_drive_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(raw) = path.to_str() {
+            if let Some(rest) = raw.strip_prefix(r"\\?\") {
+                let bytes = rest.as_bytes();
+                if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                    return PathBuf::from(rest);
+                }
+            }
+        }
+    }
+    path
+}
+
+/// Lexically normalize `.` and `..` components without touching the filesystem.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    let mut has_root = false;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => {
+                has_root = true;
+                out.push(comp.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let can_pop = matches!(out.components().next_back(), Some(Component::Normal(_)));
+                if can_pop {
+                    out.pop();
+                } else if !has_root {
+                    out.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+fn contains_parent_dir(path: &Path) -> bool {
+    path.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+fn validate_path_chars(path: &Path) -> Result<(), TerminalError> {
+    let raw = path.to_string_lossy();
+    if raw.trim().is_empty() {
+        return Err(TerminalError::InvalidCwd(
+            "working directory path is empty.".into(),
+        ));
+    }
+    if raw.chars().any(|c| c.is_control()) {
+        return Err(TerminalError::InvalidCwd(
+            "working directory contains control characters.".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve and sanitize a session's working directory against `config.default_cwd` and
+/// `config.allowed_cwd_roots`.
+///
+/// Guarantees:
+/// - Control characters and empty paths are rejected.
+/// - When `allowed_cwd_roots` is non-empty, both lexical `..` escapes and symlink escapes outside
+///   the canonicalized roots are rejected with [`TerminalError::CwdNotAllowed`].
+/// - When `allowed_cwd_roots` is empty, caller-supplied `..` parent traversal segments are
+///   rejected with [`TerminalError::CwdNotAllowed`].
+/// - The returned path is an existing canonical directory (with Windows `\\?\` drive prefix
+///   stripped for shell compatibility).
+pub fn resolve_cwd(
+    request_cwd: Option<&Path>,
+    config: &TerminalConfig,
+) -> Result<PathBuf, TerminalError> {
+    resolve_cwd_with_probe(request_cwd, config, &OsEnvProbe)
+}
+
+/// Working-directory resolver parameterized by [`EnvProbe`] for deterministic testing.
+pub fn resolve_cwd_with_probe(
+    request_cwd: Option<&Path>,
+    config: &TerminalConfig,
+    probe: &dyn EnvProbe,
+) -> Result<PathBuf, TerminalError> {
+    if let Some(req) = request_cwd {
+        validate_path_chars(req)?;
+    }
+
+    if !config.allowed_cwd_roots.is_empty() {
+        let mut canon_roots = Vec::new();
+        let mut clean_roots = Vec::new();
+        for root in &config.allowed_cwd_roots {
+            if let Ok(canon) = fs::canonicalize(root) {
+                if canon.is_dir() {
+                    clean_roots.push(normalize_lexical(&strip_verbatim_drive_prefix(canon.clone())));
+                    canon_roots.push(canon);
+                }
+            }
+        }
+        if canon_roots.is_empty() {
+            return Err(TerminalError::CwdNotAllowed(
+                "none of the configured allowed_cwd_roots exist as directories.".into(),
+            ));
+        }
+
+        let candidate = if let Some(req) = request_cwd {
+            if req.is_absolute() {
+                req.to_path_buf()
+            } else {
+                let base = config
+                    .default_cwd
+                    .as_deref()
+                    .filter(|p| p.is_absolute())
+                    .unwrap_or_else(|| clean_roots[0].as_path());
+                base.join(req)
+            }
+        } else if let Some(default_cwd) = &config.default_cwd {
+            default_cwd.clone()
+        } else {
+            clean_roots[0].clone()
+        };
+
+        // Check lexical containment first so `root/sub/../../nonexistent` is explicitly rejected
+        // as an escape (`CwdNotAllowed`) rather than merely "not found".
+        let lexical = normalize_lexical(&strip_verbatim_drive_prefix(candidate.clone()));
+        let lex_inside = clean_roots.iter().any(|root| lexical.starts_with(root));
+        if !lex_inside {
+            return Err(TerminalError::CwdNotAllowed(format!(
+                "`{}` is outside the configured allowed roots.",
+                candidate.display()
+            )));
+        }
+
+        let canon = fs::canonicalize(&candidate).map_err(|e| {
+            TerminalError::InvalidCwd(format!(
+                "could not open `{}`: {e}",
+                candidate.display()
+            ))
+        })?;
+        if !canon.is_dir() {
+            return Err(TerminalError::InvalidCwd(format!(
+                "`{}` is not a directory.",
+                candidate.display()
+            )));
+        }
+        let canon_inside = canon_roots.iter().any(|root| canon.starts_with(root));
+        if !canon_inside {
+            return Err(TerminalError::CwdNotAllowed(format!(
+                "`{}` resolves outside the configured allowed roots.",
+                candidate.display()
+            )));
+        }
+        return Ok(strip_verbatim_drive_prefix(canon));
+    }
+
+    // No explicit root allowlist configured: still reject `..` traversal segments supplied by
+    // callers so relative path escapes cannot sneak through.
+    if let Some(req) = request_cwd {
+        if contains_parent_dir(req) {
+            return Err(TerminalError::CwdNotAllowed(
+                "parent directory segments (`..`) are not allowed in terminal working directories."
+                    .into(),
+            ));
+        }
+    }
+
+    let candidate = if let Some(req) = request_cwd {
+        req.to_path_buf()
+    } else if let Some(default_cwd) = &config.default_cwd {
+        default_cwd.clone()
+    } else if let Some(home) = probe.home_dir().filter(|p| p.is_dir()) {
+        home
+    } else if let Some(curr) = probe.current_dir() {
+        curr
+    } else {
+        return Err(TerminalError::InvalidCwd(
+            "could not determine a default working directory.".into(),
+        ));
+    };
+
+    let canon = fs::canonicalize(&candidate).map_err(|e| {
+        TerminalError::InvalidCwd(format!("could not open `{}`: {e}", candidate.display()))
+    })?;
+    if !canon.is_dir() {
+        return Err(TerminalError::InvalidCwd(format!(
+            "`{}` is not a directory.",
+            candidate.display()
+        )));
+    }
+    Ok(strip_verbatim_drive_prefix(canon))
+}
+
+/// Environment variable keys that callers may never inject into a terminal session.
+const BLOCKED_ENV_KEYS: &[&str] = &[
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH",
+    "BASH_ENV",
+    "ENV",
+    "IFS",
+    "PROMPT_COMMAND",
+    "ZDOTDIR",
+    "SHELLOPTS",
+    "PS4",
+];
+
+/// Validate caller-provided extra environment variables.
+pub fn sanitize_env(
+    env: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, TerminalError> {
+    let mut clean = BTreeMap::new();
+    for (key, value) in env {
+        let trimmed = key.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('=')
+            || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(TerminalError::InvalidEnvironment(format!(
+                "invalid environment variable name `{key}`."
+            )));
+        }
+        if BLOCKED_ENV_KEYS
+            .iter()
+            .any(|blocked| blocked.eq_ignore_ascii_case(trimmed))
+        {
+            return Err(TerminalError::InvalidEnvironment(format!(
+                "environment variable `{trimmed}` is not allowed."
+            )));
+        }
+        if value.contains('\0') {
+            return Err(TerminalError::InvalidEnvironment(format!(
+                "environment variable `{trimmed}` contains a NUL byte."
+            )));
+        }
+        clean.insert(trimmed.to_string(), value.clone());
+    }
+    Ok(clean)
+}

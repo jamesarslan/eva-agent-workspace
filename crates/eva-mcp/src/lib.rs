@@ -12,6 +12,7 @@ pub mod custom_registry;
 pub mod error;
 pub mod protocol;
 pub mod registry;
+pub mod server;
 pub mod tool;
 mod transport;
 
@@ -32,4 +33,14 @@ pub use protocol::{
     SUPPORTED_PROTOCOL_VERSIONS,
 };
 pub use registry::{catalogue_line, catalogue_lines, load_plugin, LoadedPlugin, McpRegistry};
+pub use server::{
+    block_on, decode_base64, handle_http_json, handle_http_json_sync,
+    handle_http_json_with_protocol, handle_rpc_value, materialize_large_output,
+    materialize_tool_result, negotiate_protocol_version, serve_stdio, AttachmentInput, BoxFuture,
+    HttpMcpResponse, MaterializedOutput, McpResource, McpResourceContents, McpServerError,
+    McpServerHandler, ServerContentBlock, ServerSessionState, ServerToolResult,
+    DEFAULT_LARGE_OUTPUT_BYTES, DEFAULT_PREVIEW_CHARS, JSONRPC_INTERNAL_ERROR,
+    JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST, JSONRPC_METHOD_NOT_FOUND,
+    JSONRPC_PARSE_ERROR,
+};
 pub use tool::McpTool;

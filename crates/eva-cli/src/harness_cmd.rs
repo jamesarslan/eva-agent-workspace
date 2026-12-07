@@ -14,7 +14,9 @@ use eva_endpoints::{AuthState, DescribedEndpoint};
 use eva_harness::{
     find_latest_session, list_sessions as harness_list_sessions, ApprovalDecision, ApprovalGate,
     ApprovalPolicy, ApprovalRequest, Harness, HarnessConfig, HarnessEvent, Model, OpenAiClient,
-    OpenAiConfig, Session, SessionInfo, StopReason, ToolKind, Workspace,
+    OpenAiConfig, QuestionAnswer, QuestionBatch, QuestionBatchResponse, QuestionFuture,
+    QuestionGate, Session, SessionInfo, StopReason, TodoItem, TodoStatus, ToolKind, Workspace,
+    ASK_USER_NAME, UPDATE_TODO_NAME,
 };
 use eva_model_vertex::{VertexClient, VertexConfig};
 use eva_webtools::{FirecrawlConfig, WebConfig};
@@ -387,6 +389,8 @@ fn configure_harness(
     settings: &EffectiveSettings,
     session: &mut Session,
     plugin_bridge: Option<&Arc<PluginBridge>>,
+    question_gate: Option<Arc<dyn QuestionGate>>,
+    enable_todo: bool,
 ) -> Result<Harness, String> {
     let system_prompt = plugin_bridge.and_then(|b| b.catalogue_prompt_section());
     let mut harness = Harness::new(
@@ -397,6 +401,13 @@ fn configure_harness(
             ..HarnessConfig::default()
         },
     );
+
+    if let Some(gate) = question_gate {
+        harness = harness.with_question_gate(gate);
+    }
+    if enable_todo {
+        harness = harness.with_todo_tool();
+    }
 
     if let Some(bridge) = plugin_bridge {
         for tool in bridge.harness_tools() {
@@ -554,6 +565,8 @@ pub fn run_task(
         &prepared.settings,
         &mut prepared.session,
         plugin_bridge.as_ref(),
+        None,
+        false,
     ) {
         Ok(h) => h,
         Err(msg) => return emit_error(&msg, json, 1),
@@ -612,12 +625,20 @@ pub fn run_chat(args: &HarnessCommonArgs, json: bool, style: &Style) -> io::Resu
         Err(msg) => return emit_error(&msg, json, 1),
     };
 
+    let question_gate: Option<Arc<dyn QuestionGate>> = if !json {
+        Some(Arc::new(TerminalQuestionGate))
+    } else {
+        None
+    };
+
     let harness = match configure_harness(
         workspace,
         args,
         &prepared.settings,
         &mut prepared.session,
         plugin_bridge.as_ref(),
+        question_gate,
+        !json,
     ) {
         Ok(h) => h,
         Err(msg) => return emit_error(&msg, json, 1),
@@ -930,6 +951,48 @@ fn render_event(
             out_line(&style.dim(&format!("Note: {message}")))?;
             *at_line_start = true;
         }
+        HarnessEvent::QuestionsPending { batch } => {
+            *in_thinking = false;
+            if !*at_line_start {
+                out_line("")?;
+            }
+            let heading = batch
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Clarifying questions");
+            out_line(&style.dim(&format!(
+                "{heading} ({})",
+                plural(batch.questions.len(), "question", "questions")
+            )))?;
+            *at_line_start = true;
+        }
+        HarnessEvent::QuestionsAnswered { response } => {
+            *in_thinking = false;
+            if !*at_line_start {
+                out_line("")?;
+            }
+            if response.cancelled {
+                out_line(&style.dim("Questions skipped."))?;
+            } else {
+                out_line(&style.dim(&format!(
+                    "Recorded {}.",
+                    plural(response.answers.len(), "answer", "answers")
+                )))?;
+            }
+            *at_line_start = true;
+        }
+        HarnessEvent::TodoUpdated { items } => {
+            *in_thinking = false;
+            if !*at_line_start {
+                out_line("")?;
+            }
+            for line in format_todo_lines(items, style) {
+                out_line(&line)?;
+            }
+            *at_line_start = true;
+        }
         HarnessEvent::TurnFinished { reason, steps } => {
             *in_thinking = false;
             if !*at_line_start {
@@ -1030,6 +1093,8 @@ fn format_tool_started(name: &str, summary: &str) -> String {
         CALL_PLUGIN_TOOL => {
             with_verb_once("Running", summary, &["running", "run", "calling", "call"])
         }
+        ASK_USER_NAME => with_verb_once("Asking", summary, &["asking", "ask"]),
+        UPDATE_TODO_NAME => with_verb_once("Updating", summary, &["updating", "update"]),
         _ => {
             let rest = strip_leading_verb(summary, &["running", "run"]).unwrap_or(summary.trim());
             if rest.is_empty() {
@@ -1074,6 +1139,310 @@ pub(crate) fn extract_url_host(raw_url: &str) -> Option<&str> {
             Some(host)
         }
     }
+}
+
+fn format_todo_lines(items: &[TodoItem], style: &Style) -> Vec<String> {
+    if items.is_empty() {
+        return vec![style.dim("Tasks cleared.")];
+    }
+    let done = items
+        .iter()
+        .filter(|i| matches!(i.status, TodoStatus::Done))
+        .count();
+    let mut lines = Vec::with_capacity(items.len() + 1);
+    lines.push(style.dim(&format!("Tasks ({done}/{}):", items.len())));
+    for item in items {
+        let line = match item.status {
+            TodoStatus::Pending => format!("  [ ] {}", item.title),
+            TodoStatus::InProgress => format!("  {} {}", style.yellow("[>]"), item.title),
+            TodoStatus::Done => format!("  {} {}", style.green("[x]"), item.title),
+            TodoStatus::Skipped => style.dim(&format!("  [-] {}", item.title)),
+        };
+        lines.push(line);
+    }
+    lines
+}
+
+/// Interactive terminal [`QuestionGate`] for `eva chat` that renders multi-question batches on
+/// stderr and reads user choices from stdin.
+struct TerminalQuestionGate;
+
+impl QuestionGate for TerminalQuestionGate {
+    fn ask(&self, batch: QuestionBatch) -> QuestionFuture<'_> {
+        let result = {
+            let stdin = io::stdin();
+            let mut reader = stdin.lock();
+            let mut stderr = io::stderr().lock();
+            prompt_question_batch(&batch, &mut reader, &mut stderr)
+        };
+        Box::pin(async move { result })
+    }
+}
+
+fn prompt_question_batch<R: BufRead, W: Write>(
+    batch: &QuestionBatch,
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<QuestionBatchResponse, String> {
+    let title = batch
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Questions from Eva");
+    let _ = writeln!(writer, "\n{title}");
+    if let Some(intro) = batch
+        .intro
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = writeln!(writer, "{intro}");
+    }
+
+    let total = batch.questions.len();
+    let mut answers = Vec::with_capacity(total);
+    let mut line = String::new();
+
+    for (idx, q) in batch.questions.iter().enumerate() {
+        let heading = match q.header.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(h) => format!("{h}: {}", q.prompt),
+            None => q.prompt.clone(),
+        };
+        let _ = writeln!(writer, "\n[{}/{}] {heading}", idx + 1, total);
+
+        if q.options.is_empty() {
+            if let Some(ph) = q
+                .placeholder
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let _ = writeln!(writer, "  (e.g. {ph})");
+            }
+            let _ = write!(writer, "Answer (or /cancel to skip): ");
+            let _ = writer.flush();
+
+            line.clear();
+            let n = reader
+                .read_line(&mut line)
+                .map_err(|e| format!("Could not read answer: {e}"))?;
+            if n == 0 {
+                let _ = writeln!(writer);
+                return Ok(QuestionBatchResponse {
+                    batch_id: batch.id.clone(),
+                    cancelled: true,
+                    answers: Vec::new(),
+                });
+            }
+            let trimmed = line.trim();
+            if trimmed.eq_ignore_ascii_case("/cancel") || trimmed.eq_ignore_ascii_case("/skip") {
+                return Ok(QuestionBatchResponse {
+                    batch_id: batch.id.clone(),
+                    cancelled: true,
+                    answers: Vec::new(),
+                });
+            }
+            answers.push(QuestionAnswer {
+                question_id: q.id.clone(),
+                selected: Vec::new(),
+                custom_text: (!trimmed.is_empty()).then(|| trimmed.to_string()),
+            });
+            continue;
+        }
+
+        let mut recommended_ids = Vec::new();
+        for (opt_idx, opt) in q.options.iter().enumerate() {
+            if opt.recommended {
+                recommended_ids.push(opt.id.clone());
+            }
+            let rec_tag = if opt.recommended { " (recommended)" } else { "" };
+            match opt
+                .description
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(desc) => {
+                    let _ = writeln!(
+                        writer,
+                        "  {}. {}{} — {}",
+                        opt_idx + 1,
+                        opt.label,
+                        rec_tag,
+                        desc
+                    );
+                }
+                None => {
+                    let _ = writeln!(writer, "  {}. {}{}", opt_idx + 1, opt.label, rec_tag);
+                }
+            }
+        }
+
+        let mut hint_parts = Vec::new();
+        if q.multi_select {
+            hint_parts.push(format!("1-{} (comma-separated)", q.options.len()));
+        } else {
+            hint_parts.push(format!("1-{}", q.options.len()));
+        }
+        if !recommended_ids.is_empty() {
+            hint_parts.push("Enter for recommended".to_string());
+        }
+        if q.allow_other {
+            hint_parts.push("or type your own".to_string());
+        }
+        hint_parts.push("/cancel to skip".to_string());
+        let prompt_label = format!("Choose [{}]: ", hint_parts.join(", "));
+
+        let mut resolved_answer: Option<QuestionAnswer> = None;
+        for _attempt in 0..3 {
+            let _ = write!(writer, "{prompt_label}");
+            let _ = writer.flush();
+
+            line.clear();
+            let n = reader
+                .read_line(&mut line)
+                .map_err(|e| format!("Could not read answer: {e}"))?;
+            if n == 0 {
+                let _ = writeln!(writer);
+                return Ok(QuestionBatchResponse {
+                    batch_id: batch.id.clone(),
+                    cancelled: true,
+                    answers: Vec::new(),
+                });
+            }
+            let trimmed = line.trim();
+            if trimmed.eq_ignore_ascii_case("/cancel") || trimmed.eq_ignore_ascii_case("/skip") {
+                return Ok(QuestionBatchResponse {
+                    batch_id: batch.id.clone(),
+                    cancelled: true,
+                    answers: Vec::new(),
+                });
+            }
+
+            if trimmed.is_empty() {
+                if !recommended_ids.is_empty() {
+                    let selected = if q.multi_select {
+                        recommended_ids.clone()
+                    } else {
+                        vec![recommended_ids[0].clone()]
+                    };
+                    resolved_answer = Some(QuestionAnswer {
+                        question_id: q.id.clone(),
+                        selected,
+                        custom_text: None,
+                    });
+                    break;
+                }
+                if q.allow_other {
+                    resolved_answer = Some(QuestionAnswer {
+                        question_id: q.id.clone(),
+                        selected: Vec::new(),
+                        custom_text: None,
+                    });
+                    break;
+                }
+                let _ = writeln!(writer, "Please pick a number from 1 to {}.", q.options.len());
+                continue;
+            }
+
+            if q.multi_select {
+                let mut selected = Vec::new();
+                let mut custom_parts = Vec::new();
+                for token in trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Ok(num) = token.parse::<usize>() {
+                        if num >= 1 && num <= q.options.len() {
+                            let id = q.options[num - 1].id.clone();
+                            if !selected.contains(&id) {
+                                selected.push(id);
+                            }
+                            continue;
+                        }
+                    }
+                    if let Some(opt) = q
+                        .options
+                        .iter()
+                        .find(|o| o.id.eq_ignore_ascii_case(token) || o.label.eq_ignore_ascii_case(token))
+                    {
+                        if !selected.contains(&opt.id) {
+                            selected.push(opt.id.clone());
+                        }
+                        continue;
+                    }
+                    if q.allow_other {
+                        custom_parts.push(token.to_string());
+                    }
+                }
+                let custom_text = if custom_parts.is_empty() {
+                    None
+                } else {
+                    Some(custom_parts.join(", "))
+                };
+                if !selected.is_empty() || custom_text.is_some() {
+                    resolved_answer = Some(QuestionAnswer {
+                        question_id: q.id.clone(),
+                        selected,
+                        custom_text,
+                    });
+                    break;
+                }
+                let _ = writeln!(
+                    writer,
+                    "Please enter comma-separated numbers between 1 and {}.",
+                    q.options.len()
+                );
+            } else {
+                if let Ok(num) = trimmed.parse::<usize>() {
+                    if num >= 1 && num <= q.options.len() {
+                        resolved_answer = Some(QuestionAnswer {
+                            question_id: q.id.clone(),
+                            selected: vec![q.options[num - 1].id.clone()],
+                            custom_text: None,
+                        });
+                        break;
+                    }
+                }
+                if let Some(opt) = q
+                    .options
+                    .iter()
+                    .find(|o| o.id.eq_ignore_ascii_case(trimmed) || o.label.eq_ignore_ascii_case(trimmed))
+                {
+                    resolved_answer = Some(QuestionAnswer {
+                        question_id: q.id.clone(),
+                        selected: vec![opt.id.clone()],
+                        custom_text: None,
+                    });
+                    break;
+                }
+                if q.allow_other {
+                    resolved_answer = Some(QuestionAnswer {
+                        question_id: q.id.clone(),
+                        selected: Vec::new(),
+                        custom_text: Some(trimmed.to_string()),
+                    });
+                    break;
+                }
+                let _ = writeln!(writer, "Please pick a number from 1 to {}.", q.options.len());
+            }
+        }
+
+        match resolved_answer {
+            Some(ans) => answers.push(ans),
+            None => {
+                return Ok(QuestionBatchResponse {
+                    batch_id: batch.id.clone(),
+                    cancelled: true,
+                    answers: Vec::new(),
+                });
+            }
+        }
+    }
+
+    Ok(QuestionBatchResponse {
+        batch_id: batch.id.clone(),
+        cancelled: false,
+        answers,
+    })
 }
 
 fn format_turn_finished(reason: &StopReason, steps: usize) -> String {
@@ -1510,5 +1879,138 @@ mod tests {
             format_tool_started("search_web", "Searching the web for rust docs"),
             "Searching the web for rust docs"
         );
+        assert_eq!(
+            format_tool_started(ASK_USER_NAME, "Asking 2 clarifying questions"),
+            "Asking 2 clarifying questions"
+        );
+        assert_eq!(
+            format_tool_started(UPDATE_TODO_NAME, "Updating task checklist"),
+            "Updating task checklist"
+        );
+    }
+
+    #[test]
+    fn format_todo_lines_renders_counts_and_statuses() {
+        let style = Style { color: false };
+        let empty = format_todo_lines(&[], &style);
+        assert_eq!(empty, vec!["Tasks cleared."]);
+
+        let items = vec![
+            TodoItem {
+                id: "1".into(),
+                title: "Read AGENTS.md".into(),
+                status: TodoStatus::Done,
+            },
+            TodoItem {
+                id: "2".into(),
+                title: "Wire CLI commands".into(),
+                status: TodoStatus::InProgress,
+            },
+            TodoItem {
+                id: "3".into(),
+                title: "Run tests".into(),
+                status: TodoStatus::Pending,
+            },
+            TodoItem {
+                id: "4".into(),
+                title: "Skip legacy path".into(),
+                status: TodoStatus::Skipped,
+            },
+        ];
+        let lines = format_todo_lines(&items, &style);
+        assert_eq!(lines[0], "Tasks (1/4):");
+        assert_eq!(lines[1], "  [x] Read AGENTS.md");
+        assert_eq!(lines[2], "  [>] Wire CLI commands");
+        assert_eq!(lines[3], "  [ ] Run tests");
+        assert_eq!(lines[4], "  [-] Skip legacy path");
+    }
+
+    #[test]
+    fn prompt_question_batch_handles_recommended_multi_select_custom_and_cancel() {
+        use eva_harness::{QuestionItem, QuestionOption};
+        use std::io::Cursor;
+
+        let batch = QuestionBatch {
+            id: "qb-1".into(),
+            title: Some("Before we start".into()),
+            intro: Some("Pick how to proceed.".into()),
+            questions: vec![
+                QuestionItem {
+                    id: "scope".into(),
+                    header: Some("Scope".into()),
+                    prompt: "Which target should we update?".into(),
+                    options: vec![
+                        QuestionOption {
+                            id: "cli".into(),
+                            label: "CLI only".into(),
+                            description: Some("Keep changes in eva-cli".into()),
+                            recommended: true,
+                        },
+                        QuestionOption {
+                            id: "all".into(),
+                            label: "All crates".into(),
+                            description: None,
+                            recommended: false,
+                        },
+                    ],
+                    multi_select: false,
+                    allow_other: true,
+                    placeholder: None,
+                },
+                QuestionItem {
+                    id: "checks".into(),
+                    header: Some("Checks".into()),
+                    prompt: "Which checks should run?".into(),
+                    options: vec![
+                        QuestionOption {
+                            id: "unit".into(),
+                            label: "Unit tests".into(),
+                            description: None,
+                            recommended: true,
+                        },
+                        QuestionOption {
+                            id: "clippy".into(),
+                            label: "Clippy".into(),
+                            description: None,
+                            recommended: false,
+                        },
+                    ],
+                    multi_select: true,
+                    allow_other: true,
+                    placeholder: None,
+                },
+                QuestionItem {
+                    id: "note".into(),
+                    header: None,
+                    prompt: "Any extra note?".into(),
+                    options: Vec::new(),
+                    multi_select: false,
+                    allow_other: true,
+                    placeholder: Some("Optional".into()),
+                },
+            ],
+        };
+
+        // Enter (accepts recommended "cli"), "1,2" (selects both), "keep output concise"
+        let mut reader = Cursor::new(b"\n1,2\nkeep output concise\n".as_slice());
+        let mut writer = Vec::new();
+        let resp = prompt_question_batch(&batch, &mut reader, &mut writer).expect("prompt ok");
+        assert!(!resp.cancelled);
+        assert_eq!(resp.batch_id, "qb-1");
+        assert_eq!(resp.answers.len(), 3);
+        assert_eq!(resp.answers[0].selected, vec!["cli"]);
+        assert_eq!(resp.answers[1].selected, vec!["unit", "clippy"]);
+        assert_eq!(
+            resp.answers[2].custom_text.as_deref(),
+            Some("keep output concise")
+        );
+
+        // Cancel with /cancel
+        let mut reader_cancel = Cursor::new(b"/cancel\n".as_slice());
+        let mut writer_cancel = Vec::new();
+        let resp_cancel =
+            prompt_question_batch(&batch, &mut reader_cancel, &mut writer_cancel).expect("cancel");
+        assert!(resp_cancel.cancelled);
+        assert!(resp_cancel.answers.is_empty());
     }
 }

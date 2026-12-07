@@ -13,10 +13,11 @@ use eva_web::docs_shots::{
 use std::time::{Duration, Instant};
 
 use eva_web::headless::{
-    find_headless_browser, unique_browser_profile_dir, wait_for_http_ready, CdpSession,
-    HeadlessBrowserGuard, DEFAULT_SERVER_READY_TIMEOUT, DEFAULT_STATE_WAIT_TIMEOUT,
-    HEADLESS_TEST_TIMEOUT,
+    find_headless_browser, wait_for_http_ready, CdpSession, DEFAULT_SERVER_READY_TIMEOUT,
+    DEFAULT_STATE_WAIT_TIMEOUT, HEADLESS_TEST_TIMEOUT,
 };
+#[cfg(unix)]
+use eva_web::headless::{unique_browser_profile_dir, HeadlessBrowserGuard};
 use serde_json::Value;
 
 fn parse_viewport(viewport: &str) -> (u32, u32) {
@@ -3942,22 +3943,22 @@ fn plugin_tools_switches_save_and_errors_in_headless_browser() {
     const ghSummary = summaries.find((s) => s.textContent.includes("GitHub"));
     ghSummary?.click();
     await waitForState(
-      () => document.querySelector('.plugin-tools-box[data-plugin-tools-account="github"] .plugin-tool-row'),
+      () => document.querySelector('.plugin-tools-box[data-plugin-tools-account="a1b2c3d4e5f60001"] .plugin-tool-row'),
       "GitHub tools loaded",
     );
-    const allowReadBtn = Array.from(document.querySelectorAll('.plugin-tools-box[data-plugin-tools-account="github"] button'))
+    const allowReadBtn = Array.from(document.querySelectorAll('.plugin-tools-box[data-plugin-tools-account="a1b2c3d4e5f60001"] button'))
       .find((b) => b.textContent.trim() === "Allow all that only read");
     if (!allowReadBtn) issues.push("missing 'Allow all that only read' button");
     allowReadBtn?.click();
     await waitForState(
-      () => document.getElementById("plugin-tool-github-list_issues")?.checked === true,
+      () => document.getElementById("plugin-tool-a1b2c3d4e5f60001-list_issues")?.checked === true,
       "Allow all that only read checked list_issues",
     );
-    const saveToolsBtn = Array.from(document.querySelectorAll('.plugin-tools-box[data-plugin-tools-account="github"] button'))
+    const saveToolsBtn = Array.from(document.querySelectorAll('.plugin-tools-box[data-plugin-tools-account="a1b2c3d4e5f60001"] button'))
       .find((b) => b.textContent.trim() === "Save");
     saveToolsBtn?.click();
     await waitForState(
-      () => document.querySelector('.plugin-tools-box[data-plugin-tools-account="github"]')?.textContent.includes("Saved tool permissions."),
+      () => document.querySelector('.plugin-tools-box[data-plugin-tools-account="a1b2c3d4e5f60001"]')?.textContent.includes("Saved tool permissions."),
       "saved plugin tools confirmation",
     );
 
@@ -3965,10 +3966,10 @@ fn plugin_tools_switches_save_and_errors_in_headless_browser() {
       .find((s) => s.textContent.includes("Linear"));
     linSummary?.click();
     await waitForState(
-      () => document.querySelector('.plugin-tools-box[data-plugin-tools-account="linear"] .plugin-tools-message'),
+      () => document.querySelector('.plugin-tools-box[data-plugin-tools-account="a1b2c3d4e5f60002"] .plugin-tools-message'),
       "Linear unreachable message",
     );
-    if (document.querySelectorAll('.plugin-tools-box[data-plugin-tools-account="linear"] input[role="switch"]').length !== 0) {
+    if (document.querySelectorAll('.plugin-tools-box[data-plugin-tools-account="a1b2c3d4e5f60002"] input[role="switch"]').length !== 0) {
       issues.push("unreachable Linear showed switches");
     }
 
@@ -3976,10 +3977,10 @@ fn plugin_tools_switches_save_and_errors_in_headless_browser() {
       .find((s) => s.textContent.includes("Slack"));
     slackSummary?.click();
     await waitForState(
-      () => document.querySelector('.plugin-tools-box[data-plugin-tools-account="slack"] .plugin-tools-message'),
+      () => document.querySelector('.plugin-tools-box[data-plugin-tools-account="a1b2c3d4e5f60003"] .plugin-tools-message'),
       "Slack 404 message",
     );
-    if (document.querySelectorAll('.plugin-tools-box[data-plugin-tools-account="slack"] input[role="switch"]').length !== 0) {
+    if (document.querySelectorAll('.plugin-tools-box[data-plugin-tools-account="a1b2c3d4e5f60003"] input[role="switch"]').length !== 0) {
       issues.push("404 Slack showed switches");
     }
 
@@ -6091,7 +6092,8 @@ fn preview_endpoints_for_view(view: &str) -> Option<&'static [&'static str]> {
         "packs" => Some(&["/api/local/packs"]),
         "machines" => Some(&["/api/local/machines"]),
         "plugins" => Some(&["/api/local/plugins", "/api/local/kits", "/api/local/mcp-servers"]),
-        "settings" => Some(&["/api/workbench/route", "/api/local/lanes", "/api/models/order"]),
+        "terminal" => Some(&["/api/local/terminal/presets", "/api/local/terminal/sessions"]),
+        "settings" => Some(&["/api/workbench/route", "/api/local/lanes", "/api/models/order", "/api/settings/harness"]),
         _ => None,
     }
 }
@@ -6124,6 +6126,9 @@ fn preview_json_is_non_empty(path: &str, v: &Value) -> bool {
         "/api/workbench/route" => v.as_object().is_some_and(|o| !o.is_empty()),
         "/api/local/lanes" => v["lanes"].as_array().is_some_and(|a| !a.is_empty()),
         "/api/models/order" => v["lanes"].as_array().is_some_and(|a| !a.is_empty()),
+        "/api/settings/harness" => v["chat_engine"].is_string() && v["freehand"].is_object(),
+        "/api/local/terminal/presets" => v["presets"].as_array().is_some_and(|a| !a.is_empty()),
+        "/api/local/terminal/sessions" => v["sessions"].as_array().is_some_and(|a| !a.is_empty()),
         _ => match v {
             Value::Array(a) => !a.is_empty(),
             Value::Object(o) => !o.is_empty(),
@@ -6934,7 +6939,7 @@ fn three_levels_chat_work_build_in_headless_browser() {
     const routes = Array.from(document.querySelectorAll("#rail-nav a[data-route]"))
       .filter((el) => !el.hidden)
       .map((el) => el.dataset.route);
-    const expected = "chat,templates,models,settings,runs,sessions,routines,factories,packs,plugins,machines,computer";
+    const expected = "chat,templates,models,settings,runs,sessions,routines,factories,packs,plugins,machines,computer,terminal";
     if (routes.join(",") !== expected) {
       issues.push("AllDone sidebar routes expected " + expected + ", got " + routes.join(","));
     }
@@ -10304,5 +10309,371 @@ fn run_approval_card_folder_and_agent_in_headless_browser() {
         "run-approval-card-result",
         &[("1280,800", false), ("390,844", true)],
         20000,
+    );
+}
+
+#[test]
+fn terminal_and_new_ui_assets_are_embedded_safe_and_valid_js() {
+    // 1. Terminal JS & CSS embedded and linked in index.html
+    let term_js_asset = eva_web::asset("ui/view-terminal.js").expect("ui/view-terminal.js must be embedded");
+    let term_css_asset = eva_web::asset("css/terminal.css").expect("css/terminal.css must be embedded");
+    assert_eq!(term_js_asset.content_type, "application/javascript; charset=utf-8");
+    assert_eq!(term_css_asset.content_type, "text/css; charset=utf-8");
+
+    let html = std::str::from_utf8(eva_web::asset("index.html").expect("index.html").bytes)
+        .expect("utf-8 index.html");
+    assert!(html.contains(r#"href="/css/terminal.css""#), "index.html must link terminal.css");
+    assert!(html.contains(r#"id="nav-terminal""#), "index.html must contain #nav-terminal");
+    assert!(html.contains(r##"href="#/terminal""##), "index.html must link #/terminal");
+    assert!(!html.contains("<style"), "index.html must not contain inline <style> tags");
+
+    // 2. Strict CSP & safety scan across ALL embedded JS modules
+    assert!(eva_web::CSP.contains("default-src 'none'"));
+    assert!(eva_web::CSP.contains("script-src 'self'"));
+    assert!(eva_web::CSP.contains("style-src 'self'"));
+    assert!(!eva_web::CSP.contains("unsafe-inline"));
+    assert!(!eva_web::CSP.contains("unsafe-eval"));
+
+    let term_js = std::str::from_utf8(term_js_asset.bytes).expect("utf-8 view-terminal.js");
+    assert!(
+        !term_js.contains(".style.") && !term_js.contains("setAttribute(\"style\""),
+        "ui/view-terminal.js must stay 100% style-src 'self' compliant with zero inline style mutations"
+    );
+
+    for path in eva_web::asset_paths() {
+        if !path.starts_with("ui/") || !path.ends_with(".js") {
+            continue;
+        }
+        let src = std::str::from_utf8(eva_web::asset(path).unwrap().bytes).expect("utf-8 js");
+        for forbidden in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+            "eval(",
+            "new Function(",
+        ] {
+            assert!(
+                !src.contains(forbidden),
+                "{path} must not use forbidden API {forbidden}"
+            );
+        }
+    }
+
+    // 3. Syntax-check every ui/*.js file with `node --check` when Node.js is available
+    let has_node = Command::new("node")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if has_node {
+        let web_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("web");
+        for path in eva_web::asset_paths() {
+            if !path.starts_with("ui/") || !path.ends_with(".js") {
+                continue;
+            }
+            let file_path = web_dir.join(path);
+            let out = Command::new("node")
+                .arg("--check")
+                .arg(&file_path)
+                .output()
+                .unwrap_or_else(|e| panic!("node --check {}: {e}", file_path.display()));
+            assert!(
+                out.status.success(),
+                "node --check failed for {path}:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
+
+#[test]
+fn preview_serves_harness_questions_plugin_crud_and_terminal_routes() {
+    let server = PreviewServer::bind("127.0.0.1:0").expect("bind loopback preview");
+    let handle = server.spawn();
+    let addr = handle.addr();
+
+    // Health advertises new features
+    let (status, _, body) = http_get(addr, "/api/health");
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let health: Value = serde_json::from_str(&body).expect("valid health JSON");
+    let features = health["features"].as_array().expect("features array");
+    for feat in ["freehand", "questions", "terminal", "mcp_server", "plugin_crud"] {
+        assert!(
+            features.iter().any(|f| f == feat),
+            "health features missing `{feat}`: {features:?}"
+        );
+    }
+
+    // Harness settings GET / PUT / 422 / install-batteries
+    let (status, _, body) = http_get(addr, "/api/settings/harness");
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let hs: Value = serde_json::from_str(&body).expect("valid harness settings JSON");
+    assert_eq!(hs["chat_engine"], "harness");
+    assert_eq!(hs["freehand"]["has_acp"], true);
+    assert!(!hs["local_lanes"].as_array().unwrap().is_empty());
+
+    let (status, _, body) = http_put(
+        addr,
+        "/api/settings/harness",
+        r#"{"chat_engine":"freehand","chat_mode":"plan","freehand":{"provider":"openai-chat","effort":"high","enable_thinking":true}}"#,
+    );
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let updated: Value = serde_json::from_str(&body).expect("updated harness JSON");
+    assert_eq!(updated["chat_engine"], "freehand");
+    assert_eq!(updated["chat_mode"], "plan");
+    assert_eq!(updated["freehand"]["provider"], "openai-chat");
+    assert_eq!(updated["freehand"]["effort"], "high");
+
+    let (status, _, _) = http_put(addr, "/api/settings/harness", r#"{"chat_engine":"bogus"}"#);
+    assert_eq!(status, "HTTP/1.1 422 Unprocessable Entity");
+
+    let (status, _, body) = http_post(addr, "/api/local/freehand/install-batteries", "{}");
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let bat: Value = serde_json::from_str(&body).expect("batteries JSON");
+    assert_eq!(bat["ok"], true);
+    assert_eq!(bat["mcp_configured"], true);
+    assert_eq!(bat["hooks_configured"], true);
+    assert!(!bat["installed_files"].as_array().unwrap().is_empty());
+
+    // Multi-question batches GET / POST answer / SSE plan stream
+    let (status, _, body) = http_get(addr, "/api/questions");
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let qs: Value = serde_json::from_str(&body).expect("questions JSON");
+    let batches = qs["batches"].as_array().expect("batches array");
+    assert_eq!(batches.len(), 1);
+    let batch_id = batches[0]["id"].as_str().expect("batch id").to_string();
+
+    let (status, _, body) = http_post(
+        addr,
+        &format!("/api/questions/{batch_id}/answer"),
+        r#"{"cancelled":false,"answers":[{"question_id":"target","selected":["staging"],"custom_text":null}]}"#,
+    );
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let answered: Value = serde_json::from_str(&body).expect("answered JSON");
+    assert_eq!(answered["ok"], true);
+    assert_eq!(answered["batch_id"], batch_id);
+
+    let (status, _, _) = http_post(
+        addr,
+        &format!("/api/questions/{batch_id}/answer"),
+        r#"{"cancelled":true,"answers":[]}"#,
+    );
+    assert_eq!(status, "HTTP/1.1 404 Not Found");
+
+    let (status, _, sse_body) = http_post(
+        addr,
+        "/api/dots/eva/chat/stream",
+        r#"{"message":"Draft a plan","thread_id":"th-main","chat_mode":"plan","chat_engine":"freehand"}"#,
+    );
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    assert!(sse_body.contains("event: todo"), "plan stream should emit todo event");
+    assert!(sse_body.contains("event: questions"), "plan stream should emit questions event");
+
+    // Enriched plugins list + 16-hex account ID tools + full account CRUD
+    let (status, _, body) = http_get(addr, "/api/local/plugins?fresh=1");
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let plugins_json: Value = serde_json::from_str(&body).expect("plugins JSON");
+    let plugins = plugins_json["plugins"].as_array().expect("plugins array");
+    let gh = plugins.iter().find(|p| p["id"] == "github").expect("github plugin");
+    assert_eq!(gh["account_id"], "a1b2c3d4e5f60001");
+    assert!(!gh["accounts"].as_array().unwrap().is_empty());
+    assert!(!gh["fields"].as_array().unwrap().is_empty());
+    assert!(!gh["setup_steps"].as_array().unwrap().is_empty());
+
+    let (status, _, body) = http_get(addr, "/api/local/plugins/a1b2c3d4e5f60001/tools");
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let gh_tools: Value = serde_json::from_str(&body).expect("github hex tools JSON");
+    assert_eq!(gh_tools["reachable"], true);
+
+    let (status, _, body) = http_post(
+        addr,
+        "/api/local/plugins/accounts",
+        r#"{"service":"gmail","label":"Work Mail","fields":{"email":"user@example.com"},"secrets":{"app_password":"demo-secret-value"},"read_only":true,"enabled_harnesses":["eva","freehand"]}"#,
+    );
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let created: Value = serde_json::from_str(&body).expect("created account JSON");
+    assert_eq!(created["ok"], true);
+    let new_acc_id = created["account"]["id"].as_str().expect("new account id").to_string();
+    assert_eq!(new_acc_id.len(), 16, "account id should be 16 hex chars");
+    assert!(
+        !body.contains("demo-secret-value"),
+        "secret must never be echoed back in response"
+    );
+
+    let (status, _, body) = http_post(
+        addr,
+        &format!("/api/local/plugins/accounts/{new_acc_id}/test"),
+        "{}",
+    );
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let tested: Value = serde_json::from_str(&body).expect("tested account JSON");
+    assert_eq!(tested["ready"], true);
+
+    let (status, _, body) = http_put(
+        addr,
+        &format!("/api/local/plugins/accounts/{new_acc_id}"),
+        r#"{"read_only":false,"enabled_harnesses":["eva","freehand","omp"]}"#,
+    );
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let edited: Value = serde_json::from_str(&body).expect("edited account JSON");
+    assert_eq!(edited["account"]["read_only"], false);
+
+    let (status, _, body) = http_request(
+        addr,
+        "DELETE",
+        &format!("/api/local/plugins/accounts/{new_acc_id}"),
+        None,
+    );
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let deleted: Value = serde_json::from_str(&body).expect("deleted account JSON");
+    assert_eq!(deleted["ok"], true);
+
+    // Web Terminal presets + sessions lifecycle
+    let (status, _, body) = http_get(addr, "/api/local/terminal/presets");
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let presets: Value = serde_json::from_str(&body).expect("presets JSON");
+    assert_eq!(presets["enabled"], true);
+    assert!(presets["presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["id"] == "freehand-login-chatgpt"));
+
+    let (status, _, body) = http_post(
+        addr,
+        "/api/local/terminal/sessions",
+        r#"{"preset":"freehand-login-chatgpt","cols":96,"rows":30}"#,
+    );
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let created_term: Value = serde_json::from_str(&body).expect("created terminal JSON");
+    let term_id = created_term["session_id"].as_str().expect("session_id").to_string();
+    assert!(!created_term["ws_ticket"].as_str().unwrap().is_empty());
+    assert_eq!(created_term["cols"], 96);
+    assert_eq!(created_term["rows"], 30);
+
+    let (status, _, body) = http_request(
+        addr,
+        "DELETE",
+        &format!("/api/local/terminal/sessions/{term_id}"),
+        None,
+    );
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let closed_term: Value = serde_json::from_str(&body).expect("closed terminal JSON");
+    assert_eq!(closed_term["ok"], true);
+
+    handle.stop();
+}
+
+#[test]
+fn js_unit_checks_for_router_plugins_questions_and_terminal_ansi() {
+    let has_node = Command::new("node")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !has_node {
+        return;
+    }
+
+    let web_ui_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("web/ui");
+    let script = format!(
+        r##"
+import assert from "node:assert/strict";
+import {{ pathToFileURL }} from "node:url";
+
+const base = {base:?};
+const load = (name) => import(pathToFileURL(base + "/" + name).href);
+
+const router = await load("router.js");
+const parsed = router.parseHash("#/terminal?preset=freehand-login-chatgpt&cwd=/home/user/demo-repo");
+assert.equal(parsed.name, "terminal");
+assert.equal(parsed.params.preset, "freehand-login-chatgpt");
+assert.equal(parsed.params.cwd, "/home/user/demo-repo");
+assert.equal(router.routeMinLevel("terminal"), "work");
+
+const plugins = await load("view-plugins.js");
+assert.equal(
+  plugins.pluginAccountId({{ id: "github", account_id: "a1b2c3d4e5f60001", accounts: [{{ id: "ffff000011112222", ready: true }}] }}),
+  "a1b2c3d4e5f60001"
+);
+assert.equal(
+  plugins.pluginAccountId({{ id: "github", accounts: [{{ id: "1111222233334444", ready: false }}, {{ id: "5555666677778888", ready: true }}] }}),
+  "5555666677778888"
+);
+assert.equal(plugins.pluginAccountId({{ id: "github" }}), "github");
+
+const components = await load("components.js");
+const batch = {{
+  id: "qb-1",
+  title: "Setup choices",
+  questions: [
+    {{
+      id: "q1",
+      header: "Mode",
+      prompt: "Pick a mode",
+      multi_select: false,
+      options: [
+        {{ id: "fast", label: "Fast", recommended: false }},
+        {{ id: "safe", label: "Safe", recommended: true }}
+      ]
+    }},
+    {{
+      id: "q2",
+      header: "Checks",
+      prompt: "Pick checks",
+      multi_select: true,
+      options: [
+        {{ id: "unit", label: "Unit tests", recommended: true }},
+        {{ id: "scan", label: "Secret scan", recommended: true }}
+      ]
+    }}
+  ]
+}};
+const draft = components.initQuestionDraft(batch);
+assert.deepEqual(draft.q1.selected, ["safe"]);
+assert.deepEqual(draft.q2.selected, ["unit", "scan"]);
+const formatted = components.formatQuestionBatchAnswers(batch, {{
+  cancelled: false,
+  answers: [
+    {{ question_id: "q1", selected: ["safe"], custom_text: null }},
+    {{ question_id: "q2", selected: ["unit"], custom_text: "plus clippy" }}
+  ]
+}});
+assert.ok(formatted.includes("Safe"));
+assert.ok(formatted.includes("plus clippy"));
+
+const term = await load("view-terminal.js");
+const buf = new term.AnsiScreenBuffer(80, 24);
+buf.write("\x1b[1;32mReady\x1b[0m\r\nOpen https://example.com/auth/callback?code=123\r\n");
+const text = buf.plainText();
+assert.ok(text.includes("Ready"));
+assert.ok(text.includes("https://example.com/auth/callback?code=123"));
+assert.equal(buf.detectedUrls.length, 1);
+assert.equal(buf.detectedUrls[0], "https://example.com/auth/callback?code=123");
+assert.equal(term.keyEventToTerminalSequence({{ key: "Enter" }}), "\r");
+assert.equal(term.keyEventToTerminalSequence({{ key: "Backspace" }}), "\x7f");
+assert.equal(term.keyEventToTerminalSequence({{ key: "ArrowUp" }}), "\x1b[A");
+assert.equal(term.keyEventToTerminalSequence({{ key: "c", ctrlKey: true }}), "\x03");
+console.log("JS_UNIT_OK");
+"##,
+        base = web_ui_dir.to_string_lossy()
+    );
+
+    let out = Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(&script)
+        .output()
+        .expect("run node unit checks");
+    assert!(
+        out.status.success(),
+        "node JS unit checks failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("JS_UNIT_OK"),
+        "expected JS_UNIT_OK output"
     );
 }

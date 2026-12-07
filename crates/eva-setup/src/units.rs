@@ -30,6 +30,77 @@ pub struct LocalModelChoice {
     pub model: String,
 }
 
+/// Chat engine selected during setup for `eva.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatEngineChoice {
+    /// Eva's built-in Rust tool harness (`chat_engine = "harness"`).
+    #[default]
+    Harness,
+    /// Microsoft FreeHand CLI / ACP harness (`chat_engine = "freehand"`).
+    Freehand,
+}
+
+impl ChatEngineChoice {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChatEngineChoice::Harness => "harness",
+            ChatEngineChoice::Freehand => "freehand",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "harness" | "eva-harness" | "native" => Some(ChatEngineChoice::Harness),
+            "freehand" | "microsoft-freehand" => Some(ChatEngineChoice::Freehand),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for ChatEngineChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Optional `[freehand]` section written to `eva.toml` during setup.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FreehandConfigOptions {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_lane: Option<String>,
+}
+
+/// Host probe result when a `freehand` binary is found during setup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FreehandDetection {
+    pub binary: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Whether `freehand` can run directly on this platform (POSIX host).
+    pub ready: bool,
+    /// Plain-language status note shown during setup.
+    pub note: String,
+}
+
+/// A chat harness choice surfaced in [`crate::SetupPlan`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessOption {
+    pub id: String,
+    pub label: String,
+    pub available: bool,
+    pub recommended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
 /// Normalized string form of a path for deterministic hashing and ownership comparison.
 pub fn normalize_path_str(path: &Path) -> String {
     let raw = path.to_string_lossy();
@@ -542,6 +613,17 @@ pub fn render_default_config(local_model: Option<&LocalModelChoice>) -> String {
 
 /// Render a safe first-time `eva.toml` configuration listening on `127.0.0.1:<port>`.
 pub fn render_default_config_on_port(local_model: Option<&LocalModelChoice>, port: u16) -> String {
+    render_config_with_options(local_model, port, ChatEngineChoice::Harness, None)
+}
+
+/// Render a first-time `eva.toml` configuration with an explicit chat engine choice
+/// (`"harness"` or `"freehand"`) and optional `[freehand]` configuration block.
+pub fn render_config_with_options(
+    local_model: Option<&LocalModelChoice>,
+    port: u16,
+    chat_engine: ChatEngineChoice,
+    freehand: Option<&FreehandConfigOptions>,
+) -> String {
     let local_lane = match local_model {
         Some(choice) => format!(
             "[[lanes]]\n\
@@ -567,12 +649,51 @@ pub fn render_default_config_on_port(local_model: Option<&LocalModelChoice>, por
             .to_string(),
     };
 
+    let effective_freehand = match (chat_engine, freehand) {
+        (_, Some(fh)) => Some(fh.clone()),
+        (ChatEngineChoice::Freehand, None) => Some(FreehandConfigOptions {
+            enabled: true,
+            model: None,
+            effort: None,
+            provider: None,
+            local_lane: local_model.map(|_| "local".to_string()),
+        }),
+        (ChatEngineChoice::Harness, None) => None,
+    };
+
+    let freehand_block = match effective_freehand {
+        Some(fh) => {
+            let mut block = format!("\n[freehand]\nenabled = {}\n", fh.enabled);
+            if let Some(model) = fh.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                block.push_str(&format!("model = {}\n", toml_string(model)));
+            }
+            if let Some(effort) = fh.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                block.push_str(&format!("effort = {}\n", toml_string(effort)));
+            }
+            if let Some(provider) = fh.provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                block.push_str(&format!("provider = {}\n", toml_string(provider)));
+            }
+            if let Some(lane) = fh
+                .local_lane
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                block.push_str(&format!("local_lane = {}\n", toml_string(lane)));
+            }
+            block
+        }
+        None => String::new(),
+    };
+
+    let engine_str = chat_engine.as_str();
+
     format!(
         "# Default Eva configuration created by first-time setup.\n\
          # Listening on this computer only; no chat services are connected.\n\
          \n\
-         # Chat engine for conversations: \"harness\" uses Eva's own harness (\"classic\" is the other choice).\n\
-         chat_engine = \"harness\"\n\
+         # Chat engine for conversations: \"harness\" uses Eva's own harness, \"freehand\" uses Microsoft FreeHand (\"classic\" is also supported).\n\
+         chat_engine = \"{engine_str}\"\n\
          \n\
          # Extra words or names that start a live tool look-up (added to the built-in general words).\n\
          live_lookup_words = []\n\
@@ -595,7 +716,7 @@ pub fn render_default_config_on_port(local_model: Option<&LocalModelChoice>, por
          \n\
          [telegram]\n\
          enabled = false\n\
-         \n\
+         {freehand_block}\n\
          {local_lane}"
     )
 }

@@ -14,6 +14,189 @@ pub enum ChatEngine {
     Classic,
     /// Eva's built-in Rust agent harness (`eva-turns` / `eva-harness`).
     Harness,
+    /// Microsoft FreeHand interactive ACP / NDJSON agent harness.
+    #[serde(rename = "freehand")]
+    Freehand,
+}
+
+impl ChatEngine {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChatEngine::Classic => "classic",
+            ChatEngine::Harness => "harness",
+            ChatEngine::Freehand => "freehand",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "classic" => Some(ChatEngine::Classic),
+            "harness" => Some(ChatEngine::Harness),
+            "freehand" => Some(ChatEngine::Freehand),
+            _ => None,
+        }
+    }
+}
+
+/// Normalize a chat mode string (`"chat"`, `"plan"`, or `"build"`).
+pub fn normalize_chat_mode(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "chat" => Some("chat"),
+        "plan" => Some("plan"),
+        "build" => Some("build"),
+        _ => None,
+    }
+}
+
+/// Settings for Microsoft FreeHand integration under `[freehand]`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FreehandConfig {
+    /// Whether FreeHand is enabled for chat/planning turns.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Optional explicit path to the `freehand` binary.
+    #[serde(default)]
+    pub bin: Option<String>,
+    /// Optional model slug override passed to FreeHand.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Optional reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`).
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// Provider (`openai-responses`, `openai-chat`, `anthropic`, `copilot`).
+    #[serde(default)]
+    pub provider: Option<String>,
+    /// Optional OpenAI-compatible API base URL for `openai-chat` local models.
+    #[serde(default)]
+    pub api_base: Option<String>,
+    /// Optional Eva local lane ID to resolve `api_base` and `model` from.
+    #[serde(default)]
+    pub local_lane: Option<String>,
+    /// Whether thinking/reasoning tokens are enabled for local Qwen/llama.cpp models (default true).
+    #[serde(default = "default_true")]
+    pub enable_thinking: bool,
+    /// Optional context window override for local `openai-chat` models.
+    #[serde(default)]
+    pub context_window: Option<u64>,
+}
+
+impl Default for FreehandConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bin: None,
+            model: None,
+            effort: None,
+            provider: None,
+            api_base: None,
+            local_lane: None,
+            enable_thinking: true,
+            context_window: None,
+        }
+    }
+}
+
+/// Settings for Eva's interactive web terminal under `[terminal]`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalDaemonConfig {
+    /// Whether interactive web terminal sessions are enabled (default true).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Maximum concurrent terminal sessions (default 4).
+    #[serde(default = "default_terminal_max_sessions")]
+    pub max_sessions: usize,
+    /// Idle timeout in seconds before closing an inactive terminal session (default 1800).
+    #[serde(default = "default_terminal_idle_timeout_secs")]
+    pub idle_timeout_secs: u64,
+    /// Optional shell override (e.g. `/bin/bash`, `pwsh`).
+    #[serde(default)]
+    pub shell: Option<String>,
+    /// Optional default working directory (`~/` expanded).
+    #[serde(default)]
+    pub default_cwd: Option<String>,
+    /// Optional list of allowed root directories (`~/` expanded).
+    #[serde(default)]
+    pub allowed_cwd_roots: Vec<String>,
+}
+
+fn default_terminal_max_sessions() -> usize {
+    eva_terminal::DEFAULT_MAX_SESSIONS
+}
+
+fn default_terminal_idle_timeout_secs() -> u64 {
+    eva_terminal::DEFAULT_IDLE_TIMEOUT_SECS
+}
+
+impl Default for TerminalDaemonConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_sessions: default_terminal_max_sessions(),
+            idle_timeout_secs: default_terminal_idle_timeout_secs(),
+            shell: None,
+            default_cwd: None,
+            allowed_cwd_roots: Vec::new(),
+        }
+    }
+}
+
+impl TerminalDaemonConfig {
+    /// Convert daemon `[terminal]` config into an [`eva_terminal::TerminalConfig`].
+    pub fn to_terminal_config(&self) -> eva_terminal::TerminalConfig {
+        eva_terminal::TerminalConfig {
+            enabled: self.enabled,
+            max_sessions: self.max_sessions.max(1),
+            idle_timeout_secs: self.idle_timeout_secs,
+            ticket_ttl_secs: eva_terminal::DEFAULT_TICKET_TTL_SECS,
+            default_cwd: self
+                .default_cwd
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(expand_tilde),
+            shell: self
+                .shell
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            allowed_cwd_roots: self
+                .allowed_cwd_roots
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(expand_tilde)
+                .collect(),
+        }
+    }
+}
+
+/// Runtime override applied by `PUT /api/settings/harness` without requiring a daemon restart.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HarnessRuntimeChoice {
+    pub chat_engine: Option<ChatEngine>,
+    pub chat_mode: Option<String>,
+    pub freehand: Option<FreehandConfig>,
+}
+
+/// Shared interior-mutable runtime harness choice (mirrors [`LaneChoiceCell`]).
+#[derive(Clone, Debug, Default)]
+pub struct HarnessChoiceCell(Arc<RwLock<HarnessRuntimeChoice>>);
+
+impl HarnessChoiceCell {
+    pub fn get(&self) -> HarnessRuntimeChoice {
+        self.0
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|p| p.into_inner().clone())
+    }
+
+    pub fn set(&self, choice: HarnessRuntimeChoice) {
+        match self.0.write() {
+            Ok(mut g) => *g = choice,
+            Err(p) => *p.into_inner() = choice,
+        }
+    }
 }
 
 /// Optional per-agent overrides under `[agents.<id>]`.
@@ -198,12 +381,24 @@ pub struct EvaConfig {
     /// Extra words or names that trigger a live tool look-up (empty by default).
     #[serde(default)]
     pub live_lookup_words: Vec<String>,
-    /// Chat engine for agent turns: `"classic"` (default) or `"harness"`.
+    /// Chat engine for agent turns: `"classic"` (default), `"harness"`, or `"freehand"`.
     #[serde(default)]
     pub chat_engine: ChatEngine,
+    /// Default chat interaction mode (`"chat"`, `"plan"`, or `"build"`).
+    #[serde(default)]
+    pub chat_mode: Option<String>,
     /// Per-agent settings (`[agents.<id>]`), allowing one agent to opt into `"harness"` or set a workspace.
     #[serde(default)]
     pub agents: BTreeMap<String, AgentConfig>,
+    /// Microsoft FreeHand harness configuration (`[freehand]`).
+    #[serde(default)]
+    pub freehand: FreehandConfig,
+    /// Interactive Web Terminal configuration (`[terminal]`).
+    #[serde(default)]
+    pub terminal: TerminalDaemonConfig,
+    /// Runtime harness/FreeHand overrides updated via `PUT /api/settings/harness` without restart.
+    #[serde(skip)]
+    pub harness_choice: HarnessChoiceCell,
     #[serde(default)]
     pub server: ServerConfig,
     #[serde(default)]
@@ -1000,6 +1195,7 @@ impl EvaConfig {
         let mut next = load_config_str(txt)?;
         next.resolve_lane_keys_with(lookup_env, vault);
         next.lane_choice = self.lane_choice.clone();
+        next.harness_choice = self.harness_choice.clone();
         *self = next;
         Ok(())
     }
@@ -1011,12 +1207,46 @@ impl EvaConfig {
             .find(|l| matches!(l.kind, eva_router::LaneKind::Vertex { .. }))
     }
 
-    /// Effective chat engine for `dot_id`: per-agent override if set, else top-level `chat_engine`.
+    /// Active global chat engine, including any live update saved via `PUT /api/settings/harness`.
+    pub fn effective_chat_engine(&self) -> ChatEngine {
+        self.harness_choice
+            .get()
+            .chat_engine
+            .unwrap_or(self.chat_engine)
+    }
+
+    /// Active global default chat mode (`"chat"`, `"plan"`, or `"build"`).
+    pub fn effective_chat_mode(&self) -> String {
+        if let Some(mode) = self
+            .harness_choice
+            .get()
+            .chat_mode
+            .as_deref()
+            .and_then(normalize_chat_mode)
+        {
+            return mode.to_string();
+        }
+        self.chat_mode
+            .as_deref()
+            .and_then(normalize_chat_mode)
+            .unwrap_or("chat")
+            .to_string()
+    }
+
+    /// Active `[freehand]` config, including any live update saved via `PUT /api/settings/harness`.
+    pub fn effective_freehand(&self) -> FreehandConfig {
+        self.harness_choice
+            .get()
+            .freehand
+            .unwrap_or_else(|| self.freehand.clone())
+    }
+
+    /// Effective chat engine for `dot_id`: per-agent override if set, else active top-level `chat_engine`.
     pub fn chat_engine_for(&self, dot_id: &str) -> ChatEngine {
         self.agents
             .get(dot_id)
             .and_then(|a| a.chat_engine)
-            .unwrap_or(self.chat_engine)
+            .unwrap_or_else(|| self.effective_chat_engine())
     }
 
     /// Starter kit IDs whose skills are offered to `dot_id` in harness mode.
@@ -1435,7 +1665,11 @@ impl Default for EvaConfig {
             owner_name: String::new(),
             live_lookup_words: Vec::new(),
             chat_engine: ChatEngine::Classic,
+            chat_mode: None,
             agents: BTreeMap::new(),
+            freehand: FreehandConfig::default(),
+            terminal: TerminalDaemonConfig::default(),
+            harness_choice: HarnessChoiceCell::default(),
             server: ServerConfig::default(),
             workbench: WorkbenchPluginConfig::default(),
             telegram: TelegramConfig::default(),
@@ -1520,6 +1754,104 @@ pub fn load_config_str(txt: &str) -> Result<EvaConfig, toml::de::Error> {
     let mut cfg: EvaConfig = toml::from_str(txt)?;
     cfg.lanes_override_models = !cfg.lanes.is_empty() && has_models;
     Ok(cfg)
+}
+
+/// Atomically persist `chat_engine`, `chat_mode`, and `[freehand]` settings into `<data_dir>/eva.toml`
+/// while preserving all unrelated sections and keys.
+pub fn persist_harness_settings_to_toml(
+    data_dir: &Path,
+    chat_engine: ChatEngine,
+    chat_mode: &str,
+    freehand: &FreehandConfig,
+) -> Result<PathBuf, String> {
+    fs::create_dir_all(data_dir)
+        .map_err(|e| format!("Could not prepare settings folder {}: {e}", data_dir.display()))?;
+    let path = data_dir.join("eva.toml");
+    let mut root: toml::map::Map<String, toml::Value> = if path.is_file() {
+        let raw = fs::read_to_string(&path)
+            .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+        if raw.trim().is_empty() {
+            toml::map::Map::new()
+        } else {
+            let val: toml::Value = toml::from_str(&raw)
+                .map_err(|e| format_toml_parse_error(&path, &raw, &e))?;
+            match val {
+                toml::Value::Table(t) => t,
+                _ => {
+                    return Err(format!(
+                        "Settings file {} must contain a TOML table.",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    } else {
+        toml::map::Map::new()
+    };
+
+    root.insert(
+        "chat_engine".to_string(),
+        toml::Value::String(chat_engine.as_str().to_string()),
+    );
+    let clean_mode = normalize_chat_mode(chat_mode).unwrap_or("chat");
+    root.insert(
+        "chat_mode".to_string(),
+        toml::Value::String(clean_mode.to_string()),
+    );
+
+    let mut fh_table = match root.remove("freehand") {
+        Some(toml::Value::Table(t)) => t,
+        _ => toml::map::Map::new(),
+    };
+    fh_table.insert(
+        "enabled".to_string(),
+        toml::Value::Boolean(freehand.enabled || chat_engine == ChatEngine::Freehand),
+    );
+    fh_table.insert(
+        "enable_thinking".to_string(),
+        toml::Value::Boolean(freehand.enable_thinking),
+    );
+    set_opt_toml_string(&mut fh_table, "bin", freehand.bin.as_deref());
+    set_opt_toml_string(&mut fh_table, "provider", freehand.provider.as_deref());
+    set_opt_toml_string(&mut fh_table, "model", freehand.model.as_deref());
+    set_opt_toml_string(&mut fh_table, "effort", freehand.effort.as_deref());
+    set_opt_toml_string(&mut fh_table, "api_base", freehand.api_base.as_deref());
+    set_opt_toml_string(&mut fh_table, "local_lane", freehand.local_lane.as_deref());
+    match freehand.context_window {
+        Some(cw) if cw > 0 => {
+            fh_table.insert("context_window".to_string(), toml::Value::Integer(cw as i64));
+        }
+        _ => {
+            fh_table.remove("context_window");
+        }
+    }
+    root.insert("freehand".to_string(), toml::Value::Table(fh_table));
+
+    let rendered = toml::to_string_pretty(&toml::Value::Table(root))
+        .map_err(|e| format!("Could not format eva.toml: {e}"))?;
+    let tmp = data_dir.join(format!(".eva.toml.tmp.{}", uuid::Uuid::new_v4().simple()));
+    fs::write(&tmp, rendered.as_bytes())
+        .map_err(|e| format!("Could not write temporary settings file: {e}"))?;
+    if let Err(e) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Could not update {}: {e}", path.display()));
+    }
+    Ok(path)
+}
+
+fn set_opt_toml_string(
+    table: &mut toml::map::Map<String, toml::Value>,
+    key: &str,
+    val: Option<&str>,
+) {
+    match val.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => {
+            table.insert(key.to_string(), toml::Value::String(s.to_string()));
+        }
+        None => {
+            table.remove(key);
+        }
+    }
 }
 
 /// An unknown key found in `eva.toml`, with the nearest known sibling key when one is close.
@@ -1672,7 +2004,10 @@ const TOP_KEYS: &[&str] = &[
     "owner_name",
     "live_lookup_words",
     "chat_engine",
+    "chat_mode",
     "agents",
+    "freehand",
+    "terminal",
     "server",
     "workbench",
     "telegram",
@@ -1689,6 +2024,25 @@ const TOP_KEYS: &[&str] = &[
     "evidence_gate",
 ];
 const AGENT_KEYS: &[&str] = &["chat_engine", "workspace", "kits", "plugins"];
+const FREEHAND_KEYS: &[&str] = &[
+    "enabled",
+    "bin",
+    "model",
+    "effort",
+    "provider",
+    "api_base",
+    "local_lane",
+    "enable_thinking",
+    "context_window",
+];
+const TERMINAL_KEYS: &[&str] = &[
+    "enabled",
+    "max_sessions",
+    "idle_timeout_secs",
+    "shell",
+    "default_cwd",
+    "allowed_cwd_roots",
+];
 const CHAT_KEYS: &[&str] = &["approval_wait_secs", "fallback_to_classic"];
 const ROUTER_KEYS: &[&str] = &["cli_timeout_grace_secs"];
 const EVIDENCE_GATE_KEYS: &[&str] = &["judges", "timeout_secs", "small_checks"];
@@ -1941,6 +2295,12 @@ pub fn find_unknown_keys(raw: &toml::Value) -> Vec<UnknownKey> {
     if let Some(t) = root.get("evidence_gate").and_then(toml::Value::as_table) {
         check_table_keys(t, "evidence_gate", EVIDENCE_GATE_KEYS, &mut out);
     }
+    if let Some(t) = root.get("freehand").and_then(toml::Value::as_table) {
+        check_table_keys(t, "freehand", FREEHAND_KEYS, &mut out);
+    }
+    if let Some(t) = root.get("terminal").and_then(toml::Value::as_table) {
+        check_table_keys(t, "terminal", TERMINAL_KEYS, &mut out);
+    }
 
     out
 }
@@ -2148,10 +2508,7 @@ impl LoadedConfig {
             Some(p) => lines.push(format!("Settings file: {}", p.display())),
             None => lines.push("Settings file: none, using defaults".to_string()),
         }
-        let engine = match self.config.chat_engine {
-            ChatEngine::Classic => "classic",
-            ChatEngine::Harness => "harness",
-        };
+        let engine = self.config.effective_chat_engine().as_str();
         lines.push(format!("Chat engine: {engine}"));
         lines.push("Model lanes:".to_string());
         for lane in &self.lane_statuses {

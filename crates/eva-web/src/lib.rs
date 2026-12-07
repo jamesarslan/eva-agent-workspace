@@ -117,6 +117,13 @@ const ASSETS: &[(&str, Asset)] = &[
         },
     ),
     (
+        "css/terminal.css",
+        Asset {
+            bytes: include_bytes!("../web/css/terminal.css"),
+            content_type: "text/css; charset=utf-8",
+        },
+    ),
+    (
         "ui/theme-boot.js",
         Asset {
             bytes: include_bytes!("../web/ui/theme-boot.js"),
@@ -253,6 +260,13 @@ const ASSETS: &[(&str, Asset)] = &[
         "ui/view-projects.js",
         Asset {
             bytes: include_bytes!("../web/ui/view-projects.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/view-terminal.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/view-terminal.js"),
             content_type: "application/javascript; charset=utf-8",
         },
     ),

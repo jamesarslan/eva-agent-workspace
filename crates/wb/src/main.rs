@@ -1724,6 +1724,20 @@ fn run_interactive_wizard(initial_repo: Option<PathBuf>) -> Result<(), String> {
     if has_cli("codex") {
         choices.push(("codex-cli".into(), "OpenAI Codex CLI (`codex exec --full-auto`)".into(), String::new(), String::new()));
     }
+    if has_cli("freehand") {
+        choices.push(("freehand".into(), "Microsoft FreeHand (configured default / ChatGPT plan)".into(), String::new(), String::new()));
+        choices.push(("freehand-claude".into(), "Microsoft FreeHand -> Anthropic (`--provider anthropic`)".into(), String::new(), String::new()));
+        choices.push(("freehand-copilot".into(), "Microsoft FreeHand -> GitHub Copilot (`--provider copilot`)".into(), String::new(), String::new()));
+        for ep in &eps {
+            let mdl = ep.models.first().cloned().unwrap_or_else(|| "local-model".into());
+            choices.push((
+                "freehand-local".into(),
+                format!("Microsoft FreeHand (Local OpenAI-compatible: {mdl} @ {})", ep.url),
+                ep.url.clone(),
+                mdl,
+            ));
+        }
+    }
     for ep in &eps {
         let mdl = ep.models.first().cloned().unwrap_or_else(|| "local-model".into());
         choices.push((

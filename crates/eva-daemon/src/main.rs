@@ -19,12 +19,14 @@ mod custom_routines;
 mod db;
 mod evidence_gate;
 mod factories_api;
+mod freehand_chat;
 mod harness_chat;
 mod job_files;
 mod local;
 mod local_socket;
 mod makers_api;
 mod mcp_api;
+mod mcp_server_api;
 mod memory;
 mod model_order;
 mod notes;
@@ -36,6 +38,7 @@ mod phone_pair;
 mod policy;
 mod projects;
 mod projects_api;
+mod questions_api;
 mod remote_machines;
 mod route;
 mod router;
@@ -46,6 +49,7 @@ mod sessions_api;
 mod speech;
 mod telegram;
 mod templates_api;
+mod terminal_api;
 mod tg_format;
 mod wb_plugin;
 mod work_level_api;
@@ -97,6 +101,10 @@ struct AppState {
     auth_limiter: Arc<auth_limit::AuthRateLimiter>,
     /// The one-time code waiting for a phone, and the last phone that connected.
     phone: phone_pair::PhonePairing,
+    /// Structured multi-question batches and live task checklists across chat harnesses and MCP.
+    questions: Arc<questions_api::QuestionBroker>,
+    /// Interactive PTY session manager for the Web Terminal.
+    terminal: Arc<eva_terminal::TerminalManager>,
 }
 
 /// Constant-time comparison: run time depends only on `expected`'s length, never on where bytes differ.
@@ -356,6 +364,11 @@ fn health_features(local_socket: bool, cfg: &EvaConfig) -> Vec<&'static str> {
     // A waiting run's approval card names its folder and agent (`run` in the payload), and
     // `POST /api/approvals/{id}/decide` takes changed ones as `overrides`.
     f.push("run_approval_changes");
+    f.push("freehand");
+    f.push("questions");
+    f.push("terminal");
+    f.push("mcp_server");
+    f.push("plugin_crud");
     f
 }
 
@@ -557,6 +570,46 @@ struct ChatInput {
     thread_id: String,
     #[serde(default)]
     notices: Option<String>,
+    #[serde(default)]
+    chat_engine: Option<String>,
+    #[serde(default)]
+    chat_mode: Option<String>,
+}
+
+fn parse_chat_turn_overrides(
+    body: &ChatInput,
+) -> Result<(Option<config::ChatEngine>, Option<String>), Response> {
+    let chat_engine = match body.chat_engine.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(raw) => match config::ChatEngine::parse(raw) {
+            Some(engine) => Some(engine),
+            None => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": format!("Unknown chat_engine `{raw}` (expected harness|freehand|classic)")
+                    })),
+                )
+                    .into_response());
+            }
+        },
+    };
+    let chat_mode = match body.chat_mode.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(raw) => match config::normalize_chat_mode(raw) {
+            Some(mode) => Some(mode.to_string()),
+            None => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": format!("Unknown chat_mode `{raw}` (expected chat|plan|build)")
+                    })),
+                )
+                    .into_response());
+            }
+        },
+    };
+    Ok((chat_engine, chat_mode))
 }
 
 #[derive(Deserialize)]
@@ -682,13 +735,36 @@ async fn api_chat_dot(
     if user_text.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "Empty message"}))).into_response();
     }
+    let (chat_engine, chat_mode) = match parse_chat_turn_overrides(&body) {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
     let separate = is_separate_notices(body.notices.as_deref());
     let cfg = Arc::clone(&st.cfg);
     let db = st.db.clone();
     let tid = body.thread_id.clone();
+    st.questions.set_active_thread(&dot_id, &tid);
+    let turn_opts = agent::TurnRunOptions {
+        chat_engine,
+        chat_mode,
+        questions: Some(Arc::clone(&st.questions)),
+        local_mcp_url: Some(freehand_chat::local_mcp_url_for_bind(&st.cfg.server.bind)),
+        api_bearer: st.api_bearer.clone(),
+    };
     let res = tokio::task::spawn_blocking(move || {
         let rec = activity::TurnRecorder::start(&db, &dot_id, &tid, Box::new(|_| {}));
-        activity::run_turn_recorded(&cfg, &db, &dot_id, &tid, &actor, &user_text, &router::no_progress, &rec)
+        activity::run_turn_recorded_with_options(
+            &cfg,
+            &db,
+            &dot_id,
+            &tid,
+            &actor,
+            &user_text,
+            &router::no_progress,
+            &crate::harness_chat::no_delta,
+            &rec,
+            turn_opts,
+        )
     })
     .await
     .unwrap_or_else(|_| Err("chat task panicked".into()));
@@ -791,23 +867,86 @@ async fn api_chat_dot_stream(
     if user_text.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "Empty message"}))).into_response();
     }
+    let (chat_engine, chat_mode) = match parse_chat_turn_overrides(&body) {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
     let separate = is_separate_notices(body.notices.as_deref());
     let (tx, rx) = mpsc::unbounded_channel::<Event>();
     let cfg = Arc::clone(&st.cfg);
     let db = st.db.clone();
     let tid = body.thread_id;
+    let questions = Arc::clone(&st.questions);
+    questions.set_active_thread(&dot_id, &tid);
+    let turn_opts = agent::TurnRunOptions {
+        chat_engine,
+        chat_mode,
+        questions: Some(Arc::clone(&questions)),
+        local_mcp_url: Some(freehand_chat::local_mcp_url_for_bind(&st.cfg.server.bind)),
+        api_bearer: st.api_bearer.clone(),
+    };
     // Detached on purpose: if the client disconnects, sends fail silently and the turn still completes + saves.
     tokio::spawn(async move {
+        let mut broker_rx = questions.subscribe();
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let fwd_tx = tx.clone();
+        let fwd_dot = dot_id.clone();
+        let fwd_tid = tid.clone();
+        let forwarder = tokio::spawn(async move {
+            let forward_one = |ev: questions_api::BrokerEvent| match ev {
+                questions_api::BrokerEvent::QuestionsPending {
+                    dot_id: d,
+                    thread_id: t,
+                    batch,
+                } if d == fwd_dot && t == fwd_tid => {
+                    let _ = fwd_tx.send(sse_event(
+                        "questions",
+                        &json!({ "batch": batch, "dot_id": d, "thread_id": t }),
+                    ));
+                }
+                questions_api::BrokerEvent::TodoUpdated {
+                    dot_id: d,
+                    thread_id: t,
+                    items,
+                } if d == fwd_dot && t == fwd_tid => {
+                    let _ = fwd_tx.send(sse_event("todo", &json!({ "items": items })));
+                }
+                _ => {}
+            };
+            loop {
+                tokio::select! {
+                    recv = broker_rx.recv() => match recv {
+                        Ok(ev) => forward_one(ev),
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    },
+                    _ = &mut stop_rx => {
+                        while let Ok(ev) = broker_rx.try_recv() {
+                            forward_one(ev);
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+
         let status_tx = tx.clone();
         let activity_tx = tx.clone();
         let delta_tx = tx.clone();
+        let snap_questions = Arc::clone(&questions);
+        let snap_dot = dot_id.clone();
+        let snap_tid = tid.clone();
         let res = tokio::task::spawn_blocking(move || {
             let rec = activity::TurnRecorder::start(
                 &db,
                 &dot_id,
                 &tid,
                 Box::new(move |snap| {
-                    let _ = activity_tx.send(sse_event("activity", &json!(snap)));
+                    let mut enriched = snap.clone();
+                    enriched.pending_questions =
+                        snap_questions.list_pending(Some(&snap_dot), Some(&snap_tid));
+                    enriched.todos = snap_questions.get_todos(&snap_dot, &snap_tid);
+                    let _ = activity_tx.send(sse_event("activity", &json!(enriched)));
                 }),
             );
             let progress = |stage: &str, text: &str, model: Option<&str>| {
@@ -819,8 +958,8 @@ async fn api_chat_dot_stream(
                 streamed.borrow_mut().push_str(text);
                 emit_filtered_delta(&filter, &delta_tx, text);
             };
-            let turn_res = activity::run_turn_recorded_streaming(
-                &cfg, &db, &dot_id, &tid, &actor, &user_text, &progress, &on_delta, &rec,
+            let turn_res = activity::run_turn_recorded_with_options(
+                &cfg, &db, &dot_id, &tid, &actor, &user_text, &progress, &on_delta, &rec, turn_opts,
             );
             note_streamed_text(&streamed.borrow());
             if turn_res.is_ok() {
@@ -830,6 +969,8 @@ async fn api_chat_dot_stream(
         })
         .await
         .unwrap_or_else(|_| Err("chat task panicked".into()));
+        let _ = stop_tx.send(());
+        let _ = forwarder.await;
         let terminal = match res {
             Ok((saved, adc_reauth)) => {
                 let view = saved.for_notices_mode(separate);
@@ -869,7 +1010,7 @@ async fn api_thread_activity(
     if let Err(e) = check_cf_access(&st.cfg, &headers) {
         return e.into_response();
     }
-    match activity::thread_snapshot(&st.db, &dot_id, &tq.thread_id) {
+    match activity::thread_snapshot_with_broker(&st.db, &dot_id, &tq.thread_id, &st.questions) {
         Ok(snap) => Json(json!({
             "dot_id": dot_id,
             "thread_id": tq.thread_id,
@@ -1391,6 +1532,19 @@ async fn main() {
         .as_deref()
         .and_then(|s| normalize_bearer(Some(s)))
         .map(Arc::from);
+    let questions = Arc::new(questions_api::QuestionBroker::new());
+    let terminal = terminal_api::build_terminal_manager(&cfg, db.clone());
+    {
+        let reaper = Arc::clone(&terminal);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                let _ = reaper.reap_idle_sessions();
+            }
+        });
+    }
     let state = AppState {
         cfg: Arc::clone(&cfg),
         db,
@@ -1399,6 +1553,8 @@ async fn main() {
         local_socket: unix_listener.is_some(),
         auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()),
         phone: Default::default(),
+        questions,
+        terminal,
     };
     let bearer_enforced = state.api_bearer.is_some();
     if let Some(ul) = unix_listener {
@@ -1528,7 +1684,15 @@ fn build_router(state: AppState) -> Router {
             model_order::BY_APP,
             Some(model_order_hook(Arc::clone(&state.cfg), Arc::clone(&state.health_cache))),
         ))
-        .merge(local::routes(Arc::clone(&state.cfg)))
+        .merge(local::routes_with_data_dir(Arc::clone(&state.cfg), state.db.data_dir()))
+        .merge(freehand_chat::routes(Arc::clone(&state.cfg), state.db.clone()))
+        .merge(questions_api::routes(Arc::clone(&state.cfg), Arc::clone(&state.questions)))
+        .merge(mcp_server_api::routes(
+            Arc::clone(&state.cfg),
+            state.db.clone(),
+            Arc::clone(&state.questions),
+        ))
+        .merge(terminal_api::rest_routes(Arc::clone(&state.cfg), Arc::clone(&state.terminal)))
         .merge(sessions_api::routes(Arc::clone(&state.cfg)))
         .merge(templates_api::routes(Arc::clone(&state.cfg)))
         .merge(mcp_api::routes(Arc::clone(&state.cfg), state.db.data_dir()))
@@ -1542,8 +1706,8 @@ fn build_router(state: AppState) -> Router {
                 .delete(phone_pair::api_cancel),
         )
         .route("/api/local/phone/addresses", delete(phone_pair::api_forget))
-        // only the static sign-in shell/assets, /api/health and the phone's one-time code claim
-        // below stay reachable without a token.
+        // only the static sign-in shell/assets, /api/health, the phone's one-time code claim,
+        // and the ticket-authenticated Web Terminal socket below stay outside `require_api_bearer`.
         .route_layer(middleware::from_fn_with_state(state.clone(), require_api_bearer))
         .route("/", get(index_html))
         .route("/sw.js", get(dashboard_sw))
@@ -1553,6 +1717,11 @@ fn build_router(state: AppState) -> Router {
         .route("/app/{*path}", get(app_asset))
         .route("/api/health", get(api_health))
         .route("/api/pair/claim", post(phone_pair::api_claim))
+        .merge(terminal_api::ws_routes(
+            Arc::clone(&state.cfg),
+            Arc::clone(&state.terminal),
+            normalize_bearer(state.api_bearer.as_deref()).is_some(),
+        ))
         .with_state(state)
 }
 
@@ -1736,6 +1905,10 @@ mod tests {
             local_socket: false,
             auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()),
             phone: Default::default(),
+            questions: Arc::new(questions_api::QuestionBroker::new()),
+            terminal: Arc::new(eva_terminal::TerminalManager::new(
+                eva_terminal::TerminalConfig::default(),
+            )),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -1792,6 +1965,10 @@ mod tests {
             local_socket: false,
             auth_limiter: Arc::new(auth_limit::AuthRateLimiter::new(20, Duration::from_secs(60))),
             phone: Default::default(),
+            questions: Arc::new(questions_api::QuestionBroker::new()),
+            terminal: Arc::new(eva_terminal::TerminalManager::new(
+                eva_terminal::TerminalConfig::default(),
+            )),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -1864,6 +2041,10 @@ mod tests {
             local_socket: false,
             auth_limiter: Arc::new(auth_limit::AuthRateLimiter::new(3, Duration::from_secs(60))),
             phone: Default::default(),
+            questions: Arc::new(questions_api::QuestionBroker::new()),
+            terminal: Arc::new(eva_terminal::TerminalManager::new(
+                eva_terminal::TerminalConfig::default(),
+            )),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -1934,7 +2115,9 @@ mod tests {
         cfg.models.tier4_fedora_local.base_url = "http://127.0.0.1:1/v1".into();
         let db = EvaDb::open(dir.join("eva.db")).unwrap();
         activity::recover_interrupted(&db).unwrap();
-        AppState { cfg: Arc::new(cfg), db, health_cache: Arc::new(RwLock::new(CachedSystemHealth::default())), api_bearer: test_bearer(), local_socket: false, auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()), phone: Default::default() }
+        let cfg = Arc::new(cfg);
+        let terminal = terminal_api::build_terminal_manager(&cfg, db.clone());
+        AppState { cfg, db, health_cache: Arc::new(RwLock::new(CachedSystemHealth::default())), api_bearer: test_bearer(), local_socket: false, auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()), phone: Default::default(), questions: Arc::new(questions_api::QuestionBroker::new()), terminal }
     }
 
     /// (event, data) frames of an SSE body, `: ping` comments dropped.
@@ -2046,6 +2229,10 @@ mod tests {
             local_socket: false,
             auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()),
             phone: Default::default(),
+            questions: Arc::new(questions_api::QuestionBroker::new()),
+            terminal: Arc::new(eva_terminal::TerminalManager::new(
+                eva_terminal::TerminalConfig::default(),
+            )),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -3008,6 +3195,10 @@ mod tests {
             local_socket: false,
             auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()),
             phone: Default::default(),
+            questions: Arc::new(questions_api::QuestionBroker::new()),
+            terminal: Arc::new(eva_terminal::TerminalManager::new(
+                eva_terminal::TerminalConfig::default(),
+            )),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -3102,6 +3293,10 @@ mod tests {
             local_socket: false,
             auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()),
             phone: Default::default(),
+            questions: Arc::new(questions_api::QuestionBroker::new()),
+            terminal: Arc::new(eva_terminal::TerminalManager::new(
+                eva_terminal::TerminalConfig::default(),
+            )),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -3156,6 +3351,10 @@ mod tests {
             local_socket: false,
             auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()),
             phone: Default::default(),
+            questions: Arc::new(questions_api::QuestionBroker::new()),
+            terminal: Arc::new(eva_terminal::TerminalManager::new(
+                eva_terminal::TerminalConfig::default(),
+            )),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -3240,6 +3439,10 @@ mod tests {
             local_socket: false,
             auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()),
             phone: Default::default(),
+            questions: Arc::new(questions_api::QuestionBroker::new()),
+            terminal: Arc::new(eva_terminal::TerminalManager::new(
+                eva_terminal::TerminalConfig::default(),
+            )),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -3299,6 +3502,10 @@ mod tests {
             local_socket: false,
             auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()),
             phone: Default::default(),
+            questions: Arc::new(questions_api::QuestionBroker::new()),
+            terminal: Arc::new(eva_terminal::TerminalManager::new(
+                eva_terminal::TerminalConfig::default(),
+            )),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -3374,6 +3581,10 @@ mod tests {
             local_socket: false,
             auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()),
             phone: Default::default(),
+            questions: Arc::new(questions_api::QuestionBroker::new()),
+            terminal: Arc::new(eva_terminal::TerminalManager::new(
+                eva_terminal::TerminalConfig::default(),
+            )),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -3439,6 +3650,10 @@ mod tests {
             local_socket: false,
             auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()),
             phone: Default::default(),
+            questions: Arc::new(questions_api::QuestionBroker::new()),
+            terminal: Arc::new(eva_terminal::TerminalManager::new(
+                eva_terminal::TerminalConfig::default(),
+            )),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -3546,6 +3761,10 @@ mod tests {
             local_socket: false,
             auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()),
             phone: Default::default(),
+            questions: Arc::new(questions_api::QuestionBroker::new()),
+            terminal: Arc::new(eva_terminal::TerminalManager::new(
+                eva_terminal::TerminalConfig::default(),
+            )),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -3646,6 +3865,10 @@ mod tests {
             local_socket: false,
             auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()),
             phone: Default::default(),
+            questions: Arc::new(questions_api::QuestionBroker::new()),
+            terminal: Arc::new(eva_terminal::TerminalManager::new(
+                eva_terminal::TerminalConfig::default(),
+            )),
         };
         let l_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_a = format!("http://{}", l_a.local_addr().unwrap());
@@ -3733,6 +3956,10 @@ mod tests {
             local_socket: false,
             auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()),
             phone: Default::default(),
+            questions: Arc::new(questions_api::QuestionBroker::new()),
+            terminal: Arc::new(eva_terminal::TerminalManager::new(
+                eva_terminal::TerminalConfig::default(),
+            )),
         };
         let l_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_b = format!("http://{}", l_b.local_addr().unwrap());
@@ -3807,6 +4034,10 @@ mod tests {
             local_socket: false,
             auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()),
             phone: Default::default(),
+            questions: Arc::new(questions_api::QuestionBroker::new()),
+            terminal: Arc::new(eva_terminal::TerminalManager::new(
+                eva_terminal::TerminalConfig::default(),
+            )),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -3908,6 +4139,10 @@ mod tests {
             local_socket: false,
             auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()),
             phone: Default::default(),
+            questions: Arc::new(questions_api::QuestionBroker::new()),
+            terminal: Arc::new(eva_terminal::TerminalManager::new(
+                eva_terminal::TerminalConfig::default(),
+            )),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -3990,6 +4225,10 @@ mod tests {
             local_socket: false,
             auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()),
             phone: Default::default(),
+            questions: Arc::new(questions_api::QuestionBroker::new()),
+            terminal: Arc::new(eva_terminal::TerminalManager::new(
+                eva_terminal::TerminalConfig::default(),
+            )),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -4076,6 +4315,10 @@ mod tests {
             local_socket: false,
             auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()),
             phone: Default::default(),
+            questions: Arc::new(questions_api::QuestionBroker::new()),
+            terminal: Arc::new(eva_terminal::TerminalManager::new(
+                eva_terminal::TerminalConfig::default(),
+            )),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -4298,6 +4541,10 @@ for raw in sys.stdin:
             local_socket: false,
             auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()),
             phone: Default::default(),
+            questions: Arc::new(questions_api::QuestionBroker::new()),
+            terminal: Arc::new(eva_terminal::TerminalManager::new(
+                eva_terminal::TerminalConfig::default(),
+            )),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -4627,6 +4874,10 @@ for raw in sys.stdin:
             local_socket: false,
             auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()),
             phone: Default::default(),
+            questions: Arc::new(questions_api::QuestionBroker::new()),
+            terminal: Arc::new(eva_terminal::TerminalManager::new(
+                eva_terminal::TerminalConfig::default(),
+            )),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -5261,6 +5512,10 @@ for raw in sys.stdin:
             local_socket: false,
             auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()),
             phone: Default::default(),
+            questions: Arc::new(questions_api::QuestionBroker::new()),
+            terminal: Arc::new(eva_terminal::TerminalManager::new(
+                eva_terminal::TerminalConfig::default(),
+            )),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -5450,6 +5705,10 @@ for raw in sys.stdin:
             local_socket: false,
             auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()),
             phone: Default::default(),
+            questions: Arc::new(questions_api::QuestionBroker::new()),
+            terminal: Arc::new(eva_terminal::TerminalManager::new(
+                eva_terminal::TerminalConfig::default(),
+            )),
         };
         let listener_short = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_short = format!("http://{}", listener_short.local_addr().unwrap());
@@ -5647,6 +5906,10 @@ for raw in sys.stdin:
             local_socket: false,
             auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()),
             phone: Default::default(),
+            questions: Arc::new(questions_api::QuestionBroker::new()),
+            terminal: Arc::new(eva_terminal::TerminalManager::new(
+                eva_terminal::TerminalConfig::default(),
+            )),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -5895,6 +6158,10 @@ for raw in sys.stdin:
             local_socket: false,
             auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()),
             phone: Default::default(),
+            questions: Arc::new(questions_api::QuestionBroker::new()),
+            terminal: Arc::new(eva_terminal::TerminalManager::new(
+                eva_terminal::TerminalConfig::default(),
+            )),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -6099,6 +6366,10 @@ for raw in sys.stdin:
             local_socket: false,
             auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()),
             phone: Default::default(),
+            questions: Arc::new(questions_api::QuestionBroker::new()),
+            terminal: Arc::new(eva_terminal::TerminalManager::new(
+                eva_terminal::TerminalConfig::default(),
+            )),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -6650,6 +6921,10 @@ for raw in sys.stdin:
             local_socket: true,
             auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()),
             phone: Default::default(),
+            questions: Arc::new(questions_api::QuestionBroker::new()),
+            terminal: Arc::new(eva_terminal::TerminalManager::new(
+                eva_terminal::TerminalConfig::default(),
+            )),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -6957,6 +7232,10 @@ for raw in sys.stdin:
             local_socket: false,
             auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()),
             phone: Default::default(),
+            questions: Arc::new(questions_api::QuestionBroker::new()),
+            terminal: Arc::new(eva_terminal::TerminalManager::new(
+                eva_terminal::TerminalConfig::default(),
+            )),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -7071,6 +7350,10 @@ for raw in sys.stdin:
             local_socket: false,
             auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()),
             phone: Default::default(),
+            questions: Arc::new(questions_api::QuestionBroker::new()),
+            terminal: Arc::new(eva_terminal::TerminalManager::new(
+                eva_terminal::TerminalConfig::default(),
+            )),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -7154,6 +7437,10 @@ for raw in sys.stdin:
             local_socket: false,
             auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()),
             phone: Default::default(),
+            questions: Arc::new(questions_api::QuestionBroker::new()),
+            terminal: Arc::new(eva_terminal::TerminalManager::new(
+                eva_terminal::TerminalConfig::default(),
+            )),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -7262,6 +7549,10 @@ for raw in sys.stdin:
             local_socket: false,
             auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()),
             phone: Default::default(),
+            questions: Arc::new(questions_api::QuestionBroker::new()),
+            terminal: Arc::new(eva_terminal::TerminalManager::new(
+                eva_terminal::TerminalConfig::default(),
+            )),
         };
         let listener_h = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_h = format!("http://{}", listener_h.local_addr().unwrap());
@@ -7332,6 +7623,10 @@ for raw in sys.stdin:
             local_socket: false,
             auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()),
             phone: Default::default(),
+            questions: Arc::new(questions_api::QuestionBroker::new()),
+            terminal: Arc::new(eva_terminal::TerminalManager::new(
+                eva_terminal::TerminalConfig::default(),
+            )),
         };
         let listener_c = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_c = format!("http://{}", listener_c.local_addr().unwrap());
@@ -7444,6 +7739,10 @@ for raw in sys.stdin:
             local_socket: false,
             auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()),
             phone: Default::default(),
+            questions: Arc::new(questions_api::QuestionBroker::new()),
+            terminal: Arc::new(eva_terminal::TerminalManager::new(
+                eva_terminal::TerminalConfig::default(),
+            )),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -9330,6 +9629,10 @@ for raw in sys.stdin:
             local_socket: false,
             auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()),
             phone: Default::default(),
+            questions: Arc::new(questions_api::QuestionBroker::new()),
+            terminal: Arc::new(eva_terminal::TerminalManager::new(
+                eva_terminal::TerminalConfig::default(),
+            )),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -9400,6 +9703,121 @@ for raw in sys.stdin:
         assert_eq!(got[1].1["code"], "unknown_profile");
         let audit = db.list_audit(10).unwrap();
         assert!(audit.iter().any(|a| a.action == "workbench_first_pick_changed" && a.actor == "local-socket"), "{audit:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn new_freehand_questions_mcp_terminal_routes_require_bearer_and_advertise_features() {
+        let dir = std::env::temp_dir().join(format!("eva-d-v2-routes-{}", uuid::Uuid::new_v4().simple()));
+        let mut state = offline_state(&dir);
+        let mut cfg = (*state.cfg).clone();
+        cfg.freehand.bin = Some(dir.join("no-such-freehand").display().to_string());
+        cfg.models.tier2_windows_gpu.enabled = false;
+        cfg.models.tier4_fedora_local.enabled = false;
+        state.cfg = Arc::new(cfg);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+
+        tokio::task::spawn_blocking(move || {
+            // 1. /api/health advertises all new feature flags.
+            let health: Value = ureq::get(&format!("{base}/api/health"))
+                .call()
+                .unwrap()
+                .into_json()
+                .unwrap();
+            let features: Vec<&str> = health["features"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            for expected in ["freehand", "questions", "terminal", "mcp_server", "plugin_crud"] {
+                assert!(features.contains(&expected), "missing health feature `{expected}` in {features:?}");
+            }
+
+            // 2. Every new protected endpoint rejects missing bearer with 401.
+            for (method, path, body) in [
+                ("GET", "/api/settings/harness", None),
+                ("PUT", "/api/settings/harness", Some(r#"{"chat_mode":"plan"}"#)),
+                ("POST", "/api/local/freehand/install-batteries", Some("{}")),
+                ("GET", "/api/questions", None),
+                ("POST", "/api/local/mcp", Some(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)),
+                ("GET", "/api/local/terminal/presets", None),
+                ("GET", "/api/local/terminal/sessions", None),
+                ("POST", "/api/local/plugins/accounts", Some(r#"{"service":"github","label":"x"}"#)),
+            ] {
+                let req = ureq::request(method, &format!("{base}{path}"));
+                let res = match body {
+                    Some(b) => req.set("Content-Type", "application/json").send_string(b),
+                    None => req.call(),
+                };
+                assert!(
+                    matches!(res, Err(ureq::Error::Status(401, _))),
+                    "{method} {path} must reject unauthenticated requests with 401"
+                );
+            }
+
+            // 3. Authenticated requests hit the mounted handlers cleanly.
+            let harness: Value = authed_get(&format!("{base}/api/settings/harness"))
+                .call()
+                .unwrap()
+                .into_json()
+                .unwrap();
+            assert_eq!(harness["chat_mode"], "chat");
+
+            let questions: Value = authed_get(&format!("{base}/api/questions"))
+                .call()
+                .unwrap()
+                .into_json()
+                .unwrap();
+            assert_eq!(questions["batches"], json!([]));
+
+            let presets: Value = authed_get(&format!("{base}/api/local/terminal/presets"))
+                .call()
+                .unwrap()
+                .into_json()
+                .unwrap();
+            assert_eq!(presets["enabled"], true);
+            assert!(!presets["presets"].as_array().unwrap().is_empty());
+
+            let mcp_init: Value = authed_post(&format!("{base}/api/local/mcp"))
+                .send_json(json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": { "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": { "name": "test", "version": "1" } }
+                }))
+                .unwrap()
+                .into_json()
+                .unwrap();
+            assert_eq!(mcp_init["result"]["serverInfo"]["name"], "eva-core");
+
+            // 4. Invalid chat_engine / chat_mode returns 400 Bad Request on /chat/stream.
+            let bad_mode = authed_post(&format!("{base}/api/dots/eva/chat/stream"))
+                .send_json(json!({ "message": "hi", "chat_mode": "invalid-mode" }));
+            assert!(matches!(bad_mode, Err(ureq::Error::Status(400, _))));
+
+            let bad_engine = authed_post(&format!("{base}/api/dots/eva/chat/stream"))
+                .send_json(json!({ "message": "hi", "chat_engine": "unknown-engine" }));
+            assert!(matches!(bad_engine, Err(ureq::Error::Status(400, _))));
+
+            // 5. WebSocket terminal endpoint enforces anti-CSWSH Origin==Host.
+            let cross_origin = ureq::get(&format!("{base}/ws/terminal/does-not-exist"))
+                .set("Origin", "https://evil.example.com")
+                .set("Connection", "Upgrade")
+                .set("Upgrade", "websocket")
+                .set("Sec-WebSocket-Version", "13")
+                .set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+                .call();
+            assert!(
+                matches!(cross_origin, Err(ureq::Error::Status(403, _))),
+                "cross-origin WS request must be refused with 403"
+            );
+        })
+        .await
+        .unwrap();
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

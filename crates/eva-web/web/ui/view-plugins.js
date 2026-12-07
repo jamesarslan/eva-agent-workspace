@@ -24,10 +24,18 @@ function pluginCommandSentence(plugin) {
   return "Run this in your terminal to connect " + name + " to Eva.";
 }
 
-function pluginAccountId(plugin) {
+export function pluginAccountId(plugin) {
   if (!plugin || typeof plugin !== "object") return "";
   if (typeof plugin.account_id === "string" && plugin.account_id.trim()) {
     return plugin.account_id.trim();
+  }
+  if (Array.isArray(plugin.accounts) && plugin.accounts.length) {
+    const ready = plugin.accounts.find(
+      (a) => a && a.ready && typeof a.id === "string" && a.id.trim(),
+    );
+    const first =
+      ready || plugin.accounts.find((a) => a && typeof a.id === "string" && a.id.trim());
+    if (first) return first.id.trim();
   }
   if (typeof plugin.account === "string" && plugin.account.trim()) {
     return plugin.account.trim();
@@ -36,6 +44,600 @@ function pluginAccountId(plugin) {
     return plugin.id.trim();
   }
   return "";
+}
+
+export const PLUGIN_HARNESS_OPTIONS = [
+  { id: "eva", label: "Eva" },
+  { id: "freehand", label: "FreeHand" },
+  { id: "omp", label: "OMP" },
+  { id: "claude", label: "Claude" },
+  { id: "codex", label: "Codex" },
+];
+
+function pluginAccountsList(plugin) {
+  if (!plugin || typeof plugin !== "object") return [];
+  if (Array.isArray(plugin.accounts) && plugin.accounts.length) {
+    return plugin.accounts.filter((a) => a && typeof a.id === "string" && a.id.trim());
+  }
+  if (plugin.added) {
+    const id = pluginAccountId(plugin);
+    if (id) {
+      return [
+        {
+          id,
+          label: plugin.label || id,
+          name: plugin.id || id,
+          ready: !plugin.needs_key,
+          needs_key: Boolean(plugin.needs_key),
+          key_state: plugin.key_state || (plugin.needs_key ? "needed" : "ready"),
+          read_only: false,
+          allowed_tools: [],
+          fields: {},
+          enabled_harnesses: ["eva", "freehand"],
+          enabled_projects: [],
+          _synthetic: true,
+        },
+      ];
+    }
+  }
+  return [];
+}
+
+function defaultAccountForm(plugin, existingAccount = null) {
+  const fields = {};
+  const secrets = {};
+  const catalogFields = Array.isArray(plugin && plugin.fields) ? plugin.fields : [];
+  for (const f of catalogFields) {
+    if (!f || !f.key) continue;
+    if (f.secret) {
+      secrets[f.key] = "";
+    } else if (existingAccount && existingAccount.fields && existingAccount.fields[f.key] !== undefined) {
+      fields[f.key] = String(existingAccount.fields[f.key] || "");
+    } else {
+      fields[f.key] = typeof f.default === "string" ? f.default : "";
+    }
+  }
+  const harnesses = existingAccount && Array.isArray(existingAccount.enabled_harnesses)
+    ? [...existingAccount.enabled_harnesses]
+    : ["eva", "freehand"];
+  return {
+    label: existingAccount
+      ? String(existingAccount.label || existingAccount.name || "")
+      : (plugin && plugin.id ? plugin.id + "-main" : "default"),
+    fields,
+    secrets,
+    read_only: existingAccount ? Boolean(existingAccount.read_only) : true,
+    allow_read_only_tools: true,
+    enabled_harnesses: harnesses,
+  };
+}
+
+function buildPluginAccountForm({
+  plugin,
+  existingAccount = null,
+  draft = null,
+  saving = false,
+  error = "",
+  onChangeDraft,
+  onSubmit,
+  onCancel,
+}) {
+  const isEdit = Boolean(existingAccount);
+  const formKey = isEdit ? "edit:" + existingAccount.id : "add:" + plugin.id;
+  const state = draft || defaultAccountForm(plugin, existingAccount);
+  const catalogFields = Array.isArray(plugin && plugin.fields) ? plugin.fields : [];
+  const steps = Array.isArray(plugin && plugin.setup_steps) ? plugin.setup_steps.filter(Boolean) : [];
+  const prefix = "plugin-form-" + (isEdit ? existingAccount.id : plugin.id);
+
+  const notify = () => {
+    if (onChangeDraft) onChangeDraft(formKey, state);
+  };
+
+  const form = el("form", {
+    class: "plugin-setup-form",
+    attrs: {
+      "data-plugin-account-form": isEdit ? existingAccount.id : plugin.id,
+      novalidate: "",
+    },
+    on: {
+      submit: (ev) => {
+        ev.preventDefault();
+        if (saving || !onSubmit) return;
+        const cleanLabel = String(state.label || "").trim();
+        if (!isEdit && !cleanLabel) {
+          onSubmit(formKey, { _validationError: "Enter an account name first." });
+          return;
+        }
+        for (const f of catalogFields) {
+          if (!f || !f.key || !f.required) continue;
+          if (f.secret) {
+            if (!isEdit && !String((state.secrets && state.secrets[f.key]) || "").trim()) {
+              onSubmit(formKey, { _validationError: "Enter " + (f.label || f.key) + " before saving." });
+              return;
+            }
+          } else if (!String((state.fields && state.fields[f.key]) || "").trim()) {
+            onSubmit(formKey, { _validationError: "Enter " + (f.label || f.key) + " before saving." });
+            return;
+          }
+        }
+        const cleanFields = {};
+        for (const [k, v] of Object.entries(state.fields || {})) {
+          if (typeof v === "string" && v.trim()) cleanFields[k] = v.trim();
+        }
+        const cleanSecrets = {};
+        for (const [k, v] of Object.entries(state.secrets || {})) {
+          if (typeof v === "string" && v.trim()) cleanSecrets[k] = v.trim();
+        }
+        onSubmit(formKey, {
+          service: plugin.id,
+          accountId: isEdit ? existingAccount.id : "",
+          label: cleanLabel || (existingAccount && existingAccount.label) || plugin.id,
+          fields: cleanFields,
+          secrets: cleanSecrets,
+          read_only: Boolean(state.read_only),
+          allow_read_only_tools: Boolean(state.allow_read_only_tools),
+          enabled_harnesses: Array.isArray(state.enabled_harnesses) ? state.enabled_harnesses : [],
+        });
+      },
+    },
+  });
+
+  form.append(
+    el("div", {
+      class: "group-label",
+      text: isEdit
+        ? "Edit " + (existingAccount.label || existingAccount.name || plugin.label || "account")
+        : "Connect " + (plugin.label || plugin.id || "plugin"),
+    }),
+  );
+
+  if (!isEdit && steps.length) {
+    const ol = el("ol", { class: "plugin-setup-steps" });
+    for (const step of steps) {
+      ol.append(el("li", { text: String(step) }));
+    }
+    form.append(ol);
+  }
+
+  const grid = el("div", { class: "plugin-setup-grid" });
+
+  if (!isEdit) {
+    const labelId = prefix + "-label";
+    grid.append(
+      el(
+        "div",
+        { class: "field" },
+        el("label", { class: "field-label", attrs: { for: labelId }, text: "Account name" }),
+        el("input", {
+          type: "text",
+          id: labelId,
+          value: state.label || "",
+          disabled: Boolean(saving),
+          placeholder: "work",
+          required: true,
+          attrs: { autocomplete: "off", spellcheck: "false" },
+          on: {
+            input: (ev) => {
+              state.label = ev.target.value;
+              notify();
+            },
+          },
+        }),
+      ),
+    );
+  }
+
+  for (const field of catalogFields) {
+    if (!field || !field.key) continue;
+    const inputId = prefix + "-f-" + field.key;
+    const isSecret = Boolean(field.secret);
+    const val = isSecret
+      ? (state.secrets && state.secrets[field.key]) || ""
+      : (state.fields && state.fields[field.key]) || "";
+
+    const inp = el("input", {
+      type: isSecret ? "password" : "text",
+      id: inputId,
+      value: val,
+      disabled: Boolean(saving),
+      required: Boolean(field.required && !(isSecret && isEdit)),
+      placeholder:
+        isSecret && isEdit
+          ? "Leave blank to keep stored key"
+          : field.placeholder || (typeof field.default === "string" ? field.default : ""),
+      attrs: { autocomplete: "off", spellcheck: "false" },
+      on: {
+        input: (ev) => {
+          if (isSecret) {
+            state.secrets = { ...(state.secrets || {}), [field.key]: ev.target.value };
+          } else {
+            state.fields = { ...(state.fields || {}), [field.key]: ev.target.value };
+          }
+          notify();
+        },
+      },
+    });
+
+    let inputControl = inp;
+    if (isSecret) {
+      const toggleBtn = el("button", {
+        class: "btn sm quiet",
+        type: "button",
+        text: "Show",
+        attrs: { "aria-pressed": "false", "aria-controls": inputId },
+        on: {
+          click: () => {
+            const showing = inp.type === "text";
+            inp.type = showing ? "password" : "text";
+            toggleBtn.textContent = showing ? "Show" : "Hide";
+            toggleBtn.setAttribute("aria-pressed", String(!showing));
+          },
+        },
+      });
+      inputControl = el("div", { class: "plugin-secret-row" }, inp, toggleBtn);
+    }
+
+    grid.append(
+      el(
+        "div",
+        { class: "field" },
+        el(
+          "label",
+          { class: "field-label", attrs: { for: inputId } },
+          field.label || field.key,
+          field.required && !(isSecret && isEdit)
+            ? el("span", { class: "plugin-req-mark", text: " *" })
+            : null,
+        ),
+        inputControl,
+        field.help ? el("small", { class: "hint", text: field.help }) : null,
+      ),
+    );
+  }
+
+  form.append(grid);
+
+  // Read-only & auto-allow toggles
+  const roId = prefix + "-ro";
+  const allowRoId = prefix + "-allow-ro";
+  const checksRow = el(
+    "div",
+    { class: "plugin-setup-checks" },
+    el(
+      "label",
+      { class: "plugin-check-label", attrs: { for: roId } },
+      el("input", {
+        type: "checkbox",
+        id: roId,
+        checked: Boolean(state.read_only),
+        disabled: Boolean(saving),
+        on: {
+          change: (ev) => {
+            state.read_only = ev.target.checked;
+            notify();
+          },
+        },
+      }),
+      el("span", { text: "Read-only mode (safer default)" }),
+    ),
+    !isEdit
+      ? el(
+          "label",
+          { class: "plugin-check-label", attrs: { for: allowRoId } },
+          el("input", {
+            type: "checkbox",
+            id: allowRoId,
+            checked: Boolean(state.allow_read_only_tools),
+            disabled: Boolean(saving),
+            on: {
+              change: (ev) => {
+                state.allow_read_only_tools = ev.target.checked;
+                notify();
+              },
+            },
+          }),
+          el("span", { text: "Allow read-only tools without asking" }),
+        )
+      : null,
+  );
+  form.append(checksRow);
+
+  // Enabled engines/harnesses checkboxes
+  const enabledSet = new Set(Array.isArray(state.enabled_harnesses) ? state.enabled_harnesses : []);
+  const harnessesWrap = el(
+    "div",
+    { class: "plugin-harnesses-block" },
+    el("span", { class: "field-label", text: "Available in" }),
+    el(
+      "div",
+      { class: "plugin-harness-pills" },
+      PLUGIN_HARNESS_OPTIONS.map((opt) => {
+        const cid = prefix + "-h-" + opt.id;
+        return el(
+          "label",
+          { class: "plugin-harness-pill", attrs: { for: cid } },
+          el("input", {
+            type: "checkbox",
+            id: cid,
+            checked: enabledSet.has(opt.id),
+            disabled: Boolean(saving),
+            on: {
+              change: (ev) => {
+                if (ev.target.checked) enabledSet.add(opt.id);
+                else enabledSet.delete(opt.id);
+                state.enabled_harnesses = Array.from(enabledSet);
+                notify();
+              },
+            },
+          }),
+          el("span", { text: opt.label }),
+        );
+      }),
+    ),
+  );
+  form.append(harnessesWrap);
+
+  if (error) {
+    form.append(notice("danger", error));
+  }
+
+  form.append(
+    el(
+      "div",
+      { class: "plugin-setup-actions" },
+      el("button", {
+        class: "btn sm primary",
+        type: "submit",
+        disabled: Boolean(saving),
+        text: saving ? "Saving…" : isEdit ? "Save changes" : "Save & Connect",
+        attrs: { "data-plugin-save-account": isEdit ? existingAccount.id : plugin.id },
+      }),
+      onCancel
+        ? el("button", {
+            class: "btn sm quiet",
+            type: "button",
+            disabled: Boolean(saving),
+            text: "Cancel",
+            on: { click: () => onCancel(formKey) },
+          })
+        : null,
+    ),
+  );
+
+  return form;
+}
+
+function buildConnectedAccountCard({
+  plugin,
+  account,
+  primaryAccountId,
+  toolsState,
+  draftAllowed,
+  toolsExpanded,
+  savingTools,
+  savedToolsMsg,
+  saveToolsErr,
+  testing,
+  testResult,
+  testError,
+  editing,
+  editDraft,
+  editSaving,
+  editError,
+  confirmDelete,
+  deleting,
+  togglingHarness,
+  actionError,
+  onTestAccount,
+  onOpenEditAccount,
+  onCancelEditAccount,
+  onChangeAccountDraft,
+  onSubmitAccountForm,
+  onToggleAccountTools,
+  onToggleTool,
+  onAllowReadOnly,
+  onSaveTools,
+  onToggleHarness,
+  onRequestDeleteAccount,
+  onCancelDeleteAccount,
+  onConfirmDeleteAccount,
+}) {
+  const accId = account.id;
+  const ready = Boolean(account.ready && !account.needs_key);
+  const showTools = Boolean(toolsExpanded || accId === primaryAccountId);
+  const busy = Boolean(testing || deleting || editSaving || togglingHarness);
+
+  const card = el(
+    "div",
+    {
+      class: "plugin-account-card",
+      attrs: { "data-plugin-account-card": accId },
+    },
+    el(
+      "div",
+      { class: "plugin-account-head" },
+      el(
+        "div",
+        { class: "plugin-account-title-wrap" },
+        mark(ready ? "ok" : "warn"),
+        el("span", {
+          class: "plugin-account-title",
+          text: account.label || account.name || accId,
+        }),
+        !account._synthetic
+          ? el("code", { class: "plugin-account-id", text: accId })
+          : null,
+      ),
+      el(
+        "div",
+        { class: "plugin-account-badges" },
+        chip(ready ? "Ready" : "Needs key", ready ? "ok" : "warn"),
+        account.read_only ? chip("Read only") : null,
+      ),
+    ),
+  );
+
+  if (!account._synthetic) {
+    card.append(
+      el(
+        "div",
+        { class: "plugin-account-actions" },
+        el("button", {
+          class: "btn sm",
+          type: "button",
+          disabled: busy,
+          text: testing ? "Testing…" : "Test connection",
+          attrs: { "data-plugin-test-account": accId },
+          on: { click: () => onTestAccount && onTestAccount(accId) },
+        }),
+        el("button", {
+          class: "btn sm",
+          type: "button",
+          disabled: busy,
+          text: editing ? "Close edit" : "Edit",
+          attrs: { "data-plugin-edit-account": accId },
+          on: {
+            click: () => {
+              if (editing && onCancelEditAccount) onCancelEditAccount("edit:" + accId);
+              else if (onOpenEditAccount) onOpenEditAccount(plugin, account);
+            },
+          },
+        }),
+        el("button", {
+          class: "btn sm",
+          type: "button",
+          disabled: busy,
+          text: showTools ? "Hide tools" : "Tool permissions",
+          attrs: { "data-plugin-tools-toggle": accId },
+          on: { click: () => onToggleAccountTools && onToggleAccountTools(accId, !showTools) },
+        }),
+        el("button", {
+          class: "btn sm quiet",
+          type: "button",
+          disabled: busy,
+          text: deleting ? "Removing…" : "Remove",
+          attrs: { "data-plugin-remove-account": accId },
+          on: { click: () => onRequestDeleteAccount && onRequestDeleteAccount(accId) },
+        }),
+      ),
+    );
+
+    // Inline harness/engine toggles
+    const enabledSet = new Set(
+      Array.isArray(account.enabled_harnesses) ? account.enabled_harnesses : [],
+    );
+    card.append(
+      el(
+        "div",
+        { class: "plugin-harness-pills is-compact", attrs: { "aria-label": "Available in" } },
+        el("span", { class: "plugin-harness-caption", text: "Available in:" }),
+        PLUGIN_HARNESS_OPTIONS.map((opt) => {
+          const id = "acc-h-" + accId + "-" + opt.id;
+          return el(
+            "label",
+            { class: "plugin-harness-pill", attrs: { for: id } },
+            el("input", {
+              type: "checkbox",
+              id,
+              checked: enabledSet.has(opt.id),
+              disabled: Boolean(togglingHarness || deleting),
+              on: {
+                change: (ev) =>
+                  onToggleHarness && onToggleHarness(account, opt.id, ev.target.checked),
+              },
+            }),
+            el("span", { text: opt.label }),
+          );
+        }),
+      ),
+    );
+  }
+
+  if (confirmDelete) {
+    card.append(
+      el(
+        "div",
+        { class: "plugin-delete-confirm", attrs: { role: "alert" } },
+        el("span", {
+          text:
+            "Remove \"" +
+            (account.label || account.name || accId) +
+            "\" and delete its stored credentials?",
+        }),
+        el(
+          "div",
+          { class: "actions" },
+          el("button", {
+            class: "btn sm danger",
+            type: "button",
+            disabled: Boolean(deleting),
+            text: deleting ? "Removing…" : "Yes, remove",
+            attrs: { "data-plugin-confirm-delete": accId },
+            on: { click: () => onConfirmDeleteAccount && onConfirmDeleteAccount(accId) },
+          }),
+          el("button", {
+            class: "btn sm",
+            type: "button",
+            disabled: Boolean(deleting),
+            text: "Cancel",
+            on: { click: () => onCancelDeleteAccount && onCancelDeleteAccount() },
+          }),
+        ),
+      ),
+    );
+  }
+
+  if (actionError) {
+    card.append(notice("danger", actionError));
+  }
+
+  if (testError) {
+    card.append(notice("danger", testError));
+  } else if (testResult) {
+    const toolText =
+      typeof testResult.tools_count === "number"
+        ? " · " +
+          (testResult.tools_count === 1 ? "1 tool" : testResult.tools_count + " tools")
+        : "";
+    const detail = testResult.detail || (testResult.ready ? "Connection ready." : "Needs setup.");
+    card.append(
+      notice(testResult.ready && testResult.ok !== false ? "ok" : "warn", detail + toolText),
+    );
+  }
+
+  if (editing) {
+    card.append(
+      buildPluginAccountForm({
+        plugin,
+        existingAccount: account,
+        draft: editDraft,
+        saving: editSaving,
+        error: editError,
+        onChangeDraft: onChangeAccountDraft,
+        onSubmit: onSubmitAccountForm,
+        onCancel: onCancelEditAccount,
+      }),
+    );
+  }
+
+  if (showTools) {
+    card.append(
+      buildPluginToolsSection({
+        accountId: accId,
+        pluginLabel: account.label || plugin.label || plugin.id,
+        toolsState,
+        draftAllowed,
+        saving: savingTools,
+        savedMessage: savedToolsMsg,
+        saveError: saveToolsErr,
+        onToggleTool,
+        onAllowReadOnly,
+        onSaveTools,
+      }),
+    );
+  }
+
+  return card;
 }
 
 function buildPluginToolsSection({
@@ -189,11 +791,36 @@ function buildPluginsSection({
   pluginToolsSaving = {},
   pluginToolsSaved = {},
   pluginToolsSaveErrors = {},
+  pluginToolsOpenByAccount = {},
+  pluginFormOpenIds = null,
+  pluginEditAccountId = "",
+  pluginFormDrafts = {},
+  pluginFormSavingKey = "",
+  pluginFormErrors = {},
+  pluginAccountNotice = "",
+  pluginTestingAccountId = "",
+  pluginTestResults = {},
+  pluginTestErrors = {},
+  pluginConfirmDeleteId = "",
+  pluginDeletingAccountId = "",
+  pluginTogglingHarnessId = "",
+  pluginAccountActionErrors = {},
   onTogglePlugin,
   onTogglePluginTool,
   onAllowReadOnlyPluginTools,
   onSavePluginTools,
   onSearchChange,
+  onOpenAddAccount,
+  onCloseAccountForm,
+  onOpenEditAccount,
+  onChangeAccountDraft,
+  onSubmitAccountForm,
+  onTestPluginAccount,
+  onToggleAccountTools,
+  onToggleAccountHarness,
+  onRequestDeleteAccount,
+  onCancelDeleteAccount,
+  onConfirmDeleteAccount,
 }) {
   const wrap = el("div", { class: "stack" });
 
@@ -209,7 +836,23 @@ function buildPluginsSection({
     },
   });
 
-  wrap.append(el("div", { class: "plugins-search-bar" }, searchInput));
+  wrap.append(
+    el(
+      "div",
+      { class: "plugins-search-bar" },
+      searchInput,
+      el("a", {
+        class: "btn sm quiet",
+        id: "plugins-open-terminal",
+        href: "#/terminal?preset=eva-plugins-list",
+        text: "Open in Terminal",
+      }),
+    ),
+  );
+
+  if (pluginAccountNotice) {
+    wrap.append(notice("ok", pluginAccountNotice));
+  }
 
   const query = String(searchQuery || "").trim().toLowerCase();
   const list = Array.isArray(plugins) ? plugins : [];
@@ -257,38 +900,125 @@ function buildPluginsSection({
       const st = pluginStateInfo(plugin);
       const pluginId = plugin.id || plugin.label || "plugin";
       const accountId = pluginAccountId(plugin);
+      const accounts = pluginAccountsList(plugin);
       const addCmd = "eva plugins add " + (plugin.id || "<plugin>") + " <account>";
       const isOpen = Boolean(expandedPluginIds && expandedPluginIds.has(pluginId));
-
-      const body = el(
-        "div",
-        { class: "disclosure-body" },
-        el("p", { class: "disclosure-desc", text: pluginCommandSentence(plugin) }),
-        commandBox(addCmd),
+      const addFormKey = "add:" + pluginId;
+      const addFormOpen = Boolean(
+        (pluginFormOpenIds && pluginFormOpenIds.has(pluginId)) || (!plugin.added && isOpen),
       );
 
-      if (plugin.added && accountId && isOpen) {
-        body.append(
-          buildPluginToolsSection({
-            accountId,
-            pluginLabel: plugin.label || plugin.id,
-            toolsState: pluginToolsByAccount[accountId] || null,
-            draftAllowed: pluginToolDrafts[accountId] || null,
-            saving: Boolean(pluginToolsSaving[accountId]),
-            savedMessage: pluginToolsSaved[accountId] || "",
-            saveError: pluginToolsSaveErrors[accountId] || "",
-            onToggleTool: onTogglePluginTool,
-            onAllowReadOnly: onAllowReadOnlyPluginTools,
-            onSaveTools: onSavePluginTools,
-          }),
-        );
+      const body = el("div", { class: "disclosure-body" });
+
+      if (isOpen) {
+        // Connected accounts list
+        if (accounts.length) {
+          const accList = el("div", { class: "plugin-accounts-list" });
+          for (const acc of accounts) {
+            const explicitToggle = pluginToolsOpenByAccount[acc.id];
+            const toolsExpanded =
+              typeof explicitToggle === "boolean" ? explicitToggle : acc.id === accountId;
+            accList.append(
+              buildConnectedAccountCard({
+                plugin,
+                account: acc,
+                primaryAccountId: explicitToggle === false ? "" : accountId,
+                toolsState: pluginToolsByAccount[acc.id] || null,
+                draftAllowed: pluginToolDrafts[acc.id] || null,
+                toolsExpanded,
+                savingTools: Boolean(pluginToolsSaving[acc.id]),
+                savedToolsMsg: pluginToolsSaved[acc.id] || "",
+                saveToolsErr: pluginToolsSaveErrors[acc.id] || "",
+                testing: pluginTestingAccountId === acc.id,
+                testResult: pluginTestResults[acc.id] || null,
+                testError: pluginTestErrors[acc.id] || "",
+                editing: pluginEditAccountId === acc.id,
+                editDraft: pluginFormDrafts["edit:" + acc.id] || null,
+                editSaving: pluginFormSavingKey === "edit:" + acc.id,
+                editError: pluginFormErrors["edit:" + acc.id] || "",
+                confirmDelete: pluginConfirmDeleteId === acc.id,
+                deleting: pluginDeletingAccountId === acc.id,
+                togglingHarness: pluginTogglingHarnessId === acc.id,
+                actionError: pluginAccountActionErrors[acc.id] || "",
+                onTestAccount: onTestPluginAccount,
+                onOpenEditAccount,
+                onCancelEditAccount: onCloseAccountForm,
+                onChangeAccountDraft,
+                onSubmitAccountForm,
+                onToggleAccountTools,
+                onToggleTool: onTogglePluginTool,
+                onAllowReadOnly: onAllowReadOnlyPluginTools,
+                onSaveTools: onSavePluginTools,
+                onToggleHarness: onToggleAccountHarness,
+                onRequestDeleteAccount,
+                onCancelDeleteAccount,
+                onConfirmDeleteAccount,
+              }),
+            );
+          }
+          body.append(accList);
+        }
+
+        // Add / Configure button & inline setup form
+        if (addFormOpen) {
+          body.append(
+            buildPluginAccountForm({
+              plugin,
+              existingAccount: null,
+              draft: pluginFormDrafts[addFormKey] || null,
+              saving: pluginFormSavingKey === addFormKey,
+              error: pluginFormErrors[addFormKey] || "",
+              onChangeDraft: onChangeAccountDraft,
+              onSubmit: onSubmitAccountForm,
+              onCancel: plugin.added ? onCloseAccountForm : null,
+            }),
+          );
+        } else {
+          body.append(
+            el(
+              "div",
+              { class: "plugin-add-bar" },
+              el("button", {
+                class: "btn sm primary",
+                type: "button",
+                text: plugin.added ? "Add another account" : "Configure",
+                attrs: { "data-plugin-add-open": pluginId },
+                on: { click: () => onOpenAddAccount && onOpenAddAccount(plugin) },
+              }),
+            ),
+          );
+        }
       }
+
+      // Secondary collapsible CLI helper + Terminal jump (kept in disclosure body
+      // so native <details> hides it while closed and tests/assistive tools can read it).
+      body.append(
+        el(
+          "details",
+          { class: "plugin-cli-helper" },
+          el("summary", { class: "plugin-cli-summary", text: "Command-line setup" }),
+          el("p", { class: "disclosure-desc", text: pluginCommandSentence(plugin) }),
+          commandBox(addCmd),
+          el(
+            "div",
+            { class: "actions" },
+            el("a", {
+              class: "btn sm quiet",
+              href: "#/terminal?preset=eva-plugins-list",
+              text: "Open in Terminal",
+            }),
+          ),
+        ),
+      );
 
       const details = el(
         "details",
         {
           class: "disclosure-row",
-          attrs: isOpen ? { open: "" } : undefined,
+          attrs: {
+            "data-plugin-id": pluginId,
+            ...(isOpen ? { open: "" } : {}),
+          },
         },
         el(
           "summary",
@@ -300,7 +1030,14 @@ function buildPluginsSection({
             el("span", { class: "row-title", text: plugin.label || plugin.id || "Plugin" }),
             plugin.summary ? el("span", { class: "row-meta", text: plugin.summary }) : null,
           ),
-          el("div", { class: "row-end" }, chip(st.label, st.chipKind)),
+          el(
+            "div",
+            { class: "row-end" },
+            accounts.length > 1
+              ? chip(accounts.length + " accounts")
+              : null,
+            chip(st.label, st.chipKind),
+          ),
         ),
         body,
       );
@@ -787,10 +1524,35 @@ export function renderPlugins(
     pluginToolsSaving = {},
     pluginToolsSaved = {},
     pluginToolsSaveErrors = {},
+    pluginToolsOpenByAccount = {},
+    pluginFormOpenIds = null,
+    pluginEditAccountId = "",
+    pluginFormDrafts = {},
+    pluginFormSavingKey = "",
+    pluginFormErrors = {},
+    pluginAccountNotice = "",
+    pluginTestingAccountId = "",
+    pluginTestResults = {},
+    pluginTestErrors = {},
+    pluginConfirmDeleteId = "",
+    pluginDeletingAccountId = "",
+    pluginTogglingHarnessId = "",
+    pluginAccountActionErrors = {},
     onTogglePlugin,
     onTogglePluginTool,
     onAllowReadOnlyPluginTools,
     onSavePluginTools,
+    onOpenAddAccount,
+    onCloseAccountForm,
+    onOpenEditAccount,
+    onChangeAccountDraft,
+    onSubmitAccountForm,
+    onTestPluginAccount,
+    onToggleAccountTools,
+    onToggleAccountHarness,
+    onRequestDeleteAccount,
+    onCancelDeleteAccount,
+    onConfirmDeleteAccount,
     onToggleKit,
     onTabChange,
     onSearchChange,
@@ -916,11 +1678,36 @@ export function renderPlugins(
         pluginToolsSaving,
         pluginToolsSaved,
         pluginToolsSaveErrors,
+        pluginToolsOpenByAccount,
+        pluginFormOpenIds,
+        pluginEditAccountId,
+        pluginFormDrafts,
+        pluginFormSavingKey,
+        pluginFormErrors,
+        pluginAccountNotice,
+        pluginTestingAccountId,
+        pluginTestResults,
+        pluginTestErrors,
+        pluginConfirmDeleteId,
+        pluginDeletingAccountId,
+        pluginTogglingHarnessId,
+        pluginAccountActionErrors,
         onTogglePlugin,
         onTogglePluginTool,
         onAllowReadOnlyPluginTools,
         onSavePluginTools,
         onSearchChange,
+        onOpenAddAccount,
+        onCloseAccountForm,
+        onOpenEditAccount,
+        onChangeAccountDraft,
+        onSubmitAccountForm,
+        onTestPluginAccount,
+        onToggleAccountTools,
+        onToggleAccountHarness,
+        onRequestDeleteAccount,
+        onCancelDeleteAccount,
+        onConfirmDeleteAccount,
       }),
     );
     page.append(

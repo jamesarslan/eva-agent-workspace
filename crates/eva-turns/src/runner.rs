@@ -338,7 +338,10 @@ pub fn run_turn(
             match ev {
                 HarnessEvent::TextDelta { .. }
                 | HarnessEvent::ThinkingDelta { .. }
-                | HarnessEvent::ToolStarted { .. } => {
+                | HarnessEvent::ToolStarted { .. }
+                | HarnessEvent::QuestionsPending { .. }
+                | HarnessEvent::QuestionsAnswered { .. }
+                | HarnessEvent::TodoUpdated { .. } => {
                     output_started = true;
                 }
                 HarnessEvent::ContextWindowLowered { new_window, .. } => {

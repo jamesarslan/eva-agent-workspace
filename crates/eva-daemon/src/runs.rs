@@ -2109,6 +2109,79 @@ pub fn workspace_json(id: &str, d: &Derived) -> Value {
     })
 }
 
+/// Extract structured clarifying question batches from a waiting run's plan text or step/event
+/// payloads (supporting Eva `ask_user`, OMP classic `ask`, OMP 19.x HTML-form `<form>/<fieldset>`,
+/// and Claude `AskUserQuestion`).
+pub fn extract_run_questions(
+    plan_preview: &str,
+    envelopes: &[Value],
+    raw_steps: &[Value],
+) -> Vec<eva_harness::QuestionBatch> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut push_unique = |batch: eva_harness::QuestionBatch| {
+        let key = format!(
+            "{}:{}",
+            batch.id,
+            batch
+                .questions
+                .iter()
+                .map(|q| q.prompt.as_str())
+                .collect::<Vec<_>>()
+                .join("|")
+        );
+        if seen.insert(key) {
+            out.push(batch);
+        }
+    };
+
+    // 1. Scan raw step/event payloads for structured `ask` / `AskUserQuestion` tool arguments.
+    for item in raw_steps.iter().chain(envelopes.iter()) {
+        for candidate in [
+            item.get("args"),
+            item.get("arguments"),
+            item.get("input"),
+            item.get("payload"),
+            Some(item),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(s) = candidate.as_str() {
+                if let Ok(parsed) = serde_json::from_str::<Value>(s) {
+                    if let Some(batch) = eva_harness::questions::normalize_question_tool_args(&parsed)
+                    {
+                        push_unique(batch);
+                    }
+                }
+            } else if let Some(batch) =
+                eva_harness::questions::normalize_question_tool_args(candidate)
+            {
+                push_unique(batch);
+            }
+        }
+    }
+
+    // 2. Scan `plan_preview` for embedded HTML `<form>` / `<fieldset>` or JSON question blocks.
+    let trimmed = plan_preview.trim();
+    if !trimmed.is_empty() {
+        if trimmed.contains("<fieldset") || trimmed.contains("<form") {
+            if let Some(batch) = eva_harness::questions::normalize_html_form_questions(trimmed, None)
+            {
+                push_unique(batch);
+            }
+        }
+        if trimmed.starts_with('{') {
+            if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                if let Some(batch) = eva_harness::questions::normalize_question_tool_args(&v) {
+                    push_unique(batch);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// `result`: wb's final answer of a finished run (`plan_preview`), its receipt and the links in both.
 /// What a waiting run asks its owner: wb's latest plan or question, so it can be read where the
 /// reply is written. Null for a run that is not waiting, or has written nothing yet.
@@ -2282,11 +2355,14 @@ pub fn run_detail(cfg: &EvaConfig, db: &EvaDb, id: &str) -> Result<Value, (Statu
     run["workspace"] = workspace_json(id, &d);
     run["result"] = result_json(state, st(&status["plan_preview"]), &d);
     run["plan"] = plan_json(state, st(&status["plan_preview"]));
+    let raw_steps_slice = steps.as_deref().unwrap_or(&[]);
+    let run_questions = extract_run_questions(st(&status["plan_preview"]), &envelopes, raw_steps_slice);
+    run["questions"] = json!(run_questions);
     run["evidence"] = json!(evidence_for_run(db, id));
     // `steps_total`: how many step events wb still holds for the run; null when this wb does not
     // record steps.
     run["steps_total"] = json!(steps.as_ref().map(Vec::len));
-    let steps = steps_from(steps.as_deref().unwrap_or(&[]));
+    let steps = steps_from(raw_steps_slice);
     if run["live"].is_object() {
         let current = run["live"]["intent"].as_str().map(str::to_string);
         run["live"]["recent"] = recent_steps(&steps, current.as_deref());

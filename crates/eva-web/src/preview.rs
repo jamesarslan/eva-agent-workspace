@@ -148,6 +148,24 @@ struct PreviewState {
     started_runs: Vec<Value>,
     /// Replies sent to waiting runs (`POST /api/runs/{id}/reply`): run id to `execute`.
     run_replies: std::collections::HashMap<String, bool>,
+    /// Active chat engine & FreeHand settings (`GET/PUT /api/settings/harness`).
+    chat_engine: String,
+    chat_mode: String,
+    freehand_provider: String,
+    freehand_model: Option<String>,
+    freehand_effort: String,
+    freehand_local_lane: Option<String>,
+    freehand_enable_thinking: bool,
+    freehand_batteries_installed: bool,
+    /// Pending structured question batches (`GET /api/questions`, `POST /api/questions/{id}/answer`).
+    pending_questions: Vec<Value>,
+    next_question_batch_id: u64,
+    /// Saved plugin accounts with realistic 16-hex IDs (`POST/PUT/DELETE /api/local/plugins/accounts`).
+    plugin_accounts: Vec<Value>,
+    next_plugin_account_seq: u64,
+    /// Active preview terminal sessions (`/api/local/terminal/sessions`).
+    terminal_sessions: Vec<Value>,
+    next_terminal_session_seq: u64,
 }
 
 /// Phone pairing as the preview plays it: one waiting code at most, and the last phone that connected.
@@ -737,6 +755,101 @@ impl PreviewState {
             },
             started_runs: Vec::new(),
             run_replies: std::collections::HashMap::new(),
+            chat_engine: "harness".to_string(),
+            chat_mode: "chat".to_string(),
+            freehand_provider: "openai-responses".to_string(),
+            freehand_model: None,
+            freehand_effort: "medium".to_string(),
+            freehand_local_lane: Some("local-gpu".to_string()),
+            freehand_enable_thinking: true,
+            freehand_batteries_installed: false,
+            pending_questions: vec![json!({
+                "id": "qb-preview-1",
+                "dot_id": "eva",
+                "thread_id": "th-plan-demo",
+                "title": "Clarify release scope",
+                "intro": "Answer these before starting the build.",
+                "questions": [
+                    {
+                        "id": "target",
+                        "header": "Target",
+                        "prompt": "Which environment should we verify first?",
+                        "options": [
+                            { "id": "staging", "label": "Staging", "description": "Safe pre-release check", "recommended": true },
+                            { "id": "local", "label": "Local only", "description": "Run loopback checks on this computer", "recommended": false }
+                        ],
+                        "multi_select": false,
+                        "allow_other": true
+                    },
+                    {
+                        "id": "checks",
+                        "header": "Checks",
+                        "prompt": "Which checks should run before finishing?",
+                        "options": [
+                            { "id": "unit", "label": "Unit tests", "description": "Fast crate tests", "recommended": true },
+                            { "id": "lint", "label": "Lint & scan", "description": "Secret and static checks", "recommended": true }
+                        ],
+                        "multi_select": true,
+                        "allow_other": true
+                    }
+                ]
+            })],
+            next_question_batch_id: 2,
+            plugin_accounts: vec![
+                json!({
+                    "id": "a1b2c3d4e5f60001",
+                    "service": "github",
+                    "label": "GitHub work",
+                    "name": "github-work",
+                    "ready": true,
+                    "needs_key": false,
+                    "key_state": "ready",
+                    "read_only": true,
+                    "allowed_tools": ["read_pr"],
+                    "fields": { "host": "github.com" },
+                    "enabled_harnesses": ["eva", "freehand"],
+                    "enabled_projects": []
+                }),
+                json!({
+                    "id": "a1b2c3d4e5f60002",
+                    "service": "linear",
+                    "label": "Linear team",
+                    "name": "linear-team",
+                    "ready": false,
+                    "needs_key": true,
+                    "key_state": "needed",
+                    "read_only": true,
+                    "allowed_tools": [],
+                    "fields": {},
+                    "enabled_harnesses": ["eva"],
+                    "enabled_projects": []
+                }),
+                json!({
+                    "id": "a1b2c3d4e5f60003",
+                    "service": "slack",
+                    "label": "Slack workspace",
+                    "name": "slack-workspace",
+                    "ready": true,
+                    "needs_key": false,
+                    "key_state": "ready",
+                    "read_only": true,
+                    "allowed_tools": [],
+                    "fields": {},
+                    "enabled_harnesses": ["eva", "freehand"],
+                    "enabled_projects": []
+                }),
+            ],
+            next_plugin_account_seq: 4,
+            terminal_sessions: vec![json!({
+                "session_id": "term-preview-1",
+                "shell": "/bin/bash",
+                "command": "/bin/bash",
+                "cwd": "/home/user/demo-repo",
+                "cols": 100,
+                "rows": 28,
+                "attached": false
+            })],
+            next_terminal_session_seq: 2,
             custom_mcp_servers: vec![json!({
                 "id": "demo-fs",
                 "name": "Demo file helper",
@@ -983,6 +1096,11 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         features.push("run_start");
         features.push("run_reply");
         features.push("run_approval_changes");
+        features.push("freehand");
+        features.push("questions");
+        features.push("terminal");
+        features.push("mcp_server");
+        features.push("plugin_crud");
         return write_json(
             &mut stream,
             "200 OK",
@@ -1372,7 +1490,16 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                     }
                     let thread_id = input["thread_id"].as_str().unwrap_or("th-main").to_string();
                     let separate_notices = input["notices"].as_str() == Some("separate");
-                    return stream_canned_chat(&mut stream, ctx, dot_id, &thread_id, &user_text, separate_notices);
+                    let chat_mode = input["chat_mode"].as_str().unwrap_or("chat").to_string();
+                    return stream_canned_chat(
+                        &mut stream,
+                        ctx,
+                        dot_id,
+                        &thread_id,
+                        &user_text,
+                        separate_notices,
+                        &chat_mode,
+                    );
                 }
                 _ => {}
             }
@@ -2292,6 +2419,394 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         }
     }
 
+    // --- Chat engine & FreeHand settings (GET/PUT /api/settings/harness) ---
+    if path == "/api/settings/harness" && is_get {
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        return write_json(&mut stream, "200 OK", &preview_harness_settings_json(&st), head_only);
+    }
+
+    if path == "/api/settings/harness" && method == "PUT" {
+        let input: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(eng) = input.get("chat_engine").and_then(Value::as_str) {
+            let clean = eng.trim().to_ascii_lowercase();
+            if !matches!(clean.as_str(), "harness" | "freehand" | "classic") {
+                return write_json(
+                    &mut stream,
+                    "422 Unprocessable Entity",
+                    &json!({ "error": "Choose harness, freehand, or classic.", "code": "invalid_chat_engine" }),
+                    false,
+                );
+            }
+            st.chat_engine = clean;
+        }
+        if let Some(mode) = input.get("chat_mode").and_then(Value::as_str) {
+            let clean = mode.trim().to_ascii_lowercase();
+            if !matches!(clean.as_str(), "chat" | "plan" | "build") {
+                return write_json(
+                    &mut stream,
+                    "422 Unprocessable Entity",
+                    &json!({ "error": "Choose chat, plan, or build.", "code": "invalid_chat_mode" }),
+                    false,
+                );
+            }
+            st.chat_mode = clean;
+        }
+        if let Some(fh) = input.get("freehand").and_then(Value::as_object) {
+            if let Some(p) = fh.get("provider").and_then(Value::as_str) {
+                if !p.trim().is_empty() {
+                    st.freehand_provider = p.trim().to_string();
+                }
+            }
+            if let Some(m) = fh.get("model") {
+                st.freehand_model = m
+                    .as_str()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+            }
+            if let Some(e) = fh.get("effort").and_then(Value::as_str) {
+                if !e.trim().is_empty() {
+                    st.freehand_effort = e.trim().to_string();
+                }
+            }
+            if let Some(l) = fh.get("local_lane") {
+                st.freehand_local_lane = l
+                    .as_str()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+            }
+            if let Some(th) = fh.get("enable_thinking").and_then(Value::as_bool) {
+                st.freehand_enable_thinking = th;
+            }
+        }
+        return write_json(&mut stream, "200 OK", &preview_harness_settings_json(&st), false);
+    }
+
+    if path == "/api/local/freehand/install-batteries" && method == "POST" {
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.freehand_batteries_installed = true;
+        return write_json(
+            &mut stream,
+            "200 OK",
+            &json!({
+                "ok": true,
+                "installed_files": [
+                    "/home/user/.freehand/skills/eva-workspace/SKILL.md",
+                    "/home/user/.freehand/skills/eva-plan-and-ask/SKILL.md",
+                    "/home/user/.freehand/commands/plan.md",
+                    "/home/user/.freehand/hooks/pre_bash.sh"
+                ],
+                "mcp_configured": true,
+                "hooks_configured": true
+            }),
+            false,
+        );
+    }
+
+    // --- Structured multi-question batches (/api/questions*) ---
+    if path == "/api/questions" && is_get {
+        let dot_filter = query_param(query, "dot_id");
+        let thread_filter = query_param(query, "thread_id");
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        let batches: Vec<Value> = st
+            .pending_questions
+            .iter()
+            .filter(|b| {
+                if let Some(d) = &dot_filter {
+                    if !d.is_empty() && b["dot_id"].as_str() != Some(d.as_str()) {
+                        return false;
+                    }
+                }
+                if let Some(t) = &thread_filter {
+                    if !t.is_empty() && b["thread_id"].as_str() != Some(t.as_str()) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .cloned()
+            .collect();
+        return write_json(&mut stream, "200 OK", &json!({ "batches": batches }), head_only);
+    }
+
+    if let Some(rest) = path.strip_prefix("/api/questions/") {
+        if let Some(raw_id) = rest.strip_suffix("/answer") {
+            if method == "POST" && !raw_id.is_empty() && !raw_id.contains('/') {
+                let batch_id = percent_decode(raw_id);
+                let _input: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+                let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(pos) = st
+                    .pending_questions
+                    .iter()
+                    .position(|b| b["id"].as_str() == Some(batch_id.as_str()))
+                else {
+                    return write_json(
+                        &mut stream,
+                        "404 Not Found",
+                        &json!({ "error": "Question batch not found." }),
+                        false,
+                    );
+                };
+                st.pending_questions.remove(pos);
+                return write_json(
+                    &mut stream,
+                    "200 OK",
+                    &json!({ "ok": true, "batch_id": batch_id }),
+                    false,
+                );
+            }
+        }
+    }
+
+    // --- Web Terminal presets & sessions (/api/local/terminal/*) ---
+    if path == "/api/local/terminal/presets" && is_get {
+        return write_json(
+            &mut stream,
+            "200 OK",
+            &json!({
+                "enabled": true,
+                "presets": [
+                    { "id": "shell", "label": "Shell", "description": "Interactive login shell", "command_preview": "" },
+                    { "id": "freehand-login-chatgpt", "label": "FreeHand Login (ChatGPT)", "description": "Sign in to FreeHand with ChatGPT", "command_preview": "freehand login --no-browser" },
+                    { "id": "freehand-login-anthropic", "label": "FreeHand Login (Anthropic)", "description": "Configure FreeHand with an Anthropic API key", "command_preview": "freehand login anthropic" },
+                    { "id": "freehand-status", "label": "FreeHand Status", "description": "Check FreeHand sign-in and provider status", "command_preview": "freehand status" },
+                    { "id": "eva-plugins-list", "label": "Eva Plugins", "description": "List configured Eva plugins", "command_preview": "eva plugins list" },
+                    { "id": "eva-doctor", "label": "Eva Doctor", "description": "Run Eva diagnostics", "command_preview": "eva doctor" }
+                ]
+            }),
+            head_only,
+        );
+    }
+
+    if path == "/api/local/terminal/sessions" && is_get {
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        return write_json(
+            &mut stream,
+            "200 OK",
+            &json!({ "sessions": st.terminal_sessions }),
+            head_only,
+        );
+    }
+
+    if path == "/api/local/terminal/sessions" && method == "POST" {
+        let input: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+        let cols = input["cols"].as_u64().unwrap_or(100).clamp(40, 240) as u16;
+        let rows = input["rows"].as_u64().unwrap_or(28).clamp(12, 80) as u16;
+        let cwd = input["cwd"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("/home/user/demo-repo")
+            .to_string();
+        let preset = input["preset"].as_str().unwrap_or("shell").to_string();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = st.next_terminal_session_seq;
+        st.next_terminal_session_seq += 1;
+        let session_id = format!("term-preview-{seq}");
+        let ws_ticket = format!("preview-ticket-{seq:08x}");
+        let summary = json!({
+            "session_id": session_id,
+            "shell": "/bin/bash",
+            "command": preset,
+            "cwd": cwd,
+            "cols": cols,
+            "rows": rows,
+            "attached": false
+        });
+        st.terminal_sessions.push(summary);
+        return write_json(
+            &mut stream,
+            "200 OK",
+            &json!({
+                "session_id": session_id,
+                "ws_ticket": ws_ticket,
+                "shell": "/bin/bash",
+                "cwd": cwd,
+                "cols": cols,
+                "rows": rows
+            }),
+            false,
+        );
+    }
+
+    if let Some(raw_id) = path.strip_prefix("/api/local/terminal/sessions/") {
+        if method == "DELETE" && !raw_id.is_empty() && !raw_id.contains('/') {
+            let session_id = percent_decode(raw_id);
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(pos) = st
+                .terminal_sessions
+                .iter()
+                .position(|s| s["session_id"].as_str() == Some(session_id.as_str()))
+            else {
+                return write_json(
+                    &mut stream,
+                    "404 Not Found",
+                    &json!({ "error": "Terminal session not found." }),
+                    false,
+                );
+            };
+            st.terminal_sessions.remove(pos);
+            return write_json(&mut stream, "200 OK", &json!({ "ok": true }), false);
+        }
+    }
+
+    // --- Plugin Accounts CRUD (/api/local/plugins/accounts*) ---
+    if path == "/api/local/plugins/accounts" && method == "POST" {
+        let input: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+        let service = input["service"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+        let label = input["label"].as_str().unwrap_or("").trim().to_string();
+        if service.is_empty() || label.is_empty() {
+            return write_json(
+                &mut stream,
+                "400 Bad Request",
+                &json!({ "error": "Enter both a plugin service and an account name." }),
+                false,
+            );
+        }
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = st.next_plugin_account_seq;
+        st.next_plugin_account_seq += 1;
+        let id = format!("a1b2c3d4e5f6{seq:04x}");
+        let fields = input
+            .get("fields")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let has_secret = input
+            .get("secrets")
+            .and_then(Value::as_object)
+            .is_some_and(|m| m.values().any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())));
+        let needs_key = matches!(service.as_str(), "github" | "linear" | "slack") && !has_secret;
+        let read_only = input["read_only"].as_bool().unwrap_or(true);
+        let enabled_harnesses: Vec<String> = input
+            .get("enabled_harnesses")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .filter(|v: &Vec<String>| !v.is_empty())
+            .unwrap_or_else(|| vec!["eva".to_string(), "freehand".to_string()]);
+        let slug_name = format!(
+            "{service}-{}",
+            label
+                .to_ascii_lowercase()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect::<String>()
+        );
+        let account = json!({
+            "id": id,
+            "service": service,
+            "label": label,
+            "name": slug_name,
+            "ready": !needs_key,
+            "needs_key": needs_key,
+            "key_state": if needs_key { "needed" } else { "ready" },
+            "read_only": read_only,
+            "allowed_tools": [],
+            "fields": fields,
+            "enabled_harnesses": enabled_harnesses,
+            "enabled_projects": []
+        });
+        st.plugin_accounts.push(account.clone());
+        return write_json(
+            &mut stream,
+            "200 OK",
+            &json!({ "ok": true, "account": preview_public_account_json(&account) }),
+            false,
+        );
+    }
+
+    if let Some(rest) = path.strip_prefix("/api/local/plugins/accounts/") {
+        if let Some(raw_acc) = rest.strip_suffix("/test") {
+            if method == "POST" && !raw_acc.is_empty() && !raw_acc.contains('/') {
+                let query_id = percent_decode(raw_acc);
+                let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(acc) = find_preview_plugin_account(&st.plugin_accounts, &query_id) else {
+                    return write_json(
+                        &mut stream,
+                        "404 Not Found",
+                        &json!({ "error": "Plugin account not found." }),
+                        false,
+                    );
+                };
+                let ready = acc["ready"].as_bool().unwrap_or(false);
+                let label = acc["label"].as_str().unwrap_or("Plugin");
+                return write_json(
+                    &mut stream,
+                    "200 OK",
+                    &json!({
+                        "ok": ready,
+                        "ready": ready,
+                        "detail": if ready {
+                            format!("{label} is ready.")
+                        } else {
+                            format!("{label} needs a key before it can connect.")
+                        },
+                        "tools_count": if ready { 3 } else { 0 }
+                    }),
+                    false,
+                );
+            }
+        } else if !rest.is_empty() && !rest.contains('/') {
+            let query_id = percent_decode(rest);
+            if method == "PUT" {
+                let input: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+                let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(pos) = find_preview_plugin_account_idx(&st.plugin_accounts, &query_id) else {
+                    return write_json(
+                        &mut stream,
+                        "404 Not Found",
+                        &json!({ "error": "Plugin account not found." }),
+                        false,
+                    );
+                };
+                let acc = &mut st.plugin_accounts[pos];
+                if let Some(fields) = input.get("fields").and_then(Value::as_object) {
+                    acc["fields"] = Value::Object(fields.clone());
+                }
+                if let Some(ro) = input.get("read_only").and_then(Value::as_bool) {
+                    acc["read_only"] = json!(ro);
+                }
+                if let Some(harnesses) = input.get("enabled_harnesses").and_then(Value::as_array) {
+                    acc["enabled_harnesses"] = Value::Array(harnesses.clone());
+                }
+                if let Some(projects) = input.get("enabled_projects").and_then(Value::as_array) {
+                    acc["enabled_projects"] = Value::Array(projects.clone());
+                }
+                if let Some(allowed) = input.get("allowed_tools").and_then(Value::as_array) {
+                    acc["allowed_tools"] = Value::Array(allowed.clone());
+                }
+                let updated_secret = input
+                    .get("secrets")
+                    .and_then(Value::as_object)
+                    .is_some_and(|m| m.values().any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())));
+                if updated_secret {
+                    acc["ready"] = json!(true);
+                    acc["needs_key"] = json!(false);
+                    acc["key_state"] = json!("ready");
+                }
+                let out = preview_public_account_json(acc);
+                return write_json(&mut stream, "200 OK", &json!({ "ok": true, "account": out }), false);
+            }
+            if method == "DELETE" {
+                let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(pos) = find_preview_plugin_account_idx(&st.plugin_accounts, &query_id) else {
+                    return write_json(
+                        &mut stream,
+                        "404 Not Found",
+                        &json!({ "error": "Plugin account not found." }),
+                        false,
+                    );
+                };
+                st.plugin_accounts.remove(pos);
+                return write_json(&mut stream, "200 OK", &json!({ "ok": true }), false);
+            }
+        }
+    }
+
     // --- Plugin tools (GET/POST /api/local/plugins/{account}/tools) ---
     if let Some(rest) = path.strip_prefix("/api/local/plugins/") {
         if let Some(raw_account) = rest.strip_suffix("/tools") {
@@ -2299,25 +2814,29 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                 let account = percent_decode(raw_account);
                 if is_get {
                     let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if account == "github" {
+                    let resolved_service = find_preview_plugin_account(&st.plugin_accounts, &account)
+                        .and_then(|a| a["service"].as_str().map(str::to_string))
+                        .unwrap_or_else(|| account.clone());
+                    if resolved_service == "github" {
                         let allowed = st
                             .plugin_tools_allowed
-                            .get("github")
+                            .get(&account)
+                            .or_else(|| st.plugin_tools_allowed.get("github"))
                             .cloned()
                             .unwrap_or_default();
                         return write_json(
                             &mut stream,
                             "200 OK",
-                            &preview_plugin_tools_json("github", &allowed),
+                            &preview_plugin_tools_json(&account, &allowed),
                             head_only,
                         );
                     }
-                    if account == "linear" {
+                    if resolved_service == "linear" {
                         return write_json(
                             &mut stream,
                             "200 OK",
                             &json!({
-                                "account_id": "linear",
+                                "account_id": account,
                                 "plugin_name": "Linear",
                                 "reachable": false,
                                 "error": "Linear is not reachable until its API key is stored.",
@@ -2344,7 +2863,10 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                         })
                         .unwrap_or_default();
                     let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if account != "github" {
+                    let resolved_service = find_preview_plugin_account(&st.plugin_accounts, &account)
+                        .and_then(|a| a["service"].as_str().map(str::to_string))
+                        .unwrap_or_else(|| account.clone());
+                    if resolved_service != "github" {
                         return write_json(
                             &mut stream,
                             "404 Not Found",
@@ -2353,6 +2875,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                         );
                     }
                     st.plugin_tools_allowed.insert(account.clone(), allowed.clone());
+                    st.plugin_tools_allowed.insert("github".to_string(), allowed.clone());
                     return write_json(
                         &mut stream,
                         "200 OK",
@@ -3200,7 +3723,13 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                 );
             }
             "/api/local/plugins" => {
-                return write_json(&mut stream, "200 OK", &local_plugins_json(&checked_at), head_only);
+                let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                return write_json(
+                    &mut stream,
+                    "200 OK",
+                    &local_plugins_json(&checked_at, &st.plugin_accounts),
+                    head_only,
+                );
             }
             "/api/local/kits" => {
                 return write_json(&mut stream, "200 OK", &local_kits_json(&checked_at), head_only);
@@ -3496,6 +4025,7 @@ fn stream_canned_chat(
     thread_id: &str,
     user_text: &str,
     separate_notices: bool,
+    chat_mode: &str,
 ) -> io::Result<()> {
     let header = format!(
         "HTTP/1.1 200 OK\r\n\
@@ -3555,6 +4085,49 @@ fn stream_canned_chat(
     }
 
     let lower_text = user_text.to_ascii_lowercase();
+    if chat_mode == "plan" || lower_text.contains("clarifying questions") {
+        let todo_payload = json!({
+            "items": [
+                { "id": "1", "title": "Inspect current project setup", "status": "done" },
+                { "id": "2", "title": "Confirm preferences with you", "status": "in_progress" },
+                { "id": "3", "title": "Draft the implementation plan", "status": "pending" }
+            ]
+        });
+        write_sse_event(stream, "todo", &todo_payload)?;
+
+        let batch = {
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            let seq = st.next_question_batch_id;
+            st.next_question_batch_id += 1;
+            let b = json!({
+                "id": format!("qb-plan-{seq}"),
+                "dot_id": dot_id,
+                "thread_id": thread_id,
+                "title": "Quick choices before planning",
+                "intro": "Pick your preferences so the plan fits your setup.",
+                "questions": [
+                    {
+                        "id": "scope",
+                        "header": "Scope",
+                        "prompt": "How broad should this change be?",
+                        "options": [
+                            { "id": "minimal", "label": "Minimal fix", "description": "Touch as few files as possible", "recommended": true },
+                            { "id": "refactor", "label": "Full cleanup", "description": "Clean up adjacent helpers too", "recommended": false }
+                        ],
+                        "multi_select": false,
+                        "allow_other": true
+                    }
+                ]
+            });
+            st.pending_questions.push(b.clone());
+            b
+        };
+        write_sse_event(
+            stream,
+            "questions",
+            &json!({ "batch": batch, "dot_id": dot_id, "thread_id": thread_id }),
+        )?;
+    }
     if lower_text.contains("approval") {
         // "... workbench run ...": a run waiting for approval, whose folder and agent can change.
         let is_run = lower_text.contains("workbench run");
@@ -3720,7 +4293,9 @@ fn stream_canned_chat(
             "tools_used_omitted": saved["tools_used_omitted"],
             "adc_needs_reauth": false
         }),
-    )
+    )?;
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    Ok(())
 }
 
 fn write_sse_event(stream: &mut TcpStream, name: &str, payload: &Value) -> io::Result<()> {
@@ -4326,51 +4901,235 @@ fn local_models_json(checked_at: &str) -> Value {
     })
 }
 
-fn local_plugins_json(checked_at: &str) -> Value {
+fn preview_harness_settings_json(st: &PreviewState) -> Value {
     json!({
-        "checked_at": checked_at,
-        "plugins": [
+        "chat_engine": st.chat_engine,
+        "chat_mode": st.chat_mode,
+        "freehand": {
+            "available": true,
+            "has_acp": true,
+            "version": "0.1.3",
+            "logged_in": false,
+            "status_line": "FreeHand 0.1.3 is ready on this computer.",
+            "install_hint": "uv tool install --python 3.12 git+https://github.com/microsoft/FreeHand",
+            "provider": st.freehand_provider,
+            "model": st.freehand_model,
+            "effort": st.freehand_effort,
+            "local_lane": st.freehand_local_lane,
+            "enable_thinking": st.freehand_enable_thinking,
+            "batteries_installed": st.freehand_batteries_installed,
+            "models": ["gpt-5.4", "claude-sonnet-4-5", "qwen4-35b-a3b-pi"]
+        },
+        "local_lanes": [
             {
-                "id": "github",
-                "label": "GitHub",
-                "category": "Code",
-                "summary": "Read and work with repositories, issues and pull requests.",
-                "added": true,
-                "needs_key": false
-            },
-            {
-                "id": "linear",
-                "label": "Linear",
-                "category": "Code",
-                "summary": "Read and update project issues and sprint cycles.",
-                "added": true,
-                "needs_key": true
-            },
-            {
-                "id": "slack",
-                "label": "Slack",
-                "category": "Communication",
-                "summary": "Check channel updates and prepare status messages.",
-                "added": true,
-                "needs_key": false
-            },
-            {
-                "id": "gmail",
-                "label": "Gmail",
-                "category": "Communication",
-                "summary": "Read inbox threads and draft replies for your approval.",
-                "added": false,
-                "needs_key": false
-            },
-            {
-                "id": "calendar",
-                "label": "Calendar",
-                "category": "Planning",
-                "summary": "Check upcoming meetings and find open time blocks.",
-                "added": false,
-                "needs_key": false
+                "id": "local-gpu",
+                "label": "Local GPU server",
+                "model": "qwen4-35b-a3b-pi",
+                "base_url": "http://127.0.0.1:10540/v1",
+                "reachable": true
             }
         ]
+    })
+}
+
+fn find_preview_plugin_account_idx(accounts: &[Value], query: &str) -> Option<usize> {
+    let q = query.trim();
+    accounts.iter().position(|a| {
+        a["id"].as_str() == Some(q)
+            || a["name"].as_str() == Some(q)
+            || a["service"].as_str() == Some(q)
+    })
+}
+
+fn find_preview_plugin_account<'a>(accounts: &'a [Value], query: &str) -> Option<&'a Value> {
+    find_preview_plugin_account_idx(accounts, query).map(|idx| &accounts[idx])
+}
+
+fn preview_public_account_json(acc: &Value) -> Value {
+    json!({
+        "id": acc["id"],
+        "label": acc["label"],
+        "name": acc["name"],
+        "ready": acc["ready"],
+        "needs_key": acc["needs_key"],
+        "key_state": acc["key_state"],
+        "read_only": acc["read_only"],
+        "allowed_tools": acc["allowed_tools"],
+        "fields": acc["fields"],
+        "enabled_harnesses": acc["enabled_harnesses"],
+        "enabled_projects": acc["enabled_projects"]
+    })
+}
+
+fn local_plugins_json(checked_at: &str, accounts: &[Value]) -> Value {
+    let catalog: [(&str, &str, &str, &str, &str, Value, Value); 5] = [
+        (
+            "github",
+            "GitHub",
+            "Code",
+            "Read and work with repositories, issues and pull requests.",
+            "stdio",
+            json!([
+                {
+                    "key": "token",
+                    "label": "Personal access token",
+                    "secret": true,
+                    "required": true,
+                    "placeholder": "ghp_...",
+                    "help": "Read-only repo scope is enough for browsing issues and PRs."
+                },
+                {
+                    "key": "host",
+                    "label": "GitHub host",
+                    "secret": false,
+                    "required": false,
+                    "default": "github.com",
+                    "placeholder": "github.com",
+                    "help": "Keep github.com unless using GitHub Enterprise."
+                }
+            ]),
+            json!([
+                "Create a fine-grained personal access token in GitHub Settings.",
+                "Grant read-only access to the repositories Eva should see.",
+                "Paste the token below and save."
+            ]),
+        ),
+        (
+            "linear",
+            "Linear",
+            "Code",
+            "Read and update project issues and sprint cycles.",
+            "stdio",
+            json!([
+                {
+                    "key": "api_key",
+                    "label": "Linear API key",
+                    "secret": true,
+                    "required": true,
+                    "placeholder": "lin_api_...",
+                    "help": "Stored in your vault, never inside integrations.json."
+                }
+            ]),
+            json!([
+                "Open Linear Settings -> API -> Personal API keys.",
+                "Create a key and paste it below."
+            ]),
+        ),
+        (
+            "slack",
+            "Slack",
+            "Communication",
+            "Check channel updates and prepare status messages.",
+            "stdio",
+            json!([
+                {
+                    "key": "bot_token",
+                    "label": "Bot token",
+                    "secret": true,
+                    "required": true,
+                    "placeholder": "xoxb-...",
+                    "help": "Slack bot user OAuth token."
+                }
+            ]),
+            json!([
+                "Copy your Slack app bot token and paste it below."
+            ]),
+        ),
+        (
+            "gmail",
+            "Gmail",
+            "Communication",
+            "Read inbox threads and draft replies for your approval.",
+            "stdio",
+            json!([
+                {
+                    "key": "email",
+                    "label": "Email address",
+                    "secret": false,
+                    "required": true,
+                    "placeholder": "user@example.com",
+                    "help": "Mailbox address to connect."
+                },
+                {
+                    "key": "app_password",
+                    "label": "App password",
+                    "secret": true,
+                    "required": true,
+                    "placeholder": "xxxx xxxx xxxx xxxx",
+                    "help": "Stored safely in your vault."
+                }
+            ]),
+            json!([
+                "Create an app password in your mail provider security settings.",
+                "Enter your address and app password below."
+            ]),
+        ),
+        (
+            "calendar",
+            "Calendar",
+            "Planning",
+            "Check upcoming meetings and find open time blocks.",
+            "stdio",
+            json!([
+                {
+                    "key": "calendar_id",
+                    "label": "Calendar ID",
+                    "secret": false,
+                    "required": false,
+                    "default": "primary",
+                    "placeholder": "primary",
+                    "help": "Default calendar identifier."
+                }
+            ]),
+            json!([
+                "Choose the calendar ID to expose to Eva."
+            ]),
+        ),
+    ];
+
+    let plugins: Vec<Value> = catalog
+        .into_iter()
+        .map(|(id, label, category, summary, transport, fields, setup_steps)| {
+            let matching: Vec<Value> = accounts
+                .iter()
+                .filter(|a| a["service"].as_str() == Some(id))
+                .map(preview_public_account_json)
+                .collect();
+            let added = !matching.is_empty();
+            let primary = matching
+                .iter()
+                .find(|a| a["ready"].as_bool() == Some(true))
+                .or_else(|| matching.first());
+            let account_id = primary.and_then(|a| a["id"].as_str()).map(str::to_string);
+            let needs_key = added && matching.iter().all(|a| a["needs_key"].as_bool() == Some(true));
+            let key_state = if !added || needs_key {
+                "needed"
+            } else {
+                "ready"
+            };
+            let mut obj = json!({
+                "id": id,
+                "label": label,
+                "category": category,
+                "summary": summary,
+                "added": added,
+                "needs_key": needs_key,
+                "key_state": key_state,
+                "accounts": matching,
+                "fields": fields,
+                "setup_steps": setup_steps,
+                "transport": transport
+            });
+            if let Some(aid) = account_id {
+                obj["account_id"] = json!(aid);
+            }
+            obj
+        })
+        .collect();
+
+    json!({
+        "checked_at": checked_at,
+        "plugins": plugins
     })
 }
 

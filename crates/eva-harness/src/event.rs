@@ -2,6 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::questions::{QuestionBatch, QuestionBatchResponse};
+use crate::tools::todo::TodoItem;
+
 /// Why a harness turn finished.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -70,6 +73,12 @@ pub enum HarnessEvent {
     },
     /// A non-fatal warning (for example, a broken skill file that was skipped).
     Warning { message: String },
+    /// The agent paused to ask the user a structured batch of questions.
+    QuestionsPending { batch: QuestionBatch },
+    /// The user answered or dismissed a pending batch of questions.
+    QuestionsAnswered { response: QuestionBatchResponse },
+    /// The agent updated its live task checklist for the current turn.
+    TodoUpdated { items: Vec<TodoItem> },
     /// The turn ended.
     TurnFinished { reason: StopReason, steps: usize },
 }

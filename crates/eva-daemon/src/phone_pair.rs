@@ -684,6 +684,10 @@ mod tests {
             local_socket: false,
             auth_limiter: Arc::new(AuthRateLimiter::default()),
             phone,
+            questions: Arc::new(crate::questions_api::QuestionBroker::new()),
+            terminal: Arc::new(eva_terminal::TerminalManager::new(
+                eva_terminal::TerminalConfig::default(),
+            )),
         };
         (st, Scratch(dir))
     }

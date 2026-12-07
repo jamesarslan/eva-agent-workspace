@@ -3,6 +3,7 @@
 
 pub mod detect;
 pub mod env;
+pub mod freehand;
 pub mod front_matter;
 pub mod paths;
 pub mod plan;
@@ -12,6 +13,12 @@ pub mod validate;
 use std::path::Path;
 
 pub use env::{HostEnv, RealEnv};
+pub use freehand::{
+    all_freehand_assets, install_freehand_batteries, is_qwen_thinking_model,
+    normalize_eva_mcp_url, write_local_model_config, FreehandBatteryAsset, FreehandInstallOpts,
+    FreehandMcpTransport, InstallReport, DEFAULT_EVA_TOKEN_ENV, DEFAULT_MCP_SERVER_NAME,
+    DEFAULT_POST_BASH_TIMEOUT_S, DEFAULT_PRE_BASH_HOOK, DEFAULT_PRE_BASH_TIMEOUT_S,
+};
 pub use plan::fill;
 pub use types::{
     BuiltinEntry, DetectResult, DetectRules, InstalledCheck, Kit, KitError, KitSummary, McpEntry,

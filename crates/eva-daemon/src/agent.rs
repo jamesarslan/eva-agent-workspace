@@ -230,6 +230,16 @@ pub(crate) fn run_classic_fallback_turn(
     run_classic_turn_inner(cfg, db, dot, dot_id, thread_id, actor, user_text, progress, cancel, Some(opts))
 }
 
+/// Per-turn options forwarded from HTTP chat handlers (`chat_engine`, `chat_mode`, `QuestionBroker`, MCP details).
+#[derive(Clone, Default)]
+pub struct TurnRunOptions {
+    pub chat_engine: Option<crate::config::ChatEngine>,
+    pub chat_mode: Option<String>,
+    pub questions: Option<std::sync::Arc<crate::questions_api::QuestionBroker>>,
+    pub local_mcp_url: Option<String>,
+    pub api_bearer: Option<std::sync::Arc<str>>,
+}
+
 /// [`run_dot_turn_cancellable`] with an additional streaming text delta callback for SSE clients.
 #[allow(clippy::too_many_arguments)]
 pub fn run_dot_turn_streaming(
@@ -244,18 +254,85 @@ pub fn run_dot_turn_streaming(
     on_delta: crate::harness_chat::DeltaSink<'_>,
     cancel: &AtomicBool,
 ) -> Result<(ChatMessage, bool), String> {
+    run_dot_turn_with_options(
+        cfg,
+        db,
+        dot_id,
+        thread_id,
+        turn_id,
+        actor,
+        user_text,
+        progress,
+        on_delta,
+        cancel,
+        TurnRunOptions::default(),
+    )
+}
+
+/// [`run_dot_turn_streaming`] honoring optional per-turn `chat_engine`, `chat_mode`, and interactive
+/// [`crate::questions_api::QuestionBroker`].
+#[allow(clippy::too_many_arguments)]
+pub fn run_dot_turn_with_options(
+    cfg: &EvaConfig,
+    db: &EvaDb,
+    dot_id: &str,
+    thread_id: &str,
+    turn_id: &str,
+    actor: &str,
+    user_text: &str,
+    progress: Progress,
+    on_delta: crate::harness_chat::DeltaSink<'_>,
+    cancel: &AtomicBool,
+    opts: TurnRunOptions,
+) -> Result<(ChatMessage, bool), String> {
     let Some(dot) = db.get_dot(dot_id)? else {
         return Err(format!("Dot `{dot_id}` not found"));
     };
-    if cfg.chat_engine_for(dot_id) == crate::config::ChatEngine::Harness {
-        return crate::harness_chat::run_harness_turn(
-            cfg, db, &dot, dot_id, thread_id, turn_id, actor, user_text, progress, on_delta, cancel,
-        );
+    let engine = opts.chat_engine.unwrap_or_else(|| cfg.chat_engine_for(dot_id));
+    match engine {
+        crate::config::ChatEngine::Harness => crate::harness_chat::run_harness_turn_with_extras(
+            cfg,
+            db,
+            &dot,
+            dot_id,
+            thread_id,
+            turn_id,
+            actor,
+            user_text,
+            progress,
+            on_delta,
+            cancel,
+            crate::harness_chat::HarnessTurnExtras {
+                chat_mode: opts.chat_mode,
+                questions: opts.questions,
+            },
+        ),
+        crate::config::ChatEngine::Freehand => crate::freehand_chat::run_freehand_turn(
+            cfg,
+            db,
+            &dot,
+            dot_id,
+            thread_id,
+            turn_id,
+            actor,
+            user_text,
+            progress,
+            on_delta,
+            cancel,
+            crate::freehand_chat::FreehandTurnContext {
+                chat_mode: opts.chat_mode,
+                local_mcp_url: opts.local_mcp_url,
+                api_bearer: opts.api_bearer,
+                questions: opts.questions,
+            },
+        ),
+        crate::config::ChatEngine::Classic => {
+            // The classic engine has no file tools, so a chat in a project answers as before; but when
+            // the project's folder is gone it says so instead of answering as if nothing were wrong.
+            crate::projects::project_for_turn(db, thread_id)?;
+            run_classic_turn_inner(cfg, db, &dot, dot_id, thread_id, actor, user_text, progress, cancel, None)
+        }
     }
-    // The classic engine has no file tools, so a chat in a project answers as before; but when
-    // the project's folder is gone it says so instead of answering as if nothing were wrong.
-    crate::projects::project_for_turn(db, thread_id)?;
-    run_classic_turn_inner(cfg, db, &dot, dot_id, thread_id, actor, user_text, progress, cancel, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1366,7 +1443,9 @@ fn workbench_prompt_block(cfg: &EvaConfig, db: &EvaDb, user_text: &str, progress
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::cell::RefCell;
+    #[cfg(unix)]
     use std::path::PathBuf;
 
     /// The web dashboard's Morning Brief quick action.

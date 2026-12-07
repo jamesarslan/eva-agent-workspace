@@ -7285,6 +7285,7 @@ mod tests {
         assert!(is_single_local_profile("local-qwen"));
         assert!(is_single_local_profile("pi-local"));
         assert!(is_single_local_profile("pi-local-qwen"));
+        assert!(is_single_local_profile("freehand-local"));
         assert!(!is_single_local_profile("replay"));
         assert!(!is_single_local_profile("omp-claude"));
         assert!(!is_single_local_profile("claude-cli"));

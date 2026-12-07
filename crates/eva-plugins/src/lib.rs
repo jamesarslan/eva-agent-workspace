@@ -16,18 +16,23 @@ pub use catalog::{
     DEFAULT_CATALOG_JSON,
 };
 pub use launch::{
-    render_codex, render_mcp_json, secret_env_var, LaunchPlan, LaunchRow, LaunchSecrets,
-    McpDialect, McpServerEntry, RowStatus, SecretString, ServerSpec, SkippedServer,
+    render_codex, render_freehand_acp, render_freehand_acp_resolved, render_freehand_config,
+    render_mcp_dialect_json, render_mcp_json, secret_env_var, FreehandAcpServer,
+    FreehandNameValue, LaunchPlan, LaunchRow, LaunchSecrets, McpDialect, McpServerEntry,
+    RowStatus, SecretString, ServerSpec, SkippedServer,
 };
 pub use mcp::{
-    model_catalogue_line, read_only_tool_names, tool_reads_only, FakeProgramLookup, PathLookup,
-    ProgramLookup,
+    freehand_acp_entry_from_config, model_catalogue_line, read_only_tool_names, tool_reads_only,
+    FakeProgramLookup, PathLookup, ProgramLookup,
 };
 pub use store::{
-    AccountEnabled, AccountRecord, AccountView, CopyResult, DeleteResult, PluginStore,
-    PluginSummary, ProjectStatus, SkippedAccount, TestedInfo,
+    AccountEnabled, AccountReadiness, AccountRecord, AccountView, CopyResult, DeleteResult,
+    PluginStore, PluginSummary, ProjectStatus, SkippedAccount, TestedInfo,
 };
-pub use vault::{split_chunks, MemoryVault, SystemVault, UnavailableVault, Vault, VaultError};
+pub use vault::{
+    is_headless_vault_error, split_chunks, ChainedVault, FileVault, MemoryVault, SystemVault,
+    UnavailableVault, Vault, VaultError, FILE_VAULT_NAME,
+};
 pub use skill_check::{validate_skill_dir, SkillValidationReport};
 
 /// Service name used when storing entries in the credential vault.

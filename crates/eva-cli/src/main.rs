@@ -6,6 +6,7 @@ mod connect_cmd;
 mod daemon_client;
 mod engines_cmd;
 mod factory_cmd;
+mod freehand_cmd;
 mod harness_cmd;
 mod history_cmd;
 mod import_cmd;
@@ -14,6 +15,7 @@ mod lanes_cmd;
 mod level_cmd;
 mod look_cmd;
 mod machines_cmd;
+mod mcp_cmd;
 mod models_cmd;
 mod open_cmd;
 mod packs_cmd;
@@ -117,6 +119,14 @@ const COMMAND_GROUPS: &[HelpCommandGroup] = &[
                 summary: "List plugin services and manage saved accounts",
             },
             HelpCommandEntry {
+                name: "freehand",
+                summary: "Set up or check Microsoft FreeHand skills, safety hooks, and Eva tools",
+            },
+            HelpCommandEntry {
+                name: "mcp",
+                summary: "Serve Eva workspace tools and connected plugins over MCP",
+            },
+            HelpCommandEntry {
                 name: "project",
                 summary: "Add folders as projects that chats belong to; list, switch off, or remove them",
             },
@@ -210,6 +220,10 @@ const COMMAND_GROUPS: &[HelpCommandGroup] = &[
                 summary: "Create, preview, or remove a desktop shortcut for Eva",
             },
             HelpCommandEntry {
+                name: "hook",
+                summary: "Run fast safety checks for coding agent tool calls",
+            },
+            HelpCommandEntry {
                 name: "version",
                 summary: "Print the version of eva",
             },
@@ -235,6 +249,8 @@ Chat (start here):
 More (work and automation):
   packs       List, inspect, plan, set up, or remove use-case packs
   plugins     List plugin services and manage saved accounts
+  freehand    Set up or check Microsoft FreeHand skills, safety hooks, and Eva tools
+  mcp         Serve Eva workspace tools and connected plugins over MCP
   project     Add folders as projects that chats belong to; list, switch off, or remove them
   routines    List, add, run, enable, disable, or remove scheduled routines
   route       Show or change who does the work for new runs, and Eva's first pick
@@ -259,6 +275,7 @@ Build (tune and manage):
   hardware    Show this computer's processor, memory, and GPUs
   update      Check installed version, install mode, and safe upgrade instructions
   shortcut    Create, preview, or remove a desktop shortcut for Eva
+  hook        Run fast safety checks for coding agent tool calls
   version     Print the version of eva
   help        Print this message or the help of the given subcommand(s)
 
@@ -381,6 +398,24 @@ enum Command {
     Plugins {
         #[command(subcommand)]
         action: Option<plugins_cmd::PluginsAction>,
+    },
+
+    /// Set up or check Microsoft FreeHand skills, safety hooks, and Eva tools.
+    Freehand {
+        #[command(subcommand)]
+        action: freehand_cmd::FreehandAction,
+    },
+
+    /// Serve Eva workspace tools and connected plugins over MCP.
+    Mcp {
+        #[command(subcommand)]
+        action: mcp_cmd::McpAction,
+    },
+
+    /// Run fast safety checks for coding agent tool calls.
+    Hook {
+        #[command(subcommand)]
+        action: freehand_cmd::HookAction,
     },
 
     /// Read earlier sessions kept by other agent tools on this computer.
@@ -903,6 +938,9 @@ fn run_main() -> io::Result<ExitCode> {
         Command::Templates { action } => templates_cmd::run_templates(action, cli.json, &style),
         Command::Look(args) => look_cmd::run_look(args, cli.json, &style),
         Command::Plugins { action } => plugins_cmd::run_plugins(action, cli.json, &style),
+        Command::Freehand { action } => freehand_cmd::run_freehand(action, cli.json, &style),
+        Command::Mcp { action } => mcp_cmd::run_mcp(action),
+        Command::Hook { action } => freehand_cmd::run_hook(action),
         Command::History {
             folder,
             harness,
@@ -2418,17 +2456,51 @@ pub(crate) fn confirm_yes_no<R: BufRead>(
     Ok(matches!(trimmed.as_str(), "y" | "yes"))
 }
 
-pub(crate) fn eva_data_dir() -> PathBuf {
-    if let Some(dir) = env::var_os("EVA_HOME").filter(|v| !v.is_empty()) {
+fn default_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let raw = env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .or_else(|| env::var_os("HOME").filter(|v| !v.is_empty()));
+    #[cfg(not(windows))]
+    let raw = env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| env::var_os("USERPROFILE").filter(|v| !v.is_empty()));
+    raw.map(PathBuf::from)
+}
+
+/// Resolve the default Eva data directory matching `eva_local::default_data_dir()` and `eva-daemon`.
+///
+/// Order:
+/// 1. `EVA_HOME` when present and non-empty.
+/// 2. `<home>/.eva-runtime` (unified with `eva-daemon` and `eva-control`).
+/// 3. Backward-compatible fallback to `<home>/.eva` when `<home>/.eva-runtime` has neither
+///    `integrations.json` nor `machines.json` while `<home>/.eva` does.
+pub(crate) fn resolve_eva_data_dir(
+    eva_home: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+) -> PathBuf {
+    if let Some(dir) = eva_home.filter(|v| !v.to_string_lossy().trim().is_empty()) {
         return PathBuf::from(dir);
     }
-    if let Some(home) = env::var_os("USERPROFILE")
-        .filter(|v| !v.is_empty())
-        .or_else(|| env::var_os("HOME").filter(|v| !v.is_empty()))
-    {
-        return PathBuf::from(home).join(".eva");
+    let Some(home) = home.filter(|p| !p.as_os_str().is_empty()) else {
+        return PathBuf::from(".eva-runtime");
+    };
+    let runtime_dir = home.join(".eva-runtime");
+    let legacy_dir = home.join(".eva");
+    let runtime_has_store = runtime_dir.join(eva_plugins::STORE_FILE).is_file()
+        || runtime_dir.join("machines.json").is_file();
+    let legacy_has_store = legacy_dir.join(eva_plugins::STORE_FILE).is_file()
+        || legacy_dir.join("machines.json").is_file();
+    if !runtime_has_store && legacy_has_store {
+        return legacy_dir;
     }
-    PathBuf::from(".eva")
+    runtime_dir
+}
+
+pub(crate) fn eva_data_dir() -> PathBuf {
+    let eva_home = env::var_os("EVA_HOME");
+    let home = default_home_dir();
+    resolve_eva_data_dir(eva_home.as_deref(), home.as_deref())
 }
 
 pub(crate) fn default_models_dir() -> PathBuf {
@@ -3677,6 +3749,52 @@ mod tests {
         assert_eq!(format_bytes(250_000_000), "250.0 MB");
         assert_eq!(format_bytes(7_500_000_000), "7.5 GB");
         assert_eq!(format_bytes(1_250_000_000_000), "1.2 TB");
+    }
+
+    #[test]
+    fn resolve_eva_data_dir_unifies_runtime_with_legacy_fallback() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = env::temp_dir().join(format!(
+            "eva-cli-data-dir-{}-{nanos}",
+            std::process::id()
+        ));
+        let home = root.join("home");
+        fs::create_dir_all(&home).unwrap();
+
+        // Explicit EVA_HOME always wins.
+        let explicit = root.join("explicit-home");
+        assert_eq!(
+            resolve_eva_data_dir(Some(explicit.as_os_str()), Some(&home)),
+            explicit
+        );
+
+        // Fresh home defaults to ~/.eva-runtime.
+        assert_eq!(
+            resolve_eva_data_dir(None, Some(&home)),
+            home.join(".eva-runtime")
+        );
+
+        // Legacy fallback to ~/.eva when only ~/.eva holds integrations.json.
+        fs::create_dir_all(home.join(".eva")).unwrap();
+        fs::write(home.join(".eva").join(eva_plugins::STORE_FILE), "{}").unwrap();
+        assert_eq!(resolve_eva_data_dir(None, Some(&home)), home.join(".eva"));
+
+        // Once ~/.eva-runtime holds a store file, ~/.eva-runtime wins.
+        fs::create_dir_all(home.join(".eva-runtime")).unwrap();
+        fs::write(
+            home.join(".eva-runtime").join(eva_plugins::STORE_FILE),
+            "{}",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_eva_data_dir(None, Some(&home)),
+            home.join(".eva-runtime")
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

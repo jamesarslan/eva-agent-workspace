@@ -123,6 +123,12 @@ pub struct ActivitySnapshot {
     /// Pending approval card ID while `state == "approval"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_id: Option<String>,
+    /// Active structured question batches waiting for user answers in this thread.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_questions: Vec<eva_harness::QuestionBatch>,
+    /// Current live task checklist items for this turn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub todos: Vec<eva_harness::TodoItem>,
 }
 
 const TERMINAL: [&str; 4] = ["done", "failed", "stopped", "interrupted"];
@@ -244,6 +250,14 @@ pub fn map_progress(prev: &[TurnEvent], stage: &str, text: &str, model: Option<&
                 .map(str::to_string);
             out.push(d);
         }
+        "questions" => {
+            let label = if text.is_empty() {
+                "Waiting for your answers"
+            } else {
+                text
+            };
+            out.push(Draft::new("questions", label).model(model));
+        }
         "source" => {
             if let Some(name) = text.strip_suffix(" isn't connected — skipping") {
                 out.push(Draft::new("source_skipped", format!("{name} not connected — skipped")).source(name));
@@ -337,6 +351,8 @@ pub fn derive_snapshot(events: &[TurnEvent], running: bool) -> Option<ActivitySn
         ("failed".to_string(), Some("interrupted".to_string()), "Interrupted before it finished".to_string(), false, None)
     } else if last.kind == "approval" {
         ("approval".to_string(), None, last.label.clone(), true, last.approval_id.clone())
+    } else if last.kind == "questions" {
+        ("questions".to_string(), None, last.label.clone(), true, None)
     } else if !open.is_empty() {
         let step = if last.kind == "retry" { last.label.clone() } else { format!("Checking {}", join_names(&open)) };
         ("tool".to_string(), None, step, true, None)
@@ -390,6 +406,8 @@ pub fn derive_snapshot(events: &[TurnEvent], running: bool) -> Option<ActivitySn
         quiet_since: iso_ms(last.ts_ms),
         recent,
         approval_id,
+        pending_questions: Vec::new(),
+        todos: Vec::new(),
     })
 }
 
@@ -514,6 +532,21 @@ pub fn thread_snapshot(db: &EvaDb, dot_id: &str, thread_id: &str) -> Result<Opti
     let Some(turn) = latest_turn_id(db, dot_id, thread_id)? else { return Ok(None) };
     let events = load_turn(db, &turn)?;
     Ok(derive_snapshot(&events, is_running(&turn)))
+}
+
+/// [`thread_snapshot`] enriched with live `pending_questions` and `todos` from `broker`.
+pub fn thread_snapshot_with_broker(
+    db: &EvaDb,
+    dot_id: &str,
+    thread_id: &str,
+    broker: &crate::questions_api::QuestionBroker,
+) -> Result<Option<ActivitySnapshot>, String> {
+    let mut snap = thread_snapshot(db, dot_id, thread_id)?;
+    if let Some(ref mut s) = snap {
+        s.pending_questions = broker.list_pending(Some(dot_id), Some(thread_id));
+        s.todos = broker.get_todos(dot_id, thread_id);
+    }
+    Ok(snap)
 }
 
 /// Boot: every turn whose newest event is not terminal died with the previous process. Each gets a
@@ -778,6 +811,35 @@ pub fn run_turn_recorded_streaming(
     on_delta: crate::harness_chat::DeltaSink<'_>,
     rec: &TurnRecorder,
 ) -> Result<(ChatMessage, bool), String> {
+    run_turn_recorded_with_options(
+        cfg,
+        db,
+        dot_id,
+        thread_id,
+        actor,
+        user_text,
+        status,
+        on_delta,
+        rec,
+        agent::TurnRunOptions::default(),
+    )
+}
+
+/// [`run_turn_recorded_streaming`] forwarding per-turn options (`chat_engine`, `chat_mode`,
+/// `QuestionBroker`, MCP details).
+#[allow(clippy::too_many_arguments)]
+pub fn run_turn_recorded_with_options(
+    cfg: &EvaConfig,
+    db: &EvaDb,
+    dot_id: &str,
+    thread_id: &str,
+    actor: &str,
+    user_text: &str,
+    status: Progress,
+    on_delta: crate::harness_chat::DeltaSink<'_>,
+    rec: &TurnRecorder,
+    opts: agent::TurnRunOptions,
+) -> Result<(ChatMessage, bool), String> {
     let progress = |stage: &str, text: &str, model: Option<&str>| {
         status(stage, text, model);
         rec.progress(stage, text, model);
@@ -790,7 +852,10 @@ pub fn run_turn_recorded_streaming(
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         #[cfg(test)]
         test_hooks::panic_if_asked(user_text);
-        agent::run_dot_turn_streaming(cfg, db, dot_id, thread_id, rec.id(), actor, user_text, &progress, on_delta, &cancel)
+        agent::run_dot_turn_with_options(
+            cfg, db, dot_id, thread_id, rec.id(), actor, user_text, &progress, on_delta, &cancel,
+            opts,
+        )
     }));
     let res = match run {
         Ok(res) => res,

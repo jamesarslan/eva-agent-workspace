@@ -1,14 +1,16 @@
 //! Convert a configured router [`Lane`] into a boxed harness [`Model`].
 
 use std::fmt;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
-use eva_harness::{Model, OpenAiClient, OpenAiConfig};
+use eva_harness::{HarnessError, Message, Model, ModelReply, OpenAiClient, OpenAiConfig, ToolSpec};
 use eva_model_vertex::{
     GcloudTokenSource, ThinkingLevel, TokenSource, VertexClient, VertexConfig, VertexError,
     DEFAULT_LOCATION, DEFAULT_TIMEOUT_SECS,
 };
+pub use eva_router::normalize_tool_schema_for_openai;
 use eva_router::{Lane, LaneKind, ModelPurpose, DEFAULT_MAX_OUTPUT_TOKENS};
 
 /// Options controlling how a [`Lane`] is turned into a harness [`Model`].
@@ -207,7 +209,7 @@ pub fn lane_to_model(
             }
 
             Ok(BuiltLaneModel {
-                model: Box::new(OpenAiClient::new(cfg)),
+                model: Box::new(NormalizedToolSchemaModel::new(OpenAiClient::new(cfg))),
                 model_id: model_name.to_string(),
             })
         }
@@ -215,5 +217,139 @@ pub fn lane_to_model(
             lane_id: lane.id.clone(),
             label: lane.display_label(&lane.id).to_string(),
         }),
+    }
+}
+
+/// Model adapter that normalizes boolean JSON subschemas (`true` -> `{}`, `false` -> `{"not": {}}`)
+/// on every tool specification before forwarding to an OpenAI-compatible backend.
+struct NormalizedToolSchemaModel<M> {
+    inner: M,
+}
+
+impl<M> NormalizedToolSchemaModel<M> {
+    fn new(inner: M) -> Self {
+        Self { inner }
+    }
+}
+
+fn normalize_tool_specs(tools: &[ToolSpec]) -> Vec<ToolSpec> {
+    tools
+        .iter()
+        .map(|spec| {
+            let mut cloned = spec.clone();
+            normalize_tool_schema_for_openai(&mut cloned.parameters_schema);
+            cloned
+        })
+        .collect()
+}
+
+impl<M: Model> Model for NormalizedToolSchemaModel<M> {
+    fn complete(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        on_text: &mut dyn FnMut(&str),
+    ) -> Result<ModelReply, HarnessError> {
+        let normalized = normalize_tool_specs(tools);
+        self.inner.complete(messages, &normalized, on_text)
+    }
+
+    fn complete_stream(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        cancel: &AtomicBool,
+        on_text: &mut dyn FnMut(&str),
+        on_thinking: &mut dyn FnMut(&str),
+    ) -> Result<ModelReply, HarnessError> {
+        let normalized = normalize_tool_specs(tools);
+        self.inner
+            .complete_stream(messages, &normalized, cancel, on_text, on_thinking)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eva_harness::FinishReason;
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    struct RecordingModel {
+        seen_specs: Mutex<Vec<ToolSpec>>,
+    }
+
+    impl Model for RecordingModel {
+        fn complete(
+            &self,
+            _messages: &[Message],
+            tools: &[ToolSpec],
+            _on_text: &mut dyn FnMut(&str),
+        ) -> Result<ModelReply, HarnessError> {
+            *self.seen_specs.lock().unwrap() = tools.to_vec();
+            Ok(ModelReply {
+                content: "ok".into(),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                finish_reason: FinishReason::Stop,
+                usage: None,
+                provider_data: None,
+            })
+        }
+    }
+
+    #[test]
+    fn openai_model_adapter_normalizes_boolean_tool_schemas() {
+        let rec = RecordingModel {
+            seen_specs: Mutex::new(Vec::new()),
+        };
+        let wrapped = NormalizedToolSchemaModel::new(rec);
+        let tools = vec![
+            ToolSpec {
+                name: "mcp_dynamic".into(),
+                description: "Dynamic MCP tool".into(),
+                parameters_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "payload": true,
+                        "arr": { "type": "array", "items": true },
+                        "choice": { "anyOf": [true, false] }
+                    },
+                    "additionalProperties": true
+                }),
+            },
+            ToolSpec {
+                name: "normal_tool".into(),
+                description: "Normal schema".into(),
+                parameters_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "flag": { "type": "boolean", "default": true, "nullable": true },
+                        "path": { "type": "string" }
+                    },
+                    "required": ["path"]
+                }),
+            },
+        ];
+
+        let cancel = AtomicBool::new(false);
+        wrapped
+            .complete_stream(&[], &tools, &cancel, &mut |_| {}, &mut |_| {})
+            .unwrap();
+
+        let seen = wrapped.inner.seen_specs.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].parameters_schema["properties"]["payload"], json!({}));
+        assert_eq!(
+            seen[0].parameters_schema["properties"]["arr"]["items"],
+            json!({})
+        );
+        assert_eq!(
+            seen[0].parameters_schema["properties"]["choice"]["anyOf"],
+            json!([{}, { "not": {} }])
+        );
+        assert_eq!(seen[0].parameters_schema["additionalProperties"], json!({}));
+        // Normal schema stayed completely untouched
+        assert_eq!(seen[1].parameters_schema, tools[1].parameters_schema);
     }
 }

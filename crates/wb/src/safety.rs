@@ -98,6 +98,15 @@ pub fn safe_worker_check(profile: &str, read_only: bool) -> Result<(), String> {
         "codex-cli" | "codex" => {
             "Codex can be limited to its work folder, but not to the project's own checks"
         }
+        // FreeHand planning stages run with `EVA_FREEHAND_MODE=plan` for the `pre_bash` guard.
+        "freehand" | "freehand-chatgpt" | "freehand-claude" | "freehand-copilot" | "freehand-local"
+            if read_only =>
+        {
+            return Ok(())
+        }
+        "freehand" | "freehand-chatgpt" | "freehand-claude" | "freehand-copilot" | "freehand-local" => {
+            "FreeHand exposes a bash tool whose command guard relies on Balanced hooks rather than Safe check-only flags"
+        }
         p if p == "omp" || p.starts_with("omp-") => {
             "Eva cannot hold omp to file edits plus the project's own checks with flags it has checked"
         }
@@ -209,6 +218,7 @@ pub const DEFAULT_PROTECTED_PATHS: &[&str] = &[
     ".workbench-cli/",
     ".claude/",
     ".codex/",
+    ".freehand/",
 ];
 
 /// The built-in risky-command rules (id, plain description), for previews and docs.

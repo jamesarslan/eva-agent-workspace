@@ -19,6 +19,8 @@ const KNOWN_INTERNAL_TOOL_NAMES: &[&str] = &[
     "read_skill",
     "read_page",
     "search_web",
+    "ask_user",
+    "update_todo",
 ];
 
 /// Extract only the host portion of a URL for display, stripping scheme, credentials, port,
@@ -184,6 +186,8 @@ pub fn tool_action_phrase(tool_name: &str, args: &Value) -> String {
                 None => "searching the web".to_string(),
             }
         }
+        "ask_user" => "asking clarifying questions".to_string(),
+        "update_todo" => "updating the task checklist".to_string(),
         _ => "using a tool".to_string(),
     }
 }
@@ -257,6 +261,8 @@ pub fn tool_start_phrase(tool_name: &str, args: &Value, fallback: &str) -> Strin
                 None => "Searching the web".to_string(),
             }
         }
+        "ask_user" => "Asking clarifying questions".to_string(),
+        "update_todo" => "Updating the task checklist".to_string(),
         _ => sanitize_user_phrase(fallback, tool_name, "Using a tool"),
     }
 }
@@ -347,6 +353,8 @@ pub fn tool_finish_phrase(tool_name: &str, args: &Value, output: &ToolOutput) ->
                 None => "Searched the web".to_string(),
             }
         }
+        "ask_user" => sanitize_user_phrase(&output.summary, tool_name, "Received answers"),
+        "update_todo" => sanitize_user_phrase(&output.summary, tool_name, "Updated checklist"),
         _ => sanitize_user_phrase(&output.summary, tool_name, "Finished tool step"),
     }
 }

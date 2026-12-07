@@ -1351,6 +1351,9 @@ fn all_event_kinds_never_expose_internal_tool_names() {
                 saw_warning = true;
                 Some(message.as_str())
             }
+            HarnessEvent::QuestionsPending { .. }
+            | HarnessEvent::QuestionsAnswered { .. }
+            | HarnessEvent::TodoUpdated { .. } => None,
             HarnessEvent::TurnFinished { .. } => {
                 saw_turn_finished = true;
                 None

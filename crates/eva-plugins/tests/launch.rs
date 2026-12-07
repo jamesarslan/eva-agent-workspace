@@ -6,8 +6,9 @@ use std::fs;
 use std::path::PathBuf;
 
 use eva_plugins::{
-    secret_env_var, AccountView, Harness, LaunchPlan, LaunchSecrets, MemoryVault, PluginStore,
-    RowStatus, SecretString, Transport, VAULT_SERVICE,
+    freehand_acp_entry_from_config, render_mcp_dialect_json, secret_env_var, AccountView,
+    FakeProgramLookup, FreehandAcpServer, FreehandNameValue, Harness, LaunchPlan, LaunchSecrets,
+    McpDialect, MemoryVault, PluginStore, RowStatus, SecretString, Transport, VAULT_SERVICE,
 };
 use tempfile::TempDir;
 
@@ -409,7 +410,13 @@ fn no_file_under_data_folder_holds_a_secret_and_debug_redacts_secrets() {
     let ctx = HarnessCtx::new();
     let wt = work_token();
     let ht = hub_token();
-    let all = [Harness::Claude, Harness::Codex, Harness::Pi, Harness::Omp];
+    let all = [
+        Harness::Claude,
+        Harness::Codex,
+        Harness::Pi,
+        Harness::Omp,
+        Harness::Freehand,
+    ];
     ctx.account("gitlab", "work", &wt, &all, true);
     ctx.account("github", "work", &ht, &all, true);
 
@@ -449,4 +456,128 @@ fn no_file_under_data_folder_holds_a_secret_and_debug_redacts_secrets() {
             assert!(!raw.windows(ht_u16.len()).any(|w| w == ht_u16.as_slice()));
         }
     }
+}
+
+#[test]
+fn freehand_acp_and_config_dialects_render_stdio_and_http_safely() {
+    let ctx = HarnessCtx::new();
+    let wt = work_token();
+    let ht = hub_token();
+    let (gl_view, lab_var) = ctx.account("gitlab", "work", &wt, &[Harness::Freehand], true);
+    let (gh_view, hub_var) = ctx.account("github", "work", &ht, &[Harness::Freehand], true);
+
+    // Vault is never read by freehand_config_entries / freehand_acp_entries.
+    let reads_before = ctx.store.vault().reads();
+    let fh_cfg = ctx
+        .store
+        .freehand_config_entries(&ctx.work, &BTreeSet::new())
+        .unwrap();
+    let fh_acp_tpl = ctx
+        .store
+        .freehand_acp_entries(&ctx.work, &BTreeSet::new())
+        .unwrap();
+    assert_eq!(ctx.store.vault().reads(), reads_before);
+    assert_eq!(fh_cfg.len(), 2);
+    assert_eq!(fh_acp_tpl.len(), 2);
+
+    // Config entries omit `type` and hold `${VAR}` references (never secrets).
+    let gl_cfg_entry = &fh_cfg["gitlab-work"];
+    assert_eq!(gl_cfg_entry.transport, None);
+    assert_eq!(gl_cfg_entry.command.as_deref(), Some("npx"));
+    assert_eq!(
+        gl_cfg_entry
+            .env
+            .get("GITLAB_PERSONAL_ACCESS_TOKEN")
+            .map(String::as_str),
+        Some(format!("${{{lab_var}}}").as_str())
+    );
+    assert!(!serde_json::to_string(&fh_cfg).unwrap().contains(&wt));
+    assert!(!serde_json::to_string(&fh_cfg).unwrap().contains(&ht));
+
+    // plan_launch delivers both servers to FreeHand cleanly.
+    let plan = ctx
+        .store
+        .plan_launch(&ctx.work, Harness::Freehand, &BTreeSet::new(), false)
+        .unwrap();
+    assert_eq!(plan.servers, vec!["github-work", "gitlab-work"]);
+    assert_eq!(plan.env.get(&lab_var).unwrap().expose(), wt);
+    assert_eq!(plan.env.get(&hub_var).unwrap().expose(), ht);
+
+    // FreeHand config JSON wrapper uses `mcp_servers` and contains zero raw secrets.
+    let cfg_json = plan.freehand_config_json();
+    assert!(cfg_json["mcp_servers"]["github-work"]["url"]
+        .as_str()
+        .is_some());
+    assert!(!cfg_json.to_string().contains(&wt));
+    assert!(!cfg_json.to_string().contains(&ht));
+
+    // FreeHand ACP template entries use exact `{name, type, ...}` with `{name, value}` lists.
+    let specs: Vec<_> = plan.rows.iter().map(|r| r.server.clone()).collect();
+    let (acp_json, skipped_acp) = render_mcp_dialect_json(&specs, McpDialect::FreehandAcp);
+    assert!(skipped_acp.is_empty());
+    let acp_list = acp_json["mcpServers"].as_array().unwrap();
+    assert_eq!(acp_list.len(), 2);
+    assert_eq!(acp_list[0]["name"], "github-work");
+    assert_eq!(acp_list[0]["type"], "http");
+    assert_eq!(
+        acp_list[0]["headers"][0],
+        serde_json::json!({"name": "Authorization", "value": format!("Bearer ${{{hub_var}}}")})
+    );
+    assert_eq!(acp_list[1]["name"], "gitlab-work");
+    assert_eq!(acp_list[1]["type"], "stdio");
+    assert_eq!(acp_list[1]["command"], "npx");
+    assert!(acp_list[1]["env"].as_array().unwrap().iter().any(|kv| {
+        kv["name"] == "GITLAB_PERSONAL_ACCESS_TOKEN" && kv["value"] == format!("${{{lab_var}}}")
+    }));
+    assert!(!acp_json.to_string().contains(&wt));
+    assert!(!acp_json.to_string().contains(&ht));
+
+    let (config_dialect_json, skipped_cfg) =
+        render_mcp_dialect_json(&specs, McpDialect::FreehandConfig);
+    assert!(skipped_cfg.is_empty());
+    assert!(config_dialect_json.get("mcp_servers").is_some());
+
+    // Resolved ACP servers substitute secrets for private in-memory ACP stdio piping.
+    let resolved = plan.freehand_acp_servers_resolved();
+    assert_eq!(resolved.len(), 2);
+    assert_eq!(
+        resolved[0],
+        FreehandAcpServer::Http {
+            name: "github-work".to_string(),
+            url: "https://api.githubcopilot.com/mcp/readonly".to_string(),
+            headers: vec![FreehandNameValue {
+                name: "Authorization".to_string(),
+                value: format!("Bearer {ht}"),
+            }],
+        }
+    );
+    match &resolved[1] {
+        FreehandAcpServer::Stdio {
+            name,
+            command,
+            args,
+            env,
+        } => {
+            assert_eq!(name, "gitlab-work");
+            assert_eq!(command, "npx");
+            assert!(!args.is_empty());
+            assert!(env.contains(&FreehandNameValue {
+                name: "GITLAB_PERSONAL_ACCESS_TOKEN".to_string(),
+                value: wt.clone(),
+            }));
+        }
+        other => panic!("expected Stdio ACP entry, got {other:?}"),
+    }
+
+    // Conversion from `eva_mcp::PluginConfig` matches identical ACP shape.
+    let gh_plugin_cfg = ctx
+        .store
+        .mcp_config(&gh_view.id, &FakeProgramLookup::empty())
+        .unwrap();
+    let gl_plugin_cfg = ctx
+        .store
+        .mcp_config(&gl_view.id, &FakeProgramLookup::new(&["node"]))
+        .unwrap();
+    assert_eq!(freehand_acp_entry_from_config(&gh_plugin_cfg), resolved[0]);
+    assert_eq!(freehand_acp_entry_from_config(&gl_plugin_cfg), resolved[1]);
 }

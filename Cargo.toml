@@ -28,6 +28,7 @@ members = [
     "crates/eva-evals",
     "crates/eva-factory",
     "crates/eva-templates",
+    "crates/eva-terminal",
     "crates/eva-worklevel",
     "crates/eva-pair",
     "crates/eva-control",

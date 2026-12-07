@@ -11,11 +11,13 @@ use serde_json::Value;
 
 use crate::catalog::{
     clean_text, field_ok, is_account_id, is_service_id, is_slot, is_unicode_control, secret_ok,
-    Catalog, FieldSpec, Harness, ServiceEntry, Transport,
+    Catalog, FieldSpec, Harness, ServiceEntry, ServiceReach, Transport,
 };
 use crate::launch::SecretString;
+use crate::mcp::{PathLookup, ProgramLookup};
 use crate::vault::{
-    delete_secret, get_secret, has_secret, put_secret, vault_account_key, Vault, VaultError,
+    delete_secret, get_secret, has_secret, put_secret, vault_account_key, ChainedVault, Vault,
+    VaultError,
 };
 use crate::{Error, MAX_ACCOUNTS, MAX_STORE, STORE_FILE, VAULT_SERVICE};
 
@@ -147,6 +149,26 @@ pub struct CopyResult {
     pub project: String,
 }
 
+/// Readiness diagnostic for one saved plugin account (never contains secret values).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountReadiness {
+    pub account_id: String,
+    pub account_name: String,
+    pub service: String,
+    pub service_label: String,
+    pub transport: Transport,
+    pub ready: bool,
+    #[serde(default)]
+    pub missing_fields: Vec<String>,
+    #[serde(default)]
+    pub missing_secrets: Vec<String>,
+    #[serde(default)]
+    pub missing_programs: Vec<String>,
+    #[serde(default)]
+    pub issues: Vec<String>,
+    pub summary: String,
+}
+
 /// Store managing named plugin accounts on disk and their secrets in a [`Vault`].
 #[derive(Debug)]
 pub struct PluginStore<V: Vault> {
@@ -154,6 +176,16 @@ pub struct PluginStore<V: Vault> {
     catalog: Catalog,
     vault: V,
     native_root: Option<PathBuf>,
+}
+
+impl PluginStore<ChainedVault> {
+    /// Open a store in `data_dir` using the embedded default catalogue and [`ChainedVault`]
+    /// (system credential vault with owner-only `0600` file fallback for headless environments).
+    pub fn open_default(data_dir: impl Into<PathBuf>) -> Result<Self, Error> {
+        let dir = data_dir.into();
+        let vault = ChainedVault::for_dir(&dir);
+        Self::with_default_catalog(dir, vault)
+    }
 }
 
 impl<V: Vault> PluginStore<V> {
@@ -265,6 +297,17 @@ impl<V: Vault> PluginStore<V> {
     pub fn account(&self, account_id: &str) -> Result<AccountView, Error> {
         let store = self.load_store()?;
         let record = find_account(&store.accounts, account_id)?;
+        Ok(self.view_record(record, None))
+    }
+
+    /// Look up one account by its 16-hex `id`, its unique `name` (e.g. `github-work`),
+    /// or its `service` slug (e.g. `github`) when exactly one account exists for that service.
+    ///
+    /// Returns `ErrorKind::NoAccount` if nothing matches, or `ErrorKind::Validation` if a
+    /// service slug matches multiple saved accounts.
+    pub fn find_account_any(&self, query: &str) -> Result<AccountView, Error> {
+        let store = self.load_store()?;
+        let record = find_account_record_any(&store.accounts, query)?;
         Ok(self.view_record(record, None))
     }
 
@@ -490,6 +533,164 @@ impl<V: Vault> PluginStore<V> {
         let record_clone = record.clone();
         self.write_store_atomic(&store)?;
         Ok(self.view_record(&record_clone, root.as_deref()))
+    }
+
+    /// Switch an account on or off for a single harness.
+    ///
+    /// Accepts the account's 16-hex ID, unique account name, or unique service slug.
+    pub fn set_harness_enabled(
+        &self,
+        account_id: &str,
+        harness: Harness,
+        enabled: bool,
+    ) -> Result<AccountView, Error> {
+        let resolved = self.find_account_any(account_id)?;
+        self.set_enabled(&resolved.id, Some(harness), None, enabled, false)
+    }
+
+    /// Record the result of a live connection/tool-list test on an account.
+    pub fn record_tested(
+        &self,
+        account_id: &str,
+        ok: bool,
+        count: u64,
+    ) -> Result<AccountView, Error> {
+        let mut store = self.load_store()?;
+        let id = find_account_record_any(&store.accounts, account_id)?.id.clone();
+        let record = store
+            .accounts
+            .get_mut(&id)
+            .ok_or_else(Error::no_account)?;
+        let now = now_utc();
+        record.tested = Some(TestedInfo {
+            at: now.clone(),
+            ok,
+            count,
+        });
+        record.updated = now;
+        let record_clone = record.clone();
+        self.write_store_atomic(&store)?;
+        Ok(self.view_record(&record_clone, None))
+    }
+
+    /// Verify whether a saved account has all required settings, readable vault secrets,
+    /// and installed launcher programs on this computer without returning any secret value.
+    pub fn test_account_ready(
+        &self,
+        account_query: &str,
+        programs: &dyn ProgramLookup,
+    ) -> Result<AccountReadiness, Error> {
+        let store = self.load_store()?;
+        let record = find_account_record_any(&store.accounts, account_query)?;
+        let entry = self
+            .catalog
+            .get(&record.service)
+            .ok_or_else(Error::no_service)?;
+
+        let mut missing_fields = Vec::new();
+        let mut missing_secrets = Vec::new();
+        let mut missing_programs = Vec::new();
+        let mut issues = Vec::new();
+
+        for field in &entry.fields {
+            if !field.required {
+                continue;
+            }
+            if field.secret {
+                if record.has.get(&field.slot).copied() != Some(true) {
+                    missing_secrets.push(field.slot.clone());
+                    issues.push(format!(
+                        "{} needs its {} saved in Plugins before it can connect.",
+                        entry.label, field.label
+                    ));
+                } else {
+                    match get_secret(&self.vault, &record.id, &field.slot) {
+                        Ok(Some(secret)) if !secret.is_empty() => {
+                            drop(secret);
+                        }
+                        Ok(_) => {
+                            missing_secrets.push(field.slot.clone());
+                            issues.push(format!(
+                                "The saved {} for {} is missing from the credential vault; save it again in Plugins.",
+                                field.label, entry.label
+                            ));
+                        }
+                        Err(err) => {
+                            missing_secrets.push(field.slot.clone());
+                            issues.push(err.to_string());
+                        }
+                    }
+                }
+            } else if record
+                .fields
+                .get(&field.slot)
+                .is_none_or(String::is_empty)
+            {
+                missing_fields.push(field.slot.clone());
+                issues.push(format!(
+                    "{} needs its {} filled in before it can connect.",
+                    entry.label, field.label
+                ));
+            }
+        }
+
+        if let ServiceReach::Local { command, needs, .. } = entry.reach(record.read_only) {
+            if needs.is_empty() {
+                if !programs.exists(&command) {
+                    missing_programs.push(command.clone());
+                    issues.push(format!(
+                        "{} needs {} installed on this computer before it can start.",
+                        entry.label, command
+                    ));
+                }
+            } else {
+                for req in needs {
+                    if !programs.exists(&req) {
+                        missing_programs.push(req.clone());
+                        issues.push(format!(
+                            "{} needs {} installed on this computer before it can start.",
+                            entry.label, req
+                        ));
+                    }
+                }
+            }
+        }
+
+        let ready = issues.is_empty();
+        let summary = if ready {
+            if entry.transport == Transport::None {
+                format!(
+                    "{} ({}) credentials and settings are ready.",
+                    entry.label, record.name
+                )
+            } else {
+                format!("{} ({}) is ready to connect.", entry.label, record.name)
+            }
+        } else {
+            issues[0].clone()
+        };
+
+        Ok(AccountReadiness {
+            account_id: record.id.clone(),
+            account_name: record.name.clone(),
+            service: record.service.clone(),
+            service_label: entry.label.clone(),
+            transport: entry.transport,
+            ready,
+            missing_fields,
+            missing_secrets,
+            missing_programs,
+            issues,
+            summary,
+        })
+    }
+
+    /// Convenience wrapper around [`Self::test_account_ready`] using the system `PATH` lookup.
+    pub fn test_account_ready_system(
+        &self,
+        account_query: &str,
+    ) -> Result<AccountReadiness, Error> {
+        self.test_account_ready(account_query, &PathLookup)
     }
 
     /// Set the `read_only` flag on an account.
@@ -843,6 +1044,42 @@ pub(crate) fn find_account<'a>(
     account_id: &str,
 ) -> Result<&'a AccountRecord, Error> {
     accounts.get(account_id).ok_or_else(Error::no_account)
+}
+
+pub(crate) fn find_account_record_any<'a>(
+    accounts: &'a BTreeMap<String, AccountRecord>,
+    query: &str,
+) -> Result<&'a AccountRecord, Error> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Err(Error::no_account());
+    }
+    if let Some(exact_id) = accounts.get(trimmed) {
+        return Ok(exact_id);
+    }
+    if let Some(by_name) = accounts
+        .values()
+        .find(|rec| rec.name.eq_ignore_ascii_case(trimmed))
+    {
+        return Ok(by_name);
+    }
+    let mut by_service: Vec<&AccountRecord> = accounts
+        .values()
+        .filter(|rec| rec.service.eq_ignore_ascii_case(trimmed))
+        .collect();
+    match by_service.len() {
+        0 => Err(Error::no_account()),
+        1 => Ok(by_service[0]),
+        _ => {
+            by_service.sort_by(|a, b| a.name.cmp(&b.name));
+            let names: Vec<&str> = by_service.iter().map(|r| r.name.as_str()).collect();
+            Err(Error::validation(format!(
+                "More than one {} account exists ({}). Specify the account name or ID instead.",
+                by_service[0].service,
+                names.join(", ")
+            )))
+        }
+    }
 }
 
 fn parse_bool_map(val: Option<&Value>, allowed_keys: Option<&[&str]>) -> BTreeMap<String, bool> {

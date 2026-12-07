@@ -1122,7 +1122,10 @@ mod tests {
         assert_eq!(notices(&db), 1);
         // Still held while the abandoned work runs.
         assert!(matches!(start(&cfg, &db, MORNING_BRIEF, opts(200), Box::new(|_| WorkOutcome::ok("x"))), Started::Skipped { .. }));
-        std::thread::sleep(Duration::from_millis(700));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while running_run(MORNING_BRIEF).is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
         assert!(!delivered.load(Ordering::SeqCst), "a given-up run must not deliver");
         assert!(running_run(MORNING_BRIEF).is_none());
         let run = get_run(&db, &fin.id).unwrap();

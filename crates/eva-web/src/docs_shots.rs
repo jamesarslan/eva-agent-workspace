@@ -196,6 +196,16 @@ pub const DOC_SHOTS: &[DocShot] = &[
         verify_logo_and_no_error: true,
     },
     DocShot {
+        file: "terminal.png",
+        view: Some("terminal"),
+        route: "#/terminal",
+        dark: false,
+        width: DESKTOP_WIDTH,
+        height: DESKTOP_HEIGHT,
+        require_signin: false,
+        verify_logo_and_no_error: true,
+    },
+    DocShot {
         file: "signin.png",
         view: None,
         route: "#/",

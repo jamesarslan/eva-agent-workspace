@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
@@ -30,10 +31,15 @@ use crate::phrases::{
     tool_refusal_phrase, tool_start_phrase, unknown_tool_finish_phrase, unknown_tool_start_phrase,
     unloaded_tool_finish_phrase, unloaded_tool_start_phrase, RefusalKind,
 };
+use crate::questions::QuestionGate;
 use crate::schema;
 use crate::session::Session;
 use crate::skills::{SkillMeta, SkillRegistry};
 use crate::tool::{default_tools, first_line_truncated, Tool, ToolContext, ToolOutput, ToolSpec};
+use crate::tools::ask_user::{
+    ask_user_schema, ask_user_spec, ask_user_spec_for, ask_user_usage_hint,
+    format_question_response, parse_ask_user_batch, ASK_USER_NAME,
+};
 use crate::tools::fs::{is_no_change_output, HARNESS_NOTES_LEFT_OUT_NOTE, LINE_NUMBERS_LEFT_OUT_NOTE};
 use crate::tools::load_tools::{
     load_tools_schema, load_tools_spec, load_tools_spec_for, load_tools_usage_hint,
@@ -42,6 +48,10 @@ use crate::tools::load_tools::{
 use crate::tools::read_skill::{
     read_skill_schema, read_skill_spec, read_skill_spec_for, read_skill_usage_hint,
     summarize_read_skill, READ_SKILL_NAME,
+};
+use crate::tools::todo::{
+    apply_todo_args, format_todo_output, update_todo_schema, update_todo_spec,
+    update_todo_spec_for, update_todo_usage_hint, TodoItem, UPDATE_TODO_NAME,
 };
 use crate::workspace::Workspace;
 
@@ -177,6 +187,8 @@ pub struct Harness {
     config: HarnessConfig,
     max_declines: Option<usize>,
     max_tool_calls: Option<usize>,
+    question_gate: Option<Arc<dyn QuestionGate>>,
+    todo_enabled: bool,
 }
 
 impl Harness {
@@ -191,6 +203,8 @@ impl Harness {
             config,
             max_declines: Some(DEFAULT_MAX_DECLINES),
             max_tool_calls: None,
+            question_gate: None,
+            todo_enabled: false,
         }
     }
 
@@ -209,7 +223,32 @@ impl Harness {
             config,
             max_declines: Some(DEFAULT_MAX_DECLINES),
             max_tool_calls: None,
+            question_gate: None,
+            todo_enabled: false,
         }
+    }
+
+    /// Attach an interactive [`QuestionGate`], automatically registering the built-in `ask_user`
+    /// tool and emitting [`HarnessEvent::QuestionsPending`] / [`HarnessEvent::QuestionsAnswered`].
+    pub fn with_question_gate(mut self, gate: Arc<dyn QuestionGate>) -> Self {
+        self.question_gate = Some(gate);
+        self
+    }
+
+    /// Update or detach the [`QuestionGate`] on an existing harness.
+    pub fn set_question_gate(&mut self, gate: Option<Arc<dyn QuestionGate>>) {
+        self.question_gate = gate;
+    }
+
+    /// Enable the built-in `update_todo` live checklist tool and [`HarnessEvent::TodoUpdated`].
+    pub fn with_todo_tool(mut self) -> Self {
+        self.todo_enabled = true;
+        self
+    }
+
+    /// Enable or disable the built-in `update_todo` live checklist tool.
+    pub fn set_todo_enabled(&mut self, enabled: bool) {
+        self.todo_enabled = enabled;
     }
 
     /// Set the maximum number of declined approval requests in one run before remaining gated
@@ -352,6 +391,14 @@ impl Harness {
         if !self.skills.is_empty() {
             specs.push(read_skill_spec());
         }
+        if self.question_gate.is_some()
+            && !self.tools.iter().any(|t| t.name() == ASK_USER_NAME)
+        {
+            specs.push(ask_user_spec());
+        }
+        if self.todo_enabled && !self.tools.iter().any(|t| t.name() == UPDATE_TODO_NAME) {
+            specs.push(update_todo_spec());
+        }
         specs
     }
 
@@ -380,6 +427,16 @@ impl Harness {
 
         if !self.skills.is_empty() {
             specs.push(read_skill_spec_for(size));
+        }
+
+        if self.question_gate.is_some()
+            && !self.tools.iter().any(|t| t.name() == ASK_USER_NAME)
+        {
+            specs.push(ask_user_spec_for(size));
+        }
+
+        if self.todo_enabled && !self.tools.iter().any(|t| t.name() == UPDATE_TODO_NAME) {
+            specs.push(update_todo_spec_for(size));
         }
 
         for tool in &self.listed_tools {
@@ -851,6 +908,7 @@ impl Harness {
         let mut last_no_change_key: Option<(String, String)> = None;
         let mut waited_for_loading = false;
         let mut did_empty_followup = false;
+        let mut todo_state: Vec<TodoItem> = Vec::new();
         // Set when a reply hit the output limit in the middle of a tool call: the next call
         // thinks less, so the whole limit is there for the call itself.
         let mut cut_off_call_last_step = false;
@@ -1268,6 +1326,34 @@ impl Harness {
                         approval,
                         window_tokens,
                         effective_output_limit,
+                        on_event,
+                    )? {
+                        teaching_refusals += 1;
+                    }
+                    continue;
+                }
+
+                // Built-in `ask_user` when a QuestionGate is attached.
+                if self.question_gate.is_some()
+                    && call.name == ASK_USER_NAME
+                    && self.find_always_tool(ASK_USER_NAME).is_none()
+                {
+                    if self.run_ask_user_call(session, call, window_tokens, on_event)? {
+                        teaching_refusals += 1;
+                    }
+                    continue;
+                }
+
+                // Built-in `update_todo` when enabled.
+                if self.todo_enabled
+                    && call.name == UPDATE_TODO_NAME
+                    && self.find_always_tool(UPDATE_TODO_NAME).is_none()
+                {
+                    if self.run_update_todo_call(
+                        session,
+                        call,
+                        &mut todo_state,
+                        window_tokens,
                         on_event,
                     )? {
                         teaching_refusals += 1;
@@ -1994,6 +2080,20 @@ impl Harness {
                 }
                 let finish_summary = tool_finish_phrase(&call.name, &parsed_args, &output);
 
+                if call.name == UPDATE_TODO_NAME && !output.is_error {
+                    if let Ok(val) = serde_json::from_str::<Value>(&output.content) {
+                        if let Some(items_val) = val.get("items") {
+                            if let Ok(items) = serde_json::from_value::<Vec<TodoItem>>(items_val.clone()) {
+                                emit_and_record(
+                                    session,
+                                    on_event,
+                                    HarnessEvent::TodoUpdated { items },
+                                )?;
+                            }
+                        }
+                    }
+                }
+
                 emit_and_record(
                     session,
                     on_event,
@@ -2207,6 +2307,162 @@ impl Harness {
             None,
             waited_for_loading,
         )
+    }
+
+    fn run_ask_user_call(
+        &self,
+        session: &mut Session,
+        call: &crate::message::ToolCall,
+        window_tokens: usize,
+        on_event: &mut dyn FnMut(&HarnessEvent),
+    ) -> Result<bool, HarnessError> {
+        let Some(gate) = self.question_gate.as_ref() else {
+            return Ok(true);
+        };
+        let schema = ask_user_schema();
+        let parsed_args: Value = match serde_json::from_str(&call.arguments) {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = cap_teaching_result(
+                    invalid_json_message(
+                        &call.name,
+                        &e.to_string(),
+                        &schema,
+                        Some(ask_user_usage_hint()),
+                    ),
+                    window_tokens,
+                );
+                record_tool_error(session, on_event, call, &msg)?;
+                return Ok(true);
+            }
+        };
+
+        let call_summary = tool_start_phrase(&call.name, &parsed_args, "");
+        emit_and_record(
+            session,
+            on_event,
+            HarnessEvent::ToolStarted {
+                tool_call_id: call.id.clone(),
+                name: call.name.clone(),
+                summary: call_summary,
+            },
+        )?;
+
+        let batch = match parse_ask_user_batch(&parsed_args) {
+            Ok(b) => b,
+            Err(err) => {
+                let msg = cap_teaching_result(err, window_tokens);
+                record_tool_finished(
+                    session,
+                    on_event,
+                    call,
+                    &parsed_args,
+                    ToolOutput::err(msg),
+                    Some(invalid_args_finish_phrase(&call.name, &parsed_args)),
+                )?;
+                return Ok(true);
+            }
+        };
+
+        emit_and_record(
+            session,
+            on_event,
+            HarnessEvent::QuestionsPending {
+                batch: batch.clone(),
+            },
+        )?;
+
+        match gate.ask_blocking(batch.clone()) {
+            Ok(response) => {
+                emit_and_record(
+                    session,
+                    on_event,
+                    HarnessEvent::QuestionsAnswered {
+                        response: response.clone(),
+                    },
+                )?;
+                let output = format_question_response(&batch, &response);
+                record_tool_finished(session, on_event, call, &parsed_args, output, None)?;
+                Ok(false)
+            }
+            Err(err) => {
+                let msg = cap_teaching_result(err, window_tokens);
+                record_tool_finished(
+                    session,
+                    on_event,
+                    call,
+                    &parsed_args,
+                    ToolOutput::err(msg),
+                    None,
+                )?;
+                Ok(false)
+            }
+        }
+    }
+
+    fn run_update_todo_call(
+        &self,
+        session: &mut Session,
+        call: &crate::message::ToolCall,
+        todo_state: &mut Vec<TodoItem>,
+        window_tokens: usize,
+        on_event: &mut dyn FnMut(&HarnessEvent),
+    ) -> Result<bool, HarnessError> {
+        let schema = update_todo_schema();
+        let parsed_args: Value = match serde_json::from_str(&call.arguments) {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = cap_teaching_result(
+                    invalid_json_message(
+                        &call.name,
+                        &e.to_string(),
+                        &schema,
+                        Some(update_todo_usage_hint()),
+                    ),
+                    window_tokens,
+                );
+                record_tool_error(session, on_event, call, &msg)?;
+                return Ok(true);
+            }
+        };
+
+        let call_summary = tool_start_phrase(&call.name, &parsed_args, "");
+        emit_and_record(
+            session,
+            on_event,
+            HarnessEvent::ToolStarted {
+                tool_call_id: call.id.clone(),
+                name: call.name.clone(),
+                summary: call_summary,
+            },
+        )?;
+
+        match apply_todo_args(todo_state, &parsed_args) {
+            Ok(items) => {
+                emit_and_record(
+                    session,
+                    on_event,
+                    HarnessEvent::TodoUpdated {
+                        items: items.clone(),
+                    },
+                )?;
+                let output = format_todo_output(&items);
+                record_tool_finished(session, on_event, call, &parsed_args, output, None)?;
+                Ok(false)
+            }
+            Err(err) => {
+                let msg = cap_teaching_result(err, window_tokens);
+                record_tool_finished(
+                    session,
+                    on_event,
+                    call,
+                    &parsed_args,
+                    ToolOutput::err(msg),
+                    Some(invalid_args_finish_phrase(&call.name, &parsed_args)),
+                )?;
+                Ok(true)
+            }
+        }
     }
 
     fn run_load_tools_call(

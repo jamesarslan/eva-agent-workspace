@@ -63,17 +63,19 @@ pub enum Harness {
     Opencode,
     Pi,
     Hermes,
+    Freehand,
 }
 
 impl Harness {
     /// All supported harnesses in canonical order.
-    pub const ALL: [Harness; 6] = [
+    pub const ALL: [Harness; 7] = [
         Harness::Claude,
         Harness::Codex,
         Harness::Omp,
         Harness::Opencode,
         Harness::Pi,
         Harness::Hermes,
+        Harness::Freehand,
     ];
 
     /// Parse either the machine ID (e.g. `"claude"`) or display label (e.g. `"Claude Code"`).
@@ -85,6 +87,7 @@ impl Harness {
             "opencode" => Ok(Harness::Opencode),
             "pi" | "Pi" => Ok(Harness::Pi),
             "hermes" | "Hermes" => Ok(Harness::Hermes),
+            "freehand" | "FreeHand" | "Freehand" => Ok(Harness::Freehand),
             _ => Err(Error::bad_agent()),
         }
     }
@@ -98,6 +101,7 @@ impl Harness {
             Harness::Opencode => "opencode",
             Harness::Pi => "pi",
             Harness::Hermes => "hermes",
+            Harness::Freehand => "freehand",
         }
     }
 
@@ -110,6 +114,7 @@ impl Harness {
             Harness::Opencode => "opencode",
             Harness::Pi => "Pi",
             Harness::Hermes => "Hermes",
+            Harness::Freehand => "FreeHand",
         }
     }
 
@@ -127,6 +132,7 @@ impl Harness {
             Harness::Codex => "Workbench passes these servers to Codex as configuration overrides when it starts the session.",
             Harness::Hermes => "Hermes reads MCP servers only from its own settings, so Workbench sends none.",
             Harness::Opencode => "opencode receives servers through its own configuration.",
+            Harness::Freehand => "Workbench passes these servers to FreeHand via ACP session config or its MCP settings when it starts the session.",
         }
     }
 }

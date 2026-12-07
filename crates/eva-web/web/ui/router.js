@@ -48,6 +48,7 @@ export const ROUTE_MIN_LEVEL = {
   plugins: "work",
   machines: "work",
   computer: "work",
+  terminal: "work",
 };
 
 export function normalizeLevel(raw) {
@@ -82,36 +83,47 @@ export function applyLevelVisibility(root, currentLevel) {
 export function parseHash(rawHash) {
   const clean = String(rawHash || "").replace(/^#/, "").replace(/^\/+/, "");
   if (!clean) return { name: "chat", params: {} };
-  const parts = clean.split("/").filter(Boolean);
+  const qIdx = clean.indexOf("?");
+  const pathPart = qIdx === -1 ? clean : clean.slice(0, qIdx);
+  const queryPart = qIdx === -1 ? "" : clean.slice(qIdx + 1);
+  const queryParams = {};
+  if (queryPart) {
+    const sp = new URLSearchParams(queryPart);
+    for (const [k, v] of sp.entries()) {
+      queryParams[k] = v;
+    }
+  }
+  const parts = pathPart.split("/").filter(Boolean);
+  if (!parts.length) return { name: "chat", params: queryParams };
   if (parts[0] === "runs") {
     if (parts[1]) {
-      return { name: "run-detail", params: { id: decodeURIComponent(parts[1]) } };
+      return { name: "run-detail", params: { ...queryParams, id: decodeURIComponent(parts[1]) } };
     }
-    return { name: "runs", params: {} };
+    return { name: "runs", params: queryParams };
   }
   if (parts[0] === "sessions") {
     if (parts[1]) {
-      return { name: "sessions", params: { id: decodeURIComponent(parts[1]) } };
+      return { name: "sessions", params: { ...queryParams, id: decodeURIComponent(parts[1]) } };
     }
-    return { name: "sessions", params: {} };
+    return { name: "sessions", params: queryParams };
   }
   if (parts[0] === "factories") {
     if (parts[1]) {
-      return { name: "factories", params: { name: decodeURIComponent(parts[1]) } };
+      return { name: "factories", params: { ...queryParams, name: decodeURIComponent(parts[1]) } };
     }
-    return { name: "factories", params: {} };
+    return { name: "factories", params: queryParams };
   }
   if (parts[0] === "templates") {
     if (parts[1]) {
-      return { name: "templates", params: { id: decodeURIComponent(parts[1]) } };
+      return { name: "templates", params: { ...queryParams, id: decodeURIComponent(parts[1]) } };
     }
-    return { name: "templates", params: {} };
+    return { name: "templates", params: queryParams };
   }
-  const known = new Set(["first-steps", "chat", "templates", "sessions", "routines", "computer", "models", "packs", "machines", "plugins", "settings"]);
+  const known = new Set(["first-steps", "chat", "templates", "sessions", "routines", "computer", "models", "packs", "machines", "plugins", "settings", "terminal"]);
   if (known.has(parts[0])) {
-    return { name: parts[0], params: {} };
+    return { name: parts[0], params: queryParams };
   }
-  return { name: "chat", params: {} };
+  return { name: "chat", params: queryParams };
 }
 
 export function navKeyForRoute(routeName) {

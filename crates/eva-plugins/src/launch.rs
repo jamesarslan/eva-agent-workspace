@@ -23,6 +23,7 @@ const RESERVED_ENV: &[&str] = &[
     "ANTHROPIC_BASE_URL",
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
+    "FREEHAND_HOME",
     "PI_CODING_AGENT_DIR",
     "PATH",
     "HOME",
@@ -178,12 +179,41 @@ pub struct SkippedServer {
     pub reason: String,
 }
 
-/// JSON MCP config dialect for Claude Code, OMP, or Pi.
+/// JSON MCP config dialect for Claude Code, OMP, Pi, or FreeHand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpDialect {
     Claude,
     Omp,
     Pi,
+    FreehandAcp,
+    FreehandConfig,
+}
+
+/// One `{ "name": ..., "value": ... }` pair used in FreeHand ACP `env` and `headers` lists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FreehandNameValue {
+    pub name: String,
+    pub value: String,
+}
+
+/// One MCP server entry formatted for FreeHand ACP `session/new` / `session/load` `mcpServers`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum FreehandAcpServer {
+    Stdio {
+        name: String,
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        env: Vec<FreehandNameValue>,
+    },
+    Http {
+        name: String,
+        url: String,
+        #[serde(default)]
+        headers: Vec<FreehandNameValue>,
+    },
 }
 
 /// One MCP server entry formatted for `mcpServers` JSON (`claude`, `omp`, `pi`).
@@ -214,7 +244,7 @@ pub struct McpServerEntry {
 pub struct LaunchPlan {
     pub harness: Harness,
     pub servers: Vec<String>,
-    /// `mcpServers` entries for Claude Code, OMP, and Pi (empty for Codex/Hermes/opencode).
+    /// `mcpServers` / `mcp_servers` entries for Claude Code, OMP, Pi, and FreeHand (empty for Codex/Hermes/opencode).
     pub mcp_servers: BTreeMap<String, McpServerEntry>,
     /// Extra CLI arguments (Codex `-c mcp_servers.<name>.<key>=<toml>` overrides).
     pub argv: Vec<String>,
@@ -224,6 +254,38 @@ pub struct LaunchPlan {
     pub skipped: Vec<SkippedServer>,
     /// Full review rows (`sent`, `off`, `skipped`).
     pub rows: Vec<LaunchRow>,
+}
+
+impl LaunchPlan {
+    /// Render sent servers as FreeHand ACP `mcpServers` entries using `${VAR}` placeholders
+    /// (contains no raw secret values).
+    pub fn freehand_acp_servers(&self) -> Vec<FreehandAcpServer> {
+        let sent: Vec<ServerSpec> = self
+            .rows
+            .iter()
+            .filter(|r| r.status == RowStatus::Sent)
+            .map(|r| r.server.clone())
+            .collect();
+        render_freehand_acp(&sent).0
+    }
+
+    /// Render sent servers as FreeHand ACP `mcpServers` entries with secret placeholders
+    /// resolved from `self.env` for private in-memory ACP stdio piping (never write to disk or logs).
+    pub fn freehand_acp_servers_resolved(&self) -> Vec<FreehandAcpServer> {
+        let sent: Vec<ServerSpec> = self
+            .rows
+            .iter()
+            .filter(|r| r.status == RowStatus::Sent)
+            .map(|r| r.server.clone())
+            .collect();
+        render_freehand_acp_resolved(&sent, &self.env).0
+    }
+
+    /// Render sent servers as a FreeHand `config.json` fragment (`{ "mcp_servers": { ... } }`)
+    /// using `${VAR}` placeholders (contains no raw secret values).
+    pub fn freehand_config_json(&self) -> serde_json::Value {
+        serde_json::json!({ "mcp_servers": self.mcp_servers })
+    }
 }
 
 /// Environment variable name referencing one account secret slot: `AW_I_<ID>_<SLOT>`.
@@ -389,7 +451,8 @@ fn build_server_spec(
     spec
 }
 
-/// Render neutral servers into `mcpServers` entries for Claude Code, OMP, or Pi.
+/// Render neutral servers into `mcpServers` / `mcp_servers` entries for Claude Code, OMP, Pi,
+/// or FreeHand config.
 pub fn render_mcp_json(
     servers: &[ServerSpec],
     dialect: McpDialect,
@@ -397,7 +460,7 @@ pub fn render_mcp_json(
     let mut entries = BTreeMap::new();
     let skipped = Vec::new();
     for server in servers {
-        let transport = if dialect == McpDialect::Pi {
+        let transport = if matches!(dialect, McpDialect::Pi | McpDialect::FreehandConfig) {
             None
         } else {
             Some(server.transport)
@@ -447,6 +510,176 @@ pub fn render_mcp_json(
         entries.insert(server.name.clone(), entry);
     }
     (entries, skipped)
+}
+
+/// Render neutral servers into FreeHand `~/.freehand/config.json` `mcp_servers` entries
+/// using `${VAR}` placeholders (never raw secrets).
+pub fn render_freehand_config(
+    servers: &[ServerSpec],
+) -> (BTreeMap<String, McpServerEntry>, Vec<SkippedServer>) {
+    render_mcp_json(servers, McpDialect::FreehandConfig)
+}
+
+/// Render neutral servers into FreeHand ACP `mcpServers` JSON entries using `${VAR}` placeholders
+/// (safe to inspect or log; contains no raw secrets).
+pub fn render_freehand_acp(servers: &[ServerSpec]) -> (Vec<FreehandAcpServer>, Vec<SkippedServer>) {
+    render_freehand_acp_internal(servers, None)
+}
+
+/// Render neutral servers into FreeHand ACP `mcpServers` JSON entries with secret placeholders
+/// resolved from `secrets` for private in-memory ACP stdio piping (never persist or log).
+pub fn render_freehand_acp_resolved(
+    servers: &[ServerSpec],
+    secrets: &LaunchSecrets,
+) -> (Vec<FreehandAcpServer>, Vec<SkippedServer>) {
+    render_freehand_acp_internal(servers, Some(secrets))
+}
+
+fn render_freehand_acp_internal(
+    servers: &[ServerSpec],
+    secrets: Option<&LaunchSecrets>,
+) -> (Vec<FreehandAcpServer>, Vec<SkippedServer>) {
+    let mut sorted: Vec<&ServerSpec> = servers.iter().collect();
+    sorted.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut out = Vec::new();
+    let mut skipped = Vec::new();
+
+    for server in sorted {
+        match server.transport {
+            Transport::Stdio => {
+                let mut env_map = server.env.clone();
+                let mut missing_secret = false;
+                for key in &server.env_from {
+                    let val = match secrets.and_then(|s| s.get(key)) {
+                        Some(secret) => secret.expose().to_string(),
+                        None if secrets.is_some() => {
+                            missing_secret = true;
+                            break;
+                        }
+                        None => format!("${{{key}}}"),
+                    };
+                    env_map.insert(key.clone(), val);
+                }
+                if !missing_secret {
+                    for (key, var) in &server.env_ref {
+                        let val = match secrets.and_then(|s| s.get(var)) {
+                            Some(secret) => secret.expose().to_string(),
+                            None if secrets.is_some() => {
+                                missing_secret = true;
+                                break;
+                            }
+                            None => format!("${{{var}}}"),
+                        };
+                        env_map.insert(key.clone(), val);
+                    }
+                }
+                if missing_secret {
+                    skipped.push(SkippedServer {
+                        name: server.name.clone(),
+                        reason: format!(
+                            "FreeHand cannot start {} because a required secret was not resolved.",
+                            clean_text(&server.name, 48)
+                        ),
+                    });
+                    continue;
+                }
+                let env = env_map
+                    .into_iter()
+                    .map(|(name, value)| FreehandNameValue { name, value })
+                    .collect();
+                out.push(FreehandAcpServer::Stdio {
+                    name: server.name.clone(),
+                    command: server.command.clone(),
+                    args: server.args.clone(),
+                    env,
+                });
+            }
+            Transport::Http => {
+                let mut header_map = server.headers.clone();
+                let mut missing_secret = false;
+                for (header, var) in &server.header_env {
+                    let val = match secrets.and_then(|s| s.get(var)) {
+                        Some(secret) => secret.expose().to_string(),
+                        None if secrets.is_some() => {
+                            missing_secret = true;
+                            break;
+                        }
+                        None => format!("${{{var}}}"),
+                    };
+                    header_map.insert(header.clone(), val);
+                }
+                if !missing_secret && !server.bearer_env.is_empty() {
+                    let val = match secrets.and_then(|s| s.get(&server.bearer_env)) {
+                        Some(secret) => format!("Bearer {}", secret.expose()),
+                        None if secrets.is_some() => {
+                            missing_secret = true;
+                            String::new()
+                        }
+                        None => format!("Bearer ${{{}}}", server.bearer_env),
+                    };
+                    if !missing_secret {
+                        header_map.insert("Authorization".to_string(), val);
+                    }
+                }
+                if missing_secret {
+                    skipped.push(SkippedServer {
+                        name: server.name.clone(),
+                        reason: format!(
+                            "FreeHand cannot connect to {} because a required secret was not resolved.",
+                            clean_text(&server.name, 48)
+                        ),
+                    });
+                    continue;
+                }
+                let headers = header_map
+                    .into_iter()
+                    .map(|(name, value)| FreehandNameValue { name, value })
+                    .collect();
+                out.push(FreehandAcpServer::Http {
+                    name: server.name.clone(),
+                    url: server.url.clone(),
+                    headers,
+                });
+            }
+            Transport::None => {
+                skipped.push(SkippedServer {
+                    name: server.name.clone(),
+                    reason: format!(
+                        "{} is not an MCP tool server.",
+                        clean_text(&server.name, 48)
+                    ),
+                });
+            }
+        }
+    }
+
+    (out, skipped)
+}
+
+/// Render neutral servers into the dialect-native JSON shape using `${VAR}` placeholders
+/// (contains no raw secrets):
+/// - `Claude` / `Omp` / `Pi`: `{ "mcpServers": { "<name>": { ... } } }`
+/// - `FreehandConfig`: `{ "mcp_servers": { "<name>": { ... } } }`
+/// - `FreehandAcp`: `{ "mcpServers": [ { "name": ..., "type": "stdio"|"http", ... } ] }`
+pub fn render_mcp_dialect_json(
+    servers: &[ServerSpec],
+    dialect: McpDialect,
+) -> (serde_json::Value, Vec<SkippedServer>) {
+    match dialect {
+        McpDialect::FreehandAcp => {
+            let (entries, skipped) = render_freehand_acp(servers);
+            (serde_json::json!({ "mcpServers": entries }), skipped)
+        }
+        McpDialect::FreehandConfig => {
+            let (entries, skipped) = render_freehand_config(servers);
+            (serde_json::json!({ "mcp_servers": entries }), skipped)
+        }
+        McpDialect::Claude | McpDialect::Omp | McpDialect::Pi => {
+            let (entries, skipped) = render_mcp_json(servers, dialect);
+            (serde_json::json!({ "mcpServers": entries }), skipped)
+        }
+    }
 }
 
 fn is_bare_key(s: &str) -> bool {
@@ -834,6 +1067,36 @@ impl<V: Vault> PluginStore<V> {
         Ok(render_mcp_json(&sent, McpDialect::Omp).0)
     }
 
+    /// Build `mcp_servers` entries for FreeHand's `config.json` without reading the vault.
+    pub fn freehand_config_entries(
+        &self,
+        project: &Path,
+        taken: &BTreeSet<String>,
+    ) -> Result<BTreeMap<String, McpServerEntry>, Error> {
+        let rows = self.rows(project, Harness::Freehand, taken)?;
+        let sent: Vec<ServerSpec> = rows
+            .into_iter()
+            .filter(|r| r.status == RowStatus::Sent)
+            .map(|r| r.server)
+            .collect();
+        Ok(render_freehand_config(&sent).0)
+    }
+
+    /// Build FreeHand ACP `mcpServers` template entries (`${VAR}` placeholders) without reading the vault.
+    pub fn freehand_acp_entries(
+        &self,
+        project: &Path,
+        taken: &BTreeSet<String>,
+    ) -> Result<Vec<FreehandAcpServer>, Error> {
+        let rows = self.rows(project, Harness::Freehand, taken)?;
+        let sent: Vec<ServerSpec> = rows
+            .into_iter()
+            .filter(|r| r.status == RowStatus::Sent)
+            .map(|r| r.server)
+            .collect();
+        Ok(render_freehand_acp(&sent).0)
+    }
+
     /// Plan MCP delivery for one harness and project folder as pure data (never writes files).
     ///
     /// - `taken`: server names already claimed by registered servers (which win over plugin accounts).
@@ -871,11 +1134,12 @@ impl<V: Vault> PluginStore<V> {
                 .collect();
 
             match harness {
-                Harness::Claude | Harness::Omp | Harness::Pi => {
+                Harness::Claude | Harness::Omp | Harness::Pi | Harness::Freehand => {
                     let dialect = match harness {
                         Harness::Claude => McpDialect::Claude,
                         Harness::Omp => McpDialect::Omp,
                         Harness::Pi => McpDialect::Pi,
+                        Harness::Freehand => McpDialect::FreehandConfig,
                         _ => unreachable!(),
                     };
                     let (entries, skipped_render) = render_mcp_json(&sent, dialect);

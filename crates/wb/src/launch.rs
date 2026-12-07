@@ -74,7 +74,19 @@ fn profile_binary_spec(profile: &str) -> (String, bool) {
         "codex" | "codex-cli" => ("codex".into(), false),
         "pi" | "pi-local" | "pi-local-qwen" => ("pi".into(), false),
         "agy-cli" | "agy-sub" | "agy" => ("agy".into(), false),
+        "freehand" | "freehand-chatgpt" | "freehand-claude" | "freehand-copilot"
+        | "freehand-local" => ("freehand".into(), false),
         other => (other.to_string(), false),
+    }
+}
+
+fn freehand_launch_provider(profile: &str) -> Option<&'static str> {
+    match profile.trim() {
+        "freehand-chatgpt" => Some("openai-responses"),
+        "freehand-claude" => Some("anthropic"),
+        "freehand-copilot" => Some("copilot"),
+        "freehand-local" => Some("openai-chat"),
+        _ => None,
     }
 }
 
@@ -190,6 +202,10 @@ pub fn plan_launch(req: &LaunchRequest) -> Result<LaunchPlan, String> {
     }
 
     let mut args: Vec<String> = Vec::new();
+    if let Some(provider) = freehand_launch_provider(profile) {
+        args.push("--provider".into());
+        args.push(provider.into());
+    }
     if let Some(m) = &model {
         args.push("--model".into());
         args.push(m.clone());
@@ -199,6 +215,13 @@ pub fn plan_launch(req: &LaunchRequest) -> Result<LaunchPlan, String> {
     child_env.insert("WB_LAUNCH_PROFILE".into(), profile.to_string());
     if let Some(m) = &model {
         child_env.insert("WB_LAUNCH_MODEL".into(), m.clone());
+    }
+    if profile == "freehand-local" {
+        let fh_home = crate::harnesses::default_freehand_local_home();
+        child_env.insert(
+            "FREEHAND_HOME".into(),
+            fh_home.to_string_lossy().to_string(),
+        );
     }
 
     let (handoff_file, descriptor_json, uses_mcp_config_flag) = if plugin_entries.is_empty() {
@@ -351,5 +374,35 @@ mod tests {
         let fake_secret = format!("{}1234567890abcdef", "sk-ant-");
         let err = sanitize_plugin_id(&fake_secret).unwrap_err();
         assert!(err.contains("not a secret value"));
+    }
+
+    #[test]
+    fn freehand_profiles_map_binary_and_provider_flags() {
+        for p in [
+            "freehand",
+            "freehand-chatgpt",
+            "freehand-claude",
+            "freehand-copilot",
+            "freehand-local",
+        ] {
+            assert_eq!(profile_binary_spec(p), ("freehand".to_string(), false));
+        }
+        assert_eq!(freehand_launch_provider("freehand"), None);
+        assert_eq!(
+            freehand_launch_provider("freehand-chatgpt"),
+            Some("openai-responses")
+        );
+        assert_eq!(
+            freehand_launch_provider("freehand-claude"),
+            Some("anthropic")
+        );
+        assert_eq!(
+            freehand_launch_provider("freehand-copilot"),
+            Some("copilot")
+        );
+        assert_eq!(
+            freehand_launch_provider("freehand-local"),
+            Some("openai-chat")
+        );
     }
 }

@@ -3,6 +3,7 @@
 
 mod env;
 mod router;
+mod schema;
 mod thinking;
 mod types;
 
@@ -11,6 +12,7 @@ pub use env::{
     UreqHttpClient,
 };
 pub use router::Router;
+pub use schema::normalize_tool_schema_for_openai;
 pub use thinking::{has_lone_closing_tag, strip_thinking, ThinkingStreamFilter};
 pub use types::{
     no_progress, offline_reply_text, EndpointHealth, HostedLaneConfig, Lane, LaneKind, LaneLimits, MessagesReply,

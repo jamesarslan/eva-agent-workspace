@@ -11,7 +11,10 @@ pub mod skills;
 
 pub use context_store::{ContextWindowStore, CONTEXT_WINDOWS_FILENAME};
 pub use event::{LaneEvent, TurnEvent};
-pub use lane_model::{lane_to_model, BuiltLaneModel, LaneModelError, LaneModelOptions};
+pub use lane_model::{
+    lane_to_model, normalize_tool_schema_for_openai, BuiltLaneModel, LaneModelError,
+    LaneModelOptions,
+};
 pub use phrases::{tool_finish_phrase, tool_start_phrase, url_host_only};
 pub use roles::{
     backup_model_readonly_notice, effective_role, filter_tools_for_role, tools_for_role, ToolRole,

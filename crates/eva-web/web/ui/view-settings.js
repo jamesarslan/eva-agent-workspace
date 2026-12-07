@@ -1560,6 +1560,373 @@ function buildModelOrderPanel({
   return p.el;
 }
 
+const ENGINE_CHOICES = [
+  {
+    id: "harness",
+    title: "Eva Native",
+    description: "Built-in tool loop over your configured REST models with approvals and clarifying questions.",
+  },
+  {
+    id: "freehand",
+    title: "Microsoft FreeHand",
+    description: "Interactive FreeHand agent with ACP streaming, shell tools, and Eva MCP batteries.",
+  },
+  {
+    id: "classic",
+    title: "Classic",
+    description: "Legacy single-turn model routing and action blocks.",
+  },
+];
+
+const FREEHAND_PROVIDERS = [
+  { id: "openai-responses", label: "ChatGPT plan (openai-responses)" },
+  { id: "openai-chat", label: "Local model (openai-chat)" },
+  { id: "anthropic", label: "Anthropic API (anthropic)" },
+  { id: "openai", label: "OpenAI API (openai)" },
+  { id: "copilot", label: "GitHub Copilot (copilot)" },
+];
+
+const FREEHAND_EFFORTS = [
+  { id: "low", label: "Low" },
+  { id: "medium", label: "Medium" },
+  { id: "high", label: "High" },
+  { id: "xhigh", label: "Extra high" },
+  { id: "max", label: "Max" },
+];
+
+function buildHarnessPanel(props) {
+  const {
+    loading = false,
+    unavailable = false,
+    error = "",
+    data = null,
+    draft = null,
+    saving = false,
+    savedMessage = "",
+    saveError = "",
+    installingBatteries = false,
+    batteriesResult = null,
+    batteriesError = "",
+    onChangeDraft,
+    onSave,
+    onInstallBatteries,
+    onRetry,
+  } = props || {};
+  if (unavailable) return null;
+
+  const p = panel("Chat engine & FreeHand", { id: "settings-harness-panel" });
+  p.el.dataset.level = "work";
+
+  if (loading && !data) {
+    p.body.append(skeleton(4, "chat engine settings"));
+    return p.el;
+  }
+
+  if (error && !data) {
+    p.body.append(
+      notice("danger", error, {
+        title: "Could not load chat engine settings",
+        actions: onRetry
+          ? [el("button", { class: "btn sm primary", type: "button", text: "Try again", on: { click: onRetry } })]
+          : [],
+      }),
+    );
+    return p.el;
+  }
+
+  if (!data) return null;
+
+  const fh = data.freehand && typeof data.freehand === "object" ? data.freehand : {};
+  const localLanes = Array.isArray(data.local_lanes) ? data.local_lanes : [];
+  const formState =
+    draft && typeof draft === "object"
+      ? draft
+      : {
+          chat_engine: data.chat_engine || "harness",
+          chat_mode: data.chat_mode || "chat",
+          provider: fh.provider || "openai-responses",
+          model: fh.model || "",
+          effort: fh.effort || "medium",
+          local_lane: fh.local_lane || "",
+          enable_thinking: fh.enable_thinking !== false,
+        };
+
+  const updateField = (field, value) => {
+    if (onChangeDraft) onChangeDraft(field, value);
+  };
+
+  p.body.append(
+    el("p", {
+      class: "hint",
+      text: "Choose which engine drives Chat and Planning turns. Changes take effect immediately without restarting Eva.",
+    }),
+  );
+
+  // Active engine selector cards
+  const engineGroup = el("div", {
+    class: "choice-list",
+    attrs: { role: "radiogroup", "aria-label": "Active chat engine" },
+  });
+  for (const choice of ENGINE_CHOICES) {
+    const selected = formState.chat_engine === choice.id;
+    engineGroup.append(
+      el(
+        "button",
+        {
+          class: "choice-card" + (selected ? " is-selected" : ""),
+          type: "button",
+          disabled: Boolean(saving),
+          attrs: {
+            role: "radio",
+            "aria-checked": String(selected),
+            "data-engine-choice": choice.id,
+          },
+          on: { click: () => updateField("chat_engine", choice.id) },
+        },
+        el(
+          "div",
+          { class: "choice-card-head" },
+          el("span", { class: "choice-radio", attrs: { "aria-hidden": "true" } }),
+          el("span", { class: "choice-title", text: choice.title }),
+          selected ? chip("Selected", "accent") : null,
+        ),
+        el("p", { class: "choice-desc", text: choice.description }),
+      ),
+    );
+  }
+  p.body.append(engineGroup);
+
+  // FreeHand status badges
+  const badges = el(
+    "div",
+    { class: "harness-status-row", id: "settings-freehand-status" },
+    chip(fh.available ? "FreeHand installed" : "FreeHand not installed", fh.available ? "ok" : "warn"),
+    fh.version ? chip("v" + fh.version) : null,
+    fh.available
+      ? chip(fh.has_acp ? "ACP ready" : "ACP unavailable", fh.has_acp ? "ok" : "warn")
+      : null,
+    fh.available
+      ? chip(fh.logged_in ? "Signed in" : "Not signed in", fh.logged_in ? "ok" : "")
+      : null,
+    fh.available
+      ? chip(
+          fh.batteries_installed ? "Batteries installed" : "Batteries not installed",
+          fh.batteries_installed ? "ok" : "",
+        )
+      : null,
+  );
+  p.body.append(badges);
+
+  if (fh.status_line) {
+    p.body.append(el("p", { class: "hint", text: fh.status_line }));
+  }
+
+  if ((!fh.available || !fh.has_acp) && typeof fh.install_hint === "string" && fh.install_hint.trim()) {
+    p.body.append(
+      el(
+        "div",
+        { class: "harness-hint-box" },
+        notice(
+          "warn",
+          fh.available
+            ? "This FreeHand version does not include ACP streaming yet. Upgrade with the command below."
+            : "FreeHand is not installed on this computer yet. Install it with the command below.",
+        ),
+        commandBox(fh.install_hint.trim()),
+      ),
+    );
+  }
+
+  // Provider, local model, model name, effort, thinking toggle
+  const providerSelect = el(
+    "select",
+    {
+      id: "settings-freehand-provider",
+      disabled: Boolean(saving),
+      on: { change: (ev) => updateField("provider", ev.target.value) },
+    },
+    FREEHAND_PROVIDERS.map((opt) =>
+      el("option", {
+        value: opt.id,
+        text: opt.label,
+        selected: formState.provider === opt.id,
+      }),
+    ),
+  );
+
+  const localLaneOptions = [
+    el("option", {
+      value: "",
+      text: localLanes.length ? "Choose a local model server…" : "No local model servers configured",
+      selected: !formState.local_lane,
+    }),
+    ...localLanes.map((item) => {
+      const label =
+        (item.label || item.id) +
+        (item.model ? " · " + item.model : "") +
+        (item.reachable ? " (ready)" : " (offline)");
+      return el("option", {
+        value: item.id,
+        text: label,
+        selected: formState.local_lane === item.id,
+      });
+    }),
+  ];
+  const localLaneSelect = el(
+    "select",
+    {
+      id: "settings-freehand-local-lane",
+      disabled: Boolean(saving),
+      on: { change: (ev) => updateField("local_lane", ev.target.value) },
+    },
+    localLaneOptions,
+  );
+
+  const modelListId = "settings-freehand-models-list";
+  const modelSuggestions = Array.isArray(fh.models) ? fh.models.filter(Boolean) : [];
+  const modelDatalist = modelSuggestions.length
+    ? el(
+        "datalist",
+        { id: modelListId },
+        modelSuggestions.map((m) => el("option", { value: String(m) })),
+      )
+    : null;
+
+  const modelInput = el("input", {
+    type: "text",
+    id: "settings-freehand-model",
+    value: formState.model || "",
+    disabled: Boolean(saving),
+    placeholder: "Leave blank for provider default",
+    attrs: {
+      autocomplete: "off",
+      spellcheck: "false",
+      ...(modelDatalist ? { list: modelListId } : {}),
+    },
+    on: { input: (ev) => updateField("model", ev.target.value) },
+  });
+
+  const effortSelect = el(
+    "select",
+    {
+      id: "settings-freehand-effort",
+      disabled: Boolean(saving),
+      on: { change: (ev) => updateField("effort", ev.target.value) },
+    },
+    FREEHAND_EFFORTS.map((opt) =>
+      el("option", {
+        value: opt.id,
+        text: opt.label,
+        selected: formState.effort === opt.id,
+      }),
+    ),
+  );
+
+  const grid = el(
+    "div",
+    { class: "harness-config-grid" },
+    el(
+      "div",
+      { class: "field" },
+      el("label", { class: "field-label", attrs: { for: "settings-freehand-provider" }, text: "FreeHand provider" }),
+      providerSelect,
+    ),
+    el(
+      "div",
+      { class: "field" },
+      el("label", { class: "field-label", attrs: { for: "settings-freehand-local-lane" }, text: "Local model" }),
+      localLaneSelect,
+    ),
+    el(
+      "div",
+      { class: "field" },
+      el("label", { class: "field-label", attrs: { for: "settings-freehand-model" }, text: "Model override" }),
+      modelInput,
+      modelDatalist,
+    ),
+    el(
+      "div",
+      { class: "field" },
+      el("label", { class: "field-label", attrs: { for: "settings-freehand-effort" }, text: "Reasoning effort" }),
+      effortSelect,
+    ),
+  );
+  p.body.append(grid);
+
+  p.body.append(
+    el(
+      "div",
+      { class: "plugin-setup-checks" },
+      el(
+        "label",
+        { class: "plugin-check-label", attrs: { for: "settings-freehand-thinking" } },
+        el("input", {
+          type: "checkbox",
+          id: "settings-freehand-thinking",
+          checked: Boolean(formState.enable_thinking),
+          disabled: Boolean(saving),
+          on: { change: (ev) => updateField("enable_thinking", ev.target.checked) },
+        }),
+        el("span", { text: "Enable model thinking summaries" }),
+      ),
+    ),
+  );
+
+  if (saveError) p.body.append(notice("danger", saveError));
+  else if (savedMessage) p.body.append(notice("ok", savedMessage));
+
+  if (batteriesError) {
+    p.body.append(notice("danger", batteriesError));
+  } else if (batteriesResult) {
+    const count = Array.isArray(batteriesResult.installed_files)
+      ? batteriesResult.installed_files.length
+      : 0;
+    const summaryParts = [
+      count ? count + " files installed" : "FreeHand batteries installed",
+      batteriesResult.mcp_configured ? "Eva MCP wired" : "",
+      batteriesResult.hooks_configured ? "safety hooks wired" : "",
+    ].filter(Boolean);
+    p.body.append(notice("ok", summaryParts.join(" · ") + "."));
+  }
+
+  p.body.append(
+    el(
+      "div",
+      { class: "harness-actions" },
+      el("button", {
+        class: "btn sm primary",
+        type: "button",
+        id: "settings-harness-save",
+        disabled: Boolean(saving),
+        text: saving ? "Saving…" : "Save engine settings",
+        on: { click: () => onSave && onSave() },
+      }),
+      el("button", {
+        class: "btn sm",
+        type: "button",
+        id: "settings-freehand-install-batteries",
+        disabled: Boolean(installingBatteries),
+        text: installingBatteries ? "Installing…" : "Install FreeHand Batteries",
+        on: { click: () => onInstallBatteries && onInstallBatteries() },
+      }),
+      el("a", {
+        class: "btn sm quiet",
+        id: "settings-freehand-login-chatgpt",
+        href: "#/terminal?preset=freehand-login-chatgpt",
+        text: "Sign in via Web Terminal (ChatGPT)",
+      }),
+      el("a", {
+        class: "btn sm quiet",
+        id: "settings-freehand-login-anthropic",
+        href: "#/terminal?preset=freehand-login-anthropic",
+        text: "Sign in via Web Terminal (Anthropic)",
+      }),
+    ),
+  );
+
+  return p.el;
+}
+
 function buildFirstStepsPanel() {
   const p = panel("Setup guide");
   p.el.dataset.level = "chat";
@@ -1675,6 +2042,7 @@ export function renderSettings(
     onRetryRoute,
     workLevel = null,
     phonePair = null,
+    harnessSettings = null,
   },
 ) {
   clear(root);
@@ -1703,6 +2071,7 @@ export function renderSettings(
     buildConnectionPanel({ authEnforced, signedIn, onSignOut }),
     phonePair && phonePair.available ? buildPhonePanel(phonePair) : null,
     workLevel && workLevel.available ? buildWorkLevelPanel(workLevel) : null,
+    harnessSettings ? buildHarnessPanel(harnessSettings) : null,
     buildRoutePanel({
       loading: routeLoading,
       saving: routeSaving,

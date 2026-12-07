@@ -68,6 +68,24 @@ fn extract_command_arg(obj: Option<&Value>) -> Option<String> {
     None
 }
 
+/// Reads a FreeHand `-p --json` tool start event:
+/// `{"type":"tool_start","name":"bash","args":{"command":"...","description":"..."}}`.
+/// Extracts `args.command` into `command` and `args.description` as the sanitized progress intent.
+pub fn parse_freehand_tool_start(v: &Value) -> Option<ToolStart> {
+    if v.get("type").and_then(Value::as_str) != Some("tool_start") {
+        return None;
+    }
+    let raw_name = v.get("name").and_then(Value::as_str)?;
+    let tool = sanitize_tool_name(raw_name)?;
+    let args = v.get("args");
+    let intent = args
+        .and_then(|a| a.get("description"))
+        .and_then(Value::as_str)
+        .and_then(sanitize_intent);
+    let command = extract_command_arg(args);
+    Some(ToolStart { tool, intent, command })
+}
+
 /// Reads a tool start from an NDJSON event. The tool name comes from `toolName` (or `name`); the
 /// intent only from a top-level `intent` string (omp's shape). Other harnesses without that
 /// field simply yield no intent.
@@ -249,6 +267,37 @@ impl LiveState {
             self.intent = ts.intent.clone();
             if let Some(intent) = ts.intent {
                 return self.limiter.offer(Step { tool: ts.tool, intent }, now);
+            }
+        } else if let Some(ts) = parse_freehand_tool_start(v) {
+            self.last_tool = ts.tool.clone();
+            if let Some(cmd) = ts.command {
+                self.observed_commands.push(cmd);
+            }
+            self.intent = ts.intent.clone();
+            let intent_str = ts.intent.unwrap_or_default();
+            return self.limiter.offer(Step { tool: ts.tool, intent: intent_str }, now);
+        } else if ev_type == "model_call" {
+            if let Some(t) = v.get("turn").and_then(Value::as_u64) {
+                self.turns = self.turns.max(t);
+            } else {
+                self.turns += 1;
+            }
+        } else if ev_type == "result" && v.get("usage").is_some() {
+            if let Some(u) = v.get("usage") {
+                let p = u.get("input_tokens").and_then(Value::as_i64).unwrap_or(0)
+                    + u.get("cached_tokens").and_then(Value::as_i64).unwrap_or(0)
+                    + u.get("cache_write_tokens").and_then(Value::as_i64).unwrap_or(0);
+                let c = u.get("output_tokens").and_then(Value::as_i64).unwrap_or(0);
+                let cst = u.get("cost_usd").and_then(Value::as_f64).unwrap_or(0.0);
+                if p > 0 {
+                    self.prompt_tokens = p;
+                }
+                if c > 0 {
+                    self.completion_tokens = c;
+                }
+                if cst > 0.0 {
+                    self.cost_usd = cst;
+                }
             }
         } else if let Some((idx, ts)) = parse_agy_tool_start(v) {
             if self.agy_last_tool_step == Some(idx) && idx >= 0 {
@@ -551,5 +600,48 @@ mod tests {
             st.observed_commands,
             vec!["cargo test --lib".to_string(), "git push origin main".to_string()]
         );
+    }
+
+    #[test]
+    fn extracts_freehand_tool_start_description_and_command() {
+        let mut st = LiveState::default();
+        let t0 = Instant::now();
+        let mc = serde_json::json!({"type": "model_call", "turn": 1});
+        let fh_tool = serde_json::json!({
+            "type": "tool_start",
+            "name": "bash",
+            "args": {
+                "command": "cargo test -p wb",
+                "description": "Running workbench unit tests"
+            }
+        });
+        let fh_res = serde_json::json!({
+            "type": "result",
+            "status": "done",
+            "summary": "All tests passed.",
+            "session": "/home/user/.freehand/sessions/20261207-120000-abc123",
+            "model": "gpt-6-sol",
+            "usage": {
+                "model_calls": 2,
+                "tool_calls": 1,
+                "input_tokens": 1200,
+                "cached_tokens": 300,
+                "cache_write_tokens": 0,
+                "output_tokens": 250,
+                "cost_usd": 0.015
+            }
+        });
+
+        st.observe(&mc, t0);
+        let step = st.observe(&fh_tool, t0 + Duration::from_secs(2)).expect("step emitted");
+        st.observe(&fh_res, t0 + Duration::from_secs(4));
+
+        assert_eq!(step.reason(), "bash: Running workbench unit tests");
+        assert_eq!(st.last_tool, "bash");
+        assert_eq!(st.intent.as_deref(), Some("Running workbench unit tests"));
+        assert_eq!(st.observed_commands, vec!["cargo test -p wb".to_string()]);
+        assert_eq!(st.turns, 1);
+        assert_eq!((st.prompt_tokens, st.completion_tokens), (1500, 250));
+        assert!((st.cost_usd - 0.015).abs() < 1e-9);
     }
 }

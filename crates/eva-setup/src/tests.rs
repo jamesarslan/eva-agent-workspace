@@ -22,11 +22,12 @@ use crate::service::{
 use crate::units::{
     derived_launchd_label, derived_systemd_unit_name, derived_windows_task_name,
     launchd_plist_path, launchd_plist_path_for, parse_launchd_plist_target,
-    parse_systemd_unit_target, parse_windows_task_target, render_launchd_plist,
-    render_launchd_plist_with_label, render_systemd_unit, systemd_unit_path,
+    parse_systemd_unit_target, parse_windows_task_target, render_config_with_options,
+    render_launchd_plist, render_launchd_plist_with_label, render_systemd_unit, systemd_unit_path,
     systemd_unit_path_for, windows_create_task_args, windows_delete_task_args,
     windows_end_task_args, windows_query_task_args, windows_run_task_args, windows_task_tr,
-    SYSTEMD_UNIT_NAME, WINDOWS_TASK_NAME,
+    ChatEngineChoice, FreehandConfigOptions, FreehandDetection, SYSTEMD_UNIT_NAME,
+    WINDOWS_TASK_NAME,
 };
 
 struct FakeHost {
@@ -42,6 +43,7 @@ struct FakeHost {
     windows_tasks: Mutex<HashMap<String, String>>,
     busy_ports: HashSet<u16>,
     command_stdout: Option<String>,
+    freehand: Option<FreehandDetection>,
     _tmp: TempDir,
 }
 
@@ -66,6 +68,7 @@ impl FakeHost {
             windows_tasks: Mutex::new(HashMap::new()),
             busy_ports: HashSet::new(),
             command_stdout: None,
+            freehand: None,
             _tmp: tmp,
         }
     }
@@ -283,6 +286,10 @@ impl SetupHost for FakeHost {
 
     fn run_doctor(&self) -> Result<Vec<Row>, DoctorError> {
         Ok(self.doctor_rows.clone())
+    }
+
+    fn detect_freehand(&self) -> Option<FreehandDetection> {
+        self.freehand.clone()
     }
 }
 
@@ -611,6 +618,8 @@ fn never_overwrites_existing_config_or_token() {
                     path: cfg_path.clone(),
                     local_model: None,
                     port: 4310,
+                    chat_engine: ChatEngineChoice::Harness,
+                    freehand: None,
                 },
             },
             PlanStep {
@@ -624,6 +633,8 @@ fn never_overwrites_existing_config_or_token() {
                 },
             },
         ],
+        freehand: None,
+        harnesses: Vec::new(),
     };
     let forced_report = apply(&host, &forced);
     assert_eq!(forced_report.results[0].outcome, StepOutcome::AlreadyDone);
@@ -1243,4 +1254,87 @@ fn first_time_setup_writes_chat_engine_harness_and_preserves_existing_config() {
     let plan2 = plan_setup(&host, &opts);
     assert!(apply(&host, &plan2).all_ok());
     assert_eq!(fs::read_to_string(&config_path).unwrap(), custom);
+}
+
+#[test]
+fn detects_freehand_and_surfaces_it_alongside_eva_harness() {
+    let mut host = FakeHost::new(Platform::Linux);
+    host.freehand = Some(FreehandDetection {
+        binary: PathBuf::from("/home/user/.local/bin/freehand"),
+        version: Some("freehand 0.1.3".into()),
+        ready: true,
+        note: "Microsoft FreeHand (freehand 0.1.3) found at /home/user/.local/bin/freehand.".into(),
+    });
+
+    let opts = SetupOptions::new(host.data_dir(), host.daemon_bin());
+    let plan = plan_setup(&host, &opts);
+
+    assert!(plan.freehand.is_some());
+    assert_eq!(plan.harnesses.len(), 2);
+    assert_eq!(plan.harnesses[0].id, "harness");
+    assert!(plan.harnesses[0].available && plan.harnesses[0].recommended);
+    assert_eq!(plan.harnesses[1].id, "freehand");
+    assert!(plan.harnesses[1].available && plan.harnesses[1].recommended);
+
+    let harness_step = plan
+        .steps
+        .iter()
+        .find(|s| s.id == StepId::HarnessScan)
+        .expect("harness_scan note step when FreeHand is detected");
+    assert!(harness_step.note);
+    assert!(harness_step.description.contains("Microsoft FreeHand"));
+    assert!(harness_step.description.contains("optional recommended"));
+}
+
+#[test]
+fn setup_writes_freehand_chat_engine_and_freehand_toml_block() {
+    let mut host = FakeHost::new(Platform::Linux);
+    host.freehand = Some(FreehandDetection {
+        binary: PathBuf::from("/home/user/.local/bin/freehand"),
+        version: Some("freehand 0.1.3".into()),
+        ready: true,
+        note: "Microsoft FreeHand found.".into(),
+    });
+
+    let data_dir = host.data_dir();
+    let mut opts = SetupOptions::new(&data_dir, host.daemon_bin())
+        .with_chat_engine(ChatEngineChoice::Freehand)
+        .with_freehand(FreehandConfigOptions {
+            enabled: true,
+            model: Some("gpt-6-sol".into()),
+            effort: Some("high".into()),
+            provider: Some("openai-responses".into()),
+            local_lane: Some("local".into()),
+        });
+    opts.install_autostart = false;
+
+    let plan = plan_setup(&host, &opts);
+    assert!(apply(&host, &plan).all_ok());
+
+    let cfg = fs::read_to_string(data_dir.join(CONFIG_FILE_NAME)).expect("eva.toml");
+    assert!(cfg.contains("chat_engine = \"freehand\""), "{cfg}");
+    assert!(cfg.contains("[freehand]\nenabled = true"), "{cfg}");
+    assert!(cfg.contains("model = \"gpt-6-sol\""), "{cfg}");
+    assert!(cfg.contains("effort = \"high\""), "{cfg}");
+    assert!(cfg.contains("provider = \"openai-responses\""), "{cfg}");
+    assert!(cfg.contains("local_lane = \"local\""), "{cfg}");
+
+    // Also verify ChatEngineChoice::Harness + explicit [freehand] config works cleanly.
+    let hybrid_cfg = render_config_with_options(
+        None,
+        4310,
+        ChatEngineChoice::Harness,
+        Some(&FreehandConfigOptions {
+            enabled: true,
+            model: None,
+            effort: Some("medium".into()),
+            provider: Some("openai-chat".into()),
+            local_lane: Some("local".into()),
+        }),
+    );
+    assert!(hybrid_cfg.contains("chat_engine = \"harness\""), "{hybrid_cfg}");
+    assert!(hybrid_cfg.contains("[freehand]\nenabled = true"), "{hybrid_cfg}");
+    assert!(hybrid_cfg.contains("effort = \"medium\""), "{hybrid_cfg}");
+    assert!(hybrid_cfg.contains("provider = \"openai-chat\""), "{hybrid_cfg}");
+    assert!(hybrid_cfg.contains("local_lane = \"local\""), "{hybrid_cfg}");
 }

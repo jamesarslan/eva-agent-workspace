@@ -8,6 +8,8 @@ use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
+use crate::units::FreehandDetection;
+
 /// Operating system family that drives path, permission, and start-up unit rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -88,6 +90,10 @@ pub trait SetupHost {
     fn is_port_free(&self, host: &str, port: u16) -> bool;
     fn scan_endpoints(&self) -> eva_endpoints::ScanResult;
     fn run_doctor(&self) -> Result<Vec<eva_doctor::Row>, eva_doctor::DoctorError>;
+    /// Probe whether the Microsoft FreeHand CLI (`freehand`) is installed on this machine.
+    fn detect_freehand(&self) -> Option<FreehandDetection> {
+        None
+    }
 }
 
 /// Production [`SetupHost`] backed by the real local operating system.
@@ -223,4 +229,75 @@ impl SetupHost for RealHost {
     fn run_doctor(&self) -> Result<Vec<eva_doctor::Row>, eva_doctor::DoctorError> {
         eva_doctor::run_local(None, false)
     }
+
+    fn detect_freehand(&self) -> Option<FreehandDetection> {
+        let bin = find_freehand_binary(&self.home_dir())?;
+        let version = Command::new(&bin)
+            .arg("--version")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| {
+                let s = String::from_utf8_lossy(&o.stdout);
+                let e = String::from_utf8_lossy(&o.stderr);
+                let pick = if !s.trim().is_empty() { s } else { e };
+                pick.lines()
+                    .find(|l| !l.trim().is_empty())
+                    .map(|l| l.trim().to_string())
+            });
+        let acp_supported = Command::new(&bin)
+            .args(["acp", "--help"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        let ready = self.platform() != Platform::Windows;
+        let note = if !ready {
+            format!(
+                "Microsoft FreeHand found at {}, but FreeHand requires Linux, macOS, or WSL2.",
+                bin.display()
+            )
+        } else if acp_supported {
+            match version.as_deref() {
+                Some(v) => format!("Microsoft FreeHand ({v}, ACP ready) found at {}.", bin.display()),
+                None => format!("Microsoft FreeHand (ACP ready) found at {}.", bin.display()),
+            }
+        } else {
+            let ver = version.as_deref().unwrap_or("unknown");
+            format!(
+                "Microsoft FreeHand ({ver}) found at {}, without `freehand acp` (upgrade via `uv tool install --python 3.12 --force git+https://github.com/microsoft/FreeHand`).",
+                bin.display()
+            )
+        };
+        Some(FreehandDetection {
+            binary: bin,
+            version,
+            ready,
+            note,
+        })
+    }
+}
+
+fn find_freehand_binary(home: &Path) -> Option<PathBuf> {
+    if let Ok(custom) = std::env::var("WB_FREEHAND_BIN") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("freehand");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    let extras = [
+        home.join(".local").join("bin").join("freehand"),
+        home.join(".cargo").join("bin").join("freehand"),
+    ];
+    extras.into_iter().find(|p| p.is_file())
 }

@@ -15,7 +15,17 @@ import {
   runStateLabel,
   shortRunTitle,
 } from "./dom.js";
-import { chip, empty, kv, mark, notice, panel, skeleton } from "./components.js";
+import {
+  buildQuestionBatchCard,
+  chip,
+  empty,
+  formatQuestionBatchAnswers,
+  kv,
+  mark,
+  notice,
+  panel,
+  skeleton,
+} from "./components.js";
 import { formatNonHttpTarget, renderMarkdown } from "./markdown.js";
 
 const FILTERS = [
@@ -1081,6 +1091,74 @@ function buildDetailsPanel(run) {
   return p.el;
 }
 
+function runQuestionBatches(run) {
+  if (!run || typeof run !== "object") return [];
+  const raw = run.questions || (run.plan && run.plan.questions) || null;
+  if (!raw) return [];
+  if (Array.isArray(raw)) {
+    // Support either an array of QuestionBatch objects or a flat array of QuestionItem objects.
+    if (raw.length && raw[0] && Array.isArray(raw[0].questions)) {
+      return raw.filter((b) => b && Array.isArray(b.questions) && b.questions.length);
+    }
+    const items = raw.filter((q) => q && (q.prompt || q.id));
+    if (items.length) {
+      return [
+        {
+          id: "run-questions-" + (run.id || "batch"),
+          title: "Clarifying questions",
+          questions: items,
+          _embedded: true,
+        },
+      ];
+    }
+    return [];
+  }
+  if (typeof raw === "object" && Array.isArray(raw.questions) && raw.questions.length) {
+    return [raw];
+  }
+  return [];
+}
+
+function buildRunQuestionsPanel(
+  run,
+  {
+    questionDrafts = {},
+    submittingQuestionId = "",
+    questionErrors = {},
+    onChangeQuestionDraft = null,
+    onSubmitRunQuestions = null,
+    onReplyInput = null,
+    onReply = null,
+  } = {},
+) {
+  if (!run || run.state !== "waiting") return null;
+  const batches = runQuestionBatches(run);
+  if (!batches.length) return null;
+  const p = panel("Clarifying questions", { id: "run-questions-panel" });
+  const stack = el("div", { class: "stack" });
+  for (const batch of batches) {
+    const card = buildQuestionBatchCard(batch, {
+      draft: questionDrafts[batch.id] || null,
+      submitting: submittingQuestionId === batch.id,
+      error: questionErrors[batch.id] || "",
+      onChangeDraft: onChangeQuestionDraft,
+      onSubmit: (batchId, payload) => {
+        if (!batch._embedded && onSubmitRunQuestions) {
+          onSubmitRunQuestions(batchId, payload);
+          return;
+        }
+        const summary = formatQuestionBatchAnswers(batch, payload);
+        if (onReplyInput) onReplyInput(summary);
+        if (onReply && !payload.cancelled) onReply(false);
+      },
+    });
+    if (card) stack.append(card);
+  }
+  if (!stack.childElementCount) return null;
+  p.body.append(stack);
+  return p.el;
+}
+
 export function renderRunDetail(
   root,
   {
@@ -1096,6 +1174,11 @@ export function renderRunDetail(
     onReply,
     onAskReplyExecute,
     onCancelReplyExecute,
+    questionDrafts = {},
+    submittingQuestionId = "",
+    questionErrors = {},
+    onChangeQuestionDraft = null,
+    onSubmitRunQuestions = null,
   },
 ) {
   clear(root);
@@ -1263,6 +1346,15 @@ export function renderRunDetail(
   // A waiting run has no result yet; what it wrote for its owner stands in that place, with the
   // reply box right under it.
   const planPanel = buildPlanPanel(run);
+  const questionsPanel = buildRunQuestionsPanel(run, {
+    questionDrafts,
+    submittingQuestionId,
+    questionErrors,
+    onChangeQuestionDraft,
+    onSubmitRunQuestions,
+    onReplyInput,
+    onReply,
+  });
 
   const mainCol = el(
     "div",
@@ -1271,6 +1363,7 @@ export function renderRunDetail(
     isFinished ? resultPanel : timelinePanel,
     isFinished ? timelinePanel : livePanel,
     isFinished ? livePanel : planPanel || resultPanel,
+    questionsPanel,
     replyPanel,
   );
 

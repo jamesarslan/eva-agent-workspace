@@ -1,5 +1,5 @@
 //! Plugin catalogue, account management, tool inspection, and per-tool allowlists
-//! (`eva plugins [list|catalogue|tools|allow|disallow|add|remove]`).
+//! (`eva plugins [list|catalogue|tools|allow|disallow|enable|disable|test|add|remove]`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, IsTerminal, Write};
@@ -10,8 +10,9 @@ use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use eva_mcp::{McpClient, McpToolDef};
 use eva_plugins::{
-    read_only_tool_names, tool_reads_only, AccountView, DeleteResult, FieldSpec, PluginStore,
-    PluginSummary, ProgramLookup, ServiceEntry, ServiceReach, SystemVault, Vault,
+    read_only_tool_names, tool_reads_only, AccountReadiness, AccountView, DeleteResult, ErrorKind,
+    FieldSpec, Harness, PluginStore, PluginSummary, ProgramLookup, ServiceEntry, ServiceReach,
+    Transport, Vault,
 };
 use serde::Serialize;
 
@@ -61,6 +62,30 @@ pub(crate) enum PluginsAction {
         tools: Vec<String>,
     },
 
+    /// Switch a saved plugin account on for a coding agent (for example: freehand, claude, codex, omp).
+    Enable {
+        /// Saved account name, label, service, or ID.
+        account: String,
+
+        /// Coding agent identifier (for example: freehand, claude, codex, omp, pi, opencode, hermes).
+        harness: String,
+    },
+
+    /// Switch a saved plugin account off for a coding agent.
+    Disable {
+        /// Saved account name, label, service, or ID.
+        account: String,
+
+        /// Coding agent identifier (for example: freehand, claude, codex, omp, pi, opencode, hermes).
+        harness: String,
+    },
+
+    /// Check whether a saved plugin account has its settings, credentials, and local launcher ready.
+    Test {
+        /// Saved account name, label, service, or ID.
+        account: String,
+    },
+
     /// Set up a named account for a service. Secrets are read without echo or from stdin.
     Add {
         /// Service identifier from `eva plugins catalogue` (for example: github, linear).
@@ -106,6 +131,7 @@ struct AccountListItem {
     needs: Vec<String>,
     allowed_tools_count: usize,
     allowed_tools: Vec<String>,
+    enabled_harnesses: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -163,12 +189,24 @@ struct AllowUpdateOutput {
     removed: Vec<String>,
 }
 
+#[derive(Serialize)]
+struct HarnessToggleOutput {
+    account: String,
+    account_id: String,
+    service: String,
+    service_label: String,
+    harness: String,
+    harness_label: String,
+    enabled: bool,
+    enabled_harnesses: Vec<String>,
+}
+
 pub(crate) fn run_plugins(
     action: Option<PluginsAction>,
     json: bool,
     style: &Style,
 ) -> io::Result<ExitCode> {
-    let store = match PluginStore::with_default_catalog(eva_data_dir(), SystemVault::new()) {
+    let store = match PluginStore::open_default(eva_data_dir()) {
         Ok(s) => s,
         Err(err) => return emit_error(&err.to_string(), json, 1),
     };
@@ -196,6 +234,15 @@ pub(crate) fn run_plugins(
         ),
         Some(PluginsAction::Disallow { account, all, tools }) => {
             run_disallow(&store, &account, all, &tools, json, style)
+        }
+        Some(PluginsAction::Enable { account, harness }) => {
+            run_harness_toggle(&store, &account, &harness, true, json, style)
+        }
+        Some(PluginsAction::Disable { account, harness }) => {
+            run_harness_toggle(&store, &account, &harness, false, json, style)
+        }
+        Some(PluginsAction::Test { account }) => {
+            run_test(&store, &account, &CliProgramLookup, json, style)
         }
         Some(PluginsAction::Add {
             service,
@@ -250,6 +297,7 @@ fn build_list_output<V: Vault>(store: &PluginStore<V>) -> Result<PluginsListOutp
             let entry = store.catalog().get(&acc.service);
             let (reach, needs) = describe_reach(entry, acc.read_only);
             let allowed_tools_count = acc.allowed_tools.len();
+            let enabled_harnesses = enabled_harnesses_of(&acc);
             AccountListItem {
                 id: acc.id,
                 name: acc.name,
@@ -261,6 +309,7 @@ fn build_list_output<V: Vault>(store: &PluginStore<V>) -> Result<PluginsListOutp
                 needs,
                 allowed_tools_count,
                 allowed_tools: acc.allowed_tools,
+                enabled_harnesses,
             }
         })
         .collect();
@@ -411,8 +460,8 @@ fn run_catalogue<V: Vault>(
 
 /// Resolve a user-supplied account reference across all added plugin accounts.
 ///
-/// Matches by exact ID, account slug (`name`), account label, `service/label`,
-/// `service:label`, or `service` (when unambiguous).
+/// Uses [`PluginStore::find_account_any`] first (exact 16-hex ID, account slug `name`, or unique
+/// `service` slug), then falls back to matching account `label`, `service/label`, or `service:label`.
 pub(crate) fn find_account_any<V: Vault>(
     store: &PluginStore<V>,
     query: &str,
@@ -421,6 +470,12 @@ pub(crate) fn find_account_any<V: Vault>(
     if needle.is_empty() {
         return Err("Plugin account name cannot be empty.".to_string());
     }
+    match store.find_account_any(needle) {
+        Ok(found) => return Ok(found),
+        Err(err) if err.kind() == ErrorKind::NoAccount => {}
+        Err(err) => return Err(err.to_string()),
+    }
+
     let accounts = store.list_accounts(None).map_err(|e| e.to_string())?;
     if accounts.is_empty() {
         return Err(
@@ -429,15 +484,7 @@ pub(crate) fn find_account_any<V: Vault>(
         );
     }
 
-    // Exact ID or exact slug wins immediately.
-    if let Some(exact) = accounts
-        .iter()
-        .find(|a| a.id == needle || a.name.eq_ignore_ascii_case(needle))
-    {
-        return Ok(exact.clone());
-    }
-
-    // Match label, service/label, service:label, or service.
+    // Match label, service/label, or service:label.
     let matches: Vec<AccountView> = accounts
         .into_iter()
         .filter(|a| {
@@ -446,7 +493,6 @@ pub(crate) fn find_account_any<V: Vault>(
             a.label.eq_ignore_ascii_case(needle)
                 || slash.eq_ignore_ascii_case(needle)
                 || colon.eq_ignore_ascii_case(needle)
-                || a.service.eq_ignore_ascii_case(needle)
         })
         .collect();
 
@@ -463,6 +509,157 @@ pub(crate) fn find_account_any<V: Vault>(
             ))
         }
     }
+}
+
+fn enabled_harnesses_of(view: &AccountView) -> Vec<String> {
+    view.enabled
+        .harnesses
+        .iter()
+        .filter_map(|(k, v)| (*v).then(|| k.clone()))
+        .collect()
+}
+
+fn parse_harness_arg(raw: &str) -> Result<Harness, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "Choose a coding agent: {}.",
+            Harness::ALL
+                .iter()
+                .map(|h| h.id())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if let Ok(h) = Harness::parse(trimmed) {
+        return Ok(h);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Ok(h) = Harness::parse(&lower) {
+        return Ok(h);
+    }
+    Err(format!(
+        "Unknown coding agent '{trimmed}'. Choose one of: {}.",
+        Harness::ALL
+            .iter()
+            .map(|h| h.id())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
+}
+
+fn run_harness_toggle<V: Vault>(
+    store: &PluginStore<V>,
+    account_query: &str,
+    harness_raw: &str,
+    enabled: bool,
+    json: bool,
+    style: &Style,
+) -> io::Result<ExitCode> {
+    let harness = match parse_harness_arg(harness_raw) {
+        Ok(h) => h,
+        Err(msg) => return emit_error(&msg, json, 2),
+    };
+    let account = match find_account_any(store, account_query) {
+        Ok(a) => a,
+        Err(msg) => return emit_error(&msg, json, 1),
+    };
+    let updated = match store.set_harness_enabled(&account.id, harness, enabled) {
+        Ok(v) => v,
+        Err(err) => return emit_error(&err.to_string(), json, 1),
+    };
+
+    let out = HarnessToggleOutput {
+        account: updated.name.clone(),
+        account_id: updated.id.clone(),
+        service: updated.service.clone(),
+        service_label: updated.service_label.clone(),
+        harness: harness.id().to_string(),
+        harness_label: harness.label().to_string(),
+        enabled,
+        enabled_harnesses: enabled_harnesses_of(&updated),
+    };
+
+    if json {
+        return print_json(&out);
+    }
+
+    let verb = if enabled { "Enabled" } else { "Disabled" };
+    out_line(&style.green(&format!(
+        "{verb} '{}' ({}) for {}.",
+        out.account, out.service_label, out.harness_label
+    )))?;
+    if enabled && !harness.delivers() {
+        out_line(&style.dim(harness.note()))?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn transport_label(transport: Transport) -> &'static str {
+    match transport {
+        Transport::Stdio => "local program (stdio)",
+        Transport::Http => "hosted service (HTTP)",
+        Transport::None => "credentials only",
+    }
+}
+
+fn format_readiness_plain(readiness: &AccountReadiness, style: &Style) -> Vec<String> {
+    let mut lines = Vec::new();
+    let badge = if readiness.ready {
+        style.green("Ready")
+    } else {
+        style.yellow("Not ready")
+    };
+    lines.push(format!(
+        "{badge}: {} ({}, {})",
+        readiness.summary,
+        readiness.account_name,
+        transport_label(readiness.transport)
+    ));
+    for issue in &readiness.issues {
+        if issue != &readiness.summary {
+            lines.push(format!("  - {issue}"));
+        }
+    }
+    lines
+}
+
+fn run_test<V: Vault>(
+    store: &PluginStore<V>,
+    account_query: &str,
+    programs: &dyn ProgramLookup,
+    json: bool,
+    style: &Style,
+) -> io::Result<ExitCode> {
+    let account = match find_account_any(store, account_query) {
+        Ok(a) => a,
+        Err(msg) => return emit_error(&msg, json, 1),
+    };
+    let readiness = match store.test_account_ready(&account.id, programs) {
+        Ok(r) => r,
+        Err(err) => return emit_error(&err.to_string(), json, 1),
+    };
+
+    if json {
+        let code = print_json(&readiness)?;
+        if code != ExitCode::SUCCESS {
+            return Ok(code);
+        }
+        return Ok(if readiness.ready {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        });
+    }
+
+    for line in format_readiness_plain(&readiness, style) {
+        out_line(&line)?;
+    }
+    Ok(if readiness.ready {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
 }
 
 fn fetch_account_tools<V: Vault>(
@@ -1114,5 +1311,59 @@ mod tests {
             err.contains("never be passed on the command line"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn enable_disable_harness_and_test_readiness_work() {
+        struct FixedPrograms {
+            has_node: bool,
+        }
+        impl ProgramLookup for FixedPrograms {
+            fn exists(&self, program: &str) -> bool {
+                self.has_node && program == "node"
+            }
+        }
+
+        let dir = TempDir::new("enable-disable-test");
+        let store = PluginStore::with_default_catalog(&dir.0, MemoryVault::new())
+            .expect("create store");
+        let saved = store
+            .save_account(
+                "kubernetes",
+                "Demo",
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                None,
+                &[],
+            )
+            .expect("save kubernetes account");
+
+        assert_eq!(parse_harness_arg("freehand").unwrap(), Harness::Freehand);
+        assert_eq!(parse_harness_arg("FreeHand").unwrap(), Harness::Freehand);
+        assert!(parse_harness_arg("unknown-tool").is_err());
+
+        let enabled = store
+            .set_harness_enabled(&saved.name, Harness::Freehand, true)
+            .expect("enable freehand");
+        assert_eq!(enabled_harnesses_of(&enabled), vec!["freehand".to_string()]);
+
+        let disabled = store
+            .set_harness_enabled(&saved.name, Harness::Freehand, false)
+            .expect("disable freehand");
+        assert!(enabled_harnesses_of(&disabled).is_empty());
+
+        let missing = store
+            .test_account_ready(&saved.name, &FixedPrograms { has_node: false })
+            .expect("test missing program");
+        assert!(!missing.ready);
+        let missing_text = format_readiness_plain(&missing, &Style { color: false }).join("\n");
+        assert!(missing_text.contains("Not ready"));
+
+        let ready = store
+            .test_account_ready(&saved.name, &FixedPrograms { has_node: true })
+            .expect("test ready");
+        assert!(ready.ready);
+        let ready_text = format_readiness_plain(&ready, &Style { color: false }).join("\n");
+        assert!(ready_text.contains("Ready"));
     }
 }

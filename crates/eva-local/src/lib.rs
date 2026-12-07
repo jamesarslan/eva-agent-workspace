@@ -340,6 +340,7 @@ use serde::{Deserialize, Serialize};
 
 pub use eva_packs::{ExistingLocalModel, PackHost, PackOptions, RealPackHost};
 pub use eva_plugins::{
+    ChainedVault as ChainedPluginsVault, FileVault as FilePluginsVault,
     UnavailableVault as UnavailablePluginsVault, Vault as PluginsVault,
     VaultError as PluginsVaultError,
 };
@@ -556,6 +557,41 @@ pub enum PluginKeyState {
     Unknown,
 }
 
+/// One catalog setting or secret slot advertised by a plugin service (never holds secret values).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalPluginField {
+    pub key: String,
+    pub label: String,
+    pub secret: bool,
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    #[serde(default)]
+    pub placeholder: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub help: String,
+}
+
+/// One saved local account belonging to a plugin service (never holds secret values).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalPluginAccount {
+    pub id: String,
+    pub label: String,
+    pub name: String,
+    pub ready: bool,
+    pub needs_key: bool,
+    pub key_state: PluginKeyState,
+    pub read_only: bool,
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+    #[serde(default)]
+    pub fields: BTreeMap<String, String>,
+    #[serde(default)]
+    pub enabled_harnesses: Vec<String>,
+    #[serde(default)]
+    pub enabled_projects: Vec<String>,
+}
+
 /// One plugin catalogue entry paired with its local account state (`eva-plugins`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalPlugin {
@@ -566,6 +602,16 @@ pub struct LocalPlugin {
     pub added: bool,
     pub needs_key: bool,
     pub key_state: PluginKeyState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub accounts: Vec<LocalPluginAccount>,
+    #[serde(default)]
+    pub fields: Vec<LocalPluginField>,
+    #[serde(default)]
+    pub setup_steps: Vec<String>,
+    #[serde(default)]
+    pub transport: String,
 }
 
 /// Canonical JSON answer for the plugin catalogue (`eva-plugins`).
@@ -715,19 +761,82 @@ pub fn hardware_for_recommend(info: &eva_hardware::HardwareInfo) -> eva_recommen
     }
 }
 
-/// Default Eva data directory: `$EVA_HOME`, falling back to
-/// `$USERPROFILE/.eva`, `$HOME/.eva`, or `.eva`.
-pub fn default_data_dir() -> PathBuf {
-    if let Some(dir) = env::var_os("EVA_HOME").filter(|v| !v.is_empty()) {
+fn default_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let raw = env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .or_else(|| env::var_os("HOME").filter(|v| !v.is_empty()));
+    #[cfg(not(windows))]
+    let raw = env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| env::var_os("USERPROFILE").filter(|v| !v.is_empty()));
+    raw.map(PathBuf::from)
+}
+
+/// Resolve the default Eva data directory given explicit `EVA_HOME` and home folder inputs.
+///
+/// Order:
+/// 1. `eva_home` when present and non-empty.
+/// 2. `<home>/.eva-runtime` (matching `eva-daemon` and `eva-control`).
+/// 3. Backward-compatible fallback to `<home>/.eva` when `<home>/.eva-runtime` has neither
+///    `integrations.json` nor `machines.json` while `<home>/.eva` does.
+pub fn resolve_default_data_dir(
+    eva_home: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+) -> PathBuf {
+    if let Some(dir) = eva_home.filter(|v| !v.to_string_lossy().trim().is_empty()) {
         return PathBuf::from(dir);
     }
-    if let Some(home) = env::var_os("USERPROFILE")
-        .filter(|v| !v.is_empty())
-        .or_else(|| env::var_os("HOME").filter(|v| !v.is_empty()))
-    {
-        return PathBuf::from(home).join(".eva");
+    let Some(home) = home.filter(|p| !p.as_os_str().is_empty()) else {
+        return PathBuf::from(".eva-runtime");
+    };
+    let runtime_dir = home.join(".eva-runtime");
+    let legacy_dir = home.join(".eva");
+    let runtime_has_store = runtime_dir.join(eva_plugins::STORE_FILE).is_file()
+        || runtime_dir.join("machines.json").is_file();
+    let legacy_has_store = legacy_dir.join(eva_plugins::STORE_FILE).is_file()
+        || legacy_dir.join("machines.json").is_file();
+    if !runtime_has_store && legacy_has_store {
+        return legacy_dir;
     }
-    PathBuf::from(".eva")
+    runtime_dir
+}
+
+/// Detect whether both `<home>/.eva-runtime` (with daemon or store files) and legacy `<home>/.eva`
+/// (with `integrations.json` or `machines.json`) exist when `EVA_HOME` is unset.
+///
+/// Returns the legacy `<home>/.eva` path when a split-brain layout is detected so callers can
+/// surface a diagnostic hint or migration warning.
+pub fn detect_split_brain_data_dir(
+    eva_home: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    if eva_home.is_some_and(|v| !v.to_string_lossy().trim().is_empty()) {
+        return None;
+    }
+    let home = home.filter(|p| !p.as_os_str().is_empty())?;
+    let runtime_dir = home.join(".eva-runtime");
+    let legacy_dir = home.join(".eva");
+    let runtime_has_state = runtime_dir.join("eva.toml").is_file()
+        || runtime_dir.join("eva.db").is_file()
+        || runtime_dir.join(eva_plugins::STORE_FILE).is_file()
+        || runtime_dir.join("machines.json").is_file();
+    let legacy_has_store = legacy_dir.join(eva_plugins::STORE_FILE).is_file()
+        || legacy_dir.join("machines.json").is_file();
+    if runtime_has_state && legacy_has_store {
+        Some(legacy_dir)
+    } else {
+        None
+    }
+}
+
+/// Default Eva data directory: `$EVA_HOME`, falling back to `<home>/.eva-runtime`
+/// (matching `eva-daemon`), with graceful backward-compatible fallback to `<home>/.eva`
+/// when `.eva-runtime` has no `integrations.json` or `machines.json` while `.eva` does.
+pub fn default_data_dir() -> PathBuf {
+    let eva_home = env::var_os("EVA_HOME");
+    let home = default_home_dir();
+    resolve_default_data_dir(eva_home.as_deref(), home.as_deref())
 }
 
 /// Default local models directory: `<data_dir>/models`.
@@ -795,6 +904,41 @@ impl LocalCache {
         *self.machines.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.plugins.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.kits.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.lanes.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Invalidate all cached inspection reports (alias of [`Self::clear`]).
+    pub fn invalidate_cache(&self) {
+        self.clear();
+    }
+
+    /// Invalidate only the cached doctor report.
+    pub fn invalidate_doctor(&self) {
+        *self.doctor.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Invalidate only the cached local model servers report.
+    pub fn invalidate_servers(&self) {
+        *self.servers.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Invalidate only the cached attached machines report.
+    pub fn invalidate_machines(&self) {
+        *self.machines.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Invalidate only the cached plugins report so account/tool mutations immediately appear.
+    pub fn invalidate_plugins(&self) {
+        *self.plugins.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Invalidate only the cached starter kits report.
+    pub fn invalidate_kits(&self) {
+        *self.kits.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Invalidate only the cached model lanes report.
+    pub fn invalidate_lanes(&self) {
         *self.lanes.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
@@ -922,10 +1066,11 @@ impl LocalCache {
         Ok(report)
     }
 
-    /// List plugins and local account status using the system credential vault, serving a cached
-    /// value while within TTL unless `fresh` is `true`.
+    /// List plugins and local account status using the default chained credential vault
+    /// (system vault with `0600` file fallback), serving a cached value while within TTL
+    /// unless `fresh` is `true`.
     pub fn plugins_with(&self, data_dir: &Path, fresh: bool) -> Result<PluginsReport, LocalError> {
-        self.plugins_with_vault(data_dir, eva_plugins::SystemVault::new(), fresh)
+        self.plugins_with_vault(data_dir, eva_plugins::ChainedVault::for_dir(data_dir), fresh)
     }
 
     /// List bundled starter kits, serving a cached value while within TTL unless `fresh` is `true`.
@@ -991,6 +1136,26 @@ static DEFAULT_CACHE: OnceLock<LocalCache> = OnceLock::new();
 /// Process-wide default [`LocalCache`] used by [`doctor`] and [`servers`].
 pub fn default_cache() -> &'static LocalCache {
     DEFAULT_CACHE.get_or_init(LocalCache::new)
+}
+
+/// Invalidate every cached report in [`default_cache`].
+pub fn invalidate_cache() {
+    default_cache().invalidate_cache();
+}
+
+/// Invalidate only the cached plugins report in [`default_cache`].
+pub fn invalidate_plugins_cache() {
+    default_cache().invalidate_plugins();
+}
+
+/// Invalidate only the cached machines report in [`default_cache`].
+pub fn invalidate_machines_cache() {
+    default_cache().invalidate_machines();
+}
+
+/// Invalidate only the cached model lanes report in [`default_cache`].
+pub fn invalidate_lanes_cache() {
+    default_cache().invalidate_lanes();
 }
 
 /// Run all `eva-doctor` checks against an injected [`eva_doctor::HostEnv`].
@@ -1301,12 +1466,10 @@ pub fn plugins_with_vault<V: eva_plugins::Vault>(
 
     let mut plugins = Vec::with_capacity(summaries.len());
     for summary in summaries {
-        let required_secrets: Vec<&str> = store
-            .catalog()
-            .get(&summary.id)
-            .map(|entry| {
-                entry
-                    .fields
+        let entry = store.catalog().get(&summary.id);
+        let required_secrets: Vec<&str> = entry
+            .map(|e| {
+                e.fields
                     .iter()
                     .filter(|f| f.secret && f.required)
                     .map(|f| f.slot.as_str())
@@ -1314,24 +1477,95 @@ pub fn plugins_with_vault<V: eva_plugins::Vault>(
             })
             .unwrap_or_default();
 
+        let transport = match entry.map(|e| e.transport) {
+            Some(eva_plugins::Transport::Stdio) => "stdio".to_string(),
+            Some(eva_plugins::Transport::Http) => "http".to_string(),
+            Some(eva_plugins::Transport::None) | None => "none".to_string(),
+        };
+
+        let catalog_fields: Vec<LocalPluginField> = entry
+            .map(|e| {
+                e.fields
+                    .iter()
+                    .map(|f| LocalPluginField {
+                        key: f.slot.clone(),
+                        label: f.label.clone(),
+                        secret: f.secret,
+                        required: f.required,
+                        default: f.default.clone(),
+                        placeholder: f.placeholder.clone(),
+                        help: f.help.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let setup_steps: Vec<String> = entry
+            .map(|e| e.setup.clone())
+            .unwrap_or_default();
+
+        let mut accounts = Vec::with_capacity(summary.accounts.len());
+        let mut any_vault_unreachable = false;
+        for acct in summary.accounts {
+            let acct_unreachable = required_secrets.iter().any(|slot| {
+                unreachable.contains(&format!("integration:{}:{slot}", acct.id))
+            });
+            if acct_unreachable {
+                any_vault_unreachable = true;
+            }
+            let acct_key_state = if required_secrets.is_empty() {
+                PluginKeyState::NotRequired
+            } else if acct_unreachable {
+                PluginKeyState::Unknown
+            } else if acct.needs_key {
+                PluginKeyState::Needed
+            } else {
+                PluginKeyState::Ready
+            };
+            let enabled_harnesses: Vec<String> = acct
+                .enabled
+                .harnesses
+                .iter()
+                .filter_map(|(k, &on)| if on { Some(k.clone()) } else { None })
+                .collect();
+            let enabled_projects: Vec<String> = acct
+                .enabled
+                .projects
+                .iter()
+                .filter_map(|(k, &on)| if on { Some(k.clone()) } else { None })
+                .collect();
+            accounts.push(LocalPluginAccount {
+                id: acct.id,
+                label: acct.label,
+                name: acct.name,
+                ready: acct.ready,
+                needs_key: acct.needs_key,
+                key_state: acct_key_state,
+                read_only: acct.read_only,
+                allowed_tools: acct.allowed_tools,
+                fields: acct.fields,
+                enabled_harnesses,
+                enabled_projects,
+            });
+        }
+
         let key_state = if required_secrets.is_empty() {
             PluginKeyState::NotRequired
         } else if !summary.added {
             PluginKeyState::Needed
+        } else if any_vault_unreachable {
+            PluginKeyState::Unknown
+        } else if summary.needs_key {
+            PluginKeyState::Needed
         } else {
-            let vault_unreachable = summary.accounts.iter().any(|acct| {
-                required_secrets.iter().any(|slot| {
-                    unreachable.contains(&format!("integration:{}:{slot}", acct.id))
-                })
-            });
-            if vault_unreachable {
-                PluginKeyState::Unknown
-            } else if summary.needs_key {
-                PluginKeyState::Needed
-            } else {
-                PluginKeyState::Ready
-            }
+            PluginKeyState::Ready
         };
+
+        let account_id = accounts
+            .iter()
+            .find(|a| a.ready)
+            .or_else(|| accounts.first())
+            .map(|a| a.id.clone());
 
         plugins.push(LocalPlugin {
             id: summary.id,
@@ -1341,6 +1575,11 @@ pub fn plugins_with_vault<V: eva_plugins::Vault>(
             added: summary.added,
             needs_key: summary.needs_key,
             key_state,
+            account_id,
+            accounts,
+            fields: catalog_fields,
+            setup_steps,
+            transport,
         });
     }
     Ok(PluginsReport {
@@ -1349,9 +1588,10 @@ pub fn plugins_with_vault<V: eva_plugins::Vault>(
     })
 }
 
-/// List the plugin catalogue and local account status from `data_dir` using the system credential vault.
+/// List the plugin catalogue and local account status from `data_dir` using the default chained
+/// credential vault (system vault with owner-only `0600` file fallback).
 pub fn plugins_with(data_dir: &Path) -> Result<PluginsReport, LocalError> {
-    plugins_with_vault(data_dir, eva_plugins::SystemVault::new())
+    plugins_with_vault(data_dir, eva_plugins::ChainedVault::for_dir(data_dir))
 }
 
 /// List the plugin catalogue and local account status from this computer's data directory
@@ -2444,6 +2684,17 @@ mod tests {
         assert!(entry.added);
         assert!(!entry.needs_key);
         assert_eq!(entry.key_state, PluginKeyState::Ready);
+        assert_eq!(entry.account_id.as_deref(), Some(saved.id.as_str()));
+        assert_eq!(entry.accounts.len(), 1);
+        assert_eq!(entry.accounts[0].id, saved.id);
+        assert_eq!(entry.accounts[0].label, "Primary");
+        assert!(entry.accounts[0].ready);
+        assert!(!entry.accounts[0].needs_key);
+        assert_eq!(entry.accounts[0].key_state, PluginKeyState::Ready);
+        assert!(!entry.fields.is_empty());
+        assert!(entry.fields.iter().any(|f| f.key == secret_slot && f.secret && f.required));
+        assert!(!entry.setup_steps.is_empty());
+        assert!(!entry.transport.is_empty());
         assert!(!entry.summary.is_empty());
 
         let json = serde_json::to_string(&report).unwrap();
@@ -2464,6 +2715,7 @@ mod tests {
             .unwrap();
         assert!(unreachable_entry.added);
         assert_eq!(unreachable_entry.key_state, PluginKeyState::Unknown);
+        assert_eq!(unreachable_entry.accounts[0].key_state, PluginKeyState::Unknown);
 
         // Forget the secret -> added stays true, needs_key flips to true and key_state is needed.
         store
@@ -2489,6 +2741,164 @@ mod tests {
         assert!(entry_after.added);
         assert!(entry_after.needs_key);
         assert_eq!(entry_after.key_state, PluginKeyState::Needed);
+        assert_eq!(entry_after.accounts[0].key_state, PluginKeyState::Needed);
+    }
+
+    #[test]
+    fn default_data_dir_unifies_to_eva_runtime_with_legacy_fallback() {
+        use std::ffi::OsStr;
+
+        let tmp = TempDir::new("data-dir");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+
+        // 1. Explicit EVA_HOME always wins.
+        let explicit = tmp.path().join("custom-eva");
+        assert_eq!(
+            resolve_default_data_dir(Some(explicit.as_os_str()), Some(&home)),
+            explicit
+        );
+
+        // 2. Empty home/fresh install defaults to ~/.eva-runtime (matching eva-daemon).
+        assert_eq!(
+            resolve_default_data_dir(None, Some(&home)),
+            home.join(".eva-runtime")
+        );
+        assert_eq!(
+            resolve_default_data_dir(Some(OsStr::new("   ")), Some(&home)),
+            home.join(".eva-runtime")
+        );
+        assert_eq!(detect_split_brain_data_dir(None, Some(&home)), None);
+
+        // 3. Legacy fallback: ~/.eva-runtime has no integrations.json/machines.json while ~/.eva does.
+        let legacy = home.join(".eva");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("integrations.json"), "{}").unwrap();
+        assert_eq!(resolve_default_data_dir(None, Some(&home)), legacy);
+
+        // 4. Split-brain detection: ~/.eva-runtime has eva.toml while ~/.eva still has integrations.json.
+        let runtime = home.join(".eva-runtime");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::write(runtime.join("eva.toml"), "# config\n").unwrap();
+        assert_eq!(
+            detect_split_brain_data_dir(None, Some(&home)),
+            Some(legacy.clone())
+        );
+        // Still falls back to legacy while runtime has no integrations.json/machines.json.
+        assert_eq!(resolve_default_data_dir(None, Some(&home)), legacy);
+
+        // 5. Once ~/.eva-runtime has integrations.json (or machines.json), ~/.eva-runtime wins.
+        std::fs::write(runtime.join("integrations.json"), "{}").unwrap();
+        assert_eq!(resolve_default_data_dir(None, Some(&home)), runtime);
+        assert_eq!(
+            detect_split_brain_data_dir(Some(explicit.as_os_str()), Some(&home)),
+            None
+        );
+    }
+
+    #[test]
+    fn plugins_report_exposes_account_details_catalog_metadata_and_cache_invalidation() {
+        let tmp = TempDir::new("plugins-meta");
+        let data = tmp.path().join("data");
+        let project = tmp.path().join("demo-repo");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let canonical_project = std::fs::canonicalize(&project).unwrap();
+
+        let shared = std::sync::Arc::new(eva_plugins::MemoryVault::new());
+        let store = eva_plugins::PluginStore::with_default_catalog(
+            &data,
+            SharedMemoryVault(std::sync::Arc::clone(&shared)),
+        )
+        .unwrap();
+
+        let cache = LocalCache::with_ttl(Duration::from_secs(60));
+        let before = cache
+            .plugins_with_vault(&data, SharedMemoryVault(std::sync::Arc::clone(&shared)), false)
+            .unwrap();
+        let gitlab_before = before.plugins.iter().find(|p| p.id == "gitlab").unwrap();
+        assert!(!gitlab_before.added);
+        assert_eq!(gitlab_before.account_id, None);
+        assert!(gitlab_before.accounts.is_empty());
+        assert_eq!(gitlab_before.transport, "stdio");
+        assert!(gitlab_before
+            .fields
+            .iter()
+            .any(|f| f.key == "api_url" && !f.secret && f.default.is_some()));
+        assert!(gitlab_before
+            .fields
+            .iter()
+            .any(|f| f.key == "token" && f.secret && f.required));
+        assert!(!gitlab_before.setup_steps.is_empty());
+
+        // Add an account on disk with enabled harness, project, and allowed tool.
+        let secret_val = "gl-secret-demo-token-445566";
+        let mut fields = BTreeMap::new();
+        fields.insert("api_url".to_string(), "https://gitlab.example.com/api/v4".to_string());
+        let mut secrets = BTreeMap::new();
+        secrets.insert("token".to_string(), secret_val.to_string());
+        let saved = store
+            .save_account("gitlab", "Team", &fields, &secrets, None, &[])
+            .unwrap();
+        store
+            .set_enabled(
+                &saved.id,
+                Some(eva_plugins::Harness::Freehand),
+                Some(&canonical_project),
+                true,
+                false,
+            )
+            .unwrap();
+        store.allow_tool(&saved.id, "list_projects").unwrap();
+
+        // Still cached until invalidated.
+        let cached = cache
+            .plugins_with_vault(&data, SharedMemoryVault(std::sync::Arc::clone(&shared)), false)
+            .unwrap();
+        assert!(!cached
+            .plugins
+            .iter()
+            .find(|p| p.id == "gitlab")
+            .unwrap()
+            .added);
+
+        // Invalidate plugins cache -> immediately reflects the write even with fresh=false.
+        cache.invalidate_plugins();
+        let after = cache
+            .plugins_with_vault(&data, SharedMemoryVault(std::sync::Arc::clone(&shared)), false)
+            .unwrap();
+        let gitlab_after = after.plugins.iter().find(|p| p.id == "gitlab").unwrap();
+        assert!(gitlab_after.added);
+        assert_eq!(gitlab_after.account_id.as_deref(), Some(saved.id.as_str()));
+        assert_eq!(gitlab_after.accounts.len(), 1);
+        let acct = &gitlab_after.accounts[0];
+        assert_eq!(acct.id, saved.id);
+        assert_eq!(acct.name, "gitlab-team");
+        assert_eq!(acct.label, "Team");
+        assert!(acct.ready);
+        assert!(acct.read_only);
+        assert_eq!(acct.allowed_tools, vec!["list_projects"]);
+        assert_eq!(
+            acct.fields.get("api_url").map(String::as_str),
+            Some("https://gitlab.example.com/api/v4")
+        );
+        assert_eq!(acct.enabled_harnesses, vec!["freehand"]);
+        assert_eq!(acct.enabled_projects.len(), 1);
+
+        let json = serde_json::to_string(&after).unwrap();
+        assert!(!json.contains(secret_val));
+
+        // Full invalidate_cache also clears plugins.
+        cache.invalidate_cache();
+        let reloaded = cache
+            .plugins_with_vault(&data, SharedMemoryVault(std::sync::Arc::clone(&shared)), false)
+            .unwrap();
+        assert!(reloaded
+            .plugins
+            .iter()
+            .find(|p| p.id == "gitlab")
+            .unwrap()
+            .added);
     }
 
     struct FakeKitsEnv;

@@ -13,7 +13,7 @@ name = "eva-d"
 path = "src/main.rs"
 
 [dependencies]
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 chrono = { version = "0.4", features = ["clock", "serde"] }
 eva-factory = { path = "../eva-factory" }
 eva-harness = { path = "../eva-harness" }
@@ -28,11 +28,12 @@ eva-plugins = { path = "../eva-plugins" }
 eva-router = { path = "../eva-router" }
 eva-sessions = { path = "../eva-sessions" }
 eva-templates = { path = "../eva-templates" }
+eva-terminal = { path = "../eva-terminal" }
 eva-turns = { path = "../eva-turns" }
 eva-web = { path = "../eva-web" }
 eva-webtools = { path = "../eva-webtools" }
 eva-worklevel = { path = "../eva-worklevel" }
-futures-util = { version = "0.3", default-features = false }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

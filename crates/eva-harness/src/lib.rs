@@ -11,6 +11,7 @@ pub(crate) mod line_numbers;
 pub mod message;
 pub mod model;
 pub mod phrases;
+pub mod questions;
 pub mod schema;
 pub mod session;
 pub mod skills;
@@ -35,9 +36,16 @@ pub use instructions::{
 pub use message::{FinishReason, Message, ModelReply, ToolCall, Usage};
 pub use model::{Model, OpenAiClient, OpenAiConfig};
 pub use phrases::{tool_action_phrase, tool_finish_phrase, tool_start_phrase};
+pub use questions::{
+    block_on_future, next_question_batch_id, normalize_html_form_questions,
+    normalize_question_tool_args, normalize_structured_questions, AutoDeclineQuestionGate,
+    FnQuestionGate, QuestionAnswer, QuestionBatch, QuestionBatchResponse, QuestionFuture,
+    QuestionGate, QuestionItem, QuestionOption,
+};
 pub use session::{
     find_latest_session, list_sessions, Session, SessionInfo, SessionRecord, SessionSummary,
 };
 pub use skills::{SkillMeta, SkillRegistry};
 pub use tool::{default_tools, Tool, ToolContext, ToolOutput, ToolSpec};
+pub use tools::{AskUserTool, TodoItem, TodoStatus, UpdateTodoTool, ASK_USER_NAME, UPDATE_TODO_NAME};
 pub use workspace::Workspace;

@@ -1,0 +1,1088 @@
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use eva_terminal::{
+    constant_time_eq, resolve_cwd_with_probe, resolve_shell_with_probe, sanitize_env,
+    validate_shell_name, ClientFrame, Clock, CreateSessionRequest, EnvProbe, NativePtyBackend,
+    PtyBackend, PtyEvent, PtyProcess, PtySignal, PtySize, PtySpawnSpec, PtySubscription,
+    QuickCommand, ServerFrame, TerminalAuditEvent, TerminalAuditKind, TerminalAuditSink,
+    TerminalConfig, TerminalError, TerminalManager, Utf8StreamDecoder, OUTPUT_CHANNEL_CAPACITY,
+};
+use tempfile::TempDir;
+use tokio::sync::broadcast;
+
+// ---------------------------------------------------------------------------------------------
+// Deterministic fakes for Clock, EnvProbe, AuditSink, and PtyBackend
+// ---------------------------------------------------------------------------------------------
+
+struct FakeClock {
+    base: Instant,
+    offset_ms: AtomicU64,
+    unix_base_ms: u64,
+}
+
+impl FakeClock {
+    fn new() -> Self {
+        Self {
+            base: Instant::now(),
+            offset_ms: AtomicU64::new(0),
+            unix_base_ms: 1_750_000_000_000,
+        }
+    }
+
+    fn advance(&self, delta: Duration) {
+        self.offset_ms
+            .fetch_add(delta.as_millis() as u64, Ordering::SeqCst);
+    }
+}
+
+impl Clock for FakeClock {
+    fn now(&self) -> Instant {
+        self.base + Duration::from_millis(self.offset_ms.load(Ordering::SeqCst))
+    }
+
+    fn now_unix_ms(&self) -> u64 {
+        self.unix_base_ms + self.offset_ms.load(Ordering::SeqCst)
+    }
+}
+
+#[derive(Default)]
+struct FakeEnvProbe {
+    vars: HashMap<String, String>,
+    executables: HashSet<PathBuf>,
+    path_bins: HashMap<String, PathBuf>,
+    home: Option<PathBuf>,
+    cwd: Option<PathBuf>,
+    exe_dir: Option<PathBuf>,
+}
+
+impl EnvProbe for FakeEnvProbe {
+    fn env_var(&self, name: &str) -> Option<String> {
+        self.vars.get(name).cloned()
+    }
+
+    fn is_executable_file(&self, path: &Path) -> bool {
+        self.executables.contains(path)
+    }
+
+    fn find_in_path(&self, binary: &str) -> Option<PathBuf> {
+        self.path_bins.get(binary).cloned()
+    }
+
+    fn home_dir(&self) -> Option<PathBuf> {
+        self.home.clone()
+    }
+
+    fn current_dir(&self) -> Option<PathBuf> {
+        self.cwd.clone()
+    }
+
+    fn current_exe_dir(&self) -> Option<PathBuf> {
+        self.exe_dir.clone()
+    }
+}
+
+#[derive(Default)]
+struct RecordingAuditSink {
+    events: Mutex<Vec<TerminalAuditEvent>>,
+}
+
+impl RecordingAuditSink {
+    fn snapshot(&self) -> Vec<TerminalAuditEvent> {
+        self.events.lock().unwrap().clone()
+    }
+}
+
+impl TerminalAuditSink for RecordingAuditSink {
+    fn record(&self, event: TerminalAuditEvent) {
+        self.events.lock().unwrap().push(event);
+    }
+}
+
+struct FakePtyState {
+    spec: PtySpawnSpec,
+    writes: Vec<Vec<u8>>,
+    resizes: Vec<PtySize>,
+    signals: Vec<PtySignal>,
+    backlog: Vec<u8>,
+    attached: bool,
+    exit_code: Option<i32>,
+    terminated: bool,
+}
+
+struct FakePtyHandle {
+    state: Arc<Mutex<FakePtyState>>,
+    tx: broadcast::Sender<PtyEvent>,
+}
+
+impl FakePtyHandle {
+    fn push_output(&self, bytes: &[u8]) {
+        let mut st = self.state.lock().unwrap();
+        if st.attached {
+            let _ = self.tx.send(PtyEvent::Output(bytes.to_vec()));
+        } else {
+            st.backlog.extend_from_slice(bytes);
+        }
+    }
+
+    fn finish_with_code(&self, code: i32) {
+        let mut st = self.state.lock().unwrap();
+        st.exit_code = Some(code);
+        let _ = self.tx.send(PtyEvent::Exit(code));
+    }
+
+    fn spec(&self) -> PtySpawnSpec {
+        self.state.lock().unwrap().spec.clone()
+    }
+
+    fn writes(&self) -> Vec<Vec<u8>> {
+        self.state.lock().unwrap().writes.clone()
+    }
+
+    fn resizes(&self) -> Vec<PtySize> {
+        self.state.lock().unwrap().resizes.clone()
+    }
+
+    fn signals(&self) -> Vec<PtySignal> {
+        self.state.lock().unwrap().signals.clone()
+    }
+
+    fn is_terminated(&self) -> bool {
+        self.state.lock().unwrap().terminated
+    }
+}
+
+struct FakePtyProcess {
+    state: Arc<Mutex<FakePtyState>>,
+    tx: broadcast::Sender<PtyEvent>,
+    echo_input: Arc<AtomicBool>,
+}
+
+impl Drop for FakePtyProcess {
+    fn drop(&mut self) {
+        let _ = self.terminate();
+    }
+}
+
+impl PtyProcess for FakePtyProcess {
+    fn write_input(&self, data: &[u8]) -> Result<(), TerminalError> {
+        let mut st = self.state.lock().unwrap();
+        if st.terminated {
+            return Err(TerminalError::SessionClosed);
+        }
+        st.writes.push(data.to_vec());
+        let echo = self.echo_input.load(Ordering::SeqCst);
+        let attached = st.attached;
+        if echo {
+            if attached {
+                let _ = self.tx.send(PtyEvent::Output(data.to_vec()));
+            } else {
+                st.backlog.extend_from_slice(data);
+            }
+        }
+        Ok(())
+    }
+
+    fn resize(&self, size: PtySize) -> Result<(), TerminalError> {
+        let size = PtySize::validated(size.cols, size.rows)?;
+        let mut st = self.state.lock().unwrap();
+        if st.terminated {
+            return Err(TerminalError::SessionClosed);
+        }
+        st.resizes.push(size);
+        Ok(())
+    }
+
+    fn send_signal(&self, signal: PtySignal) -> Result<(), TerminalError> {
+        let mut st = self.state.lock().unwrap();
+        if st.terminated {
+            return Err(TerminalError::SessionClosed);
+        }
+        st.signals.push(signal);
+        if matches!(signal, PtySignal::SigTerm | PtySignal::SigKill | PtySignal::SigHup) {
+            st.terminated = true;
+            st.exit_code = Some(130);
+            let _ = self.tx.send(PtyEvent::Exit(130));
+        }
+        Ok(())
+    }
+
+    fn attach(&self) -> PtySubscription {
+        let mut st = self.state.lock().unwrap();
+        let receiver = self.tx.subscribe();
+        st.attached = true;
+        let initial_output = std::mem::take(&mut st.backlog);
+        let exit_code = st.exit_code;
+        PtySubscription {
+            initial_output,
+            exit_code,
+            receiver,
+        }
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<PtyEvent> {
+        self.tx.subscribe()
+    }
+
+    fn exit_code(&self) -> Option<i32> {
+        self.state.lock().unwrap().exit_code
+    }
+
+    fn terminate(&self) -> Result<(), TerminalError> {
+        let mut st = self.state.lock().unwrap();
+        st.terminated = true;
+        Ok(())
+    }
+}
+
+struct FakePtyBackend {
+    spawned: Mutex<Vec<Arc<FakePtyHandle>>>,
+    initial_banner: Mutex<Vec<u8>>,
+    echo_input: AtomicBool,
+    fail_next: Mutex<Option<String>>,
+}
+
+impl FakePtyBackend {
+    fn new() -> Self {
+        Self {
+            spawned: Mutex::new(Vec::new()),
+            initial_banner: Mutex::new(b"welcome$ ".to_vec()),
+            echo_input: AtomicBool::new(true),
+            fail_next: Mutex::new(None),
+        }
+    }
+
+    fn spawned(&self) -> Vec<Arc<FakePtyHandle>> {
+        self.spawned.lock().unwrap().clone()
+    }
+}
+
+impl PtyBackend for FakePtyBackend {
+    fn spawn(&self, spec: &PtySpawnSpec) -> Result<Box<dyn PtyProcess>, TerminalError> {
+        if let Some(msg) = self.fail_next.lock().unwrap().take() {
+            return Err(TerminalError::SpawnFailed(msg));
+        }
+        let (tx, _) = broadcast::channel(OUTPUT_CHANNEL_CAPACITY);
+        let banner = self.initial_banner.lock().unwrap().clone();
+        let state = Arc::new(Mutex::new(FakePtyState {
+            spec: spec.clone(),
+            writes: Vec::new(),
+            resizes: Vec::new(),
+            signals: Vec::new(),
+            backlog: banner,
+            attached: false,
+            exit_code: None,
+            terminated: false,
+        }));
+        let echo = Arc::new(AtomicBool::new(self.echo_input.load(Ordering::SeqCst)));
+        let handle = Arc::new(FakePtyHandle {
+            state: Arc::clone(&state),
+            tx: tx.clone(),
+        });
+        self.spawned.lock().unwrap().push(handle);
+        Ok(Box::new(FakePtyProcess {
+            state,
+            tx,
+            echo_input: echo,
+        }))
+    }
+}
+
+fn test_harness(
+    config: TerminalConfig,
+) -> (
+    TerminalManager,
+    Arc<FakePtyBackend>,
+    Arc<FakeClock>,
+    Arc<RecordingAuditSink>,
+) {
+    let backend = Arc::new(FakePtyBackend::new());
+    let clock = Arc::new(FakeClock::new());
+    let audit = Arc::new(RecordingAuditSink::default());
+    let mut probe = FakeEnvProbe::default();
+    probe
+        .vars
+        .insert("SHELL".into(), "/bin/bash".into());
+    probe.executables.insert(PathBuf::from("/bin/bash"));
+    probe
+        .path_bins
+        .insert("pwsh.exe".into(), PathBuf::from("pwsh.exe"));
+    let manager = TerminalManager::with_dependencies(
+        config,
+        backend.clone(),
+        clock.clone(),
+        Arc::new(probe),
+        audit.clone(),
+    );
+    (manager, backend, clock, audit)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Core session manager & security tests (Fake PTY)
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn create_attach_stream_resize_signal_and_close_flow() {
+    let dir = TempDir::new().unwrap();
+    let cfg = TerminalConfig {
+        default_cwd: Some(dir.path().to_path_buf()),
+        ..TerminalConfig::default()
+    };
+    let (mgr, backend, _clock, audit) = test_harness(cfg);
+
+    let created = mgr
+        .create_session(CreateSessionRequest {
+            actor: Some("user@example.com".into()),
+            cols: Some(100),
+            rows: Some(32),
+            ..Default::default()
+        })
+        .expect("create session");
+
+    assert_eq!(created.session_id.len(), 32);
+    assert!(created
+        .session_id
+        .chars()
+        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    assert_eq!(created.ws_ticket.len(), 64);
+    assert!(created
+        .ws_ticket
+        .chars()
+        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    assert_eq!(created.ticket_expires_in_secs, 15);
+    assert_eq!(created.cols, 100);
+    assert_eq!(created.rows, 32);
+    assert_eq!(created.command, "shell");
+
+    // Wrong ticket is rejected without consuming the valid ticket.
+    let err = mgr
+        .consume_ticket(&created.session_id, "0".repeat(64).as_str())
+        .err()
+        .expect("wrong ticket must fail");
+    assert_eq!(err, TerminalError::InvalidTicket);
+    assert_eq!(err.http_status_code(), 401);
+
+    // Valid ticket attaches once, delivering pre-attach backlog and live stream.
+    let mut attached = mgr
+        .consume_ticket(&created.session_id, &created.ws_ticket)
+        .expect("valid ticket must attach");
+    assert_eq!(attached.initial_output, b"welcome$ ");
+    assert_eq!(
+        attached.ready_frame(),
+        ServerFrame::Ready {
+            session_id: created.session_id.clone(),
+            cols: 100,
+            rows: 32,
+            shell: created.shell.clone(),
+            cwd: created.cwd.to_string_lossy().into_owned(),
+        }
+    );
+
+    // Reusing the exact same ticket fails with TicketAlreadyUsed.
+    let reuse = mgr
+        .consume_ticket(&created.session_id, &created.ws_ticket)
+        .err()
+        .expect("second consume must fail");
+    assert_eq!(reuse, TerminalError::TicketAlreadyUsed);
+    assert_eq!(reuse.http_status_code(), 409);
+
+    // Live input -> echoed output stream.
+    mgr.write_input(&created.session_id, b"echo hi\n")
+        .expect("write input");
+    let event = attached.events.recv().await.expect("receive output");
+    assert_eq!(event, PtyEvent::Output(b"echo hi\n".to_vec()));
+
+    // Resize updates both PTY and session summary.
+    mgr.resize(&created.session_id, 132, 40).expect("resize");
+    assert_eq!(
+        mgr.resize(&created.session_id, 0, 40),
+        Err(TerminalError::InvalidDimensions { cols: 0, rows: 40 })
+    );
+    let summary = mgr.list_sessions();
+    assert_eq!(summary.len(), 1);
+    assert_eq!(summary[0].cols, 132);
+    assert_eq!(summary[0].rows, 40);
+    assert!(summary[0].attached);
+    assert_eq!(summary[0].actor, "user@example.com");
+
+    // Signals are forwarded cleanly.
+    mgr.send_signal(&created.session_id, PtySignal::SigInt)
+        .expect("send SIGINT");
+    let fake_handle = backend.spawned().pop().unwrap();
+    assert_eq!(fake_handle.writes(), vec![b"echo hi\n".to_vec()]);
+    assert_eq!(
+        fake_handle.resizes(),
+        vec![PtySize {
+            cols: 132,
+            rows: 40
+        }]
+    );
+    assert_eq!(fake_handle.signals(), vec![PtySignal::SigInt]);
+
+    // Simulated child output + exit flows over the stream.
+    fake_handle.push_output(b"done\n");
+    fake_handle.finish_with_code(0);
+    assert_eq!(
+        attached.events.recv().await.unwrap(),
+        PtyEvent::Output(b"done\n".to_vec())
+    );
+    assert_eq!(attached.events.recv().await.unwrap(), PtyEvent::Exit(0));
+
+    // Close terminates the PTY and removes it from list_sessions.
+    mgr.close_session(&created.session_id)
+        .expect("close session");
+    assert!(fake_handle.is_terminated());
+    assert!(mgr.list_sessions().is_empty());
+
+    // Audit log captured Opened -> Rejected (bad ticket) -> Attached -> Rejected (reuse) -> Closed.
+    let kinds: Vec<TerminalAuditKind> = audit.snapshot().into_iter().map(|e| e.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            TerminalAuditKind::Opened,
+            TerminalAuditKind::Rejected,
+            TerminalAuditKind::Attached,
+            TerminalAuditKind::Rejected,
+            TerminalAuditKind::Closed,
+        ]
+    );
+}
+
+#[test]
+fn ticket_expiry_rejects_attach_and_terminates_unattached_session() {
+    let dir = TempDir::new().unwrap();
+    let cfg = TerminalConfig {
+        default_cwd: Some(dir.path().to_path_buf()),
+        ticket_ttl_secs: 15,
+        ..TerminalConfig::default()
+    };
+    let (mgr, backend, clock, audit) = test_harness(cfg);
+
+    let created = mgr
+        .create_session(CreateSessionRequest::default())
+        .expect("create session");
+    let handle = backend.spawned().pop().unwrap();
+
+    // Advance past the 15-second TTL.
+    clock.advance(Duration::from_secs(16));
+
+    let err = mgr
+        .consume_ticket(&created.session_id, &created.ws_ticket)
+        .err()
+        .expect("expired ticket must be rejected");
+    assert_eq!(err, TerminalError::TicketExpired);
+    assert!(handle.is_terminated());
+    assert!(mgr.list_sessions().is_empty());
+
+    let events = audit.snapshot();
+    assert_eq!(events.last().unwrap().kind, TerminalAuditKind::Expired);
+    assert_eq!(events.last().unwrap().action_name(), "terminal_expired");
+}
+
+#[test]
+fn max_sessions_cap_enforced_and_reaping_expired_tickets_frees_capacity() {
+    let dir = TempDir::new().unwrap();
+    let cfg = TerminalConfig {
+        default_cwd: Some(dir.path().to_path_buf()),
+        max_sessions: 2,
+        ticket_ttl_secs: 15,
+        ..TerminalConfig::default()
+    };
+    let (mgr, backend, clock, audit) = test_harness(cfg);
+
+    let s1 = mgr
+        .create_session(CreateSessionRequest::default())
+        .expect("session 1");
+    let _a1 = mgr
+        .consume_ticket(&s1.session_id, &s1.ws_ticket)
+        .expect("attach 1");
+
+    let s2 = mgr
+        .create_session(CreateSessionRequest::default())
+        .expect("session 2 (unattached)");
+
+    // 3rd session hits cap immediately without spawning a 3rd PTY.
+    let err = mgr
+        .create_session(CreateSessionRequest::default())
+        .unwrap_err();
+    assert_eq!(err, TerminalError::MaxSessionsReached { limit: 2 });
+    assert_eq!(err.http_status_code(), 429);
+    assert_eq!(backend.spawned().len(), 2);
+
+    // Advance 16s so unattached s2's ticket expires; creating s3 automatically reaps s2 and succeeds!
+    clock.advance(Duration::from_secs(16));
+    let s3 = mgr
+        .create_session(CreateSessionRequest::default())
+        .expect("session 3 succeeds after s2 expires");
+    assert_ne!(s3.session_id, s2.session_id);
+    assert_eq!(mgr.list_sessions().len(), 2);
+    assert!(backend.spawned()[1].is_terminated());
+
+    let events = audit.snapshot();
+    assert!(events
+        .iter()
+        .any(|e| e.kind == TerminalAuditKind::Expired
+            && e.session_id.as_deref() == Some(&s2.session_id)));
+}
+
+#[test]
+fn disabled_terminal_refuses_create_and_attach() {
+    let dir = TempDir::new().unwrap();
+    let cfg = TerminalConfig {
+        enabled: false,
+        default_cwd: Some(dir.path().to_path_buf()),
+        ..TerminalConfig::default()
+    };
+    let (mgr, backend, _clock, audit) = test_harness(cfg);
+
+    assert_eq!(
+        mgr.create_session(CreateSessionRequest::default()),
+        Err(TerminalError::Disabled)
+    );
+    assert_eq!(
+        mgr.consume_ticket("any", "ticket").err(),
+        Some(TerminalError::Disabled)
+    );
+    assert!(backend.spawned().is_empty());
+    assert_eq!(audit.snapshot().len(), 2);
+    assert!(audit
+        .snapshot()
+        .iter()
+        .all(|e| e.kind == TerminalAuditKind::Rejected));
+}
+
+#[test]
+fn idle_reaper_keeps_active_sessions_and_reaps_inactive_ones() {
+    let dir = TempDir::new().unwrap();
+    let cfg = TerminalConfig {
+        default_cwd: Some(dir.path().to_path_buf()),
+        idle_timeout_secs: 600,
+        ..TerminalConfig::default()
+    };
+    let (mgr, backend, clock, audit) = test_harness(cfg);
+
+    let s1 = mgr
+        .create_session(CreateSessionRequest::default())
+        .expect("s1");
+    let _a1 = mgr.consume_ticket(&s1.session_id, &s1.ws_ticket).unwrap();
+
+    let s2 = mgr
+        .create_session(CreateSessionRequest::default())
+        .expect("s2");
+    let _a2 = mgr.consume_ticket(&s2.session_id, &s2.ws_ticket).unwrap();
+
+    // Advance 400s and touch s1 only.
+    clock.advance(Duration::from_secs(400));
+    mgr.write_input(&s1.session_id, b"ls\n").unwrap();
+    assert!(mgr.reap_idle_sessions().is_empty());
+
+    // Advance another 250s -> s2 is idle for 650s (>= 600s), s1 is idle for 250s.
+    clock.advance(Duration::from_secs(250));
+    let reaped = mgr.reap_idle_sessions();
+    assert_eq!(reaped, vec![s2.session_id.clone()]);
+    assert!(!backend.spawned()[0].is_terminated());
+    assert!(backend.spawned()[1].is_terminated());
+    assert_eq!(mgr.list_sessions().len(), 1);
+    assert_eq!(mgr.list_sessions()[0].session_id, s1.session_id);
+    assert_eq!(mgr.list_sessions()[0].idle_secs, 250);
+
+    // Advance another 400s -> s1 is now idle for 650s and gets reaped too.
+    clock.advance(Duration::from_secs(400));
+    let reaped2 = mgr.reap_idle_sessions();
+    assert_eq!(reaped2, vec![s1.session_id.clone()]);
+    assert!(backend.spawned()[0].is_terminated());
+    assert!(mgr.list_sessions().is_empty());
+
+    let expired_count = audit
+        .snapshot()
+        .iter()
+        .filter(|e| e.kind == TerminalAuditKind::Expired)
+        .count();
+    assert_eq!(expired_count, 2);
+}
+
+#[test]
+fn cwd_validation_blocks_parent_escapes_and_disallowed_roots() {
+    let base = TempDir::new().unwrap();
+    let allowed = base.path().join("workspace");
+    let nested = allowed.join("demo-repo");
+    let outside = base.path().join("outside");
+    let a_file = allowed.join("notes.txt");
+    fs::create_dir_all(&nested).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(&a_file, "hello").unwrap();
+
+    let cfg = TerminalConfig {
+        allowed_cwd_roots: vec![allowed.clone()],
+        ..TerminalConfig::default()
+    };
+    let probe = FakeEnvProbe::default();
+
+    // Allowed root and nested directory succeed.
+    let ok_root = resolve_cwd_with_probe(Some(&allowed), &cfg, &probe).expect("root allowed");
+    assert!(ok_root.is_dir());
+    let ok_nested =
+        resolve_cwd_with_probe(Some(&nested), &cfg, &probe).expect("nested dir allowed");
+    assert!(ok_nested.starts_with(&ok_root));
+
+    // Defaulting with no request cwd picks the first allowed root.
+    let ok_default = resolve_cwd_with_probe(None, &cfg, &probe).expect("default allowed root");
+    assert_eq!(ok_default, ok_root);
+
+    // Escape via `..` into existing outside directory is rejected.
+    let escape_existing = nested.join("..").join("..").join("outside");
+    let err = resolve_cwd_with_probe(Some(&escape_existing), &cfg, &probe).unwrap_err();
+    assert!(matches!(err, TerminalError::CwdNotAllowed(_)), "got {err:?}");
+
+    // Escape via `..` into nonexistent directory is also rejected as CwdNotAllowed.
+    let escape_missing = allowed.join("..").join("secret-missing");
+    let err = resolve_cwd_with_probe(Some(&escape_missing), &cfg, &probe).unwrap_err();
+    assert!(matches!(err, TerminalError::CwdNotAllowed(_)), "got {err:?}");
+
+    // Direct sibling outside allowed root is rejected.
+    let err = resolve_cwd_with_probe(Some(&outside), &cfg, &probe).unwrap_err();
+    assert!(matches!(err, TerminalError::CwdNotAllowed(_)), "got {err:?}");
+
+    // Relative `..` escape is rejected.
+    let err = resolve_cwd_with_probe(Some(Path::new("../outside")), &cfg, &probe).unwrap_err();
+    assert!(matches!(err, TerminalError::CwdNotAllowed(_)), "got {err:?}");
+
+    // Regular file inside allowed root is rejected as InvalidCwd.
+    let err = resolve_cwd_with_probe(Some(&a_file), &cfg, &probe).unwrap_err();
+    assert!(matches!(err, TerminalError::InvalidCwd(_)), "got {err:?}");
+
+    // Nonexistent directory inside allowed root is rejected as InvalidCwd.
+    let err =
+        resolve_cwd_with_probe(Some(&allowed.join("does-not-exist")), &cfg, &probe).unwrap_err();
+    assert!(matches!(err, TerminalError::InvalidCwd(_)), "got {err:?}");
+
+    // When no allowed_cwd_roots are configured, `..` traversal in request is still rejected.
+    let open_cfg = TerminalConfig::default();
+    let err = resolve_cwd_with_probe(Some(&escape_existing), &open_cfg, &probe).unwrap_err();
+    assert!(matches!(err, TerminalError::CwdNotAllowed(_)), "got {err:?}");
+
+    // Symlink escaping outside allowed root (tested on Unix where symlinks need no admin privs).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let escape_link = allowed.join("link-out");
+        symlink(&outside, &escape_link).unwrap();
+        let err = resolve_cwd_with_probe(Some(&escape_link), &cfg, &probe).unwrap_err();
+        assert!(matches!(err, TerminalError::CwdNotAllowed(_)), "got {err:?}");
+    }
+}
+
+#[test]
+fn shell_resolution_follows_unix_and_windows_fallback_chains() {
+    // Unix: $SHELL -> /bin/bash -> /bin/sh
+    let mut probe = FakeEnvProbe::default();
+    probe.vars.insert("SHELL".into(), "/usr/bin/zsh".into());
+    probe.executables.insert(PathBuf::from("/usr/bin/zsh"));
+    probe.executables.insert(PathBuf::from("/bin/bash"));
+    assert_eq!(
+        resolve_shell_with_probe(None, None, &probe, false).unwrap(),
+        "/usr/bin/zsh"
+    );
+
+    // Unix: invalid/missing $SHELL falls back to /bin/bash.
+    probe.vars.insert("SHELL".into(), "/missing/fish".into());
+    assert_eq!(
+        resolve_shell_with_probe(None, None, &probe, false).unwrap(),
+        "/bin/bash"
+    );
+
+    // Unix: missing /bin/bash falls back to /bin/sh.
+    probe.executables.remove(Path::new("/bin/bash"));
+    assert_eq!(
+        resolve_shell_with_probe(None, None, &probe, false).unwrap(),
+        "/bin/sh"
+    );
+
+    // Windows: pwsh -> powershell.exe -> cmd.exe
+    let mut win_probe = FakeEnvProbe::default();
+    win_probe
+        .path_bins
+        .insert("pwsh.exe".into(), PathBuf::from(r"C:\Tools\pwsh.exe"));
+    win_probe.path_bins.insert(
+        "powershell.exe".into(),
+        PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
+    );
+    assert_eq!(
+        resolve_shell_with_probe(None, None, &win_probe, true).unwrap(),
+        r"C:\Tools\pwsh.exe"
+    );
+
+    win_probe.path_bins.remove("pwsh.exe");
+    assert_eq!(
+        resolve_shell_with_probe(None, None, &win_probe, true).unwrap(),
+        r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+    );
+
+    win_probe.path_bins.remove("powershell.exe");
+    assert_eq!(
+        resolve_shell_with_probe(None, None, &win_probe, true).unwrap(),
+        "cmd.exe"
+    );
+
+    // Explicit config or request overrides work and reject unsafe metacharacters.
+    assert_eq!(
+        resolve_shell_with_probe(Some("/bin/zsh"), Some("/bin/bash"), &probe, false).unwrap(),
+        "/bin/zsh"
+    );
+    for bad in ["", "   ", "-c", "bash;rm -rf /", "sh | cat", "bash\nid"] {
+        assert!(
+            validate_shell_name(bad).is_err(),
+            "shell `{bad}` should be rejected"
+        );
+    }
+}
+
+#[test]
+fn quick_command_presets_validate_and_spawn_exact_safe_argv() {
+    let dir = TempDir::new().unwrap();
+    let cfg = TerminalConfig {
+        default_cwd: Some(dir.path().to_path_buf()),
+        shell: Some("/bin/bash".into()),
+        ..TerminalConfig::default()
+    };
+    let (mgr, backend, _clock, _audit) = test_harness(cfg);
+
+    // Every preset round-trips cleanly through parse() and serde.
+    assert_eq!(QuickCommand::all_infos().len(), QuickCommand::ALL.len());
+    for preset in QuickCommand::ALL {
+        let parsed = QuickCommand::parse(preset.id()).expect("parse id");
+        assert_eq!(parsed, *preset);
+        let json = serde_json::to_string(preset).unwrap();
+        let back: QuickCommand = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, *preset);
+    }
+    assert!(matches!(
+        QuickCommand::parse("rm-rf-everything"),
+        Err(TerminalError::UnknownQuickCommand(_))
+    ));
+
+    // Verify exact safe argv for FreeHand ChatGPT login (--no-browser per headless web terminal),
+    // Anthropic/OpenAI login, status/doctor, and Eva commands.
+    let probe = FakeEnvProbe::default();
+    assert_eq!(
+        QuickCommand::FreehandLoginChatgpt.resolve_command_with_probe("/bin/bash", &probe),
+        ("freehand".into(), vec!["login".into(), "--no-browser".into()])
+    );
+    assert_eq!(
+        QuickCommand::FreehandLoginAnthropic.resolve_command_with_probe("/bin/bash", &probe),
+        ("freehand".into(), vec!["login".into(), "anthropic".into()])
+    );
+    assert_eq!(
+        QuickCommand::FreehandLoginOpenai.resolve_command_with_probe("/bin/bash", &probe),
+        ("freehand".into(), vec!["login".into(), "openai".into()])
+    );
+    assert_eq!(
+        QuickCommand::FreehandLoginCopilot.resolve_command_with_probe("/bin/bash", &probe),
+        ("freehand".into(), vec!["login".into(), "copilot".into()])
+    );
+    assert_eq!(
+        QuickCommand::FreehandStatus.resolve_command_with_probe("/bin/bash", &probe),
+        ("freehand".into(), vec!["status".into()])
+    );
+    assert_eq!(
+        QuickCommand::FreehandDoctor.resolve_command_with_probe("/bin/bash", &probe),
+        ("freehand".into(), vec!["doctor".into()])
+    );
+    assert_eq!(
+        QuickCommand::EvaPluginsList.resolve_command_with_probe("/bin/bash", &probe),
+        ("eva".into(), vec!["plugins".into(), "list".into()])
+    );
+    assert_eq!(
+        QuickCommand::EvaDoctor.resolve_command_with_probe("/bin/bash", &probe),
+        ("eva".into(), vec!["doctor".into()])
+    );
+
+    // Manager spawns the preset command cleanly via the PTY backend.
+    let created = mgr
+        .create_session(CreateSessionRequest {
+            quick_command: Some(QuickCommand::FreehandLoginChatgpt),
+            ..Default::default()
+        })
+        .expect("spawn preset session");
+    assert_eq!(created.command, "freehand-login-chatgpt");
+    let spec = backend.spawned().pop().unwrap().spec();
+    assert_eq!(spec.program, "freehand");
+    assert_eq!(spec.args, vec!["login", "--no-browser"]);
+}
+
+#[test]
+fn environment_sanitization_blocks_loader_and_shell_injection_vars() {
+    let mut ok_env = BTreeMap::new();
+    ok_env.insert("LANG".into(), "C.UTF-8".into());
+    ok_env.insert("EVA_HOME".into(), "/home/user/.eva-runtime".into());
+    assert_eq!(sanitize_env(&ok_env).unwrap(), ok_env);
+
+    for bad_key in [
+        "LD_PRELOAD",
+        "ld_preload",
+        "DYLD_INSERT_LIBRARIES",
+        "BASH_ENV",
+        "PROMPT_COMMAND",
+        "BAD=KEY",
+        "",
+    ] {
+        let mut env = BTreeMap::new();
+        env.insert(bad_key.into(), "1".into());
+        assert!(
+            matches!(sanitize_env(&env), Err(TerminalError::InvalidEnvironment(_))),
+            "key `{bad_key}` must be rejected"
+        );
+    }
+
+    let mut nul_val = BTreeMap::new();
+    nul_val.insert("FOO".into(), "a\0b".into());
+    assert!(matches!(
+        sanitize_env(&nul_val),
+        Err(TerminalError::InvalidEnvironment(_))
+    ));
+}
+
+#[test]
+fn wire_protocol_frames_and_utf8_stream_decoder_round_trip() {
+    let client_frames = vec![
+        ClientFrame::Auth {
+            ticket: "abc123".into(),
+        },
+        ClientFrame::Input {
+            data: "ls -la\r".into(),
+        },
+        ClientFrame::Resize {
+            cols: 120,
+            rows: 36,
+        },
+        ClientFrame::Signal {
+            name: "SIGINT".into(),
+        },
+        ClientFrame::Ping,
+    ];
+    for frame in client_frames {
+        let json = frame.to_json().expect("serialize client frame");
+        let parsed = ClientFrame::from_json(&json).expect("deserialize client frame");
+        assert_eq!(parsed, frame);
+    }
+
+    let server_frames = vec![
+        ServerFrame::Ready {
+            session_id: "sid-1".into(),
+            cols: 80,
+            rows: 24,
+            shell: "/bin/bash".into(),
+            cwd: "/home/user/demo-repo".into(),
+        },
+        ServerFrame::Output {
+            data: "\x1b[32mok\x1b[0m\r\n".into(),
+        },
+        ServerFrame::Exit { code: 0 },
+        ServerFrame::Error {
+            message: "The terminal ticket has expired.".into(),
+        },
+        ServerFrame::Pong,
+    ];
+    for frame in server_frames {
+        let json = frame.to_json().expect("serialize server frame");
+        let parsed = ServerFrame::from_json(&json).expect("deserialize server frame");
+        assert_eq!(parsed, frame);
+    }
+
+    // Signal parsing covers canonical and shorthand names.
+    assert_eq!(PtySignal::parse("sigint").unwrap(), PtySignal::SigInt);
+    assert_eq!(PtySignal::parse("ctrl-c").unwrap(), PtySignal::SigInt);
+    assert_eq!(PtySignal::parse("EOF").unwrap(), PtySignal::Eof);
+    assert_eq!(PtySignal::parse("SIGTERM").unwrap(), PtySignal::SigTerm);
+    assert!(PtySignal::parse("SIGBOGUS").is_err());
+
+    // Constant-time compare handles equal, differing, and mismatched lengths.
+    assert!(constant_time_eq(b"secret", b"secret"));
+    assert!(!constant_time_eq(b"secret", b"secrex"));
+    assert!(!constant_time_eq(b"secret", b"secret1"));
+
+    // UTF-8 stream decoder reassembles a 3-byte box-drawing glyph (`─` = E2 94 80) split across reads.
+    let mut dec = Utf8StreamDecoder::new();
+    let part1 = dec.push(&[b'A', 0xE2, 0x94]);
+    let part2 = dec.push(&[0x80, b'B']);
+    assert_eq!(part1, "A");
+    assert_eq!(part2, "─B");
+    assert_eq!(dec.finish(), "");
+}
+
+#[test]
+fn dropping_manager_terminates_all_open_sessions() {
+    let dir = TempDir::new().unwrap();
+    let cfg = TerminalConfig {
+        default_cwd: Some(dir.path().to_path_buf()),
+        ..TerminalConfig::default()
+    };
+    let (mgr, backend, _clock, audit) = test_harness(cfg);
+    let _s1 = mgr.create_session(CreateSessionRequest::default()).unwrap();
+    let _s2 = mgr.create_session(CreateSessionRequest::default()).unwrap();
+    let handles = backend.spawned();
+    assert_eq!(handles.len(), 2);
+
+    drop(mgr);
+
+    assert!(handles.iter().all(|h| h.is_terminated()));
+    let closed_count = audit
+        .snapshot()
+        .iter()
+        .filter(|e| e.kind == TerminalAuditKind::Closed)
+        .count();
+    assert_eq!(closed_count, 2);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Real Native PTY Smoke Tests (Linux, macOS, and Windows ConPTY)
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn native_pty_smoke_test_runs_echo_and_exits_cleanly() {
+    let dir = TempDir::new().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let marker = "EVA_PTY_SMOKE_42";
+
+    let (program, args) = if cfg!(windows) {
+        (
+            "cmd.exe".to_string(),
+            vec!["/C".to_string(), format!("echo {marker}")],
+        )
+    } else {
+        (
+            "/bin/sh".to_string(),
+            vec!["-c".to_string(), format!("printf '{marker}\\n'")],
+        )
+    };
+
+    let backend = NativePtyBackend::new();
+    let process = backend
+        .spawn(&PtySpawnSpec {
+            program,
+            args,
+            cwd,
+            env: BTreeMap::new(),
+            env_remove: Vec::new(),
+            size: PtySize { cols: 80, rows: 24 },
+        })
+        .expect("spawn real PTY command");
+
+    let mut sub = process.attach();
+    let mut decoder = Utf8StreamDecoder::new();
+    let mut collected = decoder.push(&sub.initial_output);
+    let mut exit_code = sub.exit_code;
+
+    if exit_code.is_none() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout_at(deadline, sub.receiver.recv()).await {
+                Ok(Ok(PtyEvent::Output(bytes))) => {
+                    collected.push_str(&decoder.push(&bytes));
+                }
+                Ok(Ok(PtyEvent::Exit(code))) => {
+                    exit_code = Some(code);
+                    break;
+                }
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(broadcast::error::RecvError::Closed)) => break,
+                Err(_) => break,
+            }
+        }
+    }
+    collected.push_str(&decoder.finish());
+
+    assert_eq!(
+        exit_code,
+        Some(0),
+        "native PTY command did not exit 0; output={collected:?}"
+    );
+    assert!(
+        collected.contains(marker),
+        "expected native PTY output to contain `{marker}`, got: {collected:?}"
+    );
+}
+
+#[tokio::test]
+async fn native_pty_manager_interactive_input_resize_and_exit() {
+    let dir = TempDir::new().unwrap();
+    let shell = if cfg!(windows) {
+        "cmd.exe".to_string()
+    } else {
+        "/bin/sh".to_string()
+    };
+    let cfg = TerminalConfig {
+        default_cwd: Some(dir.path().to_path_buf()),
+        shell: Some(shell),
+        allowed_cwd_roots: vec![dir.path().to_path_buf()],
+        ..TerminalConfig::default()
+    };
+    let mgr = TerminalManager::new(cfg);
+
+    let created = mgr
+        .create_session(CreateSessionRequest {
+            cols: Some(80),
+            rows: Some(24),
+            ..Default::default()
+        })
+        .expect("create real PTY session");
+    let mut attached = mgr
+        .consume_ticket(&created.session_id, &created.ws_ticket)
+        .expect("attach real PTY session");
+
+    // Live resize on real OS PTY / ConPTY.
+    mgr.resize(&created.session_id, 100, 30)
+        .expect("resize live PTY");
+
+    // Send an interactive command + exit through the real PTY stdin.
+    let marker = "EVA_INTERACTIVE_PTY_99";
+    let cmd_line = if cfg!(windows) {
+        format!("echo {marker}\r\nexit 0\r\n")
+    } else {
+        format!("printf '{marker}\\n'; exit 0\n")
+    };
+    mgr.write_input(&created.session_id, cmd_line.as_bytes())
+        .expect("write interactive command");
+
+    let mut decoder = Utf8StreamDecoder::new();
+    let mut collected = decoder.push(&attached.initial_output);
+    let mut exit_code = attached.exit_code;
+
+    if exit_code.is_none() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout_at(deadline, attached.events.recv()).await {
+                Ok(Ok(PtyEvent::Output(bytes))) => {
+                    collected.push_str(&decoder.push(&bytes));
+                }
+                Ok(Ok(PtyEvent::Exit(code))) => {
+                    exit_code = Some(code);
+                    break;
+                }
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(broadcast::error::RecvError::Closed)) => break,
+                Err(_) => break,
+            }
+        }
+    }
+    collected.push_str(&decoder.finish());
+
+    assert_eq!(
+        exit_code,
+        Some(0),
+        "interactive native PTY did not exit 0; output={collected:?}"
+    );
+    assert!(
+        collected.contains(marker),
+        "expected interactive native PTY output to contain `{marker}`, got: {collected:?}"
+    );
+
+    mgr.close_session(&created.session_id)
+        .expect("close finished session");
+}

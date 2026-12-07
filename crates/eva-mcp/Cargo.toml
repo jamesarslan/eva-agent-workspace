@@ -24,5 +24,9 @@ harness = false
 name = "custom_registry_e2e"
 harness = false
 
+[[test]]
+name = "server_stdio_e2e"
+harness = false
+
 [lints]
 workspace = true

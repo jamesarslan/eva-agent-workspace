@@ -64,7 +64,7 @@ pub struct ProfileInfo {
     pub when: &'static str,
 }
 
-pub const PROFILES: [ProfileInfo; 7] = [
+pub const PROFILES: [ProfileInfo; 14] = [
     ProfileInfo { id: "omp-gemini", bin: "omp", label: "Gemini on Vertex", when: "Gemini via Vertex, paid from GCP credit; falls over to Codex, then Claude" },
     ProfileInfo { id: "omp-claude", bin: "omp", label: "Claude subscription (omp)", when: "Claude subscription via omp; falls over to Codex, then Gemini" },
     ProfileInfo { id: "omp-codex", bin: "omp", label: "Codex (omp)", when: "Codex via omp; falls over to Gemini, then Claude" },
@@ -72,6 +72,13 @@ pub const PROFILES: [ProfileInfo; 7] = [
     ProfileInfo { id: "codex-cli", bin: "codex", label: "Codex", when: "Codex CLI; no failover" },
     ProfileInfo { id: "pi", bin: "pi", label: "Pi", when: "Pi coding agent" },
     ProfileInfo { id: AGY_PROFILE, bin: "agy", label: "Antigravity (Gemini subscription)", when: "Antigravity CLI on the owner's Gemini subscription; no failover" },
+    ProfileInfo { id: "freehand", bin: "freehand", label: "Microsoft FreeHand", when: "Microsoft FreeHand CLI using its default configured provider" },
+    ProfileInfo { id: "freehand-chatgpt", bin: "freehand", label: "FreeHand (ChatGPT plan)", when: "FreeHand CLI on your ChatGPT plan sign-in" },
+    ProfileInfo { id: "freehand-claude", bin: "freehand", label: "FreeHand (Anthropic)", when: "FreeHand CLI using the Anthropic API" },
+    ProfileInfo { id: "freehand-copilot", bin: "freehand", label: "FreeHand (Copilot)", when: "FreeHand CLI on your GitHub Copilot sign-in" },
+    ProfileInfo { id: "freehand-local", bin: "freehand", label: "FreeHand (Local model)", when: "FreeHand CLI against a local OpenAI-compatible model" },
+    ProfileInfo { id: "local-api", bin: "", label: "Local API model", when: "Direct local OpenAI-compatible HTTP model server" },
+    ProfileInfo { id: "local-auto", bin: "", label: "Local model (auto)", when: "Auto-detected local OpenAI-compatible HTTP model server" },
 ];
 
 pub fn profile_info(id: &str) -> Option<&'static ProfileInfo> {
@@ -247,7 +254,7 @@ impl Installed {
     pub fn probe(env: &BinEnv) -> Self {
         let mut found = HashMap::new();
         for p in &PROFILES {
-            if found.contains_key(p.bin) {
+            if p.bin.is_empty() || found.contains_key(p.bin) {
                 continue;
             }
             if let Some(path) = env.resolve(p.bin) {
@@ -263,7 +270,7 @@ impl Installed {
     }
 
     pub fn profile(&self, id: &str) -> bool {
-        profile_info(id).is_some_and(|p| self.found.contains_key(p.bin))
+        profile_info(id).is_some_and(|p| p.bin.is_empty() || self.found.contains_key(p.bin))
     }
 
     pub fn agy(&self) -> Option<&Path> {
@@ -1297,10 +1304,11 @@ pub(crate) mod tests {
         assert!(c.contains("delegate_forge") && c.contains("Route: Eva chooses"), "{c}");
         assert!(c.contains(r#""repo":"scratch""#) && c.contains("belongs to no project") && c.contains("leave \"repo\" out"), "{c}");
         assert!(c.contains("- omp-gemini (default):") && c.contains("- agy-cli:") && c.contains("- omp-claude:"), "{c}");
-        assert!(c.contains("Not installed: claude-cli, codex-cli, pi."), "{c}");
+        assert!(c.contains("- local-api:") && c.contains("- local-auto:"), "{c}");
+        assert!(c.contains("Not installed: claude-cli, codex-cli, pi, freehand, freehand-chatgpt, freehand-claude, freehand-copilot, freehand-local."), "{c}");
         assert!(c.contains("Default repo: /home/x/demo-repo") && c.contains("explain-loop = plan"), "{c}");
         assert!(!c.contains("/home/user/demo-repo"), "no hard-coded repo");
-        assert!(c.len() < 1400, "compact: {} chars", c.len());
+        assert!(c.len() < 1800, "compact: {} chars", c.len());
 
         let a = prompt_catalog(&cfg, POLICY_AGY_ONLY, &inst);
         assert!(a.contains("Route: Antigravity only") && a.contains("agy-cli"), "{a}");

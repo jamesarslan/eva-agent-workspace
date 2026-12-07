@@ -23,6 +23,7 @@
     <link rel="stylesheet" href="/css/templates.css" />
     <link rel="stylesheet" href="/css/sessions.css" />
     <link rel="stylesheet" href="/css/projects.css" />
+    <link rel="stylesheet" href="/css/terminal.css" />
   </head>
   <body>
     <a class="btn skip-link" id="skip-link" href="#main-content">Skip to main content</a>
@@ -154,6 +155,11 @@
         <polyline points="8 9 11 12 8 15" />
         <line x1="13" y1="15" x2="17" y2="15" />
       </symbol>
+      <symbol id="i-terminal" viewBox="0 0 24 24">
+        <rect x="2" y="4" width="20" height="16" rx="2" />
+        <polyline points="7 9 10 12 7 15" />
+        <line x1="12" y1="15" x2="17" y2="15" />
+      </symbol>
     </svg>
 
     <template id="icon-tpl">
@@ -242,6 +248,10 @@
         <a class="nav" id="nav-computer" href="#/computer" data-route="computer" data-level="work">
           <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-computer"></use></svg>
           <span class="nav-label">This computer</span>
+        </a>
+        <a class="nav" id="nav-terminal" href="#/terminal" data-route="terminal" data-level="work">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-terminal"></use></svg>
+          <span class="nav-label">Terminal</span>
         </a>
         <div class="nav-group-label" data-level-heading="build" hidden>Build</div>
         <button
@@ -475,6 +485,10 @@
           <a class="nav" id="more-computer" href="#/computer" data-route="computer" data-level="work">
             <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-computer"></use></svg>
             <span class="nav-label">This computer</span>
+          </a>
+          <a class="nav" id="more-terminal" href="#/terminal" data-route="terminal" data-level="work">
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-terminal"></use></svg>
+            <span class="nav-label">Terminal</span>
           </a>
           <a class="nav" id="more-settings" href="#/settings" data-route="settings" data-level="chat">
             <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-settings"></use></svg>

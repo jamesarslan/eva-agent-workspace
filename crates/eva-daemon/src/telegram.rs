@@ -1653,6 +1653,8 @@ mod tests {
                 activity::RecentStep { label: "Gmail <a> unavailable".into(), kind: "source_failed".into(), secs: Some(90) },
             ],
             approval_id: None,
+            pending_questions: Vec::new(),
+            todos: Vec::new(),
         };
         let now = activity::parse_ms(&snap.quiet_since).unwrap() + 5_000;
         assert_eq!(

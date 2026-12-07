@@ -416,6 +416,10 @@ function dispatchSseBlock(block, handlers) {
   } else if ((eventName === "chunk" || eventName === "delta") && handlers.onChunk) {
     const piece = typeof payload.delta === "string" ? payload.delta : payload.text || "";
     if (piece) handlers.onChunk(piece);
+  } else if (eventName === "questions" && handlers.onQuestions) {
+    handlers.onQuestions(payload);
+  } else if (eventName === "todo" && handlers.onTodo) {
+    handlers.onTodo(payload);
   } else if (eventName === "reply") {
     return { type: "reply", payload };
   } else if (eventName === "error") {
@@ -426,18 +430,21 @@ function dispatchSseBlock(block, handlers) {
 
 export async function streamChat(
   dotId = "eva",
-  { message, thread_id = "" },
-  { onActivity, onStatus, onChunk, signal } = {},
+  { message, thread_id = "", chat_mode = "", chat_engine = "" },
+  { onActivity, onStatus, onChunk, onQuestions, onTodo, signal } = {},
 ) {
   const base = "/api/dots/" + encodeURIComponent(dotId);
   const headers = buildHeaders({ accept: "text/event-stream", hasBody: true });
+  const reqBody = { message, thread_id, notices: "separate" };
+  if (chat_mode && typeof chat_mode === "string") reqBody.chat_mode = chat_mode;
+  if (chat_engine && typeof chat_engine === "string") reqBody.chat_engine = chat_engine;
 
   let response;
   try {
     response = await fetch(base + "/chat/stream", {
       method: "POST",
       headers,
-      body: JSON.stringify({ message, thread_id, notices: "separate" }),
+      body: JSON.stringify(reqBody),
       signal,
       credentials: "same-origin",
       cache: "no-store",
@@ -458,7 +465,7 @@ export async function streamChat(
   if (response.status === 404 || response.status === 405) {
     return request(base + "/chat", {
       method: "POST",
-      body: { message, thread_id, notices: "separate" },
+      body: reqBody,
       signal,
     });
   }
@@ -499,7 +506,7 @@ export async function streamChat(
       while (sepIdx !== -1) {
         const block = buffer.slice(0, sepIdx);
         buffer = buffer.slice(sepIdx + 2);
-        const result = dispatchSseBlock(block, { onActivity, onStatus, onChunk });
+        const result = dispatchSseBlock(block, { onActivity, onStatus, onChunk, onQuestions, onTodo });
         if (result && result.type === "error") {
           const msg =
             result.payload && typeof result.payload.error === "string"
@@ -514,7 +521,7 @@ export async function streamChat(
       }
     }
     if (buffer.trim()) {
-      const result = dispatchSseBlock(buffer, { onActivity, onStatus, onChunk });
+      const result = dispatchSseBlock(buffer, { onActivity, onStatus, onChunk, onQuestions, onTodo });
       if (result && result.type === "error") {
         const msg =
           result.payload && typeof result.payload.error === "string"
@@ -692,7 +699,7 @@ export function removeLocalPack(id) {
   });
 }
 
-// --- Plugin tools ---
+// --- Plugin tools & accounts ---
 
 export function fetchLocalPluginTools(account) {
   return request("/api/local/plugins/" + encodeURIComponent(account) + "/tools");
@@ -702,6 +709,33 @@ export function saveLocalPluginTools(account, allowed) {
   return request("/api/local/plugins/" + encodeURIComponent(account) + "/tools", {
     method: "POST",
     body: { allowed: Array.isArray(allowed) ? allowed : [] },
+  });
+}
+
+export function createPluginAccount(body) {
+  return request("/api/local/plugins/accounts", {
+    method: "POST",
+    body,
+  });
+}
+
+export function updatePluginAccount(accountId, body) {
+  return request("/api/local/plugins/accounts/" + encodeURIComponent(accountId), {
+    method: "PUT",
+    body,
+  });
+}
+
+export function deletePluginAccount(accountId) {
+  return request("/api/local/plugins/accounts/" + encodeURIComponent(accountId), {
+    method: "DELETE",
+  });
+}
+
+export function testPluginAccount(accountId) {
+  return request("/api/local/plugins/accounts/" + encodeURIComponent(accountId) + "/test", {
+    method: "POST",
+    body: {},
   });
 }
 
@@ -974,4 +1008,67 @@ export function claimPairCode(code, deviceName = browserDeviceName()) {
 
 export function fetchUpdateStatus() {
   return request("/api/local/update-status");
+}
+
+// --- Multi-question batches ---
+
+export function fetchQuestions(dotId = "", threadId = "") {
+  const params = new URLSearchParams();
+  if (dotId && String(dotId).trim()) params.set("dot_id", String(dotId).trim());
+  if (threadId && String(threadId).trim()) params.set("thread_id", String(threadId).trim());
+  const qs = params.toString();
+  return request("/api/questions" + (qs ? "?" + qs : ""));
+}
+
+export function answerQuestionBatch(batchId, payload = {}) {
+  return request("/api/questions/" + encodeURIComponent(batchId) + "/answer", {
+    method: "POST",
+    body: {
+      cancelled: Boolean(payload && payload.cancelled),
+      answers: Array.isArray(payload && payload.answers) ? payload.answers : [],
+    },
+  });
+}
+
+// --- Chat engine & FreeHand settings ---
+
+export function fetchHarnessSettings() {
+  return request("/api/settings/harness");
+}
+
+export function saveHarnessSettings(body) {
+  return request("/api/settings/harness", {
+    method: "PUT",
+    body,
+  });
+}
+
+export function installFreehandBatteries() {
+  return request("/api/local/freehand/install-batteries", {
+    method: "POST",
+    body: {},
+  });
+}
+
+// --- Web Terminal ---
+
+export function fetchTerminalPresets() {
+  return request("/api/local/terminal/presets");
+}
+
+export function fetchTerminalSessions() {
+  return request("/api/local/terminal/sessions");
+}
+
+export function createTerminalSession(body = {}) {
+  return request("/api/local/terminal/sessions", {
+    method: "POST",
+    body,
+  });
+}
+
+export function closeTerminalSession(sessionId) {
+  return request("/api/local/terminal/sessions/" + encodeURIComponent(sessionId), {
+    method: "DELETE",
+  });
 }

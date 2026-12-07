@@ -1,11 +1,20 @@
-//! Credential vault trait, in-memory test vault, system keyring vault, and split-secret codec.
+//! Credential vault trait, in-memory test vault, system keyring vault, owner-only file vault,
+//! chained headless-safe vault, and split-secret codec.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{Error, SPLIT_MARK, SPLIT_MAX_PARTS, SPLIT_PART, VAULT_SERVICE};
+use crate::{Error, MAX_STORE, SPLIT_MARK, SPLIT_MAX_PARTS, SPLIT_PART, VAULT_SERVICE};
+
+/// Default filename for the owner-only file-backed fallback vault (never `integrations.json`).
+pub const FILE_VAULT_NAME: &str = "plugin-secrets.json";
 
 /// Errors returned by a [`Vault`] implementation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,6 +227,381 @@ impl Vault for SystemVault {
             }
             Err(keyring::Error::NoEntry) => Ok(false),
             Err(other) => Err(Self::map_err(other)),
+        }
+    }
+}
+
+/// Return `true` when `err` indicates that the OS credential vault is unavailable
+/// (for example on headless Linux, SSH sessions without D-Bus, systemd services, or containers).
+pub fn is_headless_vault_error(err: &VaultError) -> bool {
+    match err {
+        VaultError::Unavailable => true,
+        VaultError::NotFound => false,
+        VaultError::Backend(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            [
+                "dbus",
+                "d-bus",
+                "zbus",
+                "secret service",
+                "secret-service",
+                "org.freedesktop.secrets",
+                "org.freedesktop.dbus",
+                "session bus",
+                "autolaunch",
+                "xdg_runtime_dir",
+                "no such file or directory",
+                "connection refused",
+                "unavailable",
+                "no storage",
+                "platform secure storage",
+                "keyring",
+                "keychain",
+                "collection",
+                "locked",
+                "headless",
+            ]
+            .iter()
+            .any(|needle| lower.contains(needle))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FileVaultData {
+    version: u32,
+    #[serde(default)]
+    entries: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl FileVaultData {
+    fn empty() -> Self {
+        Self {
+            version: 1,
+            entries: BTreeMap::new(),
+        }
+    }
+}
+
+/// Owner-only (`0600` on Unix) file-backed credential vault storing secrets in
+/// `<data_dir>/plugin-secrets.json` (never inside `integrations.json`).
+///
+/// Intended as a fallback when no OS credential vault is reachable (headless Linux,
+/// SSH sessions without D-Bus, systemd services, or containers).
+#[derive(Clone)]
+pub struct FileVault {
+    path: PathBuf,
+    lock: Arc<Mutex<()>>,
+}
+
+impl fmt::Debug for FileVault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileVault")
+            .field("path", &self.path)
+            .finish()
+    }
+}
+
+impl FileVault {
+    /// Create a file vault backed by `<data_dir>/plugin-secrets.json`.
+    pub fn in_dir(data_dir: impl AsRef<Path>) -> Self {
+        Self::new(data_dir.as_ref().join(FILE_VAULT_NAME))
+    }
+
+    /// Create a file vault backed by an explicit file path.
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    /// Path to the backing secrets file on disk.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn load_data(&self) -> Result<FileVaultData, VaultError> {
+        let file = match File::open(&self.path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(FileVaultData::empty());
+            }
+            Err(_) => {
+                return Err(VaultError::Backend(
+                    "Could not open the local plugin secrets file.".to_string(),
+                ));
+            }
+        };
+        let mut raw = Vec::new();
+        file.take((MAX_STORE + 1) as u64)
+            .read_to_end(&mut raw)
+            .map_err(|_| {
+                VaultError::Backend("Could not read the local plugin secrets file.".to_string())
+            })?;
+        if raw.len() > MAX_STORE {
+            return Err(VaultError::Backend(
+                "The local plugin secrets file exceeds the maximum supported size.".to_string(),
+            ));
+        }
+        let text = std::str::from_utf8(&raw).map_err(|_| {
+            VaultError::Backend("The local plugin secrets file is not valid UTF-8.".to_string())
+        })?;
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        if text.trim().is_empty() {
+            return Ok(FileVaultData::empty());
+        }
+        let parsed: FileVaultData = serde_json::from_str(text).map_err(|_| {
+            VaultError::Backend("The local plugin secrets file is damaged.".to_string())
+        })?;
+        if parsed.version != 1 {
+            return Err(VaultError::Backend(
+                "Unsupported local plugin secrets file version.".to_string(),
+            ));
+        }
+        Ok(parsed)
+    }
+
+    fn write_data_atomic(&self, data: &FileVaultData) -> Result<(), VaultError> {
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        ensure_private_dir(parent)?;
+
+        let suffix = random_hex_16()?;
+        let file_name = self
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(FILE_VAULT_NAME);
+        let tmp_path = parent.join(format!("{file_name}.tmp.{suffix}"));
+
+        let serialized = serde_json::to_string_pretty(data).map_err(|_| {
+            VaultError::Backend("Could not serialize the local plugin secrets file.".to_string())
+        })?;
+
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+
+        let mut f = opts.open(&tmp_path).map_err(|_| {
+            VaultError::Backend("Could not create the local plugin secrets file.".to_string())
+        })?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)).is_err() {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(VaultError::Backend(
+                    "Could not restrict permissions on the local plugin secrets file.".to_string(),
+                ));
+            }
+        }
+
+        if f.write_all(serialized.as_bytes()).is_err() || f.sync_all().is_err() {
+            drop(f);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(VaultError::Backend(
+                "Could not write the local plugin secrets file.".to_string(),
+            ));
+        }
+        drop(f);
+
+        if fs::rename(&tmp_path, &self.path).is_err() {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(VaultError::Backend(
+                "Could not replace the local plugin secrets file.".to_string(),
+            ));
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600));
+        }
+
+        Ok(())
+    }
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<(), VaultError> {
+    if !dir.exists() {
+        fs::create_dir_all(dir).map_err(|_| {
+            VaultError::Backend("Could not create the plugin data folder.".to_string())
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
+    }
+    Ok(())
+}
+
+fn random_hex_16() -> Result<String, VaultError> {
+    let mut buf = [0u8; 8];
+    getrandom::getrandom(&mut buf).map_err(|_| {
+        VaultError::Backend("Could not generate a temporary filename.".to_string())
+    })?;
+    let mut out = String::with_capacity(16);
+    for b in buf {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+impl Vault for FileVault {
+    fn put(&self, service: &str, account: &str, value: &str) -> Result<(), VaultError> {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut data = self.load_data()?;
+        data.entries
+            .entry(service.to_string())
+            .or_default()
+            .insert(account.to_string(), value.to_string());
+        self.write_data_atomic(&data)
+    }
+
+    fn get(&self, service: &str, account: &str) -> Result<Option<String>, VaultError> {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let data = self.load_data()?;
+        Ok(data
+            .entries
+            .get(service)
+            .and_then(|bucket| bucket.get(account))
+            .cloned())
+    }
+
+    fn delete(&self, service: &str, account: &str) -> Result<(), VaultError> {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut data = self.load_data()?;
+        let removed = data
+            .entries
+            .get_mut(service)
+            .and_then(|bucket| bucket.remove(account))
+            .is_some();
+        if !removed {
+            return Err(VaultError::NotFound);
+        }
+        if data
+            .entries
+            .get(service)
+            .is_some_and(BTreeMap::is_empty)
+        {
+            data.entries.remove(service);
+        }
+        self.write_data_atomic(&data)
+    }
+
+    fn has(&self, service: &str, account: &str) -> Result<bool, VaultError> {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let data = self.load_data()?;
+        Ok(data
+            .entries
+            .get(service)
+            .is_some_and(|bucket| bucket.contains_key(account)))
+    }
+}
+
+/// Chained credential vault: tries a primary vault ([`SystemVault`] by default) first and falls
+/// back transparently to a secondary vault ([`FileVault`] by default) when the primary is
+/// unavailable or fails with a headless D-Bus / Secret Service error.
+///
+/// Lookups (`get` and `has`) check both vaults so secrets saved in either backend remain usable
+/// across desktop, SSH, systemd, and container sessions.
+#[derive(Debug, Clone)]
+pub struct ChainedVault<P = SystemVault, F = FileVault> {
+    primary: P,
+    fallback: F,
+}
+
+impl<P, F> ChainedVault<P, F> {
+    /// Construct a chained vault with explicit primary and fallback vaults.
+    pub fn new(primary: P, fallback: F) -> Self {
+        Self { primary, fallback }
+    }
+
+    /// Borrow the primary vault.
+    pub fn primary(&self) -> &P {
+        &self.primary
+    }
+
+    /// Borrow the fallback vault.
+    pub fn fallback(&self) -> &F {
+        &self.fallback
+    }
+}
+
+impl ChainedVault<SystemVault, FileVault> {
+    /// Construct the default chained vault for `data_dir`: [`SystemVault`] backed by
+    /// `<data_dir>/plugin-secrets.json` ([`FileVault`]) when the OS vault is unreachable.
+    pub fn for_dir(data_dir: impl AsRef<Path>) -> Self {
+        Self::new(SystemVault::new(), FileVault::in_dir(data_dir))
+    }
+}
+
+impl<P: Vault, F: Vault> Vault for ChainedVault<P, F> {
+    fn put(&self, service: &str, account: &str, value: &str) -> Result<(), VaultError> {
+        match self.primary.put(service, account, value) {
+            Ok(()) => {
+                // Remove any stale fallback copy so subsequent lookups never diverge.
+                let _ = self.fallback.delete(service, account);
+                Ok(())
+            }
+            Err(err) if is_headless_vault_error(&err) => {
+                self.fallback.put(service, account, value)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn get(&self, service: &str, account: &str) -> Result<Option<String>, VaultError> {
+        match self.primary.get(service, account) {
+            Ok(Some(value)) => Ok(Some(value)),
+            Ok(None) => self.fallback.get(service, account),
+            Err(err) if is_headless_vault_error(&err) => self.fallback.get(service, account),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn delete(&self, service: &str, account: &str) -> Result<(), VaultError> {
+        let primary_res = self.primary.delete(service, account);
+        let fallback_res = self.fallback.delete(service, account);
+        match (primary_res, fallback_res) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Ok(()), Err(VaultError::NotFound)) => Ok(()),
+            (Ok(()), Err(e)) if is_headless_vault_error(&e) => Ok(()),
+            (Err(VaultError::NotFound), Ok(())) => Ok(()),
+            (Err(e), Ok(())) if is_headless_vault_error(&e) => Ok(()),
+            (Err(VaultError::NotFound), Err(VaultError::NotFound)) => Err(VaultError::NotFound),
+            (Err(e), Err(VaultError::NotFound)) if is_headless_vault_error(&e) => {
+                Err(VaultError::NotFound)
+            }
+            (Err(VaultError::NotFound), Err(e)) if is_headless_vault_error(&e) => {
+                Err(VaultError::NotFound)
+            }
+            (Ok(()), Err(e)) | (Err(VaultError::NotFound), Err(e)) => Err(e),
+            (Err(e), _) if is_headless_vault_error(&e) => match self.fallback.has(service, account) {
+                Ok(false) => Err(VaultError::NotFound),
+                _ => Err(e),
+            },
+            (Err(e), _) => Err(e),
+        }
+    }
+
+    fn has(&self, service: &str, account: &str) -> Result<bool, VaultError> {
+        match self.primary.has(service, account) {
+            Ok(true) => Ok(true),
+            Ok(false) => self.fallback.has(service, account),
+            Err(err) if is_headless_vault_error(&err) => self.fallback.has(service, account),
+            Err(err) => Err(err),
         }
     }
 }

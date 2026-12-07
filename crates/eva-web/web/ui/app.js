@@ -86,6 +86,19 @@ import {
   cancelPhonePair,
   startRun,
   replyToRun,
+  fetchQuestions,
+  answerQuestionBatch,
+  createPluginAccount,
+  updatePluginAccount,
+  deletePluginAccount,
+  testPluginAccount,
+  fetchHarnessSettings,
+  saveHarnessSettings,
+  installFreehandBatteries,
+  fetchTerminalPresets,
+  fetchTerminalSessions,
+  createTerminalSession,
+  closeTerminalSession,
 } from "./api.js";
 import { $, announce, clear, el, needsAttention, prefersReducedMotion, shortRunTitle } from "./dom.js";
 import { commandBox, notice, setMark, workLevelTitle } from "./components.js";
@@ -104,6 +117,7 @@ import {
 import {
   DEFAULT_THREAD_ID,
   buildThreadsPanelContent,
+  initQuestionDraft,
   patchChatAttentionStrip,
   patchChatStreaming,
   renderBringChatPanel,
@@ -134,6 +148,13 @@ import {
 import { phoneCountdownText, renderSettings } from "./view-settings.js";
 import { renderTemplates } from "./view-templates.js";
 import { renderSessions } from "./view-sessions.js";
+import {
+  AnsiScreenBuffer,
+  detachTerminalObservers,
+  patchTerminalScreen,
+  renderTerminal,
+  terminalWebSocketUrl,
+} from "./view-terminal.js";
 
 const CHAT_DOT_STORAGE_KEY = "eva.chat.dot";
 const CHAT_THREAD_STORAGE_KEY = "eva.chat.thread";
@@ -378,6 +399,34 @@ const state = {
   chatDraft: "",
   chatStreaming: null,
   chatAbort: null,
+  chatMode: "chat",
+  chatEngine: "",
+  chatPendingQuestions: [],
+  chatQuestionDrafts: {},
+  chatQuestionSubmittingId: "",
+  chatQuestionErrors: {},
+  chatTodosCollapsed: false,
+  // Chat engine & FreeHand settings
+  harnessLoading: false,
+  harnessUnavailable: false,
+  harnessError: "",
+  harnessData: null,
+  harnessDraft: null,
+  harnessSaving: false,
+  harnessSavedMessage: "",
+  harnessSaveError: "",
+  freehandInstallingBatteries: false,
+  freehandBatteriesResult: null,
+  freehandBatteriesError: "",
+  // Web Terminal
+  terminalLoading: false,
+  terminalEnabled: true,
+  terminalError: "",
+  terminalPresets: [],
+  terminalSessions: [],
+  terminalActiveSessionId: "",
+  terminalLaunchingPreset: "",
+  terminalLastAutoPresetKey: "",
   welcomeDismissed: readStorage(WELCOME_DISMISSED_STORAGE_KEY) === "1",
   approvals: [],
   activeTurnApprovalId: "",
@@ -452,6 +501,20 @@ const state = {
   pluginToolsSaving: {},
   pluginToolsSaved: {},
   pluginToolsSaveErrors: {},
+  pluginToolsOpenByAccount: {},
+  pluginFormOpenIds: new Set(),
+  pluginEditAccountId: "",
+  pluginFormDrafts: {},
+  pluginFormSavingKey: "",
+  pluginFormErrors: {},
+  pluginAccountNotice: "",
+  pluginTestingAccountId: "",
+  pluginTestResults: {},
+  pluginTestErrors: {},
+  pluginConfirmDeleteId: "",
+  pluginDeletingAccountId: "",
+  pluginTogglingHarnessId: "",
+  pluginAccountActionErrors: {},
   // Custom MCP servers
   mcpLoading: false,
   mcpUnavailable: false,
@@ -1089,6 +1152,8 @@ function refreshCurrentView() {
   } else if (state.route.name === "plugins") {
     if (state.pluginsTab === "kits") loadKits({ fresh: true });
     else loadPlugins({ fresh: true });
+  } else if (state.route.name === "terminal") {
+    loadTerminalView({ refresh: true });
   } else if (state.route.name === "settings") {
     loadSettings({ fresh: true });
   }
@@ -1108,6 +1173,7 @@ const PALETTE_ITEMS = [
   { id: "view-plugins", group: "View", label: "Plugins", hint: "Work mode", href: "#/plugins", minLevel: "work", keywords: "tools mcp extensions kits" },
   { id: "view-machines", group: "View", label: "Machines", hint: "Work mode", href: "#/machines", minLevel: "work", keywords: "computers remote nodes" },
   { id: "view-computer", group: "View", label: "This computer", hint: "Work mode", href: "#/computer", minLevel: "work", keywords: "hardware doctor servers local" },
+  { id: "view-terminal", group: "View", label: "Terminal", hint: "Work mode", href: "#/terminal", minLevel: "work", keywords: "shell bash pty login freehand cli" },
   { id: "action-new-chat", group: "Action", label: "New chat", hint: "Start a fresh thread", action: "new-chat", keywords: "compose thread clear" },
   { id: "action-refresh", group: "Action", label: "Refresh", hint: "Reload current view", action: "refresh", keywords: "reload sync" },
   { id: "action-theme-light", group: "Theme", label: "Switch theme: Light", hint: "Appearance", action: "theme-light", keywords: "bright day" },
@@ -1927,6 +1993,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
   const prevSidebarScroll = prevSidebar ? prevSidebar.scrollTop : 0;
 
   const { name, params } = state.route;
+  if (name !== "terminal") detachTerminalObservers();
   const keptSettingsFocus = name === "settings" ? settingsFocusKey(host) : null;
 
   syncNavCurrent(name);
@@ -1952,6 +2019,9 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       onRetry: () => loadFirstSteps({ fresh: true }),
       workLevel: workLevelViewProps(),
       onOpenWorkLevel: () => openWorkLevelSetting(),
+      harnessSettings: state.harnessData,
+      harnessSaving: state.harnessSaving,
+      onSelectChatEngine: (engine) => handleQuickSwitchChatEngine(engine),
     });
   } else if (name === "chat") {
     updatePageChrome("Chat", "Chat");
@@ -2029,6 +2099,23 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
         if (picker) picker.focus();
       },
       onChatActions: (thread, openerId) => openChatOptions(thread, openerId),
+      chatMode: state.chatMode,
+      chatEngine: state.chatEngine,
+      harnessSettings: state.harnessData,
+      onChangeChatMode: (mode) => handleChangeChatMode(mode),
+      onChangeChatEngine: (engine) => handleQuickSwitchChatEngine(engine),
+      pendingQuestions: state.chatPendingQuestions,
+      questionDrafts: state.chatQuestionDrafts,
+      submittingQuestionId: state.chatQuestionSubmittingId,
+      questionErrors: state.chatQuestionErrors,
+      onChangeQuestionDraft: (batchId, nextDraft) => {
+        state.chatQuestionDrafts = { ...state.chatQuestionDrafts, [batchId]: nextDraft };
+      },
+      onSubmitQuestionBatch: (batchId, payload) => handleAnswerQuestionBatch(batchId, payload),
+      todosCollapsed: state.chatTodosCollapsed,
+      onToggleTodos: (collapsed) => {
+        state.chatTodosCollapsed = Boolean(collapsed);
+      },
     });
     const sheet = $("chat-threads-sheet");
     if (sheet && sheet.open) renderChatThreadsSheetBody();
@@ -2083,6 +2170,13 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
         renderCurrentRoute();
         focusById("run-reply-do");
       },
+      questionDrafts: state.chatQuestionDrafts,
+      submittingQuestionId: state.chatQuestionSubmittingId,
+      questionErrors: state.chatQuestionErrors,
+      onChangeQuestionDraft: (batchId, nextDraft) => {
+        state.chatQuestionDrafts = { ...state.chatQuestionDrafts, [batchId]: nextDraft };
+      },
+      onSubmitRunQuestions: (batchId, payload) => handleAnswerQuestionBatch(batchId, payload),
     });
   } else if (name === "routines") {
     updatePageChrome("Routines", "Routines");
@@ -2522,25 +2616,68 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       pluginToolsSaving: state.pluginToolsSaving,
       pluginToolsSaved: state.pluginToolsSaved,
       pluginToolsSaveErrors: state.pluginToolsSaveErrors,
+      pluginToolsOpenByAccount: state.pluginToolsOpenByAccount,
+      pluginFormOpenIds: state.pluginFormOpenIds,
+      pluginEditAccountId: state.pluginEditAccountId,
+      pluginFormDrafts: state.pluginFormDrafts,
+      pluginFormSavingKey: state.pluginFormSavingKey,
+      pluginFormErrors: state.pluginFormErrors,
+      pluginAccountNotice: state.pluginAccountNotice,
+      pluginTestingAccountId: state.pluginTestingAccountId,
+      pluginTestResults: state.pluginTestResults,
+      pluginTestErrors: state.pluginTestErrors,
+      pluginConfirmDeleteId: state.pluginConfirmDeleteId,
+      pluginDeletingAccountId: state.pluginDeletingAccountId,
+      pluginTogglingHarnessId: state.pluginTogglingHarnessId,
+      pluginAccountActionErrors: state.pluginAccountActionErrors,
       onTogglePlugin: (id, isOpen, accountId) => {
         const wasOpen = state.expandedPluginIds.has(id);
         if (wasOpen === isOpen) return;
         if (isOpen) {
           state.expandedPluginIds.add(id);
-          if (accountId) {
-            renderCurrentRoute();
-            if (!state.pluginToolsByAccount[accountId]) {
-              loadPluginTools(accountId);
-            }
+          renderCurrentRoute();
+          if (accountId && !state.pluginToolsByAccount[accountId]) {
+            loadPluginTools(accountId);
           }
         } else {
           state.expandedPluginIds.delete(id);
+          renderCurrentRoute();
         }
       },
       onTogglePluginTool: (accountId, toolName, allowed) =>
         handleTogglePluginTool(accountId, toolName, allowed),
       onAllowReadOnlyPluginTools: (accountId) => handleAllowReadOnlyPluginTools(accountId),
       onSavePluginTools: (accountId) => handleSavePluginTools(accountId),
+      onOpenAddAccount: (plugin) => handleOpenAddPluginAccount(plugin),
+      onCloseAccountForm: (formKey) => handleClosePluginAccountForm(formKey),
+      onOpenEditAccount: (plugin, account) => handleOpenEditPluginAccount(plugin, account),
+      onChangeAccountDraft: (formKey, draft) => {
+        state.pluginFormDrafts = { ...state.pluginFormDrafts, [formKey]: draft };
+      },
+      onSubmitAccountForm: (formKey, payload) => handleSubmitPluginAccountForm(formKey, payload),
+      onTestPluginAccount: (accountId) => handleTestPluginAccount(accountId),
+      onToggleAccountTools: (accountId, open) => {
+        state.pluginToolsOpenByAccount = {
+          ...state.pluginToolsOpenByAccount,
+          [accountId]: Boolean(open),
+        };
+        renderCurrentRoute();
+        if (open && !state.pluginToolsByAccount[accountId]) {
+          loadPluginTools(accountId);
+        }
+      },
+      onToggleAccountHarness: (account, harnessId, enabled) =>
+        handleTogglePluginAccountHarness(account, harnessId, enabled),
+      onRequestDeleteAccount: (accountId) => {
+        state.pluginConfirmDeleteId = accountId;
+        state.pluginAccountActionErrors = { ...state.pluginAccountActionErrors, [accountId]: "" };
+        renderCurrentRoute();
+      },
+      onCancelDeleteAccount: () => {
+        state.pluginConfirmDeleteId = "";
+        renderCurrentRoute();
+      },
+      onConfirmDeleteAccount: (accountId) => handleDeletePluginAccount(accountId),
       onToggleKit: (id, isOpen) => {
         if (isOpen) state.expandedKitIds.add(id);
         else state.expandedKitIds.delete(id);
@@ -2597,6 +2734,29 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       onMcpConfirmValidate: (id) => handleValidateCustomMcpServer(id),
       onMcpDelete: (id) => handleDeleteCustomMcpServer(id),
     });
+  } else if (name === "terminal") {
+    updatePageChrome("Terminal", "Terminal");
+    renderTerminal(host, {
+      loading: state.terminalLoading,
+      enabled: state.terminalEnabled,
+      error: state.terminalError,
+      presets: state.terminalPresets,
+      sessions: state.terminalSessions,
+      activeSessionId: state.terminalActiveSessionId,
+      launchingPreset: state.terminalLaunchingPreset,
+      onLaunchPreset: (presetId) => launchTerminalSession(presetId),
+      onSelectSession: (sessionId) => {
+        state.terminalActiveSessionId = sessionId;
+        renderCurrentRoute();
+      },
+      onCloseSession: (sessionId) => handleCloseTerminalSession(sessionId),
+      onSendInput: (sessionId, data) => sendTerminalFrame(sessionId, { type: "input", data }),
+      onSendSignal: (sessionId, sigName) =>
+        sendTerminalFrame(sessionId, { type: "signal", name: sigName }),
+      onResizeSession: (sessionId, cols, rows) => handleResizeTerminalSession(sessionId, cols, rows),
+      onClearSession: (sessionId) => handleClearTerminalSession(sessionId),
+      onRetry: () => loadTerminalView({ refresh: true }),
+    });
   } else if (name === "settings") {
     updatePageChrome("Settings", "Settings");
     renderSettings(host, {
@@ -2647,6 +2807,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
         onRetry: () => loadWorkLevel(),
       },
       phonePair: phonePairViewProps(),
+      harnessSettings: harnessSettingsViewProps(),
     });
     ensurePhonePairTimers();
     // Jump to the Safety level panel once the page has settled, so later renders keep the position.
@@ -3266,6 +3427,22 @@ async function loadChatData({ silent = false, refreshOverview = false } = {}) {
     }
 
     const apiThreadId = state.chatThreadId === DEFAULT_THREAD_ID ? "" : state.chatThreadId;
+    if (!state.harnessData && !state.harnessUnavailable && !state.harnessLoading) {
+      loadHarnessSettings({ silent: true });
+    }
+    try {
+      const qRes = await fetchQuestions(state.chatDotId, apiThreadId);
+      const qBatches = Array.isArray(qRes && qRes.batches) ? qRes.batches : [];
+      state.chatPendingQuestions = qBatches;
+      for (const batch of qBatches) {
+        if (batch && batch.id && !state.chatQuestionDrafts[batch.id]) {
+          state.chatQuestionDrafts[batch.id] = initQuestionDraft(batch);
+        }
+      }
+    } catch (_err) {
+      // Older daemons do not serve /api/questions; leave pending questions empty.
+      state.chatPendingQuestions = [];
+    }
     const hasPendingHarness = state.approvals.some(
       (a) => a && a.status === "pending" && String(a.kind || "").toLowerCase() === "harness_tool",
     );
@@ -3289,12 +3466,24 @@ async function loadChatData({ silent = false, refreshOverview = false } = {}) {
 
     const metaById = new Map();
     for (const m of state.chatMessages) {
-      if (m && m.id && (m.steps || m.tools_used || m.approval || m.stopped || m.cutOff)) {
+      if (
+        m &&
+        m.id &&
+        (m.steps ||
+          m.tools_used ||
+          m.approval ||
+          (Array.isArray(m.approvals) && m.approvals.length) ||
+          (Array.isArray(m.questions) && m.questions.length) ||
+          m.stopped ||
+          m.cutOff)
+      ) {
         metaById.set(m.id, {
           steps: m.steps || null,
           tools_used: m.tools_used || null,
           tools_used_omitted: m.tools_used_omitted || 0,
           approval: m.approval || null,
+          approvals: Array.isArray(m.approvals) ? m.approvals : null,
+          questions: Array.isArray(m.questions) ? m.questions : null,
           stopped: Boolean(m.stopped),
           cutOff: Boolean(m.cutOff),
         });
@@ -3304,6 +3493,11 @@ async function loadChatData({ silent = false, refreshOverview = false } = {}) {
       const saved = metaById.get(m.id);
       const rawApproval = (saved && saved.approval) || m.approval || null;
       const reconciledApproval = rawApproval ? reconcileApprovalCard(rawApproval) : null;
+      const rawApprovals = (saved && saved.approvals) || m.approvals || null;
+      const reconciledApprovals = Array.isArray(rawApprovals)
+        ? rawApprovals.map((c) => reconcileApprovalCard(c))
+        : null;
+      const mergedQuestions = (saved && saved.questions) || m.questions || null;
       if (!saved) {
         return reconciledApproval && reconciledApproval !== m.approval
           ? { ...m, approval: reconciledApproval }
@@ -3318,6 +3512,8 @@ async function loadChatData({ silent = false, refreshOverview = false } = {}) {
             ? m.tools_used_omitted
             : saved.tools_used_omitted,
         approval: reconciledApproval,
+        approvals: reconciledApprovals,
+        questions: mergedQuestions,
         stopped: saved.stopped || Boolean(m.stopped),
         cutOff: saved.cutOff || Boolean(m.cutOff),
       };
@@ -3465,13 +3661,53 @@ async function sendChatMessage(rawText) {
     });
   };
 
-  let fetchedInlineApprovalId = "";
-  let inlineApprovalCard = null;
-  let pendingInlineApprovalPromise = null;
+  const fetchedInlineApprovalIds = new Set();
+  const inlineApprovalCards = [];
+  const pendingApprovalPromises = [];
+  const upsertStreamingApproval = (card) => {
+    if (!card || !card.id) return;
+    const idx = inlineApprovalCards.findIndex((c) => c && c.id === card.id);
+    if (idx === -1) inlineApprovalCards.push(card);
+    else inlineApprovalCards[idx] = card;
+    if (state.chatStreaming) {
+      const list = Array.isArray(state.chatStreaming.approvals)
+        ? [...state.chatStreaming.approvals]
+        : [];
+      const curIdx = list.findIndex((c) => c && c.id === card.id);
+      if (curIdx === -1) list.push(card);
+      else if (list[curIdx].status === "pending" || card.status !== "pending") list[curIdx] = card;
+      state.chatStreaming.approvals = list;
+      state.chatStreaming.approval = list[list.length - 1] || card;
+    }
+  };
+  const upsertStreamingQuestion = (rawBatch) => {
+    const batch = rawBatch && rawBatch.batch ? rawBatch.batch : rawBatch;
+    if (!batch || typeof batch !== "object" || !batch.id) return;
+    const batchId = String(batch.id);
+    if (!state.chatQuestionDrafts[batchId]) {
+      state.chatQuestionDrafts = {
+        ...state.chatQuestionDrafts,
+        [batchId]: initQuestionDraft(batch),
+      };
+    }
+    if (state.chatStreaming) {
+      const list = Array.isArray(state.chatStreaming.questions)
+        ? [...state.chatStreaming.questions]
+        : [];
+      const idx = list.findIndex((b) => b && String(b.id) === batchId);
+      const nextEntry = { status: "pending", ...batch };
+      if (idx === -1) list.push(nextEntry);
+      else list[idx] = { ...list[idx], ...nextEntry };
+      state.chatStreaming.questions = list;
+      if (String(nextEntry.status || "pending").toLowerCase() === "pending") {
+        state.chatStreaming.activityText = "Waiting for your answers…";
+      }
+    }
+  };
   const loadInlineApproval = (approvalId) => {
-    if (!approvalId || fetchedInlineApprovalId === approvalId) return;
-    fetchedInlineApprovalId = approvalId;
-    pendingInlineApprovalPromise = fetchApproval(approvalId)
+    if (!approvalId || fetchedInlineApprovalIds.has(approvalId)) return;
+    fetchedInlineApprovalIds.add(approvalId);
+    const p = fetchApproval(approvalId)
       .then((res) => {
         const fetched = res && (res.approval || res.card) ? res.approval || res.card : null;
         if (fetched) {
@@ -3479,12 +3715,8 @@ async function sendChatMessage(rawText) {
           if (!state.approvals.some((a) => a && a.id === card.id)) {
             state.approvals = [...state.approvals, { ...card, _shownInChat: true }];
           }
-          inlineApprovalCard = card;
+          upsertStreamingApproval(card);
           if (state.chatStreaming) {
-            const current = state.chatStreaming.approval;
-            if (!current || current.id !== card.id || current.status === "pending") {
-              state.chatStreaming.approval = card;
-            }
             updateChatBadge();
             if (state.route.name === "chat") {
               renderCurrentRoute();
@@ -3496,6 +3728,7 @@ async function sendChatMessage(rawText) {
       .catch(() => {
         // If fetching the inline approval fails, keep streaming quietly.
       });
+    pendingApprovalPromises.push(p);
   };
 
   state.chatStreaming = {
@@ -3503,6 +3736,9 @@ async function sendChatMessage(rawText) {
     text: "",
     finishedSteps: [],
     approval: null,
+    approvals: [],
+    questions: [],
+    todos: [],
   };
   const controller = new AbortController();
   state.chatAbort = controller;
@@ -3511,9 +3747,19 @@ async function sendChatMessage(rawText) {
 
   let lastOutcome = "";
   try {
+    const activeEngine =
+      state.chatEngine ||
+      (state.harnessData && typeof state.harnessData.chat_engine === "string"
+        ? state.harnessData.chat_engine
+        : "");
     const result = await streamChat(
       state.chatDotId,
-      { message: text, thread_id: apiThreadId },
+      {
+        message: text,
+        thread_id: apiThreadId,
+        chat_mode: state.chatMode || "",
+        chat_engine: activeEngine,
+      },
       {
         signal: controller.signal,
         onActivity: (snap) => {
@@ -3529,6 +3775,14 @@ async function sendChatMessage(rawText) {
               recordFinishedStep(item);
             }
             state.chatStreaming.finishedSteps = Array.from(finishedStepsMap.values());
+          }
+          if (Array.isArray(snap.todos)) {
+            state.chatStreaming.todos = snap.todos;
+          }
+          if (Array.isArray(snap.pending_questions)) {
+            for (const qBatch of snap.pending_questions) {
+              upsertStreamingQuestion(qBatch);
+            }
           }
           if (
             String(snap.state || "").toLowerCase() === "approval" &&
@@ -3554,6 +3808,28 @@ async function sendChatMessage(rawText) {
             }
           }
         },
+        onQuestions: (payload) => {
+          if (!state.chatStreaming || !payload) return;
+          upsertStreamingQuestion(payload);
+          if (state.route.name === "chat") {
+            renderCurrentRoute();
+            scrollViewToBottom();
+          }
+        },
+        onTodo: (payload) => {
+          if (!state.chatStreaming || !payload) return;
+          const items = Array.isArray(payload)
+            ? payload
+            : Array.isArray(payload.items)
+              ? payload.items
+              : [];
+          state.chatStreaming.todos = items;
+          if (state.route.name === "chat") {
+            if (!patchChatStreaming(state.chatStreaming)) {
+              renderCurrentRoute();
+            }
+          }
+        },
         onChunk: (piece) => {
           if (!state.chatStreaming) return;
           state.chatStreaming.text += piece;
@@ -3567,8 +3843,8 @@ async function sendChatMessage(rawText) {
       },
     );
 
-    if (pendingInlineApprovalPromise) {
-      await pendingInlineApprovalPromise;
+    if (pendingApprovalPromises.length) {
+      await Promise.allSettled(pendingApprovalPromises);
     }
     const steps = Array.from(finishedStepsMap.values());
     const replyObj = result && result.reply ? result.reply : null;
@@ -3584,9 +3860,18 @@ async function sendChatMessage(rawText) {
         : typeof (result && result.tools_used_omitted) === "number"
           ? result.tools_used_omitted
           : 0;
-    const rawInlineApproval =
-      (state.chatStreaming && state.chatStreaming.approval) || inlineApprovalCard;
-    const inlineApproval = rawInlineApproval ? reconcileApprovalCard(rawInlineApproval) : null;
+    const rawApprovals =
+      state.chatStreaming && Array.isArray(state.chatStreaming.approvals) && state.chatStreaming.approvals.length
+        ? state.chatStreaming.approvals
+        : inlineApprovalCards;
+    const reconciledApprovals = rawApprovals.map((c) => reconcileApprovalCard(c));
+    const inlineApproval = reconciledApprovals.length
+      ? reconciledApprovals[reconciledApprovals.length - 1]
+      : null;
+    const persistedQuestions =
+      state.chatStreaming && Array.isArray(state.chatStreaming.questions) && state.chatStreaming.questions.length
+        ? state.chatStreaming.questions.map((b) => ({ ...b }))
+        : null;
     const finalContent =
       (replyObj && typeof replyObj.content === "string" && replyObj.content) ||
       (state.chatStreaming && state.chatStreaming.text) ||
@@ -3602,7 +3887,7 @@ async function sendChatMessage(rawText) {
           outcomeLower === "interrupted"),
     );
 
-    if (finalContent || inlineApproval) {
+    if (finalContent || inlineApproval || persistedQuestions) {
       state.chatMessages = [
         ...state.chatMessages,
         {
@@ -3613,6 +3898,8 @@ async function sendChatMessage(rawText) {
           tools_used: toolsUsed,
           tools_used_omitted: toolsUsedOmitted,
           approval: inlineApproval,
+          approvals: reconciledApprovals.length ? reconciledApprovals : null,
+          questions: persistedQuestions,
           notices: Array.isArray(replyObj && replyObj.notices) ? replyObj.notices : null,
           stopped,
           cutOff,
@@ -3623,9 +3910,19 @@ async function sendChatMessage(rawText) {
     if (err && err.name === "AbortError") {
       const partial = state.chatStreaming && state.chatStreaming.text;
       const steps = Array.from(finishedStepsMap.values());
-      const rawInlineApproval = state.chatStreaming ? state.chatStreaming.approval : null;
-      const inlineApproval = rawInlineApproval ? reconcileApprovalCard(rawInlineApproval) : null;
-      if (partial || inlineApproval) {
+      const rawApprovals =
+        state.chatStreaming && Array.isArray(state.chatStreaming.approvals)
+          ? state.chatStreaming.approvals
+          : [];
+      const reconciledApprovals = rawApprovals.map((c) => reconcileApprovalCard(c));
+      const inlineApproval = reconciledApprovals.length
+        ? reconciledApprovals[reconciledApprovals.length - 1]
+        : null;
+      const persistedQuestions =
+        state.chatStreaming && Array.isArray(state.chatStreaming.questions) && state.chatStreaming.questions.length
+          ? state.chatStreaming.questions.map((b) => ({ ...b }))
+          : null;
+      if (partial || inlineApproval || persistedQuestions) {
         state.chatMessages = [
           ...state.chatMessages,
           {
@@ -3634,6 +3931,8 @@ async function sendChatMessage(rawText) {
             content: partial || "",
             steps: steps.length ? steps : null,
             approval: inlineApproval,
+            approvals: reconciledApprovals.length ? reconciledApprovals : null,
+            questions: persistedQuestions,
             stopped: true,
           },
         ];
@@ -3687,12 +3986,25 @@ async function handleDecideApproval(id, decision, note = "", overrides = null) {
       const { [id]: _done, ...rest } = state.approvalRunChoices;
       state.approvalRunChoices = rest;
     }
-    if (state.chatStreaming && state.chatStreaming.approval && state.chatStreaming.approval.id === id) {
-      state.chatStreaming.approval = applyUpdate(state.chatStreaming.approval);
+    if (state.chatStreaming) {
+      if (state.chatStreaming.approval && state.chatStreaming.approval.id === id) {
+        state.chatStreaming.approval = applyUpdate(state.chatStreaming.approval);
+      }
+      if (Array.isArray(state.chatStreaming.approvals)) {
+        state.chatStreaming.approvals = state.chatStreaming.approvals.map(applyUpdate);
+      }
     }
-    state.chatMessages = state.chatMessages.map((m) =>
-      m && m.approval && m.approval.id === id ? { ...m, approval: applyUpdate(m.approval) } : m,
-    );
+    state.chatMessages = state.chatMessages.map((m) => {
+      if (!m) return m;
+      const hasSingle = Boolean(m.approval && m.approval.id === id);
+      const hasArr = Array.isArray(m.approvals) && m.approvals.some((a) => a && a.id === id);
+      if (!hasSingle && !hasArr) return m;
+      return {
+        ...m,
+        approval: hasSingle ? applyUpdate(m.approval) : m.approval,
+        approvals: hasArr ? m.approvals.map(applyUpdate) : m.approvals,
+      };
+    });
     updateChatBadge();
   } catch (err) {
     if (err && err.unauthorized) return;
@@ -4793,11 +5105,13 @@ async function handleCheckMachine(name) {
   }
 }
 
-async function loadPlugins({ fresh = false } = {}) {
+async function loadPlugins({ fresh = false, silent = false } = {}) {
   if (state.needsSignIn) return;
-  state.pluginsLoading = true;
-  state.pluginsError = "";
-  if (state.route.name === "plugins") renderCurrentRoute();
+  if (!silent) {
+    state.pluginsLoading = true;
+    state.pluginsError = "";
+    if (state.route.name === "plugins") renderCurrentRoute();
+  }
   try {
     const pluginsReport = await fetchLocalPlugins({ fresh });
     state.pluginsData = pluginsReport;
@@ -4809,6 +5123,669 @@ async function loadPlugins({ fresh = false } = {}) {
     state.pluginsLoading = false;
     if (!state.needsSignIn && state.route.name === "plugins") {
       renderCurrentRoute();
+    }
+  }
+}
+
+// --- Multi-question batches & Chat mode/engine controls ---
+
+function handleChangeChatMode(mode) {
+  const clean = String(mode || "chat").trim().toLowerCase();
+  if (!["chat", "plan", "build"].includes(clean)) return;
+  state.chatMode = clean;
+  if (state.route.name === "chat") renderCurrentRoute();
+}
+
+async function handleQuickSwitchChatEngine(engine) {
+  const clean = String(engine || "").trim().toLowerCase();
+  if (!["harness", "freehand", "classic"].includes(clean)) return;
+  state.chatEngine = clean;
+  if (state.harnessDraft) {
+    state.harnessDraft = { ...state.harnessDraft, chat_engine: clean };
+  }
+  if (state.route.name === "chat" || state.route.name === "first-steps") {
+    renderCurrentRoute();
+  }
+  if (state.harnessUnavailable || state.needsSignIn) return;
+  state.harnessSaving = true;
+  try {
+    const updated = await saveHarnessSettings({ chat_engine: clean });
+    if (updated && typeof updated === "object") {
+      applyHarnessSettingsResponse(updated);
+    }
+    announce(
+      "Switched engine to " +
+        (clean === "freehand" ? "FreeHand" : clean === "classic" ? "Classic" : "Eva Native") +
+        ".",
+    );
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    if (err && err.status === 404) {
+      state.harnessUnavailable = true;
+    }
+  } finally {
+    state.harnessSaving = false;
+    if (
+      !state.needsSignIn &&
+      (state.route.name === "chat" ||
+        state.route.name === "first-steps" ||
+        state.route.name === "settings")
+    ) {
+      renderCurrentRoute();
+    }
+  }
+}
+
+async function handleAnswerQuestionBatch(batchId, payload) {
+  if (!batchId || state.chatQuestionSubmittingId || state.needsSignIn) return;
+  state.chatQuestionSubmittingId = batchId;
+  state.chatQuestionErrors = { ...state.chatQuestionErrors, [batchId]: "" };
+  renderCurrentRoute();
+
+  const responseObj = {
+    batch_id: batchId,
+    cancelled: Boolean(payload && payload.cancelled),
+    answers: Array.isArray(payload && payload.answers) ? payload.answers : [],
+  };
+  const nextStatus = responseObj.cancelled ? "cancelled" : "answered";
+
+  try {
+    await answerQuestionBatch(batchId, {
+      cancelled: responseObj.cancelled,
+      answers: responseObj.answers,
+    });
+    const markBatch = (b) =>
+      b && String(b.id) === String(batchId)
+        ? { ...b, status: nextStatus, response: responseObj }
+        : b;
+    if (state.chatStreaming && Array.isArray(state.chatStreaming.questions)) {
+      state.chatStreaming.questions = state.chatStreaming.questions.map(markBatch);
+      const stillPending = state.chatStreaming.questions.some(
+        (b) => String((b && b.status) || "pending").toLowerCase() === "pending",
+      );
+      if (!stillPending) {
+        state.chatStreaming.activityText = "Continuing with your answers…";
+      }
+    }
+    state.chatPendingQuestions = state.chatPendingQuestions.filter(
+      (b) => !b || String(b.id) !== String(batchId),
+    );
+    state.chatMessages = state.chatMessages.map((m) =>
+      m && Array.isArray(m.questions) && m.questions.some((b) => b && String(b.id) === String(batchId))
+        ? { ...m, questions: m.questions.map(markBatch) }
+        : m,
+    );
+    const nextDrafts = { ...state.chatQuestionDrafts };
+    delete nextDrafts[batchId];
+    state.chatQuestionDrafts = nextDrafts;
+    announce(responseObj.cancelled ? "Questions skipped." : "Answers submitted.");
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.chatQuestionErrors = {
+      ...state.chatQuestionErrors,
+      [batchId]: (err && err.message) || "Could not submit your answers.",
+    };
+  } finally {
+    state.chatQuestionSubmittingId = "";
+    if (!state.needsSignIn && (state.route.name === "chat" || state.route.name === "run-detail")) {
+      renderCurrentRoute();
+    }
+  }
+}
+
+// --- Painless Plugin Account CRUD ---
+
+function handleOpenAddPluginAccount(plugin) {
+  if (!plugin || !plugin.id) return;
+  state.pluginFormOpenIds.add(plugin.id);
+  state.pluginAccountNotice = "";
+  const formKey = "add:" + plugin.id;
+  state.pluginFormErrors = { ...state.pluginFormErrors, [formKey]: "" };
+  renderCurrentRoute();
+}
+
+function handleOpenEditPluginAccount(plugin, account) {
+  if (!account || !account.id) return;
+  state.pluginEditAccountId = account.id;
+  state.pluginAccountNotice = "";
+  const formKey = "edit:" + account.id;
+  state.pluginFormErrors = { ...state.pluginFormErrors, [formKey]: "" };
+  const nextDrafts = { ...state.pluginFormDrafts };
+  delete nextDrafts[formKey];
+  state.pluginFormDrafts = nextDrafts;
+  renderCurrentRoute();
+}
+
+function handleClosePluginAccountForm(formKey) {
+  if (!formKey) return;
+  if (formKey.startsWith("add:")) {
+    state.pluginFormOpenIds.delete(formKey.slice(4));
+  } else if (formKey.startsWith("edit:")) {
+    if (state.pluginEditAccountId === formKey.slice(5)) {
+      state.pluginEditAccountId = "";
+    }
+  }
+  const nextDrafts = { ...state.pluginFormDrafts };
+  delete nextDrafts[formKey];
+  state.pluginFormDrafts = nextDrafts;
+  state.pluginFormErrors = { ...state.pluginFormErrors, [formKey]: "" };
+  renderCurrentRoute();
+}
+
+async function handleSubmitPluginAccountForm(formKey, payload) {
+  if (!formKey || !payload || state.needsSignIn || state.pluginFormSavingKey) return;
+  if (payload._validationError) {
+    state.pluginFormErrors = { ...state.pluginFormErrors, [formKey]: payload._validationError };
+    renderCurrentRoute();
+    return;
+  }
+  const isEdit = formKey.startsWith("edit:");
+  state.pluginFormSavingKey = formKey;
+  state.pluginFormErrors = { ...state.pluginFormErrors, [formKey]: "" };
+  state.pluginAccountNotice = "";
+  renderCurrentRoute();
+
+  try {
+    if (isEdit) {
+      const body = {
+        fields: payload.fields || {},
+        read_only: Boolean(payload.read_only),
+        enabled_harnesses: Array.isArray(payload.enabled_harnesses) ? payload.enabled_harnesses : [],
+      };
+      if (payload.secrets && Object.keys(payload.secrets).length) {
+        body.secrets = payload.secrets;
+      }
+      await updatePluginAccount(payload.accountId, body);
+      state.pluginEditAccountId = "";
+      state.pluginAccountNotice = "Saved plugin account changes.";
+    } else {
+      const body = {
+        service: payload.service,
+        label: payload.label,
+        fields: payload.fields || {},
+        secrets: payload.secrets || {},
+        read_only: Boolean(payload.read_only),
+        allow_read_only_tools: Boolean(payload.allow_read_only_tools),
+        enabled_harnesses:
+          Array.isArray(payload.enabled_harnesses) && payload.enabled_harnesses.length
+            ? payload.enabled_harnesses
+            : ["eva", "freehand"],
+      };
+      await createPluginAccount(body);
+      state.pluginFormOpenIds.delete(payload.service);
+      state.pluginAccountNotice = "Connected \"" + payload.label + "\".";
+    }
+    const nextDrafts = { ...state.pluginFormDrafts };
+    delete nextDrafts[formKey];
+    state.pluginFormDrafts = nextDrafts;
+    state.pluginToolsByAccount = {};
+    announce(state.pluginAccountNotice);
+    await loadPlugins({ fresh: true, silent: true });
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.pluginFormErrors = {
+      ...state.pluginFormErrors,
+      [formKey]: (err && err.message) || "Could not save plugin account.",
+    };
+  } finally {
+    state.pluginFormSavingKey = "";
+    if (!state.needsSignIn && state.route.name === "plugins") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+async function handleTestPluginAccount(accountId) {
+  if (!accountId || state.pluginTestingAccountId || state.needsSignIn) return;
+  state.pluginTestingAccountId = accountId;
+  state.pluginTestErrors = { ...state.pluginTestErrors, [accountId]: "" };
+  state.pluginAccountActionErrors = { ...state.pluginAccountActionErrors, [accountId]: "" };
+  renderCurrentRoute();
+  try {
+    const res = await testPluginAccount(accountId);
+    state.pluginTestResults = { ...state.pluginTestResults, [accountId]: res };
+    announce(res && res.ready ? "Connection test passed." : "Connection test finished.");
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.pluginTestErrors = {
+      ...state.pluginTestErrors,
+      [accountId]: (err && err.message) || "Could not test this plugin account.",
+    };
+  } finally {
+    state.pluginTestingAccountId = "";
+    if (!state.needsSignIn && state.route.name === "plugins") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+async function handleTogglePluginAccountHarness(account, harnessId, enabled) {
+  if (!account || !account.id || !harnessId || state.needsSignIn) return;
+  const accountId = account.id;
+  const prev = Array.isArray(account.enabled_harnesses) ? account.enabled_harnesses : [];
+  const nextSet = new Set(prev);
+  if (enabled) nextSet.add(harnessId);
+  else nextSet.delete(harnessId);
+  state.pluginTogglingHarnessId = accountId;
+  state.pluginAccountActionErrors = { ...state.pluginAccountActionErrors, [accountId]: "" };
+  renderCurrentRoute();
+  try {
+    await updatePluginAccount(accountId, { enabled_harnesses: Array.from(nextSet) });
+    await loadPlugins({ fresh: true, silent: true });
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.pluginAccountActionErrors = {
+      ...state.pluginAccountActionErrors,
+      [accountId]: (err && err.message) || "Could not update account availability.",
+    };
+  } finally {
+    state.pluginTogglingHarnessId = "";
+    if (!state.needsSignIn && state.route.name === "plugins") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+async function handleDeletePluginAccount(accountId) {
+  if (!accountId || state.pluginDeletingAccountId || state.needsSignIn) return;
+  state.pluginDeletingAccountId = accountId;
+  state.pluginAccountActionErrors = { ...state.pluginAccountActionErrors, [accountId]: "" };
+  state.pluginAccountNotice = "";
+  renderCurrentRoute();
+  try {
+    await deletePluginAccount(accountId);
+    state.pluginConfirmDeleteId = "";
+    if (state.pluginEditAccountId === accountId) state.pluginEditAccountId = "";
+    const nextTools = { ...state.pluginToolsByAccount };
+    delete nextTools[accountId];
+    state.pluginToolsByAccount = nextTools;
+    state.pluginAccountNotice = "Removed plugin account.";
+    announce(state.pluginAccountNotice);
+    await loadPlugins({ fresh: true, silent: true });
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.pluginAccountActionErrors = {
+      ...state.pluginAccountActionErrors,
+      [accountId]: (err && err.message) || "Could not remove this plugin account.",
+    };
+  } finally {
+    state.pluginDeletingAccountId = "";
+    if (!state.needsSignIn && state.route.name === "plugins") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+// --- Chat engine & FreeHand settings ---
+
+function applyHarnessSettingsResponse(data) {
+  if (!data || typeof data !== "object") return;
+  state.harnessData = data;
+  state.harnessUnavailable = false;
+  state.harnessError = "";
+  if (typeof data.chat_engine === "string" && data.chat_engine) {
+    state.chatEngine = data.chat_engine;
+  }
+  if (typeof data.chat_mode === "string" && ["chat", "plan", "build"].includes(data.chat_mode)) {
+    state.chatMode = data.chat_mode;
+  }
+  const fh = data.freehand && typeof data.freehand === "object" ? data.freehand : {};
+  state.harnessDraft = {
+    chat_engine: data.chat_engine || "harness",
+    chat_mode: data.chat_mode || state.chatMode || "chat",
+    provider: fh.provider || "openai-responses",
+    model: fh.model || "",
+    effort: fh.effort || "medium",
+    local_lane: fh.local_lane || "",
+    enable_thinking: fh.enable_thinking !== false,
+  };
+}
+
+async function loadHarnessSettings({ silent = false } = {}) {
+  if (state.needsSignIn || state.harnessLoading) return;
+  state.harnessLoading = true;
+  if (!silent) {
+    state.harnessError = "";
+    if (state.route.name === "settings") renderCurrentRoute();
+  }
+  try {
+    const data = await fetchHarnessSettings();
+    applyHarnessSettingsResponse(data);
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    if (err && err.status === 404) {
+      state.harnessUnavailable = true;
+      state.harnessData = null;
+      state.harnessError = "";
+    } else {
+      state.harnessError = (err && err.message) || "Could not load chat engine settings.";
+    }
+  } finally {
+    state.harnessLoading = false;
+    if (
+      !state.needsSignIn &&
+      (state.route.name === "settings" ||
+        state.route.name === "chat" ||
+        state.route.name === "first-steps")
+    ) {
+      renderCurrentRoute();
+    }
+  }
+}
+
+async function handleSaveHarnessSettings() {
+  if (state.harnessSaving || state.needsSignIn || !state.harnessDraft) return;
+  const d = state.harnessDraft;
+  state.harnessSaving = true;
+  state.harnessSavedMessage = "";
+  state.harnessSaveError = "";
+  if (state.route.name === "settings") renderCurrentRoute();
+  try {
+    const body = {
+      chat_engine: d.chat_engine,
+      chat_mode: d.chat_mode || state.chatMode || "chat",
+      freehand: {
+        provider: d.provider || "openai-responses",
+        model: String(d.model || "").trim() || null,
+        effort: d.effort || "medium",
+        local_lane: String(d.local_lane || "").trim() || null,
+        enable_thinking: Boolean(d.enable_thinking),
+      },
+    };
+    const updated = await saveHarnessSettings(body);
+    applyHarnessSettingsResponse(updated);
+    state.harnessSavedMessage = "Saved engine settings.";
+    announce(state.harnessSavedMessage);
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.harnessSaveError = (err && err.message) || "Could not save engine settings.";
+  } finally {
+    state.harnessSaving = false;
+    if (!state.needsSignIn && state.route.name === "settings") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+async function handleInstallFreehandBatteries() {
+  if (state.freehandInstallingBatteries || state.needsSignIn) return;
+  state.freehandInstallingBatteries = true;
+  state.freehandBatteriesError = "";
+  state.freehandBatteriesResult = null;
+  if (state.route.name === "settings") renderCurrentRoute();
+  try {
+    const res = await installFreehandBatteries();
+    state.freehandBatteriesResult = res;
+    announce("FreeHand batteries installed.");
+    await loadHarnessSettings({ silent: true });
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.freehandBatteriesError = (err && err.message) || "Could not install FreeHand batteries.";
+  } finally {
+    state.freehandInstallingBatteries = false;
+    if (!state.needsSignIn && state.route.name === "settings") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+function harnessSettingsViewProps() {
+  if (state.harnessUnavailable) return null;
+  return {
+    loading: state.harnessLoading,
+    unavailable: state.harnessUnavailable,
+    error: state.harnessError,
+    data: state.harnessData,
+    draft: state.harnessDraft,
+    saving: state.harnessSaving,
+    savedMessage: state.harnessSavedMessage,
+    saveError: state.harnessSaveError,
+    installingBatteries: state.freehandInstallingBatteries,
+    batteriesResult: state.freehandBatteriesResult,
+    batteriesError: state.freehandBatteriesError,
+    onChangeDraft: (field, value) => {
+      const base = state.harnessDraft || {};
+      state.harnessDraft = { ...base, [field]: value };
+      state.harnessSavedMessage = "";
+      state.harnessSaveError = "";
+      if (field === "chat_engine" || field === "provider" || field === "enable_thinking") {
+        renderCurrentRoute();
+      }
+    },
+    onSave: () => handleSaveHarnessSettings(),
+    onInstallBatteries: () => handleInstallFreehandBatteries(),
+    onRetry: () => loadHarnessSettings(),
+  };
+}
+
+// --- Web Terminal ---
+
+function stopSessionSocket(session) {
+  if (!session) return;
+  if (session.pingTimer) {
+    window.clearInterval(session.pingTimer);
+    session.pingTimer = 0;
+  }
+  if (session.ws) {
+    try {
+      session.ws.close();
+    } catch (_err) {
+      // Ignore close errors.
+    }
+    session.ws = null;
+  }
+}
+
+function closeAllTerminalSessions() {
+  for (const s of state.terminalSessions) {
+    stopSessionSocket(s);
+  }
+  state.terminalSessions = [];
+  state.terminalActiveSessionId = "";
+  state.terminalLastAutoPresetKey = "";
+  detachTerminalObservers();
+}
+
+function sendTerminalFrame(sessionId, frame) {
+  const sess = state.terminalSessions.find((s) => s && s.id === sessionId);
+  if (!sess || !sess.ws || sess.ws.readyState !== WebSocket.OPEN) return;
+  try {
+    sess.ws.send(JSON.stringify(frame));
+  } catch (_err) {
+    // Ignore transient send errors.
+  }
+}
+
+function handleResizeTerminalSession(sessionId, cols, rows) {
+  const sess = state.terminalSessions.find((s) => s && s.id === sessionId);
+  if (!sess) return;
+  sess.cols = cols;
+  sess.rows = rows;
+  if (sess.buffer) sess.buffer.resize(cols, rows);
+  sendTerminalFrame(sessionId, { type: "resize", cols, rows });
+  if (state.route.name === "terminal") {
+    patchTerminalScreen(sess);
+  }
+}
+
+function handleClearTerminalSession(sessionId) {
+  const sess = state.terminalSessions.find((s) => s && s.id === sessionId);
+  if (!sess || !sess.buffer) return;
+  sess.buffer.clear();
+  if (state.route.name === "terminal") renderCurrentRoute();
+}
+
+async function handleCloseTerminalSession(sessionId) {
+  const sess = state.terminalSessions.find((s) => s && s.id === sessionId);
+  if (sess) stopSessionSocket(sess);
+  state.terminalSessions = state.terminalSessions.filter((s) => s && s.id !== sessionId);
+  if (state.terminalActiveSessionId === sessionId) {
+    state.terminalActiveSessionId = state.terminalSessions.length
+      ? state.terminalSessions[state.terminalSessions.length - 1].id
+      : "";
+  }
+  if (state.route.name === "terminal") renderCurrentRoute();
+  try {
+    await closeTerminalSession(sessionId);
+  } catch (_err) {
+    // Session may already be closed on the server.
+  }
+}
+
+async function launchTerminalSession(presetId = "shell") {
+  if (state.needsSignIn || state.terminalLaunchingPreset) return;
+  state.terminalLaunchingPreset = presetId;
+  state.terminalError = "";
+  if (state.route.name === "terminal") renderCurrentRoute();
+
+  try {
+    const created = await createTerminalSession({
+      preset: presetId || "shell",
+      cols: 100,
+      rows: 28,
+    });
+    const sessionId = String((created && created.session_id) || "");
+    const ticket = String((created && created.ws_ticket) || "");
+    if (!sessionId) throw new Error("Server did not return a terminal session ID.");
+    const cols = Number(created.cols) || 100;
+    const rows = Number(created.rows) || 28;
+    const presetMeta = state.terminalPresets.find((p) => p && p.id === presetId);
+    const session = {
+      id: sessionId,
+      preset: presetId,
+      label: (presetMeta && presetMeta.label) || created.shell || presetId || "Shell",
+      shell: created.shell || "",
+      cwd: created.cwd || "",
+      cols,
+      rows,
+      status: "connecting",
+      exitCode: null,
+      error: "",
+      buffer: new AnsiScreenBuffer(cols, rows),
+      ws: null,
+      pingTimer: 0,
+    };
+    state.terminalSessions = [...state.terminalSessions, session];
+    state.terminalActiveSessionId = sessionId;
+    if (state.route.name === "terminal") renderCurrentRoute();
+
+    if (typeof WebSocket === "function") {
+      const ws = new WebSocket(terminalWebSocketUrl(sessionId));
+      session.ws = ws;
+      ws.addEventListener("open", () => {
+        try {
+          ws.send(JSON.stringify({ type: "auth", ticket }));
+        } catch (_err) {
+          // Ignore send failures on closing sockets.
+        }
+      });
+      ws.addEventListener("message", (ev) => {
+        let frame = null;
+        try {
+          frame = JSON.parse(String(ev.data || ""));
+        } catch (_err) {
+          return;
+        }
+        if (!frame || typeof frame !== "object") return;
+        const kind = String(frame.type || "").toLowerCase();
+        if (kind === "ready") {
+          session.status = "connected";
+          if (frame.shell) session.shell = frame.shell;
+          if (frame.cwd) session.cwd = frame.cwd;
+          if (frame.cols && frame.rows) {
+            session.cols = Number(frame.cols);
+            session.rows = Number(frame.rows);
+            session.buffer.resize(session.cols, session.rows);
+          }
+          if (!session.pingTimer) {
+            session.pingTimer = window.setInterval(() => {
+              sendTerminalFrame(session.id, { type: "ping" });
+            }, 25000);
+          }
+          if (state.route.name === "terminal") renderCurrentRoute();
+        } else if (kind === "output") {
+          session.buffer.write(frame.data || "");
+          if (state.route.name === "terminal" && state.terminalActiveSessionId === session.id) {
+            if (!patchTerminalScreen(session)) renderCurrentRoute();
+          }
+        } else if (kind === "exit") {
+          session.status = "exited";
+          session.exitCode = typeof frame.code === "number" ? frame.code : 0;
+          stopSessionSocket(session);
+          if (state.route.name === "terminal") renderCurrentRoute();
+        } else if (kind === "error") {
+          session.error = frame.message || "Terminal session error.";
+          if (session.status === "connecting") session.status = "error";
+          if (state.route.name === "terminal") renderCurrentRoute();
+        }
+      });
+      ws.addEventListener("error", () => {
+        if (session.status !== "exited") {
+          session.status = "error";
+          session.error = session.error || "Could not connect to the terminal stream.";
+          if (state.route.name === "terminal") renderCurrentRoute();
+        }
+      });
+      ws.addEventListener("close", () => {
+        if (session.pingTimer) {
+          window.clearInterval(session.pingTimer);
+          session.pingTimer = 0;
+        }
+        session.ws = null;
+        if (session.status === "connected" || session.status === "connecting") {
+          session.status = "exited";
+          if (state.route.name === "terminal") renderCurrentRoute();
+        }
+      });
+    }
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.terminalError = (err && err.message) || "Could not start terminal session.";
+  } finally {
+    state.terminalLaunchingPreset = "";
+    if (!state.needsSignIn && state.route.name === "terminal") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+async function loadTerminalView({ preset = "", refresh = false } = {}) {
+  if (state.needsSignIn) return;
+  const needLoad = refresh || !state.terminalPresets.length;
+  if (needLoad) {
+    state.terminalLoading = true;
+    state.terminalError = "";
+    if (state.route.name === "terminal") renderCurrentRoute();
+    try {
+      const [presetsRes] = await Promise.allSettled([
+        fetchTerminalPresets(),
+        fetchTerminalSessions(),
+      ]);
+      if (presetsRes.status === "fulfilled" && presetsRes.value) {
+        state.terminalPresets = Array.isArray(presetsRes.value.presets)
+          ? presetsRes.value.presets
+          : [];
+        state.terminalEnabled = presetsRes.value.enabled !== false;
+        state.terminalError = "";
+      } else if (presetsRes.status === "rejected") {
+        const err = presetsRes.reason;
+        if (err && err.unauthorized) return;
+        state.terminalError = (err && err.message) || "Could not load terminal presets.";
+      }
+    } finally {
+      state.terminalLoading = false;
+      if (!state.needsSignIn && state.route.name === "terminal") {
+        renderCurrentRoute();
+      }
+    }
+  }
+
+  const cleanPreset = String(preset || "").trim();
+  if (cleanPreset && state.terminalEnabled) {
+    const autoKey = cleanPreset + "@" + window.location.hash;
+    if (state.terminalLastAutoPresetKey !== autoKey) {
+      state.terminalLastAutoPresetKey = autoKey;
+      launchTerminalSession(cleanPreset);
     }
   }
 }
@@ -5576,6 +6553,7 @@ async function loadSettings({ silent = false, fresh = false } = {}) {
   if (state.needsSignIn) return;
   loadWorkLevel();
   loadPhonePairStatus();
+  loadHarnessSettings({ silent: Boolean(state.harnessData) });
   if (!silent) {
     state.routeLoading = true;
     state.routeError = "";
@@ -6122,6 +7100,7 @@ function handleRouteChange({ moveFocus = true } = {}) {
 
   if (state.route.name === "first-steps") {
     state.firstStepsChecked = true;
+    loadHarnessSettings({ silent: true });
     loadFirstSteps({
       fresh: false,
       silent: Boolean(state.hardware && state.doctor && state.lanesData && state.packsData),
@@ -6178,12 +7157,17 @@ function handleRouteChange({ moveFocus = true } = {}) {
       if (!state.kitsData && !state.kitsLoading) {
         loadKits({ fresh: false });
       }
-    } else if (!state.pluginsData) {
-      loadPlugins({ fresh: false });
+    } else {
+      loadPlugins({ fresh: true, silent: Boolean(state.pluginsData) });
     }
     if (state.mcpServers === null && !state.mcpLoading && !state.mcpUnavailable) {
       loadCustomMcpServers({ silent: false });
     }
+  } else if (state.route.name === "terminal") {
+    loadTerminalView({
+      preset: (state.route.params && state.route.params.preset) || "",
+      refresh: false,
+    });
   } else if (state.route.name === "settings") {
     loadSettings({ silent: Boolean(state.workbenchRoute && (state.lanesData || state.lanesUnavailable)) });
   }
@@ -6490,6 +7474,7 @@ function openPairLink() {
 
 function performSignOut() {
   stopChatStream();
+  closeAllTerminalSessions();
   clearToken();
   state.runsData = null;
   state.detailRun = null;
@@ -6579,6 +7564,31 @@ function performSignOut() {
   state.pluginToolsSaving = {};
   state.pluginToolsSaved = {};
   state.pluginToolsSaveErrors = {};
+  state.pluginToolsOpenByAccount = {};
+  state.pluginFormOpenIds.clear();
+  state.pluginEditAccountId = "";
+  state.pluginFormDrafts = {};
+  state.pluginFormSavingKey = "";
+  state.pluginFormErrors = {};
+  state.pluginAccountNotice = "";
+  state.pluginTestingAccountId = "";
+  state.pluginTestResults = {};
+  state.pluginTestErrors = {};
+  state.pluginConfirmDeleteId = "";
+  state.pluginDeletingAccountId = "";
+  state.pluginTogglingHarnessId = "";
+  state.pluginAccountActionErrors = {};
+  state.chatPendingQuestions = [];
+  state.chatQuestionDrafts = {};
+  state.chatQuestionSubmittingId = "";
+  state.chatQuestionErrors = {};
+  state.harnessData = null;
+  state.harnessDraft = null;
+  state.harnessError = "";
+  state.harnessSavedMessage = "";
+  state.harnessSaveError = "";
+  state.freehandBatteriesResult = null;
+  state.freehandBatteriesError = "";
   state.workbenchRoute = null;
   state.routePickSaving = "";
   state.modelOrder = null;

@@ -9,13 +9,17 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eva_harness::{
-    ApprovalDecision, ApprovalGate, ApprovalPolicy, ApprovalRequest, HarnessConfig, HarnessEvent,
-    Message, Session, StopReason, Tool, ToolContext, ToolKind, ToolOutput, Workspace,
+    ApprovalDecision, ApprovalGate, ApprovalPolicy, ApprovalRequest, AskUserTool,
+    AutoDeclineQuestionGate, HarnessConfig, HarnessEvent, Message, QuestionBatch, Session,
+    StopReason, TodoItem, Tool, ToolContext, ToolKind, ToolOutput, UpdateTodoTool, Workspace,
 };
-use eva_mcp::{ContentBlock, McpClient, McpToolDef, PluginConfig};
+use eva_mcp::{
+    ContentBlock, CustomMcpStore, CustomMcpTransport, Limits, McpClient, McpToolDef, PluginConfig,
+    Timeouts, TransportConfig,
+};
 use eva_plugins::{
     model_catalogue_line, ErrorKind as PluginErrorKind, PathLookup, PluginStore, ProgramLookup,
-    SystemVault, Vault,
+    Vault,
 };
 use eva_turns::{
     run_turn, ContextWindowStore, LaneEvent, LaneModelOptions, SkillSource, ToolRole, TurnError,
@@ -300,6 +304,8 @@ pub fn kit_skills_for_agent(
 enum UiMsg {
     Progress(String, String, Option<String>),
     Delta(String),
+    QuestionsPending(QuestionBatch),
+    TodoUpdated(Vec<TodoItem>),
 }
 
 struct ApprovalPrompt {
@@ -959,17 +965,163 @@ impl<V: Vault + Send + Sync> PluginLoader for StorePluginLoader<V> {
     }
 }
 
+/// Optional per-turn settings passed into harness chat (mode + interactive questions broker).
+#[derive(Clone, Default)]
+pub struct HarnessTurnExtras {
+    pub chat_mode: Option<String>,
+    pub questions: Option<Arc<crate::questions_api::QuestionBroker>>,
+}
+
+/// Loader combining `eva-plugins` accounts with enabled custom MCP servers (`custom-mcp-servers.json`).
+struct CompositePluginLoader<V: Vault + Send + Sync> {
+    store_loader: StorePluginLoader<V>,
+    data_dir: PathBuf,
+}
+
+impl<V: Vault + Send + Sync> CompositePluginLoader<V> {
+    fn custom_servers(&self) -> Vec<eva_mcp::CustomMcpServer> {
+        CustomMcpStore::new(&self.data_dir)
+            .list()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| s.enabled)
+            .collect()
+    }
+}
+
+impl<V: Vault + Send + Sync> PluginLoader for CompositePluginLoader<V> {
+    fn list_candidates(&self, selection: &PluginSelection) -> Vec<PluginCandidate> {
+        let mut out = self.store_loader.list_candidates(selection);
+        if matches!(selection, PluginSelection::None) {
+            return out;
+        }
+        let mut used_keys: BTreeSet<String> = out.iter().map(|c| c.key.clone()).collect();
+        for srv in self.custom_servers() {
+            let allowed = match selection {
+                PluginSelection::All => true,
+                PluginSelection::Accounts(ids) => {
+                    ids.iter().any(|id| id == &srv.id || id == &format!("custom:{}", srv.id))
+                }
+                PluginSelection::None => false,
+            };
+            if !allowed {
+                continue;
+            }
+            let base_key = if used_keys.contains(&srv.id) {
+                format!("custom-{}", srv.id)
+            } else {
+                srv.id.clone()
+            };
+            used_keys.insert(base_key.clone());
+            let summary = if srv.notes.trim().is_empty() {
+                format!("Custom MCP server ({})", srv.name)
+            } else {
+                srv.notes.trim().to_string()
+            };
+            out.push(PluginCandidate {
+                key: base_key.clone(),
+                account_id: format!("custom:{}", srv.id),
+                plugin_name: srv.name.clone(),
+                catalogue_line: format!("{base_key}: {summary}"),
+            });
+        }
+        out
+    }
+
+    fn build_mcp_config(&self, account_id: &str) -> Result<PluginConfig, eva_plugins::Error> {
+        if let Some(custom_id) = account_id.strip_prefix("custom:") {
+            let server = CustomMcpStore::new(&self.data_dir)
+                .get(custom_id)
+                .ok()
+                .flatten()
+                .filter(|s| s.enabled)
+                .ok_or_else(|| {
+                    eva_plugins::PluginStore::open_default(&self.data_dir)
+                        .and_then(|s| s.account("__missing__"))
+                        .unwrap_err()
+                })?;
+            return custom_server_to_plugin_config(&server);
+        }
+        self.store_loader.build_mcp_config(account_id)
+    }
+
+    fn account_exists(&self, account_id: &str) -> bool {
+        if let Some(custom_id) = account_id.strip_prefix("custom:") {
+            return CustomMcpStore::new(&self.data_dir)
+                .get(custom_id)
+                .ok()
+                .flatten()
+                .is_some_and(|s| s.enabled);
+        }
+        self.store_loader.account_exists(account_id)
+    }
+}
+
+pub(crate) fn custom_server_to_plugin_config(
+    server: &eva_mcp::CustomMcpServer,
+) -> Result<PluginConfig, eva_plugins::Error> {
+    let transport = match &server.transport {
+        CustomMcpTransport::Stdio {
+            command,
+            args,
+            env_keys,
+        } => {
+            let mut env = BTreeMap::new();
+            let mut secret_env = BTreeMap::new();
+            for key in env_keys {
+                let k = key.trim();
+                if k.is_empty() {
+                    continue;
+                }
+                if let Some(val) = crate::config::load_secret(k) {
+                    secret_env.insert(k.to_string(), eva_mcp::SecretValue::new(val));
+                } else if let Ok(val) = std::env::var(k) {
+                    if !val.is_empty() {
+                        env.insert(k.to_string(), val);
+                    }
+                }
+            }
+            TransportConfig::Stdio {
+                command: command.clone(),
+                args: args.clone(),
+                env,
+                secret_env,
+            }
+        }
+        CustomMcpTransport::Http { url } => TransportConfig::Http {
+            url: url.clone(),
+            headers: BTreeMap::new(),
+            secret_headers: BTreeMap::new(),
+        },
+    };
+    let summary = if server.notes.trim().is_empty() {
+        server.name.clone()
+    } else {
+        server.notes.clone()
+    };
+    Ok(PluginConfig {
+        id: server.id.clone(),
+        summary,
+        known_tool_count: None,
+        transport,
+        allowed_without_asking: Vec::new(),
+        timeouts: Timeouts::default(),
+        limits: Limits::default(),
+    })
+}
+
 pub(crate) fn default_plugin_loader(data_dir: &Path) -> Option<Arc<dyn PluginLoader>> {
     let plugin_dir = if data_dir.join(eva_plugins::STORE_FILE).is_file() {
         data_dir.to_path_buf()
     } else {
-        eva_local::default_data_dir()
+        data_dir.to_path_buf()
     };
-    let store = PluginStore::with_default_catalog(plugin_dir, SystemVault::new()).ok()?;
-    Some(Arc::new(StorePluginLoader::new(
-        store,
-        Box::new(PathLookup),
-    )))
+    let store = PluginStore::open_default(&plugin_dir).ok()?;
+    let store_loader = StorePluginLoader::new(store, Box::new(PathLookup));
+    Some(Arc::new(CompositePluginLoader {
+        store_loader,
+        data_dir: data_dir.to_path_buf(),
+    }))
 }
 
 struct LoadedAccount {
@@ -2734,7 +2886,7 @@ fn open_or_replay_session(
 
 /// Run one chat turn through `eva_turns::run_turn` with session persistence, DB history replay,
 /// SSE/activity event forwarding, interactive approvals, on-demand plugins, and cancellation.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn run_harness_turn(
     cfg: &EvaConfig,
     db: &EvaDb,
@@ -2748,9 +2900,41 @@ pub fn run_harness_turn(
     on_delta: DeltaSink<'_>,
     cancel: &AtomicBool,
 ) -> Result<(ChatMessage, bool), String> {
+    run_harness_turn_with_extras(
+        cfg,
+        db,
+        dot,
+        dot_id,
+        thread_id,
+        turn_id,
+        actor,
+        user_text,
+        progress,
+        on_delta,
+        cancel,
+        HarnessTurnExtras::default(),
+    )
+}
+
+/// [`run_harness_turn`] with optional `chat_mode` (`chat`|`plan`|`build`) and `QuestionBroker`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_harness_turn_with_extras(
+    cfg: &EvaConfig,
+    db: &EvaDb,
+    dot: &DotProfile,
+    dot_id: &str,
+    thread_id: &str,
+    turn_id: &str,
+    actor: &str,
+    user_text: &str,
+    progress: Progress,
+    on_delta: DeltaSink<'_>,
+    cancel: &AtomicBool,
+    extras: HarnessTurnExtras,
+) -> Result<(ChatMessage, bool), String> {
     let data_dir = db.data_dir();
     let loader = default_plugin_loader(&data_dir);
-    run_harness_turn_with_plugins(
+    run_harness_turn_with_env_and_extras(
         cfg,
         db,
         dot,
@@ -2763,11 +2947,13 @@ pub fn run_harness_turn(
         on_delta,
         cancel,
         loader,
+        &BinEnv::from_process(),
+        extras,
     )
 }
 
 /// [`run_harness_turn`] with an injectable [`PluginLoader`] (used by tests to avoid the system vault).
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn run_harness_turn_with_plugins(
     cfg: &EvaConfig,
     db: &EvaDb,
@@ -2901,7 +3087,7 @@ fn fallback_or_fail(
 }
 
 /// [`run_harness_turn_with_plugins`] with an injectable [`BinEnv`] for tests.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(crate) fn run_harness_turn_with_env(
     cfg: &EvaConfig,
     db: &EvaDb,
@@ -2916,6 +3102,41 @@ pub(crate) fn run_harness_turn_with_env(
     cancel: &AtomicBool,
     plugin_loader: Option<Arc<dyn PluginLoader>>,
     bin_env: &BinEnv,
+) -> Result<(ChatMessage, bool), String> {
+    run_harness_turn_with_env_and_extras(
+        cfg,
+        db,
+        dot,
+        dot_id,
+        thread_id,
+        turn_id,
+        actor,
+        user_text,
+        progress,
+        on_delta,
+        cancel,
+        plugin_loader,
+        bin_env,
+        HarnessTurnExtras::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_harness_turn_with_env_and_extras(
+    cfg: &EvaConfig,
+    db: &EvaDb,
+    dot: &DotProfile,
+    dot_id: &str,
+    thread_id: &str,
+    turn_id: &str,
+    actor: &str,
+    user_text: &str,
+    progress: Progress,
+    on_delta: DeltaSink<'_>,
+    cancel: &AtomicBool,
+    plugin_loader: Option<Arc<dyn PluginLoader>>,
+    bin_env: &BinEnv,
+    extras: HarnessTurnExtras,
 ) -> Result<(ChatMessage, bool), String> {
     if cancel.load(Ordering::Relaxed) {
         return Err(STOPPED_ERR.into());
@@ -2985,8 +3206,16 @@ pub(crate) fn run_harness_turn_with_env(
     );
     let cap = CapabilityLevel::from_str_lossy(&dot.capability);
     let work = eva_worklevel::current_level(&db.data_dir());
-    let (role, approval_policy) = harness_policy_at_work_level(cap, work);
+    let (mut role, approval_policy) = harness_policy_at_work_level(cap, work);
     let eva_tool_policy = eva_tool_policy_at_work_level(cap, work);
+    let active_mode = extras
+        .chat_mode
+        .as_deref()
+        .and_then(crate::config::normalize_chat_mode)
+        .unwrap_or("chat");
+    if active_mode == "plan" {
+        role = ToolRole::ReadOnly;
+    }
 
     // Load earlier messages BEFORE saving the new user message so first-time replay has prior turns only.
     let earlier_messages = db
@@ -3098,8 +3327,13 @@ pub(crate) fn run_harness_turn_with_env(
         .as_ref()
         .map(crate::projects::prompt_block)
         .unwrap_or_default();
+    let mode_block = match active_mode {
+        "plan" => "\n\n<mode name=\"plan\">\nYou are in read-only Planning mode. Inspect files and context without editing files or running mutating commands. When requirements are ambiguous or have meaningful tradeoffs, call ask_user to ask concise structured clarifying questions in one batch. Track planning steps with update_todo and conclude with a clear step-by-step plan.\n</mode>",
+        "build" => "\n\n<mode name=\"build\">\nYou are in Build mode. Prefer concrete implementation, verification checks, or handing off multi-file coding work cleanly to Workbench when appropriate. Track steps with update_todo.\n</mode>",
+        _ => "",
+    };
     let sys_prompt = format!(
-        "You are {} ({}). Capability: {}.\n{}\n{}\n{}{}\n\n{}{}{}{}{}",
+        "You are {} ({}). Capability: {}.\n{}\n{}\n{}{}\n\n{}{}{}{}{}{}",
         dot.name,
         dot.role,
         dot.capability,
@@ -3111,7 +3345,8 @@ pub(crate) fn run_harness_turn_with_env(
         recall_block,
         workbench_block,
         plugins_block,
-        project_block
+        project_block,
+        mode_block
     );
 
     let sessions_dir = data_dir.join("harness-sessions");
@@ -3170,6 +3405,22 @@ pub(crate) fn run_harness_turn_with_env(
             session: Arc::clone(ps),
         }));
     }
+    if let Some(ref broker) = extras.questions {
+        broker.set_active_thread(dot_id, thread_id);
+        broker.clear_todos(dot_id, thread_id);
+        let gate = broker.make_gate(
+            dot_id.to_string(),
+            thread_id.to_string(),
+            Arc::clone(&cancel_arc),
+            crate::questions_api::DEFAULT_QUESTION_WAIT,
+        );
+        extra_tools.push(Box::new(AskUserTool::new(gate)));
+    } else {
+        extra_tools.push(Box::new(AskUserTool::new(Arc::new(
+            AutoDeclineQuestionGate::new(),
+        ))));
+    }
+    extra_tools.push(Box::new(UpdateTodoTool::new()));
     extra_tools.extend(build_eva_tools(
         cfg,
         db,
@@ -3324,6 +3575,16 @@ pub(crate) fn run_harness_turn_with_env(
                         current_model.clone(),
                     ));
                 }
+                TurnEvent::Harness(HarnessEvent::QuestionsPending { batch }) => {
+                    in_thinking = false;
+                    let _ = ui_tx_worker.send(UiMsg::QuestionsPending(batch.clone()));
+                }
+                TurnEvent::Harness(HarnessEvent::QuestionsAnswered { .. }) => {
+                    in_thinking = false;
+                }
+                TurnEvent::Harness(HarnessEvent::TodoUpdated { items }) => {
+                    let _ = ui_tx_worker.send(UiMsg::TodoUpdated(items.clone()));
+                }
                 TurnEvent::Harness(
                     HarnessEvent::ContextCompacted { .. }
                     | HarnessEvent::ContextWindowLowered { .. }
@@ -3347,6 +3608,7 @@ pub(crate) fn run_harness_turn_with_env(
 
         // Also drop our copies of ui_tx on the calling thread so ui_rx closes when worker finishes.
         drop(approval_ctx);
+        let questions_ref = extras.questions.as_ref();
         loop {
             if cancel.load(Ordering::Relaxed) {
                 cancel_arc.store(true, Ordering::Relaxed);
@@ -3356,6 +3618,18 @@ pub(crate) fn run_harness_turn_with_env(
                     progress(&stage, &text, model.as_deref());
                 }
                 Ok(UiMsg::Delta(delta)) => on_delta(&delta),
+                Ok(UiMsg::QuestionsPending(batch)) => {
+                    let label = batch
+                        .title
+                        .as_deref()
+                        .unwrap_or("Waiting for your answers");
+                    progress("questions", label, None);
+                }
+                Ok(UiMsg::TodoUpdated(items)) => {
+                    if let Some(broker) = questions_ref {
+                        broker.set_todos(dot_id, thread_id, items);
+                    }
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if worker.is_finished() {
                         while let Ok(msg) = ui_rx.try_recv() {
@@ -3364,6 +3638,18 @@ pub(crate) fn run_harness_turn_with_env(
                                     progress(&stage, &text, model.as_deref());
                                 }
                                 UiMsg::Delta(delta) => on_delta(&delta),
+                                UiMsg::QuestionsPending(batch) => {
+                                    let label = batch
+                                        .title
+                                        .as_deref()
+                                        .unwrap_or("Waiting for your answers");
+                                    progress("questions", label, None);
+                                }
+                                UiMsg::TodoUpdated(items) => {
+                                    if let Some(broker) = questions_ref {
+                                        broker.set_todos(dot_id, thread_id, items);
+                                    }
+                                }
                             }
                         }
                         break;
@@ -3876,6 +4162,10 @@ pub(crate) fn run_routine_harness_turn_with_env(
             session: Arc::clone(ps),
         }));
     }
+    extra_tools.push(Box::new(AskUserTool::new(Arc::new(
+        AutoDeclineQuestionGate::new(),
+    ))));
+    extra_tools.push(Box::new(UpdateTodoTool::new()));
     extra_tools.extend(build_eva_tools(
         cfg,
         db,

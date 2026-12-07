@@ -5,9 +5,10 @@ use std::fs;
 use std::path::PathBuf;
 
 use eva_plugins::{
-    harnesses, split_chunks, AccountView, Catalog, ErrorKind, Harness, MemoryVault, PluginStore,
-    RowStatus, ServerTemplate, Transport, UnavailableVault, Vault, VaultError, DEFAULT_CATALOG_JSON,
-    VAULT_SERVICE,
+    harnesses, is_headless_vault_error, split_chunks, AccountView, Catalog, ChainedVault,
+    ErrorKind, FakeProgramLookup, FileVault, Harness, MemoryVault, PluginStore, RowStatus,
+    ServerTemplate, Transport, UnavailableVault, Vault, VaultError, DEFAULT_CATALOG_JSON,
+    FILE_VAULT_NAME, VAULT_SERVICE,
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -223,8 +224,13 @@ fn catalog_harness_list_reports_delivery_support() {
     assert!(by_id[&Harness::Codex].delivers);
     assert!(by_id[&Harness::Omp].delivers);
     assert!(by_id[&Harness::Pi].delivers);
+    assert!(by_id[&Harness::Freehand].delivers);
     assert!(!by_id[&Harness::Hermes].delivers);
     assert!(!by_id[&Harness::Opencode].delivers);
+    assert_eq!(Harness::parse("freehand").unwrap(), Harness::Freehand);
+    assert_eq!(Harness::parse("FreeHand").unwrap(), Harness::Freehand);
+    assert_eq!(Harness::Freehand.id(), "freehand");
+    assert_eq!(Harness::Freehand.label(), "FreeHand");
 }
 
 // ===========================================================================
@@ -1048,4 +1054,283 @@ fn unavailable_vault_falls_back_to_record_flags_when_listing() {
     let gh_plugin = plugins.iter().find(|p| p.id == "github").unwrap();
     assert!(gh_plugin.added);
     assert!(!gh_plugin.needs_key);
+}
+
+// ===========================================================================
+// Headless FileVault, ChainedVault, Lookup, and CRUD helpers
+// ===========================================================================
+
+#[test]
+fn file_vault_stores_secrets_separately_and_never_in_integrations_json() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+
+    let tok = test_token();
+    let long = long_secret();
+    let vault = FileVault::in_dir(&data);
+    assert_eq!(vault.path(), data.join(FILE_VAULT_NAME));
+
+    let store = PluginStore::with_default_catalog(&data, vault.clone()).unwrap();
+    let gh = store
+        .save_account("github", "work", &map(&[]), &map(&[("token", &tok)]), None, &[])
+        .unwrap();
+    let pg = store
+        .save_account(
+            "postgres",
+            "db",
+            &map(&[]),
+            &map(&[("database_uri", &long)]),
+            None,
+            &[],
+        )
+        .unwrap();
+
+    assert!(gh.ready);
+    assert!(!gh.needs_key);
+    assert!(pg.ready);
+    assert_eq!(store.secret(&gh.id, "token").unwrap().expose(), tok);
+    assert_eq!(store.secret(&pg.id, "database_uri").unwrap().expose(), long);
+    assert!(store.has_secret(&gh.id, "token").unwrap());
+    assert!(data.join(FILE_VAULT_NAME).is_file());
+
+    // Secrets must NEVER appear in integrations.json.
+    let integrations_raw = fs::read_to_string(data.join("integrations.json")).unwrap();
+    assert!(!integrations_raw.contains(&tok));
+    assert!(!integrations_raw.contains(&long));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(data.join(FILE_VAULT_NAME))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "plugin-secrets.json must be owner-only 0600");
+    }
+
+    // Deleting removes all chunks from plugin-secrets.json.
+    let del = store.delete_account(&pg.id).unwrap();
+    assert!(del.removed && del.secrets_removed);
+    assert!(!store.has_secret(&pg.id, "database_uri").unwrap());
+    assert_eq!(store.secret(&gh.id, "token").unwrap().expose(), tok);
+}
+
+#[test]
+fn chained_vault_falls_back_on_headless_errors_and_reads_both_backends() {
+    struct HeadlessDbusVault;
+    impl Vault for HeadlessDbusVault {
+        fn put(&self, _s: &str, _a: &str, _v: &str) -> Result<(), VaultError> {
+            Err(VaultError::Backend(
+                "Platform secure storage failure: D-Bus session bus unavailable".to_string(),
+            ))
+        }
+        fn get(&self, _s: &str, _a: &str) -> Result<Option<String>, VaultError> {
+            Err(VaultError::Backend(
+                "org.freedesktop.secrets: cannot autolaunch D-Bus".to_string(),
+            ))
+        }
+        fn delete(&self, _s: &str, _a: &str) -> Result<(), VaultError> {
+            Err(VaultError::Backend(
+                "Secret Service collection is locked".to_string(),
+            ))
+        }
+        fn has(&self, _s: &str, _a: &str) -> Result<bool, VaultError> {
+            Err(VaultError::Backend(
+                "zbus I/O error: No such file or directory".to_string(),
+            ))
+        }
+    }
+
+    assert!(is_headless_vault_error(&VaultError::Unavailable));
+    assert!(is_headless_vault_error(&VaultError::Backend(
+        "Platform secure storage failure: dbus".to_string()
+    )));
+    assert!(!is_headless_vault_error(&VaultError::NotFound));
+    assert!(!is_headless_vault_error(&VaultError::Backend(
+        "quota exceeded".to_string()
+    )));
+
+    // 1. Unavailable primary falls back seamlessly to FileVault.
+    let dir1 = TempDir::new().unwrap();
+    let chained_unavail = ChainedVault::new(UnavailableVault, FileVault::in_dir(dir1.path()));
+    let store1 = PluginStore::with_default_catalog(dir1.path(), chained_unavail).unwrap();
+    let tok = test_token();
+    let gh1 = store1
+        .save_account("github", "headless", &map(&[]), &map(&[("token", &tok)]), None, &[])
+        .unwrap();
+    assert!(gh1.ready && !gh1.needs_key);
+    assert_eq!(store1.secret(&gh1.id, "token").unwrap().expose(), tok);
+    assert!(dir1.path().join(FILE_VAULT_NAME).is_file());
+    assert!(!fs::read_to_string(dir1.path().join("integrations.json"))
+        .unwrap()
+        .contains(&tok));
+
+    // 2. Headless D-Bus Backend error also falls back seamlessly to FileVault.
+    let dir2 = TempDir::new().unwrap();
+    let chained_dbus = ChainedVault::new(HeadlessDbusVault, FileVault::in_dir(dir2.path()));
+    let store2 = PluginStore::with_default_catalog(dir2.path(), chained_dbus).unwrap();
+    let gh2 = store2
+        .save_account("github", "ssh", &map(&[]), &map(&[("token", &tok)]), None, &[])
+        .unwrap();
+    assert!(gh2.ready && !gh2.needs_key);
+    assert_eq!(store2.secret(&gh2.id, "token").unwrap().expose(), tok);
+    let del2 = store2.delete_account(&gh2.id).unwrap();
+    assert!(del2.removed && del2.secrets_removed);
+
+    // 3. Lookups check BOTH primary and fallback (e.g. saved headless, later read from desktop).
+    let dir3 = TempDir::new().unwrap();
+    let file_vault = FileVault::in_dir(dir3.path());
+    file_vault
+        .put(VAULT_SERVICE, "integration:aaaaaaaaaaaaaaaa:token", "from-file-secret")
+        .unwrap();
+    let mem_primary = MemoryVault::new();
+    let chained_both = ChainedVault::new(mem_primary, file_vault.clone());
+    assert!(chained_both
+        .has(VAULT_SERVICE, "integration:aaaaaaaaaaaaaaaa:token")
+        .unwrap());
+    assert_eq!(
+        chained_both
+            .get(VAULT_SERVICE, "integration:aaaaaaaaaaaaaaaa:token")
+            .unwrap()
+            .as_deref(),
+        Some("from-file-secret")
+    );
+
+    // Writing when primary is healthy stores in primary and clears stale fallback copy.
+    chained_both
+        .put(VAULT_SERVICE, "integration:aaaaaaaaaaaaaaaa:token", "updated-primary")
+        .unwrap();
+    assert_eq!(
+        chained_both
+            .get(VAULT_SERVICE, "integration:aaaaaaaaaaaaaaaa:token")
+            .unwrap()
+            .as_deref(),
+        Some("updated-primary")
+    );
+    assert!(!file_vault
+        .has(VAULT_SERVICE, "integration:aaaaaaaaaaaaaaaa:token")
+        .unwrap());
+
+    // Delete clears entry across both backends.
+    chained_both
+        .delete(VAULT_SERVICE, "integration:aaaaaaaaaaaaaaaa:token")
+        .unwrap();
+    assert!(!chained_both
+        .has(VAULT_SERVICE, "integration:aaaaaaaaaaaaaaaa:token")
+        .unwrap());
+
+    // PluginStore::open_default opens cleanly against a temp dir.
+    let dir4 = TempDir::new().unwrap();
+    let default_store = PluginStore::open_default(dir4.path()).unwrap();
+    assert!(default_store.list_accounts(None).unwrap().is_empty());
+}
+
+#[test]
+fn find_account_any_resolves_id_name_and_unique_service() {
+    let (_dir, _data, store) = make_store();
+    let tok = test_token();
+    let gh1 = save_github(&store, "work", &tok);
+    let gl = save_gitlab(&store, "team", &format!("{tok}2"));
+
+    // Exact 16-hex ID
+    assert_eq!(store.find_account_any(&gh1.id).unwrap().id, gh1.id);
+    // Exact account name
+    assert_eq!(store.find_account_any("github-work").unwrap().id, gh1.id);
+    // Unique service slug
+    assert_eq!(store.find_account_any("github").unwrap().id, gh1.id);
+    assert_eq!(store.find_account_any("gitlab").unwrap().id, gl.id);
+
+    // Adding a second GitHub account makes service slug "github" ambiguous.
+    let gh2 = save_github(&store, "personal", &format!("{tok}3"));
+    let err = store.find_account_any("github").unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Validation);
+    assert!(err.message().contains("github-personal"));
+    assert!(err.message().contains("github-work"));
+    // ID and account name still resolve unambiguously.
+    assert_eq!(store.find_account_any(&gh2.id).unwrap().id, gh2.id);
+    assert_eq!(store.find_account_any("github-personal").unwrap().id, gh2.id);
+
+    // Unknown or empty query returns NoAccount.
+    assert_eq!(
+        store.find_account_any("nonexistent").unwrap_err().kind(),
+        ErrorKind::NoAccount
+    );
+    assert_eq!(
+        store.find_account_any("   ").unwrap_err().kind(),
+        ErrorKind::NoAccount
+    );
+}
+
+#[test]
+fn set_harness_enabled_and_test_account_ready_helpers() {
+    let (_dir, _data, store) = make_store();
+    let tok = test_token();
+    let gh = save_github(&store, "work", &tok);
+    let gl = save_gitlab(&store, "team", &format!("{tok}2"));
+    let gh_empty = store
+        .save_account("github", "empty", &map(&[]), &map(&[]), None, &[])
+        .unwrap();
+    let mail = store
+        .save_account(
+            "imap",
+            "inbox",
+            &map(&[("host", "imap.example.com"), ("username", "demo")]),
+            &map(&[("password", "app-pass-1234")]),
+            None,
+            &[],
+        )
+        .unwrap();
+
+    // Toggle FreeHand on/off using ID and unique service slug.
+    let enabled = store
+        .set_harness_enabled(&gh.id, Harness::Freehand, true)
+        .unwrap();
+    assert_eq!(enabled.enabled.harnesses.get("freehand"), Some(&true));
+    assert_eq!(enabled.harnesses.get("freehand"), Some(&true));
+
+    let enabled_gl = store
+        .set_harness_enabled("gitlab", Harness::Freehand, true)
+        .unwrap();
+    assert_eq!(enabled_gl.enabled.harnesses.get("freehand"), Some(&true));
+
+    let disabled = store
+        .set_harness_enabled(&gh.id, Harness::Freehand, false)
+        .unwrap();
+    assert!(disabled.enabled.harnesses.get("freehand").is_none());
+
+    // Readiness checks:
+    let no_progs = FakeProgramLookup::empty();
+    let with_node = FakeProgramLookup::new(&["node"]);
+
+    let gh_ready = store.test_account_ready(&gh.id, &no_progs).unwrap();
+    assert!(gh_ready.ready);
+    assert!(gh_ready.issues.is_empty());
+    assert_eq!(gh_ready.transport, Transport::Http);
+
+    let gh_missing = store.test_account_ready(&gh_empty.id, &no_progs).unwrap();
+    assert!(!gh_missing.ready);
+    assert_eq!(gh_missing.missing_secrets, vec!["token"]);
+    assert!(!gh_missing.issues.is_empty());
+
+    let gl_no_node = store.test_account_ready("gitlab", &no_progs).unwrap();
+    assert!(!gl_no_node.ready);
+    assert_eq!(gl_no_node.missing_programs, vec!["node"]);
+
+    let gl_ok = store.test_account_ready("gitlab", &with_node).unwrap();
+    assert!(gl_ok.ready);
+    assert_eq!(gl_ok.account_id, gl.id);
+    assert!(gl_ok.missing_programs.is_empty());
+
+    let mail_ok = store.test_account_ready(&mail.id, &no_progs).unwrap();
+    assert!(mail_ok.ready);
+    assert_eq!(mail_ok.transport, Transport::None);
+
+    // Record live test timestamp & tool count.
+    let tested = store.record_tested(&gh.id, true, 12).unwrap();
+    let info = tested.tested.expect("tested metadata stored");
+    assert!(info.ok);
+    assert_eq!(info.count, 12);
+    assert!(!info.at.is_empty());
 }

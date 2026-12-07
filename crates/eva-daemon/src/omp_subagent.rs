@@ -43,11 +43,149 @@ fn readonly_guard(owner_name: &str) -> String {
     )
 }
 
+/// Tool names used by OMP, Eva, and Claude Code for interactive multi-question prompts.
+fn is_question_tool_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "ask" | "ask_user" | "askuserquestion" | "ask_user_question" | "eva_ask_user"
+    )
+}
+
+/// Extract structured [`eva_harness::QuestionBatch`] items from an OMP NDJSON output stream.
+///
+/// Detects classic structured `ask` tool calls, OMP 19.x HTML-form `<form>/<fieldset>` `ask`
+/// calls, and Claude `AskUserQuestion` payloads in `tool_execution_start`, `message_end`, or
+/// `agent_end` records.
+pub fn extract_omp_question_batches(raw: &str) -> Vec<eva_harness::QuestionBatch> {
+    let mut batches = Vec::new();
+    let mut seen_ids = std::collections::BTreeSet::new();
+
+    let mut push_from_args = |args: &Value| {
+        if let Some(batch) = eva_harness::questions::normalize_question_tool_args(args) {
+            let dedupe_key = format!(
+                "{}:{}",
+                batch.id,
+                batch
+                    .questions
+                    .iter()
+                    .map(|q| q.prompt.as_str())
+                    .collect::<Vec<_>>()
+                    .join("|")
+            );
+            if seen_ids.insert(dedupe_key) {
+                batches.push(batch);
+            }
+        }
+    };
+
+    for line in raw.lines() {
+        let l = line.trim();
+        if !l.starts_with('{') {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(l) else {
+            continue;
+        };
+        let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
+        if matches!(
+            kind,
+            "tool_execution_start" | "tool_start" | "tool_use" | "tool_call" | "toolCall"
+        ) {
+            let name = v
+                .get("toolName")
+                .or_else(|| v.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if is_question_tool_name(name) {
+                if let Some(args) = v
+                    .get("args")
+                    .or_else(|| v.get("arguments"))
+                    .or_else(|| v.get("input"))
+                {
+                    if let Some(s) = args.as_str() {
+                        if let Ok(parsed) = serde_json::from_str::<Value>(s) {
+                            push_from_args(&parsed);
+                        }
+                    } else {
+                        push_from_args(args);
+                    }
+                }
+            }
+        }
+        let inspect_message = |msg: &Value, push: &mut dyn FnMut(&Value)| {
+            if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+                for b in blocks {
+                    let btype = b.get("type").and_then(Value::as_str).unwrap_or("");
+                    if matches!(btype, "toolCall" | "tool_use" | "tool_call") {
+                        let name = b.get("name").and_then(Value::as_str).unwrap_or("");
+                        if is_question_tool_name(name) {
+                            if let Some(args) = b
+                                .get("arguments")
+                                .or_else(|| b.get("input"))
+                                .or_else(|| b.get("args"))
+                            {
+                                if let Some(s) = args.as_str() {
+                                    if let Ok(parsed) = serde_json::from_str::<Value>(s) {
+                                        push(&parsed);
+                                    }
+                                } else {
+                                    push(args);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        if kind == "message_end" {
+            if let Some(msg) = v.get("message") {
+                inspect_message(msg, &mut push_from_args);
+            }
+        } else if kind == "agent_end" {
+            if let Some(arr) = v.get("messages").and_then(Value::as_array) {
+                for msg in arr {
+                    inspect_message(msg, &mut push_from_args);
+                }
+            }
+        }
+    }
+    batches
+}
+
+fn format_question_batches_markdown(batches: &[eva_harness::QuestionBatch]) -> String {
+    let mut lines = Vec::new();
+    for batch in batches {
+        if let Some(title) = batch.title.as_deref().filter(|s| !s.trim().is_empty()) {
+            lines.push(format!("### {title}"));
+        }
+        if let Some(intro) = batch.intro.as_deref().filter(|s| !s.trim().is_empty()) {
+            lines.push(intro.to_string());
+        }
+        for (idx, q) in batch.questions.iter().enumerate() {
+            let prefix = q
+                .header
+                .as_deref()
+                .map(|h| format!("**{h}** — "))
+                .unwrap_or_default();
+            lines.push(format!("{}. {prefix}{}", idx + 1, q.prompt));
+            for opt in &q.options {
+                let rec = if opt.recommended { " (Recommended)" } else { "" };
+                match opt.description.as_deref().filter(|d| !d.trim().is_empty()) {
+                    Some(desc) => lines.push(format!("   - {}{rec}: {desc}", opt.label)),
+                    None => lines.push(format!("   - {}{rec}", opt.label)),
+                }
+            }
+        }
+    }
+    lines.join("\n")
+}
+
 fn extract_omp_ndjson_text(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("omp returned empty output".into());
     }
+    let question_batches = extract_omp_question_batches(trimmed);
     let mut last_assistant: Option<Value> = None;
     for line in trimmed.lines() {
         let l = line.trim();
@@ -95,6 +233,12 @@ fn extract_omp_ndjson_text(raw: &str) -> Result<String, String> {
         if !clean.is_empty() {
             return Ok(clean);
         }
+        if !question_batches.is_empty() {
+            return Ok(format_question_batches_markdown(&question_batches));
+        }
+    }
+    if !question_batches.is_empty() {
+        return Ok(format_question_batches_markdown(&question_batches));
     }
     // Fallback if omp returned plain text
     Ok(trimmed.chars().take(2400).collect())
@@ -2306,5 +2450,21 @@ Send a message",
         assert!(needs_live_omp_tools_with_extra("Did Zara reply?", &new_cfg.live_lookup_words));
         assert!(needs_live_omp_tools_with_extra("Any Northstar updates?", &new_cfg.live_lookup_words));
         assert!(!needs_live_omp_tools_with_extra("Explain Rust borrowing", &new_cfg.live_lookup_words));
+    }
+
+    #[test]
+    fn extract_omp_question_batches_handles_classic_ask_html_form_and_ask_user_question() {
+        let classic = r#"{"type":"tool_execution_start","toolName":"ask","args":{"questions":[{"id":"target","question":"Which environment?","options":[{"label":"Staging","recommended":true},{"label":"Production"}]}]}}"#;
+        let html_form = r#"{"type":"tool_execution_start","toolName":"ask","args":{"title":"Checks","html":"<form><fieldset><legend>Pick checks to run</legend><label><input type=\"checkbox\" name=\"checks\" value=\"unit\" checked>Unit tests</label><label><input type=\"checkbox\" name=\"checks\" value=\"lint\">Lint</label></fieldset></form>"}}"#;
+        let claude_ask = r#"{"type":"tool_use","name":"AskUserQuestion","input":{"questions":[{"question":"Preferred branch?","header":"Git","options":[{"label":"main","description":"Default"},{"label":"develop"}]}]}}"#;
+
+        let combined = format!("{classic}\n{html_form}\n{claude_ask}\n");
+        let batches = extract_omp_question_batches(&combined);
+        assert_eq!(batches.len(), 3, "expected 3 parsed batches: {batches:?}");
+        assert_eq!(batches[0].questions[0].prompt, "Which environment?");
+        assert!(batches[0].questions[0].options[0].recommended);
+        assert!(batches[1].questions[0].multi_select);
+        assert_eq!(batches[2].questions[0].header.as_deref(), Some("Git"));
+        assert_eq!(batches[2].questions[0].options.len(), 2);
     }
 }

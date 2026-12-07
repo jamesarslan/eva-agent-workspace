@@ -21,7 +21,8 @@ impl SecretValue {
         Self(value.into())
     }
 
-    pub(crate) fn expose(&self) -> &str {
+    /// Explicitly access the secret value (e.g. when populating a private subprocess pipe or header).
+    pub fn expose(&self) -> &str {
         &self.0
     }
 }
