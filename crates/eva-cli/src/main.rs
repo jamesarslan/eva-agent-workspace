@@ -855,7 +855,7 @@ fn run_main() -> io::Result<ExitCode> {
     // it starts (chat commands, workers, checks) cannot raise the level through `eva level`.
     // `eva phone` and `eva connect` do not mark themselves either: they check the mark, because
     // handing a phone or a browser the sign-in token needs a person at the computer. They start
-    // nothing.
+    // nothing. `eva setup --server` checks the mark for the same reason.
     // `eva route` does not mark itself either: it checks the mark, because changing who does the
     // work (for instance away from Antigravity only) needs a person at the computer.
     if !matches!(

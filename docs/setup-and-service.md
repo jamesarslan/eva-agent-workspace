@@ -44,6 +44,24 @@ Choose 1, 2 or 3 [1]:
 
 The plan then shows the chosen level (`Safety level: Safe — Eva asks first.`). For scripts, pass `--level safe|balanced|turbo`. With `--yes` and no `--level`, setup keeps the level already chosen on this computer, or Safe when none was ever chosen. Choosing Turbo asks you to type `turbo`; `eva setup --yes --level turbo` is refused: finish setup at a lower level, then run `eva level turbo` at the computer. The level is saved in `<EVA_HOME>/work-level.json` and every change is recorded in `<EVA_HOME>/work-level-history.jsonl`.
 
+## Setting up a server (`eva setup --server`)
+
+When Eva runs on a computer you use from the browser on another computer, add `--server`:
+
+```sh
+eva setup --server
+```
+
+After the six steps and the safety level, setup then:
+
+1. writes `[server].bind = "0.0.0.0:<port>"` to `<EVA_HOME>/eva.toml`, so Eva listens on every network address of this computer (the port already in `eva.toml`, or `--port <PORT>`); the other lines of the file, and on Unix its permissions, stay as they are;
+2. restarts Eva through its start-up unit and waits until it answers, for about 30 seconds at most;
+3. prints a one-time link for the browser on the other computer and waits for it, as `eva connect` does.
+
+The plan shows this in a `Server:` line under the safety level before anything changes, together with what it means: anyone who can reach that port still needs the sign-in token or a one-time link, and plain `http://` on a home network is not encrypted. `eva setup --server --dry-run` changes nothing.
+
+If another program or another copy of Eva already listens on the port, setup says so and changes nothing. When this install has no start-up unit (for example a new install with `--no-autostart`) setup writes the address, restarts nothing, and prints the command that starts Eva followed by `eva connect`. With `--json` no link is made; the document gets a `server` part instead. Running the command again on an install that exists keeps its `eva.toml`, token and start-up unit, and only changes the listening address, restarts Eva and prints a new link. [Run Eva on a server](server.md) has the walk-through.
+
 ## Where the sign-in token lives and how to copy it safely
 
 The sign-in token is stored in `<EVA_HOME>/secrets.env` under the key `EVA_API_BEARER_TOKEN`, readable only by your user account (`mode 600` on Unix). `eva-d` reads this file at startup if `EVA_API_BEARER_TOKEN` is not already set in the environment.

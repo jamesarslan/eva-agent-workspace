@@ -667,38 +667,46 @@ fn run_key(
     Ok(ExitCode::SUCCESS)
 }
 
-fn run_lan(
+/// What changing Eva's own listening address to the network would do, worked out without changing
+/// anything. `eva serve lan` and `eva setup --server` share it, and share the one writer below.
+pub(crate) struct LanBindPlan {
+    pub(crate) config_path: PathBuf,
+    /// What eva.toml says now (`127.0.0.1:<default port>` when it says nothing).
+    pub(crate) current_bind: String,
+    /// `0.0.0.0:<port>`.
+    pub(crate) proposed_bind: String,
+    pub(crate) port: u16,
+    doc: toml_edit::DocumentMut,
+}
+
+/// What [`write_lan_bind`] did.
+pub(crate) struct LanBindApplied {
+    pub(crate) config_path: PathBuf,
+    pub(crate) current_bind: String,
+    pub(crate) proposed_bind: String,
+    /// Where the sign-in token comes from: the environment, `secrets.env` or the vault.
+    pub(crate) token_source: String,
+    pub(crate) token_generated: bool,
+    token: String,
+}
+
+/// Read `eva.toml` and work out the network bind: the port asked for, else the port already
+/// there, else the default one. Changes nothing.
+pub(crate) fn plan_lan_bind(
     data_dir: &Path,
     port_override: Option<u16>,
-    apply: bool,
-    generate_token: bool,
-    show_token: bool,
-    json: bool,
-    style: &Style,
-) -> io::Result<ExitCode> {
+) -> Result<LanBindPlan, String> {
     let config_path = data_dir.join(CONFIG_FILE_NAME);
-    let mut doc = if config_path.exists() {
-        let raw = match fs::read_to_string(&config_path) {
-            Ok(text) => text,
-            Err(err) => {
-                return emit_error(
-                    &format!(
-                        "Could not read settings file '{}': {err}",
-                        config_path.display()
-                    ),
-                    json,
-                    1,
-                );
-            }
-        };
-        match raw.parse::<toml_edit::DocumentMut>() {
-            Ok(parsed) => parsed,
-            Err(err) => {
-                let msg =
-                    crate::settings_cmd::format_toml_edit_parse_error(&config_path, &raw, &err);
-                return emit_error(&msg, json, 1);
-            }
-        }
+    let doc = if config_path.exists() {
+        let raw = fs::read_to_string(&config_path).map_err(|err| {
+            format!(
+                "Could not read settings file '{}': {err}",
+                config_path.display()
+            )
+        })?;
+        raw.parse::<toml_edit::DocumentMut>().map_err(|err| {
+            crate::settings_cmd::format_toml_edit_parse_error(&config_path, &raw, &err)
+        })?
     } else {
         toml_edit::DocumentMut::new()
     };
@@ -715,7 +723,105 @@ fn run_lan(
     let port = port_override
         .or_else(|| parse_bind_port(&current_bind))
         .unwrap_or(DEFAULT_BIND_PORT);
-    let proposed_bind = format!("0.0.0.0:{port}");
+    Ok(LanBindPlan {
+        config_path,
+        current_bind,
+        proposed_bind: format!("0.0.0.0:{port}"),
+        port,
+        doc,
+    })
+}
+
+/// The one place that makes Eva listen on the network: write `[server].bind = "0.0.0.0:<port>"`
+/// to `eva.toml`, keeping everything else in the file and, on Unix, the file's permissions (a
+/// file that was private to its owner stays private). Refuses without a sign-in token unless
+/// `generate_token` is set, and changes nothing then.
+pub(crate) fn write_lan_bind(
+    data_dir: &Path,
+    plan: LanBindPlan,
+    generate_token: bool,
+) -> Result<LanBindApplied, String> {
+    let LanBindPlan {
+        config_path,
+        current_bind,
+        proposed_bind,
+        port: _,
+        mut doc,
+    } = plan;
+
+    let (token, token_source, token_generated) = match find_bearer_token(data_dir) {
+        Some((value, source)) => (value, source.to_string(), false),
+        None if generate_token => (
+            generate_bearer_token_in_secrets_env(data_dir)?,
+            TOKEN_FILE_NAME.to_string(),
+            true,
+        ),
+        None => {
+            return Err(
+                "Refusing to bind to the home network without a bearer sign-in token. Re-run with `--apply --generate-token` or set EVA_API_BEARER_TOKEN first."
+                    .to_string(),
+            );
+        }
+    };
+
+    if !doc.get("server").map(|i| i.is_table()).unwrap_or(false) {
+        doc["server"] = toml_edit::Item::Table(toml_edit::Table::new());
+    }
+    doc["server"]["bind"] = toml_edit::value(&proposed_bind);
+
+    // The new file is made beside the old one and moved over it, so it would get the default
+    // permissions. Put back the ones the file had.
+    let previous_permissions = fs::metadata(&config_path).ok().map(|m| m.permissions());
+    crate::lanes_cmd::write_file_atomic(&config_path, &doc.to_string())?;
+    #[cfg(unix)]
+    if let Some(permissions) = previous_permissions {
+        fs::set_permissions(&config_path, permissions).map_err(|err| {
+            format!(
+                "Wrote '{}' but could not put back its permissions: {err}",
+                config_path.display()
+            )
+        })?;
+    }
+    #[cfg(not(unix))]
+    let _ = previous_permissions;
+
+    Ok(LanBindApplied {
+        config_path,
+        current_bind,
+        proposed_bind,
+        token_source,
+        token_generated,
+        token,
+    })
+}
+
+/// Make Eva listen on the network: [`plan_lan_bind`], then [`write_lan_bind`].
+pub(crate) fn apply_lan_bind(
+    data_dir: &Path,
+    port_override: Option<u16>,
+    generate_token: bool,
+) -> Result<LanBindApplied, String> {
+    write_lan_bind(
+        data_dir,
+        plan_lan_bind(data_dir, port_override)?,
+        generate_token,
+    )
+}
+
+fn run_lan(
+    data_dir: &Path,
+    port_override: Option<u16>,
+    apply: bool,
+    generate_token: bool,
+    show_token: bool,
+    json: bool,
+    style: &Style,
+) -> io::Result<ExitCode> {
+    let plan = match plan_lan_bind(data_dir, port_override) {
+        Ok(plan) => plan,
+        Err(msg) => return emit_error(&msg, json, 1),
+    };
+    let port = plan.port;
 
     let lan_ip = match detect_lan_ipv4() {
         Ok(ip) => ip,
@@ -726,12 +832,16 @@ fn run_lan(
         None => format!("http://<this-computer-ip>:{port}"),
     };
 
-    let existing_token = find_bearer_token(data_dir);
-    let mut token_value = existing_token.as_ref().map(|(v, _)| v.clone());
-    let mut token_source = existing_token.as_ref().map(|(_, s)| (*s).to_string());
-    let mut token_generated = false;
-
     if !apply {
+        let existing_token = find_bearer_token(data_dir);
+        let token_value = existing_token.as_ref().map(|(v, _)| v.clone());
+        let token_source = existing_token.as_ref().map(|(_, s)| (*s).to_string());
+        let LanBindPlan {
+            config_path,
+            current_bind,
+            proposed_bind,
+            ..
+        } = plan;
         let apply_cmd = if token_value.is_some() {
             format!("eva serve lan --port {port} --apply")
         } else {
@@ -774,40 +884,22 @@ fn run_lan(
         return Ok(ExitCode::SUCCESS);
     }
 
-    if token_value.is_none() {
-        if !generate_token {
-            return emit_error(
-                "Refusing to bind to the home network without a bearer sign-in token. Re-run with `--apply --generate-token` or set EVA_API_BEARER_TOKEN first.",
-                json,
-                1,
-            );
-        }
-        let generated = match generate_bearer_token_in_secrets_env(data_dir) {
-            Ok(tok) => tok,
-            Err(msg) => return emit_error(&msg, json, 1),
-        };
-        token_value = Some(generated);
-        token_source = Some(TOKEN_FILE_NAME.to_string());
-        token_generated = true;
-    }
-
-    if !doc.get("server").map(|i| i.is_table()).unwrap_or(false) {
-        doc["server"] = toml_edit::Item::Table(toml_edit::Table::new());
-    }
-    doc["server"]["bind"] = toml_edit::value(&proposed_bind);
-
-    if let Err(err) = crate::lanes_cmd::write_file_atomic(&config_path, &doc.to_string()) {
-        return emit_error(&err, json, 1);
-    }
+    let LanBindApplied {
+        config_path,
+        current_bind,
+        proposed_bind,
+        token_source,
+        token_generated,
+        token,
+    } = match write_lan_bind(data_dir, plan, generate_token) {
+        Ok(applied) => applied,
+        Err(msg) => return emit_error(&msg, json, 1),
+    };
 
     let restart_hint =
         "Restart Eva for the new home-network bind to take effect (for example, restart `eva-d`)."
             .to_string();
-    let shown_token = if show_token {
-        token_value.clone()
-    } else {
-        None
-    };
+    let shown_token = if show_token { Some(token) } else { None };
 
     if json {
         return print_json(&ServeLanJson {
@@ -818,7 +910,7 @@ fn run_lan(
             lan_ip,
             phone_url,
             token_configured: true,
-            token_source,
+            token_source: Some(token_source),
             token_generated,
             token: shown_token,
             apply_command: None,
@@ -835,8 +927,8 @@ fn run_lan(
             "Generated a new bearer sign-in token in {} (mode 0600).",
             data_dir.join(TOKEN_FILE_NAME).display()
         ))?;
-    } else if let Some(src) = &token_source {
-        out_line(&format!("Sign-in token: configured ({src})"))?;
+    } else {
+        out_line(&format!("Sign-in token: configured ({token_source})"))?;
     }
     out_line(&format!("Phone URL:     {phone_url}"))?;
     if let Some(secret) = shown_token {
@@ -1499,5 +1591,88 @@ mod tests {
         .expect("write eva.toml");
         assert!(any_lane_points_to_port(&tmp.0, 10532).unwrap());
         assert!(!any_lane_points_to_port(&tmp.0, 19876).unwrap());
+    }
+
+    #[test]
+    fn lan_bind_writer_changes_one_line_keeps_the_file_private_and_needs_a_token() {
+        let dir = TempDir::new("lan-bind");
+        let data_dir = dir.0.clone();
+        let config_path = data_dir.join(CONFIG_FILE_NAME);
+        let before = "# my settings\n[server]\nbind = \"127.0.0.1:4310\"\n\n[notes]\n# a note of my own\nkeep_me = \"unchanged\"\n";
+        fs::write(&config_path, before).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        // Working it out changes nothing: the port already in the file, or the one asked for.
+        let plan = plan_lan_bind(&data_dir, None).unwrap();
+        assert_eq!(
+            (
+                plan.current_bind.as_str(),
+                plan.proposed_bind.as_str(),
+                plan.port
+            ),
+            ("127.0.0.1:4310", "0.0.0.0:4310", 4310)
+        );
+        assert_eq!(
+            plan_lan_bind(&data_dir, Some(4555)).unwrap().proposed_bind,
+            "0.0.0.0:4555"
+        );
+        assert_eq!(fs::read_to_string(&config_path).unwrap(), before);
+
+        // A sign-in token in the environment of the test run would stand in for the file's.
+        if env::var_os(TOKEN_ENV_KEY).is_none() {
+            // No sign-in token: refused, and the file is as it was.
+            let refused = apply_lan_bind(&data_dir, Some(4555), false).err().unwrap();
+            assert!(
+                refused.contains("without a bearer sign-in token"),
+                "{refused}"
+            );
+            assert_eq!(fs::read_to_string(&config_path).unwrap(), before);
+            assert!(!data_dir.join(TOKEN_FILE_NAME).exists());
+        }
+
+        let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        fs::write(
+            data_dir.join(TOKEN_FILE_NAME),
+            format!("{TOKEN_ENV_KEY}={token}\n"),
+        )
+        .unwrap();
+        let applied = apply_lan_bind(&data_dir, Some(4555), false).unwrap();
+        assert_eq!(applied.current_bind, "127.0.0.1:4310");
+        assert_eq!(applied.proposed_bind, "0.0.0.0:4555");
+        assert!(!applied.token_generated);
+        assert_eq!(applied.config_path, config_path);
+        // Only the address changes; the other lines, comments included, stay.
+        assert_eq!(
+            fs::read_to_string(&config_path).unwrap(),
+            before.replace("127.0.0.1:4310", "0.0.0.0:4555")
+        );
+        // The file was private to its owner and still is, though it was written anew.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&config_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "eva.toml must keep mode 600, got {mode:o}");
+        }
+
+        // Writing the same address again is harmless and says what was there.
+        let again = apply_lan_bind(&data_dir, None, false).unwrap();
+        assert_eq!(again.current_bind, "0.0.0.0:4555");
+        assert_eq!(again.proposed_bind, "0.0.0.0:4555");
+
+        // A file that cannot be read as settings is refused in one sentence and left alone.
+        fs::write(&config_path, "[server\nbind = \"127.0.0.1:4310\"\n").unwrap();
+        let broken = apply_lan_bind(&data_dir, None, false).err().unwrap();
+        assert!(
+            broken.contains("Settings file") && broken.contains("line 1"),
+            "{broken}"
+        );
+        assert_eq!(
+            fs::read_to_string(&config_path).unwrap(),
+            "[server\nbind = \"127.0.0.1:4310\"\n"
+        );
     }
 }
