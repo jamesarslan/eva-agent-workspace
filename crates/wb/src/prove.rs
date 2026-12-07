@@ -313,6 +313,7 @@ pub fn run_simultaneous_prove(
                         started_at: now_unix(),
                         updated_at: now_unix(),
                         checkpoint_json: String::new(),
+                        pid_ns: crate::system::pid_namespace_id(),
                     });
                 }
                 let cell = run_one_cell(&cfg_id, &case, py_bin, timeout_secs);
@@ -349,6 +350,7 @@ pub fn run_simultaneous_prove(
                         started_at: now_unix(),
                         updated_at: now_unix(),
                         checkpoint_json: String::new(),
+                        pid_ns: crate::system::pid_namespace_id(),
                     });
                 }
                 res_arc.lock().unwrap().push(cell);

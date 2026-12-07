@@ -960,6 +960,7 @@ pub fn run_factory(mut cfg: RunConfig) -> Result<RunSummary, String> {
         started_at: now_unix(),
         updated_at: now_unix(),
         checkpoint_json: serde_json::to_string(&init_cp).unwrap_or_default(),
+        pid_ns: crate::system::pid_namespace_id(),
     };
     let _ = db.upsert(&rec);
     let intake_msg = if requested_auto && cfg.policy != POLICY_AGY_ONLY {
@@ -1493,7 +1494,7 @@ pub fn resume_run_with_opts(
     if let Some(feedback) = reply {
         if !effective_approve {
             // Iterate another Explain-Loop pass incorporating user/Telegram/Email feedback!
-            rec.pid = std::process::id() as i64;
+            rec.claim_for_this_process();
             rec.status = "running".into();
             rec.stage_id = "spec".into();
             rec.stage_label = "EXPLAIN".into();
@@ -1600,7 +1601,7 @@ pub fn resume_run_with_opts(
         }
         cp.awaiting_guard_approval = false;
         cp.guard_approved = true;
-        rec.pid = std::process::id() as i64;
+        rec.claim_for_this_process();
         rec.status = "running".into();
         rec.stage_id = "gate".into();
         rec.stage_label = "GATE".into();
@@ -1646,7 +1647,7 @@ pub fn resume_run_with_opts(
     cp.approved_at = Some(now_unix());
 
     if recheck_finished_work {
-        rec.pid = std::process::id() as i64;
+        rec.claim_for_this_process();
         rec.status = "running".into();
         rec.stage_id = "gate".into();
         rec.stage_label = "GATE".into();
@@ -1683,7 +1684,7 @@ pub fn resume_run_with_opts(
     }
 
     // Approved! Update PID to THIS active worker process immediately before touching DB so stale-PID guard tracks it accurately!
-    rec.pid = std::process::id() as i64;
+    rec.claim_for_this_process();
     rec.status = "running".into();
     rec.stage_id = "build".into();
     rec.stage_label = "BUILD".into();

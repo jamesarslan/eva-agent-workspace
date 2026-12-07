@@ -95,6 +95,16 @@ fn run_wb(home: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
     cmd.output().expect("spawn wb")
 }
 
+/// The PID namespace of this test, which the `wb` it starts shares: the link target of
+/// `/proc/self/ns/pid` on Linux, empty elsewhere.
+fn own_pid_namespace() -> String {
+    if cfg!(target_os = "linux") {
+        fs::read_link("/proc/self/ns/pid").map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
+    } else {
+        String::new()
+    }
+}
+
 fn write_script(dir: &Path, name: &str, body: Value) -> PathBuf {
     let p = dir.join(name);
     fs::write(&p, serde_json::to_string_pretty(&body).unwrap()).unwrap();
@@ -196,6 +206,9 @@ fn protect_pauses_approves_rejects_and_blocks_in_dark_mode() {
     let sv: Value = serde_json::from_slice(&st.stdout).expect("status json");
     assert_eq!(sv["guard_findings"][0]["path"], CHECK_SCRIPT_PATH);
     assert_eq!(sv["guard_config"]["protect_patterns"][0], "gates/");
+    // The worker recorded the PID namespace its process id belongs to.
+    assert!(sv["instance"]["pid"].as_i64().unwrap_or(0) > 0);
+    assert_eq!(sv["instance"]["pid_ns"], own_pid_namespace());
 
     // Watcher notices fire once
     let w1 = run_wb(&home, &["watch-events", "--once", "--json"], &[]);
@@ -212,6 +225,9 @@ fn protect_pauses_approves_rejects_and_blocks_in_dark_mode() {
     let st_after = run_wb(&home, &["status", &run_id, "--json"], &[]);
     let sv_after: Value = serde_json::from_slice(&st_after.stdout).expect("status after");
     assert_eq!(sv_after["instance"]["status"], "completed");
+    // So did the process that carried the run on after approval.
+    assert_ne!(sv_after["instance"]["pid"], sv["instance"]["pid"]);
+    assert_eq!(sv_after["instance"]["pid_ns"], own_pid_namespace());
 
     // 2. Interactive mode + wb reject ends as rejected
     let out_rej = run_wb(

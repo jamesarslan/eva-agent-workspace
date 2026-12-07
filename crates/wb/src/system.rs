@@ -339,6 +339,25 @@ pub fn is_pid_alive(pid: u32) -> bool {
     }
 }
 
+/// Which PID namespace this process runs in, or an empty string when the system has no such
+/// thing or it cannot be read. On Linux this is the link target of `/proc/self/ns/pid`, for
+/// example `pid:[4026531836]`.
+///
+/// A process id only means something inside its own namespace: a program in a container cannot
+/// see the process ids of the computer it runs on, so to that program every such id looks dead.
+pub fn pid_namespace_id() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_link("/proc/self/ns/pid")
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        String::new()
+    }
+}
+
 fn probe_one_loopback_port(port: u16, kind: &str) -> Option<EndpointInfo> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let t0 = Instant::now();
@@ -448,6 +467,18 @@ mod tests {
     fn pid_liveness_check_works() {
         assert!(is_pid_alive(std::process::id()));
         assert!(!is_pid_alive(0));
+    }
+
+    #[test]
+    fn pid_namespace_id_is_stable_and_named_on_linux() {
+        let ns = pid_namespace_id();
+        assert_eq!(ns, pid_namespace_id());
+        #[cfg(target_os = "linux")]
+        if std::path::Path::new("/proc/self/ns/pid").exists() {
+            assert!(ns.starts_with("pid:[") && ns.ends_with(']'), "unexpected namespace name: {ns}");
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert!(ns.is_empty());
     }
 
     fn make_temp_drm_dir(label: &str) -> std::path::PathBuf {
