@@ -383,6 +383,11 @@ pub struct WorkbenchPluginConfig {
     /// folder is created when first used. Empty means the default, `~/eva-scratch`.
     #[serde(default = "default_scratch_repo")]
     pub scratch_repo: String,
+    /// More folders a run may start in, each an absolute or `~/` path. A run starts only in
+    /// `default_repo`, the scratch folder, one of these, or a folder inside one of them (see
+    /// `crate::run_folders`). Empty by default.
+    #[serde(default)]
+    pub run_folders: Vec<String>,
     /// v0.9.4 run route: `"default"` (Eva chooses the agent per task) or `"agy-only"` (every run uses
     /// `agy-cli`). The owner's runtime choice (stored in the database) wins over this value.
     #[serde(default = "default_run_policy")]
@@ -1332,6 +1337,7 @@ impl Default for WorkbenchPluginConfig {
             stall_secs: default_stall_secs(),
             default_repo: default_repo(),
             scratch_repo: default_scratch_repo(),
+            run_folders: Vec::new(),
             run_policy: default_run_policy(),
             default_profile: default_wb_profile(),
         }
@@ -1704,6 +1710,7 @@ const WORKBENCH_KEYS: &[&str] = &[
     "stall_secs",
     "default_repo",
     "scratch_repo",
+    "run_folders",
     "run_policy",
     "default_profile",
 ];
@@ -2160,6 +2167,11 @@ impl LoadedConfig {
                 "Not set: default code folder (affects which folder Workbench runs use by default)"
                     .to_string(),
             );
+        }
+        for entry in crate::run_folders::ignored_entries(&self.config.workbench) {
+            lines.push(format!(
+                "Not used: '{entry}' under [workbench] run_folders is not a full path (start it with / or ~/)."
+            ));
         }
         if !self.config.telegram.enabled {
             lines.push(
@@ -2965,6 +2977,20 @@ timeout_secs = 45
         assert_eq!(set.effective_scratch_repo(), PathBuf::from("/srv/jobs"));
         let cfg: EvaConfig = toml::from_str("[workbench]\nscratch_repo = \"~/one-off\"\n").unwrap();
         assert_eq!(cfg.workbench.effective_scratch_repo(), expand_tilde("~/one-off"));
+    }
+
+    #[test]
+    fn run_folders_is_a_known_key_empty_by_default_and_a_relative_entry_is_reported() {
+        assert!(WorkbenchPluginConfig::default().run_folders.is_empty());
+        let txt = "[workbench]\nrun_folders = [\"/home/user/work\", \"~/experiments\", \"notes\"]\nrun_folder = []\n";
+        let loaded = load_config_from_str_checked(Path::new("/home/user/.eva-runtime/eva.toml"), txt).unwrap();
+        assert_eq!(loaded.config.workbench.run_folders, ["/home/user/work", "~/experiments", "notes"]);
+        // The key is known; a misspelling of it is pointed back to it.
+        let unknown: Vec<(&str, Option<&str>)> = loaded.unknown_keys.iter().map(|k| (k.path.as_str(), k.nearest.as_deref())).collect();
+        assert_eq!(unknown, [("workbench.run_folder", Some("run_folders"))]);
+        let report = loaded.startup_report();
+        assert!(report.contains("Not used: 'notes' under [workbench] run_folders is not a full path (start it with / or ~/)."), "{report}");
+        assert!(!report.contains("'/home/user/work'") && !report.contains("'~/experiments'"), "{report}");
     }
 
     #[test]

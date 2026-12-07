@@ -802,8 +802,11 @@ pub async fn api_launch(State(ns): State<NotesState>, headers: HeaderMap, Path(r
 
 /// `wb run ... --template <id> --bg <task>`: only offered when the installed `wb` lists `--template`.
 fn launch_wb_template(cfg: &EvaConfig, repo: &str, profile: &str, template: &str, task: &str, policy: &str, work: eva_worklevel::WorkLevel) -> Result<String, String> {
+    // The same folder limit as every other launch (`crate::run_folders`).
+    let folder = crate::run_folders::check(&cfg.workbench, repo).map_err(|r| r.sentence())?;
+    let repo = folder.to_string_lossy();
     let (profile, extra) = crate::wb_plugin::policy_launch_args(&cfg.workbench, profile, policy, &crate::route::BinEnv::from_process(), work)?;
-    let mut args: Vec<String> = ["run", "--repo", repo, "--profile", &profile, "--template", template].iter().map(|s| s.to_string()).collect();
+    let mut args: Vec<String> = ["run", "--repo", &repo, "--profile", &profile, "--template", template].iter().map(|s| s.to_string()).collect();
     args.extend(extra);
     args.push("--bg".into());
     args.push(task.to_string());

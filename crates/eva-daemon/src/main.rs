@@ -39,6 +39,7 @@ mod projects_api;
 mod remote_machines;
 mod route;
 mod router;
+mod run_folders;
 mod routines;
 mod runs;
 mod sessions_api;
@@ -349,6 +350,9 @@ fn health_features(local_socket: bool, cfg: &EvaConfig) -> Vec<&'static str> {
     f.push("phone_pairing");
     f.push("model_order");
     f.push("run_route_first_pick");
+    // The web app's "New run" form (`run_folders` in the run route) and `POST /api/runs/{id}/reply`.
+    f.push("run_start");
+    f.push("run_reply");
     f
 }
 
@@ -1099,7 +1103,13 @@ async fn api_launch_wb(
     let cap = CapabilityLevel::from_str_lossy(&dot.capability);
     if let Err(e) = cap.allows(ActionKind::LaunchWorkbenchRun) {
         st.db.append_audit(&actor, "policy_denied", &format!("dot={} err={e}", dot.id));
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": e }))).into_response();
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": e, "code": "policy_denied" }))).into_response();
+    }
+    // The folder limit is enforced inside `launch_wb_task`; asking here first only gives the
+    // refusal its own status and code instead of the launch's 502.
+    if let Err(r) = run_folders::check(&st.cfg.workbench, &body.repo) {
+        st.db.append_audit(&actor, "launch_wb_refused", &format!("dot={} repo={} code={}", dot.id, body.repo, r.code()));
+        return folder_refusal(&r);
     }
     let cfg = Arc::clone(&st.cfg);
     let repo = body.repo.clone();
@@ -1124,6 +1134,17 @@ async fn api_launch_wb(
         }
         Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
     }
+}
+
+/// The answer for a folder a run may not start in (`run_folders::Refusal`): 403 for a folder
+/// outside the allowed ones, 422 for a missing folder or none named, each with its `code`.
+fn folder_refusal(r: &run_folders::Refusal) -> Response {
+    let status = match r {
+        run_folders::Refusal::Outside(_) => StatusCode::FORBIDDEN,
+        run_folders::Refusal::Scratch(..) => StatusCode::INTERNAL_SERVER_ERROR,
+        run_folders::Refusal::NoFolder | run_folders::Refusal::Missing(_) => StatusCode::UNPROCESSABLE_ENTITY,
+    };
+    (status, Json(json!({ "error": r.sentence(), "code": r.code() }))).into_response()
 }
 
 #[derive(Deserialize)]
@@ -1156,6 +1177,11 @@ async fn api_launch_swarm(
         let mut body = r.to_json();
         body["error"] = json!(wb_plugin::SAFE_REFUSES_SWARM);
         return (StatusCode::CONFLICT, Json(body)).into_response();
+    }
+    // Enforced inside `launch_wb_swarm`; asked here first for the status and code (see `api_launch_wb`).
+    if let Err(r) = run_folders::check(&st.cfg.workbench, &body.repo) {
+        st.db.append_audit(&actor, "launch_wb_refused", &format!("swarm repo={} code={}", body.repo, r.code()));
+        return folder_refusal(&r);
     }
     let cfg = Arc::clone(&st.cfg);
     let repo = body.repo.clone();
@@ -2148,6 +2174,138 @@ mod tests {
         assert_eq!(crate::runs::evidence_for_run(&db, crate::runs::tests::FACTORY_ID)[0]["title"], "Named");
         let audit = db.list_audit(10).unwrap();
         assert!(audit.iter().any(|a| a.actor == "local-socket" && a.detail.contains("via=local_socket")));
+    }
+
+    /// The web app's "New run" form and reply box, over the real router with a fake `wb`: the run
+    /// route lists the folders a run may start in, a launch is held to them and to the assistant's
+    /// capability, and a reply reaches wb as `reply <id> [-x] -- <text>` for a waiting run only.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn web_start_run_and_reply_routes_check_capability_folder_and_arguments() {
+        use crate::runs::tests::{RUNNING_ID, WAITING_ID};
+        let f = crate::runs::tests::Fixture::new();
+        let (bin, data) = crate::runs::tests::fake_wb_that_acts(&f);
+        let root = std::fs::canonicalize(&f.dir).unwrap();
+        let (repo, work, other, scratch) = (root.join("demo-repo"), root.join("work"), root.join("other"), root.join("one-off"));
+        for d in [&work.join("api"), &other] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let mut state = offline_state(&f.dir.join("home"));
+        let mut cfg = (*state.cfg).clone();
+        cfg.workbench.wb_bin = bin.display().to_string();
+        cfg.workbench.default_repo = repo.display().to_string();
+        cfg.workbench.scratch_repo = scratch.display().to_string();
+        cfg.workbench.run_folders = vec![work.display().to_string()];
+        state.cfg = Arc::new(cfg);
+        let db = state.db.clone();
+        // A swarm is refused at Safe before its folder is looked at.
+        eva_worklevel::set(&db.data_dir(), eva_worklevel::WorkLevel::Balanced, eva_worklevel::SetFrom::Computer).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+
+        let (work_api, other_s, repo_s) = (work.join("api").display().to_string(), other.display().to_string(), repo.display().to_string());
+        let d2 = data.clone();
+        tokio::task::spawn_blocking(move || {
+            let call = |method: &str, path: &str, token: bool, body: Option<Value>| -> (u16, Value) {
+                let mut req = ureq::request(method, &format!("{base}{path}"));
+                if token {
+                    req = req.set("Authorization", &format!("Bearer {TEST_BEARER}"));
+                }
+                let res = match body {
+                    Some(b) => req.send_json(b),
+                    None => req.call(),
+                };
+                match res {
+                    Ok(r) => (r.status(), r.into_json().unwrap_or(Value::Null)),
+                    Err(ureq::Error::Status(code, r)) => (code, r.into_json().unwrap_or(Value::Null)),
+                    Err(e) => panic!("{method} {path}: {e}"),
+                }
+            };
+            let args = |name: &str| std::fs::read_to_string(d2.join(format!("{name}.args"))).unwrap_or_default();
+            let launch = |dot: &str, folder: &str| {
+                call("POST", "/api/wb/launch", true, Some(json!({ "dot_id": dot, "repo": folder, "profile": "omp-gemini", "workflow": "explain-loop", "task": "Fix the login test" })))
+            };
+            const LIMIT: &str = "Eva starts runs only in her default folder, the scratch folder and the folders listed under `[workbench] run_folders` in eva.toml.";
+
+            // What the form reads: the feature flags, the folders, and the agent a run would use.
+            let (_, health) = call("GET", "/api/health", false, None);
+            let features: Vec<&str> = health["features"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+            assert!(features.contains(&"run_start") && features.contains(&"run_reply"), "{features:?}");
+            let (code, route) = call("GET", "/api/workbench/route", true, None);
+            assert_eq!(code, 200);
+            assert_eq!(route["run_profile"], route["default_profile"]);
+            assert_eq!(
+                route["run_folders"],
+                json!([
+                    { "kind": "default", "path": repo_s, "name": "demo-repo", "exists": true, "inside": true },
+                    { "kind": "scratch", "path": scratch.display().to_string(), "name": "one-off", "exists": false, "inside": true },
+                    { "kind": "listed", "path": work.display().to_string(), "name": "work", "exists": true, "inside": true },
+                ])
+            );
+
+            // The launch: bearer, the assistant's capability, then the folder limit.
+            assert_eq!(call("POST", "/api/wb/launch", false, Some(json!({}))).0, 401);
+            let (code, body) = launch("scout", &repo_s);
+            assert_eq!((code, body["code"].as_str()), (403, Some("policy_denied")), "{body}");
+            assert_eq!(body["error"], "This assistant can only look up information and cannot make changes or start tasks.");
+            assert_eq!(launch("nobody", &repo_s).0, 404);
+            let (code, body) = launch("eva", &other_s);
+            assert_eq!((code, body["code"].as_str()), (403, Some("folder_not_allowed")), "{body}");
+            assert_eq!(body["error"], format!("{LIMIT} Add {other_s} to that list and restart Eva."));
+            let (code, body) = launch("eva", &format!("{work_api}/../../other"));
+            assert_eq!((code, body["code"].as_str()), (403, Some("folder_not_allowed")), "{body}");
+            let (code, body) = launch("eva", &format!("{work_api}/missing"));
+            assert_eq!((code, body["code"].as_str()), (422, Some("folder_not_found")), "{body}");
+            assert_eq!(args("run"), "", "a refused launch must not call wb");
+            let (code, body) = launch("eva", &work_api);
+            assert_eq!((code, body["ok"].as_bool()), (200, Some(true)), "{body}");
+            assert_eq!(args("run"), format!("11\nrun\n--repo\n{work_api}\n--profile\nomp-gemini\n--workflow\nexplain-loop\n--safety\nbalanced\n--bg\nFix the login test\n"));
+            assert_eq!(launch("forge", "scratch").0, 200, "the old dashboard's assistant, and the scratch word");
+            assert!(args("run").contains(&format!("--repo\n{}\n", scratch.display())), "{}", args("run"));
+
+            // A swarm is held to the same folders.
+            let (code, body) = call("POST", "/api/wb/swarm", true, Some(json!({ "repo": other_s, "manifest_json": "{}" })));
+            assert_eq!((code, body["code"].as_str()), (403, Some("folder_not_allowed")), "{body}");
+            assert_eq!(args("swarm"), "");
+
+            // The reply: bearer, capability, a run that waits, then `reply <id> [-x] -- <text>`.
+            let reply = |id: &str, body: Value| call("POST", &format!("/api/runs/{id}/reply"), true, Some(body));
+            assert_eq!(call("POST", &format!("/api/runs/{WAITING_ID}/reply"), false, Some(json!({ "text": "hi" }))).0, 401);
+            let (code, body) = reply(WAITING_ID, json!({ "text": "go on", "execute": true, "dot_id": "scout" }));
+            assert_eq!((code, body["code"].as_str()), (403, Some("policy_denied")), "{body}");
+            assert_eq!(body["error"], "This assistant can only look up information and cannot make changes or start tasks.");
+            let (code, body) = reply(WAITING_ID, json!({ "text": "   " }));
+            assert_eq!((code, body["code"].as_str(), body["error"].as_str()), (422, Some("empty_reply"), Some("Write your reply first.")));
+            let (code, body) = reply(WAITING_ID, json!({ "text": "x".repeat(crate::runs::REPLY_MAX_CHARS + 1) }));
+            assert_eq!((code, body["code"].as_str()), (422, Some("reply_too_long")), "{body}");
+            let (code, body) = reply(RUNNING_ID, json!({ "text": "hello" }));
+            assert_eq!((code, body["code"].as_str()), (409, Some("not_waiting")), "{body}");
+            let (code, body) = reply("run-20261203-000000-zzzz", json!({ "text": "hello" }));
+            assert_eq!((code, body["code"].as_str()), (404, Some("not_found")), "{body}");
+            assert_eq!(args("reply"), "", "a refused reply must not reach wb");
+
+            let (code, body) = reply(WAITING_ID, json!({ "text": "  -x please also update the docs  ", "execute": false }));
+            assert_eq!(code, 200, "{body}");
+            assert_eq!(body, json!({ "ok": true, "run_id": WAITING_ID, "execute": false, "output": format!("Iterating explain-loop on {WAITING_ID} in background (pid=4242).") }));
+            assert_eq!(args("reply"), format!("4\nreply\n{WAITING_ID}\n--\n-x please also update the docs\n"));
+            let (code, body) = reply(WAITING_ID, json!({ "text": "Yes, go ahead.", "execute": true, "dot_id": "forge" }));
+            assert_eq!((code, body["execute"].as_bool()), (200, Some(true)), "{body}");
+            assert_eq!(args("reply"), format!("5\nreply\n{WAITING_ID}\n-x\n--\nYes, go ahead.\n"));
+        })
+        .await
+        .unwrap();
+
+        let audit = db.list_audit(40).unwrap();
+        let has = |action: &str, part: &str| audit.iter().any(|a| a.action == action && a.detail.contains(part));
+        assert!(has("policy_denied", "dot=scout") && has("policy_denied", &format!("reply to run {WAITING_ID}")), "{audit:?}");
+        assert!(has("launch_wb_refused", "code=folder_not_allowed") && has("launch_wb_refused", "swarm repo="));
+        assert!(has("launch_wb_run", "dot=eva") && has("launch_wb_run", "dot=forge"));
+        assert!(has("run_reply", &format!("dot=eva run={WAITING_ID} execute=false chars=30")));
+        assert!(has("run_reply", &format!("dot=forge run={WAITING_ID} execute=true")));
+        assert!(has("run_reply_failed", "code=not_waiting"));
+        assert!(!audit.iter().any(|a| a.detail.contains("please also update the docs")), "the reply text is not written to the audit log");
+        let _ = std::fs::remove_dir_all(&f.dir);
     }
 
     /// Every `/api/local/*` route is behind `require_api_bearer`: refused with 401 + Bearer challenge

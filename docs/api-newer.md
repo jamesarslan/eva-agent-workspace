@@ -75,6 +75,8 @@ Newer feature flags:
 - `phone_pairing` — connecting the iPhone app with a one-time code: `/api/local/phone/pair`, `/api/local/phone/addresses` and the token-free `POST /api/pair/claim`. See [Phone pairing](#phone-pairing). An app that does not find it tells the user this Eva is too old.
 - `run_route` — who does the work for new runs at `GET`/`PUT /api/workbench/route`. See [Run route](#run-route).
 - `run_route_first_pick` — `PUT /api/workbench/route` also accepts `default_profile` (Eva's first pick), and `GET` answers `default_profile_source` and `can_set_default_profile`. See [Run route](#run-route).
+- `run_start` — `GET /api/workbench/route` answers `run_folders` and `run_profile`, and `POST /api/wb/launch` holds a run to those folders. An app shows a "new run" form only when it finds this flag. See [Starting a run](#starting-a-run).
+- `run_reply` — answering a run that waits at `POST /api/runs/{id}/reply`, and `plan` on `GET /api/runs/{id}`. See [Replying to a run](#replying-to-a-run).
 - `model_order` — the order of the models Eva uses for chat, changeable while she runs, at `GET`/`PUT`/`DELETE /api/models/order`. See [Model order](#model-order).
 - `work_level` — the computer's safety level at `GET`/`PUT /api/local/work-level`, `effective_level` on factories, and `409 above_work_level` refusals.
 
@@ -1505,6 +1507,7 @@ Response (`200 OK`, shortened):
   "default_profile": "claude-cli",
   "default_profile_source": "owner",
   "can_set_default_profile": true,
+  "run_profile": "claude-cli",
   "agy": { "installed": false, "version": null, "enforced_by_wb": false },
   "profiles": [
     { "id": "claude-cli", "label": "Claude subscription", "installed": true, "allowed": true },
@@ -1512,11 +1515,18 @@ Response (`200 OK`, shortened):
   ],
   "workflows": [
     { "id": "explain-loop", "label": "Plan first, then build", "detail": "..." }
+  ],
+  "run_folders": [
+    { "kind": "default", "path": "/home/user/demo-repo", "name": "demo-repo", "exists": true, "inside": true },
+    { "kind": "scratch", "path": "/home/user/eva-scratch", "name": "eva-scratch", "exists": false, "inside": true },
+    { "kind": "listed", "path": "/home/user/work", "name": "work", "exists": true, "inside": true }
   ]
 }
 ```
 
 - `default_profile`: Eva's first pick now. `default_profile_source` is `"owner"` when the owner chose it (stored as the setting `workbench.default_profile`), else `"config"` (`[workbench] default_profile` in the file, or `omp-gemini` when the file names none).
+- `run_profile`: the agent a run started now uses when it names none: `agy-cli` under `agy-only`, else `default_profile`.
+- `run_folders`: the folders a run may start in, in this order: `default` (`[workbench] default_repo`), `scratch` (the scratch folder), then one `listed` entry for each `[workbench] run_folders` entry. `path` is the real path when the folder exists. A folder named twice is listed once. The scratch folder may have `exists: false`: Eva creates it when a run asks for `"repo": "scratch"`. A run may also start in a folder inside one of these. See [Starting a run](#starting-a-run). `inside` says whether a folder inside it may be used too: it is `false` only for a `default` or `scratch` folder that is the home folder or the root of a disk.
 
 ### `PUT /api/workbench/route`
 
@@ -1544,3 +1554,107 @@ Response (`200 OK`): the `GET` body after the change. Everything is checked befo
 | `500` | `storage_error` | The choice could not be saved. |
 
 Each change writes an audit line: `workbench_route_changed from=… to=…` for the policy, `workbench_first_pick_changed from=… to=…` for the first pick.
+
+---
+
+## Starting a run
+
+Feature flag: `run_start`.
+
+### The folders a run may start in
+
+A run starts only in `[workbench] default_repo`, in the scratch folder (`[workbench] scratch_repo`), in a folder listed under `[workbench] run_folders`, or in a folder inside one of those. `GET /api/workbench/route` lists them as `run_folders`.
+
+Before the check, Eva resolves the folder that was asked for and each allowed folder to its real path: `~/` is expanded, a relative path is taken from the folder Eva was started in (so `default_repo = "."` is that folder), and links and `..` are followed. A link inside an allowed folder that points outside it is therefore refused. The run is started in the real path that was checked. `"repo": "scratch"` (any case) means the scratch folder, which Eva creates when it is missing.
+
+The check is made inside the launch itself, so it holds for every way of starting a run: `POST /api/wb/launch`, `POST /api/wb/swarm`, a run asked for in chat, `/wb` on the message bot, and a recording handed to the Workbench.
+
+### `POST /api/wb/launch`
+
+Starts one Workbench run in the background.
+
+```http
+POST /api/wb/launch HTTP/1.1
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{
+  "dot_id": "eva",
+  "repo": "/home/user/work/services/api",
+  "profile": "claude-cli",
+  "workflow": "explain-loop",
+  "task": "Find out why the login test fails"
+}
+```
+
+- `dot_id`: the assistant the run is started as. Its capability must allow starting runs (`worktree_write` or `orchestrator`). The web interface sends `eva`; the older dashboard sends `forge`.
+- `repo`: the folder, or `scratch`.
+- `profile`: one of the `profiles` ids of the run route. Under `agy-only` the run uses `agy-cli` whatever is sent.
+- `workflow`: `explain-loop` (plan, then wait for the owner), `sdlc` or `direct`.
+- `task`: the task text.
+
+Response (`200 OK`): `{ "ok": true, "output": "<the line wb printed>" }`. The run shows up in `GET /api/runs` a moment later. The start is written to the audit log (`launch_wb_run`).
+
+| Status | `code` | When |
+|---|---|---|
+| `404` | none | There is no assistant with that `dot_id`. |
+| `403` | `policy_denied` | The assistant may not start runs. Audit line `policy_denied`. |
+| `403` | `folder_not_allowed` | The folder exists but is not an allowed folder or inside one. `error` names the setting: "Eva starts runs only in her default folder, the scratch folder and the folders listed under `[workbench] run_folders` in eva.toml. Add /home/user/other to that list and restart Eva." Audit line `launch_wb_refused`. |
+| `422` | `folder_not_found` | The folder does not exist on the server. |
+| `422` | `folder_missing` | `repo` is empty. |
+| `500` | `scratch_unavailable` | The scratch folder could not be created. |
+| `502` | none | `wb` did not start the run; `error` carries what it said. |
+
+`POST /api/wb/swarm` answers the same folder refusals for its `repo` (`folder_not_allowed`, `folder_not_found`, `folder_missing`, `scratch_unavailable`).
+
+---
+
+## Replying to a run
+
+Feature flag: `run_reply`.
+
+A run that waits for its owner (`state` is `waiting`) carries what the agent wrote in `GET /api/runs/{id}`:
+
+```json
+{ "run": { "id": "run-20261203-150000-c3d4", "state": "waiting", "plan": { "text": "## Plan\n1. ...", "truncated": false } } }
+```
+
+`plan` is `null` for a run that is not waiting, and for one that has written nothing yet. The run list does not carry it.
+
+### `POST /api/runs/{id}/reply`
+
+```http
+POST /api/runs/run-20261203-150000-c3d4/reply HTTP/1.1
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{ "text": "Keep the old key names.", "execute": false }
+```
+
+- `text`: the reply, at most 8000 characters.
+- `execute`: `false` (the default) for another round in which the agent answers and changes nothing; `true` to tell the agent to go ahead and make the changes.
+- `dot_id` (optional): the assistant whose capability is checked, as for `POST /api/wb/launch`. `eva` when left out.
+
+Eva looks the run up with `wb status <id> --json`, refuses unless it is waiting, and then runs `wb reply <id> -- <text>` (with `-x` before the `--` when `execute` is true). The arguments are passed one by one, never through a shell, and everything after `--` is text to `wb`, so a reply that starts with `-x` is not read as an option. A run that is not waiting is refused because `wb` treats a reply to a finished or stopped run as "do it now".
+
+Response (`200 OK`):
+
+```json
+{ "ok": true, "run_id": "run-20261203-150000-c3d4", "execute": false, "output": "<the line wb printed>" }
+```
+
+`wb` carries on in the background, so the run can still read `waiting` for a moment after a reply was accepted.
+
+| Status | `code` | When |
+|---|---|---|
+| `404` | `assistant_not_found` | There is no assistant with that `dot_id`. |
+| `403` | `policy_denied` | The assistant may not start runs. Audit line `policy_denied`. |
+| `422` | `empty_reply` | `text` is empty. |
+| `422` | `reply_too_long` | `text` has more than 8000 characters. |
+| `404` | `not_found` | There is no run with that id on this computer. |
+| `409` | `not_waiting` | The run is working, finished or stopped. |
+| `503` | `wb_unavailable` | `wb` could not be started. |
+| `502` | `wb_failed` | `wb` refused the reply; `error` carries what it said. |
+| `504` | `wb_timeout` | `wb` did not answer in time; the reply may or may not have arrived. |
+
+A reply that was sent writes the audit line `run_reply` (assistant, run, `execute`, number of characters; not the text). A reply that was refused because of the run (`not_found`, `not_waiting`) or by `wb` writes `run_reply_failed` with the code.

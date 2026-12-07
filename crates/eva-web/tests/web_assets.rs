@@ -9628,3 +9628,450 @@ fn model_order_and_route_panel_pictures_when_asked() {
     }
     drop(session);
 }
+
+fn web_text(path: &str) -> String {
+    let asset = eva_web::asset(path).unwrap_or_else(|| panic!("{path} must be embedded"));
+    std::str::from_utf8(asset.bytes).expect("web file is UTF-8").to_string()
+}
+
+/// The "New run" form and the reply box: labelled controls, plain words, the daemon's routes, and
+/// no agent or folder written into the page.
+#[test]
+fn new_run_form_and_reply_box_use_daemon_routes_labels_and_plain_words() {
+    let view = web_text("ui/view-runs.js");
+    let app = web_text("ui/app.js");
+    let api = web_text("ui/api.js");
+    let css = web_text("css/runs.css");
+
+    for forbidden in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"] {
+        assert!(!view.contains(forbidden), "ui/view-runs.js must not use {forbidden}");
+    }
+
+    // The words a person reads.
+    for words in [
+        "New run",
+        "Folder on the server",
+        "Folder inside it (optional)",
+        "What should the agent do?",
+        "Look into it and ask me first",
+        "Make the change",
+        "Start run",
+        "Your reply",
+        "Reply and do it",
+        "Yes, do it",
+        "Write a reply",
+        "Plan and questions",
+        "[workbench] run_folders in eva.toml",
+    ] {
+        assert!(view.contains(words), "ui/view-runs.js must say {words:?}");
+    }
+    // The two choices start these workflows, and nothing else is offered.
+    assert!(view.contains(r#"id: "explain-loop""#) && view.contains(r#"id: "sdlc""#));
+    assert!(!view.contains(r#""direct""#), "the form offers two choices only");
+
+    // Every control has a visible label tied to it, or sits in a fieldset with a legend.
+    for id in ["new-run-folder", "new-run-subfolder", "new-run-task", "new-run-agent", "run-reply-text"] {
+        assert!(view.contains(&format!(r#"id: "{id}""#)), "control {id} missing");
+        assert!(view.contains(&format!(r#"attrs: {{ for: "{id}" }}"#)), "label for {id} missing");
+    }
+    assert!(view.contains(r#""fieldset""#) && view.contains(r#"el("legend""#), "the two choices need a fieldset with a legend");
+    assert!(view.contains(r#"type: "radio""#) && view.contains(r#"name: "new-run-mode""#));
+    assert!(view.contains(r#""aria-invalid": "true""#) && view.contains("aria-describedby"));
+
+    // The agent and the folders come from the run route; none is written into the page.
+    for id in ["omp-gemini", "omp-claude", "omp-codex", "claude-cli", "codex-cli", "agy-cli", "/home/"] {
+        assert!(!view.contains(id), "ui/view-runs.js must not name {id}: the run route lists agents and folders");
+    }
+    assert!(view.contains("route.run_folders") && view.contains("route.run_profile") && view.contains("route.profiles"));
+
+    // The daemon's routes, with the assistant whose permission is checked.
+    assert!(api.contains(r#"request("/api/wb/launch""#) && api.contains("dot_id: dotId, repo, profile, workflow, task"));
+    assert!(api.contains(r#""/reply""#) && api.contains("execute: Boolean(execute)"));
+    assert!(app.contains(r#"const RUNS_DOT_ID = "eva";"#), "the form and the reply box act as the assistant the web app talks to");
+    assert!(app.contains("dotId: RUNS_DOT_ID"));
+    // Shown only when the daemon says it can do it.
+    assert!(app.contains(r#"healthHasFeature("run_start")"#) && app.contains(r#"healthHasFeature("run_reply")"#));
+    // A refusal shows the daemon's own sentence.
+    assert!(app.contains(r#"serverSentence(err, "Could not start the run.")"#));
+    assert!(app.contains(r#"serverSentence(err, "Could not send your reply.")"#));
+
+    // Phone layout: long paths wrap, and the form has its own rules in the Runs stylesheet.
+    assert!(css.contains(".new-run-path") && css.contains("overflow-wrap: anywhere"));
+    assert!(css.contains(".new-run-mode") && css.contains(".run-reply-confirm"));
+}
+
+#[test]
+fn preview_starts_runs_in_allowed_folders_and_takes_replies() {
+    const WAITING: &str = "run-20261203-150000-c3d4";
+    const RUNNING: &str = "run-20261203-160000-a1b2";
+    const LIMIT: &str = "Eva starts runs only in her default folder, the scratch folder and the folders listed under `[workbench] run_folders` in eva.toml.";
+    let handle = spawn_preview_ready(PreviewScenario::Default);
+    let addr = handle.addr();
+
+    // What the form reads.
+    let health = json_of(&http_get(addr, "/api/health").2);
+    let features: Vec<&str> = health["features"].as_array().expect("features").iter().filter_map(Value::as_str).collect();
+    assert!(features.contains(&"run_start") && features.contains(&"run_reply"), "{features:?}");
+    let route = json_of(&http_get(addr, "/api/workbench/route").2);
+    assert_eq!(route["run_profile"], "omp-gemini");
+    let folders: Vec<(&str, &str, &str)> = route["run_folders"]
+        .as_array()
+        .expect("run_folders")
+        .iter()
+        .map(|f| (f["kind"].as_str().unwrap_or(""), f["path"].as_str().unwrap_or(""), f["name"].as_str().unwrap_or("")))
+        .collect();
+    assert_eq!(
+        folders,
+        [
+            ("default", "/home/user/demo-repo", "demo-repo"),
+            ("scratch", "/home/user/eva-scratch", "eva-scratch"),
+            ("listed", "/home/user/work", "work"),
+        ]
+    );
+    assert!(route["run_folders"].as_array().unwrap().iter().all(|f| f["exists"] == true));
+
+    // The launch: the assistant's capability, then the folder limit.
+    let launch = |dot: &str, repo: &str, workflow: &str, profile: &str, task: &str| {
+        http_post(
+            addr,
+            "/api/wb/launch",
+            &serde_json::json!({ "dot_id": dot, "repo": repo, "profile": profile, "workflow": workflow, "task": task }).to_string(),
+        )
+    };
+    let before = json_of(&http_get(addr, "/api/runs?scope=all&limit=100").2)["runs"].as_array().expect("runs").len();
+    let sentence = assert_refusal(launch("scout", "/home/user/demo-repo", "sdlc", "omp-gemini", "x"), "403 Forbidden", "policy_denied", None);
+    assert_eq!(sentence, "This assistant can only look up information and cannot make changes or start tasks.");
+    assert_eq!(launch("nobody", "/home/user/demo-repo", "sdlc", "omp-gemini", "x").0, "HTTP/1.1 404 Not Found");
+    for outside in ["/home/user/secret", "/home/user/work-private", "/home/user/work/../secret", "/"] {
+        let sentence = assert_refusal(launch("eva", outside, "sdlc", "omp-gemini", "x"), "403 Forbidden", "folder_not_allowed", None);
+        assert!(sentence.starts_with(LIMIT) && sentence.ends_with("to that list and restart Eva."), "{sentence}");
+    }
+    assert_refusal(launch("eva", "  ", "sdlc", "omp-gemini", "x"), "422 Unprocessable Entity", "folder_missing", None);
+    assert_eq!(json_of(&http_get(addr, "/api/runs?scope=all&limit=100").2)["runs"].as_array().unwrap().len(), before, "a refused launch starts nothing");
+
+    let (status, _, body) = launch("eva", "/home/user/work/services/api", "sdlc", "claude-cli", "Fix the login test\nIt fails on the second try.");
+    assert_eq!(status, "HTTP/1.1 200 OK", "{body}");
+    let started = json_of(&body);
+    assert_eq!(started["ok"], true);
+    assert!(started["output"].as_str().is_some_and(|o| o.contains("workflow=sdlc") && o.contains("profile=claude-cli")), "{body}");
+    let runs = json_of(&http_get(addr, "/api/runs?scope=all&limit=100").2);
+    let first = &runs["runs"][0];
+    assert_eq!(
+        (first["title"].as_str(), first["repo"].as_str(), first["workflow"].as_str(), first["profile"].as_str(), first["state"].as_str()),
+        (Some("Fix the login test"), Some("api"), Some("sdlc"), Some("claude-cli"), Some("running"))
+    );
+    assert!(first.get("task").is_none(), "the list leaves the task text to the detail");
+    let id = first["id"].as_str().expect("id").to_string();
+    let detail = json_of(&http_get(addr, &format!("/api/runs/{id}")).2);
+    assert_eq!(detail["run"]["task"]["text"], "Fix the login test\nIt fails on the second try.");
+
+    // The scratch word, and Antigravity only: the run uses agy-cli whatever was asked.
+    assert_eq!(launch("forge", "scratch", "explain-loop", "omp-gemini", "Draw a lamp").0, "HTTP/1.1 200 OK");
+    http_put(addr, "/api/workbench/route", r#"{"policy":"agy-only"}"#);
+    assert_eq!(json_of(&http_get(addr, "/api/workbench/route").2)["run_profile"], "agy-cli");
+    assert_eq!(launch("eva", "/home/user/demo-repo", "explain-loop", "omp-claude", "Third task").0, "HTTP/1.1 200 OK");
+    let runs = json_of(&http_get(addr, "/api/runs?scope=all&limit=100").2);
+    assert_eq!((runs["runs"][0]["title"].as_str(), runs["runs"][0]["profile"].as_str()), (Some("Third task"), Some("agy-cli")));
+    assert_eq!((runs["runs"][1]["repo"].as_str(), runs["runs"][1]["workflow"].as_str()), (Some("eva-scratch"), Some("explain-loop")));
+    assert_eq!(runs["runs"].as_array().unwrap().len(), before + 3);
+
+    // The reply: only a run that waits takes one.
+    let reply = |id: &str, body: &str| http_post(addr, &format!("/api/runs/{id}/reply"), body);
+    assert_refusal(reply("run-20261203-000000-zzzz", r#"{"text":"hello"}"#), "404 Not Found", "not_found", None);
+    assert_refusal(reply(WAITING, r#"{"text":"  "}"#), "422 Unprocessable Entity", "empty_reply", None);
+    let sentence = assert_refusal(reply(RUNNING, r#"{"text":"hello"}"#), "409 Conflict", "not_waiting", None);
+    assert_eq!(sentence, "This run is still working and is not waiting for an answer, so Eva did not send your reply.");
+    assert_refusal(reply("run-20261203-120550-6724", r#"{"text":"more"}"#), "409 Conflict", "not_waiting", None);
+    let waiting = json_of(&http_get(addr, &format!("/api/runs/{WAITING}")).2);
+    assert_eq!(waiting["run"]["state"], "waiting");
+    assert!(waiting["run"]["plan"]["text"].as_str().is_some_and(|t| t.contains("Questions")), "a waiting run shows what it asks");
+    assert!(json_of(&http_get(addr, "/api/runs?scope=all&limit=100").2)["runs"].as_array().unwrap().iter().all(|r| r.get("plan").is_none()), "the list leaves the plan to the detail");
+
+    let (status, _, body) = reply(WAITING, r#"{"text":"-x keep the old key names","execute":false,"dot_id":"eva"}"#);
+    assert_eq!(status, "HTTP/1.1 200 OK", "{body}");
+    let answered = json_of(&body);
+    assert_eq!((answered["ok"].as_bool(), answered["run_id"].as_str(), answered["execute"].as_bool()), (Some(true), Some(WAITING), Some(false)));
+    let run = json_of(&http_get(addr, &format!("/api/runs/{WAITING}")).2);
+    assert_eq!((run["run"]["state"].as_str(), run["run"]["needs"].is_null(), run["run"]["plan"].is_null()), (Some("running"), true, true));
+    assert_eq!(run["run"]["live"]["line"], "Reading your reply");
+    // It is working again, so a second reply is refused.
+    assert_refusal(reply(WAITING, r#"{"text":"and one more thing","execute":true}"#), "409 Conflict", "not_waiting", None);
+    handle.stop();
+}
+
+#[test]
+fn new_run_form_and_reply_box_in_headless_browser() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("Skipping New run browser test: no headless browser installed");
+        return;
+    };
+
+    let driver = r##"
+    const WAITING = "run-20261203-150000-c3d4";
+    const byId = (id) => document.getElementById(id);
+    const text = (id) => (byId(id)?.textContent || "").replace(/\s+/g, " ").trim();
+    const focusId = () => (document.activeElement && document.activeElement.id) || "";
+    const phone = window.innerWidth < 600;
+
+    // What the page sends, and two ways to make the server refuse.
+    const sent = [];
+    let runListReads = 0;
+    let forceRepo = "";
+    let forceReplyRun = "";
+    const origFetch = window.fetch.bind(window);
+    window.fetch = (input, init) => {
+      let url = typeof input === "string" ? input : input.url;
+      const method = (init && init.method) || "GET";
+      if (method === "GET" && url.startsWith("/api/runs?")) runListReads += 1;
+      if (method === "POST" && (url === "/api/wb/launch" || url.endsWith("/reply"))) {
+        let body = JSON.parse(init.body);
+        sent.push({ url, body });
+        if (forceRepo && url === "/api/wb/launch") {
+          body = { ...body, repo: forceRepo };
+          init = { ...init, body: JSON.stringify(body) };
+        }
+        if (forceReplyRun && url.endsWith("/reply")) url = "/api/runs/" + forceReplyRun + "/reply";
+        return origFetch(url, init);
+      }
+      return origFetch(input, init);
+    };
+
+    function type(node, value) {
+      node.focus();
+      node.value = value;
+      node.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    function choose(node, value) {
+      node.focus();
+      node.value = value;
+      node.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    function press(id) {
+      const node = byId(id);
+      if (!node) {
+        issues.push("missing control: " + id);
+        return;
+      }
+      node.focus();
+      node.click();
+    }
+    function noOverflow(step) {
+      if (document.documentElement.scrollWidth > window.innerWidth + 1) {
+        issues.push(step + ": page wider than the window: " + document.documentElement.scrollWidth + " > " + window.innerWidth);
+      }
+      for (const id of ["new-run-panel", "run-reply-panel"]) {
+        const box = byId(id);
+        if (box && box.getBoundingClientRect().right > window.innerWidth + 1) issues.push(step + ": " + id + " runs past the window");
+      }
+    }
+    function labelled(id) {
+      const label = document.querySelector('label[for="' + id + '"]');
+      if (!label || !label.textContent.trim()) issues.push("no visible label for " + id);
+    }
+
+    await waitForState(() => byId("settings-level-panel"), "Settings loaded");
+    document.querySelector('button[data-level-choice="work"]').click();
+    await waitForState(() => document.documentElement.dataset.level === "work", "Work level");
+    window.location.hash = "#/runs";
+    const openBtn = await waitForState(() => byId("new-run-open"), "New run button");
+    await waitForState(() => document.querySelector(".run-row"), "runs listed");
+    if (!openBtn || openBtn.tagName !== "BUTTON" || openBtn.textContent !== "New run") issues.push("New run must be a button");
+    if (byId("new-run-panel")) issues.push("the form must be closed at first");
+    const rowsBefore = document.querySelectorAll(".run-row").length;
+    const route = await (await origFetch("/api/workbench/route")).json();
+
+    // 1. Open: the first field takes focus, the choices come from the run route.
+    press("new-run-open");
+    await waitForState(() => byId("new-run-folder") && focusId() === "new-run-folder", "form open with focus on the folder");
+    if (byId("new-run-open")) issues.push("the New run button hides while the form is open");
+    for (const id of ["new-run-folder", "new-run-subfolder", "new-run-task", "new-run-agent"]) labelled(id);
+    const folder = byId("new-run-folder");
+    const folderValues = Array.from(folder.options).map((o) => o.value);
+    if (folderValues.join("|") !== route.run_folders.map((f) => f.path).join("|")) issues.push("folder choices: " + folderValues);
+    if (folder.value !== "/home/user/demo-repo" || !folder.selectedOptions[0].textContent.includes("your main project")) issues.push("default folder must be chosen first");
+    if (!folder.options[1].textContent.includes("scratch folder")) issues.push("scratch folder must say what it is");
+    if (text("new-run-where") !== "/home/user/demo-repo") issues.push("where line: " + text("new-run-where"));
+    const agent = byId("new-run-agent");
+    if (agent.value !== route.run_profile) issues.push("agent must default to the route's pick " + route.run_profile + ", is " + agent.value);
+    if (!agent.selectedOptions[0].textContent.includes("first pick")) issues.push("the pick must be marked");
+    const wantAgents = route.profiles.filter((p) => p.installed && p.allowed).map((p) => p.id).join("|");
+    if (Array.from(agent.options).map((o) => o.value).join("|") !== wantAgents) issues.push("agents offered: " + Array.from(agent.options).map((o) => o.value));
+    const radios = Array.from(document.querySelectorAll('input[type="radio"][name="new-run-mode"]'));
+    if (radios.length !== 2 || !byId("new-run-mode-explain-loop").checked) issues.push("Look into it and ask me first must be the default");
+    const legend = document.querySelector("#new-run-panel fieldset legend");
+    if (!legend || legend.textContent !== "What should the agent do?") issues.push("the two choices need a legend");
+    const modeWords = Array.from(document.querySelectorAll(".new-run-mode-label")).map((n) => n.textContent).join("|");
+    if (modeWords !== "Look into it and ask me first|Make the change") issues.push("choice words: " + modeWords);
+    if (/\b(sdlc|explain-loop|workflow|profile)\b/i.test(byId("new-run-panel").innerText)) issues.push("the form shows an internal word: " + byId("new-run-panel").innerText);
+    noOverflow("form open");
+
+    // 2. Nothing is sent without a task, or with a path that leaves the folder.
+    press("new-run-start");
+    await waitForState(() => byId("new-run-task-error"), "task error");
+    if (text("new-run-task-error") !== "Say what you want done first.") issues.push("task error: " + text("new-run-task-error"));
+    if (focusId() !== "new-run-task" || byId("new-run-task").getAttribute("aria-invalid") !== "true") issues.push("focus must go to the task, marked invalid");
+    type(byId("new-run-task"), "Find out why the login test fails");
+    type(byId("new-run-subfolder"), "../secret");
+    if (text("new-run-where") !== "/home/user/demo-repo") issues.push("a path with .. must not show as the place: " + text("new-run-where"));
+    press("new-run-start");
+    await waitForState(() => byId("new-run-subfolder-error"), "folder path error");
+    if (!text("new-run-subfolder-error").includes("leaves the chosen folder")) issues.push("path error: " + text("new-run-subfolder-error"));
+    if (focusId() !== "new-run-subfolder") issues.push("focus must go to the path");
+    if (byId("new-run-task").value !== "Find out why the login test fails") issues.push("the task text must be kept");
+    if (sent.length) issues.push("nothing may be sent before the form is right");
+
+    // 3. Choices are kept, and fresh data in the background does not redraw the form in use.
+    choose(byId("new-run-folder"), "/home/user/work");
+    type(byId("new-run-subfolder"), "services/api");
+    if (text("new-run-where") !== "/home/user/work/services/api") issues.push("where line after choosing: " + text("new-run-where"));
+    byId("new-run-mode-sdlc").focus();
+    byId("new-run-mode-sdlc").click();
+    choose(byId("new-run-agent"), "claude-cli");
+    const taskBox = byId("new-run-task");
+    type(taskBox, "Fix the login test");
+    taskBox.setSelectionRange(3, 3);
+    const readsBefore = runListReads;
+    await waitForState(() => runListReads > readsBefore, "a background read of the run list", 20000);
+    await new Promise((r) => setTimeout(r, 150));
+    if (byId("new-run-task") !== taskBox || focusId() !== "new-run-task") issues.push("the form was redrawn or lost focus while in use");
+    if (taskBox.value !== "Fix the login test" || taskBox.selectionStart !== 3) issues.push("typed text or caret lost");
+    if (byId("new-run-folder").value !== "/home/user/work" || !byId("new-run-mode-sdlc").checked || byId("new-run-agent").value !== "claude-cli") {
+      issues.push("choices lost");
+    }
+
+    // 4. The server refuses: its own sentence is shown, the form stays filled in.
+    forceRepo = "/home/user/secret";
+    press("new-run-start");
+    await waitForState(() => byId("new-run-error"), "server refusal shown");
+    forceRepo = "";
+    if (!text("new-run-error").includes("Eva starts runs only in her default folder, the scratch folder and the folders listed under `[workbench] run_folders` in eva.toml. Add /home/user/secret to that list and restart Eva.")) {
+      issues.push("refusal sentence: " + text("new-run-error"));
+    }
+    if (!byId("new-run-error").querySelector('[role="alert"]')) issues.push("a refusal must be announced");
+    if (focusId() !== "new-run-start") issues.push("focus after a refusal: " + focusId());
+    if (byId("new-run-task").value !== "Fix the login test" || byId("new-run-subfolder").value !== "services/api") issues.push("the form must stay filled in after a refusal");
+    noOverflow("refusal");
+
+    // 5. Start: the launch route gets the folder, the agent, the choice and the task, as Eva.
+    sent.length = 0;
+    press("new-run-start");
+    await waitForState(() => byId("new-run-notice") && !byId("new-run-panel"), "run started");
+    const want = { dot_id: "eva", repo: "/home/user/work/services/api", profile: "claude-cli", workflow: "sdlc", task: "Fix the login test" };
+    if (sent.length !== 1 || sent[0].url !== "/api/wb/launch" || JSON.stringify(sent[0].body) !== JSON.stringify(want)) {
+      issues.push("launch body: " + JSON.stringify(sent));
+    }
+    if (!text("new-run-notice").includes("Eva started the run in work.")) issues.push("started notice: " + text("new-run-notice"));
+    if (focusId() !== "new-run-open") issues.push("focus after starting: " + focusId());
+    await waitForState(() => document.querySelectorAll(".run-row").length === rowsBefore + 1, "the new run is listed");
+    if (document.querySelector(".run-row-title")?.textContent !== "Fix the login test") issues.push("the new run must be first in the list");
+
+    // 6. Again, with the defaults left alone except the scratch folder; Cancel closes without sending.
+    press("new-run-open");
+    await waitForState(() => byId("new-run-folder"), "form open again");
+    if (byId("new-run-task").value !== "" || byId("new-run-subfolder").value !== "") issues.push("a new form starts with an empty task");
+    choose(byId("new-run-folder"), "/home/user/eva-scratch");
+    byId("new-run-mode-explain-loop").focus();
+    byId("new-run-mode-explain-loop").click();
+    type(byId("new-run-task"), "Draw a lamp");
+    sent.length = 0;
+    press("new-run-start");
+    await waitForState(() => byId("new-run-notice") && !byId("new-run-panel"), "second run started");
+    if (sent.length !== 1 || sent[0].body.repo !== "scratch" || sent[0].body.workflow !== "explain-loop" || sent[0].body.task !== "Draw a lamp") {
+      issues.push("scratch launch body: " + JSON.stringify(sent));
+    }
+    press("new-run-open");
+    await waitForState(() => byId("new-run-cancel") && byId("new-run-folder"), "form open a third time");
+    sent.length = 0;
+    press("new-run-cancel");
+    await waitForState(() => !byId("new-run-panel") && focusId() === "new-run-open", "Cancel closes and returns focus");
+    if (sent.length) issues.push("Cancel must send nothing");
+
+    // 7. A waiting run has a reply box; a finished run has none.
+    window.location.hash = "#/runs/run-20261203-120550-6724";
+    await waitForState(() => document.querySelector(".detail-chips") && window.location.hash.endsWith("6724"), "finished run open");
+    if (byId("run-reply-panel")) issues.push("a finished run must not have a reply box");
+    window.location.hash = "#/runs/" + WAITING;
+    await waitForState(() => byId("run-reply-text"), "reply box on the waiting run");
+    labelled("run-reply-text");
+    if (text("run-reply-send") !== "Reply" || text("run-reply-do") !== "Reply and do it") issues.push("reply buttons: " + text("run-reply-send") + " / " + text("run-reply-do"));
+    // What the run asks is on the page, right above the box it is answered in.
+    const planPanel = byId("run-plan-panel");
+    if (!planPanel || !planPanel.textContent.includes("Should the old darkMode key be kept")) issues.push("the plan and its questions must be shown: " + (planPanel ? planPanel.textContent : "no panel"));
+    if (planPanel && !planPanel.querySelector("ol li, ul li")) issues.push("the plan must be laid out as written (lists)");
+    if (planPanel && !(planPanel.compareDocumentPosition(byId("run-reply-panel")) & Node.DOCUMENT_POSITION_FOLLOWING)) issues.push("the reply box must come after the plan");
+    press("run-reply-jump");
+    if (focusId() !== "run-reply-text") issues.push("Write a reply must put focus in the box");
+    noOverflow("reply box");
+
+    // 8. Nothing is sent empty; "Reply and do it" asks first and can be taken back.
+    sent.length = 0;
+    press("run-reply-send");
+    await waitForState(() => byId("run-reply-text-error"), "empty reply error");
+    if (text("run-reply-text-error") !== "Write your reply first." || focusId() !== "run-reply-text") issues.push("empty reply handling");
+    type(byId("run-reply-text"), "-x keep the old key names");
+    press("run-reply-do");
+    await waitForState(() => byId("run-reply-confirm") && focusId() === "run-reply-confirm", "asked before doing it");
+    if (!text("run-reply-confirm-text").includes("make the changes")) issues.push("confirmation words: " + text("run-reply-confirm-text"));
+    if (byId("run-reply-send") || byId("run-reply-do")) issues.push("while asking, only Yes and Cancel show");
+    noOverflow("confirmation");
+    press("run-reply-cancel");
+    await waitForState(() => !byId("run-reply-confirm") && focusId() === "run-reply-do", "taken back");
+    if (byId("run-reply-text").value !== "-x keep the old key names") issues.push("the reply text must be kept");
+    if (sent.length) issues.push("nothing may be sent before a choice is made");
+
+    // 9. The server refuses: its sentence is shown and the text is kept.
+    forceReplyRun = "run-20261203-000000-zzzz";
+    press("run-reply-send");
+    await waitForState(() => byId("run-reply-error"), "reply refusal shown");
+    forceReplyRun = "";
+    if (!text("run-reply-error").includes("There is no run with that id.")) issues.push("reply refusal: " + text("run-reply-error"));
+    if (focusId() !== "run-reply-send" || byId("run-reply-text").value !== "-x keep the old key names") issues.push("after a refusal the text and focus stay");
+
+    // 10. Send it: read-only on the desktop, "do it" (after Yes) on the phone.
+    sent.length = 0;
+    if (phone) {
+      press("run-reply-do");
+      await waitForState(() => byId("run-reply-confirm"), "asked again");
+      press("run-reply-confirm");
+    } else {
+      press("run-reply-send");
+    }
+    await waitForState(() => byId("run-reply-sent") && !byId("run-reply-panel"), "reply sent");
+    const wantReply = { text: "-x keep the old key names", execute: phone, dot_id: "eva" };
+    if (sent.length !== 1 || sent[0].url !== "/api/runs/" + WAITING + "/reply" || JSON.stringify(sent[0].body) !== JSON.stringify(wantReply)) {
+      issues.push("reply body: " + JSON.stringify(sent));
+    }
+    if (!text("run-reply-sent").includes(phone ? "going ahead with the changes" : "come back with a new plan")) issues.push("sent notice: " + text("run-reply-sent"));
+    if (document.activeElement?.tagName !== "H1") issues.push("focus after sending must be on the heading");
+    await waitForState(() => (document.querySelector(".detail-chips")?.textContent || "").includes("Running"), "the run is working again");
+    if (byId("run-reply-panel")) issues.push("no reply box while the run works");
+    noOverflow("after the reply");
+
+    // 11. An older Eva (no run_start, no run_reply) gets no form and no reply box; a run on
+    //     another machine gets no reply box either. What a waiting run asks is shown all the same.
+    const view = await import("/ui/view-runs.js");
+    const apart = document.createElement("div");
+    view.renderRunsList(apart, { data: { runs: [] }, onFilter() {} });
+    if (apart.querySelector("#new-run-open, #new-run-panel")) issues.push("no New run without run_start");
+    const waitingRun = { id: "run-20261203-150000-c3d4", title: "Plan it", state: "waiting", plan: { text: "Which key should stay?" } };
+    view.renderRunDetail(apart, { run: waitingRun });
+    if (apart.querySelector("#run-reply-panel, #run-reply-jump")) issues.push("no reply box without run_reply");
+    if (!(apart.querySelector("#run-plan-panel")?.textContent || "").includes("Which key should stay?")) issues.push("the plan must show without run_reply too");
+    const blank = { text: "", busy: false, confirming: false, error: "", errorField: "" };
+    view.renderRunDetail(apart, { run: { ...waitingRun, machine: "gpu-box" }, reply: blank });
+    if (apart.querySelector("#run-reply-panel")) issues.push("a run on another machine has no reply box");
+    view.renderRunDetail(apart, { run: waitingRun, reply: blank });
+    if (!apart.querySelector("#run-reply-text")) issues.push("a waiting run on this computer has the reply box");
+"##;
+
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::Default,
+        "#/settings",
+        "/new-run.js",
+        driver,
+        "new-run-result",
+        &[("1280,800", false), ("390,844", true)],
+        20000,
+    );
+}

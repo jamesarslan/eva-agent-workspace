@@ -264,6 +264,10 @@
         }
       ],
       "result": null,
+      "plan": {
+        "text": "## Plan\n\n1. Move the settings form into its own component, keeping the preference keys as they are.\n2. Split the page into three sections: Appearance, Notifications, Account.\n3. Add tests for saving and for the reset button.\n\n**Questions**\n\n- Should the old `darkMode` key be kept, or renamed to `theme`?\n- Is it fine to drop the unused export button?",
+        "truncated": false
+      },
       "evidence": []
     },
     {

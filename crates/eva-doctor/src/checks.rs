@@ -1448,6 +1448,8 @@ const SETTINGS_WORKBENCH_KEYS: &[&str] = &[
     "poll_interval_secs",
     "stall_secs",
     "default_repo",
+    "scratch_repo",
+    "run_folders",
     "run_policy",
     "default_profile",
 ];
