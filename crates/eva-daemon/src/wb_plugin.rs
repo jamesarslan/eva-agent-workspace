@@ -229,6 +229,20 @@ fn settle_launch(db: &EvaDb, launch_id: &str) -> Result<bool, String> {
     Ok(n == 1)
 }
 
+/// Marks every other open record of the same run as settled, so a run with several records
+/// (one per `wb resume`) is announced once.
+fn settle_other_launches_of_run(db: &EvaDb, run_id: &str) {
+    if run_id.is_empty() {
+        return;
+    }
+    if let Ok(conn) = db.open_conn() {
+        let _ = conn.execute(
+            "UPDATE run_launches SET finished_notice_at = ?1 WHERE run_id = ?2 AND finished_notice_at IS NULL",
+            rusqlite::params![crate::db::now_iso(), run_id],
+        );
+    }
+}
+
 pub(crate) fn json_secs(v: &Value) -> Option<f64> {
     v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
 }
@@ -371,8 +385,10 @@ fn post_finished_notices(db: &EvaDb, open: &[LaunchRecord], instances: &[Value],
         if !settle_launch(db, &launch.id)? {
             continue;
         }
-        let (text, short) = finished_notice_text(inst, &launch.repo);
         let run_id = inst["instance_id"].as_str().unwrap_or("");
+        // A run that was resumed has one record per process. One notice covers them all.
+        settle_other_launches_of_run(db, run_id);
+        let (text, short) = finished_notice_text(inst, &launch.repo);
         let mut posted_in = String::from("none");
         if let Some(dot) = launch.dot_id.as_deref().filter(|d| !d.is_empty()) {
             let thread = launch.thread_id.as_deref().unwrap_or("");
@@ -1264,6 +1280,8 @@ mod tests {
             run_instance(ours, 7777, started, "completed", "VERIFIED", "Delivered. [check=pass, state=verified, commit=abc1234]"),
             run_instance(other, 4646, started + 60.0, "completed", "VERIFIED", "[check=pass, state=verified, commit=abc1234]"),
         ]);
+        // A second record of the same run (a resume pressed from a card) does not double it.
+        crate::route::record_resume(&f.db, "owner", ours, "pid=7777");
         assert_eq!(poll_workbench_into_inbox(&f.cfg, &f.db).unwrap().finished, vec![CHECKED_TEXT.to_string()]);
         assert!(poll_workbench_into_inbox(&f.cfg, &f.db).unwrap().finished.is_empty());
         assert_eq!(f.db.list_messages_for_thread("eva", &thread.id, 20).unwrap().len(), 1);
