@@ -141,6 +141,8 @@ A container usually has its own network, so the addresses Eva finds are the cont
 
 If Eva has a public `https://` address, `docker exec -it eva eva connect --url https://eva.example.com` prints a link with that address as well.
 
+Server mode (`deploy/docker/compose.server.yml`, started with `deploy/docker/server-up.sh`) is different: the container uses the server's own network, so the addresses Eva finds are the server's, and the printed link works from another computer. Run `docker exec -it eva-server eva connect` (the container is named `eva-server` unless `EVA_CONTAINER` says otherwise). See [server mode](hosting.md#use-the-tools-already-installed-on-the-server-server-mode).
+
 ## What the link is, and what it is not
 
 - The link carries a one-time code, not the sign-in token. The code is 128 random bits from the operating system. It works **once** and for **10 minutes**. A new `eva connect` or `eva phone` replaces a code that is still waiting. Five wrong codes cancel the waiting one; after ten failed tries in ten minutes from one address, Eva answers "too many tries" for a while.
