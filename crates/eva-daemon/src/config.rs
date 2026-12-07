@@ -1821,6 +1821,9 @@ const RECORDINGS_KEYS: &[&str] = &[
     "templates_dir",
 ];
 const APPROVALS_KEYS: &[&str] = &["command_timeout_secs"];
+/// How a full path looks on this system, for messages about paths that are not one.
+const FULL_PATH_EXAMPLE: &str = if cfg!(windows) { r"C:\work" } else { "/home/user/work" };
+
 const RUNS_KEYS: &[&str] = &["workspace_roots", "private_folders"];
 
 fn check_table_keys(
@@ -2170,7 +2173,7 @@ impl LoadedConfig {
         }
         for entry in crate::run_folders::ignored_entries(&self.config.workbench) {
             lines.push(format!(
-                "Not used: '{entry}' under [workbench] run_folders is not a full path (start it with / or ~/)."
+                "Not used: '{entry}' under [workbench] run_folders is not a full path (such as {FULL_PATH_EXAMPLE}, or one that starts with ~/)."
             ));
         }
         if !self.config.telegram.enabled {
@@ -2982,15 +2985,20 @@ timeout_secs = 45
     #[test]
     fn run_folders_is_a_known_key_empty_by_default_and_a_relative_entry_is_reported() {
         assert!(WorkbenchPluginConfig::default().run_folders.is_empty());
-        let txt = "[workbench]\nrun_folders = [\"/home/user/work\", \"~/experiments\", \"notes\"]\nrun_folder = []\n";
-        let loaded = load_config_from_str_checked(Path::new("/home/user/.eva-runtime/eva.toml"), txt).unwrap();
-        assert_eq!(loaded.config.workbench.run_folders, ["/home/user/work", "~/experiments", "notes"]);
+        // A full path as this system writes one.
+        let full = if cfg!(windows) { r"C:\work" } else { "/home/user/work" };
+        let txt = format!("[workbench]\nrun_folders = [{}, \"~/experiments\", \"notes\"]\nrun_folder = []\n", toml::Value::from(full));
+        let loaded = load_config_from_str_checked(Path::new("/home/user/.eva-runtime/eva.toml"), &txt).unwrap();
+        assert_eq!(loaded.config.workbench.run_folders, [full, "~/experiments", "notes"]);
         // The key is known; a misspelling of it is pointed back to it.
         let unknown: Vec<(&str, Option<&str>)> = loaded.unknown_keys.iter().map(|k| (k.path.as_str(), k.nearest.as_deref())).collect();
         assert_eq!(unknown, [("workbench.run_folder", Some("run_folders"))]);
         let report = loaded.startup_report();
-        assert!(report.contains("Not used: 'notes' under [workbench] run_folders is not a full path (start it with / or ~/)."), "{report}");
-        assert!(!report.contains("'/home/user/work'") && !report.contains("'~/experiments'"), "{report}");
+        assert!(
+            report.contains(&format!("Not used: 'notes' under [workbench] run_folders is not a full path (such as {FULL_PATH_EXAMPLE}, or one that starts with ~/).")),
+            "{report}"
+        );
+        assert!(!report.contains(&format!("'{full}'")) && !report.contains("'~/experiments'"), "{report}");
     }
 
     #[test]
