@@ -342,8 +342,12 @@ pub fn finished_notice_text(inst: &Value, launch_repo: &str) -> (String, String)
 /// in the chat it was started from (when known) and one Telegram note (returned); a run that
 /// failed or stopped is settled silently (failures raise their own cards). Runs still going are
 /// left for a later poll.
-fn post_finished_notices(db: &EvaDb, open: &[LaunchRecord], instances: &[Value]) -> Result<Vec<String>, String> {
+/// With `pictures` (the private folders, given only when Telegram is set up), a job that made
+/// pictures also gets one card offering them (see `job_files::offer_job_pictures`); its notes come
+/// back second.
+fn post_finished_notices(db: &EvaDb, open: &[LaunchRecord], instances: &[Value], pictures: Option<&[String]>) -> Result<(Vec<String>, Vec<String>), String> {
     let mut notes = Vec::new();
+    let mut picture_notes = Vec::new();
     for launch in open {
         let Some(inst) = launch.run(instances) else {
             continue;
@@ -377,30 +381,48 @@ fn post_finished_notices(db: &EvaDb, open: &[LaunchRecord], instances: &[Value])
         }
         db.append_audit("sentinel", "wb_job_finished_notice", &format!("run={run_id} launch={} chat={posted_in}", launch.id));
         notes.push(text);
+        if let Some(private) = pictures {
+            picture_notes.extend(crate::job_files::offer_job_pictures(db, launch, inst, private));
+        }
     }
-    Ok(notes)
+    Ok((notes, picture_notes))
 }
 
-/// What one Sentinel poll produced: Telegram notes for new inbox cards and for finished jobs.
+/// What one Sentinel poll produced: Telegram notes for new inbox cards, for finished jobs and for
+/// the cards that offer a finished job's pictures.
 #[derive(Clone, Debug, Default)]
 pub struct WorkbenchPoll {
     pub cards: Vec<String>,
     pub finished: Vec<String>,
+    pub pictures: Vec<String>,
 }
 
 impl WorkbenchPoll {
-    /// Every note, cards first.
+    /// Every note: cards first, then finished jobs, then the picture cards that follow them.
     pub fn notes(&self) -> Vec<String> {
-        self.cards.iter().chain(self.finished.iter()).cloned().collect()
+        self.cards.iter().chain(self.finished.iter()).chain(self.pictures.iter()).cloned().collect()
     }
+}
+
+/// The watcher's poll: [`poll_workbench_into_inbox`], and when Telegram is set up, one card per
+/// finished job that made pictures, offering to send them.
+pub fn poll_workbench(cfg: &crate::config::EvaConfig, db: &EvaDb) -> Result<WorkbenchPoll, String> {
+    let telegram_ready = cfg.telegram.enabled && cfg.telegram.owner_chat_id != 0 && crate::telegram::telegram_token().is_some();
+    poll_workbench_with(&cfg.workbench, db, telegram_ready.then_some(cfg.runs.private_folders.as_slice()))
+}
+
+/// [`poll_workbench_with`] without picture cards (as when Telegram is not set up).
+#[cfg(test)]
+pub fn poll_workbench_into_inbox(cfg: &WorkbenchPluginConfig, db: &EvaDb) -> Result<WorkbenchPoll, String> {
+    poll_workbench_with(cfg, db, None)
 }
 
 /// Strictly read-only Sentinel poll: invokes `wb watch-events --once --json` and converts
 /// actionable items into deduplicated Eva Inbox Approval Cards, then announces jobs Eva launched that
-/// have finished (see [`post_finished_notices`]). Returns the new notifications, cards and finished
-/// jobs apart. Calls `wb status --json` at most once, and only when a failure card is pending or a
-/// launch record still waits for its finished notice.
-pub fn poll_workbench_into_inbox(cfg: &WorkbenchPluginConfig, db: &EvaDb) -> Result<WorkbenchPoll, String> {
+/// have finished (see [`post_finished_notices`]; `pictures` as there). Returns the new
+/// notifications, cards and finished jobs apart. Calls `wb status --json` at most once, and only
+/// when a failure card is pending or a launch record still waits for its finished notice.
+fn poll_workbench_with(cfg: &WorkbenchPluginConfig, db: &EvaDb, pictures: Option<&[String]>) -> Result<WorkbenchPoll, String> {
     let stall_s = cfg.stall_secs.to_string();
     let rep = run_wb_json(
         &cfg.wb_bin,
@@ -453,15 +475,15 @@ pub fn poll_workbench_into_inbox(cfg: &WorkbenchPluginConfig, db: &EvaDb) -> Res
     }
     let pending_ids = db.list_pending_wb_failure_run_ids()?;
     let mut open = open_launches(db)?;
-    let mut finished = Vec::new();
+    let (mut finished, mut picture_notes) = (Vec::new(), Vec::new());
     if !pending_ids.is_empty() || !open.is_empty() {
         let status_val = fetch_wb_status(cfg);
         let instances = status_val.get("instances").and_then(|v| v.as_array()).cloned().unwrap_or_default();
         close_resolved_failure_cards(db, &pending_ids, &instances)?;
         remember_run_ids(db, &mut open, &instances);
-        finished = post_finished_notices(db, &open, &instances)?;
+        (finished, picture_notes) = post_finished_notices(db, &open, &instances, pictures)?;
     }
-    Ok(WorkbenchPoll { cards: added, finished })
+    Ok(WorkbenchPoll { cards: added, finished, pictures: picture_notes })
 }
 
 // v0.9.1: `wb approve` / `wb reject` run only through `approvals_exec` (claim, single execution,
@@ -963,6 +985,125 @@ mod tests {
         let p = poll_workbench_into_inbox(&f.cfg, &f.db).unwrap();
         assert_eq!(p.finished.len(), 1);
         assert!(p.finished[0].ends_with("Run: run-20261206-101500-abcd"), "{}", p.finished[0]);
+    }
+
+    // ---- pictures of a finished job ---------------------------------------------------------
+
+    fn write_at(path: &std::path::Path, data: &[u8], epoch: f64) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, data).unwrap();
+        let f = std::fs::File::options().write(true).open(path).unwrap();
+        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs_f64(epoch)).unwrap();
+    }
+
+    /// A finished job in `<dir>/demo-repo` launched from a chat; `files` are written into that
+    /// folder while the job ran. Returns the fixture and the folder.
+    fn finished_job_with_files(tag: &str, files: &[(&str, &[u8])]) -> (FinishedFixture, std::path::PathBuf) {
+        let f = FinishedFixture::new(tag);
+        let repo = f.dir.join("demo-repo");
+        let started = crate::runs::now_epoch() - 120.0;
+        write_at(&repo.join("README.md"), b"old", started - 86_400.0);
+        write_at(&repo.join("old-render.png"), b"old picture", started - 86_400.0);
+        for (n, (rel, data)) in files.iter().enumerate() {
+            write_at(&repo.join(rel), data, started + 10.0 + n as f64);
+        }
+        let out = "Detached background factory spawned (pid=4848, workflow=sdlc, profile=claude-cli, ram_guard>=2GB).";
+        crate::route::record_launch(&f.db, "chat", "owner", &repo.display().to_string(), "claude-cli", "sdlc", "default", LAMP_TASK, out, Some(("eva", "")));
+        f.set_instances(vec![run_instance("run-20261206-101500-abcd", 4848, started, "completed", "VERIFIED", "[check=pass, state=verified, commit=abc1234]")]);
+        (f, repo)
+    }
+
+    fn picture_cards(db: &EvaDb) -> Vec<crate::db::ApprovalCard> {
+        db.list_approvals(50).unwrap().into_iter().filter(|c| c.kind == crate::job_files::JOB_PICTURES_KIND).collect()
+    }
+
+    fn telegram_cfg(f: &FinishedFixture) -> crate::config::EvaConfig {
+        let mut cfg = crate::config::EvaConfig { workbench: f.cfg.clone(), ..Default::default() };
+        cfg.telegram.enabled = true;
+        cfg.telegram.owner_chat_id = 777;
+        cfg
+    }
+
+    const PNG_BYTES: &[u8] = &[0x89, b'P', b'N', b'G', 0, 1, 2, 3];
+    const JPG_BYTES: &[u8] = &[0xFF, 0xD8, 0xFF, 0, 9, 8, 7];
+
+    #[test]
+    fn a_finished_job_with_two_pictures_gets_one_card_and_approving_sends_exactly_those() {
+        let (f, _repo) = finished_job_with_files(
+            "pictures",
+            &[("out/lamp.png", PNG_BYTES), ("out/notes.txt", b"plain notes"), ("out/credentials.png", PNG_BYTES), ("out/lamp-side.jpg", JPG_BYTES)],
+        );
+        let private = crate::config::default_private_folders();
+        let p = poll_workbench_with(&f.cfg, &f.db, Some(&private)).unwrap();
+        assert_eq!(p.finished.len(), 1, "{p:?}");
+        assert_eq!(p.pictures.len(), 1, "{p:?}");
+        let cards = picture_cards(&f.db);
+        assert_eq!(cards.len(), 1);
+        let card = &cards[0];
+        assert_eq!(card.title, "Pictures from the job in demo-repo");
+        assert_eq!(
+            card.body,
+            "The job made 2 pictures that Eva can send you on Telegram:\n- out/lamp-side.jpg (7 B)\n- out/lamp.png (8 B)\nNothing is sent unless you say yes.\nRun: run-20261206-101500-abcd"
+        );
+        assert!(p.pictures[0].starts_with(&card.title), "the note must carry the card's buttons on Telegram");
+        assert_eq!(p.notes().last(), Some(&p.pictures[0]), "the picture card follows the finished notice");
+        for n in p.notes() {
+            assert!(!n.contains("credentials") && !n.contains("notes.txt") && !n.contains("old-render"), "{n}");
+            assert!(!n.contains(&f.dir.display().to_string()), "a note shows a path: {n}");
+        }
+        // Nothing was sent before the approval, and later polls make no second card.
+        let sent = crate::job_files::test_uploads::record();
+        assert!(poll_workbench_with(&f.cfg, &f.db, Some(&private)).unwrap().pictures.is_empty());
+        assert_eq!(picture_cards(&f.db).len(), 1);
+        assert!(sent.lock().unwrap().is_empty());
+
+        // On Telegram the card's buttons say what they do.
+        let fx = crate::telegram::card_effect(card);
+        assert_eq!((fx.approve_label.as_str(), fx.decline_label.as_str()), ("Send them here", "No thanks"));
+        assert!(fx.commands.is_none());
+
+        let who = crate::approvals_exec::Decider { actor: "owner".into(), via: "test".into() };
+        let d = crate::approvals_exec::decide(&telegram_cfg(&f), &f.db, &card.id, true, None, &who, None).unwrap();
+        let crate::approvals_exec::Decided::Recorded(after) = d else { panic!("expected a recorded decision: {d:?}") };
+        assert_eq!(after.status, "approved");
+        assert_eq!(after.decision_note.as_deref(), Some("Sent 2 pictures to you on Telegram: lamp-side.jpg, lamp.png."));
+        let sent = sent.lock().unwrap().clone();
+        assert_eq!(
+            sent,
+            vec![("demo-repo/out/lamp-side.jpg".to_string(), JPG_BYTES.to_vec()), ("demo-repo/out/lamp.png".to_string(), PNG_BYTES.to_vec())]
+        );
+        assert_eq!(f.db.list_audit(50).unwrap().iter().filter(|a| a.action == "send_job_picture").count(), 2);
+    }
+
+    #[test]
+    fn declining_the_pictures_card_sends_nothing() {
+        let (f, _repo) = finished_job_with_files("pictures-no", &[("render.webp", PNG_BYTES)]);
+        let private = crate::config::default_private_folders();
+        assert_eq!(poll_workbench_with(&f.cfg, &f.db, Some(&private)).unwrap().pictures.len(), 1);
+        let card = picture_cards(&f.db).remove(0);
+        let sent = crate::job_files::test_uploads::record();
+        let who = crate::approvals_exec::Decider { actor: "owner".into(), via: "test".into() };
+        let d = crate::approvals_exec::decide(&telegram_cfg(&f), &f.db, &card.id, false, None, &who, None).unwrap();
+        assert!(matches!(&d, crate::approvals_exec::Decided::Recorded(c) if c.status == "declined"), "{d:?}");
+        assert!(sent.lock().unwrap().is_empty());
+        // A second answer changes nothing.
+        let again = crate::approvals_exec::decide(&telegram_cfg(&f), &f.db, &card.id, true, None, &who, None).unwrap();
+        assert!(matches!(again, crate::approvals_exec::Decided::Lost(..)), "{again:?}");
+        assert!(sent.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_job_without_pictures_or_without_telegram_gets_no_pictures_card() {
+        let (f, _repo) = finished_job_with_files("pictures-none", &[("out/model.glb", &[1, 0, 2]), ("out/secrets.png", PNG_BYTES), ("out/id_rsa.jpg", JPG_BYTES)]);
+        let p = poll_workbench_with(&f.cfg, &f.db, Some(&crate::config::default_private_folders())).unwrap();
+        assert_eq!(p.finished.len(), 1);
+        assert!(p.pictures.is_empty() && picture_cards(&f.db).is_empty(), "{p:?}");
+
+        // Telegram not set up: no card, even for a job with pictures.
+        let (g, _repo) = finished_job_with_files("pictures-no-tg", &[("out/lamp.png", PNG_BYTES)]);
+        let p = poll_workbench_into_inbox(&g.cfg, &g.db).unwrap();
+        assert_eq!(p.finished.len(), 1);
+        assert!(p.pictures.is_empty() && picture_cards(&g.db).is_empty());
     }
 
     fn stored_run_id(db: &EvaDb) -> Option<String> {

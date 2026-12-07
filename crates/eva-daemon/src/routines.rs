@@ -639,7 +639,7 @@ pub fn start_adc_monitor(cfg: &Arc<EvaConfig>, db: &EvaDb, opts: StartOpts) -> S
 
 pub fn start_workbench_watch(cfg: &Arc<EvaConfig>, db: &EvaDb, opts: StartOpts) -> Started {
     let (c, d) = (Arc::clone(cfg), db.clone());
-    let work: Work = Box::new(move |ctx: &RunCtx| match crate::wb_plugin::poll_workbench_into_inbox(&c.workbench, &d) {
+    let work: Work = Box::new(move |ctx: &RunCtx| match crate::wb_plugin::poll_workbench(&c, &d) {
         Ok(p) if p.cards.is_empty() && p.finished.is_empty() => {
             WorkOutcome { outcome: "unchanged".into(), summary: Some("No new Workbench events".into()), ..Default::default() }
         }
@@ -655,6 +655,9 @@ pub fn start_workbench_watch(cfg: &Arc<EvaConfig>, db: &EvaDb, opts: StartOpts) 
             }
             if !p.finished.is_empty() {
                 parts.push(format!("{} finished job{} announced", p.finished.len(), plural(p.finished.len())));
+            }
+            if !p.pictures.is_empty() {
+                parts.push(format!("pictures offered for {} job{}", p.pictures.len(), plural(p.pictures.len())));
             }
             WorkOutcome::ok(parts.join(", "))
         }

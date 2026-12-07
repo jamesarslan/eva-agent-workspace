@@ -986,6 +986,14 @@ pub fn decide(cfg: &EvaConfig, db: &EvaDb, card_id: &str, approve: bool, note: O
         Claim::Lost { card, row } => Ok(Decided::Lost(card, row)),
         Claim::Won { card, runs_command: false, .. } => {
             db.append_audit(&who.actor, "decide_approval", &format!("card={card_id} status={} via={}", card.status, who.via));
+            if approve && card.kind == crate::job_files::JOB_PICTURES_KIND {
+                // Approved: send the pictures now; what was sent is kept as the card's note.
+                let outcome = crate::job_files::send_job_pictures(cfg, db, &card, &who.actor);
+                if let Ok(conn) = db.open_conn() {
+                    let _ = conn.execute("UPDATE approvals SET decision_note = ?2 WHERE id = ?1", params![card_id, outcome]);
+                }
+                return Ok(Decided::Recorded(get_card(db, card_id).unwrap_or(card)));
+            }
             Ok(Decided::Recorded(card))
         }
         Claim::Won { row, .. } => {
