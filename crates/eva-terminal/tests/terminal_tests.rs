@@ -667,7 +667,7 @@ fn cwd_validation_blocks_parent_escapes_and_disallowed_roots() {
     let err = resolve_cwd_with_probe(Some(&escape_existing), &open_cfg, &probe).unwrap_err();
     assert!(matches!(err, TerminalError::CwdNotAllowed(_)), "got {err:?}");
 
-    // Symlink escaping outside allowed root (tested on Unix where symlinks need no admin privs).
+    // Symlink escaping outside allowed root, and symlinked root alias (like macOS /var -> /private/var).
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
@@ -675,6 +675,31 @@ fn cwd_validation_blocks_parent_escapes_and_disallowed_roots() {
         symlink(&outside, &escape_link).unwrap();
         let err = resolve_cwd_with_probe(Some(&escape_link), &cfg, &probe).unwrap_err();
         assert!(matches!(err, TerminalError::CwdNotAllowed(_)), "got {err:?}");
+
+        let alias_root = base.path().join("var-alias");
+        symlink(&allowed, &alias_root).unwrap();
+        let alias_cfg = TerminalConfig {
+            allowed_cwd_roots: vec![alias_root.clone()],
+            default_cwd: Some(alias_root.clone()),
+            ..TerminalConfig::default()
+        };
+        let ok_alias = resolve_cwd_with_probe(Some(&alias_root), &alias_cfg, &probe)
+            .expect("symlinked root alias allowed");
+        assert_eq!(ok_alias, ok_root);
+        let ok_alias_nested =
+            resolve_cwd_with_probe(Some(&alias_root.join("demo-repo")), &alias_cfg, &probe)
+                .expect("nested path through symlinked root alias allowed");
+        assert_eq!(ok_alias_nested, ok_nested);
+        let err_alias_escape = resolve_cwd_with_probe(
+            Some(&alias_root.join("..").join("secret-missing")),
+            &alias_cfg,
+            &probe,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_alias_escape, TerminalError::CwdNotAllowed(_)),
+            "got {err_alias_escape:?}"
+        );
     }
 }
 

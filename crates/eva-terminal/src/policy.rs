@@ -523,6 +523,35 @@ fn validate_path_chars(path: &Path) -> Result<(), TerminalError> {
     Ok(())
 }
 
+/// Canonicalize the longest existing ancestor of `path` and re-append any non-existing trailing
+/// components. This ensures paths using OS aliases (macOS `/var` -> `/private/var`, Windows 8.3
+/// short names like `RUNNER~1` -> `runneradmin`, or symlinked `/tmp`) compare accurately against
+/// canonicalized `allowed_cwd_roots` even when the final leaf does not exist.
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path;
+    loop {
+        if let Ok(canon) = fs::canonicalize(cur) {
+            let mut out = strip_verbatim_drive_prefix(canon);
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return normalize_lexical(&out);
+        }
+        let Some(name) = cur.file_name() else {
+            return normalize_lexical(&strip_verbatim_drive_prefix(path.to_path_buf()));
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return normalize_lexical(&strip_verbatim_drive_prefix(path.to_path_buf()));
+        };
+        if parent == cur {
+            return normalize_lexical(&strip_verbatim_drive_prefix(path.to_path_buf()));
+        }
+        cur = parent;
+    }
+}
+
 /// Resolve and sanitize a session's working directory against `config.default_cwd` and
 /// `config.allowed_cwd_roots`.
 ///
@@ -585,10 +614,15 @@ pub fn resolve_cwd_with_probe(
             clean_roots[0].clone()
         };
 
-        // Check lexical containment first so `root/sub/../../nonexistent` is explicitly rejected
-        // as an escape (`CwdNotAllowed`) rather than merely "not found".
+        // Check lexical containment first (resolving OS path aliases like macOS `/var` ->
+        // `/private/var` and Windows 8.3 short paths on the nearest existing ancestor) so
+        // `root/sub/../../nonexistent` is explicitly rejected as `CwdNotAllowed` rather than
+        // merely "not found".
         let lexical = normalize_lexical(&strip_verbatim_drive_prefix(candidate.clone()));
-        let lex_inside = clean_roots.iter().any(|root| lexical.starts_with(root));
+        let resolved_lex = canonicalize_best_effort(&lexical);
+        let lex_inside = clean_roots
+            .iter()
+            .any(|root| resolved_lex.starts_with(root));
         if !lex_inside {
             return Err(TerminalError::CwdNotAllowed(format!(
                 "`{}` is outside the configured allowed roots.",
