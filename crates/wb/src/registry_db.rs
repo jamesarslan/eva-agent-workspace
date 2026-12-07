@@ -75,6 +75,19 @@ pub struct InstanceRecord {
     pub updated_at: f64,
     #[serde(default)]
     pub checkpoint_json: String,
+    /// The PID namespace `pid` belongs to (`system::pid_namespace_id`), or empty when it was
+    /// not recorded: rows from older versions, Windows and macOS.
+    #[serde(default)]
+    pub pid_ns: String,
+}
+
+impl InstanceRecord {
+    /// Record this process as the run's worker: its process id together with the PID
+    /// namespace that id belongs to. The two are only ever written as a pair.
+    pub fn claim_for_this_process(&mut self) {
+        self.pid = std::process::id() as i64;
+        self.pid_ns = crate::system::pid_namespace_id();
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -145,7 +158,8 @@ impl RegistryDb {
                 diff_sha TEXT DEFAULT '',
                 started_at REAL NOT NULL,
                 updated_at REAL NOT NULL,
-                checkpoint_json TEXT DEFAULT ''
+                checkpoint_json TEXT DEFAULT '',
+                pid_ns TEXT DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS instance_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -200,6 +214,10 @@ impl RegistryDb {
         .map_err(|e| format!("SQLite init failed: {e}"))?;
         // Migration for existing Python-created DBs missing checkpoint_json column
         let _ = conn.execute("ALTER TABLE instances ADD COLUMN checkpoint_json TEXT DEFAULT ''", []);
+        // Databases made before runs recorded their PID namespace. The column goes last and has
+        // a default, so an older wb that shares this file keeps working: it names every column
+        // it reads or writes, never this one, and the rows it inserts get the empty default.
+        add_column_if_missing(&conn, "instances", "pid_ns", "TEXT DEFAULT ''")?;
         Ok(())
     }
 
@@ -222,8 +240,8 @@ impl RegistryDb {
                 instance_id, pid, repo, task, harness, profile_id, autonomy,
                 status, stage_id, stage_label, progress_pct,
                 prompt_tokens, completion_tokens, tok_per_s, cost_usd, local_saved_usd,
-                bubble, branch, diff_sha, started_at, updated_at, checkpoint_json
-            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)
+                bubble, branch, diff_sha, started_at, updated_at, checkpoint_json, pid_ns
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)
             ON CONFLICT(instance_id) DO UPDATE SET
                 pid = excluded.pid,
                 repo = excluded.repo,
@@ -245,7 +263,8 @@ impl RegistryDb {
                 diff_sha = excluded.diff_sha,
                 started_at = instances.started_at,
                 updated_at = excluded.updated_at,
-                checkpoint_json = excluded.checkpoint_json",
+                checkpoint_json = excluded.checkpoint_json,
+                pid_ns = excluded.pid_ns",
             params![
                 rec.instance_id,
                 rec.pid,
@@ -269,6 +288,7 @@ impl RegistryDb {
                 st,
                 now,
                 rec.checkpoint_json,
+                rec.pid_ns,
             ],
         )
         .map_err(|e| format!("Upsert failed: {e}"))?;
@@ -611,7 +631,8 @@ impl RegistryDb {
                 "SELECT instance_id, pid, repo, task, harness, profile_id, autonomy,
                         status, stage_id, stage_label, progress_pct,
                         prompt_tokens, completion_tokens, tok_per_s, cost_usd, local_saved_usd,
-                        bubble, branch, diff_sha, started_at, updated_at, COALESCE(checkpoint_json, '')
+                        bubble, branch, diff_sha, started_at, updated_at, COALESCE(checkpoint_json, ''),
+                        COALESCE(pid_ns, '')
                  FROM instances
                  WHERE instance_id = ?1 OR instance_id LIKE ?2
                  ORDER BY updated_at DESC LIMIT 1",
@@ -629,7 +650,8 @@ impl RegistryDb {
                 "SELECT instance_id, pid, repo, task, harness, profile_id, autonomy,
                         status, stage_id, stage_label, progress_pct,
                         prompt_tokens, completion_tokens, tok_per_s, cost_usd, local_saved_usd,
-                        bubble, branch, diff_sha, started_at, updated_at, COALESCE(checkpoint_json, '')
+                        bubble, branch, diff_sha, started_at, updated_at, COALESCE(checkpoint_json, ''),
+                        COALESCE(pid_ns, '')
                  FROM instances
                  ORDER BY CASE WHEN status IN ('running','awaiting_approval','needs_input','paused','queued') THEN 0 ELSE 1 END,
                           updated_at DESC
@@ -732,19 +754,36 @@ impl RegistryDb {
 
     /// Reconcile any rows still marked `running` whose OS worker PID has exited,
     /// preventing stale rows from spinning infinitely in the TUI or CLI.
+    ///
+    /// A process id can only be checked from inside the PID namespace it was recorded in, so
+    /// rows recorded in another namespace are left alone (see `can_judge_pid`).
     pub fn reconcile_stale_running(&self) -> usize {
+        self.reconcile_stale_running_as(&crate::system::pid_namespace_id())
+    }
+
+    /// `reconcile_stale_running` for a reader in PID namespace `reader_ns` (empty when the
+    /// reader has none or cannot read it).
+    fn reconcile_stale_running_as(&self, reader_ns: &str) -> usize {
         let Ok(conn) = self.conn() else {
             return 0;
         };
         let now = now_unix();
         let mut stale_ids: Vec<(String, i64)> = Vec::new();
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT instance_id, pid, updated_at FROM instances WHERE status = 'running'",
+            "SELECT instance_id, pid, updated_at, COALESCE(pid_ns, '') FROM instances WHERE status = 'running'",
         ) {
             if let Ok(rows) = stmt.query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, f64>(2)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, f64>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
             }) {
-                for (id, pid, updated_at) in rows.flatten() {
+                for (id, pid, updated_at, recorded_ns) in rows.flatten() {
+                    if !can_judge_pid(&recorded_ns, reader_ns) {
+                        continue;
+                    }
                     let age = now - updated_at;
                     let dead = pid <= 0 || !crate::system::is_pid_alive(pid as u32);
                     if dead && age > 5.0 {
@@ -768,6 +807,42 @@ impl RegistryDb {
             }
         }
         count
+    }
+}
+
+/// Whether a reader in PID namespace `reader_ns` may decide that a process id recorded in
+/// `recorded_ns` is dead.
+///
+/// A process id is only visible inside its own namespace: a wb in a container that shares the
+/// home folder, and so this database, cannot see the worker of a run started outside it, and
+/// would take a live run for a dead one. So a row with a recorded namespace is judged only by a
+/// reader that knows it is in that same namespace. A row without one (older versions, Windows,
+/// macOS) is judged by any reader, as before. There is no time-based fallback on purpose: a
+/// long tool call keeps a live run quiet for a long time.
+fn can_judge_pid(recorded_ns: &str, reader_ns: &str) -> bool {
+    recorded_ns.is_empty() || recorded_ns == reader_ns
+}
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> bool {
+    conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+        params![table, column],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|n| n > 0)
+    .unwrap_or(false)
+}
+
+/// Add `column` to `table` unless it is there already. Another process may add it at the same
+/// moment (every wb command opens this database), so losing that race is not an error.
+fn add_column_if_missing(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<(), String> {
+    if has_column(conn, table, column) {
+        return Ok(());
+    }
+    match conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"), []) {
+        Ok(_) => Ok(()),
+        Err(e) if has_column(conn, table, column) || e.to_string().contains("duplicate column name") => Ok(()),
+        Err(e) => Err(format!("SQLite migration failed (adding {table}.{column}): {e}")),
     }
 }
 
@@ -795,6 +870,7 @@ fn row_to_instance(r: &rusqlite::Row<'_>) -> rusqlite::Result<InstanceRecord> {
         started_at: r.get(19)?,
         updated_at: r.get(20)?,
         checkpoint_json: r.get(21)?,
+        pid_ns: r.get(22)?,
     })
 }
 
@@ -932,6 +1008,236 @@ mod tests {
         assert_eq!(all_steps.len(), 6);
         assert_eq!(all_steps.last().unwrap().run_id, "run-y");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// The `instances` table as wb made it before runs recorded their PID namespace.
+    const OLD_INSTANCES_SCHEMA: &str = "CREATE TABLE instances (
+        instance_id TEXT PRIMARY KEY, pid INTEGER NOT NULL, repo TEXT NOT NULL, task TEXT NOT NULL,
+        harness TEXT NOT NULL, profile_id TEXT NOT NULL, autonomy TEXT DEFAULT 'default',
+        status TEXT NOT NULL, stage_id TEXT DEFAULT 'intake', stage_label TEXT DEFAULT 'INTAKE',
+        progress_pct INTEGER DEFAULT 0, prompt_tokens INTEGER DEFAULT 0,
+        completion_tokens INTEGER DEFAULT 0, tok_per_s REAL DEFAULT 0.0, cost_usd REAL DEFAULT 0.0,
+        local_saved_usd REAL DEFAULT 0.0, bubble TEXT DEFAULT '', branch TEXT DEFAULT '',
+        diff_sha TEXT DEFAULT '', started_at REAL NOT NULL, updated_at REAL NOT NULL,
+        checkpoint_json TEXT DEFAULT ''
+    )";
+
+    /// The shape of the write an older wb makes: it names its 22 columns and knows nothing of
+    /// `pid_ns`. (The values and the update list are cut short here.)
+    const OLD_UPSERT: &str = "INSERT INTO instances (
+            instance_id, pid, repo, task, harness, profile_id, autonomy,
+            status, stage_id, stage_label, progress_pct,
+            prompt_tokens, completion_tokens, tok_per_s, cost_usd, local_saved_usd,
+            bubble, branch, diff_sha, started_at, updated_at, checkpoint_json
+        ) VALUES (?1,?2,'demo-repo','old task','OMP','replay','default',?3,'build','BUILD',50,
+                  0,0,0.0,0.0,0.0,'working','','',?4,?4,'')
+        ON CONFLICT(instance_id) DO UPDATE SET
+            pid = excluded.pid, status = excluded.status, updated_at = excluded.updated_at";
+
+    /// The read an older wb makes: the same 22 named columns, decoded by position.
+    const OLD_SELECT: &str = "SELECT instance_id, pid, repo, task, harness, profile_id, autonomy,
+            status, stage_id, stage_label, progress_pct,
+            prompt_tokens, completion_tokens, tok_per_s, cost_usd, local_saved_usd,
+            bubble, branch, diff_sha, started_at, updated_at, COALESCE(checkpoint_json, '')
+        FROM instances WHERE instance_id = ?1";
+
+    /// A process id no system hands out, so it always looks dead.
+    const DEAD_PID: i64 = i32::MAX as i64;
+
+    fn ns_temp_db(label: &str) -> (PathBuf, RegistryDb) {
+        std::env::set_var("WB_DISABLE_GLOBAL_REGISTRY", "0");
+        let path = std::env::temp_dir().join(format!("wb-pid-ns-{label}-{}.db", Uuid::new_v4().simple()));
+        let db = RegistryDb::open(path.clone()).unwrap();
+        (path, db)
+    }
+
+    /// A `running` row that last reported a minute ago, well past the 5 s grace.
+    fn put_quiet_running_row(path: &PathBuf, db: &RegistryDb, id: &str, pid: i64, pid_ns: &str) {
+        let old = now_unix() - 60.0;
+        db.upsert(&InstanceRecord {
+            instance_id: id.into(),
+            pid,
+            repo: "demo-repo".into(),
+            task: "long tool call".into(),
+            harness: "OMP".into(),
+            profile_id: "replay".into(),
+            autonomy: "default".into(),
+            status: "running".into(),
+            stage_id: "build".into(),
+            stage_label: "BUILD".into(),
+            progress_pct: 50,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            tok_per_s: 0.0,
+            cost_usd: 0.0,
+            local_saved_usd: 0.0,
+            bubble: "working".into(),
+            branch: String::new(),
+            diff_sha: String::new(),
+            started_at: old,
+            updated_at: old,
+            checkpoint_json: String::new(),
+            pid_ns: pid_ns.into(),
+        })
+        .unwrap();
+        let conn = Connection::open(path).unwrap();
+        conn.execute("UPDATE instances SET updated_at = ?1 WHERE instance_id = ?2", params![old, id]).unwrap();
+    }
+
+    fn remove_db(path: &PathBuf) {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
+    fn reconcile_leaves_runs_recorded_in_another_pid_namespace_alone() {
+        let (path, db) = ns_temp_db("other");
+        put_quiet_running_row(&path, &db, "run-host", DEAD_PID, "pid:[4026531836]");
+
+        // A reader in a container: another namespace, where the worker's id looks dead.
+        assert_eq!(db.reconcile_stale_running_as("pid:[4026532999]"), 0);
+        // A reader that cannot tell which namespace it is in must not guess either.
+        assert_eq!(db.reconcile_stale_running_as(""), 0);
+
+        let rec = db.get("run-host").unwrap().unwrap();
+        assert_eq!((rec.status.as_str(), rec.stage_label.as_str(), rec.bubble.as_str()), ("running", "BUILD", "working"));
+        assert_eq!(rec.pid_ns, "pid:[4026531836]");
+        assert!(db.list_events_for("run-host", 10).unwrap().is_empty());
+        remove_db(&path);
+    }
+
+    #[test]
+    fn reconcile_stops_dead_runs_recorded_in_the_readers_own_pid_namespace() {
+        let (path, db) = ns_temp_db("same");
+        put_quiet_running_row(&path, &db, "run-dead", DEAD_PID, "pid:[4026531836]");
+        put_quiet_running_row(&path, &db, "run-alive", std::process::id() as i64, "pid:[4026531836]");
+
+        assert_eq!(db.reconcile_stale_running_as("pid:[4026531836]"), 1);
+
+        let dead = db.get("run-dead").unwrap().unwrap();
+        assert_eq!((dead.status.as_str(), dead.stage_label.as_str()), ("stopped", "STALE"));
+        assert!(dead.bubble.contains("exited unexpectedly"));
+        assert_eq!(db.list_events_for("run-dead", 10).unwrap().len(), 1);
+        assert_eq!(db.get("run-alive").unwrap().unwrap().status, "running");
+        remove_db(&path);
+    }
+
+    #[test]
+    fn reconcile_treats_rows_without_a_pid_namespace_as_before() {
+        let (path, db) = ns_temp_db("empty");
+        put_quiet_running_row(&path, &db, "run-dead", DEAD_PID, "");
+        put_quiet_running_row(&path, &db, "run-nopid", 0, "");
+        put_quiet_running_row(&path, &db, "run-alive", std::process::id() as i64, "");
+        // Dead, but it reported within the last 5 s: left alone, as before.
+        put_quiet_running_row(&path, &db, "run-fresh", DEAD_PID, "");
+        Connection::open(&path)
+            .unwrap()
+            .execute("UPDATE instances SET updated_at = ?1 WHERE instance_id = 'run-fresh'", params![now_unix()])
+            .unwrap();
+
+        // Whatever the reader's namespace, and also when it has none (Windows, macOS).
+        assert_eq!(db.reconcile_stale_running_as("pid:[4026532999]"), 2);
+        assert_eq!(db.get("run-dead").unwrap().unwrap().status, "stopped");
+        assert_eq!(db.get("run-nopid").unwrap().unwrap().status, "stopped");
+        assert_eq!(db.get("run-alive").unwrap().unwrap().status, "running");
+        assert_eq!(db.get("run-fresh").unwrap().unwrap().status, "running");
+
+        put_quiet_running_row(&path, &db, "run-dead-2", DEAD_PID, "");
+        assert_eq!(db.reconcile_stale_running_as(""), 1);
+        assert_eq!(db.get("run-dead-2").unwrap().unwrap().status, "stopped");
+        remove_db(&path);
+    }
+
+    #[test]
+    fn reconcile_from_this_process_uses_its_own_pid_namespace() {
+        let (path, db) = ns_temp_db("own");
+        let own = crate::system::pid_namespace_id();
+        put_quiet_running_row(&path, &db, "run-mine", DEAD_PID, &own);
+        put_quiet_running_row(&path, &db, "run-elsewhere", DEAD_PID, "pid:[1]");
+
+        assert_eq!(db.reconcile_stale_running(), 1);
+        assert_eq!(db.get("run-mine").unwrap().unwrap().status, "stopped");
+        assert_eq!(db.get("run-elsewhere").unwrap().unwrap().status, "running");
+        remove_db(&path);
+    }
+
+    #[test]
+    fn old_schema_database_gains_pid_namespace_column_and_keeps_its_rows() {
+        std::env::set_var("WB_DISABLE_GLOBAL_REGISTRY", "0");
+        let path = std::env::temp_dir().join(format!("wb-pid-ns-migrate-{}.db", Uuid::new_v4().simple()));
+        let old = now_unix() - 60.0;
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(OLD_INSTANCES_SCHEMA).unwrap();
+            conn.execute(OLD_UPSERT, params!["run-old-dead", DEAD_PID, "running", old]).unwrap();
+            conn.execute(OLD_UPSERT, params!["run-old-done", 4242, "completed", old]).unwrap();
+            assert!(!has_column(&conn, "instances", "pid_ns"));
+        }
+
+        let db = RegistryDb::open(path.clone()).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        let columns: Vec<String> = conn
+            .prepare("SELECT name FROM pragma_table_info('instances') ORDER BY cid")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(columns.len(), 23);
+        assert_eq!(columns.last().map(String::as_str), Some("pid_ns"));
+
+        assert_eq!(db.list(10).unwrap().len(), 2);
+        let done = db.get("run-old-done").unwrap().unwrap();
+        assert_eq!((done.pid, done.status.as_str(), done.task.as_str(), done.pid_ns.as_str()), (4242, "completed", "old task", ""));
+        // Opening it again changes nothing.
+        let db = RegistryDb::open(path.clone()).unwrap();
+        assert_eq!(db.list(10).unwrap().len(), 2);
+        // An old row has no namespace, so a dead one is still cleaned up, by any reader.
+        assert_eq!(db.reconcile_stale_running_as("pid:[4026532999]"), 1);
+        assert_eq!(db.get("run-old-dead").unwrap().unwrap().status, "stopped");
+        remove_db(&path);
+    }
+
+    #[test]
+    fn an_older_wb_still_reads_and_writes_a_database_with_the_pid_namespace_column() {
+        let (path, db) = ns_temp_db("old-binary");
+        put_quiet_running_row(&path, &db, "run-new", 4242, "pid:[4026531836]");
+        let conn = Connection::open(&path).unwrap();
+
+        // Its read finds the 22 columns it names, at the positions it expects.
+        let (pid, status, checkpoint): (i64, String, String) = conn
+            .query_row(OLD_SELECT, params!["run-new"], |r| Ok((r.get(1)?, r.get(7)?, r.get(21)?)))
+            .unwrap();
+        assert_eq!((pid, status.as_str(), checkpoint.as_str()), (4242, "running", ""));
+
+        // Its write to a row the new wb made goes through and leaves the namespace as it was.
+        conn.execute(OLD_UPSERT, params!["run-new", 4343, "paused", now_unix()]).unwrap();
+        let rec = db.get("run-new").unwrap().unwrap();
+        assert_eq!((rec.pid, rec.status.as_str(), rec.pid_ns.as_str()), (4343, "paused", "pid:[4026531836]"));
+
+        // A run it starts itself has no namespace, so it is handled as before.
+        conn.execute(OLD_UPSERT, params!["run-by-old", DEAD_PID, "running", now_unix() - 60.0]).unwrap();
+        assert_eq!(db.get("run-by-old").unwrap().unwrap().pid_ns, "");
+        assert_eq!(db.reconcile_stale_running_as("pid:[4026532999]"), 1);
+        assert_eq!(db.get("run-by-old").unwrap().unwrap().status, "stopped");
+        remove_db(&path);
+    }
+
+    #[test]
+    fn a_worker_records_its_pid_namespace_with_its_pid() {
+        let (path, db) = ns_temp_db("claim");
+        put_quiet_running_row(&path, &db, "run-resumed", 4242, "pid:[1]");
+        let mut rec = db.get("run-resumed").unwrap().unwrap();
+
+        rec.claim_for_this_process();
+        assert_eq!(rec.pid, std::process::id() as i64);
+        assert_eq!(rec.pid_ns, crate::system::pid_namespace_id());
+        db.upsert(&rec).unwrap();
+
+        let stored = db.get("run-resumed").unwrap().unwrap();
+        assert_eq!((stored.pid, stored.pid_ns), (rec.pid, rec.pid_ns));
+        remove_db(&path);
     }
 
     #[test]

@@ -389,6 +389,7 @@ mod tests {
             started_at: updated_at,
             updated_at,
             checkpoint_json: String::new(),
+            pid_ns: String::new(),
         }
     }
 
