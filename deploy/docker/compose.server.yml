@@ -1,0 +1,51 @@
+# Server mode: Eva in Docker as your own user, with your home folder, so she can use the tools
+# already installed there (agent command-line tools, git, SSH keys, their sign-ins).
+#
+# Start it with deploy/docker/server-up.sh, which sets EVA_UID, EVA_GID and EVA_DATA_DIR and
+# creates the data folder first. Read "server mode" in docs/hosting.md before you use it: this
+# container is packaging, not a sandbox.
+#
+# This file stands alone. It is not combined with the docker-compose.yml in the repository root.
+name: eva-server
+
+services:
+  eva:
+    # Set EVA_IMAGE to run an image you built yourself, for example `docker build -t eva-local .`
+    image: "${EVA_IMAGE:-ghcr.io/jamesarslan/eva-agent-workspace:latest}"
+    container_name: "${EVA_CONTAINER:-eva-server}"
+    restart: unless-stopped
+    # The server's own network: Eva reaches what the server reaches, and listens on the server's
+    # addresses. There is no port list, because nothing is published: Eva binds the port herself.
+    network_mode: host
+    # The server's own process list. The run list in your home folder (~/.workbench-cli) is
+    # shared with runs you start outside the container, and `wb` tells whether a run is still
+    # going by looking for its process. In a process list of its own it finds none, and marks a
+    # run that is still working as stopped.
+    pid: host
+    # Your own user, so the files Eva writes in your home folder belong to you.
+    user: "${EVA_UID:?Set EVA_UID to your user id (id -u), or start with deploy/docker/server-up.sh}:${EVA_GID:?Set EVA_GID to your group id (id -g), or start with deploy/docker/server-up.sh}"
+    # Needed only where SELinux is enforcing (Fedora, RHEL and relatives): without it the
+    # container may not read the home folder. It switches off SELinux confinement for this
+    # container. Elsewhere it changes nothing. Never relabel a home folder with the z or Z mount
+    # option instead: that rewrites the label of every file in it.
+    security_opt:
+      - label=disable
+    environment:
+      HOME: "${HOME}"
+      # The image's own programs first, so an older eva or wb in ~/.local/bin is never picked.
+      PATH: "/usr/local/bin:/usr/bin:/bin:${HOME}/.local/bin"
+      EVA_HOME: /data
+      EVA_PORT: "${EVA_PORT:-4310}"
+    volumes:
+      - "${EVA_DATA_DIR:?Set EVA_DATA_DIR to the folder for Eva's data, or start with deploy/docker/server-up.sh}:/data"
+      # Your home folder at the same path as on the server, so paths mean the same in both.
+      - "${HOME}:${HOME}"
+      # So ssh, git and the agent tools find a name for your user id.
+      - /etc/passwd:/etc/passwd:ro
+      - /etc/group:/etc/group:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:$${EVA_PORT:-4310}/api/health >/dev/null"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
