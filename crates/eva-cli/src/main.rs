@@ -2,6 +2,7 @@
 //! `eva-hardware`, `eva-catalog`, `eva-recommend`, `eva-machines`, and `eva-harness`.
 #![forbid(unsafe_code)]
 
+mod connect_cmd;
 mod daemon_client;
 mod engines_cmd;
 mod factory_cmd;
@@ -85,6 +86,10 @@ const COMMAND_GROUPS: &[HelpCommandGroup] = &[
             HelpCommandEntry {
                 name: "phone",
                 summary: "Connect the iPhone app to this computer",
+            },
+            HelpCommandEntry {
+                name: "connect",
+                summary: "Connect a browser on another computer",
             },
             HelpCommandEntry {
                 name: "doctor",
@@ -222,6 +227,7 @@ Chat (start here):
   setup       Set up Eva on this computer, remove it, or copy the sign-in token
   open        Open Eva's web interface in your default browser
   phone       Connect the iPhone app to this computer
+  connect     Connect a browser on another computer
   doctor      Run health checks on this computer
   level       Show or change how much Eva may do on this computer without asking
   templates   Browse starter templates for chat, work, and code factories
@@ -297,6 +303,9 @@ enum Command {
 
     /// Connect the iPhone app to this computer: show a code to scan, then wait for the phone.
     Phone(phone_cmd::PhoneArgs),
+
+    /// Connect a browser on another computer: show a one-time link, then wait for the browser.
+    Connect(connect_cmd::ConnectArgs),
 
     /// Show or change who does the work for new runs, and Eva's first pick.
     Route(eva_control::RouteArgs),
@@ -844,13 +853,18 @@ fn run_main() -> io::Result<ExitCode> {
 
     // Everything except the two commands that may raise the safety level marks itself, so whatever
     // it starts (chat commands, workers, checks) cannot raise the level through `eva level`.
-    // `eva phone` does not mark itself either: it checks the mark, because handing a phone the
-    // sign-in token needs a person at the computer. It starts nothing.
+    // `eva phone` and `eva connect` do not mark themselves either: they check the mark, because
+    // handing a phone or a browser the sign-in token needs a person at the computer. They start
+    // nothing.
     // `eva route` does not mark itself either: it checks the mark, because changing who does the
     // work (for instance away from Antigravity only) needs a person at the computer.
     if !matches!(
         cli.command,
-        Command::Level(_) | Command::Setup(_) | Command::Phone(_) | Command::Route(_)
+        Command::Level(_)
+            | Command::Setup(_)
+            | Command::Phone(_)
+            | Command::Connect(_)
+            | Command::Route(_)
     ) {
         eva_worklevel::mark_started_by_eva();
     }
@@ -860,6 +874,7 @@ fn run_main() -> io::Result<ExitCode> {
         Command::Service(args) => service_cmd::run_service(args, cli.json, &style),
         Command::Open(args) => open_cmd::run_open(args, cli.json, &style),
         Command::Phone(args) => phone_cmd::run_phone(args, cli.json),
+        Command::Connect(args) => connect_cmd::run_connect(args, cli.json),
         Command::Route(args) => {
             route_cmd::run_route(args, cli.json, eva_worklevel::started_by_eva())
         }

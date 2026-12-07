@@ -56,7 +56,7 @@ eva phone forget <url>
 - `--name` is the name the phone shows for this computer. By default it is the computer's host name.
 - `--no-wait` prints the code and exits.
 - `--no-qr` prints the link without drawing the code, for terminals that cannot show it.
-- `eva phone status` says whether a code is waiting, which phone connected last, and which addresses are saved.
+- `eva phone status` says whether a code is waiting, which phone connected last (or which browser, after `eva connect`), and which addresses are saved.
 
 When the phone has no address it could use, `eva phone` prints the three ways to make the computer reachable and exits with code `2`; no code is made.
 
@@ -105,7 +105,7 @@ Eva runs fine on a computer with no screen. Everything below happens in your SSH
 
 ## What the code is, and what it is not
 
-- The code is 128 random bits from the operating system, written as 32 characters. It works **once** and for **10 minutes**. A new code replaces one that is still waiting. Five wrong codes cancel the waiting one; after ten failed tries in ten minutes from one address, Eva answers "too many tries" for a while.
+- The code is 128 random bits from the operating system, written as 32 characters. It works **once** and for **10 minutes**. A new code replaces one that is still waiting; that includes a code made by `eva connect` for a browser on another computer ([Run Eva on a server](server.md)), because only one code waits at a time. Five wrong codes cancel the waiting one; after ten failed tries in ten minutes from one address, Eva answers "too many tries" for a while.
 - The code is not the sign-in token. When the phone hands over the right code, Eva gives it the **same sign-in token** the web interface uses. Anyone holding the code within those 10 minutes can do that, so treat the drawn code like a password while it is on screen. To take access away from a phone later, change the token (see [Maintenance](maintenance.md#rotating-eva_api_bearer_token)); every phone and browser then signs in again.
 - Only a person can hand out a code: when Eva itself started `eva phone` (a worker, a chat command or a check), it refuses.
 - Eva writes `phone_paired` and the phone's name to its audit trail. The token and the code are never written to a log.

@@ -13,6 +13,9 @@
 //!
 //! The link carries a one-time code, never the sign-in token. The daemon hands the token over
 //! only to a phone that sends the code back while it is still waiting (`POST /api/pair/claim`).
+//!
+//! A browser on another computer connects with the same kind of code. Its link is an ordinary
+//! address of Eva's web interface with the code after the `#` ([`browser_link`]).
 #![forbid(unsafe_code)]
 
 use std::env;
@@ -488,6 +491,15 @@ pub fn build_link(name: &str, urls: &[String], code: &str) -> String {
     link
 }
 
+/// The link a browser on another computer opens to connect with a one-time code:
+/// `<base>/app/#pair=<code>`.
+///
+/// The code sits after the `#`, the part of an address a browser keeps to itself and never
+/// sends to a server, so it does not end up in a request line or a proxy's log.
+pub fn browser_link(base_url: &str, code: &str) -> String {
+    format!("{}/app/#pair={code}", base_url.trim_end_matches('/'))
+}
+
 /// A pairing link read back.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PairLink {
@@ -896,6 +908,40 @@ mod tests {
         assert_eq!(
             parse_link(&build_link("x", &many, "c")).unwrap().urls.len(),
             MAX_URLS
+        );
+    }
+
+    #[test]
+    fn browser_link_points_at_the_app_and_keeps_the_code_after_the_hash() {
+        let code = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            browser_link("http://192.168.1.20:4310", code),
+            format!("http://192.168.1.20:4310/app/#pair={code}")
+        );
+        // A trailing slash on the address does not double up.
+        assert_eq!(
+            browser_link("https://eva.example.com/", code),
+            format!("https://eva.example.com/app/#pair={code}")
+        );
+        assert_eq!(
+            browser_link("http://[fd00::20]:4310", code),
+            format!("http://[fd00::20]:4310/app/#pair={code}")
+        );
+        // The code comes after the `#`, never in the path or the query.
+        let link = browser_link("https://eva.example.com", code);
+        let (before, after) = link.split_once('#').unwrap();
+        assert_eq!(before, "https://eva.example.com/app/");
+        assert_eq!(after, format!("pair={code}"));
+        assert!(!before.contains(code) && !before.contains('?'));
+        // The address kind is still read from the link's host.
+        assert_eq!(
+            classify_url("http://192.168.1.20:4310"),
+            AddressKind::SameNetwork
+        );
+        // The phone's link is a different thing and is not changed by this one.
+        assert!(
+            build_link("studio", &["https://eva.example.com".to_string()], code)
+                .starts_with("eva://pair?v=1&name=studio&u=")
         );
     }
 

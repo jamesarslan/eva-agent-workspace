@@ -2,10 +2,15 @@
 //! the phone scans the pairing link and sends the code back to `POST /api/pair/claim`, and gets
 //! this install's sign-in token in return.
 //!
+//! A browser on another computer connects the same way: `eva connect` asks for a code with
+//! `"for": "browser"`, and the web interface's sign-in page sends that code to the same claim
+//! route. Who the code was made for is remembered with the code, never taken from the claimant.
+//!
 //! - `POST /api/local/phone/pair` (token): make a code and the link with every address a phone
 //!   can use; extra `urls` in the body are checked and saved in `<EVA_HOME>/phone-addresses.json`.
-//! - `GET /api/local/phone/pair` (token): whether a code is waiting, the last phone that
-//!   connected and the saved addresses. Never the code.
+//!   With `"for": "browser"` the answer also lists one web link per address.
+//! - `GET /api/local/phone/pair` (token): whether a code is waiting and for what, the last
+//!   phone or browser that connected and the saved addresses. Never the code.
 //! - `DELETE /api/local/phone/pair` (token): cancel the waiting code.
 //! - `DELETE /api/local/phone/addresses` (token): forget a saved address.
 //! - `POST /api/pair/claim` (no token): trade the code for the sign-in token.
@@ -36,6 +41,47 @@ pub(crate) const CLAIM_WINDOW: Duration = Duration::from_secs(600);
 pub(crate) const CLAIM_BODY_LIMIT: usize = 2048;
 const DEVICE_NAME_MAX: usize = 64;
 const DEFAULT_DEVICE_NAME: &str = "iPhone";
+const DEFAULT_BROWSER_NAME: &str = "Browser";
+
+/// What a code was made for. Set by the token-protected start, never by the claimant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PairKind {
+    Phone,
+    Browser,
+}
+
+impl PairKind {
+    /// `"for": "browser"` in the start body means a browser; anything else, or nothing, a phone.
+    fn from_body(body: &Value) -> Self {
+        match body.get("for").and_then(Value::as_str) {
+            Some("browser") => PairKind::Browser,
+            _ => PairKind::Phone,
+        }
+    }
+
+    /// The value used in JSON, and the actor in the audit trail.
+    fn id(self) -> &'static str {
+        match self {
+            PairKind::Phone => "phone",
+            PairKind::Browser => "browser",
+        }
+    }
+
+    /// The name remembered when the claimant gives none.
+    fn default_device_name(self) -> &'static str {
+        match self {
+            PairKind::Phone => DEFAULT_DEVICE_NAME,
+            PairKind::Browser => DEFAULT_BROWSER_NAME,
+        }
+    }
+
+    fn audit_action(self) -> &'static str {
+        match self {
+            PairKind::Phone => "phone_paired",
+            PairKind::Browser => "browser_paired",
+        }
+    }
+}
 
 /// Most of a refused request's body that is read (and thrown away) before answering.
 pub(crate) const DRAIN_LIMIT: usize = 1 << 20;
@@ -93,6 +139,7 @@ async fn read_capped(body: Body, cap: usize) -> Option<Vec<u8>> {
 
 struct Waiting {
     code: String,
+    kind: PairKind,
     name: String,
     expires: Instant,
     expires_at: String,
@@ -108,6 +155,7 @@ impl Waiting {
 #[derive(Clone)]
 struct LastClaim {
     device_name: String,
+    kind: PairKind,
     at: String,
 }
 
@@ -202,6 +250,15 @@ fn notes_for(listen: &eva_pair::Listening, urls: &[String]) -> Vec<String> {
     notes
 }
 
+/// Whether a start hands out a code.
+///
+/// A phone needs an address in the link it scans. A browser can be handed the code by itself:
+/// the person opens Eva at an address they already use (a forwarded port, say) and pastes it.
+/// That only makes sense when Eva listens beyond this computer.
+fn hands_out_code(kind: PairKind, has_address: bool, loopback_only: bool) -> bool {
+    has_address || (kind == PairKind::Browser && !loopback_only)
+}
+
 /// `POST /api/local/phone/pair`
 pub(crate) async fn api_start(
     State(st): State<AppState>,
@@ -211,14 +268,18 @@ pub(crate) async fn api_start(
     if let Err(e) = crate::factories_api::owner(&st.cfg, &headers) {
         return e;
     }
+    let body = body.map(|Json(v)| v).unwrap_or(Value::Null);
+    let kind = PairKind::from_body(&body);
     if crate::normalize_bearer(st.api_bearer.as_deref()).is_none() {
         return err(
             StatusCode::CONFLICT,
             "no_sign_in_token",
-            "No sign-in token is set, so a phone cannot sign in. Run `eva setup` on this computer to make one.",
+            match kind {
+                PairKind::Phone => "No sign-in token is set, so a phone cannot sign in. Run `eva setup` on this computer to make one.",
+                PairKind::Browser => "No sign-in token is set, so a browser on another computer cannot sign in. Run `eva setup` on this computer to make one.",
+            },
         );
     }
-    let body = body.map(|Json(v)| v).unwrap_or(Value::Null);
     let mut new_urls: Vec<String> = Vec::new();
     match body.get("urls") {
         None | Some(Value::Null) => {}
@@ -293,10 +354,10 @@ pub(crate) async fn api_start(
     let notes = notes_for(&listen, &urls);
     let listening = json!({ "bind": listen.bind, "loopback_only": listen.loopback_only });
 
-    if urls.is_empty() {
+    if !hands_out_code(kind, !urls.is_empty(), listen.loopback_only) {
         // Nothing can reach this computer: no code is handed out, and an older one stops working.
         st.phone.lock().waiting = None;
-        return Json(json!({
+        let mut answer = json!({
             "code": Value::Null,
             "link": Value::Null,
             "urls": [],
@@ -307,21 +368,31 @@ pub(crate) async fn api_start(
             "qr_svg": Value::Null,
             "listening": listening,
             "notes": notes,
-        }))
-        .into_response();
+        });
+        if kind == PairKind::Browser {
+            answer["for"] = json!(kind.id());
+            answer["browser_links"] = json!([]);
+        }
+        return Json(answer).into_response();
     }
 
     let code = match eva_pair::new_code() {
         Ok(c) => c,
         Err(msg) => return err(StatusCode::INTERNAL_SERVER_ERROR, "no_random", &msg),
     };
-    let link = eva_pair::build_link(&name, &urls, &code);
-    let Some(qr_svg) = eva_pair::qr_svg(&link) else {
-        return err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "qr_failed",
-            "The link is too long to draw as a code.",
-        );
+    // With no address there is nothing for a phone to scan, so there is no link and no picture.
+    let (link, qr_svg) = if urls.is_empty() {
+        (Value::Null, Value::Null)
+    } else {
+        let link = eva_pair::build_link(&name, &urls, &code);
+        let Some(qr_svg) = eva_pair::qr_svg(&link) else {
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "qr_failed",
+                "The link is too long to draw as a code.",
+            );
+        };
+        (json!(link), json!(qr_svg))
     };
     let ttl = st.phone.ttl;
     let expires_at = (Utc::now()
@@ -329,12 +400,13 @@ pub(crate) async fn api_start(
     .to_rfc3339_opts(SecondsFormat::Secs, true);
     st.phone.lock().waiting = Some(Waiting {
         code: code.clone(),
+        kind,
         name: name.clone(),
         expires: Instant::now() + ttl,
         expires_at: expires_at.clone(),
         wrong: 0,
     });
-    Json(json!({
+    let mut answer = json!({
         "code": code,
         "link": link,
         "urls": urls,
@@ -345,8 +417,23 @@ pub(crate) async fn api_start(
         "qr_svg": qr_svg,
         "listening": listening,
         "notes": notes,
-    }))
-    .into_response()
+    });
+    // Only a start that asked for a browser gets the two extra fields, so the answer to every
+    // other caller is what it always was.
+    if kind == PairKind::Browser {
+        answer["for"] = json!(kind.id());
+        answer["browser_links"] = Value::Array(
+            urls.iter()
+                .map(|u| {
+                    json!({
+                        "url": eva_pair::browser_link(u, &code),
+                        "kind": eva_pair::classify_url(u).id(),
+                    })
+                })
+                .collect(),
+        );
+    }
+    Json(answer).into_response()
 }
 
 /// `GET /api/local/phone/pair`
@@ -354,10 +441,18 @@ pub(crate) async fn api_status(State(st): State<AppState>, headers: HeaderMap) -
     if let Err(e) = crate::factories_api::owner(&st.cfg, &headers) {
         return e;
     }
-    let (waiting, expires_at, last_claim) = {
+    let (waiting, expires_at, waiting_for, last_claim) = {
         let mut inner = st.phone.lock();
-        let live = inner.live(Instant::now()).map(|w| w.expires_at.clone());
-        (live.is_some(), live, inner.last_claim.clone())
+        let live = inner
+            .live(Instant::now())
+            .map(|w| (w.expires_at.clone(), w.kind));
+        let (expires_at, kind) = live.unzip();
+        (
+            expires_at.is_some(),
+            expires_at,
+            kind,
+            inner.last_claim.clone(),
+        )
     };
     let home = st.db.data_dir();
     let saved = tokio::task::spawn_blocking(move || eva_pair::load_saved_urls(&home))
@@ -366,7 +461,10 @@ pub(crate) async fn api_status(State(st): State<AppState>, headers: HeaderMap) -
     Json(json!({
         "waiting": waiting,
         "expires_at": expires_at,
-        "last_claim": last_claim.map(|c| json!({ "device_name": c.device_name, "at": c.at })),
+        "waiting_for": waiting_for.map(PairKind::id),
+        "last_claim": last_claim.map(|c| {
+            json!({ "device_name": c.device_name, "kind": c.kind.id(), "at": c.at })
+        }),
         "saved_urls": saved,
     }))
     .into_response()
@@ -445,6 +543,8 @@ enum Outcome {
     Paired {
         token: Arc<str>,
         server_name: String,
+        kind: PairKind,
+        device_name: String,
     },
     Refused(StatusCode, &'static str),
 }
@@ -480,13 +580,14 @@ pub(crate) async fn api_claim(State(st): State<AppState>, req: Request) -> Respo
             "Send the code as JSON: {\"code\": \"...\", \"device_name\": \"...\"}.",
         );
     };
-    let device_name = parsed
+    // The name the claimant gives for itself; what it is (a phone or a browser) comes from the
+    // waiting code below, never from the claimant.
+    let given_name = parsed
         .as_ref()
         .and_then(|v| v.get("device_name"))
         .and_then(Value::as_str)
         .map(|s| eva_pair::clean_text(s, DEVICE_NAME_MAX))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_DEVICE_NAME.to_string());
+        .filter(|s| !s.is_empty());
 
     let outcome = {
         let mut inner = st.phone.lock();
@@ -508,13 +609,18 @@ pub(crate) async fn api_claim(State(st): State<AppState>, req: Request) -> Respo
                 };
                 match crate::normalize_bearer(st.api_bearer.as_deref()) {
                     Some(token) => {
+                        let device_name =
+                            given_name.unwrap_or_else(|| w.kind.default_device_name().to_string());
                         inner.last_claim = Some(LastClaim {
                             device_name: device_name.clone(),
+                            kind: w.kind,
                             at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
                         });
                         Outcome::Paired {
                             token: Arc::from(token),
                             server_name: w.name,
+                            kind: w.kind,
+                            device_name,
                         }
                     }
                     None => Outcome::Refused(StatusCode::GONE, GONE_MSG),
@@ -524,10 +630,18 @@ pub(crate) async fn api_claim(State(st): State<AppState>, req: Request) -> Respo
     };
 
     match outcome {
-        Outcome::Paired { token, server_name } => {
+        Outcome::Paired {
+            token,
+            server_name,
+            kind,
+            device_name,
+        } => {
             limiter.record_success(&key);
-            st.db
-                .append_audit("phone", "phone_paired", &format!("device={device_name}"));
+            st.db.append_audit(
+                kind.id(),
+                kind.audit_action(),
+                &format!("device={device_name}"),
+            );
             Json(json!({ "token": &*token, "server_name": server_name, "version": crate::VERSION }))
                 .into_response()
         }
@@ -724,6 +838,263 @@ mod tests {
         .unwrap();
     }
 
+    fn start(pair: &str, body: Value) -> Value {
+        let (s, _, text) = call("POST", pair, Some(TOKEN), Some(body));
+        assert_eq!(s, 200, "{text}");
+        assert!(!text.contains(TOKEN), "a start never carries the token");
+        js(&text)
+    }
+
+    fn keys(v: &Value) -> Vec<&str> {
+        let mut k: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        k.sort_unstable();
+        k
+    }
+
+    #[tokio::test]
+    async fn a_browser_pairing_is_remembered_and_audited_as_a_browser() {
+        let (st, _scratch) = state("127.0.0.1:4310", Some(TOKEN), PhonePairing::default());
+        let db = st.db.clone();
+        let base = serve(crate::build_router(st)).await;
+        let codes = tokio::task::spawn_blocking(move || {
+            let pair = format!("{base}/api/local/phone/pair");
+            let claim_url = format!("{base}/api/pair/claim");
+            let b = start(
+                &pair,
+                json!({ "for": "browser", "urls": ["https://eva.example.com"] }),
+            );
+            let code = b["code"].as_str().unwrap().to_string();
+            assert_eq!(b["for"], "browser");
+            assert_eq!(
+                b["browser_links"],
+                json!([{
+                    "url": format!("https://eva.example.com/app/#pair={code}"),
+                    "kind": "internet",
+                }])
+            );
+            // The phone's link keeps its shape; the browser's is the extra one.
+            assert_eq!(
+                eva_pair::parse_link(b["link"].as_str().unwrap())
+                    .unwrap()
+                    .code,
+                code
+            );
+
+            let (_, _, text) = call("GET", &pair, Some(TOKEN), None);
+            assert!(!text.contains(&code), "status never shows the code: {text}");
+            let b = js(&text);
+            assert_eq!(
+                (&b["waiting"], &b["waiting_for"]),
+                (&json!(true), &json!("browser"))
+            );
+
+            // A browser that gives no name is remembered as "Browser", not as "iPhone".
+            let (s, _, text) = call("POST", &claim_url, None, Some(json!({ "code": code })));
+            assert_eq!(s, 200, "{text}");
+            let b = js(&text);
+            assert_eq!(keys(&b), ["server_name", "token", "version"]);
+            assert_eq!(b["token"], TOKEN);
+            let (_, _, text) = call("GET", &pair, Some(TOKEN), None);
+            let b = js(&text);
+            assert_eq!(b["waiting"], false);
+            assert!(b["waiting_for"].is_null());
+            assert_eq!(b["last_claim"]["device_name"], "Browser");
+            assert_eq!(b["last_claim"]["kind"], "browser");
+            assert!(b["last_claim"]["at"].is_string());
+
+            // What the claimant says about itself does not change what the code was made for.
+            let second = start(
+                &pair,
+                json!({ "for": "browser", "urls": ["https://eva.example.com"] }),
+            );
+            let second = second["code"].as_str().unwrap().to_string();
+            let (s, _, text) = call(
+                "POST",
+                &claim_url,
+                None,
+                Some(json!({
+                    "code": second,
+                    "device_name": "Firefox on Linux",
+                    "for": "phone",
+                    "kind": "phone",
+                })),
+            );
+            assert_eq!(s, 200, "{text}");
+            let (_, _, text) = call("GET", &pair, Some(TOKEN), None);
+            let b = js(&text);
+            assert_eq!(b["last_claim"]["device_name"], "Firefox on Linux");
+            assert_eq!(b["last_claim"]["kind"], "browser");
+            (code, second)
+        })
+        .await
+        .unwrap();
+
+        let audit = db.list_audit(20).unwrap();
+        let mut details: Vec<&str> = audit
+            .iter()
+            .filter(|a| a.action == "browser_paired")
+            .map(|a| {
+                assert_eq!(a.actor, "browser");
+                a.detail.as_str()
+            })
+            .collect();
+        details.sort_unstable();
+        assert_eq!(details, ["device=Browser", "device=Firefox on Linux"]);
+        assert!(
+            !audit.iter().any(|a| a.action == "phone_paired"),
+            "a browser is not written down as a phone"
+        );
+        for row in &audit {
+            assert!(!row.detail.contains(TOKEN));
+            assert!(!row.detail.contains(&codes.0) && !row.detail.contains(&codes.1));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_start_without_for_stays_a_phone_pairing_and_the_claim_answer_is_unchanged() {
+        let (st, _scratch) = state("127.0.0.1:4310", Some(TOKEN), PhonePairing::default());
+        let db = st.db.clone();
+        let base = serve(crate::build_router(st)).await;
+        tokio::task::spawn_blocking(move || {
+            let pair = format!("{base}/api/local/phone/pair");
+            let claim_url = format!("{base}/api/pair/claim");
+            // The start answer has exactly the fields it had before browsers could connect.
+            let before = [
+                "addresses",
+                "code",
+                "expires_at",
+                "link",
+                "listening",
+                "name",
+                "notes",
+                "qr_svg",
+                "ttl_seconds",
+                "urls",
+            ];
+            // Anything but the text "browser" is a phone, as if `for` were not there.
+            for body in [
+                json!({ "urls": ["https://eva.example.com"] }),
+                json!({ "for": "phone" }),
+                json!({ "for": "tablet" }),
+                json!({ "for": 7 }),
+                json!({ "for": null }),
+            ] {
+                let b = start(&pair, body.clone());
+                assert_eq!(keys(&b), before, "{body}");
+                assert!(b["link"].as_str().unwrap().starts_with("eva://pair?v=1&"));
+                let (_, _, text) = call("GET", &pair, Some(TOKEN), None);
+                assert_eq!(js(&text)["waiting_for"], "phone", "{body}");
+            }
+
+            let b = start(&pair, json!({ "name": "studio" }));
+            let code = b["code"].as_str().unwrap().to_string();
+            // A phone that gives no name is still remembered as "iPhone".
+            let (s, _, text) = call("POST", &claim_url, None, Some(json!({ "code": code })));
+            assert_eq!(s, 200, "{text}");
+            assert_eq!(
+                js(&text),
+                json!({ "token": TOKEN, "server_name": "studio", "version": crate::VERSION })
+            );
+            let (_, _, text) = call("GET", &pair, Some(TOKEN), None);
+            let b = js(&text);
+            assert_eq!(b["last_claim"]["device_name"], "iPhone");
+            assert_eq!(b["last_claim"]["kind"], "phone");
+
+            // The refusals read as before, word for word.
+            let (s, _, text) = call("POST", &claim_url, None, Some(json!({ "code": code })));
+            assert_eq!(s, 410);
+            assert_eq!(js(&text), json!({ "error": GONE_MSG }));
+            let again = start(&pair, json!({}));
+            let (s, _, text) = claim(&base, "0123456789abcdef0123456789abcdef");
+            assert_eq!(s, 403);
+            assert_eq!(js(&text), json!({ "error": WRONG_MSG }));
+            assert!(again["code"].is_string());
+        })
+        .await
+        .unwrap();
+
+        let audit = db.list_audit(20).unwrap();
+        let row = audit
+            .iter()
+            .find(|a| a.action == "phone_paired")
+            .expect("audit line");
+        assert_eq!(
+            (row.actor.as_str(), row.detail.as_str()),
+            ("phone", "device=iPhone")
+        );
+        assert!(!audit.iter().any(|a| a.action == "browser_paired"));
+    }
+
+    #[tokio::test]
+    async fn a_browser_pairing_replaces_a_waiting_phone_code() {
+        let (st, _scratch) = state("127.0.0.1:4310", Some(TOKEN), PhonePairing::default());
+        let base = serve(crate::build_router(st)).await;
+        tokio::task::spawn_blocking(move || {
+            let pair = format!("{base}/api/local/phone/pair");
+            let code_of = |b: Value| b["code"].as_str().unwrap().to_string();
+            let status = || js(&call("GET", &pair, Some(TOKEN), None).2);
+
+            let phone = code_of(start(&pair, json!({ "urls": ["https://eva.example.com"] })));
+            assert_eq!(status()["waiting_for"], "phone");
+            let browser = code_of(start(&pair, json!({ "for": "browser" })));
+            assert_ne!(phone, browser);
+            assert_eq!(status()["waiting_for"], "browser");
+
+            // Only one code waits: the phone's no longer works, and the browser's does.
+            let (s, _, text) = claim(&base, &phone);
+            assert_eq!(s, 403, "{text}");
+            assert!(!text.contains(TOKEN));
+            let (s, _, text) = claim(&base, &browser);
+            assert_eq!(s, 200, "{text}");
+            let st = status();
+            assert_eq!(st["waiting"], false);
+            // The code was made for a browser, whatever the claimant calls itself.
+            assert_eq!(st["last_claim"]["kind"], "browser");
+            assert_eq!(st["last_claim"]["device_name"], "Demo iPhone");
+
+            // And the other way round: a phone code replaces a waiting browser code.
+            let browser = code_of(start(&pair, json!({ "for": "browser" })));
+            let phone = code_of(start(&pair, json!({})));
+            assert_eq!(status()["waiting_for"], "phone");
+            assert_eq!(claim(&base, &browser).0, 403);
+            assert_eq!(claim(&base, &phone).0, 200);
+            assert_eq!(status()["last_claim"]["kind"], "phone");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_browser_start_with_no_address_gets_a_code_only_beyond_this_computer() {
+        // With an address, everyone gets a code.
+        assert!(hands_out_code(PairKind::Phone, true, true));
+        assert!(hands_out_code(PairKind::Browser, true, true));
+        // Without one, a phone never does: its link would lead nowhere.
+        assert!(!hands_out_code(PairKind::Phone, false, false));
+        assert!(!hands_out_code(PairKind::Phone, false, true));
+        // A browser does when Eva listens beyond this computer (the code can be pasted)...
+        assert!(hands_out_code(PairKind::Browser, false, false));
+        // ...and not when Eva listens only on this computer.
+        assert!(!hands_out_code(PairKind::Browser, false, true));
+
+        let (st, _scratch) = state("127.0.0.1:4310", Some(TOKEN), PhonePairing::default());
+        let base = serve(crate::build_router(st)).await;
+        tokio::task::spawn_blocking(move || {
+            let pair = format!("{base}/api/local/phone/pair");
+            let b = start(&pair, json!({ "for": "browser" }));
+            assert!(b["code"].is_null() && b["link"].is_null() && b["qr_svg"].is_null());
+            assert_eq!(b["for"], "browser");
+            assert_eq!(b["browser_links"], json!([]));
+            assert_eq!(b["listening"]["loopback_only"], true);
+            let (_, _, text) = call("GET", &pair, Some(TOKEN), None);
+            let b = js(&text);
+            assert_eq!(b["waiting"], false);
+            assert!(b["waiting_for"].is_null());
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn wrong_codes_are_refused_five_cancel_and_ten_failures_lock_the_caller_out() {
         let (st, _scratch) = state("127.0.0.1:4310", Some(TOKEN), PhonePairing::default());
@@ -899,6 +1270,23 @@ mod tests {
             );
             assert_eq!(s, 409, "{text}");
             assert!(js(&text)["error"].as_str().unwrap().contains("eva setup"));
+            assert!(js(&text)["error"].as_str().unwrap().contains("a phone"));
+            // Asked for a browser, the same refusal does not talk about a phone.
+            let (s, _, text) = call(
+                "POST",
+                &format!("{base}/api/local/phone/pair"),
+                None,
+                Some(json!({ "for": "browser" })),
+            );
+            assert_eq!(s, 409, "{text}");
+            let b = js(&text);
+            assert_eq!(b["code"], "no_sign_in_token");
+            let said = b["error"].as_str().unwrap();
+            assert!(
+                said.contains("eva setup") && said.contains("a browser"),
+                "{said}"
+            );
+            assert!(!said.contains("phone"), "{said}");
         })
         .await
         .unwrap();

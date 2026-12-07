@@ -904,6 +904,52 @@ export function cancelPhonePair() {
   return request("/api/local/phone/pair", { method: "DELETE" });
 }
 
+// --- Connect this browser with a one-time code from `eva connect` ---
+
+const PAIR_CODE = /^[0-9a-f]{32}$/i;
+const PAIR_MARK = "#pair=";
+
+// The one-time code in a link from `eva connect` (it ends in `#pair=` and the code) or in a bare
+// 32-character code; "" for anything else, such as an access token.
+export function pairCodeFromText(text) {
+  const raw = String(text || "").trim();
+  const at = raw.toLowerCase().lastIndexOf(PAIR_MARK);
+  const code = at >= 0 ? raw.slice(at + PAIR_MARK.length) : raw;
+  return PAIR_CODE.test(code) ? code.toLowerCase() : "";
+}
+
+// A plain name for this browser, like "Firefox on Linux". Eva shows it as the last browser that
+// connected and writes it to its audit trail.
+export function browserDeviceName(userAgent = "") {
+  const ua = String(userAgent || (typeof navigator !== "undefined" && navigator.userAgent) || "");
+  let browser = "Browser";
+  if (/\bEdg(e|A|iOS)?\//.test(ua)) browser = "Edge";
+  else if (/\bOPR\//.test(ua)) browser = "Opera";
+  else if (/\b(Firefox|FxiOS)\//.test(ua)) browser = "Firefox";
+  else if (/\bChromium\//.test(ua)) browser = "Chromium";
+  else if (/(Chrome|CriOS)\//.test(ua)) browser = "Chrome";
+  else if (/\bSafari\//.test(ua)) browser = "Safari";
+  let system = "";
+  if (/\biPhone\b/.test(ua)) system = "iPhone";
+  else if (/\biPad\b/.test(ua)) system = "iPad";
+  else if (/\bAndroid\b/.test(ua)) system = "Android";
+  else if (/\bWindows\b/.test(ua)) system = "Windows";
+  else if (/\bCrOS\b/.test(ua)) system = "ChromeOS";
+  else if (/\bMac OS X\b|\bMacintosh\b/.test(ua)) system = "macOS";
+  else if (/\bLinux\b|\bX11\b/.test(ua)) system = "Linux";
+  return (system ? browser + " on " + system : browser).slice(0, 64);
+}
+
+// Trades the one-time code for the sign-in token. It is sent without a token, because this
+// browser has none yet; the code works once.
+export function claimPairCode(code, deviceName = browserDeviceName()) {
+  return request("/api/pair/claim", {
+    method: "POST",
+    body: { code: String(code || ""), device_name: String(deviceName || "").slice(0, 64) },
+    skipAuth: true,
+  });
+}
+
 // --- Maintenance & updates ---
 
 export function fetchUpdateStatus() {

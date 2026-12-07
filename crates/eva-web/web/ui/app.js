@@ -3,6 +3,7 @@
 import {
   carryLocalSession,
   checkLocalMachine,
+  claimPairCode,
   clearToken,
   createCustomRoutine,
   createThread,
@@ -43,6 +44,7 @@ import {
   hasToken,
   onConnectionChange,
   onUnauthorized,
+  pairCodeFromText,
   removeLocalPack,
   runCustomRoutine,
   saveLocalPluginTools,
@@ -746,11 +748,152 @@ function syncSignInRememberDefault() {
   if (box) box.checked = isLoopbackHost();
 }
 
+// A one-time code from `eva connect`, taken from the address and waiting for one click on
+// "Connect this browser". It lives in this variable only: never in the address, and never in
+// the browser's storage.
+let pendingPairCode = "";
+// Set when the address held a connect link that could not be read.
+let pairLinkProblem = "";
+
+const PAIR_LINK_INCOMPLETE =
+  "This link is not complete. Copy the whole link from `eva connect`, or paste its code below.";
+
+// Reads a connect link's code out of the address (`#pair=` and the code) and takes it out of
+// the address at once, so it does not stay in the address bar, in this page's history entry or
+// in a bookmark made later. Returns whether the address held such a link.
+function takePairCodeFromHash() {
+  const hash = String(window.location.hash || "");
+  if (!hash.toLowerCase().startsWith("#pair=")) return false;
+  try {
+    history.replaceState(null, "", window.location.pathname + window.location.search);
+  } catch (_err) {
+    // Without the history API the address keeps the code until the next page.
+  }
+  pendingPairCode = pairCodeFromText(hash);
+  pairLinkProblem = pendingPairCode ? "" : PAIR_LINK_INCOMPLETE;
+  return true;
+}
+
+// What to say when the server refuses a one-time code.
+function pairRefusalMessage(err) {
+  const status = err && typeof err.status === "number" ? err.status : 0;
+  if (status === 410) {
+    return "This link was used or has run out. On the server, run `eva connect` for a new one.";
+  }
+  if (status === 403) {
+    return "That code is not right. On the server, run `eva connect` for a new link.";
+  }
+  if (status === 429) {
+    return "Too many tries. Wait a few minutes, then run `eva connect` on the server again.";
+  }
+  if (status === 0) {
+    return "Eva did not answer. Check that the server is running and try again.";
+  }
+  return "This browser could not be connected. On the server, run `eva connect` for a new link.";
+}
+
+// The sign-in page shows either the form for an access token, or, when a connect link was
+// opened, one button that connects this browser.
+function syncSignInMode() {
+  const pairing = Boolean(pendingPairCode);
+  const setHidden = (id, hidden) => {
+    const node = $(id);
+    if (node) node.hidden = hidden;
+  };
+  setHidden("signin-pair-card", !pairing);
+  setHidden("signin-pair-connect", !pairing);
+  setHidden("signin-pair-cancel", !pairing);
+  setHidden("signin-lede", pairing);
+  setHidden("signin-cmd-host", pairing);
+  setHidden("signin-token-field", pairing);
+  setHidden("signin-submit", pairing);
+}
+
+// Stores the token, loads the first data with it and leaves the sign-in page. Throws, with the
+// token cleared again, when the server does not accept it.
+async function finishSignIn(token) {
+  const rememberBox = $("signin-remember");
+  setToken(token, { remember: Boolean(rememberBox && rememberBox.checked) });
+  try {
+    const overview = await fetchOverview({ suppressUnauthorized: true });
+    applyOverviewRuns(overview);
+    const dots = Array.isArray(overview && overview.dots) ? overview.dots : [];
+    if (dots.length) state.dots = dots;
+  } catch (err) {
+    clearToken();
+    throw err;
+  }
+  const input = $("signin-token");
+  if (input) input.value = "";
+  hideSignIn();
+  handleRouteChange({ moveFocus: true });
+  loadWorkLevel();
+}
+
+function tokenRefusalMessage(err) {
+  if (err && err.status === 401) return "That token was not accepted. Check it and try again.";
+  if (err && err.status === 0) {
+    return "Eva did not answer. Check that the server is running and try again.";
+  }
+  return err && err.message ? err.message : "Could not sign in with that token.";
+}
+
+// Trades a one-time code for the sign-in token and signs in with it. Nothing is stored until
+// the server has handed the token over. `fallbackToken` is the same text tried as an access
+// token when the server refuses it as a code: a token someone set by hand can look like a code.
+async function connectWithPairCode(code, { fallbackToken = "" } = {}) {
+  let claimed = null;
+  try {
+    claimed = await claimPairCode(code);
+  } catch (err) {
+    const unreachable = !err || typeof err.status !== "number" || err.status === 0;
+    if (fallbackToken && !unreachable) {
+      try {
+        await finishSignIn(fallbackToken);
+        return;
+      } catch (_tokenErr) {
+        // Neither a code nor a token: say what is wrong with it as a code.
+      }
+    }
+    const refusal = new Error(pairRefusalMessage(err));
+    // The server never saw the code, so it still works and can be tried again.
+    refusal.codeUnused = unreachable;
+    throw refusal;
+  }
+  const token = claimed && typeof claimed.token === "string" ? claimed.token.trim() : "";
+  if (!token) throw new Error(pairRefusalMessage({ status: 500 }));
+  try {
+    await finishSignIn(token);
+  } catch (err) {
+    throw new Error(tokenRefusalMessage(err));
+  }
+}
+
+// One click on "Connect this browser": uses the code that came with the link.
+async function connectPendingPairCode() {
+  const code = pendingPairCode;
+  if (!code) return;
+  const button = $("signin-pair-connect");
+  if (button) button.disabled = true;
+  // The code works once, so it is dropped as soon as it is sent.
+  pendingPairCode = "";
+  try {
+    await connectWithPairCode(code);
+  } catch (err) {
+    // Kept for another try only when Eva did not answer at all.
+    if (err && err.codeUnused) pendingPairCode = code;
+    showSignIn(err && err.message ? err.message : pairRefusalMessage(null));
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
 function showSignIn(message = "") {
   state.needsSignIn = true;
   $("main-content").hidden = true;
   $("signin-view").hidden = false;
   syncSignInRememberDefault();
+  syncSignInMode();
   const errBox = $("signin-error");
   clear(errBox);
   if (message) {
@@ -762,8 +905,8 @@ function showSignIn(message = "") {
   updatePageChrome("Sign in", "Sign in");
   updateSignOutVisibility();
   updateWorkLevelBanner();
-  const input = $("signin-token");
-  if (input) input.focus();
+  const focusTarget = pendingPairCode ? $("signin-pair-connect") : $("signin-token");
+  if (focusTarget) focusTarget.focus();
 }
 
 function hideSignIn() {
@@ -5882,38 +6025,55 @@ function wireShellControls() {
 
   $("signin-form").addEventListener("submit", async (event) => {
     event.preventDefault();
+    // With a connect link open, Enter does what the one button does.
+    if (pendingPairCode) {
+      connectPendingPairCode();
+      return;
+    }
     const input = $("signin-token");
     const submitBtn = $("signin-submit");
     const raw = input.value.trim();
     if (!raw) {
-      showSignIn("Enter your access token before signing in.");
+      showSignIn("Enter your access token or one-time code before signing in.");
       return;
     }
     submitBtn.disabled = true;
-    const rememberBox = $("signin-remember");
-    setToken(raw, { remember: Boolean(rememberBox && rememberBox.checked) });
     try {
-      const overview = await fetchOverview({ suppressUnauthorized: true });
-      applyOverviewRuns(overview);
-      const dots = Array.isArray(overview && overview.dots) ? overview.dots : [];
-      if (dots.length) state.dots = dots;
-      input.value = "";
-      hideSignIn();
-      handleRouteChange({ moveFocus: true });
-      loadWorkLevel();
-    } catch (err) {
-      clearToken();
-      if (err && err.status === 401) {
-        showSignIn("That token was not accepted. Check it and try again.");
-      } else if (err && err.status === 0) {
-        showSignIn("Eva did not answer. Check that the server is running and try again.");
-      } else {
-        showSignIn(err && err.message ? err.message : "Could not sign in with that token.");
+      // A pasted connect link or one-time code goes the same way as an opened link.
+      const code = pairCodeFromText(raw);
+      if (code) {
+        try {
+          await connectWithPairCode(code, { fallbackToken: code === raw.toLowerCase() ? raw : "" });
+        } catch (err) {
+          showSignIn(err && err.message ? err.message : pairRefusalMessage(null));
+        }
+        return;
+      }
+      try {
+        await finishSignIn(raw);
+      } catch (err) {
+        showSignIn(tokenRefusalMessage(err));
       }
     } finally {
       submitBtn.disabled = false;
     }
   });
+
+  const pairConnectBtn = $("signin-pair-connect");
+  if (pairConnectBtn) pairConnectBtn.addEventListener("click", connectPendingPairCode);
+  const pairCancelBtn = $("signin-pair-cancel");
+  if (pairCancelBtn) {
+    pairCancelBtn.addEventListener("click", () => {
+      // The unused code is dropped here; on the server it runs out by itself.
+      pendingPairCode = "";
+      if (state.authEnforced && !hasToken()) {
+        showSignIn();
+      } else {
+        hideSignIn();
+        handleRouteChange({ moveFocus: true });
+      }
+    });
+  }
 
   $("skip-link").addEventListener("click", (event) => {
     event.preventDefault();
@@ -5921,7 +6081,29 @@ function wireShellControls() {
     if (host) host.focus();
   });
 
-  window.addEventListener("hashchange", () => handleRouteChange({ moveFocus: true }));
+  window.addEventListener("hashchange", () => {
+    // A connect link pasted into a tab that already shows Eva changes only the part after `#`.
+    if (takePairCodeFromHash()) openPairLink();
+    handleRouteChange({ moveFocus: true });
+  });
+}
+
+// After a connect link was taken from the address: show the one-click card, or say what is
+// wrong with the link. Returns whether the sign-in page is now showing.
+function openPairLink() {
+  if (pendingPairCode && state.authEnforced) {
+    showSignIn();
+    return true;
+  }
+  // No code to use: the link was cut short, or this Eva asks for no sign-in.
+  pendingPairCode = "";
+  const problem = pairLinkProblem;
+  pairLinkProblem = "";
+  if (state.authEnforced && (!hasToken() || state.needsSignIn)) {
+    showSignIn(problem);
+    return true;
+  }
+  return false;
 }
 
 function performSignOut() {
@@ -6087,6 +6269,8 @@ function startPolling() {
 }
 
 async function boot() {
+  // First of all: a connect link's one-time code leaves the address before anything else reads it.
+  const openedPairLink = takePairCodeFromHash();
   applyTheme(document.documentElement.dataset.themeChoice || "system");
   syncNavigationForLevel();
   wireShellControls();
@@ -6104,12 +6288,17 @@ async function boot() {
 
   updateSignOutVisibility();
 
-  if (state.authEnforced && !hasToken()) {
-    showSignIn();
-  } else {
-    hideSignIn();
-    handleRouteChange({ moveFocus: false });
-    if (state.route.name !== "settings" && state.route.name !== "factories") loadWorkLevel();
+  // An opened connect link shows the sign-in page with its one button (or says what is wrong
+  // with the link); nothing is sent to the server until that button is pressed.
+  const showingPairLink = openedPairLink && openPairLink();
+  if (!showingPairLink) {
+    if (state.authEnforced && !hasToken()) {
+      showSignIn();
+    } else {
+      hideSignIn();
+      handleRouteChange({ moveFocus: false });
+      if (state.route.name !== "settings" && state.route.name !== "factories") loadWorkLevel();
+    }
   }
 
   startPolling();

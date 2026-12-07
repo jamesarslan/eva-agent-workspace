@@ -2901,9 +2901,16 @@ fn first_run_welcome_no_model_and_signin_in_headless_browser() {
         return;
     };
 
-    // Mock server with three modes controlled by query param on driver or path:
+    // Mock server with four modes controlled by query param on driver or path:
     // Scenario A: empty install with no reachable lanes -> welcome + no-model bar + composer usable + send dismisses welcome.
     // Scenario B: auth enforced -> sign-in page copy, command box, show/hide toggle, wrong token (401), server error, valid token.
+    // Scenario D ("pair"): auth enforced and the page is opened with a link from `eva connect`
+    // (`#pair=<code>`) -> the code leaves the address at once, one click connects, a used link
+    // says so in plain words, and a link or code pasted into the sign-in box works too.
+    const GOOD_PAIR_CODE: &str = "0123456789abcdef0123456789abcdef";
+    const USED_PAIR_CODE: &str = "ffffffffffffffffffffffffffffffff";
+    // A sign-in token someone set by hand that happens to look like a one-time code.
+    const HAND_SET_TOKEN: &str = "abcdefabcdefabcdefabcdefabcdefab";
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
     let addr = listener.local_addr().unwrap();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2912,6 +2919,9 @@ fn first_run_welcome_no_model_and_signin_in_headless_browser() {
     let mode_bg = mode.clone();
     let chat_posts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let chat_posts_bg = chat_posts.clone();
+    // Every claim the page sent: its Authorization header (must be empty) and its JSON body.
+    let claims = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, Value)>::new()));
+    let claims_bg = claims.clone();
 
     let driver_a = r##"
 const checks = [];
@@ -3166,6 +3176,174 @@ async function waitFor(fn, label, ms = 25000) {
 })();
 "##;
 
+
+    let driver_d = r##"
+import { browserDeviceName, pairCodeFromText } from "/ui/api.js";
+
+const GOOD = "0123456789abcdef0123456789abcdef";
+const USED = "ffffffffffffffffffffffffffffffff";
+const HAND_SET_TOKEN = "abcdefabcdefabcdefabcdefabcdefab";
+const TOKEN_KEY = "eva.session.token";
+const checks = [];
+
+// This script runs right after the page's own script started: by now the code has left the address.
+if (window.location.hash !== "" || window.location.href.includes("pair=")) {
+  checks.push("the code is still in the address at start: " + window.location.href);
+}
+
+// Count the claims the page sends from here on.
+let claimsSent = 0;
+const pageFetch = window.fetch.bind(window);
+window.fetch = (input, init) => {
+  if (String(input && input.url ? input.url : input).includes("/api/pair/claim")) claimsSent += 1;
+  return pageFetch(input, init);
+};
+
+function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+async function waitFor(fn, label, ms = 25000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    const v = fn();
+    if (v) return v;
+    await sleep(30);
+  }
+  checks.push("timeout: " + label);
+  return null;
+}
+const byId = (id) => document.getElementById(id);
+const errorText = () => (byId("signin-error")?.textContent || "");
+const shown = (id) => { const n = byId(id); return Boolean(n && !n.hidden && n.offsetParent !== null); };
+function storageHolds(text) {
+  for (const store of [sessionStorage, localStorage]) {
+    for (let i = 0; i < store.length; i += 1) {
+      const key = store.key(i) || "";
+      if (key.includes(text) || String(store.getItem(key)).includes(text)) return true;
+    }
+  }
+  return false;
+}
+function tokenStored() {
+  return sessionStorage.getItem(TOKEN_KEY) || localStorage.getItem(TOKEN_KEY) || "";
+}
+async function signOut() {
+  byId("signout-btn").click();
+  await waitFor(() => !byId("signin-view").hidden, "sign-in page back after sign-out");
+  if (tokenStored()) checks.push("sign-out left a token behind");
+}
+
+(async () => {
+  // Reading a code out of what a person pastes.
+  if (pairCodeFromText("http://192.0.2.10:4310/app/#pair=" + GOOD.toUpperCase()) !== GOOD) {
+    checks.push("a pasted link must give its code");
+  }
+  if (pairCodeFromText("  " + GOOD + "\n") !== GOOD) checks.push("a bare code must be read");
+  for (const notACode of ["", "valid-demo-token", GOOD.slice(1), GOOD + "0", "#pair=" + GOOD + "&x=1", GOOD.slice(0, 31) + "g", "a".repeat(64)]) {
+    if (pairCodeFromText(notACode) !== "") checks.push("not a code, but read as one: " + notACode);
+  }
+  for (const [agent, want] of [
+    ["Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0", "Firefox on Linux"],
+    ["Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36", "Chrome on Windows"],
+    ["Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36 Edg/140.0.0.0", "Edge on Windows"],
+    ["Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15", "Safari on macOS"],
+    ["Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1", "Safari on iPhone"],
+    ["something else entirely", "Browser"],
+  ]) {
+    const got = browserDeviceName(agent);
+    if (got !== want) checks.push("browser name for " + want + " was " + got);
+  }
+  if (browserDeviceName().length > 64 || !browserDeviceName()) checks.push("this browser's name is empty or too long");
+
+  // 1. The link was opened: the sign-in page shows one button, and nothing was sent yet.
+  await waitFor(() => !byId("signin-view").hidden && shown("signin-pair-card"), "connect card shown");
+  if (!shown("signin-pair-connect")) checks.push("missing Connect this browser button");
+  if ((byId("signin-pair-connect")?.textContent || "").trim() !== "Connect this browser") {
+    checks.push("connect button label wrong");
+  }
+  if (shown("signin-token-field") || shown("signin-submit")) checks.push("the token form must be hidden while a link is open");
+  if (!shown("signin-remember")) checks.push("Stay signed in must be offered with the connect button");
+  if (!byId("signin-remember").checked) checks.push("#signin-remember should default to checked on loopback");
+  if (window.location.hash !== "") checks.push("the code is still in the address: " + window.location.href);
+  await sleep(400);
+  if (claimsSent !== 0) checks.push("the code was claimed without a click");
+  if (storageHolds(GOOD)) checks.push("the code was written to storage");
+  if (tokenStored()) checks.push("a token was stored before connecting");
+  if (window.innerWidth <= 420 && document.documentElement.scrollWidth > window.innerWidth + 1) {
+    checks.push("connect card overflows phone viewport: " + document.documentElement.scrollWidth);
+  }
+
+  // 2. One click connects: the token is stored the way the checkbox says, the code nowhere.
+  byId("signin-pair-connect").click();
+  await waitFor(() => byId("signin-view").hidden, "signed in after Connect this browser");
+  if (localStorage.getItem(TOKEN_KEY) !== "valid-demo-token") checks.push("connect did not store the token in localStorage");
+  if (sessionStorage.getItem(TOKEN_KEY)) checks.push("remembered token should not also be in sessionStorage");
+  if (claimsSent !== 1) checks.push("expected one claim after the click, saw " + claimsSent);
+  if (storageHolds(GOOD)) checks.push("the code was written to storage after connecting");
+  if (window.location.href.includes("pair=")) checks.push("the code came back into the address");
+
+  // 3. A used link pasted into this open tab only changes the part after #: the card shows
+  //    again, and the refusal is one plain sentence.
+  await signOut();
+  if (shown("signin-pair-card") || !shown("signin-token-field")) checks.push("after sign-out the token form must show");
+  window.location.hash = "#pair=" + USED;
+  await waitFor(() => shown("signin-pair-card"), "connect card after a pasted link");
+  if (window.location.hash !== "") checks.push("a pasted link's code stayed in the address");
+  await sleep(200);
+  if (claimsSent !== 1) checks.push("a pasted link was claimed without a click");
+  byId("signin-pair-connect").click();
+  await waitFor(
+    () => errorText().includes("This link was used or has run out. On the server, run `eva connect` for a new one."),
+    "plain sentence for a used link",
+  );
+  if (shown("signin-pair-card") || !shown("signin-token-field")) checks.push("after a refused link the token form must show");
+  if (tokenStored()) checks.push("a refused link stored a token");
+  if (storageHolds(USED)) checks.push("a refused code was written to storage");
+
+  // 4. A link that was cut short says so, and still leaves the address.
+  window.location.hash = "#pair=abc";
+  await waitFor(() => errorText().includes("This link is not complete."), "plain sentence for a cut link");
+  if (window.location.hash !== "") checks.push("a cut link stayed in the address");
+
+  // 5. "Use an access token instead" drops the link without sending anything.
+  window.location.hash = "#pair=" + GOOD;
+  await waitFor(() => shown("signin-pair-card"), "connect card before cancel");
+  const before = claimsSent;
+  byId("signin-pair-cancel").click();
+  await waitFor(() => shown("signin-token-field") && !shown("signin-pair-card"), "token form after cancel");
+  byId("signin-form").requestSubmit();
+  await waitFor(() => errorText().includes("Enter your access token or one-time code"), "empty box message");
+  if (claimsSent !== before) checks.push("a dropped link was still claimed");
+
+  // 6. The same link pasted into the sign-in box works, here without Stay signed in.
+  byId("signin-remember").checked = false;
+  byId("signin-token").value = "http://192.0.2.10:4310/app/#pair=" + GOOD;
+  byId("signin-submit").click();
+  await waitFor(() => byId("signin-view").hidden, "signed in with a pasted link");
+  if (sessionStorage.getItem(TOKEN_KEY) !== "valid-demo-token") checks.push("pasted link did not store the token in sessionStorage");
+  if (localStorage.getItem(TOKEN_KEY)) checks.push("session-only token leaked to localStorage");
+  if (storageHolds(GOOD)) checks.push("the pasted code was written to storage");
+
+  // 7. A bare code that no longer works gets the same plain sentence.
+  await signOut();
+  byId("signin-token").value = USED;
+  byId("signin-submit").click();
+  await waitFor(() => errorText().includes("This link was used or has run out."), "plain sentence for a used bare code");
+  if (tokenStored()) checks.push("a refused bare code stored a token");
+
+  // 8. A token someone set by hand can look like a code: refused as a code, it still signs in.
+  byId("signin-remember").checked = false;
+  byId("signin-token").value = HAND_SET_TOKEN;
+  byId("signin-submit").click();
+  await waitFor(() => byId("signin-view").hidden, "signed in with a hand-set token that looks like a code");
+  if (sessionStorage.getItem(TOKEN_KEY) !== HAND_SET_TOKEN) checks.push("hand-set token not stored");
+
+  const out = document.createElement("div");
+  out.id = "scenario-result";
+  out.hidden = true;
+  out.textContent = checks.length ? "FAIL: " + checks.join("; ") : "PASS";
+  document.body.append(out);
+})();
+"##;
+
     let server_thread = thread::spawn(move || {
         while !stop_bg.load(std::sync::atomic::Ordering::SeqCst) {
             let Ok((mut stream, _)) = listener.accept() else {
@@ -3196,18 +3374,24 @@ async function waitFor(fn, label, ms = 25000) {
                     content_len = v.trim().parse().unwrap_or(0);
                 }
             }
+            let mut req_body = vec![0u8; content_len];
             if content_len > 0 {
-                let mut sink = vec![0u8; content_len];
-                let _ = reader.read_exact(&mut sink);
+                let _ = reader.read_exact(&mut req_body);
             }
 
             let cur_mode = mode_bg.lock().unwrap().clone();
+            // Both sign-in scenarios ask for a token; "pair" also knows the hand-set one.
+            let auth_on = cur_mode == "auth" || cur_mode == "pair";
+            let signed_in = auth_header == "bearer valid-demo-token"
+                || (cur_mode == "pair" && auth_header == format!("bearer {HAND_SET_TOKEN}"));
             let (status, ct, body): (&str, &str, Vec<u8>) = match target {
                 "/" | "/index.html" => {
                     let html = std::str::from_utf8(eva_web::asset("index.html").unwrap().bytes)
                         .unwrap();
                     let script = if cur_mode == "auth" {
                         "/driver-b.js"
+                    } else if cur_mode == "pair" {
+                        "/driver-d.js"
                     } else if cur_mode == "fresh-ready" {
                         "/driver-c.js"
                     } else {
@@ -3235,18 +3419,40 @@ async function waitFor(fn, label, ms = 25000) {
                     "application/javascript; charset=utf-8",
                     driver_c.as_bytes().to_vec(),
                 ),
+                "/driver-d.js" => (
+                    "200 OK",
+                    "application/javascript; charset=utf-8",
+                    driver_d.as_bytes().to_vec(),
+                ),
                 "/api/health" => {
-                    let body = if cur_mode == "auth" {
+                    let body = if auth_on {
                         r#"{"status":"ok","version":"0.9.6","bearer_auth_enforced":true}"#
                     } else {
                         r#"{"status":"ok","version":"0.9.6","bearer_auth_enforced":false}"#
                     };
                     ("200 OK", "application/json", body.as_bytes().to_vec())
                 }
-                _ if cur_mode == "auth"
-                    && target.starts_with("/api/")
-                    && auth_header != "bearer valid-demo-token" =>
-                {
+                // The token-free claim, as the daemon answers it: the token for the waiting
+                // code, 410 for a code that was used or ran out.
+                "/api/pair/claim" if method == "POST" => {
+                    let sent: Value = serde_json::from_slice(&req_body).unwrap_or(Value::Null);
+                    let good = sent["code"] == GOOD_PAIR_CODE;
+                    claims_bg.lock().unwrap().push((auth_header.clone(), sent));
+                    if good {
+                        (
+                            "200 OK",
+                            "application/json",
+                            br#"{"token":"valid-demo-token","server_name":"studio","version":"0.9.6"}"#.to_vec(),
+                        )
+                    } else {
+                        (
+                            "410 Gone",
+                            "application/json",
+                            br#"{"error":"No code is waiting: it was used, cancelled or never made. Run `eva phone` on the computer for a new one."}"#.to_vec(),
+                        )
+                    }
+                }
+                _ if auth_on && target.starts_with("/api/") && !signed_in => {
                     (
                         "401 Unauthorized",
                         "application/json",
@@ -3332,10 +3538,17 @@ async function waitFor(fn, label, ms = 25000) {
         ("fresh-ready", "1280,800"),
         ("auth", "1280,800"),
         ("auth", "390,844"),
+        ("pair", "1280,800"),
+        ("pair", "390,844"),
     ] {
         let (w, h) = parse_viewport(viewport);
         *mode.lock().unwrap() = scen.to_string();
-        let url = format!("http://{addr}/#/");
+        // The "pair" scenario opens the page the way a link from `eva connect` does.
+        let url = if scen == "pair" {
+            format!("http://{addr}/#pair={GOOD_PAIR_CODE}")
+        } else {
+            format!("http://{addr}/#/")
+        };
         let result_val = session
             .open_and_wait(
                 &url,
@@ -3355,6 +3568,37 @@ async function waitFor(fn, label, ms = 25000) {
         chat_posts.load(std::sync::atomic::Ordering::SeqCst) >= 1,
         "expected chat send to be allowed when no model is reachable"
     );
+    // What the "pair" scenario sent to the claim route, twice over (two window sizes): the
+    // opened link, the used link, the pasted link, the used bare code, the hand-set token.
+    let claims = claims.lock().unwrap();
+    let codes: Vec<&str> = claims
+        .iter()
+        .map(|(_, sent)| sent["code"].as_str().unwrap_or(""))
+        .collect();
+    let one_run = [
+        GOOD_PAIR_CODE,
+        USED_PAIR_CODE,
+        GOOD_PAIR_CODE,
+        USED_PAIR_CODE,
+        HAND_SET_TOKEN,
+    ];
+    assert_eq!(
+        codes,
+        [one_run, one_run].concat(),
+        "claims sent by the page"
+    );
+    for (auth, sent) in claims.iter() {
+        assert!(
+            auth.is_empty(),
+            "a claim must not carry a token, got Authorization: {auth}"
+        );
+        let device = sent["device_name"].as_str().unwrap_or("");
+        assert!(
+            !device.is_empty() && device.chars().count() <= 64 && device.contains(" on "),
+            "the claim names this browser plainly, got {device:?}"
+        );
+    }
+    drop(claims);
 
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     let _ = TcpStream::connect(addr);
@@ -8234,6 +8478,19 @@ fn work_level_ui_uses_daemon_route_names_and_plain_words() {
     }
 }
 
+/// The text of one top-level JavaScript function: from its signature to the closing brace at
+/// the start of a line.
+fn js_function<'a>(source: &'a str, signature: &str) -> &'a str {
+    let start = source
+        .find(signature)
+        .unwrap_or_else(|| panic!("missing function {signature}"));
+    let rest = &source[start..];
+    let end = rest
+        .find("\n}\n")
+        .unwrap_or_else(|| panic!("no end found for {signature}"));
+    &rest[..end + 2]
+}
+
 #[test]
 fn phone_panel_ui_uses_daemon_routes_safe_qr_and_plain_words() {
     let read = |path: &str| {
@@ -8245,12 +8502,169 @@ fn phone_panel_ui_uses_daemon_routes_safe_qr_and_plain_words() {
     assert!(api_js.contains("request(\"/api/local/phone/pair\", { method: \"POST\""));
     assert!(api_js.contains("request(\"/api/local/phone/pair\")"));
     assert!(api_js.contains("request(\"/api/local/phone/pair\", { method: \"DELETE\" })"));
-    // The claim route belongs to the phone; the web interface never calls it.
-    for path in ["ui/api.js", "ui/app.js", "ui/view-settings.js"] {
-        assert!(!read(path).contains("/api/pair/claim"), "{path} must not call the claim route");
+    let app_js = read("ui/app.js");
+
+    // The claim route trades a one-time code for the sign-in token. The web interface may call
+    // it in exactly one place: `claimPairCode` in ui/api.js, without a token, for a code from
+    // `eva connect` that a person chose to use.
+    let claim_route = "/api/pair/claim";
+    for path in eva_web::asset_paths() {
+        let Ok(text) = std::str::from_utf8(eva_web::asset(path).unwrap().bytes) else {
+            continue;
+        };
+        if path != "ui/api.js" {
+            assert!(
+                !text.contains(claim_route),
+                "{path} must not name the claim route"
+            );
+        }
+    }
+    for path in ["ui/app.js", "ui/view-settings.js"] {
+        assert!(
+            !read(path).contains(claim_route),
+            "{path} must not call the claim route"
+        );
+    }
+    assert_eq!(
+        api_js.matches(claim_route).count(),
+        1,
+        "ui/api.js names the claim route once"
+    );
+    let claim_fn = js_function(&api_js, "export function claimPairCode(");
+    assert!(
+        claim_fn.contains("request(\"/api/pair/claim\", {")
+            && claim_fn.contains("method: \"POST\""),
+        "the claim route is called only inside claimPairCode: {claim_fn}"
+    );
+    assert!(
+        claim_fn.contains("skipAuth: true"),
+        "the claim is sent without the token: {claim_fn}"
+    );
+    for bad in ["getToken", "Authorization", "Storage"] {
+        assert!(!claim_fn.contains(bad), "claimPairCode must not use {bad}");
     }
 
-    let app_js = read("ui/app.js");
+    // A connect link's code leaves the address before anything else reads the address.
+    let boot = js_function(&app_js, "async function boot() {");
+    let take_at = boot
+        .find("takePairCodeFromHash(")
+        .expect("boot takes the code from the address");
+    for later in [
+        "parseHash(window.location.hash)",
+        "wireShellControls(",
+        "fetchHealth(",
+        "applyTheme(",
+    ] {
+        let at = boot
+            .find(later)
+            .unwrap_or_else(|| panic!("boot must call {later}"));
+        assert!(take_at < at, "boot must take the pair code before {later}");
+    }
+    let take = js_function(&app_js, "function takePairCodeFromHash() {");
+    let replace_at = take
+        .find("history.replaceState(null, \"\", window.location.pathname + window.location.search)")
+        .expect("the code is taken out of the address with history.replaceState");
+    let keep_at = take
+        .find("pendingPairCode =")
+        .expect("the code is kept in a variable");
+    assert!(
+        replace_at < keep_at,
+        "the address is cleaned before the code is kept"
+    );
+    // A link pasted into a tab that already shows Eva only fires `hashchange`.
+    let on_hash = app_js
+        .split("window.addEventListener(\"hashchange\", () => {")
+        .nth(1)
+        .and_then(|rest| rest.split("\n  });").next())
+        .expect("hashchange listener");
+    let take_at = on_hash
+        .find("takePairCodeFromHash(")
+        .expect("hashchange takes the code too");
+    assert!(
+        take_at
+            < on_hash
+                .find("handleRouteChange(")
+                .expect("hashchange renders the route")
+    );
+
+    // Nothing claims by itself: taking the code, starting up and showing the sign-in page never
+    // send it. Only the person's click (or their own paste and Sign in) does.
+    assert_eq!(
+        app_js.matches("claimPairCode(").count(),
+        1,
+        "one place claims"
+    );
+    assert!(js_function(&app_js, "async function connectWithPairCode(")
+        .contains("await claimPairCode(code)"));
+    let open_link = js_function(&app_js, "function openPairLink() {");
+    let show_sign_in = js_function(&app_js, "function showSignIn(");
+    for (name, body) in [
+        ("boot", boot),
+        ("takePairCodeFromHash", take),
+        ("openPairLink", open_link),
+        ("showSignIn", show_sign_in),
+        ("the hashchange listener", on_hash),
+    ] {
+        for claim in [
+            "claimPairCode(",
+            "connectWithPairCode(",
+            "connectPendingPairCode(",
+        ] {
+            assert!(
+                !body.contains(claim),
+                "{name} must not claim a code by itself ({claim})"
+            );
+        }
+    }
+    assert!(app_js.contains("pairConnectBtn.addEventListener(\"click\", connectPendingPairCode)"));
+    // The claim itself happens after the address was cleaned.
+    let connect_at = app_js.find("async function connectWithPairCode(").unwrap();
+    assert!(app_js.find("function takePairCodeFromHash() {").unwrap() < connect_at);
+
+    // The code is never written to the browser's storage: it lives in one variable.
+    for (path, text) in [("ui/api.js", &api_js), ("ui/app.js", &app_js)] {
+        for line in text.lines() {
+            let lower = line.to_ascii_lowercase();
+            let stores = [
+                "setitem(",
+                "writesession(",
+                "writestorage(",
+                "sessionstorage",
+                "localstorage",
+            ]
+            .iter()
+            .any(|w| lower.contains(w));
+            if stores {
+                assert!(
+                    !lower.contains("pair") && !lower.contains("code"),
+                    "{path} must not store a pair code: {line}"
+                );
+            }
+        }
+    }
+    for line in api_js.lines().filter(|l| l.contains("setItem(")) {
+        assert!(
+            line.contains("setItem(TOKEN_KEY, clean)"),
+            "ui/api.js stores only the sign-in token: {line}"
+        );
+    }
+    for words in [
+        "This link was used or has run out. On the server, run `eva connect` for a new one.",
+        "Too many tries. Wait a few minutes, then run `eva connect` on the server again.",
+    ] {
+        assert!(app_js.contains(words), "missing plain words {words:?}");
+    }
+    let html = read("index.html");
+    for needle in [
+        "Access token or one-time code",
+        "id=\"signin-pair-card\"",
+        "id=\"signin-pair-connect\" hidden>Connect this browser</button>",
+        "<code>eva connect</code>",
+        "Stay signed in on this browser",
+    ] {
+        assert!(html.contains(needle), "index.html missing {needle}");
+    }
+
     assert!(app_js.contains("healthHasFeature(\"phone_pairing\")"), "Phone panel must be gated on phone_pairing");
     assert!(app_js.contains("setInterval(pollPhonePair, 2000)"), "a waiting code is checked every 2 s");
     assert!(app_js.contains("stopPhonePairTimers()"));
@@ -8275,6 +8689,7 @@ fn phone_panel_ui_uses_daemon_routes_safe_qr_and_plain_words() {
         "The code works once and for 10 minutes",
         "Or open this link on the phone:",
         "Last phone connected: ",
+        "Last browser connected: ",
         " is connected.",
         "Same network",
         "Internet",
@@ -8325,6 +8740,8 @@ fn preview_phone_pairing_start_status_cancel_and_claim() {
     assert_eq!(st["waiting"], false);
     assert!(st["expires_at"].is_null());
     assert_eq!(st["last_claim"]["device_name"], "Demo iPhone");
+    assert_eq!(st["last_claim"]["kind"], "phone");
+    assert!(st["waiting_for"].is_null());
     assert!(st["saved_urls"].is_array());
 
     let (status, _, body) = http_post(addr, "/api/local/phone/pair", "{}");
@@ -8352,6 +8769,7 @@ fn preview_phone_pairing_start_status_cancel_and_claim() {
     assert!(!body.contains(code), "status must never contain the code: {body}");
     let st: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(st["waiting"], true);
+    assert_eq!(st["waiting_for"], "phone");
     assert!(st["expires_at"].is_string());
 
     let (_, _, body) = http_request(addr, "DELETE", "/api/local/phone/pair", None);
@@ -8369,6 +8787,18 @@ fn preview_phone_pairing_start_status_cancel_and_claim() {
     let st: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(st["waiting"], false);
     assert_eq!(st["last_claim"]["device_name"], "Test iPhone");
+    assert_eq!(st["last_claim"]["kind"], "phone");
+    // A browser that connected with a code from `eva connect` is remembered as a browser.
+    let _ = http_post(addr, "/api/local/phone/pair", "{}");
+    let (status, _, body) = http_post(
+        addr,
+        "/api/preview/phone",
+        r#"{"device_name":"Firefox on Linux","kind":"browser"}"#,
+    );
+    assert!(status.contains("200"), "{status}");
+    let st: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(st["last_claim"]["device_name"], "Firefox on Linux");
+    assert_eq!(st["last_claim"]["kind"], "browser");
 
     // No address a phone can reach: notes, and no code.
     let _ = http_post(addr, "/api/preview/phone", r#"{"reachable":false}"#);
@@ -8464,6 +8894,23 @@ fn phone_panel_shows_code_counts_down_cancels_and_sees_the_phone_in_headless_bro
       () => (document.getElementById("settings-phone-last")?.textContent || "").includes("Test iPhone"),
       "Last phone updated",
     );
+
+    // 3b. A browser connects with a code (as after `eva connect`): it is not called a phone.
+    document.getElementById("settings-phone-start").click();
+    await waitForState(() => document.getElementById("settings-phone-qr"), "Third code shown");
+    await fetch("/api/preview/phone", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ device_name: "Firefox on Linux", kind: "browser" }),
+    });
+    await waitForState(
+      () => (document.getElementById("settings-phone-last")?.textContent || "").includes("Last browser connected: Firefox on Linux"),
+      "Last browser shown",
+      10000,
+    );
+    if ((document.getElementById("settings-phone-last")?.textContent || "").includes("Last phone")) {
+      issues.push("A browser must not be called the last phone");
+    }
 
     // 4. No address a phone can reach: the notes say what to do, and no code is drawn.
     await fetch("/api/preview/phone", {

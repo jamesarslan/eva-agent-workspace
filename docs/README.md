@@ -23,6 +23,7 @@ This index lists every documentation page in `docs/`. For an overview of the rep
 ## Using Eva
 
 - [Web interface](web.md) — every view, with desktop and phone-width screenshots.
+- [Run Eva on a server, control it from your laptop](server.md) — `eva connect` and a one-time link for the browser on another computer, pasting the code when the link does not open, Eva in Docker, and what the link is and is not.
 - [Connect the iPhone app](phone.md) — the app is not available yet (it is coming to TestFlight as a public beta); `eva phone` and a code to scan, the ways a phone can reach the computer (same Wi-Fi, VPN, public https, SSH tunnel), a headless server over SSH, and troubleshooting.
 - [Checking Eva on Windows](windows-validation.md) — what CI proves there, what to check by hand, and one known gap.
 - [Projects](projects.md) — folders that chats belong to: adding them, which folders are allowed, what a chat in a project does, switching off and removing.
