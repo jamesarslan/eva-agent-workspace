@@ -33,20 +33,26 @@ When a chat belongs to a project:
 
 - **Its file tools work in the project's folder.** With Eva's own chat engine (`chat_engine = "harness"`, the default), reading, searching, and writing files happen inside the project folder instead of the agent's own folder. The agent cannot reach outside it.
 - **The agent knows the project.** Each answer is told the project's name and its folder.
+- **Runs start in the project's folder.** When the chat asks Eva to start a Workbench run and names no folder, the run starts in the project's folder instead of your main project (`default_repo`). This holds for both chat engines. A folder the chat names, or the scratch folder asked for by name, still wins. See [Who does the work](who-does-the-work.md#which-folder-a-run-works-in).
 - **Nothing else changes.** The agent keeps its own permissions and approval rules. A read-only agent stays read-only in a project; commands that need your approval still ask for it.
 - **The safety level still decides what asks first.** A project folder is your real folder, not a work copy. At the Safe level (the default) every change a chat wants to make in it waits for your answer; from Balanced up, an agent that may write files does so without asking. See [Safety](safety.md#the-safety-level).
 - **A missing folder stops the chat, plainly.** If the folder was moved or deleted, the chat answers with a short note naming the project and the folder, and does nothing else. Put the folder back, or move the chat to another project or to no project.
 
 ### What projects do not change yet
 
-- The classic chat engine (`chat_engine = "classic"`) and command-line model lanes have no file tools; they do not use the project folder. A missing folder still stops their turns with the same note.
+- The classic chat engine (`chat_engine = "classic"`) and command-line model lanes have no file tools; they do not use the project folder for files. Runs they start do use it. A missing folder still stops their turns with the same note.
 - Routines ignore projects.
-- Workbench runs started from a chat still use the default code folder from settings, not the project folder.
 - Moving a chat to another project makes its next answer start fresh in the new folder. The messages are kept and shown; only the engine's saved working state for that chat is reset. Renaming a project does not update chats that are already open until they move or start again.
+
+## Project folders are run folders
+
+While a project is switched on, Eva may start Workbench runs in its folder and in folders inside it, from anywhere a run can be started: a chat, the "New run" form, the message bot, a recording or the API. The folder shows in the "New run" form's folder list marked "project". This needs no setting and no restart. Links and `..` are followed first, so a link inside the project folder that points somewhere else does not count. See [The folders a run may start in](who-does-the-work.md#the-folders-a-run-may-start-in).
+
+A switched-off or removed project's folder is not a run folder (unless it is also your main project or listed under `[workbench] run_folders`). A chat in a switched-off project that asks for a run without naming a folder gets a short note saying the project is switched off, and nothing starts.
 
 ## Switching off and removing
 
-- **Switch off** keeps the project and its chats but folds them away under **Switched off (n)** at the bottom of the history. The web interface does not offer it for new chats, but a chat can still be moved into it. **Switch on** brings it back.
+- **Switch off** keeps the project and its chats but folds them away under **Switched off (n)** at the bottom of the history. The web interface does not offer it for new chats, but a chat can still be moved into it. **Switch on** brings it back. While it is switched off, runs do not start in its folder.
 - **Remove** forgets the project. **The folder is never touched**, and its chats are kept; they show under **No project**.
 
 In the web interface, use the **⋯** button next to a project's name. On the command line:

@@ -29,7 +29,7 @@ use crate::agent::eva_actions::{
 use crate::agent::{workbench_snapshot, PLAIN_LANGUAGE_INSTRUCTION, STOPPED_ERR};
 use crate::approvals_exec::{
     register_harness_waiter, unregister_harness_waiter, wait_for_harness_decision_handle,
-    HarnessWaitOutcome,
+    HarnessWaitOutcome, RunChanges,
 };
 use crate::config::{expand_tilde, sanitize_key, EvaConfig, PluginSelection};
 use crate::db::{
@@ -349,8 +349,17 @@ struct ApprovalContext {
 }
 impl ApprovalContext {
     fn ask(&self, prompt: ApprovalPrompt) -> ApprovalDecision {
+        self.ask_with_changes(prompt, None).0
+    }
+
+    /// Asks for an approval. `run` is the `run` object of a `start_workbench_run` card (the folder
+    /// and agent it would use): only such a card may come back approved with the person's changes
+    /// (`crate::approvals_exec::RunChanges`). Any other card that came back with changes is treated
+    /// as not approved.
+    fn ask_with_changes(&self, prompt: ApprovalPrompt, run: Option<Value>) -> (ApprovalDecision, Option<RunChanges>) {
+        let takes_changes = run.is_some();
         if self.cancel.load(Ordering::Relaxed) {
-            return ApprovalDecision::Deny(Some("the turn was stopped".to_string()));
+            return (ApprovalDecision::Deny(Some("the turn was stopped".to_string())), None);
         }
 
         if let Ok(mut st) = self.state.lock() {
@@ -358,27 +367,36 @@ impl ApprovalContext {
                 let user_phrase = format!("Nobody answered in time: {}", prompt.action_label);
                 st.pending_denial_summaries
                     .push_back((prompt.event_tool_name, user_phrase));
-                return ApprovalDecision::Deny(Some(
-                    "nobody answered in time earlier in this turn; do not try again and answer with what you have"
-                        .to_string(),
-                ));
+                return (
+                    ApprovalDecision::Deny(Some(
+                        "nobody answered in time earlier in this turn; do not try again and answer with what you have"
+                            .to_string(),
+                    )),
+                    None,
+                );
             }
             if let Some(prev_phrase) = st.denied_steps.get(&prompt.step_key).cloned() {
                 st.pending_denial_summaries
                     .push_back((prompt.event_tool_name, prev_phrase));
-                return ApprovalDecision::Deny(Some(
-                    "the user already said no to this step; do not try it again and answer with what you have"
-                        .to_string(),
-                ));
+                return (
+                    ApprovalDecision::Deny(Some(
+                        "the user already said no to this step; do not try it again and answer with what you have"
+                            .to_string(),
+                    )),
+                    None,
+                );
             }
             if st.refusal_count >= MAX_TURN_REFUSALS {
                 let user_phrase = format!("You said no to: {}", prompt.action_label);
                 st.pending_denial_summaries
                     .push_back((prompt.event_tool_name, user_phrase));
-                return ApprovalDecision::Deny(Some(
-                    "the user already said no twice in this turn; do not ask for further approvals and answer with what you have"
-                        .to_string(),
-                ));
+                return (
+                    ApprovalDecision::Deny(Some(
+                        "the user already said no twice in this turn; do not ask for further approvals and answer with what you have"
+                            .to_string(),
+                    )),
+                    None,
+                );
             }
         }
 
@@ -388,7 +406,7 @@ impl ApprovalContext {
             .ok()
             .and_then(|wait| chrono::Utc::now().checked_add_signed(wait))
             .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
-        let payload = json!({
+        let mut payload = json!({
             "tool": prompt.tool,
             "summary": prompt.summary,
             "detail": prompt.detail,
@@ -398,6 +416,9 @@ impl ApprovalContext {
             "turn_id": self.turn_id,
             "expires_at": expires_at,
         });
+        if let Some(run) = run {
+            payload["run"] = run;
+        }
         let payload_str = payload.to_string();
 
         let approval_id = match self.db.create_harness_approval(
@@ -408,9 +429,10 @@ impl ApprovalContext {
         ) {
             Ok(id) => id,
             Err(e) => {
-                return ApprovalDecision::Deny(Some(format!(
-                    "could not create approval request: {e}"
-                )));
+                return (
+                    ApprovalDecision::Deny(Some(format!("could not create approval request: {e}"))),
+                    None,
+                );
             }
         };
 
@@ -444,8 +466,16 @@ impl ApprovalContext {
             &self.cancel,
         );
         unregister_harness_waiter(&approval_id);
-        match outcome {
-            HarnessWaitOutcome::Approved => {
+        let (outcome, changes) = match outcome {
+            HarnessWaitOutcome::ApprovedWith(c) if takes_changes => (HarnessWaitOutcome::Approved, Some(c)),
+            // Changes for a card that cannot take them: never approved as something else.
+            HarnessWaitOutcome::ApprovedWith(_) => {
+                (HarnessWaitOutcome::Denied(Some("Approval did not match the requested step.".to_string())), None)
+            }
+            other => (other, None),
+        };
+        let decision = match outcome {
+            HarnessWaitOutcome::Approved | HarnessWaitOutcome::ApprovedWith(_) => {
                 let _ = self.ui_tx.send(UiMsg::Progress(
                     "tools".to_string(),
                     prompt.summary.clone(),
@@ -562,6 +592,10 @@ impl ApprovalContext {
                 }
                 ApprovalDecision::Deny(Some("the turn was stopped".to_string()))
             }
+        };
+        match decision {
+            ApprovalDecision::Allow => (ApprovalDecision::Allow, changes),
+            denied => (denied, None),
         }
     }
 }
@@ -1634,7 +1668,7 @@ impl Tool for StartWorkbenchRunTool {
                 },
                 "repo": {
                     "type": "string",
-                    "description": "Optional. Leave this out for any work on the owner's project or on existing code (fixing, changing, testing, reviewing): the run then uses the main project. Give an absolute or ~/ path only when the owner named another folder. Give \"scratch\" only for a stand-alone one-off job that makes something new and touches no existing file (a picture, a 3D scene, a quick experiment): it then runs in Eva's scratch folder."
+                    "description": "Optional. Leave this out for any work on the owner's project or on existing code (fixing, changing, testing, reviewing): the run then uses the main project, or, when this chat belongs to a project, that project's folder. Give an absolute or ~/ path only when the owner named another folder. Give \"scratch\" only for a stand-alone one-off job that makes something new and touches no existing file (a picture, a 3D scene, a quick experiment): it then runs in Eva's scratch folder."
                 },
                 "profile": {
                     "type": "string",
@@ -1715,7 +1749,7 @@ impl Tool for StartWorkbenchRunTool {
             return ToolOutput::err(BACKUP_MODEL_HANDOFF_BLOCKED_NOTE);
         }
 
-        let params = DelegateForgeParams {
+        let mut params = DelegateForgeParams {
             task: task.clone(),
             repo,
             profile,
@@ -1729,6 +1763,7 @@ impl Tool for StartWorkbenchRunTool {
             &params,
             &self.user_text,
             &self.bin_env,
+            Some((&self.dot_id, &self.thread_id)),
         );
         if preview.refused.is_some() {
             let out = eva_actions::delegate_forge(
@@ -1749,13 +1784,13 @@ impl Tool for StartWorkbenchRunTool {
             return ToolOutput::err(out.message);
         }
 
-        let repo_label = route::repo_name(&preview.repo);
-        let prof_label =
-            route::profile_label(&preview.profile).unwrap_or_else(|| preview.profile.clone());
+        let mut repo_label = route::repo_name(&preview.repo);
         let task_short = shorten_str(&task, 200);
         let action_label = one_line(&format!(
             "start a Workbench run in {repo_label} ({task_short})"
         ));
+        // What the person changed on the card before approving (folder and agent only).
+        let mut changed_note = String::new();
 
         match &self.approval {
             PluginApprovalMode::Unattended { refused } => {
@@ -1779,11 +1814,19 @@ impl Tool for StartWorkbenchRunTool {
             }
             PluginApprovalMode::Interactive(approval_ctx) => {
                 if self.needs_approval {
-                    let title = format!("Start a Workbench run in {repo_label}");
-                    let body = format!(
-                        "Repository: {repo_label} ({})\nAgent: {prof_label}\nWorkflow: {}\nTask: {task_short}",
-                        preview.repo, preview.workflow
-                    );
+                    let (title, body) = route::run_card_text(&preview.repo, &preview.profile, &preview.workflow, &task_short);
+                    // The exact values the card shows, so a client can offer to change the folder
+                    // and the agent. The folder is the real path the folder limit checked.
+                    let shown_repo = crate::run_folders::check(&route::effective_workbench(&self.cfg, &self.db), &preview.repo)
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|_| preview.repo.clone());
+                    let run = json!({
+                        "repo": shown_repo,
+                        "profile": preview.profile,
+                        "workflow": preview.workflow,
+                        "policy": preview.policy,
+                        "task": task_short,
+                    });
                     let prompt = ApprovalPrompt {
                         tool: "start_workbench_run".to_string(),
                         event_tool_name: "start_workbench_run".to_string(),
@@ -1795,9 +1838,24 @@ impl Tool for StartWorkbenchRunTool {
                         fingerprint: format!("start_workbench_run:{}", canonical_json(&args)),
                         step_key: approval_step_key("start_workbench_run", &args),
                     };
-                    match approval_ctx.ask(prompt) {
-                        ApprovalDecision::Allow => {}
-                        ApprovalDecision::Deny(reason) => {
+                    match approval_ctx.ask_with_changes(prompt, Some(run)) {
+                        (ApprovalDecision::Allow, None) => {}
+                        (ApprovalDecision::Allow, Some(changes)) => {
+                            // Only the folder and the agent change; the task, workflow and policy
+                            // stay what the card showed. The launch checks the folder again.
+                            let mut what = Vec::new();
+                            if let Some(repo) = changes.repo {
+                                repo_label = route::repo_name(&repo);
+                                what.push(format!("the folder to {repo_label}"));
+                                params.repo = Some(repo);
+                            }
+                            if let Some(profile) = changes.profile {
+                                what.push(format!("the agent to {}", route::profile_label(&profile).unwrap_or_else(|| profile.clone())));
+                                params.profile = Some(profile);
+                            }
+                            changed_note = format!(" The owner changed {} before approving.", what.join(" and "));
+                        }
+                        (ApprovalDecision::Deny(reason), _) => {
                             let msg = match reason
                                 .as_deref()
                                 .map(str::trim)
@@ -1836,7 +1894,7 @@ impl Tool for StartWorkbenchRunTool {
         }
         if out.started {
             ToolOutput::ok(
-                out.message.clone(),
+                format!("{}{changed_note}", out.message),
                 format!("Started Workbench run in {repo_label}"),
             )
         } else {
@@ -5860,6 +5918,371 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("is not there any more"), "{err}");
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Runs started from a chat in a project start in the project's folder
+    // ---------------------------------------------------------------------------------------
+
+    /// A fake wb that writes the arguments of each `wb run --repo …` to `log`, one line per run.
+    #[cfg(unix)]
+    fn wb_that_logs_runs(dir: &Path, log: &Path) -> PathBuf {
+        make_script(
+            dir,
+            "wb",
+            &format!(
+                "if [ \"$1\" = \"status\" ]; then echo '{{\"instances\":[]}}'; exit 0; fi\ncase \"$*\" in *--repo*) echo \"$@\" >> \"{}\";; esac\necho \"Detached background factory spawned (pid=777)\"",
+                log.display()
+            ),
+        )
+    }
+
+    /// `(--repo, --profile)` of each run the fake wb of [`wb_that_logs_runs`] started.
+    fn runs_in(log: &Path) -> Vec<(String, String)> {
+        let value = |words: &[&str], flag: &str| {
+            words.iter().position(|w| *w == flag).and_then(|i| words.get(i + 1)).map(|s| s.to_string()).unwrap_or_default()
+        };
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| {
+                let words: Vec<&str> = l.split_whitespace().collect();
+                (value(&words, "--repo"), value(&words, "--profile"))
+            })
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_chat_in_a_project_starts_its_runs_in_the_project_folder() {
+        let f = project_fixture("project-run");
+        let log = f.dir.join("runs.log");
+        let fake_wb = wb_that_logs_runs(&f.dir, &log);
+        let scratch = f.dir.join("scratch-home");
+        at_balanced(&f.db);
+        let in_project = chat_in_project(&f.db, "forge", &f.project);
+        let no_project = f.db.create_thread("forge", "Plain chat").unwrap().id;
+        // One turn of an agent that may start runs without asking; returns what the tool answered.
+        let ask = |thread: &str, words: &str, args: Value| -> String {
+            let (mock_url, recorded) = spawn_scripted_openai(vec![
+                sse_tool_call("c-run", "start_workbench_run", &args.to_string()),
+                sse_text("Started."),
+            ]);
+            let mut cfg = make_test_cfg(&mock_url, &f.ws, &fake_wb, &f.repo);
+            cfg.workbench.scratch_repo = scratch.display().to_string();
+            let cancel = AtomicBool::new(false);
+            run_harness_turn_with_env(
+                &cfg, &f.db, &dot_with_cap("forge", "worktree_write"), "forge", thread, "t-run", "owner", words,
+                &crate::router::no_progress, &no_delta, &cancel, None, &BinEnv::default(),
+            )
+            .unwrap();
+            let reqs = recorded.lock().unwrap().clone();
+            last_tool_result_in_request(&reqs[1])
+        };
+        let last_folder = || runs_in(&log).last().map(|(repo, _)| repo.clone()).unwrap_or_default();
+        let task = json!({ "task": "Make a small terminal game" });
+
+        // No folder named: the project's folder, also for a job that reads like a one-off.
+        ask(&in_project, "make a small terminal game", task.clone());
+        assert_eq!(last_folder(), f.project.display().to_string());
+        ask(&in_project, "draw a picture of a lamp", json!({ "task": "Draw a picture of a lamp" }));
+        assert_eq!(last_folder(), f.project.display().to_string());
+        // A folder the model names still wins, and so does the scratch folder.
+        ask(&in_project, "make a small terminal game", json!({ "task": "Make a small terminal game", "repo": f.repo.display().to_string() }));
+        assert_eq!(last_folder(), f.repo.display().to_string());
+        ask(&in_project, "make a small terminal game", json!({ "task": "Make a small terminal game", "repo": "scratch" }));
+        assert_eq!(last_folder(), std::fs::canonicalize(&scratch).unwrap().display().to_string());
+        // A chat in no project: the default folder, as before.
+        ask(&no_project, "make a small terminal game", task.clone());
+        assert_eq!(last_folder(), f.repo.display().to_string());
+        assert_eq!(runs_in(&log).len(), 5);
+
+        // A switched-off project's folder is not a run folder: nothing starts, and the answer says why.
+        let project_id = crate::projects::list_projects(&f.db).unwrap()[0].id.clone();
+        crate::projects::update_project(&f.db, &project_id, None, Some(false)).unwrap();
+        let answer = ask(&in_project, "make a small terminal game", task.clone());
+        assert_eq!(runs_in(&log).len(), 5, "no run starts for a switched-off project");
+        assert!(answer.contains("switched off"), "{answer}");
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    /// Serves the approval routes on a loopback port for a test; returns the base URL.
+    fn serve_approval_routes(cfg: &EvaConfig, db: &EvaDb, env: Option<BinEnv>) -> (tokio::runtime::Runtime, String) {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let router: axum::Router = crate::approvals_exec::routes_with_env(Arc::new(cfg.clone()), db.clone(), env.map(Arc::new));
+        rt.spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (rt, base)
+    }
+
+    /// `POST /api/approvals/{id}/decide` with `body`: (status, answer).
+    fn post_decide(base: &str, id: &str, body: Value) -> (u16, Value) {
+        match ureq::post(&format!("{base}/api/approvals/{id}/decide")).send_json(body) {
+            Ok(r) => (r.status(), r.into_json().unwrap_or(Value::Null)),
+            Err(ureq::Error::Status(code, r)) => (code, r.into_json().unwrap_or(Value::Null)),
+            Err(e) => panic!("decide: {e}"),
+        }
+    }
+
+    fn pending_harness_card(db: &EvaDb) -> crate::db::ApprovalCard {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(c) = db.list_approvals(10).unwrap().into_iter().find(|c| c.kind == "harness_tool" && c.status == "pending") {
+                return c;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for the approval card");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    /// The person changes the folder on the approval card: the run starts there.
+    #[cfg(unix)]
+    #[test]
+    fn approving_with_a_changed_folder_starts_the_run_there() {
+        let f = project_fixture("approve-folder");
+        let log = f.dir.join("runs.log");
+        let fake_wb = wb_that_logs_runs(&f.dir, &log);
+        let work = f.dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        at_balanced(&f.db);
+        crate::approvals_exec::recover(&f.db).unwrap();
+        let (mock_url, recorded) = spawn_scripted_openai(vec![
+            sse_tool_call("c-run", "start_workbench_run", r#"{"task":"Make a small terminal game"}"#),
+            sse_text("Started."),
+        ]);
+        let mut cfg = make_test_cfg(&mock_url, &f.ws, &fake_wb, &f.repo);
+        cfg.workbench.run_folders = vec![work.display().to_string()];
+        let (_rt, base) = serve_approval_routes(&cfg, &f.db, None);
+        let thread = f.db.create_thread("eva", "Plain chat").unwrap().id;
+        let (cfg_t, db_t) = (cfg.clone(), f.db.clone());
+        let turn = std::thread::spawn(move || {
+            let cancel = AtomicBool::new(false);
+            run_harness_turn_with_env(
+                &cfg_t, &db_t, &dot_with_cap("eva", "orchestrator"), "eva", &thread, "t-folder", "owner", "make a small terminal game",
+                &crate::router::no_progress, &no_delta, &cancel, None, &BinEnv::default(),
+            )
+        });
+        let card = pending_harness_card(&f.db);
+        let (code, body) = post_decide(&base, &card.id, json!({ "decision": "approve", "overrides": { "repo": work.display().to_string() } }));
+        assert_eq!(code, 200, "{body}");
+        turn.join().unwrap().unwrap();
+        assert_eq!(runs_in(&log).iter().map(|(r, _)| r.clone()).collect::<Vec<_>>(), [work.display().to_string()]);
+        let decided = f.db.get_approval(&card.id).unwrap().unwrap();
+        assert_eq!(decided.title, "Start a Workbench run in work");
+        assert!(last_tool_result_in_request(&recorded.lock().unwrap()[1]).contains("in work"));
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    /// The scratch folder can be picked on the card before it exists: asked for by name, the server
+    /// makes it and the run starts in its real path.
+    #[cfg(unix)]
+    #[test]
+    fn approving_with_the_scratch_folder_makes_it_and_starts_there() {
+        let f = project_fixture("approve-scratch");
+        let log = f.dir.join("runs.log");
+        let fake_wb = wb_that_logs_runs(&f.dir, &log);
+        let scratch = f.dir.join("one-off");
+        at_balanced(&f.db);
+        crate::approvals_exec::recover(&f.db).unwrap();
+        let (mock_url, _) = spawn_scripted_openai(vec![
+            sse_tool_call("c-run", "start_workbench_run", r#"{"task":"Make a small terminal game"}"#),
+            sse_text("Started."),
+        ]);
+        let mut cfg = make_test_cfg(&mock_url, &f.ws, &fake_wb, &f.repo);
+        cfg.workbench.scratch_repo = scratch.display().to_string();
+        let (_rt, base) = serve_approval_routes(&cfg, &f.db, None);
+        let (cfg_t, db_t) = (cfg.clone(), f.db.clone());
+        let turn = std::thread::spawn(move || {
+            let cancel = AtomicBool::new(false);
+            run_harness_turn_with_env(
+                &cfg_t, &db_t, &dot_with_cap("eva", "orchestrator"), "eva", "", "t-scratch", "owner", "make a small terminal game",
+                &crate::router::no_progress, &no_delta, &cancel, None, &BinEnv::default(),
+            )
+        });
+        let card = pending_harness_card(&f.db);
+        assert!(!scratch.exists(), "the scratch folder is not made before it is chosen");
+        let (code, body) = post_decide(&base, &card.id, json!({ "decision": "approve", "overrides": { "repo": "scratch" } }));
+        assert_eq!(code, 200, "{body}");
+        turn.join().unwrap().unwrap();
+        assert!(scratch.is_dir());
+        assert_eq!(runs_in(&log).iter().map(|(r, _)| r.clone()).collect::<Vec<_>>(), [scratch.display().to_string()]);
+        assert_eq!(f.db.get_approval(&card.id).unwrap().unwrap().title, "Start a Workbench run in one-off");
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    /// The folder and agent of a run's approval card change only through checked overrides: a
+    /// folder outside the limit, an unknown or missing agent, another agent under agy-only, any
+    /// other field, or overrides on another kind of card are refused, the card keeps waiting and
+    /// nothing starts. Approving without overrides is what it always was.
+    #[cfg(unix)]
+    #[test]
+    fn a_runs_folder_and_agent_change_only_through_checked_overrides() {
+        let f = project_fixture("approve-checked");
+        let log = f.dir.join("runs.log");
+        let fake_wb = wb_that_logs_runs(&f.dir, &log);
+        let (work, other) = (f.dir.join("work"), f.dir.join("other"));
+        for d in [&work, &other] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        // Agents on this server: Claude Code and Antigravity (not Codex).
+        let bins = f.dir.join("bin");
+        std::fs::create_dir_all(&bins).unwrap();
+        for b in ["claude", "agy"] {
+            crate::omp_subagent::write_exec_script(&bins.join(b), "#!/bin/sh\necho 1.0.0\n");
+        }
+        let env = BinEnv { path: Some(bins.clone().into_os_string()), home: None, overrides: HashMap::new() };
+        at_balanced(&f.db);
+        crate::approvals_exec::recover(&f.db).unwrap();
+        let mut cfg = make_test_cfg("http://127.0.0.1:9", &f.ws, &fake_wb, &f.repo);
+        cfg.workbench.run_folders = vec![work.display().to_string()];
+        let (_rt, base) = serve_approval_routes(&cfg, &f.db, Some(env.clone()));
+        // Starts one turn in which the model asks for a run; returns the turn and its waiting card.
+        let start = |tag: &str| {
+            let (mock_url, recorded) = spawn_scripted_openai(vec![
+                sse_tool_call("c-run", "start_workbench_run", r#"{"task":"Make a small terminal game"}"#),
+                sse_text("Started."),
+            ]);
+            let mut cfg_t = cfg.clone();
+            cfg_t.lanes[0].base_url = mock_url;
+            let (db_t, env_t, tag) = (f.db.clone(), env.clone(), tag.to_string());
+            let thread = f.db.create_thread("eva", "Plain chat").unwrap().id;
+            let turn = std::thread::spawn(move || {
+                let cancel = AtomicBool::new(false);
+                run_harness_turn_with_env(
+                    &cfg_t, &db_t, &dot_with_cap("eva", "orchestrator"), "eva", &thread, &tag, "owner", "make a small terminal game",
+                    &crate::router::no_progress, &no_delta, &cancel, None, &env_t,
+                )
+            });
+            (turn, recorded, pending_harness_card(&f.db))
+        };
+        let refused = |id: &str, overrides: Value| -> (u16, String) {
+            let (code, body) = post_decide(&base, id, json!({ "decision": "approve", "overrides": overrides }));
+            assert_eq!(body["ok"], json!(false), "{body}");
+            (code, body["code"].as_str().unwrap_or("").to_string())
+        };
+        let still_waiting = |id: &str| f.db.get_approval(id).unwrap().unwrap().status == "pending";
+        let (here, work_s) = (|p: &Path| p.display().to_string(), work.display().to_string());
+
+        // 1) Refusals, then an approval with a changed folder and agent.
+        let (turn, recorded, card) = start("t-1");
+        let payload: Value = serde_json::from_str(&card.action_payload_json).unwrap();
+        assert_eq!(
+            payload["run"],
+            json!({ "repo": here(&f.repo), "profile": "omp-gemini", "workflow": "explain-loop", "policy": "default", "task": "Make a small terminal game" })
+        );
+        assert_eq!(refused(&card.id, json!({ "repo": here(&other) })), (403, "folder_not_allowed".into()));
+        assert_eq!(refused(&card.id, json!({ "repo": format!("{work_s}/../other") })), (403, "folder_not_allowed".into()));
+        assert_eq!(refused(&card.id, json!({ "repo": format!("{work_s}/missing") })), (422, "folder_not_found".into()));
+        assert_eq!(refused(&card.id, json!({ "profile": "no-such-agent" })), (422, "unknown_agent".into()));
+        assert_eq!(refused(&card.id, json!({ "profile": "codex-cli" })), (422, "agent_not_installed".into()));
+        assert_eq!(refused(&card.id, json!({ "task": "Something else" })), (400, "bad_overrides".into()));
+        assert_eq!(refused(&card.id, json!({ "repo": work_s, "workflow": "direct" })), (400, "bad_overrides".into()));
+        assert_eq!(refused(&card.id, json!("work")), (400, "bad_overrides".into()));
+        let (_, body) = post_decide(&base, &card.id, json!({ "decision": "approve", "overrides": { "profile": "no-such-agent" } }));
+        assert!(body["error"].as_str().unwrap().ends_with("Nothing was decided."), "{body}");
+        assert!(still_waiting(&card.id) && runs_in(&log).is_empty(), "a refused change decides nothing and starts nothing");
+
+        let (code, body) = post_decide(&base, &card.id, json!({ "decision": "approve", "overrides": { "repo": work_s, "profile": "claude-cli" } }));
+        assert_eq!(code, 200, "{body}");
+        assert_eq!(body["card"]["title"], "Start a Workbench run in work", "the answer shows the final values");
+        turn.join().unwrap().unwrap();
+        assert_eq!(runs_in(&log), [(work_s.clone(), "claude-cli".to_string())]);
+        let decided = f.db.get_approval(&card.id).unwrap().unwrap();
+        assert_eq!(decided.status, "approved");
+        assert!(decided.body.contains(&format!("Repository: work ({work_s})")), "{}", decided.body);
+        assert!(decided.body.contains("Agent: Claude subscription") && decided.body.contains("Task: Make a small terminal game"), "{}", decided.body);
+        assert!(decided.body.ends_with("You changed the folder and the agent before approving."), "{}", decided.body);
+        let payload: Value = serde_json::from_str(&decided.action_payload_json).unwrap();
+        assert_eq!((payload["run"]["repo"].as_str(), payload["run"]["profile"].as_str()), (Some(work_s.as_str()), Some("claude-cli")));
+        assert_eq!(payload["run"]["changed"], json!(["repo", "profile"]));
+        assert_eq!(payload["detail"].as_str(), Some(decided.body.as_str()));
+        let answer = last_tool_result_in_request(&recorded.lock().unwrap()[1]);
+        assert!(answer.contains("The owner changed the folder to work and the agent to Claude subscription before approving."), "{answer}");
+        let audit = f.db.list_audit(60).unwrap();
+        let changed = audit.iter().find(|a| a.action == "approval_run_changed").expect("audited");
+        assert!(changed.detail.contains(&format!("repo: {} -> {work_s}", here(&f.repo))) && changed.detail.contains("profile: omp-gemini -> claude-cli"), "{}", changed.detail);
+        assert_eq!(audit.iter().filter(|a| a.action == "approval_run_change_refused").count(), 9);
+
+        // 2) No overrides, or the values the card already shows: what approving always did.
+        let (turn, _, card) = start("t-2");
+        let (code, body) = post_decide(&base, &card.id, json!({ "decision": "approve", "overrides": { "repo": here(&f.repo), "profile": "omp-gemini" } }));
+        assert_eq!(code, 200, "{body}");
+        turn.join().unwrap().unwrap();
+        assert_eq!(runs_in(&log).last().unwrap(), &(here(&f.repo), "omp-gemini".to_string()));
+        let same = f.db.get_approval(&card.id).unwrap().unwrap();
+        assert_eq!((same.title.as_str(), same.body.contains("You changed")), ("Start a Workbench run in demo-repo", false));
+        let (turn, _, card) = start("t-3");
+        assert_eq!(post_decide(&base, &card.id, json!({ "decision": "approve" })).0, 200);
+        turn.join().unwrap().unwrap();
+        assert_eq!(runs_in(&log).last().unwrap(), &(here(&f.repo), "omp-gemini".to_string()));
+        assert_eq!(f.db.get_approval(&card.id).unwrap().unwrap().title, "Start a Workbench run in demo-repo");
+
+        // 3) Under agy-only the agent stays Antigravity; a "no" with overrides is still a "no".
+        crate::route::set_policy(&f.db, crate::route::POLICY_AGY_ONLY, "owner").unwrap();
+        let (turn, _, card) = start("t-4");
+        let payload: Value = serde_json::from_str(&card.action_payload_json).unwrap();
+        assert_eq!((payload["run"]["policy"].as_str(), payload["run"]["profile"].as_str()), (Some("agy-only"), Some("agy-cli")));
+        assert_eq!(refused(&card.id, json!({ "profile": "claude-cli" })), (409, "agy_only".into()));
+        let (code, body) = post_decide(&base, &card.id, json!({ "decision": "decline", "overrides": { "profile": "claude-cli" } }));
+        assert_eq!((code, body["status"].as_str()), (200, Some("declined")), "{body}");
+        turn.join().unwrap().unwrap();
+        assert_eq!(runs_in(&log).len(), 3, "nothing started");
+        crate::route::set_policy(&f.db, crate::route::POLICY_DEFAULT, "owner").unwrap();
+
+        // 4) Any other kind of approval takes no overrides.
+        let other_payload = json!({ "tool": "run_command", "summary": "Run a command", "detail": "ls", "workspace": here(&f.ws), "dot_id": "eva", "thread_id": "", "turn_id": "t-x" });
+        let id = f.db.create_harness_approval("eva", "Run a command in ws", "Command:\nls", &other_payload.to_string()).unwrap();
+        assert_eq!(refused(&id, json!({ "repo": work_s })), (422, "overrides_not_allowed".into()));
+        assert!(still_waiting(&id));
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    /// One Idempotency-Key is one request: sent again with other changes, it is refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_retried_approval_with_other_changes_is_not_a_retry() {
+        let f = project_fixture("approve-key");
+        let log = f.dir.join("runs.log");
+        let fake_wb = wb_that_logs_runs(&f.dir, &log);
+        let work = f.dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        at_balanced(&f.db);
+        crate::approvals_exec::recover(&f.db).unwrap();
+        let (mock_url, _) = spawn_scripted_openai(vec![
+            sse_tool_call("c-run", "start_workbench_run", r#"{"task":"Make a small terminal game"}"#),
+            sse_text("Started."),
+        ]);
+        let mut cfg = make_test_cfg(&mock_url, &f.ws, &fake_wb, &f.repo);
+        cfg.workbench.run_folders = vec![work.display().to_string()];
+        let (_rt, base) = serve_approval_routes(&cfg, &f.db, None);
+        let (cfg_t, db_t) = (cfg.clone(), f.db.clone());
+        let turn = std::thread::spawn(move || {
+            let cancel = AtomicBool::new(false);
+            run_harness_turn_with_env(
+                &cfg_t, &db_t, &dot_with_cap("eva", "orchestrator"), "eva", "", "t-key", "owner", "make a small terminal game",
+                &crate::router::no_progress, &no_delta, &cancel, None, &BinEnv::default(),
+            )
+        });
+        let card = pending_harness_card(&f.db);
+        let send = |overrides: Value| -> (u16, Value) {
+            match ureq::post(&format!("{base}/api/approvals/{}/decide", card.id))
+                .set("Idempotency-Key", "same-key")
+                .send_json(json!({ "decision": "approve", "overrides": overrides }))
+            {
+                Ok(r) => (r.status(), r.into_json().unwrap_or(Value::Null)),
+                Err(ureq::Error::Status(code, r)) => (code, r.into_json().unwrap_or(Value::Null)),
+                Err(e) => panic!("{e}"),
+            }
+        };
+        assert_eq!(send(json!({ "repo": work.display().to_string() })).0, 200);
+        turn.join().unwrap().unwrap();
+        let (code, body) = send(json!({ "repo": work.display().to_string() }));
+        assert_eq!((code, body["idempotent_replay"].as_bool()), (200, Some(true)), "{body}");
+        let (code, body) = send(json!({ "repo": f.repo.display().to_string() }));
+        assert_eq!((code, body["code"].as_str()), (422, Some("idempotency_key_reused")), "{body}");
+        assert_eq!(runs_in(&log).len(), 1);
         let _ = std::fs::remove_dir_all(&f.dir);
     }
 

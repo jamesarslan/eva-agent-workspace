@@ -498,14 +498,17 @@ pub fn first_pick(cfg: &EvaConfig, db: &EvaDb) -> (String, &'static str) {
     }
 }
 
-/// `[workbench]` with the owner's first pick in `default_profile`: what every launch path hands to
-/// [`resolve_delegation`] / [`prompt_catalog`] / `wb run`, so the stored value is used everywhere the
-/// file value was. (Under `agy-only` the first pick is kept but not used.)
+/// `[workbench]` with the owner's choices stored in the database: the first pick in
+/// `default_profile`, and the folders of the projects that are switched on in `project_folders`.
+/// Every launch path hands this to [`resolve_delegation`] / [`prompt_catalog`] / `wb run` and to
+/// `crate::run_folders`, so the stored values count everywhere the file values do. (Under
+/// `agy-only` the first pick is kept but not used.)
 pub fn effective_workbench(cfg: &EvaConfig, db: &EvaDb) -> WorkbenchPluginConfig {
     let mut wb = cfg.workbench.clone();
     if let Some((p, _)) = stored_first_pick(db) {
         wb.default_profile = p;
     }
+    wb.project_folders = crate::projects::switched_on_folders(db);
     wb
 }
 
@@ -555,6 +558,15 @@ pub struct Delegation {
     pub refused: Option<String>,
 }
 
+/// What a job passes as `repo` to run in the scratch folder instead of a project.
+pub const SCRATCH_REPO_WORD: &str = "scratch";
+
+/// [`resolve_delegation_in`] for a run asked for outside any project (tests).
+#[cfg(test)]
+pub fn resolve_delegation(wb: &WorkbenchPluginConfig, stored: Option<&str>, action: &Value, user_text: &str, installed: &Installed) -> Delegation {
+    resolve_delegation_in(wb, stored, action, user_text, installed, None)
+}
+
 /// Decides repo, profile, workflow and policy of a `delegate_forge` action.
 /// - policy: `stored` (owner) else the config value; a stored/configured `agy-only` is final. Under
 ///   `default`, the owner's message cue or the model's `"policy":"agy-only"` tightens it.
@@ -566,10 +578,18 @@ pub struct Delegation {
 ///   scratch_repo` (created when missing) when the owner asks for the scratch folder, or when the
 ///   job does not read like work on existing code and either the model said `scratch` or the job
 ///   reads like a stand-alone one-off. Everything else: `[workbench] default_repo`.
-/// What a job passes as `repo` to run in the scratch folder instead of a project.
-pub const SCRATCH_REPO_WORD: &str = "scratch";
-
-pub fn resolve_delegation(wb: &WorkbenchPluginConfig, stored: Option<&str>, action: &Value, user_text: &str, installed: &Installed) -> Delegation {
+/// - `project`: the project of the chat that asked. Its folder takes the place of `default_repo`:
+///   a run with no folder named starts there, also when the job reads like a one-off (the person
+///   chose the project). A folder the model names, the scratch folder by name, and the owner's own
+///   "in the scratch folder" still win. A switched-off project's folder is refused, saying so.
+pub fn resolve_delegation_in(
+    wb: &WorkbenchPluginConfig,
+    stored: Option<&str>,
+    action: &Value,
+    user_text: &str,
+    installed: &Installed,
+    project: Option<&crate::projects::RunProject>,
+) -> Delegation {
     let mut notes = Vec::new();
     let (mut policy, mut policy_from) = match stored.and_then(normalize_policy) {
         Some(p) => (p, "owner"),
@@ -616,7 +636,11 @@ pub fn resolve_delegation(wb: &WorkbenchPluginConfig, stored: Option<&str>, acti
         }
     };
 
-    let default_repo = wb.default_repo.trim().to_string();
+    // The folder a run uses when none is named: the chat's project folder, else `default_repo`.
+    let default_repo = match project {
+        Some(p) => p.folder.display().to_string(),
+        None => wb.default_repo.trim().to_string(),
+    };
     let asked_repo = action["repo"].as_str().map(str::trim).filter(|s| !s.is_empty());
     // Scratch or project. The owner's own words come first; then work on existing code stays in
     // the project whatever the model asked; then the model's "scratch", or a one-off job for
@@ -625,8 +649,8 @@ pub fn resolve_delegation(wb: &WorkbenchPluginConfig, stored: Option<&str>, acti
     let model_says_scratch = asked_repo.is_some_and(|r| r.eq_ignore_ascii_case(SCRATCH_REPO_WORD));
     let no_folder_named = asked_repo.is_none() || model_says_scratch;
     let project_work = looks_like_project_work(user_text, task_text);
-    let wants_scratch = no_folder_named
-        && (message_asks_scratch(user_text) || (!project_work && (model_says_scratch || looks_like_one_off(user_text, task_text))));
+    let one_off = project.is_none() && looks_like_one_off(user_text, task_text);
+    let wants_scratch = no_folder_named && (message_asks_scratch(user_text) || (!project_work && (model_says_scratch || one_off)));
     let repo = if wants_scratch {
         let dir = wb.effective_scratch_repo();
         let shown = dir.display().to_string();
@@ -656,10 +680,24 @@ pub fn resolve_delegation(wb: &WorkbenchPluginConfig, stored: Option<&str>, acti
     // with the rest of the decision.
     if refused.is_none() {
         if let Err(r) = crate::run_folders::check(wb, &repo) {
-            refused = Some(r.sentence());
+            refused = Some(match project {
+                // The chat's own project, switched off: say that, not "add it to eva.toml".
+                Some(p) if !p.switched_on && matches!(r, crate::run_folders::Refusal::Outside(_)) && Path::new(&repo) == p.folder => {
+                    switched_off_sentence(&p.name)
+                }
+                _ => r.sentence(),
+            });
         }
     }
     Delegation { repo, profile, workflow, policy, policy_from, notes, refused }
+}
+
+/// Why a run asked for in a chat of a switched-off project did not start in its folder.
+pub fn switched_off_sentence(name: &str) -> String {
+    format!(
+        "This chat belongs to the project \"{}\", which is switched off, so Eva does not start runs in its folder. Switch the project on, or name another folder for the run.",
+        clip(name, 80)
+    )
 }
 
 fn clip(s: &str, max: usize) -> String {
@@ -670,6 +708,16 @@ fn clip(s: &str, max: usize) -> String {
 pub fn repo_name(repo: &str) -> String {
     let t = repo.trim().trim_end_matches('/');
     Path::new(t).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| t.to_string())
+}
+
+/// Title and text of the approval card that asks to start a run (`start_workbench_run`).
+pub fn run_card_text(repo: &str, profile: &str, workflow: &str, task_short: &str) -> (String, String) {
+    let repo_label = repo_name(repo);
+    let prof_label = profile_label(profile).unwrap_or_else(|| profile.to_string());
+    (
+        format!("Start a Workbench run in {repo_label}"),
+        format!("Repository: {repo_label} ({repo})\nAgent: {prof_label}\nWorkflow: {workflow}\nTask: {task_short}"),
+    )
 }
 
 /// The chat note of a started run: "Started a run in demo-repo with Antigravity (Gemini
@@ -712,7 +760,7 @@ pub fn prompt_catalog(wb: &WorkbenchPluginConfig, policy: &str, installed: &Inst
         }
     }
     s.push_str(&format!("  Default repo: {}", wb.default_repo.trim()));
-    s.push_str("\n  Work on the owner's project or on existing code (fixing, changing, testing, reviewing) runs in the default repo: leave \"repo\" out. Only a stand-alone one-off job that belongs to no project and touches no existing file (a picture, a 3D scene, a quick experiment) uses \"repo\":\"scratch\": it then runs in Eva's scratch folder.");
+    s.push_str("\n  Work on the owner's project or on existing code (fixing, changing, testing, reviewing) runs in the default repo: leave \"repo\" out. In a chat that belongs to a project, leaving \"repo\" out runs in that project's folder instead. Only a stand-alone one-off job that belongs to no project and touches no existing file (a picture, a 3D scene, a quick experiment) uses \"repo\":\"scratch\": it then runs in Eva's scratch folder.");
     s
 }
 
@@ -844,7 +892,8 @@ pub fn delegate_from_chat_notice(
     let installed = Installed::probe(env);
     let stored = stored_policy(db).map(|(p, _)| p);
     let wb = effective_workbench(cfg, db);
-    let d = resolve_delegation(&wb, stored, action, user_text, &installed);
+    let project = chat.and_then(|(_, thread)| crate::projects::project_for_runs(db, thread));
+    let d = resolve_delegation_in(&wb, stored, action, user_text, &installed, project.as_ref());
     if let Some(why) = &d.refused {
         db.append_audit(
             actor,
@@ -853,7 +902,7 @@ pub fn delegate_from_chat_notice(
         );
         return Some(crate::db::MessageNotice::new("task_not_started", why.clone()));
     }
-    match crate::wb_plugin::launch_wb_task_with(&cfg.workbench, &d.repo, &d.profile, &d.workflow, task, d.policy, env, eva_worklevel::current_level(&db.data_dir())) {
+    match crate::wb_plugin::launch_wb_task_with(&wb, &d.repo, &d.profile, &d.workflow, task, d.policy, env, eva_worklevel::current_level(&db.data_dir())) {
         Ok(out) => {
             record_launch(db, "chat", actor, &d.repo, &d.profile, &d.workflow, d.policy, task, &out, chat);
             db.append_audit(
@@ -937,8 +986,8 @@ pub fn route_json(cfg: &EvaConfig, db: &EvaDb, env: &BinEnv) -> Value {
         "run_profile": if pol.policy == POLICY_AGY_ONLY { AGY_PROFILE.to_string() } else { default_profile.clone() },
         "profiles": profiles,
         "workflows": workflows,
-        // The folders a run may start in (`crate::run_folders`).
-        "run_folders": crate::run_folders::folders_json(&cfg.workbench),
+        // The folders a run may start in (`crate::run_folders`), the projects' folders included.
+        "run_folders": crate::run_folders::folders_json(&effective_workbench(cfg, db)),
     })
 }
 
@@ -1503,6 +1552,89 @@ pub(crate) mod tests {
         set_first_pick(&db, Some("pi"), "owner").unwrap();
         set_first_pick(&db, None, "owner").unwrap();
         assert_eq!(first_pick(&cfg, &db), ("codex-cli".to_string(), "config"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_chat_project_takes_the_place_of_the_default_folder() {
+        let dir = std::fs::canonicalize(temp_dir()).unwrap();
+        let (repo, project, scratch, other) = (dir.join("demo-repo"), dir.join("web-app"), dir.join("one-off"), dir.join("other"));
+        for d in [&repo, &project, &other] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let mut wb = WorkbenchPluginConfig { scratch_repo: scratch.display().to_string(), project_folders: vec![project.clone()], ..wb_cfg(&repo) };
+        wb.run_folders = vec![other.display().to_string()];
+        let on = crate::projects::RunProject { name: "web-app".into(), folder: project.clone(), switched_on: true };
+        let all = Installed::with(&["omp"]);
+        let ask = |action: Value, words: &str, p: Option<&crate::projects::RunProject>, wb: &WorkbenchPluginConfig| resolve_delegation_in(wb, None, &action, words, &all, p);
+        let here = |p: &Path| p.display().to_string();
+
+        // No folder named: the project folder, also for a job that reads like a one-off.
+        let d = ask(json!({"task": "Make a small terminal game"}), "make a small terminal game", Some(&on), &wb);
+        assert_eq!((d.repo.as_str(), d.refused.as_deref()), (here(&project).as_str(), None));
+        assert_eq!(ask(json!({"task": "Draw a picture of a lamp"}), "draw a picture of a lamp", Some(&on), &wb).repo, here(&project));
+        // Without a project: the default folder, and a one-off still goes to the scratch folder.
+        assert_eq!(ask(json!({"task": "Make a small terminal game"}), "", None, &wb).repo, here(&repo));
+        assert_eq!(ask(json!({"task": "Draw a picture of a lamp"}), "", None, &wb).repo, here(&scratch));
+        // A named folder wins; so do the scratch folder by name and the owner's own words.
+        assert_eq!(ask(json!({"task": "x", "repo": here(&other)}), "", Some(&on), &wb).repo, here(&other));
+        assert_eq!(ask(json!({"task": "Make a small terminal game", "repo": "scratch"}), "", Some(&on), &wb).repo, here(&scratch));
+        assert_eq!(ask(json!({"task": "Make a small terminal game"}), "do it in the scratch folder", Some(&on), &wb).repo, here(&scratch));
+        // Project work the model sent to scratch stays in the project, and a missing folder falls back to it.
+        let d = ask(json!({"task": "Fix the failing tests", "repo": "scratch"}), "", Some(&on), &wb);
+        assert_eq!(d.repo, here(&project));
+        assert!(d.notes.iter().any(|n| n.contains("so Eva used web-app")), "{:?}", d.notes);
+        let d = ask(json!({"task": "x", "repo": here(&dir.join("gone"))}), "", Some(&on), &wb);
+        assert_eq!(d.repo, here(&project));
+        // A switched-off project's folder is not a run folder; the refusal says why.
+        let off = crate::projects::RunProject { switched_on: false, ..on.clone() };
+        let without = WorkbenchPluginConfig { project_folders: Vec::new(), ..wb.clone() };
+        let d = ask(json!({"task": "Make a small terminal game"}), "", Some(&off), &without);
+        assert_eq!(d.refused.as_deref(), Some(switched_off_sentence("web-app").as_str()));
+        assert!(d.refused.unwrap().contains("switched off"));
+        // ... unless the folder is allowed anyway (listed under run_folders).
+        let listed = WorkbenchPluginConfig { run_folders: vec![here(&project)], ..without.clone() };
+        assert_eq!(ask(json!({"task": "x"}), "", Some(&off), &listed).refused, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn effective_workbench_counts_only_switched_on_projects() {
+        let dir = crate::projects::canonicalize_clean(temp_dir()).unwrap();
+        let (a, b, c) = (dir.join("alpha"), dir.join("beta"), dir.join("gamma"));
+        for d in [&a, &b, &c] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let db = EvaDb::open(dir.join("data").join("eva.db")).unwrap();
+        let cfg = EvaConfig::default();
+        assert!(effective_workbench(&cfg, &db).project_folders.is_empty());
+        let added: Vec<String> = [&a, &b, &c]
+            .iter()
+            .map(|f| match crate::projects::add_project(&db, f, None).unwrap() {
+                crate::projects::AddOutcome::Added(p) => p.id,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        crate::projects::update_project(&db, &added[1], None, Some(false)).unwrap();
+        crate::projects::remove_project(&db, &added[2]).unwrap();
+        assert_eq!(effective_workbench(&cfg, &db).project_folders, vec![a.clone()]);
+        // A project folder that a link now turns into a folder holding Eva's data folder, or that
+        // is gone, drops out, as it does for a chat turn.
+        #[cfg(unix)]
+        {
+            let d = dir.join("delta");
+            std::fs::create_dir_all(&d).unwrap();
+            crate::projects::add_project(&db, &d, None).unwrap();
+            assert_eq!(effective_workbench(&cfg, &db).project_folders, vec![a.clone(), d.clone()]);
+            std::fs::remove_dir_all(&d).unwrap();
+            assert_eq!(effective_workbench(&cfg, &db).project_folders, vec![a.clone()], "a gone folder is left out");
+            std::os::unix::fs::symlink(&dir, &d).unwrap();
+            assert_eq!(effective_workbench(&cfg, &db).project_folders, vec![a.clone()], "a link to the folder holding the data folder is left out");
+        }
+        assert!(cfg.workbench.project_folders.is_empty(), "the file's settings are not changed");
+        // Never written to eva.toml.
+        let toml = toml::to_string(&effective_workbench(&cfg, &db)).unwrap();
+        assert!(!toml.contains("project_folders") && !toml.contains("alpha"), "{toml}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

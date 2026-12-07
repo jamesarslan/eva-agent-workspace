@@ -77,6 +77,7 @@ Newer feature flags:
 - `run_route_first_pick` — `PUT /api/workbench/route` also accepts `default_profile` (Eva's first pick), and `GET` answers `default_profile_source` and `can_set_default_profile`. See [Run route](#run-route).
 - `run_start` — `GET /api/workbench/route` answers `run_folders` and `run_profile`, and `POST /api/wb/launch` holds a run to those folders. An app shows a "new run" form only when it finds this flag. See [Starting a run](#starting-a-run).
 - `run_reply` — answering a run that waits at `POST /api/runs/{id}/reply`, and `plan` on `GET /api/runs/{id}`. See [Replying to a run](#replying-to-a-run).
+- `run_approval_changes` — a chat's approval card for starting a run names the folder and agent it would use (`run` in `action_payload_json`), and `POST /api/approvals/{id}/decide` takes a changed folder and agent as `overrides`. See [Approving a run with another folder or agent](#approving-a-run-with-another-folder-or-agent).
 - `model_order` — the order of the models Eva uses for chat, changeable while she runs, at `GET`/`PUT`/`DELETE /api/models/order`. See [Model order](#model-order).
 - `work_level` — the computer's safety level at `GET`/`PUT /api/local/work-level`, `effective_level` on factories, and `409 above_work_level` refusals.
 
@@ -1519,14 +1520,15 @@ Response (`200 OK`, shortened):
   "run_folders": [
     { "kind": "default", "path": "/home/user/demo-repo", "name": "demo-repo", "exists": true, "inside": true },
     { "kind": "scratch", "path": "/home/user/eva-scratch", "name": "eva-scratch", "exists": false, "inside": true },
-    { "kind": "listed", "path": "/home/user/work", "name": "work", "exists": true, "inside": true }
+    { "kind": "listed", "path": "/home/user/work", "name": "work", "exists": true, "inside": true },
+    { "kind": "project", "path": "/home/user/web-app", "name": "web-app", "exists": true, "inside": true }
   ]
 }
 ```
 
 - `default_profile`: Eva's first pick now. `default_profile_source` is `"owner"` when the owner chose it (stored as the setting `workbench.default_profile`), else `"config"` (`[workbench] default_profile` in the file, or `omp-gemini` when the file names none).
 - `run_profile`: the agent a run started now uses when it names none: `agy-cli` under `agy-only`, else `default_profile`.
-- `run_folders`: the folders a run may start in, in this order: `default` (`[workbench] default_repo`), `scratch` (the scratch folder), then one `listed` entry for each `[workbench] run_folders` entry. `path` is the real path when the folder exists. A folder named twice is listed once. The scratch folder may have `exists: false`: Eva creates it when a run asks for `"repo": "scratch"`. A run may also start in a folder inside one of these. See [Starting a run](#starting-a-run). `inside` says whether a folder inside it may be used too: it is `false` only for a `default` or `scratch` folder that is the home folder or the root of a disk.
+- `run_folders`: the folders a run may start in, in this order: `default` (`[workbench] default_repo`), `scratch` (the scratch folder), one `listed` entry for each `[workbench] run_folders` entry, then one `project` entry for each [project](#projects) that is switched on. `path` is the real path when the folder exists. A folder named twice is listed once. The scratch folder may have `exists: false`: Eva creates it when a run asks for `"repo": "scratch"`. A run may also start in a folder inside one of these. See [Starting a run](#starting-a-run). `inside` says whether a folder inside it may be used too: it is `false` only for a `default` or `scratch` folder that is the home folder or the root of a disk. Older apps that know only `default`, `scratch` and `listed` can treat `project` like `listed`.
 
 ### `PUT /api/workbench/route`
 
@@ -1563,11 +1565,13 @@ Feature flag: `run_start`.
 
 ### The folders a run may start in
 
-A run starts only in `[workbench] default_repo`, in the scratch folder (`[workbench] scratch_repo`), in a folder listed under `[workbench] run_folders`, or in a folder inside one of those. `GET /api/workbench/route` lists them as `run_folders`.
+A run starts only in `[workbench] default_repo`, in the scratch folder (`[workbench] scratch_repo`), in a folder listed under `[workbench] run_folders`, in the folder of a project that is switched on, or in a folder inside one of those. `GET /api/workbench/route` lists them as `run_folders`. A project counts from the moment it is added or switched on, without a restart; a switched-off or removed project does not count.
 
 Before the check, Eva resolves the folder that was asked for and each allowed folder to its real path: `~/` is expanded, a relative path is taken from the folder Eva was started in (so `default_repo = "."` is that folder), and links and `..` are followed. A link inside an allowed folder that points outside it is therefore refused. The run is started in the real path that was checked. `"repo": "scratch"` (any case) means the scratch folder, which Eva creates when it is missing.
 
 The check is made inside the launch itself, so it holds for every way of starting a run: `POST /api/wb/launch`, `POST /api/wb/swarm`, a run asked for in chat, `/wb` on the message bot, and a recording handed to the Workbench.
+
+A run asked for in a chat that belongs to a project, with no folder named, starts in the project's folder instead of `default_repo`. When that project is switched off, the run is refused with a sentence that says so (unless its folder is allowed anyway).
 
 ### `POST /api/wb/launch`
 
@@ -1599,13 +1603,65 @@ Response (`200 OK`): `{ "ok": true, "output": "<the line wb printed>" }`. The ru
 |---|---|---|
 | `404` | none | There is no assistant with that `dot_id`. |
 | `403` | `policy_denied` | The assistant may not start runs. Audit line `policy_denied`. |
-| `403` | `folder_not_allowed` | The folder exists but is not an allowed folder or inside one. `error` names the setting: "Eva starts runs only in her default folder, the scratch folder and the folders listed under `[workbench] run_folders` in eva.toml. Add /home/user/other to that list and restart Eva." Audit line `launch_wb_refused`. |
+| `403` | `folder_not_allowed` | The folder exists but is not an allowed folder or inside one. `error` names the setting: "Eva starts runs only in her default folder, the scratch folder, the folders of projects that are switched on, and the folders listed under `[workbench] run_folders` in eva.toml. Add /home/user/other to that list and restart Eva, or add it as a project." Audit line `launch_wb_refused`. |
 | `422` | `folder_not_found` | The folder does not exist on the server. |
 | `422` | `folder_missing` | `repo` is empty. |
 | `500` | `scratch_unavailable` | The scratch folder could not be created. |
 | `502` | none | `wb` did not start the run; `error` carries what it said. |
 
 `POST /api/wb/swarm` answers the same folder refusals for its `repo` (`folder_not_allowed`, `folder_not_found`, `folder_missing`, `scratch_unavailable`).
+
+### Approving a run with another folder or agent
+
+Feature flag: `run_approval_changes`.
+
+When a chat asks to start a run and the run needs approval, its `harness_tool` card (in `GET /api/approvals`) carries the values the run would use in `action_payload_json`:
+
+```json
+{
+  "tool": "start_workbench_run",
+  "summary": "Start a Workbench run in demo-repo",
+  "detail": "Repository: demo-repo (/home/user/demo-repo)\nAgent: Gemini on Vertex\nWorkflow: explain-loop\nTask: Make a small terminal game",
+  "run": {
+    "repo": "/home/user/demo-repo",
+    "profile": "omp-gemini",
+    "workflow": "explain-loop",
+    "policy": "default",
+    "task": "Make a small terminal game"
+  }
+}
+```
+
+`run.repo` is the real path of the folder; `run.policy` is the run route this run uses (`agy-only` also when the chat message asked for it).
+
+To approve with another folder and/or agent, send them as `overrides`:
+
+```http
+POST /api/approvals/<id>/decide HTTP/1.1
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{ "decision": "approve", "overrides": { "repo": "/home/user/web-app", "profile": "claude-cli" } }
+```
+
+- `repo`: a folder a run may start in (one of `run_folders`, a folder inside one, or `scratch`), checked the same way as for `POST /api/wb/launch`.
+- `profile`: one of the run route's `profiles` ids whose program is installed.
+- Send only what changed. A value equal to what the card shows is no change. Without `overrides` (or with `null` or `{}`), the decision is exactly what it was before this feature.
+- `overrides` count only with `"decision": "approve"`; with `"decline"` they are ignored and the card is declined.
+
+Everything is checked before anything is decided. A refusal leaves the card waiting and starts nothing, so the person can choose again; it is written to the audit log (`approval_run_change_refused`).
+
+| Status | `code` | When |
+|---|---|---|
+| `400` | `bad_overrides` | `overrides` is not an object, has a field other than `repo` and `profile`, or a value that is not text. |
+| `422` | `overrides_not_allowed` | The card is not a waiting run's card (`start_workbench_run`). |
+| `403` | `folder_not_allowed` | The folder is not a folder a run may start in (links and `..` are followed first). |
+| `422` | `folder_not_found` | The folder does not exist on the server. |
+| `422` | `unknown_agent` | Eva has no agent with that id. |
+| `422` | `agent_not_installed` | The agent's program is not installed on the server. |
+| `409` | `agy_only` | The run uses `agy-only`, and the agent asked for is not `agy-cli`. |
+
+On success the answer is the usual decision answer. Its `card` already shows the final values: `title`, `body`, `summary`, `detail`, `run.repo` and `run.profile` name the folder and agent the run uses, `run.changed` lists what changed (`["repo"]`, `["profile"]` or both), and the body ends with "You changed the folder and the agent before approving." (or the folder, or the agent). Only the folder and the agent can change: the task, the workflow, the route rule and the kind of action stay those of the card. The change is written to the audit log as `approval_run_changed card=… repo: <before> -> <after> profile: <before> -> <after>`. An `Idempotency-Key` stands for the decision and the changes sent with it: the same key with other changes is refused with `422 idempotency_key_reused`.
 
 ---
 

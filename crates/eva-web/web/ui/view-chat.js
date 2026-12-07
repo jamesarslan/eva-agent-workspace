@@ -19,6 +19,7 @@ import {
   buildHistoryFilter,
   buildProjectHistory,
 } from "./view-projects.js";
+import { runAgentChoices, runFolderChoices } from "./view-runs.js";
 
 export const DEFAULT_THREAD_ID = "__default__";
 
@@ -398,6 +399,137 @@ function approvalActionDetails(card, draft, payload, inline) {
   return null;
 }
 
+// The folder and agent a waiting Workbench run would use, as its card's payload names them
+// (`run`: repo, profile, workflow, policy). Null for any other card, or from an older Eva.
+export function runCardInfo(card, payload) {
+  const kind = String((card && card.kind) || "").toLowerCase();
+  if (kind !== "harness_tool" || !payload || payload.tool !== "start_workbench_run") return null;
+  const run = payload.run;
+  if (!run || typeof run !== "object" || typeof run.repo !== "string" || typeof run.profile !== "string") return null;
+  return run;
+}
+
+// The choices the run card offers: the run route's folders and agents, with the card's own folder
+// and agent always among them (and chosen first) so approving unchanged sends no overrides.
+export function runCardChoices(run, route) {
+  const onlyAgy = run.policy === "agy-only" || Boolean(route && route.policy === "agy-only");
+  // The scratch folder is made the first time a run uses it: until then it is asked for by name.
+  const folders = runFolderChoices(route)
+    .filter((f) => f.usable)
+    .map((f) => ({ value: f.kind === "scratch" && !f.exists ? "scratch" : f.path, path: f.path, label: f.label }));
+  if (!folders.some((f) => f.value === run.repo)) {
+    const name = run.repo.replace(/[/\\]+$/, "").split(/[/\\]/).pop() || run.repo;
+    folders.unshift({ value: run.repo, path: run.repo, label: name + " (the folder Eva chose)" });
+  }
+  const known = route && Array.isArray(route.profiles) ? route.profiles : [];
+  const nameOf = (id) => {
+    const info = known.find((p) => p && p.id === id);
+    return (info && info.label) || id;
+  };
+  let agents = runAgentChoices(route).map((a) => ({ value: a.id, label: a.label, name: nameOf(a.id) }));
+  if (onlyAgy) agents = agents.filter((a) => a.value === "agy-cli");
+  if (!agents.some((a) => a.value === run.profile)) {
+    const info = known.find((p) => p && p.id === run.profile);
+    agents.unshift({
+      value: run.profile,
+      label: nameOf(run.profile) + (info && info.installed === false ? " (not found on the server)" : ""),
+      name: nameOf(run.profile),
+    });
+  }
+  return { folders, agents, onlyAgy };
+}
+
+// What changed on the card: only the fields whose value differs from what the card showed.
+export function runCardOverrides(run, folder, agent) {
+  const out = {};
+  if (folder && folder !== run.repo) out.repo = folder;
+  if (agent && agent !== run.profile) out.profile = agent;
+  return Object.keys(out).length ? out : null;
+}
+
+function buildRunChoices(card, run, { route, choice, inline, disabled, onRunChoice }) {
+  const { folders, agents, onlyAgy } = runCardChoices(run, route);
+  const suffix = card.id + (inline ? "-inline" : "");
+  const folderId = "approval-run-folder-" + suffix;
+  const agentId = "approval-run-agent-" + suffix;
+  const chosenFolder = folders.some((f) => f.value === (choice && choice.repo)) ? choice.repo : run.repo;
+  const chosenAgent = !onlyAgy && agents.some((a) => a.value === (choice && choice.profile)) ? choice.profile : run.profile;
+  const nameOf = (value) => {
+    const hit = agents.find((a) => a.value === value);
+    return hit ? hit.name : value;
+  };
+  const pathOf = (value) => {
+    const hit = folders.find((f) => f.value === value);
+    return hit ? hit.path : value;
+  };
+  const whereNode = el("code", { class: "approval-run-path", text: pathOf(chosenFolder) });
+  const agentNode = el("strong", { text: nameOf(chosenAgent) });
+  const folderSelect = el(
+    "select",
+    {
+      id: folderId,
+      class: "approval-run-folder",
+      disabled,
+      attrs: { "aria-describedby": "approval-run-where-" + suffix },
+      on: {
+        change: (ev) => {
+          whereNode.textContent = pathOf(ev.target.value);
+          if (onRunChoice) onRunChoice(card.id, "repo", ev.target.value);
+        },
+      },
+    },
+    folders.map((f) => el("option", { value: f.value, selected: f.value === chosenFolder, text: f.label })),
+  );
+  const agentSelect = el(
+    "select",
+    {
+      id: agentId,
+      class: "approval-run-agent",
+      disabled: disabled || onlyAgy,
+      attrs: onlyAgy ? { "aria-describedby": "approval-run-agy-" + suffix } : {},
+      on: {
+        change: (ev) => {
+          agentNode.textContent = nameOf(ev.target.value);
+          if (onRunChoice) onRunChoice(card.id, "profile", ev.target.value);
+        },
+      },
+    },
+    agents.map((a) => el("option", { value: a.value, selected: a.value === chosenAgent, text: a.label })),
+  );
+  return el(
+    "div",
+    { class: "approval-run-choices" },
+    el(
+      "div",
+      { class: "field" },
+      el("label", { class: "field-label", attrs: { for: folderId }, text: "Folder" }),
+      folderSelect,
+    ),
+    el(
+      "div",
+      { class: "field" },
+      el("label", { class: "field-label", attrs: { for: agentId }, text: "Agent" }),
+      agentSelect,
+      onlyAgy
+        ? el("small", {
+            class: "hint",
+            id: "approval-run-agy-" + suffix,
+            text: "Runs are set to Antigravity only, so this run uses Antigravity.",
+          })
+        : null,
+    ),
+    el(
+      "p",
+      { class: "approval-run-where hint", id: "approval-run-where-" + suffix },
+      "Approving starts the run in ",
+      whereNode,
+      " with ",
+      agentNode,
+      ".",
+    ),
+  );
+}
+
 function decidedOutcomeText(card) {
   const status = String((card && card.status) || "").toLowerCase();
   if (status === "approved" || status === "executed") {
@@ -422,6 +554,9 @@ function buildApprovalCard(
     onRequestConfirm,
     onCancelConfirm,
     onConfirmDecide,
+    runRoute = null,
+    runChoices = null,
+    onRunChoice = null,
     inline = false,
   },
 ) {
@@ -524,6 +659,27 @@ function buildApprovalCard(
     );
   }
 
+  // A waiting Workbench run: the person may change its folder and agent before approving.
+  const run = isPending ? runCardInfo(card, payload) : null;
+  const runChoicesNode =
+    run && runRoute && Array.isArray(runRoute.run_folders)
+      ? buildRunChoices(card, run, {
+          route: runRoute,
+          choice: runChoices && runChoices[card.id],
+          inline,
+          disabled: isBusy,
+          onRunChoice,
+        })
+      : null;
+  if (runChoicesNode) root.append(runChoicesNode);
+  // The changes as the selects show them now, or null when nothing changed.
+  const runOverrides = () => {
+    if (!run || !runChoicesNode) return null;
+    const folder = runChoicesNode.querySelector("select.approval-run-folder");
+    const agent = runChoicesNode.querySelector("select.approval-run-agent");
+    return runCardOverrides(run, folder && folder.value, agent && !agent.disabled ? agent.value : "");
+  };
+
   if (cardErr) {
     root.append(notice("danger", cardErr));
   }
@@ -590,7 +746,7 @@ function buildApprovalCard(
             on: {
               click: () =>
                 isHarness
-                  ? onConfirmDecide(card.id, "approve", "")
+                  ? onConfirmDecide(card.id, "approve", "", runOverrides())
                   : onRequestConfirm(card.id, "approve"),
             },
           }),
@@ -1353,6 +1509,9 @@ export function renderChat(
     onRequestConfirmApproval,
     onCancelConfirmApproval,
     onConfirmDecideApproval,
+    runRoute = null,
+    approvalRunChoices = null,
+    onRunChoice = null,
     onRetry,
     // Projects (null when the daemon has no projects).
     projects = null,
@@ -1456,6 +1615,9 @@ export function renderChat(
     onRequestConfirm: onRequestConfirmApproval,
     onCancelConfirm: onCancelConfirmApproval,
     onConfirmDecide: onConfirmDecideApproval,
+    runRoute,
+    runChoices: approvalRunChoices,
+    onRunChoice,
   };
 
   const approvalList = Array.isArray(approvals) ? approvals : [];

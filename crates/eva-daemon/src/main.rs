@@ -353,6 +353,9 @@ fn health_features(local_socket: bool, cfg: &EvaConfig) -> Vec<&'static str> {
     // The web app's "New run" form (`run_folders` in the run route) and `POST /api/runs/{id}/reply`.
     f.push("run_start");
     f.push("run_reply");
+    // A waiting run's approval card names its folder and agent (`run` in the payload), and
+    // `POST /api/approvals/{id}/decide` takes changed ones as `overrides`.
+    f.push("run_approval_changes");
     f
 }
 
@@ -1106,12 +1109,13 @@ async fn api_launch_wb(
         return (StatusCode::FORBIDDEN, Json(json!({ "error": e, "code": "policy_denied" }))).into_response();
     }
     // The folder limit is enforced inside `launch_wb_task`; asking here first only gives the
-    // refusal its own status and code instead of the launch's 502.
-    if let Err(r) = run_folders::check(&st.cfg.workbench, &body.repo) {
+    // refusal its own status and code instead of the launch's 502. Both use the settings with the
+    // switched-on projects' folders (`route::effective_workbench`).
+    let wb = route::effective_workbench(&st.cfg, &st.db);
+    if let Err(r) = run_folders::check(&wb, &body.repo) {
         st.db.append_audit(&actor, "launch_wb_refused", &format!("dot={} repo={} code={}", dot.id, body.repo, r.code()));
         return folder_refusal(&r);
     }
-    let cfg = Arc::clone(&st.cfg);
     let repo = body.repo.clone();
     let wf = body.workflow.clone();
     let task = body.task.clone();
@@ -1121,7 +1125,7 @@ async fn api_launch_wb(
     let p2 = prof.clone();
     let work = eva_worklevel::current_level(&st.db.data_dir());
     let res = tokio::task::spawn_blocking(move || {
-        wb_plugin::launch_wb_task(&cfg.workbench, &repo, &p2, &wf, &task, policy, work)
+        wb_plugin::launch_wb_task(&wb, &repo, &p2, &wf, &task, policy, work)
     })
     .await
     .unwrap_or_else(|_| Err("launch panicked".into()));
@@ -1179,14 +1183,14 @@ async fn api_launch_swarm(
         return (StatusCode::CONFLICT, Json(body)).into_response();
     }
     // Enforced inside `launch_wb_swarm`; asked here first for the status and code (see `api_launch_wb`).
-    if let Err(r) = run_folders::check(&st.cfg.workbench, &body.repo) {
+    let wb = route::effective_workbench(&st.cfg, &st.db);
+    if let Err(r) = run_folders::check(&wb, &body.repo) {
         st.db.append_audit(&actor, "launch_wb_refused", &format!("swarm repo={} code={}", body.repo, r.code()));
         return folder_refusal(&r);
     }
-    let cfg = Arc::clone(&st.cfg);
     let repo = body.repo.clone();
     let mjson = body.manifest_json.clone();
-    let res = tokio::task::spawn_blocking(move || wb_plugin::launch_wb_swarm(&cfg.workbench, &repo, &mjson, work))
+    let res = tokio::task::spawn_blocking(move || wb_plugin::launch_wb_swarm(&wb, &repo, &mjson, work))
         .await
         .unwrap_or_else(|_| Err("swarm panicked".into()));
     match res {
@@ -2226,12 +2230,12 @@ mod tests {
             let launch = |dot: &str, folder: &str| {
                 call("POST", "/api/wb/launch", true, Some(json!({ "dot_id": dot, "repo": folder, "profile": "omp-gemini", "workflow": "explain-loop", "task": "Fix the login test" })))
             };
-            const LIMIT: &str = "Eva starts runs only in her default folder, the scratch folder and the folders listed under `[workbench] run_folders` in eva.toml.";
+            const LIMIT: &str = "Eva starts runs only in her default folder, the scratch folder, the folders of projects that are switched on, and the folders listed under `[workbench] run_folders` in eva.toml.";
 
             // What the form reads: the feature flags, the folders, and the agent a run would use.
             let (_, health) = call("GET", "/api/health", false, None);
             let features: Vec<&str> = health["features"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
-            assert!(features.contains(&"run_start") && features.contains(&"run_reply"), "{features:?}");
+            assert!(features.contains(&"run_start") && features.contains(&"run_reply") && features.contains(&"run_approval_changes"), "{features:?}");
             let (code, route) = call("GET", "/api/workbench/route", true, None);
             assert_eq!(code, 200);
             assert_eq!(route["run_profile"], route["default_profile"]);
@@ -2252,7 +2256,7 @@ mod tests {
             assert_eq!(launch("nobody", &repo_s).0, 404);
             let (code, body) = launch("eva", &other_s);
             assert_eq!((code, body["code"].as_str()), (403, Some("folder_not_allowed")), "{body}");
-            assert_eq!(body["error"], format!("{LIMIT} Add {other_s} to that list and restart Eva."));
+            assert_eq!(body["error"], format!("{LIMIT} Add {other_s} to that list and restart Eva, or add it as a project."));
             let (code, body) = launch("eva", &format!("{work_api}/../../other"));
             assert_eq!((code, body["code"].as_str()), (403, Some("folder_not_allowed")), "{body}");
             let (code, body) = launch("eva", &format!("{work_api}/missing"));
@@ -2305,6 +2309,83 @@ mod tests {
         assert!(has("run_reply", &format!("dot=forge run={WAITING_ID} execute=true")));
         assert!(has("run_reply_failed", "code=not_waiting"));
         assert!(!audit.iter().any(|a| a.detail.contains("please also update the docs")), "the reply text is not written to the audit log");
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    /// A switched-on project's folder is a run folder: the run route lists it as `project`, and the
+    /// "New run" form may start a run in it or in a folder inside it. A switched-off project's
+    /// folder is not, and neither is a link inside a project folder that points outside it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn project_folders_are_run_folders_while_the_project_is_switched_on() {
+        let f = crate::runs::tests::Fixture::new();
+        let (bin, data) = crate::runs::tests::fake_wb_that_acts(&f);
+        let root = std::fs::canonicalize(&f.dir).unwrap();
+        let (repo, scratch, project, off, outside) =
+            (root.join("demo-repo"), root.join("one-off"), root.join("web-app"), root.join("old-app"), root.join("outside"));
+        for d in [&project.join("api"), &off, &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::os::unix::fs::symlink(&outside, project.join("shortcut")).unwrap();
+        let mut state = offline_state(&f.dir.join("home"));
+        let mut cfg = (*state.cfg).clone();
+        cfg.workbench.wb_bin = bin.display().to_string();
+        cfg.workbench.default_repo = repo.display().to_string();
+        cfg.workbench.scratch_repo = scratch.display().to_string();
+        state.cfg = Arc::new(cfg);
+        let db = state.db.clone();
+        eva_worklevel::set(&db.data_dir(), eva_worklevel::WorkLevel::Balanced, eva_worklevel::SetFrom::Computer).unwrap();
+        crate::projects::add_project(&db, &project, None).unwrap();
+        let crate::projects::AddOutcome::Added(old) = crate::projects::add_project(&db, &off, None).unwrap() else { panic!("not added") };
+        crate::projects::update_project(&db, &old.id, None, Some(false)).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+
+        let d2 = data.clone();
+        tokio::task::spawn_blocking(move || {
+            let call = |method: &str, path: &str, body: Option<Value>| -> (u16, Value) {
+                let req = ureq::request(method, &format!("{base}{path}")).set("Authorization", &format!("Bearer {TEST_BEARER}"));
+                let res = match body {
+                    Some(b) => req.send_json(b),
+                    None => req.call(),
+                };
+                match res {
+                    Ok(r) => (r.status(), r.into_json().unwrap_or(Value::Null)),
+                    Err(ureq::Error::Status(code, r)) => (code, r.into_json().unwrap_or(Value::Null)),
+                    Err(e) => panic!("{method} {path}: {e}"),
+                }
+            };
+            let args = || std::fs::read_to_string(d2.join("run.args")).unwrap_or_default();
+            let launch = |folder: &std::path::Path| {
+                let body = json!({ "dot_id": "eva", "repo": folder.display().to_string(), "profile": "omp-gemini", "workflow": "explain-loop", "task": "Add a small terminal game" });
+                call("POST", "/api/wb/launch", Some(body))
+            };
+
+            let (code, route) = call("GET", "/api/workbench/route", None);
+            assert_eq!(code, 200);
+            assert_eq!(
+                route["run_folders"],
+                json!([
+                    { "kind": "default", "path": repo.display().to_string(), "name": "demo-repo", "exists": true, "inside": true },
+                    { "kind": "scratch", "path": scratch.display().to_string(), "name": "one-off", "exists": false, "inside": true },
+                    { "kind": "project", "path": project.display().to_string(), "name": "web-app", "exists": true, "inside": true },
+                ]),
+                "the switched-off project is not listed"
+            );
+
+            let (code, body) = launch(&project.join("api"));
+            assert_eq!((code, body["ok"].as_bool()), (200, Some(true)), "{body}");
+            assert!(args().contains(&format!("--repo\n{}\n", project.join("api").display())), "{}", args());
+            let _ = std::fs::remove_file(d2.join("run.args"));
+            let (code, body) = launch(&off);
+            assert_eq!((code, body["code"].as_str()), (403, Some("folder_not_allowed")), "{body}");
+            let (code, body) = launch(&project.join("shortcut"));
+            assert_eq!((code, body["code"].as_str()), (403, Some("folder_not_allowed")), "{body}");
+            assert_eq!(args(), "", "a refused launch must not call wb");
+        })
+        .await
+        .unwrap();
         let _ = std::fs::remove_dir_all(&f.dir);
     }
 

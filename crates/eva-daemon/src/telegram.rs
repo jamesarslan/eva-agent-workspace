@@ -1296,7 +1296,8 @@ fn run_job(cfg: &EvaConfig, db: &EvaDb, chat_id: i64, job: &Job, board: &Arc<Mut
             // v0.9.4: the run route applies; the task text is the owner's own words, so its cue counts.
             let policy = crate::route::launch_policy(cfg, db, Some(task.as_str()));
             let profile = if policy == crate::route::POLICY_AGY_ONLY { crate::route::AGY_PROFILE.to_string() } else { crate::route::first_pick(cfg, db).0 };
-            match wb_plugin::launch_wb_task(&cfg.workbench, repo, &profile, "explain-loop", task, policy, eva_worklevel::current_level(&db.data_dir())) {
+            let wb = crate::route::effective_workbench(cfg, db);
+            match wb_plugin::launch_wb_task(&wb, repo, &profile, "explain-loop", task, policy, eva_worklevel::current_level(&db.data_dir())) {
                 Ok(out) => {
                     crate::route::record_launch(db, "telegram", &actor, repo, &profile, "explain-loop", policy, task, &out, None);
                     db.append_audit(&actor, "tg_launch_wb", &format!("repo={repo} profile={profile} policy={policy} task={task}"));

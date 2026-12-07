@@ -1,9 +1,13 @@
 //! Where a run may start.
 //!
 //! A run starts only in `[workbench] default_repo`, in the scratch folder, in one of the folders
-//! listed under `[workbench] run_folders`, or in a folder inside one of them. Every launch goes
-//! through [`check`], so the chat tool, the message bot, recordings, the old dashboard, the web
-//! app and the swarm route all obey the same rule.
+//! listed under `[workbench] run_folders`, in the folder of a project that is switched on, or in a
+//! folder inside one of them. Every launch goes through [`check`], so the chat tool, the message
+//! bot, recordings, the old dashboard, the web app and the swarm route all obey the same rule.
+//!
+//! The project folders come from the database, not from eva.toml: callers pass the settings as
+//! `crate::route::effective_workbench` returns them, which fills `project_folders` with the
+//! folders of the projects that are switched on. A switched-off or removed project does not count.
 //!
 //! Both sides are compared as real paths: symbolic links and `..` are resolved first, so a link
 //! inside an allowed folder that points somewhere else does not count as inside it. The path
@@ -13,8 +17,8 @@
 //! `default_repo` is `"."` unless set, which is the folder Eva was started in. A service often
 //! starts in the home folder or at the root of the disk. When the default folder is one of those,
 //! a run may start in that folder itself but not anywhere inside it: a folder under it must be
-//! listed under `run_folders`. A listed folder always covers what is inside it, because listing
-//! it is a deliberate choice.
+//! listed under `run_folders`. A listed folder and a project folder always cover what is inside
+//! them, because listing a folder or adding it as a project is a deliberate choice.
 
 use std::path::{Path, PathBuf};
 
@@ -28,7 +32,8 @@ pub const SCRATCH_WORD: &str = "scratch";
 /// One folder a run may start in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Folder {
-    /// `default` (`default_repo`), `scratch` (the scratch folder) or `listed` (`run_folders`).
+    /// `default` (`default_repo`), `scratch` (the scratch folder), `listed` (`run_folders`) or
+    /// `project` (the folder of a project that is switched on).
     pub kind: &'static str,
     /// The real path when the folder exists, else the path as the settings file gives it.
     pub path: PathBuf,
@@ -73,7 +78,7 @@ impl Refusal {
             Self::NoFolder => "Name the folder the run should start in.".to_string(),
             Self::Missing(p) => format!("The folder {} does not exist on the server, so Eva did not start the run.", clip(p)),
             Self::Outside(p) => format!(
-                "Eva starts runs only in her default folder, the scratch folder and the folders listed under `[workbench] run_folders` in eva.toml. Add {} to that list and restart Eva.",
+                "Eva starts runs only in her default folder, the scratch folder, the folders of projects that are switched on, and the folders listed under `[workbench] run_folders` in eva.toml. Add {} to that list and restart Eva, or add it as a project.",
                 clip(p)
             ),
             Self::Scratch(p, e) => format!("Eva could not create the scratch folder {}, so she did not start the run: {e}.", clip(p)),
@@ -123,9 +128,9 @@ fn real_folder(p: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(p).ok().filter(|c| c.is_dir()).map(plain_path)
 }
 
-/// The folders a run may start in: the default folder, the scratch folder, then each
-/// `run_folders` entry (an absolute or `~/` path; anything else is left out). A folder named
-/// twice is listed once. Relative paths are taken from `base`.
+/// The folders a run may start in: the default folder, the scratch folder, each `run_folders`
+/// entry (an absolute or `~/` path; anything else is left out), then each project folder in
+/// `wb.project_folders`. A folder named twice is listed once. Relative paths are taken from `base`.
 pub fn allowed_from(wb: &WorkbenchPluginConfig, base: &Path) -> Vec<Folder> {
     allowed_in(wb, base, &home_dir())
 }
@@ -137,7 +142,7 @@ fn allowed_in(wb: &WorkbenchPluginConfig, base: &Path, home: &Path) -> Vec<Folde
             Some(real) => (real, true),
             None => (given, false),
         };
-        let inside = kind == "listed" || !too_wide(&path, home);
+        let inside = kind == "listed" || kind == "project" || !too_wide(&path, home);
         match out.iter_mut().find(|f| f.path == path) {
             // Named twice (say as the default folder and as a listed one): the wider rule holds.
             Some(f) => f.inside |= inside,
@@ -154,6 +159,12 @@ fn allowed_in(wb: &WorkbenchPluginConfig, base: &Path, home: &Path) -> Vec<Folde
         let path = expand_tilde(entry);
         if !entry.is_empty() && path.is_absolute() {
             push("listed", path);
+        }
+    }
+    // Saved as real, absolute paths; a relative one would mean nothing here and is left out.
+    for folder in &wb.project_folders {
+        if folder.is_absolute() {
+            push("project", folder.clone());
         }
     }
     out
@@ -263,8 +274,8 @@ mod tests {
         assert_eq!(refused, Refusal::Outside(other.display().to_string()));
         assert_eq!(refused.code(), "folder_not_allowed");
         let sentence = refused.sentence();
-        assert!(sentence.starts_with("Eva starts runs only in her default folder, the scratch folder and the folders listed under `[workbench] run_folders` in eva.toml."), "{sentence}");
-        assert!(sentence.ends_with(&format!("Add {} to that list and restart Eva.", other.display())), "{sentence}");
+        assert!(sentence.starts_with("Eva starts runs only in her default folder, the scratch folder, the folders of projects that are switched on, and the folders listed under `[workbench] run_folders` in eva.toml."), "{sentence}");
+        assert!(sentence.ends_with(&format!("Add {} to that list and restart Eva, or add it as a project.", other.display())), "{sentence}");
         assert_eq!(check_from(&wb, &dir.display().to_string(), &dir), Err(Refusal::Outside(dir.display().to_string())));
         // A name that only starts like a listed folder is not inside it.
         let lookalike = dir.join("work-private");
@@ -424,6 +435,73 @@ mod tests {
         // A relative entry allows nothing, even when such a folder exists under the working folder.
         std::fs::create_dir_all(dir.join("relative/place")).unwrap();
         assert!(matches!(check_from(&wb, "relative/place", &dir), Err(Refusal::Outside(_))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_project_folder_is_allowed_with_what_is_inside_it() {
+        let dir = temp_dir("project");
+        let (repo, scratch, project, other) = (dir.join("demo-repo"), dir.join("one-off"), dir.join("web-app"), dir.join("other"));
+        for d in [&repo, &project.join("api/src"), &other] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let without = cfg(&repo, &scratch, &[]);
+        assert!(matches!(check_from(&without, &project.display().to_string(), &dir), Err(Refusal::Outside(_))));
+        let wb = WorkbenchPluginConfig { project_folders: vec![project.clone(), PathBuf::from("relative/place")], ..without.clone() };
+        assert_eq!(check_from(&wb, &project.display().to_string(), &dir), Ok(project.clone()));
+        assert_eq!(check_from(&wb, &project.join("api/src").display().to_string(), &dir), Ok(project.join("api/src")));
+        assert_eq!(check_from(&wb, &format!("{}/api/../../other", project.display()), &dir), Err(Refusal::Outside(other.display().to_string())));
+        assert!(matches!(check_from(&wb, &other.display().to_string(), &dir), Err(Refusal::Outside(_))));
+        // Listed with its own kind, once, after the folders from eva.toml; a relative entry is left out.
+        let rows: Vec<(&str, PathBuf, bool)> = allowed_from(&wb, &dir).into_iter().map(|f| (f.kind, f.path, f.inside)).collect();
+        assert_eq!(rows, [("default", repo.clone(), true), ("scratch", scratch.clone(), true), ("project", project.clone(), true)]);
+        // A project that is also the default folder is listed once, as the default folder.
+        let same = WorkbenchPluginConfig { project_folders: vec![repo.clone()], ..without.clone() };
+        assert_eq!(allowed_from(&same, &dir).iter().filter(|f| f.path == repo).count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_project_folder_under_the_home_folder_covers_what_is_inside_it() {
+        let dir = temp_dir("project-home");
+        let home = dir.join("home-user");
+        let (project, other) = (home.join("web-app"), home.join("other"));
+        for d in [&project.join("api"), &other] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let home = real_folder(&home).unwrap();
+        // Eva started in the home folder with the default "."; the project is a folder under it.
+        let wb = WorkbenchPluginConfig {
+            scratch_repo: dir.join("scratch-home").display().to_string(),
+            project_folders: vec![home.join("web-app")],
+            ..Default::default()
+        };
+        assert_eq!(check_in(&wb, &project.join("api").display().to_string(), &home, &home), Ok(home.join("web-app/api")));
+        assert!(matches!(check_in(&wb, &other.display().to_string(), &home, &home), Err(Refusal::Outside(_))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_leaves_a_project_folder_is_refused() {
+        let dir = temp_dir("project-link");
+        let (repo, project, secret) = (dir.join("demo-repo"), dir.join("web-app"), dir.join("secret"));
+        for d in [&repo, &project, &secret.join("keys")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::os::unix::fs::symlink(&secret, project.join("shortcut")).unwrap();
+        std::os::unix::fs::symlink(&repo, project.join("same")).unwrap();
+        let wb = WorkbenchPluginConfig { project_folders: vec![project.clone()], ..cfg(&repo, &dir.join("scratch-home"), &[]) };
+        assert_eq!(check_from(&wb, &project.join("shortcut").display().to_string(), &dir), Err(Refusal::Outside(secret.display().to_string())));
+        assert_eq!(check_from(&wb, &project.join("shortcut/keys").display().to_string(), &dir), Err(Refusal::Outside(secret.join("keys").display().to_string())));
+        // A link that lands in another allowed folder is fine.
+        assert_eq!(check_from(&wb, &project.join("same").display().to_string(), &dir), Ok(repo.clone()));
+        // A project folder that is itself a link counts as the folder it points to.
+        let real_app = dir.join("real-app");
+        std::fs::create_dir_all(real_app.join("api")).unwrap();
+        std::os::unix::fs::symlink(&real_app, dir.join("linked-app")).unwrap();
+        let linked = WorkbenchPluginConfig { project_folders: vec![dir.join("linked-app")], ..cfg(&repo, &dir.join("scratch-home"), &[]) };
+        assert_eq!(check_from(&linked, &real_app.join("api").display().to_string(), &dir), Ok(real_app.join("api")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

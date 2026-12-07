@@ -6,7 +6,7 @@ The **run route** decides which agent does that work. You can see and change it 
 
 ## Which folder a run works in
 
-A run works in the folder your message names. When it names none, Eva uses your main project: `default_repo` under `[workbench]` in `eva.toml`.
+A run works in the folder your message names. When it names none, Eva uses your main project: `default_repo` under `[workbench]` in `eva.toml`. When you ask from a chat that belongs to a [project](projects.md), she uses that project's folder instead.
 
 Some jobs belong to no project: a picture, a 3D scene, a quick experiment. Eva starts those in her **scratch folder** instead, so they do not leave files in your project, and says so in the chat. The scratch folder is `~/eva-scratch` unless you set another one, and Eva creates it the first time she needs it:
 
@@ -15,11 +15,20 @@ Some jobs belong to no project: a picture, a 3D scene, a quick experiment. Eva s
 scratch_repo = "~/eva-scratch"
 ```
 
-Work on existing code never goes there by mistake: when a message reads like project work (it talks about a fix, a bug, tests, a branch, a source file and the like), Eva uses your main project. You can always ask for the scratch folder yourself ("do this in the scratch folder"), and a folder you name wins when it is one Eva may start runs in (see below). The files a job made there can be listed and sent to you the same way as files from any other job.
+Work on existing code never goes there by mistake: when a message reads like project work (it talks about a fix, a bug, tests, a branch, a source file and the like), Eva uses your main project (or the chat's project folder). In a chat that belongs to a project, a job that only looks like a one-off also stays in the project folder, because you chose that project. You can always ask for the scratch folder yourself ("do this in the scratch folder"), and a folder you name wins when it is one Eva may start runs in (see below). The files a job made there can be listed and sent to you the same way as files from any other job.
+
+### Changing the folder or the agent before you approve
+
+When a run waits for your approval in the web interface, its card shows two choices above **Approve**: **Folder** (the folders a run may start in, see below) and **Agent** (the agents installed on your server). Both start at what Eva picked, and the line under them says where the run will start and with which agent. Change either one, then approve: the run starts in that folder with that agent. The task, the workflow and everything else stay as the card showed them, and the decided card shows the folder and agent the run used.
+
+- Eva checks your choice on the server first. A folder outside the list, an agent she does not know, or one that is not installed is refused in plain words; the card keeps waiting and nothing starts.
+- Under **Antigravity only** the agent cannot be changed; the card says so.
+- Each change is written to Eva's audit log (`approval_run_changed`), with the folder and agent before and after.
+- Approving without changing anything works exactly as before, and so do the iPhone app, the older dashboard and the message bot, which do not offer these choices.
 
 ### The folders a run may start in
 
-Eva starts a run only in your main project (`default_repo`), in the scratch folder, in a folder you list under `run_folders`, or in a folder inside one of those:
+Eva starts a run only in your main project (`default_repo`), in the scratch folder, in a folder you list under `run_folders`, in the folder of a [project](projects.md) that is switched on, or in a folder inside one of those:
 
 ```toml
 [workbench]
@@ -32,8 +41,9 @@ run_folders = ["/home/user/work", "~/experiments"]
 - `default_repo = "."` means the folder Eva was started in.
 - A service often starts in the home folder or at the root of the disk. When the default folder or the scratch folder is one of those, a run may start in that folder itself but not in a folder inside it: list that folder under `run_folders`. A listed folder always covers what is inside it, even the home folder, because listing it is your choice.
 - The list is empty unless you fill it. Eva reads it when she starts, so restart her after a change.
+- Project folders need no setting: adding a project, or switching it on, makes its folder a run folder at once, together with what is inside it. A switched-off or removed project's folder is not one. The same link and `..` rule applies, so a link inside a project folder that points somewhere else does not count.
 
-The rule is the same wherever a run is started: from chat, the message bot, a recording, the "New run" form in the web interface, the older dashboard, the API, and a swarm. For any other folder nothing is started, and Eva answers: "Eva starts runs only in her default folder, the scratch folder and the folders listed under `[workbench] run_folders` in eva.toml. Add /home/user/other to that list and restart Eva." Factories are not part of this rule: a factory keeps the folder you gave it when you made it.
+The rule is the same wherever a run is started: from chat, the message bot, a recording, the "New run" form in the web interface, the older dashboard, the API, and a swarm. For any other folder nothing is started, and Eva answers: "Eva starts runs only in her default folder, the scratch folder, the folders of projects that are switched on, and the folders listed under `[workbench] run_folders` in eva.toml. Add /home/user/other to that list and restart Eva, or add it as a project." A run asked for in a chat whose project is switched off is not started in that project's folder; Eva says the project is switched off and that you can switch it on or name another folder. Factories are not part of this rule: a factory keeps the folder you gave it when you made it.
 
 ## The two routes
 

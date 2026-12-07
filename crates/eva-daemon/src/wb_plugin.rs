@@ -1389,12 +1389,12 @@ mod tests {
         let env = crate::route::BinEnv::from_process();
         let launch = |folder: &str| launch_wb_task_with(&cfg, folder, "omp-gemini", "explain-loop", "Fix the login test", crate::route::POLICY_DEFAULT, &env, WorkLevel::Balanced);
         let run_args = || std::fs::read_to_string(dir.join("run.args")).unwrap_or_default();
-        const LIMIT: &str = "Eva starts runs only in her default folder, the scratch folder and the folders listed under `[workbench] run_folders` in eva.toml.";
+        const LIMIT: &str = "Eva starts runs only in her default folder, the scratch folder, the folders of projects that are switched on, and the folders listed under `[workbench] run_folders` in eva.toml.";
 
         // Outside, through `..`, and through a link that leaves a listed folder: nothing starts.
         for outside in [other.display().to_string(), format!("{}/../other", work.display()), work.join("shortcut").display().to_string()] {
             let refused = launch(&outside).unwrap_err();
-            assert_eq!(refused, format!("{LIMIT} Add {} to that list and restart Eva.", other.display()), "{outside}");
+            assert_eq!(refused, format!("{LIMIT} Add {} to that list and restart Eva, or add it as a project.", other.display()), "{outside}");
         }
         assert!(launch(&dir.join("nowhere").display().to_string()).unwrap_err().contains("does not exist on the server"));
         assert_eq!(launch(" ").unwrap_err(), "Name the folder the run should start in.");

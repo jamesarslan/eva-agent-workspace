@@ -716,6 +716,18 @@ struct HarnessDecision {
     note: Option<String>,
     turn_id: String,
     fingerprint: String,
+    /// The folder and agent the person chose on a Workbench run's card (approvals only).
+    changes: Option<RunChanges>,
+}
+
+impl HarnessDecision {
+    fn outcome(&self) -> HarnessWaitOutcome {
+        match (self.approved, &self.changes) {
+            (true, Some(c)) => HarnessWaitOutcome::ApprovedWith(c.clone()),
+            (true, None) => HarnessWaitOutcome::Approved,
+            (false, _) => HarnessWaitOutcome::Denied(self.note.clone()),
+        }
+    }
 }
 
 struct HarnessWaiter {
@@ -734,6 +746,8 @@ fn harness_hub() -> &'static Mutex<HashMap<String, Arc<HarnessWaiter>>> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HarnessWaitOutcome {
     Approved,
+    /// Approved after the person changed the folder and/or the agent of a Workbench run.
+    ApprovedWith(RunChanges),
     Denied(Option<String>),
     TimedOut,
     Cancelled,
@@ -820,11 +834,7 @@ pub fn wait_for_harness_decision_handle(
         let guard = waiter.state.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(dec) = guard.as_ref() {
             if dec.turn_id == turn_id && dec.fingerprint == fingerprint {
-                break if dec.approved {
-                    HarnessWaitOutcome::Approved
-                } else {
-                    HarnessWaitOutcome::Denied(dec.note.clone())
-                };
+                break dec.outcome();
             }
             break HarnessWaitOutcome::Denied(Some(
                 "Approval did not match the requested step.".to_string(),
@@ -841,11 +851,7 @@ pub fn wait_for_harness_decision_handle(
             .unwrap_or_else(|p| p.into_inner());
         if let Some(dec) = guard.as_ref() {
             if dec.turn_id == turn_id && dec.fingerprint == fingerprint {
-                break if dec.approved {
-                    HarnessWaitOutcome::Approved
-                } else {
-                    HarnessWaitOutcome::Denied(dec.note.clone())
-                };
+                break dec.outcome();
             }
             break HarnessWaitOutcome::Denied(Some(
                 "Approval did not match the requested step.".to_string(),
@@ -864,10 +870,17 @@ fn decide_harness_tool(
     note: Option<&str>,
     who: &Decider,
     claim_key: Option<&str>,
+    changes: Option<&RunChanges>,
 ) -> Result<Decided, String> {
     let card_id = card.id.clone();
     let now = now_iso();
     let decision = if approve { "approve" } else { "decline" };
+    // Only an approval carries changes, and only a Workbench run's card can take them.
+    let changes = changes.filter(|_| approve);
+    let changed_text = changes.and_then(|c| changed_card(&card, c));
+    if changes.is_some() && changed_text.is_none() {
+        return Err("This card cannot take a changed folder or agent.".to_string());
+    }
 
     // Take the live waiter if the turn is still waiting.
     let waiter = harness_hub()
@@ -940,6 +953,14 @@ fn decide_harness_tool(
         if n == 0 {
             return Ok(false);
         }
+        // The card shows what runs: the folder and agent the person chose.
+        if let Some((title, body, payload)) = &changed_text {
+            c.execute(
+                "UPDATE approvals SET title = ?1, body = ?2, action_payload_json = ?3 WHERE id = ?4",
+                params![title, body, payload, card_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
         c.execute(
             "INSERT INTO approval_exec (approval_id, plan_json, state, decision, decided_by, decided_via, decided_at, claim_key, updated_at)
              VALUES (?1, '{}', 'none', ?2, ?3, ?4, ?5, ?6, ?5)
@@ -953,6 +974,7 @@ fn decide_harness_tool(
         Ok(true)
     })?;
 
+    let before = run_of(&card);
     let updated = get_card(db, &card_id).unwrap_or(card);
     let row = load_row(db, &card_id)?;
     if won {
@@ -963,8 +985,19 @@ fn decide_harness_tool(
                 note: note.map(str::to_string),
                 turn_id: waiter.turn_id.clone(),
                 fingerprint: waiter.fingerprint.clone(),
+                changes: changes.cloned(),
             });
             waiter.condvar.notify_all();
+        }
+        if let (Some(c), Some(run)) = (changes, before) {
+            let mut parts = Vec::new();
+            if let Some(repo) = &c.repo {
+                parts.push(format!("repo: {} -> {repo}", run["repo"].as_str().unwrap_or("")));
+            }
+            if let Some(profile) = &c.profile {
+                parts.push(format!("profile: {} -> {profile}", run["profile"].as_str().unwrap_or("")));
+            }
+            db.append_audit(&who.actor, "approval_run_changed", &format!("card={card_id} {} via={}", parts.join(" "), who.via));
         }
         db.append_audit(
             &who.actor,
@@ -1000,10 +1033,29 @@ pub fn command_timeout(cfg: &EvaConfig) -> Duration {
 
 /// Claims and (for a command card) executes a decision. Blocking.
 pub fn decide(cfg: &EvaConfig, db: &EvaDb, card_id: &str, approve: bool, note: Option<&str>, who: &Decider, claim_key: Option<&str>) -> Result<Decided, String> {
+    decide_with(cfg, db, card_id, approve, note, who, claim_key, None)
+}
+
+/// [`decide`] with the folder and agent the person chose on a Workbench run's card (from
+/// [`check_run_changes`]). Changes apply only to an approval of a `start_workbench_run` card.
+#[allow(clippy::too_many_arguments)]
+pub fn decide_with(
+    cfg: &EvaConfig,
+    db: &EvaDb,
+    card_id: &str,
+    approve: bool,
+    note: Option<&str>,
+    who: &Decider,
+    claim_key: Option<&str>,
+    changes: Option<&RunChanges>,
+) -> Result<Decided, String> {
     if let Some(card) = get_card(db, card_id) {
         if card.kind == "harness_tool" {
-            return decide_harness_tool(db, card, approve, note, who, claim_key);
+            return decide_harness_tool(db, card, approve, note, who, claim_key, changes);
         }
+    }
+    if changes.is_some() && approve {
+        return Err("This card cannot take a changed folder or agent.".to_string());
     }
     match claim(db, card_id, approve, note, who, &cfg.workbench.wb_bin, claim_key)? {
         Claim::NotFound => Ok(Decided::NotFound),
@@ -1094,6 +1146,167 @@ pub fn check_run(cfg: &EvaConfig, card: &ApprovalCard) -> Value {
 }
 
 // ------------------------------------------------------------------------------------------------
+// A Workbench run's folder and agent, changed on its card before approving
+// ------------------------------------------------------------------------------------------------
+
+/// The tool whose approval card may take a changed folder and agent.
+pub const RUN_TOOL: &str = "start_workbench_run";
+
+/// The folder and agent the person chose on a Workbench run's approval card. Only
+/// [`check_run_changes`] makes one, after checking both, so a value of this type is always a
+/// folder inside the folder limit and an installed agent the run route allows. Nothing else about
+/// the action can change: the task, the workflow and the kind of action stay what the card showed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunChanges {
+    /// The real path of the folder the run starts in, when the person changed it.
+    pub repo: Option<String>,
+    /// The agent profile id, when the person changed it.
+    pub profile: Option<String>,
+    checked: (),
+}
+
+/// Why a changed folder or agent was refused. The card stays waiting; nothing was decided.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangeRefused {
+    pub status: StatusCode,
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl ChangeRefused {
+    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self { status, code, message: message.into() }
+    }
+}
+
+/// The `run` object (`repo`, `profile`, `workflow`, `policy`, `task`) of a pending
+/// `start_workbench_run` card's payload; `None` for every other card.
+fn run_of(card: &ApprovalCard) -> Option<Value> {
+    if card.kind != "harness_tool" {
+        return None;
+    }
+    let payload: Value = serde_json::from_str(&card.action_payload_json).ok()?;
+    if payload["tool"].as_str() != Some(RUN_TOOL) {
+        return None;
+    }
+    payload.get("run").filter(|r| r.is_object()).cloned()
+}
+
+/// Title, body and payload of a run's card after the person's changes.
+fn changed_card(card: &ApprovalCard, changes: &RunChanges) -> Option<(String, String, String)> {
+    let mut payload: Value = serde_json::from_str(&card.action_payload_json).ok()?;
+    let run = run_of(card)?;
+    let text = |k: &str| run[k].as_str().unwrap_or("").to_string();
+    let repo = changes.repo.clone().unwrap_or_else(|| text("repo"));
+    let profile = changes.profile.clone().unwrap_or_else(|| text("profile"));
+    let (title, mut body) = crate::route::run_card_text(&repo, &profile, &text("workflow"), &text("task"));
+    let what = match (changes.repo.is_some(), changes.profile.is_some()) {
+        (true, true) => "the folder and the agent",
+        (true, false) => "the folder",
+        (false, true) => "the agent",
+        (false, false) => return None,
+    };
+    body.push_str(&format!("\nYou changed {what} before approving."));
+    payload["summary"] = json!(title);
+    payload["detail"] = json!(body);
+    payload["run"]["repo"] = json!(repo);
+    payload["run"]["profile"] = json!(profile);
+    let changed: Vec<&str> = [("repo", changes.repo.is_some()), ("profile", changes.profile.is_some())].iter().filter(|(_, c)| *c).map(|(k, _)| *k).collect();
+    payload["run"]["changed"] = json!(changed);
+    Some((title, body, payload.to_string()))
+}
+
+/// Checks the `overrides` of an approval (`{"repo": "...", "profile": "..."}`, both optional) for
+/// `card`. `Ok(None)` when nothing changes (no overrides, or the same values the card shows).
+/// Refused: anything but `repo` and `profile`; any card but a waiting `start_workbench_run` one;
+/// a folder outside the folder limit (`crate::run_folders`, which resolves links and `..`); an
+/// unknown or missing agent; a different agent when the run uses `agy-only`.
+pub fn check_run_changes(cfg: &EvaConfig, db: &EvaDb, card: &ApprovalCard, overrides: &Value, env: &crate::route::BinEnv) -> Result<Option<RunChanges>, ChangeRefused> {
+    use crate::route::{profile_info, profile_label, Installed, AGY_PROFILE, POLICY_AGY_ONLY};
+    let bad = |m: &str| ChangeRefused::new(StatusCode::BAD_REQUEST, "bad_overrides", m);
+    let map = match overrides {
+        Value::Null => return Ok(None),
+        Value::Object(m) => m,
+        _ => return Err(bad("overrides must be an object with repo and/or profile.")),
+    };
+    if map.keys().any(|k| k != "repo" && k != "profile") {
+        return Err(bad("Only the folder (repo) and the agent (profile) of a run can be changed before approving."));
+    }
+    let field = |k: &str| -> Result<Option<String>, ChangeRefused> {
+        match map.get(k) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(v)) => Ok(Some(v.trim().to_string()).filter(|v| !v.is_empty())),
+            Some(_) => Err(bad(&format!("overrides.{k} must be text."))),
+        }
+    };
+    let (repo, profile) = (field("repo")?, field("profile")?);
+    if repo.is_none() && profile.is_none() {
+        return Ok(None);
+    }
+    let Some(run) = run_of(card) else {
+        return Err(ChangeRefused::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "overrides_not_allowed",
+            "Only a Workbench run's folder and agent can be changed before approving. Nothing was decided.",
+        ));
+    };
+    if card.status != "pending" {
+        // Already decided: the decision itself answers that, and nothing changes.
+        return Ok(None);
+    }
+    let shown = |k: &str| run[k].as_str().unwrap_or("").to_string();
+    let repo = match repo {
+        None => None,
+        Some(asked) => {
+            let wb = crate::route::effective_workbench(cfg, db);
+            let real = crate::run_folders::check(&wb, &asked).map_err(|r| {
+                let status = match r {
+                    crate::run_folders::Refusal::Outside(_) => StatusCode::FORBIDDEN,
+                    crate::run_folders::Refusal::Scratch(..) => StatusCode::INTERNAL_SERVER_ERROR,
+                    _ => StatusCode::UNPROCESSABLE_ENTITY,
+                };
+                ChangeRefused::new(status, r.code(), format!("{} Nothing was decided.", r.sentence()))
+            })?;
+            Some(real.display().to_string()).filter(|r| *r != shown("repo"))
+        }
+    };
+    let profile = match profile {
+        // The agent the card already shows is no change (it may be Eva's first pick).
+        Some(asked) if asked == shown("profile") => None,
+        None => None,
+        Some(asked) => {
+            let agy_only = shown("policy") == POLICY_AGY_ONLY || crate::route::current_policy(cfg, db).policy == POLICY_AGY_ONLY;
+            if agy_only && asked != AGY_PROFILE {
+                return Err(ChangeRefused::new(
+                    StatusCode::CONFLICT,
+                    "agy_only",
+                    "Runs are set to Antigravity only, so the agent of this run cannot be changed. Nothing was decided.",
+                ));
+            }
+            if profile_info(&asked).is_none() {
+                return Err(ChangeRefused::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "unknown_agent",
+                    format!("Eva has no agent called {}. Choose one of the agents on the card. Nothing was decided.", asked.chars().take(40).collect::<String>()),
+                ));
+            }
+            if !Installed::probe(env).profile(&asked) {
+                return Err(ChangeRefused::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "agent_not_installed",
+                    format!("{} is not installed on the server. Choose another agent. Nothing was decided.", profile_label(&asked).unwrap_or_default()),
+                ));
+            }
+            Some(asked)
+        }
+    };
+    if repo.is_none() && profile.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(RunChanges { repo, profile, checked: () }))
+}
+
+// ------------------------------------------------------------------------------------------------
 // HTTP
 // ------------------------------------------------------------------------------------------------
 
@@ -1101,6 +1314,8 @@ pub fn check_run(cfg: &EvaConfig, card: &ApprovalCard) -> Value {
 pub struct ExecState {
     pub cfg: Arc<EvaConfig>,
     pub db: EvaDb,
+    /// Where agents are looked up when a run's agent is changed; `None` = this process's.
+    pub env: Option<Arc<crate::route::BinEnv>>,
 }
 
 fn err(status: StatusCode, code: &str, msg: impl Into<String>) -> Response {
@@ -1245,6 +1460,10 @@ fn replay_response(db: &EvaDb, card_id: &str, first_status: Option<u16>) -> Resp
 pub struct DecisionInput {
     pub decision: String,
     pub note: Option<String>,
+    /// A Workbench run's changed folder and agent: `{"repo": "...", "profile": "..."}`. Checked by
+    /// [`check_run_changes`]; ignored when the decision is not an approval.
+    #[serde(default)]
+    pub overrides: Option<Value>,
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
@@ -1262,9 +1481,35 @@ pub async fn api_decide(State(st): State<ExecState>, headers: HeaderMap, Path(ca
         "decline" | "reject" => false,
         other => return err(StatusCode::BAD_REQUEST, "bad_request", format!("decision must be approve or decline (got `{other}`)")),
     };
+    // A changed folder or agent is checked before anything is recorded: a refusal leaves the card
+    // waiting, so the person can choose again.
+    let overrides = body.overrides.filter(|o| approve && !o.is_null());
+    // What the idempotency key stands for: the decision and the changes as sent.
+    let asked = |k: &str| overrides.as_ref().and_then(|o| o.get(k)).and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
+    let action = match (approve, asked("repo"), asked("profile")) {
+        (false, ..) => "decline".to_string(),
+        (true, r, p) if r.is_empty() && p.is_empty() => "approve".to_string(),
+        (true, r, p) => format!("approve:{r}|{p}"),
+    };
+    let changes = match overrides {
+        None => None,
+        Some(overrides) => {
+            let Some(card) = get_card(&st.db, &card_id) else { return err(StatusCode::NOT_FOUND, "not_found", "Approval card not found") };
+            let (cfg, db, env) = (Arc::clone(&st.cfg), st.db.clone(), st.env.as_deref().cloned().unwrap_or_else(crate::route::BinEnv::from_process));
+            match blocking(move || check_run_changes(&cfg, &db, &card, &overrides, &env)).await {
+                Some(Ok(c)) => c,
+                Some(Err(r)) => {
+                    st.db.append_audit(&actor, "approval_run_change_refused", &format!("card={card_id} code={}", r.code));
+                    return err(r.status, r.code, r.message);
+                }
+                None => return err(StatusCode::INTERNAL_SERVER_ERROR, "internal", "Something went wrong while checking your changes. Please try again."),
+            }
+        }
+    };
     let key = idem_key(&headers).map(|k| scoped_key("decide", &card_id, &k));
     if let Some(k) = &key {
-        match register_key(&st.db, k, &card_id, if approve { "approve" } else { "decline" }) {
+        // The same key with other changes is another request, not a retry.
+        match register_key(&st.db, k, &card_id, &action) {
             Err(r) => return r,
             Ok(Some(first)) => return replay_response(&st.db, &card_id, first),
             Ok(None) => {}
@@ -1273,7 +1518,7 @@ pub async fn api_decide(State(st): State<ExecState>, headers: HeaderMap, Path(ca
     let who = Decider { actor, via: client_via(&headers) };
     let note = body.note.map(|n| n.trim().chars().take(2000).collect::<String>()).filter(|n| !n.is_empty());
     let (cfg, db, id, k2) = (Arc::clone(&st.cfg), st.db.clone(), card_id.clone(), key.clone());
-    let res = blocking(move || decide(&cfg, &db, &id, approve, note.as_deref(), &who, k2.as_deref())).await;
+    let res = blocking(move || decide_with(&cfg, &db, &id, approve, note.as_deref(), &who, k2.as_deref(), changes.as_ref())).await;
     let (code, v) = match res {
         Some(Ok(d)) => decided_response(&st.db, d),
         Some(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, json!({ "ok": false, "error": e, "code": "storage_error" })),
@@ -1374,7 +1619,12 @@ async fn api_mark_done(State(st): State<ExecState>, headers: HeaderMap, Path(car
 }
 
 pub fn routes<S: Clone + Send + Sync + 'static>(cfg: Arc<EvaConfig>, db: EvaDb) -> Router<S> {
-    let st = ExecState { cfg, db };
+    routes_with_env(cfg, db, None)
+}
+
+/// [`routes`] looking agents up in `env` (tests use fake agents).
+pub fn routes_with_env<S: Clone + Send + Sync + 'static>(cfg: Arc<EvaConfig>, db: EvaDb, env: Option<Arc<crate::route::BinEnv>>) -> Router<S> {
+    let st = ExecState { cfg, db, env };
     Router::new()
         .route("/api/approvals/{id}", get(api_detail))
         .route("/api/approvals/{id}/decide", post(api_decide))

@@ -784,6 +784,40 @@
   color: var(--text);
 }
 
+/* A waiting Workbench run: its folder and agent can be changed before approving. Two columns
+   when there is room, one on a phone. */
+.approval-run-choices {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: var(--space-3) var(--space-4);
+  min-width: 0;
+}
+
+.approval-run-choices .field {
+  margin: 0;
+}
+
+.approval-run-choices .field-label {
+  margin-bottom: var(--space-2);
+  font-size: var(--text-sm);
+}
+
+.approval-run-choices select {
+  max-width: 100%;
+  text-overflow: ellipsis;
+}
+
+.approval-run-where {
+  grid-column: 1 / -1;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.approval-run-path {
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+
 .approval-card-actions {
   display: flex;
   flex-wrap: wrap;

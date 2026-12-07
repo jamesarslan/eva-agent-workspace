@@ -384,6 +384,12 @@ const state = {
   decidingApprovalId: "",
   confirmingApproval: null,
   approvalErrors: {},
+  // A waiting Workbench run's card: the run route (folders and agents) and the person's choices.
+  runCardRoute: null,
+  runCardRouteAt: 0,
+  runCardRouteLoading: false,
+  runCardRouteFailedAt: 0,
+  approvalRunChoices: {},
   // Bring a chat along
   bringChatFolder: "",
   bringChatLoading: false,
@@ -1949,6 +1955,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
     });
   } else if (name === "chat") {
     updatePageChrome("Chat", "Chat");
+    ensureRunCardRoute();
     const showFirstRunWelcome =
       state.chatLoaded &&
       !state.welcomeDismissed &&
@@ -2002,7 +2009,16 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
         state.confirmingApproval = null;
         renderCurrentRoute();
       },
-      onConfirmDecideApproval: (id, decision, note) => handleDecideApproval(id, decision, note),
+      onConfirmDecideApproval: (id, decision, note, overrides) => handleDecideApproval(id, decision, note, overrides),
+      runRoute: state.runCardRoute,
+      approvalRunChoices: state.approvalRunChoices,
+      // Kept for redraws; the card itself already shows the choice, so nothing is redrawn here.
+      onRunChoice: (id, field, value) => {
+        state.approvalRunChoices = {
+          ...state.approvalRunChoices,
+          [id]: { ...(state.approvalRunChoices[id] || {}), [field]: value },
+        };
+      },
       onRetry: () => loadChatData({ force: true }),
       ...projectPanelProps("side", false),
       newChatProjectId: state.chatNewProjectId,
@@ -2977,6 +2993,44 @@ function reconcileApprovalCard(card) {
   return card;
 }
 
+// A Workbench run is waiting for approval somewhere in the chat (its card offers folder and agent).
+function hasPendingRunCard() {
+  const cards = [
+    ...state.approvals,
+    state.chatStreaming && state.chatStreaming.approval,
+    ...state.chatMessages.map((m) => m && m.approval),
+  ];
+  return cards.some((card) => {
+    if (!card || String(card.status || "").toLowerCase() !== "pending") return false;
+    const payload = parseApprovalPayloadSafe(card);
+    return Boolean(payload && payload.tool === "start_workbench_run" && payload.run);
+  });
+}
+
+// Reads the run route for a waiting run's card, at most once a minute. The card works without it
+// (Approve and Deny, as before); with it, the card offers the folders and agents.
+function ensureRunCardRoute() {
+  if (state.needsSignIn || state.runCardRouteLoading || !hasPendingRunCard()) return;
+  const now = Date.now();
+  if (state.runCardRoute && now - state.runCardRouteAt < 60000) return;
+  if (state.runCardRouteFailedAt && now - state.runCardRouteFailedAt < 60000) return;
+  const before = state.runCardRoute ? JSON.stringify(state.runCardRoute) : "";
+  state.runCardRouteLoading = true;
+  fetchWorkbenchRoute()
+    .then((route) => {
+      state.runCardRoute = route && typeof route === "object" ? route : null;
+      state.runCardRouteAt = Date.now();
+    })
+    .catch(() => {
+      state.runCardRouteFailedAt = Date.now();
+    })
+    .finally(() => {
+      state.runCardRouteLoading = false;
+      const after = state.runCardRoute ? JSON.stringify(state.runCardRoute) : "";
+      if (after && after !== before && !state.needsSignIn && state.route.name === "chat") renderKeepingFocus();
+    });
+}
+
 function parseApprovalPayloadSafe(card) {
   if (!card || !card.action_payload_json) return null;
   if (typeof card.action_payload_json === "object") return card.action_payload_json;
@@ -3607,7 +3661,7 @@ async function sendChatMessage(rawText) {
   }
 }
 
-async function handleDecideApproval(id, decision, note = "") {
+async function handleDecideApproval(id, decision, note = "", overrides = null) {
   if (!id || state.decidingApprovalId) return;
   state.decidingApprovalId = id;
   state.confirmingApproval = null;
@@ -3615,7 +3669,8 @@ async function handleDecideApproval(id, decision, note = "") {
   renderCurrentRoute();
 
   try {
-    const res = await decideApproval(id, decision, note);
+    // Overrides (a run's changed folder or agent) go only with an approval.
+    const res = await decideApproval(id, decision, note, decision === "approve" ? overrides : null);
     const updatedCard = res && (res.card || res.approval) ? res.card || res.approval : null;
     const applyUpdate = (card) => {
       if (!card || card.id !== id) return card;
@@ -3628,6 +3683,10 @@ async function handleDecideApproval(id, decision, note = "") {
       };
     };
     state.approvals = state.approvals.map(applyUpdate);
+    if (state.approvalRunChoices[id]) {
+      const { [id]: _done, ...rest } = state.approvalRunChoices;
+      state.approvalRunChoices = rest;
+    }
     if (state.chatStreaming && state.chatStreaming.approval && state.chatStreaming.approval.id === id) {
       state.chatStreaming.approval = applyUpdate(state.chatStreaming.approval);
     }

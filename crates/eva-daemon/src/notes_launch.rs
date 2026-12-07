@@ -768,11 +768,13 @@ pub async fn api_launch(State(ns): State<NotesState>, headers: HeaderMap, Path(r
     let policy = crate::route::launch_policy(&cfg, &db, None);
     let profile = if policy == crate::route::POLICY_AGY_ONLY { crate::route::AGY_PROFILE.to_string() } else { profile };
     let (c, r, p, t) = (Arc::clone(&cfg), repo.clone(), profile.clone(), task.clone());
+    // The folder limit counts the switched-on projects' folders (`route::effective_workbench`).
+    let wb = crate::route::effective_workbench(&cfg, &db);
     let tgt = target.clone();
     let work = eva_worklevel::current_level(&db.data_dir());
     let res = tokio::task::spawn_blocking(move || match (tgt["workflow"].as_str(), tgt["template"].as_str()) {
-        (Some(wf), _) => crate::wb_plugin::launch_wb_task(&c.workbench, &r, &p, wf, &t, policy, work),
-        (None, Some(tp)) => launch_wb_template(&c, &r, &p, tp, &t, policy, work),
+        (Some(wf), _) => crate::wb_plugin::launch_wb_task(&wb, &r, &p, wf, &t, policy, work),
+        (None, Some(tp)) => launch_wb_template(&c, &wb, &r, &p, tp, &t, policy, work),
         _ => Err("no workflow or template".into()),
     })
     .await
@@ -801,9 +803,11 @@ pub async fn api_launch(State(ns): State<NotesState>, headers: HeaderMap, Path(r
 }
 
 /// `wb run ... --template <id> --bg <task>`: only offered when the installed `wb` lists `--template`.
-fn launch_wb_template(cfg: &EvaConfig, repo: &str, profile: &str, template: &str, task: &str, policy: &str, work: eva_worklevel::WorkLevel) -> Result<String, String> {
-    // The same folder limit as every other launch (`crate::run_folders`).
-    let folder = crate::run_folders::check(&cfg.workbench, repo).map_err(|r| r.sentence())?;
+#[allow(clippy::too_many_arguments)]
+fn launch_wb_template(cfg: &EvaConfig, wb: &crate::config::WorkbenchPluginConfig, repo: &str, profile: &str, template: &str, task: &str, policy: &str, work: eva_worklevel::WorkLevel) -> Result<String, String> {
+    // The same folder limit as every other launch (`crate::run_folders`), with the settings
+    // `route::effective_workbench` gives.
+    let folder = crate::run_folders::check(wb, repo).map_err(|r| r.sentence())?;
     let repo = folder.to_string_lossy();
     let (profile, extra) = crate::wb_plugin::policy_launch_args(&cfg.workbench, profile, policy, &crate::route::BinEnv::from_process(), work)?;
     let mut args: Vec<String> = ["run", "--repo", &repo, "--profile", &profile, "--template", template].iter().map(|s| s.to_string()).collect();
