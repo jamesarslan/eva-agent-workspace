@@ -345,6 +345,12 @@ pub fn card_effect(card: &ApprovalCard) -> CardEffect {
             question: "Mark this as handled? Either button only files the card; nothing runs.".into(),
             commands: None,
         },
+        (crate::job_files::JOB_PICTURES_KIND, _) => CardEffect {
+            approve_label: "Send them here".into(),
+            decline_label: "No thanks".into(),
+            question: "Send these pictures to you here? Nothing is sent if you say no.".into(),
+            commands: None,
+        },
         ("harness_tool", _) => CardEffect {
             approve_label: "Approve".into(),
             decline_label: "Decline".into(),
@@ -527,6 +533,10 @@ pub fn uncertain_view(card: &ApprovalCard, row: Option<&crate::approvals_exec::E
 pub fn outcome_view(card: &ApprovalCard, d: &crate::approvals_exec::Decided) -> (String, Value) {
     use crate::approvals_exec::Decided;
     match d {
+        Decided::Recorded(c) if c.kind == crate::job_files::JOB_PICTURES_KIND && c.status == "approved" => {
+            let line = c.decision_note.as_deref().filter(|n| !n.trim().is_empty()).unwrap_or("Approved via Telegram.");
+            (decided_view(c, line), no_keyboard())
+        }
         Decided::Recorded(c) => (decided_view(c, &format!("{} via Telegram.", status_word(&c.status))), no_keyboard()),
         Decided::Expired(c, msg) => (decided_view(c, msg), no_keyboard()),
         Decided::NotFound => ("<i>This approval card no longer exists. Nothing was done.</i>".into(), no_keyboard()),
@@ -591,10 +601,15 @@ fn now_minute() -> i64 {
     Utc::now().timestamp() / 60
 }
 
-/// Shows "Running …" on the card, runs the decision on its own thread (the poll loop stays free)
-/// and edits the card to the outcome.
-fn run_decision_async(cfg: &Arc<EvaConfig>, db: &EvaDb, tg: &Arc<Tg>, chat_id: i64, msg_id: i64, card: ApprovalCard, run: impl FnOnce(&EvaConfig, &EvaDb) -> crate::approvals_exec::Decided + Send + 'static, cmd: String) {
-    let _ = tg.edit_html(chat_id, msg_id, &format!("{}\n\n<i>Running <code>{}</code>…</i>", card_head(&card), tg_format::esc(&cmd)), Some(&no_keyboard()));
+/// The line a card shows while its decision runs a command.
+fn running_line(cmd: &str) -> String {
+    format!("<i>Running <code>{}</code>…</i>", tg_format::esc(cmd))
+}
+
+/// Shows `working` (HTML) on the card, runs the decision on its own thread (the poll loop stays
+/// free) and edits the card to the outcome.
+fn run_decision_async(cfg: &Arc<EvaConfig>, db: &EvaDb, tg: &Arc<Tg>, chat_id: i64, msg_id: i64, card: ApprovalCard, run: impl FnOnce(&EvaConfig, &EvaDb) -> crate::approvals_exec::Decided + Send + 'static, working: String) {
+    let _ = tg.edit_html(chat_id, msg_id, &format!("{}\n\n{working}", card_head(&card)), Some(&no_keyboard()));
     let (cfg, db, tg) = (Arc::clone(cfg), db.clone(), Arc::clone(tg));
     std::thread::spawn(move || {
         let d = run(&cfg, &db);
@@ -697,7 +712,7 @@ pub(crate) fn handle_callback(cfg: &Arc<EvaConfig>, db: &EvaDb, tg: &Arc<Tg>, cq
             let id = card.id.clone();
             run_decision_async(cfg, db, tg, chat_id, msg_id, card, move |c, d| {
                 crate::approvals_exec::retry(c, d, &id, &tg_decider(chat_id), None).unwrap_or(crate::approvals_exec::Decided::NotFound)
-            }, cmd);
+            }, running_line(&cmd));
             return;
         }
         CardAction::Back if row.as_ref().is_some_and(|r| r.state == "uncertain") => {
@@ -751,7 +766,13 @@ pub(crate) fn handle_callback(cfg: &Arc<EvaConfig>, db: &EvaDb, tg: &Arc<Tg>, cq
             let cmd = card_effect(&card).commands.map(|(y, n)| if approve { y } else { n }).unwrap_or_default();
             tg.answer_callback(cb_id, "Running…", false);
             let c2 = card.clone();
-            run_decision_async(cfg, db, tg, chat_id, msg_id, card, move |c, d| decide_card(c, d, &c2, approve, chat_id), cmd);
+            run_decision_async(cfg, db, tg, chat_id, msg_id, card, move |c, d| decide_card(c, d, &c2, approve, chat_id), running_line(&cmd));
+        }
+        CardAction::Approve if card.kind == crate::job_files::JOB_PICTURES_KIND => {
+            // Uploading can take a while: the poll loop stays free.
+            tg.answer_callback(cb_id, "Sending…", false);
+            let c2 = card.clone();
+            run_decision_async(cfg, db, tg, chat_id, msg_id, card, move |c, d| decide_card(c, d, &c2, true, chat_id), "<i>Sending the pictures…</i>".to_string());
         }
         _ => {
             let d = decide_card(cfg, db, &card, approve, chat_id);
@@ -1407,6 +1428,9 @@ fn handle_message(cfg: &Arc<EvaConfig>, db: &EvaDb, tg: &Arc<Tg>, msg: &Value) {
         }
         let d = decide_card(cfg, db, &card, approve, chat_id);
         return reply(&match &d {
+            crate::approvals_exec::Decided::Recorded(c) if c.kind == crate::job_files::JOB_PICTURES_KIND && c.status == "approved" => {
+                c.decision_note.clone().unwrap_or_else(|| format!("Card `{}` marked approved.", id8(&card.id)))
+            }
             crate::approvals_exec::Decided::Recorded(c) => format!("Card `{}` marked {}.", id8(&card.id), c.status),
             crate::approvals_exec::Decided::Expired(_, msg) => msg.clone(),
             crate::approvals_exec::Decided::Lost(c, row) => crate::approvals_exec::lost_sentence(c, row.as_ref()),
@@ -1522,6 +1546,19 @@ mod tests {
         assert!(died.is_err());
         assert!(active().lock().unwrap_or_else(|p| p.into_inner()).is_none(), "the bot stayed busy");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pictures_card_names_its_buttons_and_shows_what_was_sent() {
+        let mut c = card(crate::job_files::JOB_PICTURES_KIND, "{}", "pending");
+        let (html, kb) = card_view(&c);
+        assert!(html.contains("Send these pictures to you here? Nothing is sent if you say no."), "{html}");
+        assert_eq!(kb["inline_keyboard"][0][0]["text"], "Send them here");
+        assert_eq!(kb["inline_keyboard"][0][1]["text"], "No thanks");
+        c.status = "approved".into();
+        c.decision_note = Some("Sent lamp.png to you on Telegram.".into());
+        let (html, _) = outcome_view(&c, &crate::approvals_exec::Decided::Recorded(c.clone()));
+        assert!(html.ends_with("<i>Sent lamp.png to you on Telegram.</i>"), "{html}");
     }
 
     fn card(kind: &str, payload: &str, status: &str) -> ApprovalCard {

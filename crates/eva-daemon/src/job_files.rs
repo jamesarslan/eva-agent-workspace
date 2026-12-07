@@ -11,7 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use serde_json::Value;
 
 use crate::config::{expand_tilde, EvaConfig};
-use crate::db::EvaDb;
+use crate::db::{ApprovalCard, EvaDb};
 use crate::harness_chat::format_decimal_bytes;
 use crate::wb_plugin::{self, Checked, LaunchRecord};
 
@@ -457,6 +457,188 @@ pub fn check_sendable(base: &Path, folder_name: &str, raw: &str, private: &[Stri
     Ok(SendableFile { real, rel, name, bytes })
 }
 
+// ------------------------------------------------------------------------------------------------
+// Pictures of a finished job (one approval card, then sent as photos)
+// ------------------------------------------------------------------------------------------------
+
+/// Kind of the card that offers the pictures a finished job made.
+pub const JOB_PICTURES_KIND: &str = "send_job_pictures";
+/// Pictures one card offers at most.
+pub const MAX_JOB_PICTURES: usize = 4;
+
+fn has_picture_extension(name: &str) -> bool {
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp")
+}
+
+/// The pictures a finished job made in `dir` that may be sent as photos: png, jpg, jpeg or webp
+/// files that changed while the job ran, that [`check_sendable`] allows and that fit the photo
+/// limit. Newest first, at most [`MAX_JOB_PICTURES`].
+pub fn job_pictures(dir: &Path, folder_name: &str, started: Option<f64>, updated: Option<f64>, private: &[String]) -> Vec<SendableFile> {
+    let (Some(from), Some(to)) = (started, updated) else { return Vec::new() };
+    let Ok(found) = changed_files_bounded(dir, from - START_SLACK_SECS, to.max(from) + END_SLACK_SECS, private, WALK_MAX_ENTRIES) else {
+        return Vec::new();
+    };
+    found
+        .files
+        .iter()
+        .filter(|f| has_picture_extension(&f.rel) && f.bytes <= MAX_PHOTO_BYTES)
+        .filter_map(|f| check_sendable(dir, folder_name, &f.rel, private).ok())
+        .filter(SendableFile::is_photo)
+        .take(MAX_JOB_PICTURES)
+        .collect()
+}
+
+/// Creates the one card that offers the pictures of a finished job (`launch` paired with `inst`).
+/// Returns the Telegram note for a new card (it starts with the card's title, so it goes out with
+/// the card's buttons); `None` when the job made no picture or the card already exists.
+pub(crate) fn offer_job_pictures(db: &EvaDb, launch: &LaunchRecord, inst: &Value, private: &[String]) -> Option<String> {
+    let run_id = inst["instance_id"].as_str().and_then(plain_run_id)?;
+    let folder_name = crate::route::repo_name(&launch.repo);
+    let pictures = job_pictures(
+        &launch_folder(launch),
+        &folder_name,
+        wb_plugin::json_secs(&inst["started_at"]),
+        wb_plugin::json_secs(&inst["updated_at"]),
+        private,
+    );
+    if pictures.is_empty() {
+        return None;
+    }
+    let title = if folder_name.is_empty() { "Pictures from the job".to_string() } else { format!("Pictures from the job in {folder_name}") };
+    let count = if pictures.len() == 1 { "1 picture".to_string() } else { format!("{} pictures", pictures.len()) };
+    let mut body = format!("The job made {count} that Eva can send you on Telegram:");
+    for p in &pictures {
+        body.push_str(&format!("\n- {} ({})", p.rel, format_decimal_bytes(p.bytes)));
+    }
+    body.push_str(&format!("\nNothing is sent unless you say yes.\nRun: {run_id}"));
+    let payload = serde_json::json!({
+        "run_id": run_id,
+        "launch_id": launch.id,
+        "files": pictures.iter().map(|p| p.rel.clone()).collect::<Vec<_>>(),
+    });
+    let dedupe = format!("{JOB_PICTURES_KIND}:{run_id}");
+    match db.enqueue_approval_if_new(&dedupe, "sentinel", JOB_PICTURES_KIND, &title, &body, &payload.to_string()) {
+        Ok(true) => {
+            db.append_audit("sentinel", "offer_job_pictures", &format!("run={run_id} pictures={}", pictures.len()));
+            Some(format!("{title}\n{body}"))
+        }
+        Ok(false) => None,
+        Err(e) => {
+            eprintln!("eva-d: offering the pictures of {run_id} failed: {e}");
+            None
+        }
+    }
+}
+
+/// Uploads one picture as a photo; `Err` is one plain line.
+type PhotoSender<'a> = dyn FnMut(&SendableFile, &str, &[u8]) -> Result<(), String> + 'a;
+
+/// Carries out an approved [`JOB_PICTURES_KIND`] card: every listed picture is checked again
+/// with [`check_sendable`] (it may have changed or gone) and sent as a photo to the owner's chat.
+/// Returns one plain sentence on what was sent.
+pub fn send_job_pictures(cfg: &EvaConfig, db: &EvaDb, card: &ApprovalCard, actor: &str) -> String {
+    if !cfg.telegram.enabled || cfg.telegram.owner_chat_id == 0 {
+        return "Telegram is not set up on this server any more, so no picture was sent.".to_string();
+    }
+    #[cfg(test)]
+    if let Some(sent) = test_uploads::recorder() {
+        return send_job_pictures_with(cfg, db, card, actor, &mut |_, place, bytes| {
+            sent.lock().unwrap().push((place.to_string(), bytes.to_vec()));
+            Ok(())
+        });
+    }
+    let Some(tg) = crate::telegram::Tg::from_config(cfg) else {
+        return "Telegram is not set up on this server any more, so no picture was sent.".to_string();
+    };
+    let chat_id = cfg.telegram.owner_chat_id;
+    send_job_pictures_with(cfg, db, card, actor, &mut |file, place, bytes| {
+        let upload = crate::telegram::Upload { method: "sendPhoto", field: "photo", file_name: &file.name, content_type: file.content_type(), bytes };
+        tg.upload_file(chat_id, Some(place), &upload).map(|_| ())
+    })
+}
+
+fn send_job_pictures_with(cfg: &EvaConfig, db: &EvaDb, card: &ApprovalCard, actor: &str, send: &mut PhotoSender<'_>) -> String {
+    let payload: Value = serde_json::from_str(&card.action_payload_json).unwrap_or(Value::Null);
+    let run_id = payload["run_id"].as_str().unwrap_or("");
+    let launch_id = payload["launch_id"].as_str().unwrap_or("");
+    let files: Vec<&str> = payload["files"].as_array().map(|a| a.iter().filter_map(Value::as_str).take(MAX_JOB_PICTURES).collect()).unwrap_or_default();
+    let repo: Option<String> = db
+        .open_conn()
+        .ok()
+        .and_then(|c| c.query_row("SELECT repo FROM run_launches WHERE id = ?1", [launch_id], |r| r.get(0)).ok());
+    let Some(repo) = repo.filter(|_| !files.is_empty()) else {
+        return "Eva could not find the job's folder any more, so no picture was sent.".to_string();
+    };
+    let base = expand_tilde(repo.trim());
+    let folder_name = crate::route::repo_name(&repo);
+    let private = &cfg.runs.private_folders;
+    let mut sent = Vec::new();
+    let mut problems = Vec::new();
+    for raw in files {
+        let file = match check_sendable(&base, &folder_name, raw, private) {
+            Ok(f) if f.is_photo() => f,
+            Ok(f) => {
+                problems.push(format!("{} is no longer a picture Eva can send here, so it was not sent.", f.place(&folder_name)));
+                continue;
+            }
+            Err(_) => {
+                let place = if folder_name.is_empty() { raw.to_string() } else { format!("{folder_name}/{raw}") };
+                problems.push(format!("{place} was not sent: it is gone, or it no longer passes Eva's checks."));
+                continue;
+            }
+        };
+        let place = file.place(&folder_name);
+        let bytes = match std::fs::read(&file.real) {
+            Ok(b) if b.len() as u64 == file.bytes => b,
+            _ => {
+                problems.push(format!("{place} changed while Eva was sending it, so it was not sent."));
+                continue;
+            }
+        };
+        match send(&file, &place, &bytes) {
+            Ok(()) => {
+                db.append_audit(actor, "send_job_picture", &format!("file={} bytes={} run={run_id}", file.name, file.bytes));
+                sent.push(file.name.clone());
+            }
+            Err(why) => {
+                db.append_audit(actor, "send_job_picture_failed", &format!("file={} bytes={} run={run_id}: {why}", file.name, file.bytes));
+                problems.push(format!("Telegram did not take {}: {why}.", file.name));
+            }
+        }
+    }
+    let head = match sent.len() {
+        0 => "No picture was sent.".to_string(),
+        1 => format!("Sent {} to you on Telegram.", sent[0]),
+        n => format!("Sent {n} pictures to you on Telegram: {}.", sent.join(", ")),
+    };
+    std::iter::once(head).chain(problems).collect::<Vec<_>>().join(" ")
+}
+
+/// Test-only stand-in for the upload: pictures "sent" in this thread are recorded instead.
+#[cfg(test)]
+pub(crate) mod test_uploads {
+    use std::cell::RefCell;
+    use std::sync::{Arc, Mutex};
+
+    pub(crate) type Sent = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
+    thread_local! {
+        static RECORDER: RefCell<Option<Sent>> = const { RefCell::new(None) };
+    }
+
+    /// From now on, uploads in this thread are recorded in the returned list.
+    pub(crate) fn record() -> Sent {
+        let sent: Sent = Arc::new(Mutex::new(Vec::new()));
+        RECORDER.with(|r| *r.borrow_mut() = Some(Arc::clone(&sent)));
+        sent
+    }
+
+    pub(super) fn recorder() -> Option<Sent> {
+        RECORDER.with(|r| r.borrow().clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -560,6 +742,43 @@ mod tests {
         f.set_len(MAX_SEND_BYTES + 1).unwrap();
         let err = check_sendable(&base, "demo-repo", "big.bin", &private).unwrap_err();
         assert!(err.contains("more than the 45.0 MB"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn approved_pictures_are_checked_again_before_they_are_sent() {
+        let root = tmp("pics-recheck");
+        let base = root.join("demo-repo");
+        write(&base.join("out/a.png"), &[1u8, 0, 2], 1.0);
+        let token = format!("token {}{}", "ghp_", "abcdefghijklmnopqrstuvwxyz0123456789");
+        // b.png now holds text that looks like a secret; c.png is gone.
+        write(&base.join("out/b.png"), token.as_bytes(), 1.0);
+        let db = EvaDb::open(root.join("eva.db")).unwrap();
+        crate::route::record_launch(&db, "chat", "owner", &base.display().to_string(), "claude-cli", "sdlc", "default", "render", "pid=4949", None);
+        let launch_id: String = db.open_conn().unwrap().query_row("SELECT id FROM run_launches", [], |r| r.get(0)).unwrap();
+        let card = ApprovalCard {
+            id: "card-1".into(),
+            dedupe_key: "k".into(),
+            source_dot: "sentinel".into(),
+            kind: JOB_PICTURES_KIND.into(),
+            title: "Pictures from the job in demo-repo".into(),
+            body: String::new(),
+            action_payload_json: serde_json::json!({ "run_id": "run-1", "launch_id": launch_id, "files": ["out/a.png", "out/b.png", "out/c.png"] }).to_string(),
+            status: "approved".into(),
+            created_at: String::new(),
+            decided_at: None,
+            decision_note: None,
+        };
+        let mut cfg = EvaConfig::default();
+        let sent = test_uploads::record();
+        assert_eq!(send_job_pictures(&cfg, &db, &card, "owner"), "Telegram is not set up on this server any more, so no picture was sent.");
+        cfg.telegram.enabled = true;
+        cfg.telegram.owner_chat_id = 777;
+        assert_eq!(
+            send_job_pictures(&cfg, &db, &card, "owner"),
+            "Sent a.png to you on Telegram. demo-repo/out/b.png was not sent: it is gone, or it no longer passes Eva's checks. demo-repo/out/c.png was not sent: it is gone, or it no longer passes Eva's checks."
+        );
+        assert_eq!(sent.lock().unwrap().clone(), vec![("demo-repo/out/a.png".to_string(), vec![1u8, 0, 2])]);
         let _ = std::fs::remove_dir_all(&root);
     }
 
