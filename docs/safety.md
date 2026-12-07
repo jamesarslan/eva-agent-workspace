@@ -268,7 +268,7 @@ Running `eva doctor` checks the local environment and prints a plain fix for any
 | `ssh` | Whether the OpenSSH client is installed and its version. |
 | `ssh_kex` | Whether OpenSSH supports hybrid post-quantum key exchange (`mlkem768x25519-sha256` or `sntrup761x25519-sha512`). |
 | `proxy` | Whether proxy environment variables are configured and could affect loopback traffic. |
-| `page-reading` | Whether the built-in page reader is active, a configured `web.reader_url` service is answering, or a local page-reading service is already answering on `http://127.0.0.1:3002` while `web.reader_url` is unset (and prints the `eva settings set` command to use it). |
+| `page-reading` | Which page-reading service each program is set to use, and whether it answers. `eva chat` and `eva run` read `web.reader_url` from `settings.toml`; Eva's own chat (`eva-d`) reads `reader_url` under `[web]` in `eva.toml`. The row names both files when they differ, asks each address once, and is a warning when one does not answer. With no address in either file it reports the built-in page reader, or a local page-reading service already answering on `http://127.0.0.1:3002`; either way it says how to set a service for each program. |
 | `chat-engine` | Which chat engine (`harness` or `classic`) is active for `eva-d` and which file set it (or whether it is the default). |
 | `other-eva-copy` | Shown when another copy of `eva-d` is answering on the configured port with a different data folder. |
 | `work-level` | The safety level: ok at Safe and Balanced; a plain warning at Turbo (`Turbo: Eva never asks before changing or deleting anything on this computer.`) or when the level file is broken. |

@@ -28,24 +28,24 @@ Every page returned by `read_page` and every result returned by `search_web` is 
 
 ## Connecting a page-reading service
 
-If you run a Firecrawl-compatible page-reading service (either locally, such as on `http://127.0.0.1:3002`, or hosted), point Eva at its base URL:
+If you run a Firecrawl-compatible page-reading service (either locally, such as on `http://127.0.0.1:3002`, or hosted), point Eva at its base URL. Two programs read pages, and each reads the address from its own file:
+
+| Program | Where it reads the address |
+|---|---|
+| `eva chat` and `eva run` | `web.reader_url` in `settings.toml` (the first line of `eva settings show` prints its path) |
+| Eva's own chat, served by `eva-d` with `chat_engine = "harness"` | `reader_url` under `[web]` in `<EVA_HOME>/eva.toml` |
+
+Neither program reads the other's file. To use the service in both, set the address in both.
+
+For `eva chat` and `eva run`:
 
 ```sh
 eva settings set web.reader_url http://127.0.0.1:3002
 ```
 
-When `web.reader_url` is set:
+This writes `settings.toml` only. After it sets the value, the command prints a line that says so and names the `eva.toml` that Eva's own chat reads.
 
-- `read_page` sends page requests through that service instead of the built-in HTML reader.
-- `search_web` is registered so the model can search the web (up to `20` results per call, default `5`).
-
-To go back to the built-in reader:
-
-```sh
-eva settings unset web.reader_url
-```
-
-For `eva-d` in harness mode, you can set the same options under `[web]` in `<EVA_HOME>/eva.toml`:
+For Eva's own chat, add the address under `[web]` in `<EVA_HOME>/eva.toml`, then restart Eva (`eva service restart`):
 
 ```toml
 [web]
@@ -53,16 +53,37 @@ reader_url = "http://127.0.0.1:3002"
 reader_key_env = "PAGE_READER_API_KEY"
 ```
 
+When a program has a reader address:
+
+- `read_page` sends page requests through that service instead of the built-in HTML reader.
+- `search_web` is registered so the model can search the web (up to `20` results per call, default `5`).
+
+To go back to the built-in reader in `eva chat` and `eva run`:
+
+```sh
+eva settings unset web.reader_url
+```
+
+For Eva's own chat, remove `reader_url` from `[web]` in `eva.toml` and restart Eva.
+
 ## API keys for a page-reading service
 
-If your page-reading service needs an API key, store only the **name of the environment variable** in Eva's settings — never the key itself:
+If your page-reading service needs an API key, store only the **name of the environment variable** in Eva's settings — never the key itself. For `eva chat` and `eva run`:
 
 ```sh
 eva settings set web.reader_key_env PAGE_READER_API_KEY
 ```
 
+For Eva's own chat, name the variable with `reader_key_env` under `[web]` in `eva.toml`, as in the example above.
+
 `eva settings set web.reader_key_env` accepts only a valid environment variable name (letters, digits, and underscores) and rejects secret values. Export the key in your shell or service environment before running Eva. Eva reads the variable at runtime, sends it in the `Authorization: Bearer` header to your configured reader service, and never writes the secret into `settings.toml` or `eva.toml`.
 
-You can check whether your configured reader is answering with `eva doctor` (the **Page reading** row). If a local page-reading service is already answering on `http://127.0.0.1:3002` while `web.reader_url` is unset, `eva doctor` reports it and prints the `eva settings set web.reader_url` command to enable it.
+You can check whether a page-reading service is answering with `eva doctor` (the **Page reading** row). The row reads both files and says which program is set to use which service:
+
+- The same address in both files: one sentence for both programs.
+- An address in one file only: the row names that file and the program that reads it, says the other program is not using the service, and, when the service answers, prints how to use it there too.
+- Different addresses: the row names both, each with its file.
+
+The doctor asks each address once, and the row is a warning when one of them does not answer. If no address is set in either file and a local page-reading service is already answering on `http://127.0.0.1:3002`, `eva doctor` reports it and prints how to use it in each program: the line to add under `[web]` in `eva.toml` for Eva's own chat, and the `eva settings set web.reader_url` command for `eva chat` and `eva run`. With no service found either, the row says the built-in page reader is in use and names the same two places.
 
 To restrict web reading to specific hostnames, set `web.allow_hosts` with `eva settings set web.allow_hosts <hosts>`.

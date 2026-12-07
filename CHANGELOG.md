@@ -10,6 +10,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Runs and factories on another computer are now listed with the key Eva paired with. Before, a computer paired only with Eva's key passed `eva machines check`, but its runs could not be listed.
 
+- `eva doctor` now reports the page-reading service Eva's chat uses (`[web]` in `eva.toml`) as well as the one `eva chat` and `eva run` use (`settings.toml`), and says which is which. `eva settings set web.reader_url` now says which programs it changes.
+
 ## [0.11.3] - 2026-12-07
 
 ### Added
