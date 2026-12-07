@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.11.2] - 2026-12-07
+
 ### Added
 
 - **The finished notice offers the pictures a job made.** When a job Eva started finishes and Telegram is set up, Eva looks at the pictures the job made in its folder (png, jpg, jpeg or webp up to 10 MB, newest first, at most 4) and asks once, with one card that lists their names and sizes, whether to send them. On Telegram the buttons say "Send them here" and "No thanks". Saying yes sends them as photos to you on Telegram, after checking each one again; saying no sends nothing. Nothing is uploaded without your yes. Private folders and secret-looking file names are left out, as for `send_file`. Card kind `send_job_pictures`. See [docs/who-does-the-work.md](docs/who-does-the-work.md#when-a-run-finishes).
