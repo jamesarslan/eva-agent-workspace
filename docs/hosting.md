@@ -53,7 +53,7 @@ docker compose up -d --build
 ```
 
 On first boot, `deploy/docker/entrypoint.sh` creates:
-- `/data/eva.toml` with `chat_engine = "harness"`, `bind = "0.0.0.0:4310"`, and `telegram.enabled = false`.
+- `/data/eva.toml` with `chat_engine = "harness"`, `bind = "0.0.0.0:4310"` (or the port in `EVA_PORT`, see below), and `telegram.enabled = false`.
 - `/data/secrets.env` (mode `0600`) with a freshly generated `EVA_API_BEARER_TOKEN` if none was supplied via environment variable. The token is never printed to container logs; read it explicitly:
   ```bash
   docker compose exec eva cat /data/secrets.env
@@ -64,6 +64,32 @@ Verify health:
 ```bash
 curl -fsS http://127.0.0.1:4310/api/health
 ```
+
+### Another port (`EVA_PORT`)
+
+Eva listens on port `4310` in the container. To use another port, set `EVA_PORT`:
+
+```bash
+EVA_PORT=4311 docker compose up -d
+```
+
+Or put `EVA_PORT=4311` in a file named `.env` next to `docker-compose.yml`. Without Compose, pass the variable and publish the same port:
+
+```bash
+docker run -d --name eva -e EVA_PORT=4311 -p 127.0.0.1:4311:4311 -v eva-data:/data \
+  ghcr.io/jamesarslan/eva-agent-workspace:latest
+```
+
+What `EVA_PORT` does:
+
+- At start, `deploy/docker/entrypoint.sh` writes the port to `/data/eva.toml` as `[server].bind = "0.0.0.0:<port>"`. A bind line that already ends in that port is kept as it is, so an address you set by hand, such as `127.0.0.1:4311`, stays.
+- The container's health check asks the same port.
+- In `docker-compose.yml` the published port (`127.0.0.1:<port>`) and the address Caddy forwards to (`tls` profile) follow it.
+- It must be a number from 1 to 65535. Otherwise Eva is not started and the container says so in its log (`docker logs eva`).
+
+With `EVA_PORT` not set, a new `eva.toml` gets `4310` and an existing `eva.toml` is never changed. So to go back to `4310` after using another port, start once with `EVA_PORT=4310`; removing the variable alone leaves the last port in `eva.toml`.
+
+Only the container's start script and health check read `EVA_PORT`. `eva-d` and the other programs read the port from `eva.toml`. Eva does not read `PORT`. On Fly.io, Railway and Render leave `EVA_PORT` unset: their templates expect `4310`.
 
 ### Optional Compose Profiles
 
@@ -81,6 +107,53 @@ curl -fsS http://127.0.0.1:4310/api/health
   ```
 
 Profiles can be combined: `docker compose --profile tls --profile local-llm up -d`.
+
+## Use the tools already installed on the server (server mode)
+
+The ordinary container sees only its own files: none of the agent command-line tools, SSH keys or sign-ins on the server. Server mode starts the same image in another way, so Eva can use what is installed in your home folder there. From a copy of the repository on the server, as the user whose tools Eva should use (not root, not `sudo`):
+
+```bash
+deploy/docker/server-up.sh
+```
+
+`deploy/docker/server-up.sh --dry-run` says what it would do and changes nothing. The script starts `deploy/docker/compose.server.yml`, a Compose file of its own (project `eva-server`, container `eva-server`), and sets this:
+
+- **Your user.** Eva runs with your user id and group id, so the files she writes belong to you.
+- **Your home folder**, readable and writable, at the same path as on the server, with `HOME` pointing at it.
+- **`/etc/passwd` and `/etc/group`**, read-only, so `ssh`, `git` and the agent tools find a name for your user id.
+- **The server's own network** (`network_mode: host`). No port is published; Eva binds her port on the server itself: `4310`, or the one in `EVA_PORT`.
+- **`PATH`** is `/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin`: the image's own programs first, then the tools in `~/.local/bin`.
+- **The data folder** `$HOME/eva-server-data` (name another with `EVA_DATA_DIR`), mounted at `/data`. The script creates it before the first start, readable by you only.
+- **`label=disable`**, so the container may read your home folder where SELinux is enforcing.
+- **The image**: the published one, or the one named in `EVA_IMAGE` (for example after `docker build -t eva-local .`).
+
+The script waits until Eva answers, then prints her address and how to read the sign-in token:
+
+```bash
+docker exec eva-server cat /data/secrets.env
+```
+
+Stop her with `docker stop eva-server`. To start her again, or after pulling a newer image, run the script again.
+
+If the port is already in use, for example by an Eva installed without Docker that holds `4310`, the script says so and starts nothing (it looks with `ss`, when that is installed). Choose another port:
+
+```bash
+EVA_PORT=4311 deploy/docker/server-up.sh
+```
+
+### What server mode gives up
+
+Read this before you use it. In server mode the container is packaging, not a sandbox.
+
+- **No network isolation.** Eva is on the server's own network and, unless you change it, listens on every network address of the server. Keep the sign-in token, close the port in your firewall to everyone who should not reach it, or set `[server].bind = "127.0.0.1:<port>"` by hand in `eva.toml` in the data folder and start again (a bind line that ends in the port in `EVA_PORT` is kept).
+- **Your whole home folder.** Eva and every tool she starts can read and write everything in your home folder, including SSH keys and the sign-ins of the vendor tools.
+- **The server's processes.** The container shares the server's process list (`pid: host`). Eva and the runs she starts share the run list in your home folder with the runs you start outside the container, and `wb` needs to see a run's process to know it is still going. Every process running as your user can be seen and stopped from inside the container.
+- **No SELinux confinement.** `label=disable` switches off SELinux confinement for this container. The home folder is deliberately not relabelled with the `z` or `Z` mount option: that would rewrite the label of every file in it.
+- **Only tools that run on Debian 12.** The image is Debian 12, and a tool from your home folder runs inside it. It must be under your home folder and work with Debian 12's system libraries (glibc 2.36). A program that needs newer system libraries does not start. Programs installed elsewhere on the server, such as in `/usr/bin` or `/opt`, are not visible. Only `~/.local/bin` is on the `PATH`.
+- **Your user must be in `/etc/passwd`.** If your account comes from a directory service and has no line there, the tools find no name for it. Use the install without Docker instead.
+- **Not with rootless Docker.** There the user ids inside a container are shifted, so Eva would not be your user. The script refuses to start.
+
+The install without Docker (`deploy/vps/eva-d.service`, see [Native Installers & Packages](#native-installers--packages)) remains the plain way to run Eva on a server with its own tools. Server mode is for when you want her packaged as a container anyway.
 
 ## VPS Hosting (Hetzner, DigitalOcean, Linode, AWS EC2 & Lightsail)
 
@@ -112,7 +185,7 @@ Template: `deploy/railway/railway.json` (Dockerfile builder with `/api/health` h
 
 1. Create a new Railway project from your repository.
 2. Attach a persistent volume mounted at `/data`.
-3. Set environment variables: `EVA_HOME=/data`, `PORT=4310`, and `EVA_API_BEARER_TOKEN`.
+3. Set environment variables: `EVA_HOME=/data`, `PORT=4310`, and `EVA_API_BEARER_TOKEN`. `PORT` tells Railway which port Eva listens on; Eva herself does not read it.
 
 ### Render
 

@@ -12,6 +12,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - `eva doctor` now reports the page-reading service Eva's chat uses (`[web]` in `eva.toml`) as well as the one `eva chat` and `eva run` use (`settings.toml`), and says which is which. `eva settings set web.reader_url` now says which programs it changes.
 
+### Added
+
+- Docker: set `EVA_PORT` to choose the port. The container writes it to `eva.toml` at start and its health check follows it.
+- `deploy/docker/compose.server.yml` and `deploy/docker/server-up.sh`: run Eva in Docker as your own user with your home folder, so she can use the tools already installed there. See [docs/hosting.md](docs/hosting.md#use-the-tools-already-installed-on-the-server-server-mode) for what this gives up.
+
 ## [0.11.3] - 2026-12-07
 
 ### Added

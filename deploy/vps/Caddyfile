@@ -1,6 +1,6 @@
 # Automatic HTTPS reverse proxy for Eva (eva-d on 127.0.0.1:4310).
 # Standalone VPS: set EVA_DOMAIN=eva.example.com (defaults to 127.0.0.1:4310 upstream).
-# Docker Compose: Compose sets EVA_UPSTREAM=eva:4310 automatically.
+# Docker Compose: Compose sets EVA_UPSTREAM=eva:4310 automatically (or eva:<EVA_PORT> when EVA_PORT is set).
 
 {$EVA_DOMAIN:eva.example.com} {
 	encode zstd gzip

@@ -10,15 +10,18 @@ services:
     container_name: eva
     restart: unless-stopped
     ports:
-      - "127.0.0.1:4310:4310"
+      - "127.0.0.1:${EVA_PORT:-4310}:${EVA_PORT:-4310}"
     environment:
       EVA_HOME: /data
+      # Optional: start with EVA_PORT=4311 (or put it in .env) to use another port than 4310.
+      # Empty means not set.
+      EVA_PORT: "${EVA_PORT:-}"
       # Optional: supply EVA_API_BEARER_TOKEN here or let entrypoint.sh generate /data/secrets.env
       # EVA_API_BEARER_TOKEN: ""
     volumes:
       - eva-data:/data
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:4310/api/health"]
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:$${EVA_PORT:-4310}/api/health >/dev/null"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -38,7 +41,7 @@ services:
       - "443:443/udp"
     environment:
       EVA_DOMAIN: "${EVA_DOMAIN:-eva.example.com}"
-      EVA_UPSTREAM: "eva:4310"
+      EVA_UPSTREAM: "eva:${EVA_PORT:-4310}"
     volumes:
       - ./deploy/vps/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data

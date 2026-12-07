@@ -44,7 +44,9 @@ EXPOSE 4310
 USER 10001:10001
 WORKDIR /data
 
+# The health check asks the port in EVA_PORT, or 4310 when it is not set. When EVA_PORT is set,
+# the entrypoint writes that port to eva.toml, so the two agree.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:4310/api/health >/dev/null || exit 1
+    CMD curl -fsS "http://127.0.0.1:${EVA_PORT:-4310}/api/health" >/dev/null || exit 1
 
 ENTRYPOINT ["/usr/local/bin/eva-entrypoint.sh"]
