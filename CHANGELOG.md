@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+
+- Runs and factories on another computer are now listed with the key Eva paired with. Before, a computer paired only with Eva's key passed `eva machines check`, but its runs could not be listed.
+
 ## [0.11.3] - 2026-12-07
 
 ### Added

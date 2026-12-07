@@ -383,6 +383,40 @@ fn test_ssh_arguments_unchanged() {
 }
 
 #[test]
+fn test_batch_ssh_argv_adds_evas_key_when_present_and_creates_no_folder() {
+    let m = make_machines();
+    let key = PathBuf::from("/fake-data")
+        .join("ssh")
+        .join(identifier("user@box").unwrap())
+        .join("workbench_ed25519");
+
+    // No key yet: the plain batch options, and no `-i`.
+    assert_eq!(m.batch_ssh_argv("user@box").unwrap(), batch_args());
+
+    // With Eva's key for this machine: the same options plus `-i <key>`.
+    m.host().write_raw(&key, b"k");
+    let mut want = batch_args();
+    want.push("-i".to_string());
+    want.push(key.to_string_lossy().into_owned());
+    assert_eq!(m.batch_ssh_argv("user@box").unwrap(), want);
+
+    // Neither call created the per-machine key folder, and nothing ran.
+    assert!(m.host().with_state(|s| s.dirs.is_empty()));
+    assert!(m.host().commands().is_empty());
+
+    // The saved port and the post-quantum rule are carried like in `ssh_args`.
+    m.save_with_port("Lab", "user@box", Some(2222)).unwrap();
+    m.set_require_pq_kex("user@box", true).unwrap();
+    assert_eq!(
+        m.batch_ssh_argv("user@box").unwrap(),
+        m.ssh_args("user@box", false).unwrap()
+    );
+
+    // A target that is not an alias or user@hostname is refused.
+    assert!(m.batch_ssh_argv("-oProxyCommand=x").is_err());
+}
+
+#[test]
 fn test_save_trims_host_and_validates_target() {
     let m = make_machines();
     let saved = m.save(" Lab ", " user@box ").unwrap();
