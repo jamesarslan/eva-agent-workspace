@@ -589,6 +589,17 @@ impl<H: MachineHost> Machines<H> {
         self.ssh_args_inner(host, interactive, true)
     }
 
+    /// Build the non-interactive OpenSSH argument list for `host` without
+    /// creating anything on disk.
+    ///
+    /// Carries the same options as `ssh_args(host, false)`, including
+    /// `-i <key>` when Eva's own key for `host` exists. Unlike `ssh_args`, it
+    /// never creates the per-machine key directory, so a read-only listing can
+    /// call it for every saved machine.
+    pub fn batch_ssh_argv(&self, host: &str) -> Result<Vec<String>, MachineError> {
+        self.ssh_args_inner(target(host)?, false, false)
+    }
+
     pub(crate) fn ssh_args_inner(
         &self,
         host: &str,

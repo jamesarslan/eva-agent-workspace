@@ -4,7 +4,12 @@
 //! Security invariants:
 //! - Target hosts are resolved strictly from saved `eva_machines::Machines` entries by label;
 //!   arbitrary SSH hostnames from HTTP query parameters or CLI flags are never accepted.
-//! - SSH runs non-interactively with `-o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=yes`.
+//! - SSH runs non-interactively with the options `eva machines check` uses, built by
+//!   `eva_machines::Machines::batch_ssh_argv`: `-o ConnectTimeout=7 -o ServerAliveInterval=20
+//!   -o BatchMode=yes -o StrictHostKeyChecking=yes`, the post-quantum key exchange option and `-p`
+//!   when the saved machine has them, and `-i` with Eva's own key for that machine when
+//!   `eva machines pair` made one. Building the arguments creates no folder.
+//! - A probe that has not finished after 12 seconds is stopped.
 //! - Remote probes are fixed compile-time constants with zero user-controlled shell interpolation.
 //! - Offline or unreachable remotes return structured `RemoteWarning` items rather than HTTP 500.
 
@@ -14,6 +19,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::config::default_data_dir;
 use eva_factory::{FactoryLevel, FactoryRecipe};
 use eva_machines::{MachineSummary, Machines, SystemHost, PQ_KEX_OPTION};
 use serde::{Deserialize, Serialize};
@@ -177,26 +183,45 @@ impl RemoteMachineClient for SshRemoteMachineClient {
     }
 }
 
-fn run_ssh_probe(machine: &MachineSummary, remote_cmd: &'static str) -> Result<String, String> {
-    eva_machines::identity::target(&machine.target)
+/// The full `ssh` command line for one read-only probe of a saved machine: program name first,
+/// then the options, `--`, the saved target and the fixed probe.
+///
+/// The options come from `eva_machines::Machines::batch_ssh_argv`, the builder
+/// `eva machines check` uses, so a machine paired only with Eva's own key (`-i`) is reached the
+/// same way here. Nothing is created under `eva_home` and nothing is run.
+pub(crate) fn ssh_probe_argv(
+    eva_home: &Path,
+    machine: &MachineSummary,
+    remote_cmd: &'static str,
+) -> Result<Vec<String>, String> {
+    let mut argv = Machines::new(eva_home, SystemHost::new())
+        .batch_ssh_argv(&machine.target)
         .map_err(|e| format!("Invalid saved SSH target for '{}': {e}", machine.label))?;
-
-    let mut cmd = Command::new("ssh");
-    cmd.args([
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ConnectTimeout=5",
-        "-o",
-        "StrictHostKeyChecking=yes",
-    ]);
-    if machine.require_pq_kex {
-        cmd.args(["-o", PQ_KEX_OPTION]);
+    // The shared builder reads the post-quantum rule and the port from the saved record, which
+    // is where `machine` was read from. Should the two ever differ, the stricter one holds.
+    if machine.require_pq_kex && !argv.iter().any(|a| a == PQ_KEX_OPTION) {
+        argv.extend(["-o".to_string(), PQ_KEX_OPTION.to_string()]);
     }
     if let Some(port) = machine.port {
-        cmd.args(["-p", &port.to_string()]);
+        if !argv.iter().any(|a| a == "-p") {
+            argv.extend(["-p".to_string(), port.to_string()]);
+        }
     }
-    cmd.args(["--", &machine.target, remote_cmd]);
+    argv.extend([
+        "--".to_string(),
+        machine.target.clone(),
+        remote_cmd.to_string(),
+    ]);
+    Ok(argv)
+}
+
+fn run_ssh_probe(machine: &MachineSummary, remote_cmd: &'static str) -> Result<String, String> {
+    // The same data folder the saved machines were listed from: the routes that call this
+    // resolve it with `default_data_dir()` too.
+    let argv = ssh_probe_argv(&default_data_dir(), machine, remote_cmd)?;
+
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..]);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -601,6 +626,122 @@ mod tests {
             checked: None,
             last_check: None,
         }
+    }
+
+    /// A fresh scratch data folder for one test; never a real install.
+    fn scratch_home() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "eva-remote-machines-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn evas_key_path(eva_home: &Path, target: &str) -> std::path::PathBuf {
+        eva_home
+            .join("ssh")
+            .join(eva_machines::identifier(target).unwrap())
+            .join("workbench_ed25519")
+    }
+
+    #[test]
+    fn ssh_probe_argv_uses_evas_pairing_key_when_it_exists() {
+        let home = scratch_home();
+        let machine = sample_machine("gpu-box");
+        let key = evas_key_path(&home, &machine.target);
+
+        // No key from `eva machines pair`: no `-i`, and building the arguments made no folder.
+        let argv = ssh_probe_argv(&home, &machine, REMOTE_RUNS_PROBE).unwrap();
+        assert!(!argv.iter().any(|a| a == "-i"), "{argv:?}");
+        assert!(
+            !home.join("ssh").exists(),
+            "a listing must not create folders"
+        );
+        assert_eq!(argv[0], "ssh");
+        for opt in [
+            "BatchMode=yes",
+            "StrictHostKeyChecking=yes",
+            "ConnectTimeout=7",
+        ] {
+            let at = argv
+                .iter()
+                .position(|a| a == opt)
+                .unwrap_or_else(|| panic!("{opt} missing"));
+            assert_eq!(argv[at - 1], "-o");
+        }
+        assert!(!argv.iter().any(|a| a == PQ_KEX_OPTION));
+        assert!(!argv.iter().any(|a| a == "-p"));
+        let tail: Vec<&str> = argv[argv.len() - 3..].iter().map(String::as_str).collect();
+        assert_eq!(tail, vec!["--", "user@192.0.2.10", REMOTE_RUNS_PROBE]);
+
+        // With Eva's key for this machine, the probe offers it.
+        std::fs::create_dir_all(key.parent().unwrap()).unwrap();
+        std::fs::write(&key, b"dummy key for a test").unwrap();
+        for probe in [REMOTE_RUNS_PROBE, REMOTE_FACTORIES_PROBE] {
+            let argv = ssh_probe_argv(&home, &machine, probe).unwrap();
+            let at = argv.iter().position(|a| a == "-i").expect("-i present");
+            assert_eq!(argv[at + 1], key.to_string_lossy());
+            let dashes = argv.iter().position(|a| a == "--").unwrap();
+            assert!(at + 1 < dashes, "options come before `--`: {argv:?}");
+            let tail: Vec<&str> = argv[argv.len() - 3..].iter().map(String::as_str).collect();
+            assert_eq!(tail, vec!["--", "user@192.0.2.10", probe]);
+        }
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn ssh_probe_argv_keeps_port_and_post_quantum_rule() {
+        let home = scratch_home();
+        let target = "user@192.0.2.10";
+
+        // Saved the way `eva machines add` and `eva machines require-pq` save them.
+        let machines = Machines::new(&home, SystemHost::new());
+        machines
+            .save_with_port("gpu-box", target, Some(2222))
+            .unwrap();
+        machines.set_require_pq_kex(target, true).unwrap();
+        let saved = machines.list();
+        assert_eq!(saved.len(), 1);
+        let argv = ssh_probe_argv(&home, &saved[0], REMOTE_RUNS_PROBE).unwrap();
+        let dashes = argv.iter().position(|a| a == "--").unwrap();
+        let pq = argv
+            .iter()
+            .position(|a| a == PQ_KEX_OPTION)
+            .expect("pq option");
+        assert_eq!(argv[pq - 1], "-o");
+        let port = argv.iter().position(|a| a == "-p").expect("-p");
+        assert_eq!(argv[port + 1], "2222");
+        assert!(pq < dashes && port < dashes);
+        assert_eq!(argv.iter().filter(|a| *a == "-p").count(), 1);
+        assert_eq!(argv.iter().filter(|a| *a == PQ_KEX_OPTION).count(), 1);
+
+        // A summary that asks for them still gets them when the saved record does not.
+        let empty_home = scratch_home();
+        let mut machine = sample_machine("gpu-box");
+        machine.port = Some(2222);
+        machine.require_pq_kex = true;
+        let argv = ssh_probe_argv(&empty_home, &machine, REMOTE_RUNS_PROBE).unwrap();
+        let dashes = argv.iter().position(|a| a == "--").unwrap();
+        let pq = argv
+            .iter()
+            .position(|a| a == PQ_KEX_OPTION)
+            .expect("pq option");
+        let port = argv.iter().position(|a| a == "-p").expect("-p");
+        assert_eq!(argv[port + 1], "2222");
+        assert!(pq < dashes && port < dashes);
+
+        // A saved target that is not an alias or user@hostname never reaches ssh.
+        machine.target = "-oProxyCommand=x".to_string();
+        let err = ssh_probe_argv(&empty_home, &machine, REMOTE_RUNS_PROBE).unwrap_err();
+        assert!(
+            err.contains("Invalid saved SSH target for 'gpu-box'"),
+            "{err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&empty_home);
     }
 
     #[test]
