@@ -2725,22 +2725,16 @@ impl Tool for SendFileTool {
         let run_part = run_id.as_deref().map(|id| format!(" run={id}")).unwrap_or_default();
         match tg.upload_file(chat_id, caption.as_deref(), &upload) {
             Ok(_) => {
-                let web_md = if let Some(valid) = web_validated {
-                    let delivered =
-                        crate::artifacts_api::delivered_from_validated(&valid, caption.as_deref());
-                    let md = crate::artifacts_api::format_artifact_markdown(&delivered);
-                    self.record_delivered(delivered);
-                    Some(md)
-                } else {
-                    None
-                };
+                if let Some(valid) = web_validated {
+                    self.record_delivered(crate::artifacts_api::delivered_from_validated(
+                        &valid,
+                        caption.as_deref(),
+                    ));
+                }
                 let sent = format!("Sent {} ({size}) to you on Telegram.", file_name);
                 self.db.append_audit(&self.actor, "send_file", &format!("file={} bytes={}{run_part} method={method}", file_name, file_bytes));
                 push_notice(&self.notices, MessageNotice::new("file_sent", sent.clone()));
-                let web_hint = web_md
-                    .map(|md| format!(" Also ready inline in Web Chat: {md} (include this Markdown verbatim in your reply)."))
-                    .unwrap_or_default();
-                ToolOutput::ok(format!("{sent} The owner approved it and it has arrived. It came from {place}.{web_hint}"), format!("Sent {} on Telegram", file_name))
+                ToolOutput::ok(format!("{sent} The owner approved it and it has arrived. It came from {place}."), format!("Sent {} on Telegram", file_name))
             }
             Err(why) => {
                 self.db.append_audit(&self.actor, "send_file_failed", &format!("file={} bytes={}{run_part}: {why}", file_name, file_bytes));
