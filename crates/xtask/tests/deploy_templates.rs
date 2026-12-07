@@ -541,7 +541,10 @@ fn docker_server_mode_keeps_its_promises() {
     );
     assert!(script.contains("EVA_UID=\"$(id -u)\"") && script.contains("EVA_GID=\"$(id -g)\""));
     // It only names commands that exist: the token is read from the file the entrypoint writes.
-    assert!(script.contains("cat /data/secrets.env"));
+    assert!(
+        script.contains("eva connect") && !script.contains("secrets.env"),
+        "server-up.sh ends with a one-time link (`eva connect`), not by printing the token"
+    );
 }
 
 #[test]

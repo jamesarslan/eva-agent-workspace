@@ -163,6 +163,6 @@ fi
 echo "Eva is running: http://127.0.0.1:$EVA_PORT"
 echo "Unless eva.toml names another address, Eva listens on every network address of this computer:"
 echo "from another computer, use this computer's address with port $EVA_PORT."
-echo "To sign in a browser, read the sign-in token with:"
-echo "  docker exec $EVA_CONTAINER cat /data/secrets.env"
+echo "To sign in a browser, on this computer or another one, make a one-time link with:"
+echo "  docker exec -it $EVA_CONTAINER eva connect"
 echo "To stop Eva:  docker stop $EVA_CONTAINER"
