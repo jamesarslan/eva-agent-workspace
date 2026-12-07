@@ -489,6 +489,11 @@ export function renderMarkdown(rawText) {
     if (/^\d+\.\s+/.test(trimmed)) {
       const ol = document.createElement("ol");
       ol.className = "md-list";
+      const numMatch = trimmed.match(/^(\d+)\.\s+/);
+      const startNum = numMatch ? Number.parseInt(numMatch[1], 10) : 1;
+      if (Number.isFinite(startNum) && startNum > 1) {
+        ol.start = startNum;
+      }
       while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
         const li = document.createElement("li");
         appendInline(li, lines[i].trim().replace(/^\d+\.\s+/, ""));

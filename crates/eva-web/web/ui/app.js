@@ -5442,7 +5442,7 @@ async function submitChatQuickRun() {
   }
 }
 
-function handleChangeChatMode(mode) {
+async function handleChangeChatMode(mode) {
   const clean = String(mode || "chat").trim().toLowerCase();
   if (!["chat", "freeform", "plan", "build"].includes(clean)) return;
   state.chatMode = clean;
@@ -5450,6 +5450,21 @@ function handleChangeChatMode(mode) {
     state.harnessDraft = { ...state.harnessDraft, chat_mode: clean };
   }
   if (state.route.name === "chat") renderKeepingFocus();
+  if (state.harnessUnavailable || state.needsSignIn) return;
+  try {
+    const updated = await saveHarnessSettings({
+      chat_engine: state.chatEngine || "harness",
+      chat_mode: clean,
+    });
+    if (updated && typeof updated === "object" && state.chatMode === clean) {
+      applyHarnessSettingsResponse(updated);
+    }
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    if (err && err.status === 404) {
+      state.harnessUnavailable = true;
+    }
+  }
 }
 
 function handlePickStarterFlow(flow, { fromFirstSteps = false } = {}) {
@@ -5502,8 +5517,11 @@ async function handleQuickSwitchChatEngine(engine) {
   if (state.harnessUnavailable || state.needsSignIn) return;
   state.harnessSaving = true;
   try {
-    const updated = await saveHarnessSettings({ chat_engine: clean });
-    if (updated && typeof updated === "object") {
+    const updated = await saveHarnessSettings({
+      chat_engine: clean,
+      chat_mode: state.chatMode || "chat",
+    });
+    if (updated && typeof updated === "object" && state.chatEngine === clean) {
       applyHarnessSettingsResponse(updated);
     }
     announce("Switched chat agent to " + chatEngineLabel(clean) + ".");

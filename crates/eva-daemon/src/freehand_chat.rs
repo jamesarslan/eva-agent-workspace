@@ -1892,6 +1892,11 @@ fn handle_acp_session_update(
         }
         "tool_call" => {
             *in_thinking = false;
+            if !answer.is_empty() && !answer.ends_with("\n\n") {
+                let sep = if answer.ends_with('\n') { "\n" } else { "\n\n" };
+                answer.push_str(sep);
+                on_delta(sep);
+            }
             let call_id = update
                 .get("toolCallId")
                 .or_else(|| update.get("id"))
