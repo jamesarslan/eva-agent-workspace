@@ -507,11 +507,13 @@ function buildPhonePanel({
   const last = status && status.last_claim;
   if (last && last.device_name) {
     const when = formatDateTime(last.at);
+    // `eva connect` makes the same kind of code for a browser on another computer.
+    const lead = last.kind === "browser" ? "Last browser connected: " : "Last phone connected: ";
     p.body.append(
       el("p", {
         class: "hint",
         id: "settings-phone-last",
-        text: "Last phone connected: " + last.device_name + (when ? " · " + when : "") + ".",
+        text: lead + last.device_name + (when ? " · " + when : "") + ".",
       }),
     );
   }

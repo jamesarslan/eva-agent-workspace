@@ -64,7 +64,7 @@ pub(crate) enum PhoneAction {
     },
 }
 
-const PAIR_PATH: &str = "/api/local/phone/pair";
+pub(crate) const PAIR_PATH: &str = "/api/local/phone/pair";
 const ADDRESSES_PATH: &str = "/api/local/phone/addresses";
 const POLL_EVERY: Duration = Duration::from_secs(2);
 /// Failed status checks in a row before waiting gives up.
@@ -72,6 +72,33 @@ const MAX_POLL_ERRORS: u32 = 3;
 const TOO_OLD: &str =
     "This Eva is too old for `eva phone`. Update Eva (`eva update`) and start it again.";
 const STARTED_BY_EVA: &str = "Connecting a phone hands it the sign-in token, so it needs a person at this computer. Open a terminal yourself and run: eva phone";
+
+/// What waiting for a claim says, and which claim ends it. `eva phone` waits for a phone and
+/// `eva connect` for a browser; the loop is the same.
+pub(crate) struct WaitWords {
+    /// The kind of claim that ends the wait: `"phone"` or `"browser"`. `None` takes any claim,
+    /// for an older Eva that does not say what connected.
+    pub(crate) kind: Option<&'static str>,
+    /// Said when the device gave no name, as in "The phone is connected."
+    pub(crate) device: &'static str,
+    /// Said after Ctrl-C.
+    pub(crate) interrupted: &'static str,
+    /// Said when the code ran out.
+    pub(crate) expired: &'static str,
+    /// Said when the code stopped working before it ran out.
+    pub(crate) stopped: &'static str,
+    /// Said when the daemon does not know the pairing routes.
+    pub(crate) too_old: &'static str,
+}
+
+const PHONE_WAIT: WaitWords = WaitWords {
+    kind: Some("phone"),
+    device: "The phone",
+    interrupted: "Stopped waiting. The code no longer works.",
+    expired: "The code expired. Run `eva phone` again.",
+    stopped: "The code stopped working: it was cancelled, or wrong codes were tried too often. Run `eva phone` again.",
+    too_old: TOO_OLD,
+};
 
 /// The requests `eva phone` makes, so tests can answer them without a daemon.
 pub(crate) trait PhoneApi {
@@ -87,9 +114,18 @@ pub(crate) trait Pause {
 }
 
 /// Local socket when it answers, else HTTP with this install's token.
-struct RealApi {
+pub(crate) struct RealApi {
     socket: Option<PathBuf>,
     client: OnceCell<Result<DaemonClient, DaemonError>>,
+}
+
+impl RealApi {
+    pub(crate) fn new() -> Self {
+        Self {
+            socket: local_socket_path(),
+            client: OnceCell::new(),
+        }
+    }
 }
 
 impl PhoneApi for RealApi {
@@ -114,9 +150,25 @@ impl PhoneApi for RealApi {
     }
 }
 
-struct RealPause {
+pub(crate) struct RealPause {
     started: Instant,
     stop: Arc<AtomicBool>,
+}
+
+impl RealPause {
+    /// Starts the clock now. With `listen_for_ctrl_c`, Ctrl-C ends the next pause instead of
+    /// the program, so the waiting code can be cancelled first.
+    pub(crate) fn new(listen_for_ctrl_c: bool) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        if listen_for_ctrl_c {
+            let flag = Arc::clone(&stop);
+            let _ = ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst));
+        }
+        Self {
+            started: Instant::now(),
+            stop,
+        }
+    }
 }
 
 impl Pause for RealPause {
@@ -145,21 +197,10 @@ pub(crate) struct Look {
 }
 
 pub(crate) fn run_phone(args: PhoneArgs, json: bool) -> io::Result<ExitCode> {
-    let api = RealApi {
-        socket: local_socket_path(),
-        client: OnceCell::new(),
-    };
+    let api = RealApi::new();
     let color = !json && std::env::var_os("NO_COLOR").is_none() && io::stdout().is_terminal();
     let look = Look { color, json };
-    let stop = Arc::new(AtomicBool::new(false));
-    if args.action.is_none() && !args.no_wait && !json {
-        let flag = Arc::clone(&stop);
-        let _ = ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst));
-    }
-    let pause = RealPause {
-        started: Instant::now(),
-        stop,
-    };
+    let pause = RealPause::new(args.action.is_none() && !args.no_wait && !json);
     let started_by_eva = eva_worklevel::started_by_eva();
     let mut out = io::stdout().lock();
     let mut err = io::stderr();
@@ -187,14 +228,15 @@ pub(crate) fn run_phone_with(
     }
 }
 
-fn plain_error(e: &DaemonError) -> String {
+/// A daemon error in plain words; `too_old` is said when the daemon does not know the route.
+pub(crate) fn plain_error(e: &DaemonError, too_old: &str) -> String {
     match e {
-        DaemonError::NotFound { .. } => TOO_OLD.to_string(),
+        DaemonError::NotFound { .. } => too_old.to_string(),
         other => other.user_message(),
     }
 }
 
-fn fail(
+pub(crate) fn fail(
     err: &mut dyn Write,
     look: Look,
     msg: &str,
@@ -213,13 +255,28 @@ fn fail(
     Ok(ExitCode::from(code))
 }
 
-fn str_of<'a>(v: &'a Value, key: &str) -> &'a str {
+pub(crate) fn str_of<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
-fn address_line(url: &str) -> String {
+pub(crate) fn address_line(url: &str) -> String {
+    labelled_line(url, url)
+}
+
+/// One line of an address list: what kind of address `url` is, then `shown` (the address
+/// itself, or a link that starts with it).
+pub(crate) fn labelled_line(url: &str, shown: &str) -> String {
     let label = eva_pair::classify_url(url).label();
-    format!("  {label:<12}  {url}")
+    format!("  {label:<12}  {shown}")
+}
+
+/// What connected last, as the daemon's status says it: `"browser"`, or `"phone"` (also for an
+/// older Eva, which only ever connected phones and does not say).
+fn claim_kind(claim: &Value) -> &str {
+    match str_of(claim, "kind") {
+        "" => "phone",
+        kind => kind,
+    }
 }
 
 fn local_time(rfc3339: &str) -> String {
@@ -250,7 +307,7 @@ fn cmd_start(
     // What the daemon remembered before, so a new phone can be told apart.
     let before = match api.call("GET", PAIR_PATH, None) {
         Ok(v) => v.get("last_claim").cloned().unwrap_or(Value::Null),
-        Err(e) => return fail(err, look, &plain_error(&e), 1, out),
+        Err(e) => return fail(err, look, &plain_error(&e, TOO_OLD), 1, out),
     };
     let mut body = json!({});
     if !urls.is_empty() {
@@ -266,7 +323,7 @@ fn cmd_start(
     }
     let started = match api.call("POST", PAIR_PATH, Some(&body)) {
         Ok(v) => v,
-        Err(e) => return fail(err, look, &plain_error(&e), 1, out),
+        Err(e) => return fail(err, look, &plain_error(&e, TOO_OLD), 1, out),
     };
     let link = started.get("link").and_then(Value::as_str);
     let notes: Vec<&str> = started
@@ -358,14 +415,25 @@ fn cmd_start(
         "Waiting for the phone to connect (press Ctrl-C to stop)..."
     )?;
     out.flush()?;
-    wait_for_phone(api, pause, &before, Duration::from_secs(ttl), out, err)
+    wait_for_claim(
+        api,
+        pause,
+        &before,
+        Duration::from_secs(ttl),
+        &PHONE_WAIT,
+        out,
+        err,
+    )
 }
 
-fn wait_for_phone(
+/// Check the daemon every two seconds until a new claim of the wanted kind shows up, the code
+/// stops working, or the person presses Ctrl-C (which cancels the code).
+pub(crate) fn wait_for_claim(
     api: &dyn PhoneApi,
     pause: &dyn Pause,
     before: &Value,
     ttl: Duration,
+    words: &WaitWords,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> io::Result<ExitCode> {
@@ -373,7 +441,7 @@ fn wait_for_phone(
     loop {
         if !pause.pause(POLL_EVERY) {
             let _ = api.call("DELETE", PAIR_PATH, None);
-            writeln!(out, "Stopped waiting. The code no longer works.")?;
+            writeln!(out, "{}", words.interrupted)?;
             return Ok(ExitCode::from(130));
         }
         let status = match api.call("GET", PAIR_PATH, None) {
@@ -384,35 +452,48 @@ fn wait_for_phone(
             Err(e) => {
                 errors += 1;
                 if errors >= MAX_POLL_ERRORS {
-                    writeln!(err, "{}", plain_error(&e))?;
+                    writeln!(err, "{}", plain_error(&e, words.too_old))?;
                     return Ok(ExitCode::from(1));
                 }
                 continue;
             }
         };
         let claim = status.get("last_claim").cloned().unwrap_or(Value::Null);
-        if !claim.is_null() && &claim != before {
+        // A claim of another kind is someone else's: a phone that connects while a browser is
+        // awaited is not reported as the browser, and the other way round.
+        let wanted = match words.kind {
+            Some(kind) => claim_kind(&claim) == kind,
+            None => true,
+        };
+        if !claim.is_null() && &claim != before && wanted {
             let device = str_of(&claim, "device_name");
             let device = if device.is_empty() {
-                "The phone"
+                words.device
             } else {
                 device
             };
             writeln!(out, "✓ {device} is connected.")?;
             return Ok(ExitCode::SUCCESS);
         }
-        let waiting = status
-            .get("waiting")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        // Only one code waits at a time. When the waiting one is of another kind, it has
+        // replaced ours.
+        let ours = match (
+            words.kind,
+            status.get("waiting_for").and_then(Value::as_str),
+        ) {
+            (Some(kind), Some(waiting_for)) => kind == waiting_for,
+            _ => true,
+        };
+        let waiting = ours
+            && status
+                .get("waiting")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
         if !waiting {
-            if pause.elapsed() + POLL_EVERY >= ttl {
-                writeln!(out, "The code expired. Run `eva phone` again.")?;
+            if ours && pause.elapsed() + POLL_EVERY >= ttl {
+                writeln!(out, "{}", words.expired)?;
             } else {
-                writeln!(
-                    out,
-                    "The code stopped working: it was cancelled, or wrong codes were tried too often. Run `eva phone` again."
-                )?;
+                writeln!(out, "{}", words.stopped)?;
             }
             return Ok(ExitCode::from(1));
         }
@@ -427,7 +508,7 @@ fn cmd_status(
 ) -> io::Result<ExitCode> {
     let status = match api.call("GET", PAIR_PATH, None) {
         Ok(v) => v,
-        Err(e) => return fail(err, look, &plain_error(&e), 1, out),
+        Err(e) => return fail(err, look, &plain_error(&e, TOO_OLD), 1, out),
     };
     if look.json {
         writeln!(
@@ -438,9 +519,14 @@ fn cmd_status(
         return Ok(ExitCode::SUCCESS);
     }
     if status.get("waiting").and_then(Value::as_bool) == Some(true) {
+        // `eva connect` makes the same kind of code for a browser on another computer.
+        let waiting_for = match str_of(&status, "waiting_for") {
+            "browser" => "a browser",
+            _ => "a phone",
+        };
         writeln!(
             out,
-            "A code is waiting for a phone until {}.",
+            "A code is waiting for {waiting_for} until {}.",
             local_time(str_of(&status, "expires_at"))
         )?;
     } else {
@@ -449,7 +535,12 @@ fn cmd_status(
     match status.get("last_claim").filter(|c| !c.is_null()) {
         Some(c) => writeln!(
             out,
-            "Last phone connected: {} ({}).",
+            "Last {} connected: {} ({}).",
+            if claim_kind(c) == "browser" {
+                "browser"
+            } else {
+                "phone"
+            },
             str_of(c, "device_name"),
             local_time(str_of(c, "at"))
         )?,
@@ -483,7 +574,7 @@ fn cmd_forget(
 ) -> io::Result<ExitCode> {
     let res = match api.call("DELETE", ADDRESSES_PATH, Some(&json!({ "url": url }))) {
         Ok(v) => v,
-        Err(e) => return fail(err, look, &plain_error(&e), 1, out),
+        Err(e) => return fail(err, look, &plain_error(&e, TOO_OLD), 1, out),
     };
     if look.json {
         writeln!(
@@ -509,22 +600,21 @@ fn cmd_forget(
     }
 }
 
+/// Stand-ins for the daemon and the clock, shared by the tests of `eva phone` and `eva connect`.
 #[cfg(test)]
-mod tests {
+pub(crate) mod fakes {
     use super::*;
     use std::cell::{Cell, RefCell};
 
-    const TOKEN: &str = "demo-sign-in-token-0123456789";
-    const CODE: &str = "0123456789abcdef0123456789abcdef";
-
+    /// Answers each request with the next canned answer and remembers what was asked.
     #[derive(Default)]
-    struct FakeApi {
-        calls: RefCell<Vec<(String, String, Option<Value>)>>,
+    pub(crate) struct FakeApi {
+        pub(crate) calls: RefCell<Vec<(String, String, Option<Value>)>>,
         answers: RefCell<Vec<Result<Value, DaemonError>>>,
     }
 
     impl FakeApi {
-        fn with(answers: Vec<Result<Value, DaemonError>>) -> Self {
+        pub(crate) fn with(answers: Vec<Result<Value, DaemonError>>) -> Self {
             Self {
                 calls: RefCell::new(Vec::new()),
                 answers: RefCell::new(answers),
@@ -552,14 +642,14 @@ mod tests {
     }
 
     /// Never sleeps; each pause moves the clock on, and the n-th pause can "press Ctrl-C".
-    struct FakePause {
-        clock: Cell<Duration>,
-        interrupt_at: Option<u32>,
-        pauses: Cell<u32>,
+    pub(crate) struct FakePause {
+        pub(crate) clock: Cell<Duration>,
+        pub(crate) interrupt_at: Option<u32>,
+        pub(crate) pauses: Cell<u32>,
     }
 
     impl FakePause {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 clock: Cell::new(Duration::ZERO),
                 interrupt_at: None,
@@ -578,6 +668,15 @@ mod tests {
             self.clock.get()
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fakes::{FakeApi, FakePause};
+    use super::*;
+
+    const TOKEN: &str = "demo-sign-in-token-0123456789";
+    const CODE: &str = "0123456789abcdef0123456789abcdef";
 
     fn args(urls: &[&str]) -> PhoneArgs {
         PhoneArgs {
@@ -915,6 +1014,78 @@ mod tests {
         let r = run(&api, &FakePause::new(), a, plain());
         assert_eq!(r.code, ExitCode::from(1));
         assert!(r.err.contains("was not a saved address"));
+    }
+
+    #[test]
+    fn a_browser_that_connected_is_not_called_a_phone() {
+        let browser_claim = json!({
+            "device_name": "Firefox on Linux",
+            "kind": "browser",
+            "at": "2026-12-05T12:01:00Z",
+        });
+        // `eva phone status` says what the code waits for and what connected last.
+        let api = FakeApi::with(vec![Ok(json!({
+            "waiting": true,
+            "waiting_for": "browser",
+            "expires_at": "2026-12-05T12:10:00Z",
+            "last_claim": browser_claim,
+            "saved_urls": [],
+        }))]);
+        let mut a = args(&[]);
+        a.action = Some(PhoneAction::Status);
+        let r = run(&api, &FakePause::new(), a, plain());
+        assert_eq!(r.code, ExitCode::SUCCESS);
+        assert!(
+            r.out.starts_with("A code is waiting for a browser until "),
+            "{}",
+            r.out
+        );
+        assert!(r.out.contains("Last browser connected: Firefox on Linux ("));
+        assert!(!r.out.contains("Last phone") && !r.out.contains("for a phone"));
+
+        // While `eva phone` waits, a browser that connects is not announced as the phone.
+        let api = FakeApi::with(vec![
+            Ok(status(false, None)),
+            Ok(started(&THREE[..1])),
+            Ok(json!({
+                "waiting": true,
+                "waiting_for": "phone",
+                "expires_at": "2026-12-05T12:10:00Z",
+                "last_claim": browser_claim,
+                "saved_urls": [],
+            })),
+            Ok(json!({
+                "waiting": false,
+                "waiting_for": null,
+                "expires_at": null,
+                "last_claim": { "device_name": "Demo iPhone", "kind": "phone", "at": "2026-12-05T12:02:00Z" },
+                "saved_urls": [],
+            })),
+        ]);
+        let r = run(&api, &FakePause::new(), args(&[]), plain());
+        assert_eq!(r.code, ExitCode::SUCCESS, "{}{}", r.out, r.err);
+        assert!(
+            r.out.ends_with("✓ Demo iPhone is connected.\n"),
+            "{}",
+            r.out
+        );
+        assert!(!r.out.contains("Firefox"));
+
+        // `eva connect` in another terminal replaced the phone's code.
+        let api = FakeApi::with(vec![
+            Ok(status(false, None)),
+            Ok(started(&THREE[..1])),
+            Ok(json!({
+                "waiting": true,
+                "waiting_for": "browser",
+                "expires_at": "2026-12-05T12:10:00Z",
+                "last_claim": null,
+                "saved_urls": [],
+            })),
+        ]);
+        let r = run(&api, &FakePause::new(), args(&[]), plain());
+        assert_eq!(r.code, ExitCode::from(1));
+        assert!(r.out.contains("The code stopped working"), "{}", r.out);
     }
 
     #[test]

@@ -278,6 +278,10 @@
   margin-top: var(--space-4);
 }
 
+.signin-pair-text {
+  margin: 0;
+}
+
 .signin-remember-row {
   display: inline-flex;
   align-items: center;

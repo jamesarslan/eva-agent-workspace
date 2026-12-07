@@ -333,15 +333,23 @@
               </g>
             </svg>
             <h1 id="signin-title" tabindex="-1">Sign in to Eva</h1>
-            <p class="lede">
+            <p class="lede" id="signin-lede">
               The access token is a secret key that lets this browser talk to your Eva server.
               Run the command below in a terminal on that computer to copy it.
             </p>
             <div id="signin-cmd-host" class="signin-cmd"></div>
             <div id="signin-error" class="field" hidden></div>
             <form id="signin-form" novalidate>
-              <div class="field">
-                <label class="field-label" for="signin-token">Access token</label>
+              <div class="field signin-pair-card" id="signin-pair-card" hidden>
+                <p class="signin-pair-text">
+                  You opened a one-time link from <code>eva connect</code>. Connect this browser to sign in to Eva on this server.
+                </p>
+                <small class="hint">
+                  The link works once, for 10 minutes after it was made.
+                </small>
+              </div>
+              <div class="field" id="signin-token-field">
+                <label class="field-label" for="signin-token">Access token or one-time code</label>
                 <div class="signin-token-row">
                   <input
                     id="signin-token"
@@ -364,6 +372,9 @@
                 <small class="hint">
                   Run <code>eva setup token --copy</code> in PowerShell (Windows) or Terminal (macOS / Linux) on your Eva computer, then paste it here.
                 </small>
+                <small class="hint" id="signin-connect-hint">
+                  On another computer? Run <code>eva connect</code> on your Eva computer and open the link it prints in this browser, or paste the link or its one-time code here.
+                </small>
               </div>
               <div class="field signin-remember-field">
                 <label class="signin-remember-row" for="signin-remember">
@@ -376,6 +387,8 @@
               </div>
               <div class="actions">
                 <button class="btn primary" type="submit" id="signin-submit">Sign in</button>
+                <button class="btn primary" type="button" id="signin-pair-connect" hidden>Connect this browser</button>
+                <button class="btn" type="button" id="signin-pair-cancel" hidden>Use an access token instead</button>
               </div>
             </form>
           </section>

@@ -194,7 +194,7 @@ fn top_level_help_has_one_sentence_about_and_three_level_headings() {
         );
 
         for sub in [
-            "chat", "setup", "open", "phone", "doctor", "templates", "packs", "plugins", "routines", "run",
+            "chat", "setup", "open", "phone", "connect", "doctor", "templates", "packs", "plugins", "routines", "run",
             "factory", "machines", "look", "kits", "sessions", "history", "import", "lanes",
             "serve", "service", "settings", "models", "endpoints", "recommend", "engines",
             "hardware", "update", "shortcut", "version", "help", "--json",
@@ -261,10 +261,37 @@ fn help_all_lists_every_subcommand_across_three_groups() {
     );
 
     for sub in [
-        "chat", "setup", "open", "doctor", "templates", "packs", "plugins", "routines", "run",
-        "factory", "machines", "look", "kits", "sessions", "history", "import", "lanes", "serve",
-        "service", "settings", "models", "endpoints", "recommend", "engines", "hardware",
-        "update", "shortcut", "version", "help",
+        "chat",
+        "setup",
+        "open",
+        "phone",
+        "connect",
+        "doctor",
+        "templates",
+        "packs",
+        "plugins",
+        "routines",
+        "run",
+        "factory",
+        "machines",
+        "look",
+        "kits",
+        "sessions",
+        "history",
+        "import",
+        "lanes",
+        "serve",
+        "service",
+        "settings",
+        "models",
+        "endpoints",
+        "recommend",
+        "engines",
+        "hardware",
+        "update",
+        "shortcut",
+        "version",
+        "help",
     ] {
         assert!(
             stdout.contains(&format!("  {sub} ")),

@@ -243,7 +243,7 @@ When `eva-d` starts with `EVA_API_BEARER_TOKEN` set (from the environment or `se
 - `GET /api/health`;
 - the web shell: `/`, `/app`, `/app/` and the files under `/app/…`;
 - `/sw.js` and `/manifest.webmanifest`;
-- `POST /api/pair/claim`, where the iPhone app hands over a one-time code from `eva phone` and gets the token back. It answers only while a code is waiting (10 minutes, once), and limits wrong tries; see [Connect the iPhone app](phone.md#what-the-code-is-and-what-it-is-not).
+- `POST /api/pair/claim`, where the iPhone app hands over a one-time code from `eva phone`, or a browser on another computer one from `eva connect`, and gets the token back. It answers only while a code is waiting (10 minutes, once), and limits wrong tries; see [Connect the iPhone app](phone.md#what-the-code-is-and-what-it-is-not) and [Run Eva on a server](server.md#what-the-link-is-and-what-it-is-not).
 
 Everything else under `/api/` needs the token, including `/api/local/work-level`. The optional local Unix socket serves only `GET /api/health` and `POST /api/evidence/check`; there the socket file's owner-only permission is the check.
 

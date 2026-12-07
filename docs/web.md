@@ -10,6 +10,19 @@ cargo run -p eva-web --example preview
 
 Then open `http://127.0.0.1:8787`.
 
+## Signing in
+
+When a sign-in token is set (`eva setup` makes one), the web interface asks for it once per browser on the page **Sign in to Eva**. The box **Access token or one-time code** takes either of two things:
+
+- the sign-in token: run `eva setup token --copy` on the computer Eva runs on and paste it;
+- a one-time code, or the whole link, from `eva connect`: the way to sign in from a browser on another computer without copying the token by hand.
+
+Opening a link from `eva connect` shows the same page with one button, **Connect this browser**, and the choice **Use an access token instead**. The page takes the code out of the address bar as soon as it loads and sends nothing until you press the button. A link that was used or has run out gets one plain sentence saying so, and the box for a token or a new code comes back.
+
+**Stay signed in on this browser** keeps the sign-in after the tab is closed. It starts switched on only when the address is this computer's own (`127.0.0.1` or `localhost`). **Sign out** removes the sign-in from the browser. See [Run Eva on a server](server.md).
+
+![Sign-in page](images/signin.png)
+
 ## Chat
 
 The Chat view has a left sidebar for picking an agent (such as **Eva**, **Scout**, or **Builder**), starting a **New chat**, switching between **Earlier chats**, and opening **Bring a chat along**. Pending run approvals appear inline at the top with a summary and **Approve** / **Decline** buttons. When a harness chat turn asks to run a command or use an unapproved plugin tool, an inline approval card appears inside the chat (see [Safety](safety.md)). When an answer comes from a read-only backup model or another lane, a plain-language note appears under the answer explaining what happened. It follows your system appearance by default and supports light and dark themes.
@@ -106,7 +119,7 @@ The Settings view lets you switch between System, Light, and Dark appearance, in
 - **Mode Switcher (`Chat` / `Work` / `Build`)**: choose how much of the interface Eva shows — **Chat** for everyday conversation and templates, **Work** to add packs, plugins, routines, factories, machines, the model order and who does the work, or **Build** to add raw paths and folder details.
 - **Models Eva uses, in order** (Work and Build): every model Eva can answer with, in the order she tries them, with the one that **Answers first** at the top and whether each is ready. When the server lists `model_order`, each model has **Use first**, **Move up**, **Move down**, **Leave out** and **Bring back**; a change applies from the next message without a restart, and a reply that is already being written keeps the models it started with. After a change the panel says it came from an app and offers **Back to the order in the file**. A model switched off in Eva's settings file cannot be used first from here; its row shows the `eva lanes on <id>` command to run at the computer, followed by a restart. Eva refuses to leave every model out. Older servers show the same list read-only, with a line saying the order is changed with `eva lanes move` at the computer and a restart.
 - **Who does the work for new runs** (Work and Build): **Eva chooses** or **Antigravity only**, then the agents installed on the server (with the Antigravity version when it is installed). When the server lists `run_route_first_pick`, you can choose **Eva's first pick** among the installed agents, and go back to the settings file's pick with **Use the settings file's first pick**. Under **Antigravity only** the first pick is kept but not used. When the server refuses a change, the panel shows the server's own sentence under **Not changed**.
-- **Phone**: right after the connection panel. **Show a code** makes a one-time code for the iPhone app and shows it with the addresses the phone will try, a countdown, notes on reaching this computer, **Cancel**, and the last phone that connected. Shown when the daemon lists `phone_pairing`. See [Connect the iPhone app](phone.md).
+- **Phone**: right after the connection panel. **Show a code** makes a one-time code for the iPhone app and shows it with the addresses the phone will try, a countdown, notes on reaching this computer, **Cancel**, and the last phone that connected (or the last browser, when a browser connected last with a code from `eva connect`). Shown when the daemon lists `phone_pairing`. See [Connect the iPhone app](phone.md).
 - **Maintenance & Updates**: surfaces local version and platform details, install mode (`bundle`, `cargo`, or `source`), data and `eva.toml` paths, and rollback/update hints (`eva update --check`, with `*.previous` binary backups kept by `install.sh` / `install.ps1`).
 
 ![Settings view](images/settings.png)
