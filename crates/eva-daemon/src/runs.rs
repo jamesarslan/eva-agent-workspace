@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use axum::extract::{Path as AxPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Router;
 use chrono::{TimeZone, Utc};
 use rusqlite::{params, Connection};
@@ -2110,6 +2110,16 @@ pub fn workspace_json(id: &str, d: &Derived) -> Value {
 }
 
 /// `result`: wb's final answer of a finished run (`plan_preview`), its receipt and the links in both.
+/// What a waiting run asks its owner: wb's latest plan or question, so it can be read where the
+/// reply is written. Null for a run that is not waiting, or has written nothing yet.
+pub fn plan_json(state: &str, plan_preview: &str) -> Value {
+    if state != "waiting" || plan_preview.trim().is_empty() {
+        return Value::Null;
+    }
+    let n = plan_preview.chars().count();
+    json!({ "text": plan_preview.chars().take(SUMMARY_MAX).collect::<String>(), "truncated": n > SUMMARY_MAX })
+}
+
 pub fn result_json(state: &str, plan_preview: &str, d: &Derived) -> Value {
     if state != "done" || plan_preview.trim().is_empty() {
         return Value::Null;
@@ -2271,6 +2281,7 @@ pub fn run_detail(cfg: &EvaConfig, db: &EvaDb, id: &str) -> Result<Value, (Statu
     };
     run["workspace"] = workspace_json(id, &d);
     run["result"] = result_json(state, st(&status["plan_preview"]), &d);
+    run["plan"] = plan_json(state, st(&status["plan_preview"]));
     run["evidence"] = json!(evidence_for_run(db, id));
     // `steps_total`: how many step events wb still holds for the run; null when this wb does not
     // record steps.
@@ -2636,6 +2647,125 @@ async fn api_file(State(s): State<RunsState>, headers: HeaderMap, AxPath(id): Ax
     }
 }
 
+// ------------------------------------------------------------------------------------------------
+// Replying to a run that waits for its owner (`POST /api/runs/{id}/reply`)
+// ------------------------------------------------------------------------------------------------
+
+/// The assistant whose capability a reply is checked against when the request names none: Eva,
+/// the assistant the web app talks to.
+pub const DEFAULT_REPLY_DOT: &str = "eva";
+/// Longest reply text, in characters.
+pub const REPLY_MAX_CHARS: usize = 8000;
+
+/// The exact command of a reply: `wb reply <id> [-x] -- <text>`, one argument each and never
+/// through a shell. Everything after `--` is text to wb, so a reply that starts with `-x` (or any
+/// other option) cannot be read as one; only `execute` adds `-x`.
+pub fn reply_argv(wb_bin: &str, id: &str, text: &str, execute: bool) -> Vec<String> {
+    let mut argv = vec![wb_bin.to_string(), "reply".to_string(), id.to_string()];
+    if execute {
+        argv.push("-x".to_string());
+    }
+    argv.push("--".to_string());
+    argv.push(text.to_string());
+    argv
+}
+
+type ReplyRefusal = (StatusCode, &'static str, String);
+
+/// Checks the run against wb (it must exist and be waiting for its owner), then hands wb the
+/// reply. Returns wb's own line. A run that is not waiting is refused: wb would treat a reply to
+/// a finished or stopped run as "do it now", even without `-x`.
+pub fn send_reply(cfg: &EvaConfig, id: &str, text: &str, execute: bool) -> Result<String, ReplyRefusal> {
+    let not_found = || (StatusCode::NOT_FOUND, "not_found", "There is no run with that id.".to_string());
+    if !valid_run_id(id) {
+        return Err(not_found());
+    }
+    // A fresh read of this one run, not the shared list: the list may be a moment old.
+    let inst = match wb_json(cfg, &["status", id, "--json", "--limit", "1"]) {
+        Ok(v) if st(&v["instance"]["instance_id"]) == id => v["instance"].clone(),
+        Ok(_) => return Err(not_found()),
+        Err(e) if snapshot(cfg).get("error").is_some() => return Err((StatusCode::SERVICE_UNAVAILABLE, "wb_unavailable", e)),
+        Err(_) => return Err(not_found()),
+    };
+    match state_of(st(&inst["status"])).0 {
+        "waiting" => {}
+        "running" => {
+            return Err((StatusCode::CONFLICT, "not_waiting", "This run is still working and is not waiting for an answer, so Eva did not send your reply.".into()))
+        }
+        _ => return Err((StatusCode::CONFLICT, "not_waiting", "This run is not waiting for an answer, so Eva did not send your reply.".into())),
+    }
+    let limit = Duration::from_secs(cfg.approvals.command_timeout_secs.max(1));
+    let (end, out, err) = crate::approvals_exec::run_bounded(&reply_argv(&cfg.workbench.wb_bin, id, text, execute), limit);
+    match end {
+        crate::approvals_exec::ProcEnd::Exited(0) => Ok(clip(out.trim(), 2000)),
+        crate::approvals_exec::ProcEnd::TimedOut => Err((
+            StatusCode::GATEWAY_TIMEOUT,
+            "wb_timeout",
+            format!("wb did not answer within {} seconds, so Eva cannot tell whether your reply arrived. Open the run again before you send it a second time.", limit.as_secs()),
+        )),
+        crate::approvals_exec::ProcEnd::NotStarted(_) => Err((StatusCode::SERVICE_UNAVAILABLE, "wb_unavailable", "wb could not be started on this server, so your reply was not sent.".into())),
+        _ => {
+            let why = clip(&plain_line(if err.trim().is_empty() { out.trim() } else { err.trim() }), 200);
+            Err((StatusCode::BAD_GATEWAY, "wb_failed", format!("wb did not take the reply: {}", if why.is_empty() { "it gave no reason.".to_string() } else { why })))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ReplyInput {
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    execute: bool,
+    /// The assistant whose capability is checked, as `dot_id` of `POST /api/wb/launch`.
+    #[serde(default)]
+    dot_id: Option<String>,
+}
+
+/// `POST /api/runs/{id}/reply` with `{text, execute}`: answers a run that waits for its owner.
+/// Same capability check (`LaunchWorkbenchRun`) and audit trail as `POST /api/wb/launch`.
+async fn api_reply(State(s): State<RunsState>, headers: HeaderMap, AxPath(id): AxPath<String>, Json(body): Json<ReplyInput>) -> Response {
+    if let Err(e) = owner(&s.cfg, &headers) {
+        return e;
+    }
+    // The audit actor, by the same rule as `check_cf_access` in main.rs.
+    let actor = headers
+        .get("cf-access-authenticated-user-email")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|e| !e.is_empty() && !s.cfg.server.cf_access_allowed_emails.is_empty())
+        .unwrap_or("local-owner")
+        .to_string();
+    let dot_id = body.dot_id.as_deref().map(str::trim).filter(|d| !d.is_empty()).unwrap_or(DEFAULT_REPLY_DOT).to_string();
+    let Some(dot) = s.db.get_dot(&dot_id).ok().flatten() else {
+        return err(StatusCode::NOT_FOUND, "assistant_not_found", "Dot not found");
+    };
+    if let Err(e) = crate::policy::CapabilityLevel::from_str_lossy(&dot.capability).allows(crate::policy::ActionKind::LaunchWorkbenchRun) {
+        s.db.append_audit(&actor, "policy_denied", &format!("dot={} err={e} (reply to run {})", dot.id, clip(&id, 80)));
+        return err(StatusCode::FORBIDDEN, "policy_denied", e);
+    }
+    let text = body.text.trim().to_string();
+    if text.is_empty() {
+        return err(StatusCode::UNPROCESSABLE_ENTITY, "empty_reply", "Write your reply first.");
+    }
+    let chars = text.chars().count();
+    if chars > REPLY_MAX_CHARS {
+        return err(StatusCode::UNPROCESSABLE_ENTITY, "reply_too_long", format!("A reply can be at most {REPLY_MAX_CHARS} characters; this one has {chars}."));
+    }
+    let (cfg, run_id, execute) = (Arc::clone(&s.cfg), id.clone(), body.execute);
+    match tokio::task::spawn_blocking(move || send_reply(&cfg, &run_id, &text, execute)).await {
+        Ok(Ok(output)) => {
+            s.db.append_audit(&actor, "run_reply", &format!("dot={} run={id} execute={execute} chars={chars}", dot.id));
+            Json(json!({ "ok": true, "run_id": id, "execute": execute, "output": output })).into_response()
+        }
+        Ok(Err((code, c, msg))) => {
+            s.db.append_audit(&actor, "run_reply_failed", &format!("dot={} run={} execute={execute} code={c}", dot.id, clip(&id, 80)));
+            err(code, c, msg)
+        }
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "internal", "Sending the reply failed."),
+    }
+}
+
 pub fn routes<S: Clone + Send + Sync + 'static>(cfg: Arc<EvaConfig>, db: EvaDb) -> Router<S> {
     routes_with_state(RunsState {
         cfg,
@@ -2650,6 +2780,7 @@ pub fn routes_with_state<S: Clone + Send + Sync + 'static>(s: RunsState) -> Rout
         .route("/api/runs", get(api_list))
         .route("/api/runs/{id}", get(api_detail))
         .route("/api/runs/{id}/files", get(api_file))
+        .route("/api/runs/{id}/reply", post(api_reply))
         .with_state(s)
 }
 
@@ -2666,7 +2797,7 @@ pub(crate) mod tests {
     const FACTORY_YAML: &str = include_str!("../tools/testdata/runs/factory.yaml");
     pub const FACTORY_ID: &str = "run-20261203-120550-6724";
     pub const RUNNING_ID: &str = "run-20261203-160000-a1b2";
-    const WAITING_ID: &str = "run-20261203-150000-c3d4";
+    pub const WAITING_ID: &str = "run-20261203-150000-c3d4";
     const FAILED_ID: &str = "run-20261203-090000-e5f6";
 
     /// A temp repo with `.workspace/` and the fixtures' placeholders filled in.
@@ -3508,6 +3639,105 @@ pub(crate) mod tests {
             ),
         );
         bin
+    }
+
+    /// The fixture `wb`, plus the commands that act: `reply`, `run` and `swarm` write their
+    /// arguments (the count, then one per line) to `<wbdata>/<command>.args`, and `run --help`
+    /// names `--safety`. Returns the binary and the `wbdata` folder.
+    #[cfg(unix)]
+    pub fn fake_wb_that_acts(f: &Fixture) -> (PathBuf, PathBuf) {
+        let inner = fake_wb(f);
+        let data = f.dir.join("wbdata");
+        let bin = f.dir.join("wb-acts");
+        let d = data.display();
+        crate::omp_subagent::write_exec_script(
+            &bin,
+            &format!(
+                "#!/bin/sh\nif [ \"$1 $2\" = \"run --help\" ]; then echo '--safety <LEVEL>  safe | balanced | turbo'; exit 0; fi\ncase \"$1\" in\n  reply|run|swarm)\n    {{ printf '%s\\n' \"$#\"; for a in \"$@\"; do printf '%s\\n' \"$a\"; done; }} > '{d}'/\"$1\".args\n    case \"$1\" in\n      reply) echo \"Iterating explain-loop on $2 in background (pid=4242).\";;\n      run) echo 'Detached background factory spawned (pid=4242, workflow=x, profile=y).';;\n      swarm) echo '{{\"ok\":true}}';;\n    esac\n    exit 0;;\nesac\nexec '{}' \"$@\"\n",
+                inner.display()
+            ),
+        );
+        (bin, data)
+    }
+
+    /// The reply box needs something to answer: a waiting run's detail carries wb's plan or question.
+    #[cfg(unix)]
+    #[test]
+    fn a_waiting_run_shows_what_it_asks() {
+        let f = Fixture::new();
+        let bin = fake_wb(&f);
+        let cfg = cfg_for(&f, &bin);
+        let db = temp_db();
+        let w = run_detail(&cfg, &db, WAITING_ID).unwrap();
+        assert_eq!(w["run"]["plan"], json!({ "text": "1) Root cause ... 2) Files ... 3) Verify ...", "truncated": false }));
+        assert!(w["run"]["result"].is_null(), "a plan is not a result");
+        for id in [RUNNING_ID, FACTORY_ID, FAILED_ID] {
+            assert!(run_detail(&cfg, &db, id).unwrap()["run"]["plan"].is_null(), "{id} is not waiting");
+        }
+        assert_eq!(plan_json("waiting", "  \n"), Value::Null);
+        assert_eq!(plan_json("done", "All done."), Value::Null);
+        let long = "é".repeat(SUMMARY_MAX + 5);
+        let cut = plan_json("waiting", &long);
+        assert_eq!((cut["text"].as_str().unwrap().chars().count(), cut["truncated"].as_bool()), (SUMMARY_MAX, Some(true)));
+    }
+
+    #[test]
+    fn reply_command_puts_the_text_after_a_double_dash() {
+        let argv = |text: &str, execute: bool| reply_argv("wb", WAITING_ID, text, execute);
+        assert_eq!(argv("Looks good, but keep the old key names.", false), ["wb", "reply", WAITING_ID, "--", "Looks good, but keep the old key names."]);
+        assert_eq!(argv("go ahead", true), ["wb", "reply", WAITING_ID, "-x", "--", "go ahead"]);
+        // A reply that looks like options stays text: only `execute` adds `-x`, and always before `--`.
+        for text in ["-x", "-x please also update the docs", "--execute", "--fg --json", "-- -x", "line one\n-x on line two"] {
+            for execute in [false, true] {
+                let a = argv(text, execute);
+                let dash = a.iter().position(|s| s == "--").expect("a double dash");
+                assert_eq!(dash, a.len() - 2, "the text is the one argument after `--`: {a:?}");
+                assert_eq!(a.last().map(String::as_str), Some(text));
+                assert_eq!(a[..dash].iter().any(|s| s == "-x"), execute, "{a:?}");
+                assert_eq!(&a[..3], ["wb", "reply", WAITING_ID]);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reply_reaches_wb_only_for_a_run_that_waits() {
+        let f = Fixture::new();
+        let (bin, data) = fake_wb_that_acts(&f);
+        let cfg = cfg_for(&f, &bin);
+        let sent = || std::fs::read_to_string(data.join("reply.args")).unwrap_or_default();
+
+        // Not waiting, unknown, or not a run id: refused before wb is asked to do anything.
+        let (code, c, msg) = send_reply(&cfg, RUNNING_ID, "hello", false).unwrap_err();
+        assert_eq!((code, c), (StatusCode::CONFLICT, "not_waiting"));
+        assert_eq!(msg, "This run is still working and is not waiting for an answer, so Eva did not send your reply.");
+        let (code, c, msg) = send_reply(&cfg, FACTORY_ID, "do more", true).unwrap_err();
+        assert_eq!((code, c), (StatusCode::CONFLICT, "not_waiting"));
+        assert_eq!(msg, "This run is not waiting for an answer, so Eva did not send your reply.");
+        for id in ["run-20261203-000000-zzzz", "3", "--json", "run-x; rm -rf /", ""] {
+            let (code, c, msg) = send_reply(&cfg, id, "hello", false).unwrap_err();
+            assert_eq!((code, c, msg.as_str()), (StatusCode::NOT_FOUND, "not_found", "There is no run with that id."), "{id}");
+        }
+        assert_eq!(sent(), "", "a refused reply must not reach wb");
+
+        // A waiting run: wb gets the id, `--`, and the whole text as one argument.
+        let out = send_reply(&cfg, WAITING_ID, "-x please also\nupdate the docs", false).unwrap();
+        assert_eq!(out, format!("Iterating explain-loop on {WAITING_ID} in background (pid=4242)."));
+        assert_eq!(sent(), format!("4\nreply\n{WAITING_ID}\n--\n-x please also\nupdate the docs\n"));
+        send_reply(&cfg, WAITING_ID, "-x", true).unwrap();
+        assert_eq!(sent(), format!("5\nreply\n{WAITING_ID}\n-x\n--\n-x\n"));
+
+        // wb fails or is missing: a plain sentence, with its own code.
+        let broken = crate::omp_subagent::write_test_script(
+            &f.dir.join("broken"),
+            "wb",
+            &format!("if [ \"$1\" = reply ]; then echo 'Run is locked by another process' >&2; exit 3; fi\nexec '{}' \"$@\"", bin.display()),
+            "",
+        );
+        let (code, c, msg) = send_reply(&cfg_for(&f, &broken), WAITING_ID, "hello", false).unwrap_err();
+        assert_eq!((code, c, msg.as_str()), (StatusCode::BAD_GATEWAY, "wb_failed", "wb did not take the reply: Run is locked by another process"));
+        let (code, c, _) = send_reply(&cfg_for(&f, &f.dir.join("no-such-wb")), WAITING_ID, "hello", false).unwrap_err();
+        assert_eq!((code, c), (StatusCode::SERVICE_UNAVAILABLE, "wb_unavailable"), "without wb the run cannot be looked up");
     }
 
     pub fn cfg_for(f: &Fixture, bin: &Path) -> EvaConfig {

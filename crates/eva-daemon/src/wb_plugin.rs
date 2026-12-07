@@ -526,6 +526,9 @@ fn poll_workbench_with(cfg: &WorkbenchPluginConfig, db: &EvaDb, pictures: Option
 /// is passed only when the installed wb advertises it, and nothing is launched when `agy` is missing.
 ///
 /// The run gets `--safety <safety level>` (the computer's safety level, see `eva-worklevel`).
+///
+/// `repo` must be a folder a run may start in (`crate::run_folders::check`); the real path of
+/// that folder is what `wb` gets as `--repo`. `scratch` means the scratch folder.
 pub fn launch_wb_task(
     cfg: &WorkbenchPluginConfig,
     repo: &str,
@@ -592,8 +595,11 @@ pub fn launch_wb_task_with(
     env: &crate::route::BinEnv,
     work: WorkLevel,
 ) -> Result<String, String> {
+    // The folder limit (`crate::run_folders`): checked here, for every caller, before anything runs.
+    let folder = crate::run_folders::check(cfg, repo).map_err(|r| r.sentence())?;
+    let repo = folder.to_string_lossy();
     let (profile, extra) = policy_launch_args(cfg, profile, policy, env, work)?;
-    let mut args: Vec<String> = ["run", "--repo", repo, "--profile", &profile, "--workflow", workflow].iter().map(|s| s.to_string()).collect();
+    let mut args: Vec<String> = ["run", "--repo", &repo, "--profile", &profile, "--workflow", workflow].iter().map(|s| s.to_string()).collect();
     args.extend(extra);
     args.push("--bg".into());
     args.push(task.to_string());
@@ -613,7 +619,8 @@ pub fn launch_wb_task_with(
 
 /// Launch a bounded 2-builder + verifier swarm via `wb swarm run <manifest> --repo <repo> --json`.
 ///
-/// `wb swarm` has no `--safety`, so a swarm is not started at the Safe level.
+/// `wb swarm` has no `--safety`, so a swarm is not started at the Safe level. `repo` is held to
+/// the same folder limit as a single run.
 pub fn launch_wb_swarm(
     cfg: &WorkbenchPluginConfig,
     repo: &str,
@@ -623,10 +630,13 @@ pub fn launch_wb_swarm(
     if work == WorkLevel::Safe {
         return Err(SAFE_REFUSES_SWARM.to_string());
     }
+    // The same folder limit as a single run (`crate::run_folders`).
+    let folder = crate::run_folders::check(cfg, repo).map_err(|r| r.sentence())?;
+    let repo = folder.to_string_lossy();
     let tmp = std::env::temp_dir().join(format!("eva-swarm-{}.json", uuid::Uuid::new_v4().simple()));
     std::fs::write(&tmp, manifest_json).map_err(|e| format!("Failed writing swarm manifest: {e}"))?;
     let out = Command::new(&cfg.wb_bin)
-        .args(["swarm", "run", &tmp.to_string_lossy(), "--repo", repo, "--json"])
+        .args(["swarm", "run", &tmp.to_string_lossy(), "--repo", &repo, "--json"])
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("Failed launching `wb swarm`: {e}"))?;
@@ -1340,6 +1350,76 @@ mod tests {
         let p = poll_workbench_into_inbox(&f.cfg, &f.db).unwrap();
         assert_eq!(p.finished, vec![CHECKED_TEXT.to_string()]);
         assert!(f.db.list_messages_for_thread("eva", "", 20).unwrap().is_empty(), "a launch without a chat posted a chat message");
+    }
+
+    /// A `wb` that writes the arguments of `run` and `swarm`, one per line after their count, to
+    /// `<dir>/<command>.args`, and knows `--safety`.
+    #[cfg(unix)]
+    fn recording_wb(dir: &std::path::Path) -> std::path::PathBuf {
+        let d = dir.display();
+        crate::omp_subagent::write_test_script(
+            dir,
+            "wb",
+            &format!(
+                "if [ \"$1 $2\" = \"run --help\" ]; then echo '--safety <LEVEL>  safe | balanced | turbo'; exit 0; fi\ncase \"$1\" in\n  run|swarm) {{ printf '%s\\n' \"$#\"; for a in \"$@\"; do printf '%s\\n' \"$a\"; done; }} > '{d}'/\"$1\".args;;\n  *) echo \"refused $*\" >&2; exit 9;;\nesac\nif [ \"$1\" = swarm ]; then echo '{{\"ok\":true}}'; else echo 'Detached background factory spawned (pid=4242, workflow=x, profile=y).'; fi"
+            ),
+            "",
+        )
+    }
+
+    /// The folder limit is enforced inside the launch itself, for a single run and for a swarm:
+    /// a folder outside the allowed ones starts nothing, and wb gets the real path that was checked.
+    #[cfg(unix)]
+    #[test]
+    fn launch_starts_only_in_allowed_folders_and_hands_wb_the_real_path() {
+        let dir = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("eva-wb-folders-{}", uuid::Uuid::new_v4().simple()));
+        let (repo, work, other, scratch) = (dir.join("demo-repo"), dir.join("work"), dir.join("other"), dir.join("one-off"));
+        for d in [&repo, &work.join("api"), &other] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::os::unix::fs::symlink(&other, work.join("shortcut")).unwrap();
+        let wb = recording_wb(&dir);
+        let cfg = WorkbenchPluginConfig {
+            wb_bin: wb.display().to_string(),
+            default_repo: repo.display().to_string(),
+            scratch_repo: scratch.display().to_string(),
+            run_folders: vec![work.display().to_string()],
+            ..Default::default()
+        };
+        let env = crate::route::BinEnv::from_process();
+        let launch = |folder: &str| launch_wb_task_with(&cfg, folder, "omp-gemini", "explain-loop", "Fix the login test", crate::route::POLICY_DEFAULT, &env, WorkLevel::Balanced);
+        let run_args = || std::fs::read_to_string(dir.join("run.args")).unwrap_or_default();
+        const LIMIT: &str = "Eva starts runs only in her default folder, the scratch folder and the folders listed under `[workbench] run_folders` in eva.toml.";
+
+        // Outside, through `..`, and through a link that leaves a listed folder: nothing starts.
+        for outside in [other.display().to_string(), format!("{}/../other", work.display()), work.join("shortcut").display().to_string()] {
+            let refused = launch(&outside).unwrap_err();
+            assert_eq!(refused, format!("{LIMIT} Add {} to that list and restart Eva.", other.display()), "{outside}");
+        }
+        assert!(launch(&dir.join("nowhere").display().to_string()).unwrap_err().contains("does not exist on the server"));
+        assert_eq!(launch(" ").unwrap_err(), "Name the folder the run should start in.");
+        assert_eq!(run_args(), "", "a refused launch must not call wb");
+
+        // The default folder, and a folder inside a listed one written with `..`.
+        launch(&repo.display().to_string()).unwrap();
+        assert_eq!(run_args(), format!("11\nrun\n--repo\n{}\n--profile\nomp-gemini\n--workflow\nexplain-loop\n--safety\nbalanced\n--bg\nFix the login test\n", repo.display()));
+        launch(&format!("{}/api/../api/", work.display())).unwrap();
+        assert!(run_args().contains(&format!("--repo\n{}\n--profile", work.join("api").display())), "{}", run_args());
+
+        // `scratch` is the scratch folder, made on first use.
+        assert!(!scratch.exists());
+        launch("scratch").unwrap();
+        assert!(scratch.is_dir());
+        assert!(run_args().contains(&format!("--repo\n{}\n", scratch.display())), "{}", run_args());
+
+        // A swarm obeys the same limit.
+        let refused = launch_wb_swarm(&cfg, &other.display().to_string(), "{}", WorkLevel::Balanced).unwrap_err();
+        assert!(refused.starts_with(LIMIT), "{refused}");
+        assert!(!dir.join("swarm.args").exists(), "a refused swarm must not call wb");
+        assert_eq!(launch_wb_swarm(&cfg, &work.display().to_string(), "{}", WorkLevel::Balanced).unwrap(), json!({ "ok": true }));
+        let swarm = std::fs::read_to_string(dir.join("swarm.args")).unwrap();
+        assert!(swarm.ends_with(&format!("--repo\n{}\n--json\n", work.display())), "{swarm}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

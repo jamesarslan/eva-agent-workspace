@@ -15,7 +15,25 @@ Some jobs belong to no project: a picture, a 3D scene, a quick experiment. Eva s
 scratch_repo = "~/eva-scratch"
 ```
 
-Work on existing code never goes there by mistake: when a message reads like project work (it talks about a fix, a bug, tests, a branch, a source file and the like), Eva uses your main project. You can always ask for the scratch folder yourself ("do this in the scratch folder"), and a folder you name always wins. The files a job made there can be listed and sent to you the same way as files from any other job.
+Work on existing code never goes there by mistake: when a message reads like project work (it talks about a fix, a bug, tests, a branch, a source file and the like), Eva uses your main project. You can always ask for the scratch folder yourself ("do this in the scratch folder"), and a folder you name wins when it is one Eva may start runs in (see below). The files a job made there can be listed and sent to you the same way as files from any other job.
+
+### The folders a run may start in
+
+Eva starts a run only in your main project (`default_repo`), in the scratch folder, in a folder you list under `run_folders`, or in a folder inside one of those:
+
+```toml
+[workbench]
+default_repo = "/home/user/demo-repo"
+run_folders = ["/home/user/work", "~/experiments"]
+```
+
+- Each entry is a full path, or one that starts with `~/`. Any other entry is not used, and Eva says so in her log when she starts.
+- Both sides are compared as real paths: links and `..` are followed first. A link inside an allowed folder that points somewhere else does not count as inside it.
+- `default_repo = "."` means the folder Eva was started in.
+- A service often starts in the home folder or at the root of the disk. When the default folder or the scratch folder is one of those, a run may start in that folder itself but not in a folder inside it: list that folder under `run_folders`. A listed folder always covers what is inside it, even the home folder, because listing it is your choice.
+- The list is empty unless you fill it. Eva reads it when she starts, so restart her after a change.
+
+The rule is the same wherever a run is started: from chat, the message bot, a recording, the "New run" form in the web interface, the older dashboard, the API, and a swarm. For any other folder nothing is started, and Eva answers: "Eva starts runs only in her default folder, the scratch folder and the folders listed under `[workbench] run_folders` in eva.toml. Add /home/user/other to that list and restart Eva." Factories are not part of this rule: a factory keeps the folder you gave it when you made it.
 
 ## The two routes
 

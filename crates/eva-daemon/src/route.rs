@@ -652,6 +652,13 @@ pub fn resolve_delegation(wb: &WorkbenchPluginConfig, stored: Option<&str>, acti
     if refused.is_none() && !Path::new(&repo).is_dir() {
         refused = Some(format!("The repository folder {} does not exist on the server, so Eva did not start the run.", clip(&repo, 80)));
     }
+    // The folder limit. The launch enforces it too; saying so here lets the refusal be audited
+    // with the rest of the decision.
+    if refused.is_none() {
+        if let Err(r) = crate::run_folders::check(wb, &repo) {
+            refused = Some(r.sentence());
+        }
+    }
     Delegation { repo, profile, workflow, policy, policy_from, notes, refused }
 }
 
@@ -926,8 +933,12 @@ pub fn route_json(cfg: &EvaConfig, db: &EvaDb, env: &BinEnv) -> Value {
         "default_profile": default_profile,
         "default_profile_source": default_profile_source,
         "can_set_default_profile": true,
+        // The agent a run started now uses when it names none.
+        "run_profile": if pol.policy == POLICY_AGY_ONLY { AGY_PROFILE.to_string() } else { default_profile.clone() },
         "profiles": profiles,
         "workflows": workflows,
+        // The folders a run may start in (`crate::run_folders`).
+        "run_folders": crate::run_folders::folders_json(&cfg.workbench),
     })
 }
 

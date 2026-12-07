@@ -310,6 +310,23 @@ export function fetchRunDetail(id) {
   return request("/api/runs/" + encodeURIComponent(id));
 }
 
+// Starts a run in a folder on the server. `dotId` names the assistant whose permission to start
+// runs the daemon checks; the folder must be one the run route lists, or inside one.
+export function startRun({ dotId = "eva", repo, profile, workflow, task }) {
+  return request("/api/wb/launch", {
+    method: "POST",
+    body: { dot_id: dotId, repo, profile, workflow, task },
+  });
+}
+
+// Answers a run that waits for its owner. With `execute` the agent goes ahead and makes the changes.
+export function replyToRun(id, text, { execute = false, dotId = "eva" } = {}) {
+  return request("/api/runs/" + encodeURIComponent(id) + "/reply", {
+    method: "POST",
+    body: { text, execute: Boolean(execute), dot_id: dotId },
+  });
+}
+
 // --- Dots / Chat ---
 
 export function fetchThreads(dotId = "eva", { limit = 0 } = {}) {
