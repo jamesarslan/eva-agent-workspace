@@ -382,6 +382,12 @@ impl ApprovalContext {
             }
         }
 
+        // When the wait below ends and no answer counts as no. Taken before the wait starts and
+        // cut to whole seconds, so it is never later than the real end.
+        let expires_at = chrono::Duration::from_std(self.wait_timeout)
+            .ok()
+            .and_then(|wait| chrono::Utc::now().checked_add_signed(wait))
+            .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
         let payload = json!({
             "tool": prompt.tool,
             "summary": prompt.summary,
@@ -390,6 +396,7 @@ impl ApprovalContext {
             "dot_id": self.dot_id,
             "thread_id": self.thread_id,
             "turn_id": self.turn_id,
+            "expires_at": expires_at,
         });
         let payload_str = payload.to_string();
 

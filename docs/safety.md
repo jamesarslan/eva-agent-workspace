@@ -195,6 +195,12 @@ When a harness chat turn in `eva-d` wants to run a command or call a plugin tool
   - For a plugin tool: the plugin name, the tool name, and its arguments (long values are shortened, and any key whose name contains `secret`, `token`, `password`, `api_key`, `authorization`, or `credential` is shown as `[redacted]`).
 - **Approve** and **No** choices.
 
+### Where the card shows
+
+The card shows in the chat that asked, in both web pages: the web interface (`/app/`) and the older dashboard (`/`). It also waits in **Inbox**, and goes to the message bot when one is set up (not in its quiet hours). An answer in any of these places counts.
+
+In the older dashboard the card scrolls into view and says how long is left before no answer counts as no, and the tab title shows `Waiting for your approval` until it is decided. When notifications are allowed in that browser (and **New approvals** is on in the Notifications settings under Ops, as it is by default) and the tab is not the one in front, a notification says that the assistant needs your approval. Once the card is decided, there or anywhere else, or the time runs out, it shows the outcome instead of its buttons. A card asked for by another chat does not show in this one.
+
 ### What each answer does
 
 - **Approve**: runs that one step and continues the turn.
@@ -217,6 +223,8 @@ By default, a chat turn waits `180` seconds (3 minutes) for your answer. To chan
 [chat]
 approval_wait_secs = 180
 ```
+
+Each card records when its wait ends (`expires_at` in its details); Inbox in the older dashboard shows it as **Counts as no after**.
 
 ## Unattended runs (routines)
 
