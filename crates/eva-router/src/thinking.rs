@@ -20,6 +20,19 @@ fn match_open_tag(s: &str) -> Option<(usize, usize)> {
     None
 }
 
+/// Byte offset of the first `<` after the first byte of `s`, or `s.len()` when there is none.
+/// It searches bytes, never `s[1..]`: the first character can be several bytes long (an emoji,
+/// an accented letter) and slicing inside it panics, while `<` is one byte wherever it stands,
+/// so the offset returned is always a character boundary.
+fn next_angle_after_first(s: &str) -> usize {
+    s.as_bytes()
+        .iter()
+        .skip(1)
+        .position(|b| *b == b'<')
+        .map(|i| i + 1)
+        .unwrap_or(s.len())
+}
+
 /// Returns the index in `TAG_PAIRS` if `s` starts with a closing tag (ASCII case-insensitive),
 /// along with the byte length of the matched tag.
 fn match_close_tag(s: &str) -> Option<(usize, usize)> {
@@ -196,7 +209,7 @@ pub fn strip_thinking(text: &str) -> String {
                     cursor += len;
                 } else {
                     // Advance to next '<' or end of line.
-                    let step = rest[1..].find('<').map(|i| i + 1).unwrap_or(rest.len());
+                    let step = next_angle_after_first(rest);
                     cursor += step;
                 }
             } else if let Some((tag_idx, len)) = match_open_tag(rest) {
@@ -209,7 +222,7 @@ pub fn strip_thinking(text: &str) -> String {
                 stripped = true;
                 cursor += len;
             } else {
-                let next = rest[1..].find('<').map(|i| i + 1).unwrap_or(rest.len());
+                let next = next_angle_after_first(rest);
                 out.push_str(&rest[..next]);
                 cursor += next;
             }
@@ -308,7 +321,7 @@ fn find_completed_thinking_end(s: &str) -> Option<usize> {
                     cursor += len;
                     last_close_end = Some(cursor);
                 } else {
-                    let step = rest[1..].find('<').map(|i| i + 1).unwrap_or(rest.len());
+                    let step = next_angle_after_first(rest);
                     cursor += step;
                 }
             } else if let Some((tag_idx, len)) = match_open_tag(rest) {
@@ -319,7 +332,7 @@ fn find_completed_thinking_end(s: &str) -> Option<usize> {
                 last_close_end = Some(cursor);
                 saw_non_ws = false;
             } else {
-                let next = rest[1..].find('<').map(|i| i + 1).unwrap_or(rest.len());
+                let next = next_angle_after_first(rest);
                 if !rest[..next].trim().is_empty() {
                     saw_non_ws = true;
                 }
@@ -541,7 +554,7 @@ impl ThinkingStreamFilter {
                     found_open = Some((scan, idx, len));
                     break;
                 }
-                let step = slice[scan + 1..].find('<').map(|i| i + 1).unwrap_or(slice.len() - scan);
+                let step = next_angle_after_first(&slice[scan..]);
                 scan += step;
             }
 
@@ -637,6 +650,41 @@ mod tests {
         assert!(shown.starts_with("Paris is the capital of France.\n"), "{shown:?}");
         assert!(shown.ends_with("Done."), "{shown:?}");
         assert!(!shown.contains("hidden") && !shown.contains("think>"), "{shown:?}");
+    }
+
+    #[test]
+    fn stripping_handles_lines_that_start_with_multi_byte_characters() {
+        let input = "<think>\u{1F914} hmm\n\u{e9}t\u{e9}</think>\n\u{2705}\u{fe0f} Fait <b>ici</b>.";
+        assert_eq!(super::strip_thinking(input), "\u{2705}\u{fe0f} Fait <b>ici</b>.");
+        assert!(!super::has_lone_closing_tag("\u{fe0f}\u{2705} rien <i>x</i>"));
+        assert!(super::has_lone_closing_tag("\u{1F914} je pense\n</think>\n\u{2705} oui"));
+    }
+
+    #[test]
+    fn text_starting_with_an_emoji_or_accent_streams_without_a_crash() {
+        // Each piece starts with a character that is several bytes long; one starts with the
+        // variation selector an emoji leaves behind when a chunk ends in the middle of it.
+        let pieces = ["\u{2705} Started the job.\n", "\u{fe0f} still fine ", "\u{e9}t\u{e9} <b>bold</b> ", "\u{1F3A8}<think>hidden</think>done"];
+        let run = |mut f: super::ThinkingStreamFilter, pieces: &[&str]| {
+            let mut shown = String::new();
+            for piece in pieces {
+                shown.push_str(&f.push(piece));
+            }
+            shown.push_str(&f.finish());
+            shown
+        };
+        let shown = run(super::ThinkingStreamFilter::showing_at_once(), &pieces);
+        assert_eq!(
+            shown,
+            "\u{2705} Started the job.\n\u{fe0f} still fine \u{e9}t\u{e9} <b>bold</b> \u{1F3A8}done"
+        );
+        // The holding filter treats what comes before a closing tag as thinking; it must get
+        // through the same pieces without a crash, with and without a tag.
+        assert_eq!(run(super::ThinkingStreamFilter::new(), &pieces), "done");
+        assert_eq!(
+            run(super::ThinkingStreamFilter::new(), &pieces[..3]),
+            "\u{2705} Started the job.\n\u{fe0f} still fine \u{e9}t\u{e9} <b>bold</b> "
+        );
     }
 
     #[test]
