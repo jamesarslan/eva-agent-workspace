@@ -1045,3 +1045,180 @@ fn shortcut_dry_run_create_and_remove_in_scratch_home() {
         assert!(!shortcut_path.exists(), "shortcut file must be removed");
     }
 }
+
+/// A port nothing listens on right now.
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .expect("bind a free port")
+        .local_addr()
+        .expect("local address")
+        .port()
+}
+
+#[test]
+fn setup_server_plans_binds_and_names_the_next_step_without_a_start_up_unit() {
+    let scratch = ScratchDir::new("setup-server");
+    let cfg_path = scratch.eva_home().join("eva.toml");
+    let port = free_port();
+    let port_arg = port.to_string();
+    let bind = format!("0.0.0.0:{port}");
+
+    // 1. Without --server nothing about a server is said, in words or in JSON; --port needs it.
+    let plain = run_eva(&["setup", "--dry-run", "--no-autostart"], &scratch);
+    assert!(plain.status.success());
+    assert!(!String::from_utf8_lossy(&plain.stdout).contains("Server:"));
+    let plain_json = run_eva(
+        &["setup", "--dry-run", "--no-autostart", "--json"],
+        &scratch,
+    );
+    let plain_doc: Value = serde_json::from_slice(&plain_json.stdout).expect("valid JSON");
+    assert!(plain_doc.get("server").is_none(), "{plain_doc}");
+    let lone_port = run_eva(&["setup", "--dry-run", "--port", &port_arg], &scratch);
+    assert_eq!(
+        lone_port.status.code(),
+        Some(2),
+        "--port without --server is a usage error"
+    );
+    let on_remove = run_eva(&["setup", "--server", "remove", "--dry-run"], &scratch);
+    assert_eq!(on_remove.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&on_remove.stderr)
+        .contains("--server belongs to `eva setup` itself"));
+
+    // 2. The dry run says what --server adds, and changes nothing.
+    let server_args = ["setup", "--server", "--port", &port_arg, "--no-autostart"];
+    let dry = run_eva(&[&server_args[..], &["--dry-run"]].concat(), &scratch);
+    assert!(
+        dry.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let dry_stdout = String::from_utf8_lossy(&dry.stdout);
+    let level_pos = dry_stdout.find("Safety level:").expect("safety level line");
+    let server_pos = dry_stdout
+        .find(&format!(
+            "Server: Eva will listen on every network address of this computer ({bind})"
+        ))
+        .unwrap_or_else(|| panic!("expected the Server line:\n{dry_stdout}"));
+    assert!(
+        level_pos < server_pos,
+        "Server line follows the safety level:\n{dry_stdout}"
+    );
+    assert!(
+        dry_stdout.contains("still needs the sign-in token or a one-time link")
+            && dry_stdout.contains("Plain http:// on a home network is not encrypted.")
+            && dry_stdout.contains("`eva connect` then prints a one-time link"),
+        "expected who can get in and what comes next:\n{dry_stdout}"
+    );
+    assert!(!scratch.eva_home().join("eva.toml").exists());
+    assert!(!scratch.eva_home().join("secrets.env").exists());
+
+    let dry_json = run_eva(
+        &[&server_args[..], &["--dry-run", "--json"]].concat(),
+        &scratch,
+    );
+    assert!(dry_json.status.success());
+    let dry_doc: Value = serde_json::from_slice(&dry_json.stdout).expect("valid dry-run JSON");
+    assert_eq!(dry_doc["server"]["bind"], bind.as_str());
+    assert_eq!(dry_doc["server"]["port"], port);
+    assert_eq!(dry_doc["server"]["applied"], false);
+    assert_eq!(dry_doc["server"]["restarted"], false);
+    let next = dry_doc["server"]["next_commands"]
+        .as_array()
+        .expect("next_commands");
+    assert_eq!(next.len(), 2, "{next:?}");
+    assert!(next[0].as_str().unwrap().contains("eva-d"), "{next:?}");
+    assert_eq!(next[1], "eva connect");
+    assert!(
+        !cfg_path.exists(),
+        "a dry run with --json writes nothing either"
+    );
+
+    // 3. A port another program listens on is refused before anything is written.
+    let taken = TcpListener::bind("127.0.0.1:0").expect("hold a port");
+    let taken_port = taken.local_addr().unwrap().port().to_string();
+    let refused = run_eva(
+        &[
+            "setup",
+            "--server",
+            "--port",
+            &taken_port,
+            "--yes",
+            "--no-autostart",
+        ],
+        &scratch,
+    );
+    assert_eq!(refused.status.code(), Some(1));
+    let refused_err = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        refused_err.contains(&format!(
+            "Port {taken_port} is used by another program on this computer"
+        )) && refused_err.contains("Nothing was changed."),
+        "stderr: {refused_err}"
+    );
+    assert!(!cfg_path.exists(), "a refused port must not start setup");
+    drop(taken);
+
+    // 4. Applied without a start-up unit: the address is written, nothing is restarted, and
+    //    the run ends with the command that starts Eva and `eva connect`. No token is printed.
+    let applied = run_eva(&[&server_args[..], &["--yes"]].concat(), &scratch);
+    assert!(
+        applied.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    let applied_stdout = String::from_utf8_lossy(&applied.stdout);
+    let cfg_text = fs::read_to_string(&cfg_path).unwrap();
+    assert!(
+        cfg_text.contains(&format!("bind = \"{bind}\"")),
+        "cfg:\n{cfg_text}"
+    );
+    assert!(
+        cfg_text.contains("[[lanes]]"),
+        "the rest of eva.toml is kept:\n{cfg_text}"
+    );
+    let tail = applied_stdout
+        .rsplit_once("Server: Eva's listening address in ")
+        .unwrap_or_else(|| panic!("expected the closing Server block:\n{applied_stdout}"))
+        .1;
+    assert!(
+        tail.contains(&format!("is now {bind} (it was 127.0.0.1:")),
+        "{tail}"
+    );
+    assert!(
+        tail.contains("so Eva was not restarted. Start it by hand"),
+        "{tail}"
+    );
+    assert!(tail.trim_end().ends_with("eva connect"), "{tail}");
+    assert!(
+        !tail.contains("#pair="),
+        "no link without a running Eva:\n{tail}"
+    );
+    let token = fs::read_to_string(scratch.eva_home().join("secrets.env")).unwrap();
+    let token = token
+        .trim()
+        .strip_prefix("EVA_API_BEARER_TOKEN=")
+        .expect("token line");
+    assert!(
+        !applied_stdout.contains(token),
+        "the sign-in token is never printed"
+    );
+
+    // 5. Again on the install that now exists, with --json: one document, no token, and the
+    //    address already there.
+    let again = run_eva(&[&server_args[..], &["--yes", "--json"]].concat(), &scratch);
+    assert!(again.status.success());
+    let again_text = String::from_utf8_lossy(&again.stdout);
+    let again_doc: Value = serde_json::from_str(&again_text).expect("one JSON document");
+    assert_eq!(again_doc["ok"], true);
+    assert_eq!(again_doc["server"]["bind"], bind.as_str());
+    assert_eq!(again_doc["server"]["applied"], true);
+    assert_eq!(again_doc["server"]["restarted"], false);
+    assert_eq!(again_doc["server"]["next_commands"][1], "eva connect");
+    assert!(again_doc["server"].get("problem").is_none());
+    assert!(!again_text.contains(token), "never the token");
+    assert_eq!(
+        fs::read_to_string(&cfg_path).unwrap(),
+        cfg_text,
+        "nothing more changes"
+    );
+}

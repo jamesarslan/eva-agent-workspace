@@ -1,6 +1,6 @@
 # Run Eva on a server, control it from your laptop
 
-Eva runs fine on a computer with no screen: a home server, a GPU box under the desk, a rented VPS. You use it from the browser on your laptop. This page shows how to connect that browser in one step: run `eva connect` on the server and open the link it prints. Nobody has to copy the sign-in token by hand.
+Eva runs fine on a computer with no screen: a home server, a GPU box under the desk, a rented VPS. You use it from the browser on your laptop. This page shows how to get there with one command: run `eva setup --server` on the server and open the link it prints. Nobody has to copy the sign-in token by hand.
 
 ## What you need
 
@@ -8,9 +8,63 @@ Eva runs fine on a computer with no screen: a home server, a GPU box under the d
 - Eva installed there from a release bundle or from source; see [Getting started](getting-started.md).
 - A way for the laptop to reach the server: the same home or office network, a VPN such as Tailscale on both, or an `https://` address from a tunnel or reverse proxy.
 
-## Connect in four steps
+## One command
 
-Everything below is typed on the server.
+Typed on the server:
+
+```sh
+eva setup --server
+```
+
+It does everything `eva setup` does (the data folder, the sign-in token, the start-up unit, the safety level; see [Setup and service](setup-and-service.md)) and then three things more:
+
+1. It writes `[server].bind = "0.0.0.0:<port>"` to `eva.toml`, so that Eva listens on every network address of the server and not only on the server itself. The port is the one already in `eva.toml` (`4310`, unless that was taken when the file was made); `--port <PORT>` picks another one.
+2. It restarts Eva and waits until Eva answers again, for about 30 seconds at most.
+3. It asks Eva for a one-time link, prints it and waits for the browser, exactly as `eva connect` does:
+
+   ```text
+   Server: Eva's listening address in /home/user/.eva-runtime/eva.toml is now 0.0.0.0:4310 (it was 127.0.0.1:4310).
+   Restarted eva-d.service via systemd.
+
+   Open one of these links in the browser on your other computer:
+
+     Same network  http://192.168.1.20:4310/app/#pair=<code>
+     VPN           http://100.64.0.10:4310/app/#pair=<code>
+
+   Or open Eva in that browser and paste this code into the sign-in box:
+     <code>
+
+   The link and the code work once and for 10 minutes. Anyone who has them in that time can sign in.
+   Plain http:// on the home network is not encrypted. Use it only on a network you trust.
+   Waiting for the browser to connect (press Ctrl-C to stop)...
+   ```
+
+Open one of the links in the browser on your laptop. The page says **Sign in to Eva** and shows one button, **Connect this browser**. Press it. The browser is signed in, and the terminal on the server says so (`✓ Firefox on Linux is connected.`). Step 4 of [Step by step](#step-by-step) says more about that page.
+
+Before anything changes, the plan shows what `--server` adds, under the safety level, and setup asks whether to apply it (`--yes` skips the question):
+
+```text
+Server: Eva will listen on every network address of this computer (0.0.0.0:4310), not only on the computer itself.
+        Eva is restarted for that. Setup then prints a one-time link to open in the browser on your other computer.
+        Anyone who can reach that port still needs the sign-in token or a one-time link. Plain http:// on a home network is not encrypted.
+```
+
+`eva setup --server --dry-run` shows the plan with these lines and changes nothing.
+
+What to know before you run it:
+
+- **Who can reach Eva afterwards.** Every computer that can reach that port of the server. Each of them still needs the sign-in token or a one-time link to get in. On a home network the address is plain `http://`, which is not encrypted; see [What the link is, and what it is not](#what-the-link-is-and-what-it-is-not).
+- **On a server where Eva is already set up** the command is safe to run again. Setup keeps the `eva.toml`, the sign-in token and the start-up unit that are there, asks about the safety level again (Enter keeps the level chosen before), and then only changes the listening address, restarts Eva and prints a new link. The other lines of `eva.toml` stay as they are.
+- **A port that is taken.** When another program, or another copy of Eva, already listens on the port, setup says so and changes nothing. Choose a free one: `eva setup --server --port 4555`.
+- **No start-up unit.** When this install has no start-up unit, for example a new install set up with `--no-autostart`, there is nothing setup can restart. It writes the listening address, prints the command that starts Eva by hand, and names `eva connect` as the command to run after that.
+- **`--json`** makes no link and does not wait for a browser. Setup writes the listening address, restarts Eva and waits until it answers; the JSON document then has a `server` part (`bind`, `port`, `applied`, `restarted`, `next_commands`, and `problem` when something stopped it) and never the sign-in token. Run `eva connect` for the link.
+- **When Eva does not answer** within about 30 seconds after the restart, setup says so, names `eva service logs`, and exits with code `1`; the listening address stays written. When the link runs out before a browser connects, the exit code is `1` too, as for `eva connect`; setup itself is done then, and `eva connect` makes a new link.
+- **Only a person can do this.** When Eva itself started `eva setup --server` (a worker, a chat command or a check), it refuses and changes nothing.
+- **With a public `https://` address** through a tunnel or reverse proxy ([Hosting](hosting.md)), do not use `--server`: Eva can stay on `127.0.0.1`. Follow the steps below, leave out step 2, and give the address in step 3 with `--url`.
+
+## Step by step
+
+The same by hand: for a server where you want to do one step at a time, or where only some of the steps are still to do. Everything below is typed on the server.
 
 1. Set Eva up. This makes the data folder, the sign-in token and the start-up unit:
 
@@ -68,7 +122,7 @@ The link is only an address of Eva's web interface with the code at the end. If 
 
 Other things to check:
 
-- **"Eva only listens on this computer".** Do step 2 above, then run `eva connect` again.
+- **"Eva only listens on this computer".** Do step 2 of [Step by step](#step-by-step), then run `eva connect` again; or run `eva setup --server`, which does both.
 - **"This link was used or has run out."** Each link works once and for 10 minutes. Run `eva connect` again for a new one.
 - **A firewall blocks the port.** See the firewall notes in [Connect the iPhone app](phone.md#troubleshooting); they apply to a browser the same way.
 - **Through an SSH tunnel instead of the network.** Keep Eva on `127.0.0.1`, open the tunnel on the laptop (`ssh -N -L 4310:127.0.0.1:4310 user@server`), and on the server run `eva connect --url http://127.0.0.1:4310`. The link then leads through the tunnel. Remove the address afterwards with `eva phone forget http://127.0.0.1:4310`.
@@ -94,8 +148,8 @@ If Eva has a public `https://` address, `docker exec -it eva eva connect --url h
 - When the browser hands over the right code, Eva gives it the **same sign-in token** every browser and phone uses. Anyone who opens the link, or pastes the code, first and within those 10 minutes is signed in. Treat both like a password while they are on screen, and send them to nobody.
 - On a home network the address is plain `http://`: what the browser and Eva send, the sign-in token included, is not encrypted on that network. Use it only on a network you trust. A VPN or an `https://` address encrypts it.
 - There is one sign-in token for the whole install. **Sign out** in a browser removes the token from that browser. To take access away from a browser you can no longer reach, change the token ([Maintenance](maintenance.md#rotating-eva_api_bearer_token)); every browser and phone then signs in again. There is no way to sign out one device from the server.
-- Only a person can hand out a link: when Eva itself started `eva connect` (a worker, a chat command or a check), it refuses.
+- Only a person can hand out a link: when Eva itself started `eva connect` or `eva setup --server` (a worker, a chat command or a check), it refuses.
 - Eva writes `browser_paired` and the browser's name (such as "Firefox on Linux") to its audit trail. The token and the code are never written to a log.
 - The browser gets the same access as the web interface on the server itself, no more. Raising the safety level stays at the computer Eva runs on; a browser can only lower it. See [Safety](safety.md#who-may-change-it).
 
-For the command's options see [Commands](commands.md#eva-connect); for the routes behind it see [Newer API](api-newer.md#phone-pairing).
+For the commands' options see [Commands](commands.md#eva-setup) (`eva setup --server`) and [Commands](commands.md#eva-connect) (`eva connect`); for the routes behind them see [Newer API](api-newer.md#phone-pairing).

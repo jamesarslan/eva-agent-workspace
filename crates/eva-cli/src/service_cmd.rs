@@ -557,7 +557,7 @@ pub(crate) enum DaemonIdentity {
     NotRunning(String),
 }
 
-fn check_daemon_identity(
+pub(crate) fn check_daemon_identity(
     health: HealthStatus,
     data_dir: &Path,
     config_present: bool,
