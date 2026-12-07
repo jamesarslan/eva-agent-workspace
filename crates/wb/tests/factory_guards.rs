@@ -879,7 +879,13 @@ fn a_run_held_back_by_the_last_check_is_delivered_on_resume_without_building_aga
     let inst = &lv["instances"].as_array().expect("instances")[0];
     assert_eq!(inst["status"], "blocked");
     assert_eq!(inst["stage_id"], "guardrails");
+    assert_eq!(inst["can_recheck"], true, "the list says the held-back run can be checked again");
     let run_id = inst["instance_id"].as_str().unwrap().to_string();
+    let one = |home: &std::path::Path| -> Value {
+        let out = run_wb(home, &["status", &run_id, "--json"], &[]);
+        serde_json::from_slice(&out.stdout).expect("status json")
+    };
+    assert_eq!(one(&home)["instance"]["can_recheck"], true);
 
     let events = event_messages(&home, &run_id);
     let found: Vec<&String> = events.iter().filter(|m| m.starts_with("[FOUND]")).collect();
@@ -910,6 +916,7 @@ fn a_run_held_back_by_the_last_check_is_delivered_on_resume_without_building_aga
     assert_eq!(events.iter().filter(|m| m.starts_with("[BUILD")).count(), 1, "{events:?}");
     assert_eq!(events.iter().filter(|m| m.starts_with("[FOUND]")).count(), 2, "{events:?}");
     assert!(!worktree.join("rebuilt.txt").exists());
+    assert_eq!(one(&home)["instance"]["can_recheck"], true, "held back again, still checkable");
 
     // The operator removes the character; the binary file stays as it is.
     fs::write(worktree.join("notes.txt"), "plain text\n").unwrap();
@@ -931,6 +938,13 @@ fn a_run_held_back_by_the_last_check_is_delivered_on_resume_without_building_aga
     let committed: Vec<&str> = committed.lines().collect();
     assert!(committed.contains(&"notes.txt") && committed.contains(&"pixels.bin"), "{committed:?}");
     assert!(!committed.contains(&"rebuilt.txt"), "{committed:?}");
+
+    // Delivered: nothing left to check again, in either form of `wb status --json`.
+    assert_eq!(one(&home)["instance"]["can_recheck"], false);
+    let list = run_wb(&home, &["status", "--json"], &[]);
+    let lv: Value = serde_json::from_slice(&list.stdout).expect("status list json");
+    let inst = lv["instances"].as_array().unwrap().iter().find(|i| i["instance_id"] == run_id.as_str()).unwrap().clone();
+    assert_eq!(inst["can_recheck"], false, "{inst}");
 
     let _ = fs::remove_dir_all(&root);
 }

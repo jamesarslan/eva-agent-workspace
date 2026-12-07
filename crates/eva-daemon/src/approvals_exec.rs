@@ -117,14 +117,38 @@ fn wb_run_id(card: &ApprovalCard) -> Option<String> {
     serde_json::from_str::<Value>(&card.action_payload_json).ok().and_then(|p| p["wb_run_id"].as_str().map(str::to_string)).filter(|r| !r.trim().is_empty())
 }
 
-/// The plan a card's decision would run (pure): only `wb_approval` cards with a run id run anything.
+/// A `wb_failure` card of a run that wb can check again and deliver without building
+/// (`"recheck": true` in its payload, set only when wb reported `can_recheck`).
+pub fn is_recheck_card(card: &ApprovalCard) -> bool {
+    card.kind == "wb_failure"
+        && serde_json::from_str::<Value>(&card.action_payload_json).ok().and_then(|p| p["recheck"].as_bool()) == Some(true)
+}
+
+/// The plan a card's decision would run (pure): `wb_approval` cards with a run id approve or
+/// reject the run; a `wb_failure` card with the recheck action resumes it on approval (declining
+/// runs nothing). Every other card runs nothing.
 pub fn plan_for_card(card: &ApprovalCard, wb_bin: &str) -> Plan {
     match (card.kind.as_str(), wb_run_id(card)) {
         ("wb_approval", Some(run)) => Plan {
             approve: vec![wb_bin.to_string(), "approve".into(), run.clone()],
             decline: vec![wb_bin.to_string(), "reject".into(), run],
         },
+        ("wb_failure", Some(run)) if is_recheck_card(card) => Plan {
+            approve: vec![wb_bin.to_string(), "resume".into(), run, "--approve".into(), "--bg".into()],
+            decline: Vec::new(),
+        },
         _ => Plan::default(),
+    }
+}
+
+/// After a decision's command ran: a resume started from a held-back run's card is recorded as a
+/// launch of that run (by its run id), so Eva keeps following it.
+fn after_command(db: &EvaDb, card: &ApprovalCard, row: &ExecRow) {
+    if row.state != "done" || row.decision.as_deref() != Some("approve") || !is_recheck_card(card) {
+        return;
+    }
+    if let Some(run) = wb_run_id(card) {
+        crate::route::record_resume(db, row.decided_by.as_deref().unwrap_or("owner"), &run, row.output_excerpt.as_deref().unwrap_or(""));
     }
 }
 
@@ -998,7 +1022,9 @@ pub fn decide(cfg: &EvaConfig, db: &EvaDb, card_id: &str, approve: bool, note: O
         }
         Claim::Won { row, .. } => {
             let row = execute_claimed(db, card_id, row.attempt, command_timeout(cfg))?;
-            Ok(Decided::Ran(get_card(db, card_id).ok_or("card vanished")?, row))
+            let card = get_card(db, card_id).ok_or("card vanished")?;
+            after_command(db, &card, &row);
+            Ok(Decided::Ran(card, row))
         }
     }
 }
@@ -1011,7 +1037,9 @@ pub fn retry(cfg: &EvaConfig, db: &EvaDb, card_id: &str, who: &Decider, claim_ke
         Claim::Won { row, .. } => {
             db.append_audit(&who.actor, "approval_run_again", &format!("card={card_id} attempt={} via={}", row.attempt, who.via));
             let row = execute_claimed(db, card_id, row.attempt, command_timeout(cfg))?;
-            Ok(Decided::Ran(get_card(db, card_id).ok_or("card vanished")?, row))
+            let card = get_card(db, card_id).ok_or("card vanished")?;
+            after_command(db, &card, &row);
+            Ok(Decided::Ran(card, row))
         }
     }
 }

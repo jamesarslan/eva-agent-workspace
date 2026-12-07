@@ -339,6 +339,15 @@ pub fn card_effect(card: &ApprovalCard) -> CardEffect {
             question: "Approve this draft? Approving only marks it approved — Eva sends nothing.".into(),
             commands: None,
         },
+        ("wb_failure", Some(run)) if crate::approvals_exec::is_recheck_card(card) => CardEffect {
+            approve_label: "Check again and deliver".into(),
+            decline_label: "Dismiss".into(),
+            question: format!(
+                "Check again and deliver? This runs <code>wb resume {} --approve --bg</code> on the server: the checks run again on the finished work, without building again. If the finding is still there, the run is held back again and nothing is delivered. Dismiss only files the card.",
+                tg_format::esc(&run)
+            ),
+            commands: Some((format!("wb resume {run} --approve --bg"), String::new())),
+        },
         ("wb_failure" | "wb_stall", _) => CardEffect {
             approve_label: "Mark handled".into(),
             decline_label: "Dismiss".into(),
@@ -481,10 +490,14 @@ pub fn format_workbench_notice(note: &str, public_url: Option<&str>) -> String {
     }
 }
 
-/// The deliberate second step for a decision that runs a command.
+/// The deliberate second step for a decision that runs a command (`None` when this decision runs
+/// nothing).
 pub fn confirm_view(card: &ApprovalCard, approve: bool, now_minute: i64) -> Option<(String, Value)> {
     let (yes_cmd, no_cmd) = card_effect(card).commands?;
     let cmd = if approve { yes_cmd } else { no_cmd };
+    if cmd.is_empty() {
+        return None;
+    }
     let action = if approve { CardAction::ConfirmApprove(now_minute) } else { CardAction::ConfirmReject(now_minute) };
     let html = format!(
         "{}\n\nConfirm: this runs <code>{}</code> on the server now. The button expires in {CONFIRM_TTL_MINUTES} minutes.",
@@ -751,13 +764,13 @@ pub(crate) fn handle_callback(cfg: &Arc<EvaConfig>, db: &EvaDb, tg: &Arc<Tg>, cq
             let _ = tg.edit_html(chat_id, msg_id, &html, Some(&kb));
             tg.answer_callback(cb_id, "", false);
         }
-        CardAction::Approve | CardAction::Decline if card_effect(&card).commands.is_some() => {
+        CardAction::Approve | CardAction::Decline if confirm_view(&card, approve, now_minute()).is_some() => {
             if let Some((html, kb)) = confirm_view(&card, approve, now_minute()) {
                 let _ = tg.edit_html(chat_id, msg_id, &html, Some(&kb));
             }
             tg.answer_callback(cb_id, "Confirm on the next button.", false);
         }
-        CardAction::ConfirmApprove(m) | CardAction::ConfirmReject(m) if now_minute() - m > CONFIRM_TTL_MINUTES || card_effect(&card).commands.is_none() => {
+        CardAction::ConfirmApprove(m) | CardAction::ConfirmReject(m) if now_minute() - m > CONFIRM_TTL_MINUTES || confirm_view(&card, approve, now_minute()).is_none() => {
             let (html, kb) = card_view(&card);
             let _ = tg.edit_html(chat_id, msg_id, &format!("{html}\n\n<i>That confirmation expired — nothing was done. Choose again.</i>"), Some(&kb));
             tg.answer_callback(cb_id, "That confirmation expired — nothing was done.", true);

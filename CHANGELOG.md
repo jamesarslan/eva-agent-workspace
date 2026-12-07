@@ -9,6 +9,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - **The finished notice offers the pictures a job made.** When a job Eva started finishes and Telegram is set up, Eva looks at the pictures the job made in its folder (png, jpg, jpeg or webp up to 10 MB, newest first, at most 4) and asks once, with one card that lists their names and sizes, whether to send them. On Telegram the buttons say "Send them here" and "No thanks". Saying yes sends them as photos to you on Telegram, after checking each one again; saying no sends nothing. Nothing is uploaded without your yes. Private folders and secret-looking file names are left out, as for `send_file`. Card kind `send_job_pictures`. See [docs/who-does-the-work.md](docs/who-does-the-work.md#when-a-run-finishes).
+- `wb status <id> --json` and `wb status --json` show `can_recheck` for each run: `true` when the last check before delivery held the run back and its finished work is kept, so `wb resume <id> --approve` checks and delivers it without building again.
+- **A held-back run can be checked again and delivered from its card.** When wb says a held-back run can be checked again, Eva's card for it has the action "Check again and deliver". Approving it runs `wb resume <id> --approve --bg`: the checks run again on the finished work, without building again; if the finding is still there, the run is held back again and nothing is delivered. Eva records the resumed process, so the finished notice, `check_runs` and `send_file` keep following the run. With an older wb, or a run held back for another reason, the card stays as it was. See [docs/who-does-the-work.md](docs/who-does-the-work.md#when-the-last-check-holds-a-run-back).
 
 ### Fixed
 
