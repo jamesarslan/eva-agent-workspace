@@ -104,7 +104,7 @@ When the browser asks for your sign-in token, copy it to the clipboard without p
 eva setup token --copy
 ```
 
-When Eva runs on a server and the browser is on another computer, run `eva connect` on the server instead and open the one-time link it prints; see [Run Eva on a server](server.md).
+When Eva runs on a server and the browser is on another computer, run `eva setup --server` on the server instead of `eva setup` and open the one-time link it prints; on a server that is already set up for the network, `eva connect` prints a new link. See [Run Eva on a server](server.md).
 
 ## 4. Pick a pack or check your computer
 

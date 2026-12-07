@@ -60,6 +60,7 @@ Set up Eva on this computer, remove it, or copy the sign-in token. See [Setup an
 ```sh
 eva setup --dry-run
 eva setup [--yes] [--no-autostart] [--pack <PACK>] [--level <safe|balanced|turbo>]
+eva setup --server [--port <PORT>] [--yes] [--dry-run] [--no-autostart]
 eva setup token [--copy]
 eva setup remove [--dry-run] [--yes] [--delete-data]
 ```
@@ -78,6 +79,25 @@ Safety level: Safe — Eva asks first. (change it later with `eva level`)
 ```
 
 At a terminal (without `--yes`), setup first asks how much Eva may do on this computer without asking, with the three [safety levels](safety.md#the-safety-level) explained in two lines each; Enter keeps Safe (or the level chosen before). `--level` answers it for scripts. With `--yes` and no `--level`, setup keeps the level already chosen on this computer, or Safe when none was ever chosen. Choosing Turbo asks you to type `turbo`; `--yes --level turbo` is refused with the advice to run `eva level turbo` afterwards.
+
+`--server` sets this computer up as a server you use from the browser on another computer. After the steps above it writes `[server].bind = "0.0.0.0:<port>"` to `eva.toml` (the same change as [`eva serve lan --apply`](#eva-serve)), restarts Eva, waits until it answers (about 30 seconds at most), and then does what [`eva connect`](#eva-connect) does: it prints a one-time link for each address this computer can be reached at and waits for the browser. See [Run Eva on a server](server.md).
+
+- `--port <PORT>`: the port to listen on. Without it, the port already in `eva.toml` (`4310` unless that was taken when the file was made). `--port` is only accepted together with `--server`.
+- The plan, and `--dry-run`, show a `Server:` line under the safety level: Eva will listen on every network address of this computer, anyone who can reach that port still needs the sign-in token or a one-time link, and plain `http://` on a home network is not encrypted. A dry run changes nothing.
+- When another program or another copy of Eva already listens on the port, setup says so, changes nothing and exits with code `1`.
+- On an install that already exists, setup keeps `eva.toml`, the sign-in token and the start-up unit as they are; `--server` then only changes the listening address, restarts Eva and prints a link.
+- When this install has no start-up unit (for example a new install with `--no-autostart`), setup writes the listening address, restarts nothing, and prints the command that starts Eva followed by `eva connect`.
+- `--json`: no link and no waiting for a browser. Setup writes the listening address, restarts Eva and waits until it answers; the document has a `server` part with `bind`, `port`, `applied`, `restarted`, `next_commands` and, when something stopped it, `problem`. It never contains the sign-in token. Without `--server` there is no `server` part.
+- After the link is shown, the exit code is that of `eva connect`: `0` when a browser connected, `1` when the link ran out or stopped working, `130` after Ctrl-C.
+- When Eva itself started the command (a worker, a chat command or a check), `--server` is refused with code `2` and nothing changes.
+
+Example output (`eva setup --server --dry-run`, the lines after the safety level):
+
+```text
+Server: Eva will listen on every network address of this computer (0.0.0.0:4310), not only on the computer itself.
+        Eva is restarted for that. Setup then prints a one-time link to open in the browser on your other computer.
+        Anyone who can reach that port still needs the sign-in token or a one-time link. Plain http:// on a home network is not encrypted.
+```
 
 Example output (`eva setup token`):
 
@@ -504,7 +524,7 @@ eva serve lan [--port <PORT>] [--apply] [--generate-token] [--show-token]
 - `logs`: print the trailing lines of the managed server log (default `--lines 40`).
 - `stop`: stop the managed server started by `eva serve`.
 - `key`: show the API key of the managed model server, or copy it to the clipboard with `--copy`.
-- `lan`: let Eva's own daemon (`eva-d`, not the model server) listen on the home network, so a phone or another computer can reach it. Without `--apply` it is a dry run: it shows the current and proposed bind, the address a phone would use (`http://192.168.1.20:4310`) and whether a sign-in token is set, and changes nothing. `--apply` writes `[server].bind = "0.0.0.0:<port>"` to `<EVA_HOME>/eva.toml`. `--port` picks the port (default: the port already in `eva.toml`, else `4310`). Eva refuses to listen on the network without a sign-in token; `--generate-token` makes one in `<EVA_HOME>/secrets.env` (mode `0600`) when none is set. `--show-token` prints the token, which is hidden by default. Restart Eva afterwards (`eva service restart`). Then connect the phone with [`eva phone`](#eva-phone), or the browser on another computer with [`eva connect`](#eva-connect).
+- `lan`: let Eva's own daemon (`eva-d`, not the model server) listen on the home network, so a phone or another computer can reach it. Without `--apply` it is a dry run: it shows the current and proposed bind, the address a phone would use (`http://192.168.1.20:4310`) and whether a sign-in token is set, and changes nothing. `--apply` writes `[server].bind = "0.0.0.0:<port>"` to `<EVA_HOME>/eva.toml`. `--port` picks the port (default: the port already in `eva.toml`, else `4310`). Eva refuses to listen on the network without a sign-in token; `--generate-token` makes one in `<EVA_HOME>/secrets.env` (mode `0600`) when none is set. `--show-token` prints the token, which is hidden by default. Restart Eva afterwards (`eva service restart`). Then connect the phone with [`eva phone`](#eva-phone), or the browser on another computer with [`eva connect`](#eva-connect). [`eva setup --server`](#eva-setup) does all three for a browser in one command.
 
 Example output (`eva serve lan` dry run):
 
