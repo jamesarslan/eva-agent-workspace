@@ -578,6 +578,7 @@ strong {
   display: inline-flex;
   align-items: center;
   gap: 10px;
+  max-width: 100%;
   padding: 4px 12px 4px 4px;
   border: 1px solid var(--line);
   border-radius: 999px;
@@ -2461,8 +2462,45 @@ html:not(.js) .install-panel + .install-panel {
     display: none;
   }
 
+  .hero {
+    padding-top: 20px;
+  }
+
+  .announce {
+    display: flex;
+    width: fit-content;
+    max-width: 100%;
+    border-radius: 16px;
+    padding: 6px 12px;
+    font-size: 0.8125rem;
+    line-height: 1.35;
+  }
+
+  .announce-tag {
+    flex: none;
+  }
+
+  .announce svg {
+    flex: none;
+  }
+
   .hero h1 {
+    margin-top: 16px;
+    font-size: clamp(2rem, 1.05rem + 4.4vw, 3.2rem);
     letter-spacing: -0.035em;
+  }
+
+  .hero-grid {
+    margin-top: 18px;
+    gap: 24px;
+  }
+
+  .hero-copy .cta-row {
+    margin-top: 18px;
+  }
+
+  .cmd-label {
+    white-space: normal;
   }
 
   .cta-row .btn {

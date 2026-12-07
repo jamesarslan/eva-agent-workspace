@@ -1512,6 +1512,12 @@ fn phone_chat_sheet_and_composer_layout_in_headless_browser() {
             "Settings lanes panel",
         ),
         (
+            "375,667",
+            "#/",
+            r#"(() => { const h = document.getElementById("header"); const b = document.getElementById("bottom-bar"); return Boolean(document.getElementById("chat-input") && h && b && h.scrollWidth <= h.clientWidth && document.documentElement.scrollWidth <= window.innerWidth && b.getBoundingClientRect().bottom <= window.innerHeight + 1); })()"#,
+            "Small phone chat header fits without overflow and bottom bar stays in viewport",
+        ),
+        (
             "390,844",
             "#/",
             r#"Boolean(document.getElementById("chat-input") && document.getElementById("chat-threads-btn") && document.getElementById("chat-threads-sheet"))"#,
