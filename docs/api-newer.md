@@ -1004,7 +1004,9 @@ The folder picker. Lists the folders (never files) directly inside `path`, which
 
 Connects the iPhone app with a one-time code instead of typing the sign-in token; see [Connect the iPhone app](phone.md). Present when `features` contains `phone_pairing`. The `/api/local/phone/*` routes need the sign-in token (and Cloudflare Access when configured); `POST /api/pair/claim` needs no token. Errors are `{"error": "<plain sentence>"}`.
 
-At most one code waits at a time, kept in memory only (a restart of `eva-d` drops it). A code is 128 random bits from the operating system, written as 32 lowercase hex characters. It works once and for 10 minutes.
+The same routes connect a browser on another computer: `eva connect` asks for a code with `"for": "browser"`, and the web interface's sign-in page hands that code to `POST /api/pair/claim`; see [Run Eva on a server](server.md) and [A code for a browser](#a-code-for-a-browser).
+
+At most one code waits at a time, for a phone or for a browser, kept in memory only (a restart of `eva-d` drops it). A code is 128 random bits from the operating system, written as 32 lowercase hex characters. It works once and for 10 minutes.
 
 ### The pairing link
 
@@ -1026,7 +1028,7 @@ Makes a new code (replacing one that is still waiting) and works out the address
 - the addresses saved in `<data_dir>/phone-addresses.json` (`{"urls": [...]}`);
 - the `urls` in the body, which are checked and then saved to that file for next time.
 
-Body (optional): `{"urls": ["https://eva.example.com"], "name": "studio"}`. `name` defaults to the computer's host name (at most 40 characters), else `Eva`. An address must be `http` or `https` with a host and no user name, password, query or fragment; a trailing slash is removed. Plain `http://` is accepted only for private, loopback and VPN (`100.64.0.0/10`) addresses, `.local` and `.ts.net` names and bare host names; anything else must be `https://`.
+Body (optional): `{"urls": ["https://eva.example.com"], "name": "studio", "for": "browser"}`. `for` says what the code is made for: the text `"browser"` means a browser on another computer; left out, or with any other value, it means a phone. `name` defaults to the computer's host name (at most 40 characters), else `Eva`. An address must be `http` or `https` with a host and no user name, password, query or fragment; a trailing slash is removed. Plain `http://` is accepted only for private, loopback and VPN (`100.64.0.0/10`) addresses, `.local` and `.ts.net` names and bare host names; anything else must be `https://`.
 
 Response (`200 OK`):
 
@@ -1055,20 +1057,41 @@ Response (`200 OK`):
 - `409 Conflict` when no sign-in token is set (the message says to run `eva setup`). Over the network every protected route already answers `401` then, so this answer comes from the local socket (`<data_dir>/run/eva.sock`), which serves the four `/api/local/phone/*` routes for `eva phone` on the computer itself. The claim route is not on the local socket.
 - `400 Bad Request` when an address in `urls` cannot be used, with a plain message saying why.
 
+#### A code for a browser
+
+With `"for": "browser"` in the body, the code is made for a browser on another computer (this is what `eva connect` sends). The answer has every field above and two more:
+
+```json
+{
+  "for": "browser",
+  "browser_links": [
+    { "url": "http://192.168.1.20:4310/app/#pair=<code>", "kind": "same_network" },
+    { "url": "https://eva.example.com/app/#pair=<code>", "kind": "internet" }
+  ]
+}
+```
+
+- `browser_links` has one link per address in `urls`, in the same order: the address, `/app/`, then `#pair=` and the code. The code is in the part after `#`, which a browser does not send to a server. Opening a link shows the web interface's sign-in page with one button, **Connect this browser**; pressing it sends the code to `POST /api/pair/claim`.
+- `for` and `browser_links` are only in the answer to a start that asked for a browser. A start without `"for": "browser"` gets exactly the fields listed above, as before. An Eva from before this field ignores `for`, answers without the two fields and makes a phone's code, which a browser can still use; it is then remembered as a phone.
+- When Eva listens beyond the computer itself but no address was found, a start for a browser still makes a code (`urls`, `addresses` and `browser_links` empty, `link` and `qr_svg` `null`), because a person can open Eva at an address they already use and paste the code into the sign-in page. When Eva listens only on the computer itself and no address is saved, no code is made, as for a phone.
+- `link`, `qr_svg` and `notes` are the same as for a phone. Several of the `notes` talk about a phone, so `eva connect` prints its own sentences and takes only the note about plain `http://` from them.
+- The `409 Conflict` message for a browser says that a browser on another computer cannot sign in, and to run `eva setup`.
+
 ### `GET /api/local/phone/pair`
 
-Whether a code is waiting, the last phone that connected, and the saved addresses. Never returns the code.
+Whether a code is waiting and for what, the last phone or browser that connected, and the saved addresses. Never returns the code.
 
 ```json
 {
   "waiting": true,
   "expires_at": "2026-12-05T12:10:00Z",
-  "last_claim": { "device_name": "iPhone", "at": "2026-12-05T12:01:12Z" },
+  "waiting_for": "phone",
+  "last_claim": { "device_name": "iPhone", "kind": "phone", "at": "2026-12-05T12:01:12Z" },
   "saved_urls": ["https://eva.example.com"]
 }
 ```
 
-`expires_at` and `last_claim` are `null` when there is nothing to show.
+`waiting_for` and `last_claim.kind` are `"phone"` or `"browser"`: what the waiting code, and the code that was last used, were made for. `expires_at`, `waiting_for` and `last_claim` are `null` when there is nothing to show. An Eva from before browsers could connect leaves out `waiting_for` and `kind`; read a missing value as `"phone"`.
 
 ### `DELETE /api/local/phone/pair`
 
@@ -1090,7 +1113,7 @@ Body: `{"url": "https://eva.example.com"}`. Forgets a saved address.
 
 ### `POST /api/pair/claim`
 
-The phone hands over the code and gets the sign-in token. **No token is needed** for this route.
+The phone hands over the code and gets the sign-in token. **No token is needed** for this route. A browser that opened a link from `eva connect` uses the same route with the same request and gets the same answer.
 
 Request:
 
@@ -1098,7 +1121,7 @@ Request:
 { "code": "<32 hex characters>", "device_name": "iPhone" }
 ```
 
-`device_name` is trimmed, control characters are removed, it is cut to 64 characters, and it defaults to `iPhone`. The body may be at most about 2 KB.
+`device_name` is trimmed, control characters are removed, it is cut to 64 characters, and it defaults to `iPhone` (to `Browser` when the code was made for a browser). The web interface sends a plain name such as `Firefox on Linux`. The body may be at most about 2 KB. Nothing in the request says whether the caller is a phone or a browser: that was decided when the code was made, by the token-protected start.
 
 Response (`200 OK`):
 
@@ -1106,7 +1129,7 @@ Response (`200 OK`):
 { "token": "<the sign-in token>", "server_name": "studio", "version": "0.11.0" }
 ```
 
-This is the only answer from Eva that contains the sign-in token. The code is used up; Eva remembers the device name and time (shown by `GET /api/local/phone/pair`) and writes `phone_paired` with the device name to its audit trail, never the token or the code.
+This is the only answer from Eva that contains the sign-in token. The code is used up; Eva remembers the device name, what the code was made for and the time (shown by `GET /api/local/phone/pair`) and writes `phone_paired` with the device name to its audit trail, or `browser_paired` when the code was made for a browser. The token and the code are never written there.
 
 Errors:
 

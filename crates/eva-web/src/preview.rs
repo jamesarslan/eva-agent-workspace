@@ -727,6 +727,7 @@ impl PreviewState {
                 waiting_until: None,
                 last_claim: Some(json!({
                     "device_name": "Demo iPhone",
+                    "kind": "phone",
                     "at": "2026-12-03T08:30:00Z"
                 })),
             },
@@ -1150,8 +1151,9 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         }
     }
 
-    // Preview only: stands in for the iPhone app scanning the code (`device_name`), or for an older
-    // or unreachable Eva (`feature`, `reachable`), so tests can drive the Phone panel.
+    // Preview only: stands in for the iPhone app scanning the code (`device_name`; with
+    // `"kind": "browser"` for a browser that connected instead), or for an older or unreachable
+    // Eva (`feature`, `reachable`), so tests can drive the Phone panel.
     if path == "/api/preview/phone" && method == "POST" {
         let parsed: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
         let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1170,8 +1172,15 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                     false,
                 );
             }
+            // `kind` says what connected: a phone unless the caller says "browser".
+            let kind = if parsed["kind"].as_str() == Some("browser") {
+                "browser"
+            } else {
+                "phone"
+            };
             st.phone.last_claim = Some(json!({
                 "device_name": device,
+                "kind": kind,
                 "at": rfc3339_utc(unix_now())
             }));
         }
@@ -5711,6 +5720,8 @@ fn phone_status_json(phone: &PreviewPhone) -> Value {
     json!({
         "waiting": phone.waiting_until.is_some(),
         "expires_at": phone.waiting_until.map(rfc3339_utc),
+        // The preview only makes codes for a phone (Settings > Phone).
+        "waiting_for": phone.waiting_until.map(|_| "phone"),
         "last_claim": phone.last_claim,
         "saved_urls": ["https://eva.example.com"]
     })

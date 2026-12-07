@@ -17,6 +17,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Docker: set `EVA_PORT` to choose the port. The container writes it to `eva.toml` at start and its health check follows it.
 - `deploy/docker/compose.server.yml` and `deploy/docker/server-up.sh`: run Eva in Docker as your own user with your home folder, so she can use the tools already installed there. See [docs/hosting.md](docs/hosting.md#use-the-tools-already-installed-on-the-server-server-mode) for what this gives up.
 
+### Added
+
+- **`eva connect`: connect the browser on another computer with a one-time link.** When Eva runs on a server, `eva connect` there prints a link for each address the server can be reached at, and the code by itself. Open the link in the browser on your laptop and press **Connect this browser**, or paste the code into the sign-in box, which is now called **Access token or one-time code**. Nobody has to copy the sign-in token by hand. The link works once and for 10 minutes, and its code is in the part after `#`, which the browser does not send when it opens the page; the page takes it out of the address bar at once and sends nothing until you press the button. `--url` adds an address (the same saved list as `eva phone`), `--no-wait` prints and exits, `--json` prints one document without the token. When Eva listens only on the computer itself, the command says how to change that and exits with code 2. See [docs/server.md](docs/server.md).
+- `POST /api/local/phone/pair` takes an optional `"for": "browser"` and then also answers `for` and `browser_links`; `GET /api/local/phone/pair` says what a waiting code is for (`waiting_for`) and what connected last (`last_claim.kind`). A browser is written to the audit trail as `browser_paired` and is no longer called a phone in `eva phone status` or in Settings. The request and the answer of `POST /api/pair/claim`, and the link the iPhone app scans, are unchanged.
+
 ## [0.11.3] - 2026-12-07
 
 ### Added

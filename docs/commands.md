@@ -15,6 +15,7 @@ Setup:
   service     Start, stop, restart, or inspect Eva's background service
   open        Open Eva's web interface in your default browser
   phone       Connect the iPhone app to this computer
+  connect     Connect a browser on another computer
   settings    Show, set, or unset Eva's model and provider settings
 
 This computer:
@@ -172,7 +173,7 @@ eva phone forget <url>
 - `--name`: the name the phone shows for this computer (defaults to the host name).
 - `--no-wait`: print the code and exit.
 - `--no-qr`: print the link only, for terminals that cannot draw the code.
-- `status`: whether a code is waiting, the last phone that connected, and the saved addresses.
+- `status`: whether a code is waiting (and whether it waits for a phone or, after `eva connect`, for a browser), the last phone or browser that connected, and the saved addresses.
 - `forget`: forget a saved address.
 
 `eva phone` talks to the running `eva-d`; when Eva is not running it says so with the command that starts it. When the phone has no usable address, it prints the three ways to make the computer reachable and exits with code `2`.
@@ -196,6 +197,40 @@ This code works once and for 10 minutes.
 Plain http:// on the home network is not encrypted. Use it only on a network you trust.
 Waiting for the phone to connect (press Ctrl-C to stop)...
 ✓ iPhone is connected.
+```
+
+### `eva connect`
+
+Connect a browser on another computer: Eva prints a one-time link, you open it in that browser and press **Connect this browser**. Nobody has to copy the sign-in token by hand. See [Run Eva on a server](server.md) for the whole walk-through.
+
+```sh
+eva connect [--url <https://…>]... [--no-wait]
+```
+
+- `eva connect`: make a one-time code, print one link per address this computer can be reached at (each ends in `#pair=` and the code), print the code by itself, and wait until a browser connects or the code runs out (10 minutes). Ctrl-C stops waiting and cancels the code.
+- `--url`: also offer this address (repeatable). It is the same saved list `eva phone --url` uses, in `<EVA_HOME>/phone-addresses.json`, with the same rule: plain `http://` only for home-network, VPN (`100.64.0.0/10`, `*.ts.net`), `.local` and loopback addresses; anything else must be `https://`. `eva phone forget <url>` removes one.
+- `--no-wait`: print the link and the code and exit.
+- `--json`: print one JSON document (`code`, `links` with a `url` and a `kind` each, `expires_at`, `ttl_seconds`, `listening`) and exit without waiting. It never contains the sign-in token.
+
+`eva connect` talks to the running `eva-d`; when Eva is not running it says so with the command that starts it. It uses the same one-time code as `eva phone`, and only one code waits at a time, so a new `eva connect` or `eva phone` replaces a code that is still waiting. The link and the code are not the sign-in token, but whoever opens the link or pastes the code first, within those 10 minutes, gets signed in. When Eva itself started the command (a worker, a chat command or a check), it refuses: handing out the sign-in needs a person at the computer.
+
+When Eva listens only on the computer itself (`127.0.0.1`) and no address is saved, another computer cannot reach it; `eva connect` then says so, names the two commands that change it (`eva serve lan --apply`, `eva service restart`) and exits with code `2`. When Eva listens beyond the computer but finds no address for it, `eva connect` says that no address was found and prints only the code, to paste into the sign-in page at the address you normally use.
+
+Example output (`eva connect`, code shown as `<code>`):
+
+```text
+Open one of these links in the browser on your other computer:
+
+  Same network  http://192.168.1.20:4310/app/#pair=<code>
+  VPN           http://100.64.0.10:4310/app/#pair=<code>
+
+Or open Eva in that browser and paste this code into the sign-in box:
+  <code>
+
+The link and the code work once and for 10 minutes. Anyone who has them in that time can sign in.
+Plain http:// on the home network is not encrypted. Use it only on a network you trust.
+Waiting for the browser to connect (press Ctrl-C to stop)...
+✓ Firefox on Linux is connected.
 ```
 
 ### `eva settings`
@@ -469,7 +504,7 @@ eva serve lan [--port <PORT>] [--apply] [--generate-token] [--show-token]
 - `logs`: print the trailing lines of the managed server log (default `--lines 40`).
 - `stop`: stop the managed server started by `eva serve`.
 - `key`: show the API key of the managed model server, or copy it to the clipboard with `--copy`.
-- `lan`: let Eva's own daemon (`eva-d`, not the model server) listen on the home network, so a phone or another computer can reach it. Without `--apply` it is a dry run: it shows the current and proposed bind, the address a phone would use (`http://192.168.1.20:4310`) and whether a sign-in token is set, and changes nothing. `--apply` writes `[server].bind = "0.0.0.0:<port>"` to `<EVA_HOME>/eva.toml`. `--port` picks the port (default: the port already in `eva.toml`, else `4310`). Eva refuses to listen on the network without a sign-in token; `--generate-token` makes one in `<EVA_HOME>/secrets.env` (mode `0600`) when none is set. `--show-token` prints the token, which is hidden by default. Restart Eva afterwards (`eva service restart`). Then connect the phone with [`eva phone`](#eva-phone).
+- `lan`: let Eva's own daemon (`eva-d`, not the model server) listen on the home network, so a phone or another computer can reach it. Without `--apply` it is a dry run: it shows the current and proposed bind, the address a phone would use (`http://192.168.1.20:4310`) and whether a sign-in token is set, and changes nothing. `--apply` writes `[server].bind = "0.0.0.0:<port>"` to `<EVA_HOME>/eva.toml`. `--port` picks the port (default: the port already in `eva.toml`, else `4310`). Eva refuses to listen on the network without a sign-in token; `--generate-token` makes one in `<EVA_HOME>/secrets.env` (mode `0600`) when none is set. `--show-token` prints the token, which is hidden by default. Restart Eva afterwards (`eva service restart`). Then connect the phone with [`eva phone`](#eva-phone), or the browser on another computer with [`eva connect`](#eva-connect).
 
 Example output (`eva serve lan` dry run):
 
