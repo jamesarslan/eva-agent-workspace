@@ -306,6 +306,15 @@ fn doctor_shows_page_reading_row_for_builtin_and_configured_service() {
         detail.contains("eva settings set web.reader_url"),
         "detail: {detail}"
     );
+    // The row also names the file Eva's own chat (eva-d) reads.
+    let eva_toml = scratch.eva_home().join("eva.toml");
+    assert!(
+        detail.contains(&format!(
+            "add `reader_url` under `[web]` in {}",
+            eva_toml.display()
+        )),
+        "detail: {detail}"
+    );
 
     // Configured loopback page-reading service answering 200 OK
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
@@ -347,6 +356,123 @@ fn doctor_shows_page_reading_row_for_builtin_and_configured_service() {
         .lock()
         .unwrap()
         .contains("Authorization: Bearer test-reader-token"));
+}
+
+#[test]
+fn doctor_reports_page_reading_service_set_only_in_eva_toml() {
+    let scratch = ScratchDir::new("doctor-page-reading-eva-toml");
+
+    // The keys of the row before anything is set, to compare with later.
+    let before = run_eva(&["doctor", "page-reading", "--json"], &scratch);
+    assert!(before.status.success());
+    let before_doc: Value = serde_json::from_slice(&before.stdout).expect("valid json");
+    let row_keys = |row: &Value| -> Vec<String> {
+        row.as_object()
+            .expect("row is an object")
+            .keys()
+            .cloned()
+            .collect()
+    };
+    let builtin_keys = row_keys(&before_doc["checks"][0]);
+
+    // A loopback page-reading service that answers the doctor twice.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().unwrap().port();
+    let requests = Arc::new(Mutex::new(0usize));
+    let requests_srv = Arc::clone(&requests);
+    let server = thread::spawn(move || {
+        for _ in 0..2 {
+            let Some(mut stream) = accept_with_timeout(&listener, DEFAULT_ACCEPT_TIMEOUT) else {
+                break;
+            };
+            let _ = common::read_http_request(&mut stream);
+            *requests_srv.lock().unwrap() += 1;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        }
+    });
+    let url = format!("http://127.0.0.1:{port}");
+
+    // The service is named only in eva.toml, the file Eva's own chat (eva-d) reads.
+    let eva_toml = scratch.eva_home().join("eva.toml");
+    let eva_toml_text = format!("[web]\nreader_url = \"{url}\"\n");
+    fs::write(&eva_toml, &eva_toml_text).unwrap();
+    assert!(!scratch.eva_home().join("settings.toml").exists());
+
+    let out = run_eva(&["doctor", "page-reading", "--json"], &scratch);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&out.stdout).expect("valid json");
+    let row = &doc["checks"][0];
+    assert_eq!(row["id"], "page-reading");
+    assert_eq!(row["title"], "Page reading");
+    assert_eq!(row["status"], "ok");
+    assert_eq!(row_keys(row), builtin_keys, "the row's JSON keys changed");
+    let detail = row["detail"].as_str().unwrap_or("");
+    assert!(
+        detail.contains(&format!(
+            "Eva's own chat (eva-d) is set to use the page-reading service at {url} ({}); it is answering.",
+            eva_toml.display()
+        )),
+        "detail: {detail}"
+    );
+    assert!(
+        detail.contains("`eva chat` and `eva run` use the built-in page reader."),
+        "detail: {detail}"
+    );
+    assert!(
+        detail.contains(&format!("eva settings set web.reader_url {url}")),
+        "detail: {detail}"
+    );
+    assert!(
+        !detail.contains("neither Eva's own chat"),
+        "detail: {detail}"
+    );
+
+    // Following that advice says which programs the setting is for, and leaves eva.toml alone.
+    let set = run_eva(&["settings", "set", "web.reader_url", &url], &scratch);
+    assert!(set.status.success());
+    let set_stdout = String::from_utf8_lossy(&set.stdout);
+    assert!(
+        set_stdout.contains(&format!(
+            "This is for `eva chat` and `eva run`. Eva's own chat reads `[web]` in {}.",
+            eva_toml.display()
+        )),
+        "stdout: {set_stdout}"
+    );
+    assert_eq!(fs::read_to_string(&eva_toml).unwrap(), eva_toml_text);
+    let other = run_eva(
+        &["settings", "set", "web.reader_key_env", "DEMO_READER_KEY"],
+        &scratch,
+    );
+    assert!(other.status.success());
+    assert!(!String::from_utf8_lossy(&other.stdout).contains("This is for"));
+
+    // Both files now name the same service: one row, and the service is asked once.
+    let out2 = run_eva(&["doctor", "page-reading", "--json"], &scratch);
+    assert!(out2.status.success());
+    let doc2: Value = serde_json::from_slice(&out2.stdout).expect("valid json");
+    let row2 = &doc2["checks"][0];
+    assert_eq!(row2["status"], "ok");
+    assert_eq!(row_keys(row2), builtin_keys, "the row's JSON keys changed");
+    let detail2 = row2["detail"].as_str().unwrap_or("");
+    assert!(
+        detail2.contains(&format!("The page-reading service at {url} is answering.")),
+        "detail: {detail2}"
+    );
+    assert!(
+        detail2.contains("Eva's own chat (eva-d) and `eva chat`/`eva run` are both set to use it."),
+        "detail: {detail2}"
+    );
+    let _ = server.join();
+    assert_eq!(
+        *requests.lock().unwrap(),
+        2,
+        "each doctor run asks the service once"
+    );
 }
 
 #[test]

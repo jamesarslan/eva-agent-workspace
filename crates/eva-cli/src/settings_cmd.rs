@@ -527,6 +527,66 @@ pub(crate) fn read_chat_engine_from_config(config_path: &Path) -> Result<Sourced
     }
 }
 
+/// The page-reading service Eva's own chat (`eva-d`) is set to use: `reader_url` and
+/// `reader_key_env` under `[web]` in `eva.toml`. `eva-d` reads them from that file only, and
+/// `eva chat` and `eva run` read theirs from `settings.toml` only.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct DaemonWebReader {
+    pub reader_url: Option<String>,
+    pub reader_key_env: Option<String>,
+}
+
+/// Read `[web].reader_url` and `[web].reader_key_env` from the daemon's `eva.toml`.
+///
+/// A missing file, a missing `[web]` table and empty values all mean "not set", as they do for
+/// `eva-d`.
+pub(crate) fn read_web_reader_from_config(config_path: &Path) -> Result<DaemonWebReader, String> {
+    if !config_path.is_file() {
+        return Ok(DaemonWebReader::default());
+    }
+    let raw = fs::read_to_string(config_path).map_err(|e| {
+        format!(
+            "Could not read config file '{}': {e}",
+            config_path.display()
+        )
+    })?;
+    let parsed: toml::Value =
+        toml::from_str(&raw).map_err(|e| format_toml_parse_error(config_path, &raw, &e))?;
+    let web = match parsed.get("web") {
+        None => return Ok(DaemonWebReader::default()),
+        Some(toml::Value::Table(table)) => table,
+        Some(_) => {
+            return Err(format!(
+                "Invalid `web` in '{}'; expected a `[web]` section.",
+                config_path.display()
+            ))
+        }
+    };
+    let text = |key: &str| -> Result<Option<String>, String> {
+        match web.get(key) {
+            None => Ok(None),
+            Some(toml::Value::String(s)) => Ok(non_empty(Some(s))),
+            Some(_) => Err(format!(
+                "Invalid `{key}` under `[web]` in '{}'; expected text in quotes.",
+                config_path.display()
+            )),
+        }
+    };
+    Ok(DaemonWebReader {
+        reader_url: text("reader_url")?,
+        reader_key_env: text("reader_key_env")?,
+    })
+}
+
+/// The line `eva settings set web.reader_url` prints after a successful set, so nobody expects
+/// it to change Eva's own chat.
+pub(crate) fn reader_url_scope_note(daemon_config: &Path) -> String {
+    format!(
+        "This is for `eva chat` and `eva run`. Eva's own chat reads `[web]` in {}.",
+        daemon_config.display()
+    )
+}
+
 pub(crate) fn set_chat_engine_in_config(config_path: &Path, raw_value: &str) -> Result<String, String> {
     let canonical = parse_chat_engine(raw_value)?;
     let existing = if config_path.is_file() {
@@ -908,6 +968,9 @@ fn run_settings_set(
         shown,
         path.display()
     )))?;
+    if name.trim() == "web.reader_url" {
+        out_line(&reader_url_scope_note(&daemon_config_path()))?;
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1238,5 +1301,71 @@ project = \"old-project\"
         assert_eq!(reverted.value, "classic");
         assert_eq!(reverted.source, ValueSource::Default);
         let _ = fs::remove_file(&eva_toml);
+    }
+
+    #[test]
+    fn web_reader_is_read_from_the_daemon_config_only() {
+        let eva_toml = temp_path("daemon-web-reader");
+
+        // No file, no `[web]` section, and empty values all mean "not set".
+        assert_eq!(
+            read_web_reader_from_config(&eva_toml).unwrap(),
+            DaemonWebReader::default()
+        );
+        fs::write(&eva_toml, "chat_engine = \"harness\"\n").unwrap();
+        assert_eq!(
+            read_web_reader_from_config(&eva_toml).unwrap(),
+            DaemonWebReader::default()
+        );
+        fs::write(
+            &eva_toml,
+            "[web]\nreader_url = \"  \"\nreader_key_env = \"\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_web_reader_from_config(&eva_toml).unwrap(),
+            DaemonWebReader::default()
+        );
+
+        fs::write(
+            &eva_toml,
+            "[web]\nreader_url = \" http://127.0.0.1:3002 \"\nreader_key_env = \"DEMO_READER_KEY\"\n",
+        )
+        .unwrap();
+        let read = read_web_reader_from_config(&eva_toml).unwrap();
+        assert_eq!(read.reader_url.as_deref(), Some("http://127.0.0.1:3002"));
+        assert_eq!(read.reader_key_env.as_deref(), Some("DEMO_READER_KEY"));
+
+        // Setting web.reader_url writes settings.toml, never the daemon's file.
+        let settings_file = temp_path("daemon-web-reader-settings");
+        set_setting_in_file(&settings_file, "web.reader_url", "http://127.0.0.1:3999").unwrap();
+        assert_eq!(
+            read_web_reader_from_config(&eva_toml)
+                .unwrap()
+                .reader_url
+                .as_deref(),
+            Some("http://127.0.0.1:3002")
+        );
+
+        // A value of the wrong kind, or a file that is not TOML, is an error, not "not set".
+        fs::write(&eva_toml, "[web]\nreader_url = 3002\n").unwrap();
+        let err = read_web_reader_from_config(&eva_toml).unwrap_err();
+        assert!(err.contains("reader_url"), "{err}");
+        fs::write(&eva_toml, "web = \"http://127.0.0.1:3002\"\n").unwrap();
+        assert!(read_web_reader_from_config(&eva_toml).is_err());
+        fs::write(&eva_toml, "[web\n").unwrap();
+        assert!(read_web_reader_from_config(&eva_toml).is_err());
+
+        let _ = fs::remove_file(&eva_toml);
+        let _ = fs::remove_file(&settings_file);
+    }
+
+    #[test]
+    fn reader_url_scope_note_names_both_programs_and_the_daemon_file() {
+        let note = reader_url_scope_note(Path::new("/home/user/.eva-runtime/eva.toml"));
+        assert_eq!(
+            note,
+            "This is for `eva chat` and `eva run`. Eva's own chat reads `[web]` in /home/user/.eva-runtime/eva.toml."
+        );
     }
 }
