@@ -910,7 +910,7 @@ fn a_run_held_back_by_the_last_check_is_delivered_on_resume_without_building_aga
     assert!(worktree.join("notes.txt").exists(), "the run's folder is kept");
 
     // Resumed with the finding still there: checked again, held back again, still no build.
-    let again = run_wb(&home, &["resume", &run_id, "--approve", "--json"], &rebuild_env);
+    let again = run_wb(&home, &["resume", &run_id, "--approve", "--recheck", "--json"], &rebuild_env);
     assert!(!again.status.success());
     let events = event_messages(&home, &run_id);
     assert_eq!(events.iter().filter(|m| m.starts_with("[BUILD")).count(), 1, "{events:?}");
@@ -938,6 +938,21 @@ fn a_run_held_back_by_the_last_check_is_delivered_on_resume_without_building_aga
     let committed: Vec<&str> = committed.lines().collect();
     assert!(committed.contains(&"notes.txt") && committed.contains(&"pixels.bin"), "{committed:?}");
     assert!(!committed.contains(&"rebuilt.txt"), "{committed:?}");
+
+    // A late press: the run is delivered, so `--recheck` refuses (plain and detached) and nothing
+    // is built. Without the switch the same command would start a build.
+    for extra in [&["--json"][..], &["--bg", "--json"][..]] {
+        let mut args = vec!["resume", run_id.as_str(), "--approve", "--recheck"];
+        args.extend_from_slice(extra);
+        let late = run_wb(&home, &args, &rebuild_env);
+        assert!(!late.status.success(), "{extra:?}");
+        let lv: Value = serde_json::from_slice(&late.stdout).expect("json");
+        let why = lv["error"].as_str().unwrap_or("");
+        assert!(why.contains("is not held back with finished work") && why.contains("nothing was checked or built"), "{why}");
+    }
+    let events = event_messages(&home, &run_id);
+    assert_eq!(events.iter().filter(|m| m.starts_with("[BUILD")).count(), 1, "{events:?}");
+    assert!(!repo.join("rebuilt.txt").exists() && !worktree.join("rebuilt.txt").exists());
 
     // Delivered: nothing left to check again, in either form of `wb status --json`.
     assert_eq!(one(&home)["instance"]["can_recheck"], false);

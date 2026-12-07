@@ -316,6 +316,11 @@ enum Commands {
         #[arg(long)]
         max_loops: Option<u32>,
 
+        /// Only check a held-back run's finished work again and deliver it; refuse, changing
+        /// nothing, when the run is not held back with finished work (no build is ever started)
+        #[arg(long)]
+        recheck: bool,
+
         /// Run the resumed execution detached in background (returns immediately)
         #[arg(long)]
         bg: bool,
@@ -2955,6 +2960,7 @@ fn print_run_preview(p: &RunPreview) {
             timeout,
             verify_cmd,
             max_loops,
+            recheck,
             bg,
             json: as_json,
         }) => {
@@ -2970,10 +2976,34 @@ fn print_run_preview(p: &RunPreview) {
                     std::process::exit(1);
                 }
             };
+            if recheck {
+                // Checked here as well as in the resume itself, so a detached resume is refused
+                // before anything is spawned and the caller sees the reason.
+                let refusal = if !approve || reject || reply.is_some() || profile.is_some() {
+                    Some("`--recheck` goes with `--approve` only (no --reject, --reply or --profile).".to_string())
+                } else {
+                    match db.get(&resolved_id) {
+                        Ok(Some(rec)) if engine::can_recheck(&rec) => None,
+                        Ok(Some(rec)) => Some(engine::not_held_back_message(&rec)),
+                        _ => Some(format!("Run `{resolved_id}` not found in global registry")),
+                    }
+                };
+                if let Some(why) = refusal {
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&json!({"error": why})).unwrap_or_default());
+                    } else {
+                        eprintln!("wb resume failed: {why}");
+                    }
+                    std::process::exit(1);
+                }
+            }
             if bg {
                 let mut fwd = vec!["resume".into(), resolved_id.clone()];
                 if approve {
                     fwd.push("--approve".into());
+                }
+                if recheck {
+                    fwd.push("--recheck".into());
                 }
                 if reject {
                     fwd.push("--reject".into());
@@ -3028,6 +3058,7 @@ fn print_run_preview(p: &RunPreview) {
                 timeout_override: timeout,
                 verify_cmd_override: verify_cmd,
                 max_loops_override: max_loops,
+                recheck_only: recheck,
             };
             match resume_run_with_opts(&resolved_id, approve, reject, reply.as_deref(), r_opts) {
                 Ok(summary) => {
@@ -3326,6 +3357,7 @@ fn print_run_preview(p: &RunPreview) {
                 timeout_override: timeout,
                 verify_cmd_override: verify_cmd,
                 max_loops_override: max_loops,
+                recheck_only: false,
             };
             match resume_run_with_opts(&id, true, false, combined_note.as_deref(), r_opts) {
                 Ok(summary) => {
@@ -4593,6 +4625,7 @@ mod tests {
                 timeout_override: Some(60),
                 verify_cmd_override: None,
                 max_loops_override: Some(2),
+                recheck_only: false,
             },
         )
         .unwrap();

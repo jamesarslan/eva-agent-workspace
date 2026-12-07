@@ -343,10 +343,10 @@ pub fn card_effect(card: &ApprovalCard) -> CardEffect {
             approve_label: "Check again and deliver".into(),
             decline_label: "Dismiss".into(),
             question: format!(
-                "Check again and deliver? This runs <code>wb resume {} --approve --bg</code> on the server: the checks run again on the finished work, without building again. If the finding is still there, the run is held back again and nothing is delivered. Dismiss only files the card.",
+                "Check again and deliver? This runs <code>wb resume {} --approve --recheck --bg</code> on the server: the checks run again on the finished work, without building again. If the finding is still there, the run is held back again and nothing is delivered. Dismiss only files the card.",
                 tg_format::esc(&run)
             ),
-            commands: Some((format!("wb resume {run} --approve --bg"), String::new())),
+            commands: Some((format!("wb resume {run} --approve --recheck --bg"), String::new())),
         },
         ("wb_failure" | "wb_stall", _) => CardEffect {
             approve_label: "Mark handled".into(),

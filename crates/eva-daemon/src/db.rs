@@ -653,18 +653,25 @@ impl EvaDb {
         Ok(inserted > 0)
     }
 
+    /// True when the run already has a failure card that stands in the way of a new one: any
+    /// card still waiting, or any decided card without the "Check again and deliver" action.
+    /// A decided card with that action does not count: its run was checked again, and if that
+    /// check held the run back once more the owner must hear of it with a new card.
     pub fn has_wb_failure_card_for_run(&self, wb_run_id: &str) -> Result<bool, String> {
         let conn = self.conn()?;
         let mut stmt = conn
-            .prepare("SELECT action_payload_json FROM approvals WHERE kind = 'wb_failure'")
+            .prepare("SELECT action_payload_json, status FROM approvals WHERE kind = 'wb_failure'")
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map([], |r| r.get::<_, String>(0))
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
             .map_err(|e| e.to_string())?;
-        for raw in rows.flatten() {
+        for (raw, status) in rows.flatten() {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
                 if v.get("wb_run_id").and_then(|x| x.as_str()) == Some(wb_run_id) {
-                    return Ok(true);
+                    let decided_recheck = status != "pending" && v.get("recheck").and_then(|x| x.as_bool()) == Some(true);
+                    if !decided_recheck {
+                        return Ok(true);
+                    }
                 }
             }
         }
@@ -846,6 +853,32 @@ impl EvaDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_decided_check_again_card_does_not_block_a_new_failure_card() {
+        let tmp = std::env::temp_dir().join(format!("eva-recheck-cards-{}.db", Uuid::new_v4()));
+        let db = EvaDb::open(tmp.clone()).unwrap();
+        let set = |key: &str, status: &str| {
+            db.conn().unwrap().execute("UPDATE approvals SET status = ?2 WHERE dedupe_key = ?1", rusqlite::params![key, status]).unwrap();
+        };
+        assert!(!db.has_wb_failure_card_for_run("run-a").unwrap());
+
+        // A waiting card always blocks a second one, with or without the action.
+        db.enqueue_approval_if_new("k1", "sentinel", "wb_failure", "t", "b", r#"{"wb_run_id":"run-a","recheck":true}"#).unwrap();
+        assert!(db.has_wb_failure_card_for_run("run-a").unwrap());
+        // Decided: the run was checked again, so a new hold-back may raise a new card.
+        set("k1", "approved");
+        assert!(!db.has_wb_failure_card_for_run("run-a").unwrap());
+        db.enqueue_approval_if_new("k2", "sentinel", "wb_failure", "t", "b", r#"{"wb_run_id":"run-a","recheck":true}"#).unwrap();
+        assert!(db.has_wb_failure_card_for_run("run-a").unwrap());
+
+        // A plain failure card blocks for good, decided or not, as before.
+        db.enqueue_approval_if_new("k3", "sentinel", "wb_failure", "t", "b", r#"{"wb_run_id":"run-b"}"#).unwrap();
+        set("k3", "approved");
+        assert!(db.has_wb_failure_card_for_run("run-b").unwrap());
+        assert!(!db.has_wb_failure_card_for_run("run-c").unwrap());
+        let _ = std::fs::remove_file(tmp);
+    }
 
     #[test]
     fn threads_isolate_messages_and_auto_title() {

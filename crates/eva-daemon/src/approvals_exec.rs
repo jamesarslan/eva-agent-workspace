@@ -134,7 +134,7 @@ pub fn plan_for_card(card: &ApprovalCard, wb_bin: &str) -> Plan {
             decline: vec![wb_bin.to_string(), "reject".into(), run],
         },
         ("wb_failure", Some(run)) if is_recheck_card(card) => Plan {
-            approve: vec![wb_bin.to_string(), "resume".into(), run, "--approve".into(), "--bg".into()],
+            approve: vec![wb_bin.to_string(), "resume".into(), run, "--approve".into(), "--recheck".into(), "--bg".into()],
             decline: Vec::new(),
         },
         _ => Plan::default(),

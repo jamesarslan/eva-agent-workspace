@@ -47,7 +47,7 @@ When Telegram is set up and the finished job made pictures (png, jpg, jpeg or we
 
 ## When the last check holds a run back
 
-When the check just before delivery finds a possible secret or hidden character, the run is held back and Eva raises a card. When wb says the run's finished work can be checked again (`can_recheck` in `wb status <id> --json`), the card has the action **Check again and deliver**. Approving it runs `wb resume <id> --approve --bg` on the server: the checks run again on the finished work, without building again, and the work is delivered when they pass. If the finding is still there, the run is held back again and nothing is delivered. Eva keeps following the run, so its finished notice still comes. **Dismiss** only files the card. With an older wb, or a run held back for another reason, the card stays as before: its buttons only file it, because resuming such a run would build again.
+When the check just before delivery finds a possible secret or hidden character, the run is held back and Eva raises a card. When wb says the run's finished work can be checked again (`can_recheck` in `wb status <id> --json`), the card has the action **Check again and deliver**. Approving it runs `wb resume <id> --approve --recheck --bg` on the server: the checks run again on the finished work, without building again, and the work is delivered when they pass. If the finding is still there, the run is held back again and nothing is delivered. Eva keeps following the run, so its finished notice still comes. **Dismiss** only files the card. With an older wb, or a run held back for another reason, the card stays as before: its buttons only file it, because resuming such a run would build again.
 
 ## Asking about a job and getting its files
 

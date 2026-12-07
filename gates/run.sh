@@ -12,7 +12,10 @@ trap 'rm -rf "$SCRATCH"' EXIT
 # Tests must never read or write a real install: wb reads USERPROFILE before HOME,
 # the daemon reads EVA_HOME.
 export USERPROFILE="$SCRATCH/home" EVA_HOME="$SCRATCH/eva-home"
-mkdir -p "$USERPROFILE" "$EVA_HOME"
+# Tests make thousands of small folders in the temporary folder and not all remove them. They go
+# under the scratch folder, which is removed when the gates end, so nothing piles up in /tmp.
+export TMPDIR="$SCRATCH/t"
+mkdir -p "$USERPROFILE" "$EVA_HOME" "$TMPDIR"
 
 step "1/4 build"
 if cargo build --workspace --locked >"$SCRATCH/build.log" 2>&1; then
