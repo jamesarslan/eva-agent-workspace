@@ -863,6 +863,48 @@ pub fn wait_for_harness_decision_handle(
     outcome
 }
 
+/// Session-scoped tool allowance recorded when approving a `harness_tool` card for the rest of a chat.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionAllowRecorded {
+    pub allow_key: String,
+    pub label: String,
+}
+
+/// Extracts `(dot_id, thread_id, allow_key, label)` from a `harness_tool` card's payload when
+/// the card supports session-scoped ("Allow for this chat") approval.
+pub fn session_allow_target(card: &ApprovalCard) -> Option<(String, String, String, String)> {
+    if card.kind != "harness_tool" {
+        return None;
+    }
+    let payload: Value = serde_json::from_str(&card.action_payload_json).ok()?;
+    let allow_key = payload
+        .get("session_allow_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let dot_id = payload
+        .get("dot_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let thread_id = payload
+        .get("thread_id")
+        .and_then(Value::as_str)?
+        .trim()
+        .to_string();
+    let label = payload
+        .get("session_allow_label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&allow_key)
+        .to_string();
+    Some((dot_id, thread_id, allow_key, label))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn decide_harness_tool(
     db: &EvaDb,
     card: ApprovalCard,
@@ -871,7 +913,8 @@ fn decide_harness_tool(
     who: &Decider,
     claim_key: Option<&str>,
     changes: Option<&RunChanges>,
-) -> Result<Decided, String> {
+    allow_session: bool,
+) -> Result<(Decided, Option<SessionAllowRecorded>), String> {
     let card_id = card.id.clone();
     let now = now_iso();
     let decision = if approve { "approve" } else { "decline" };
@@ -881,6 +924,17 @@ fn decide_harness_tool(
     if changes.is_some() && changed_text.is_none() {
         return Err("This card cannot take a changed folder or agent.".to_string());
     }
+    let session_target = if approve && allow_session {
+        session_allow_target(&card)
+    } else {
+        None
+    };
+    let clean_note = note.map(str::trim).filter(|s| !s.is_empty());
+    let effective_note = match clean_note {
+        Some(n) => Some(n),
+        None if session_target.is_some() => Some("Allowed for this chat"),
+        None => None,
+    };
 
     // Take the live waiter if the turn is still waiting.
     let waiter = harness_hub()
@@ -922,9 +976,12 @@ fn decide_harness_tool(
                 "decide_approval",
                 &format!("card={card_id} status=expired late=true via={}", who.via),
             );
-            return Ok(Decided::Expired(
-                updated,
-                "The turn that asked for this approval has already ended. The request was closed and nothing was run.".to_string(),
+            return Ok((
+                Decided::Expired(
+                    updated,
+                    "The turn that asked for this approval has already ended. The request was closed and nothing was run.".to_string(),
+                ),
+                None,
             ));
         }
         if updated.status == "expired" && row.is_none() {
@@ -933,12 +990,15 @@ fn decide_harness_tool(
                 "decide_approval",
                 &format!("card={card_id} status=expired late=true via={}", who.via),
             );
-            return Ok(Decided::Expired(
-                updated,
-                "This approval timed out before your answer arrived. Nothing was run.".to_string(),
+            return Ok((
+                Decided::Expired(
+                    updated,
+                    "This approval timed out before your answer arrived. Nothing was run.".to_string(),
+                ),
+                None,
             ));
         }
-        return Ok(Decided::Lost(updated, row));
+        return Ok((Decided::Lost(updated, row), None));
     };
 
     let new_status = if approve { "approved" } else { "declined" };
@@ -947,7 +1007,7 @@ fn decide_harness_tool(
             .execute(
                 "UPDATE approvals SET status = ?1, decided_at = ?2, decision_note = ?3
                  WHERE id = ?4 AND status = 'pending'",
-                params![new_status, now, note, card_id],
+                params![new_status, now, effective_note, card_id],
             )
             .map_err(|e| e.to_string())?;
         if n == 0 {
@@ -960,6 +1020,11 @@ fn decide_harness_tool(
                 params![title, body, payload, card_id],
             )
             .map_err(|e| e.to_string())?;
+        }
+        // Commit the session allowance atomically BEFORE waking the waiting harness turn so the
+        // next tool call in the same turn sees it immediately without racing.
+        if let Some((ref dot_id, ref thread_id, ref allow_key, ref label)) = session_target {
+            crate::db::upsert_chat_session_allow_on_conn(c, dot_id, thread_id, allow_key, label, &now)?;
         }
         c.execute(
             "INSERT INTO approval_exec (approval_id, plan_json, state, decision, decided_by, decided_via, decided_at, claim_key, updated_at)
@@ -982,7 +1047,7 @@ fn decide_harness_tool(
             let mut st = waiter.state.lock().unwrap_or_else(|p| p.into_inner());
             *st = Some(HarnessDecision {
                 approved: approve,
-                note: note.map(str::to_string),
+                note: effective_note.map(str::to_string),
                 turn_id: waiter.turn_id.clone(),
                 fingerprint: waiter.fingerprint.clone(),
                 changes: changes.cloned(),
@@ -999,14 +1064,27 @@ fn decide_harness_tool(
             }
             db.append_audit(&who.actor, "approval_run_changed", &format!("card={card_id} {} via={}", parts.join(" "), who.via));
         }
+        let session_recorded = if let Some((dot_id, thread_id, allow_key, label)) = session_target {
+            db.append_audit(
+                &who.actor,
+                "approval_session_allowed",
+                &format!(
+                    "card={card_id} dot={dot_id} thread={thread_id} allow_key={allow_key} label={label} via={}",
+                    who.via
+                ),
+            );
+            Some(SessionAllowRecorded { allow_key, label })
+        } else {
+            None
+        };
         db.append_audit(
             &who.actor,
             "decide_approval",
             &format!("card={card_id} status={} via={}", updated.status, who.via),
         );
-        Ok(Decided::Recorded(updated))
+        Ok((Decided::Recorded(updated), session_recorded))
     } else {
-        Ok(Decided::Lost(updated, row))
+        Ok((Decided::Lost(updated, row), None))
     }
 }
 
@@ -1032,13 +1110,14 @@ pub fn command_timeout(cfg: &EvaConfig) -> Duration {
 }
 
 /// Claims and (for a command card) executes a decision. Blocking.
+#[allow(dead_code)]
 pub fn decide(cfg: &EvaConfig, db: &EvaDb, card_id: &str, approve: bool, note: Option<&str>, who: &Decider, claim_key: Option<&str>) -> Result<Decided, String> {
     decide_with(cfg, db, card_id, approve, note, who, claim_key, None)
 }
 
 /// [`decide`] with the folder and agent the person chose on a Workbench run's card (from
 /// [`check_run_changes`]). Changes apply only to an approval of a `start_workbench_run` card.
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn decide_with(
     cfg: &EvaConfig,
     db: &EvaDb,
@@ -1049,17 +1128,34 @@ pub fn decide_with(
     claim_key: Option<&str>,
     changes: Option<&RunChanges>,
 ) -> Result<Decided, String> {
+    decide_with_session(cfg, db, card_id, approve, note, who, claim_key, changes, false)
+        .map(|(d, _)| d)
+}
+
+/// [`decide_with`] plus optional session-scoped approval persistence for `harness_tool` cards.
+#[allow(clippy::too_many_arguments)]
+pub fn decide_with_session(
+    cfg: &EvaConfig,
+    db: &EvaDb,
+    card_id: &str,
+    approve: bool,
+    note: Option<&str>,
+    who: &Decider,
+    claim_key: Option<&str>,
+    changes: Option<&RunChanges>,
+    allow_session: bool,
+) -> Result<(Decided, Option<SessionAllowRecorded>), String> {
     if let Some(card) = get_card(db, card_id) {
         if card.kind == "harness_tool" {
-            return decide_harness_tool(db, card, approve, note, who, claim_key, changes);
+            return decide_harness_tool(db, card, approve, note, who, claim_key, changes, allow_session);
         }
     }
     if changes.is_some() && approve {
         return Err("This card cannot take a changed folder or agent.".to_string());
     }
     match claim(db, card_id, approve, note, who, &cfg.workbench.wb_bin, claim_key)? {
-        Claim::NotFound => Ok(Decided::NotFound),
-        Claim::Lost { card, row } => Ok(Decided::Lost(card, row)),
+        Claim::NotFound => Ok((Decided::NotFound, None)),
+        Claim::Lost { card, row } => Ok((Decided::Lost(card, row), None)),
         Claim::Won { card, runs_command: false, .. } => {
             db.append_audit(&who.actor, "decide_approval", &format!("card={card_id} status={} via={}", card.status, who.via));
             if approve && card.kind == crate::job_files::JOB_PICTURES_KIND {
@@ -1068,15 +1164,15 @@ pub fn decide_with(
                 if let Ok(conn) = db.open_conn() {
                     let _ = conn.execute("UPDATE approvals SET decision_note = ?2 WHERE id = ?1", params![card_id, outcome]);
                 }
-                return Ok(Decided::Recorded(get_card(db, card_id).unwrap_or(card)));
+                return Ok((Decided::Recorded(get_card(db, card_id).unwrap_or(card)), None));
             }
-            Ok(Decided::Recorded(card))
+            Ok((Decided::Recorded(card), None))
         }
         Claim::Won { row, .. } => {
             let row = execute_claimed(db, card_id, row.attempt, command_timeout(cfg))?;
             let card = get_card(db, card_id).ok_or("card vanished")?;
             after_command(db, &card, &row);
-            Ok(Decided::Ran(card, row))
+            Ok((Decided::Ran(card, row), None))
         }
     }
 }
@@ -1464,6 +1560,12 @@ pub struct DecisionInput {
     /// [`check_run_changes`]; ignored when the decision is not an approval.
     #[serde(default)]
     pub overrides: Option<Value>,
+    /// When true alongside `decision == "approve"`, allow this tool type for the rest of the chat.
+    #[serde(default)]
+    pub allow_session: Option<bool>,
+    /// Optional scope string (`"session"` is equivalent to `allow_session: true`).
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
@@ -1481,16 +1583,26 @@ pub async fn api_decide(State(st): State<ExecState>, headers: HeaderMap, Path(ca
         "decline" | "reject" => false,
         other => return err(StatusCode::BAD_REQUEST, "bad_request", format!("decision must be approve or decline (got `{other}`)")),
     };
+    let allow_session = approve
+        && (body.allow_session == Some(true)
+            || body
+                .scope
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| s.eq_ignore_ascii_case("session")));
     // A changed folder or agent is checked before anything is recorded: a refusal leaves the card
     // waiting, so the person can choose again.
     let overrides = body.overrides.filter(|o| approve && !o.is_null());
     // What the idempotency key stands for: the decision and the changes as sent.
     let asked = |k: &str| overrides.as_ref().and_then(|o| o.get(k)).and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
-    let action = match (approve, asked("repo"), asked("profile")) {
+    let mut action = match (approve, asked("repo"), asked("profile")) {
         (false, ..) => "decline".to_string(),
         (true, r, p) if r.is_empty() && p.is_empty() => "approve".to_string(),
         (true, r, p) => format!("approve:{r}|{p}"),
     };
+    if allow_session {
+        action.push_str(":session");
+    }
     let changes = match overrides {
         None => None,
         Some(overrides) => {
@@ -1518,9 +1630,32 @@ pub async fn api_decide(State(st): State<ExecState>, headers: HeaderMap, Path(ca
     let who = Decider { actor, via: client_via(&headers) };
     let note = body.note.map(|n| n.trim().chars().take(2000).collect::<String>()).filter(|n| !n.is_empty());
     let (cfg, db, id, k2) = (Arc::clone(&st.cfg), st.db.clone(), card_id.clone(), key.clone());
-    let res = blocking(move || decide_with(&cfg, &db, &id, approve, note.as_deref(), &who, k2.as_deref(), changes.as_ref())).await;
+    let res = blocking(move || {
+        decide_with_session(
+            &cfg,
+            &db,
+            &id,
+            approve,
+            note.as_deref(),
+            &who,
+            k2.as_deref(),
+            changes.as_ref(),
+            allow_session,
+        )
+    })
+    .await;
     let (code, v) = match res {
-        Some(Ok(d)) => decided_response(&st.db, d),
+        Some(Ok((d, session_recorded))) => {
+            let (code, mut v) = decided_response(&st.db, d);
+            if let Some(sa) = session_recorded {
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("session_allowed".to_string(), json!(true));
+                    obj.insert("session_allow_key".to_string(), json!(sa.allow_key));
+                    obj.insert("session_allow_label".to_string(), json!(sa.label));
+                }
+            }
+            (code, v)
+        }
         Some(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, json!({ "ok": false, "error": e, "code": "storage_error" })),
         None => (StatusCode::INTERNAL_SERVER_ERROR, json!({ "ok": false, "error": "Something went wrong while recording your decision. Please try again.", "code": "internal" })),
     };

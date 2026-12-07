@@ -5,6 +5,7 @@ import {
   checkLocalMachine,
   claimPairCode,
   clearArtifactCache,
+  clearSessionAllows,
   clearToken,
   createCustomRoutine,
   createThread,
@@ -14,6 +15,7 @@ import {
   fetchActivity,
   fetchApproval,
   fetchApprovals,
+  fetchSessionAllows,
   fetchCustomRoutineRuns,
   fetchCustomRoutines,
   fetchHealth,
@@ -452,8 +454,12 @@ const state = {
   approvals: [],
   activeTurnApprovalId: "",
   decidingApprovalId: "",
+  decidingApprovalSession: false,
   confirmingApproval: null,
   approvalErrors: {},
+  chatSessionAllows: [],
+  chatSessionAllowsResetting: false,
+  chatSessionAllowsUnsupported: false,
   // A waiting Workbench run's card: the run route (folders and agents) and the person's choices.
   runCardRoute: null,
   runCardRouteAt: 0,
@@ -894,6 +900,8 @@ function syncSignInRememberDefault() {
 let pendingPairCode = "";
 // Set when the address held a connect link that could not be read.
 let pairLinkProblem = "";
+// Monotonic guard so a stale GET /session-allows never overwrites a newer Reset or thread switch.
+let sessionAllowsSeq = 0;
 
 const PAIR_LINK_INCOMPLETE =
   "This link is not complete. Copy the whole link from `eva connect`, or paste its code below.";
@@ -2082,8 +2090,12 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       streaming: state.chatStreaming,
       draft: state.chatDraft,
       decidingApprovalId: state.decidingApprovalId,
+      decidingApprovalSession: state.decidingApprovalSession,
       confirmingApproval: state.confirmingApproval,
       approvalErrors: state.approvalErrors,
+      sessionAllows: state.chatSessionAllows,
+      resettingSessionAllows: state.chatSessionAllowsResetting,
+      onResetSessionAllows: (allowKey) => handleResetSessionAllows(allowKey),
       onSelectDot: (dotId) => selectChatDot(dotId),
       onSelectThread: (threadId) => selectChatThread(threadId),
       onNewThread: () => startNewChat(),
@@ -2103,7 +2115,8 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
         state.confirmingApproval = null;
         renderCurrentRoute();
       },
-      onConfirmDecideApproval: (id, decision, note, overrides) => handleDecideApproval(id, decision, note, overrides),
+      onConfirmDecideApproval: (id, decision, note, overrides, opts) =>
+        handleDecideApproval(id, decision, note, overrides, opts),
       runRoute: state.runCardRoute,
       approvalRunChoices: state.approvalRunChoices,
       // Kept for redraws; the card itself already shows the choice, so nothing is redrawn here.
@@ -3299,6 +3312,9 @@ async function selectChatDot(dotId) {
   state.chatHasDefaultMessages = false;
   state.chatMessages = [];
   state.chatThreads = [];
+  sessionAllowsSeq += 1;
+  state.chatSessionAllows = [];
+  state.chatSessionAllowsResetting = false;
   persistChatSelection();
   await loadChatData({ silent: false });
 }
@@ -3310,6 +3326,9 @@ async function selectChatThread(threadId) {
   state.chatNewDraft = false;
   state.chatThreadId = threadId;
   state.chatMessages = [];
+  sessionAllowsSeq += 1;
+  state.chatSessionAllows = [];
+  state.chatSessionAllowsResetting = false;
   persistChatSelection();
   await loadChatData({ silent: false });
 }
@@ -3332,6 +3351,9 @@ function startNewChat(projectId) {
   state.chatNewDraft = true;
   state.chatThreadId = "";
   state.chatMessages = [];
+  sessionAllowsSeq += 1;
+  state.chatSessionAllows = [];
+  state.chatSessionAllowsResetting = false;
   state.chatError = "";
   persistChatSelection();
   if (state.route.name === "chat") {
@@ -3483,6 +3505,33 @@ async function loadChatData({ silent = false, refreshOverview = false } = {}) {
     } catch (_err) {
       // Older daemons do not serve /api/questions; leave pending questions empty.
       state.chatPendingQuestions = [];
+    }
+    if (
+      !state.chatNewDraft &&
+      state.chatThreadId &&
+      serverMsgs.length > 0 &&
+      !state.chatSessionAllowsUnsupported &&
+      (!state.health || healthHasFeature("session_tool_allows"))
+    ) {
+      const seq = ++sessionAllowsSeq;
+      try {
+        const allowRes = await fetchSessionAllows(state.chatDotId, apiThreadId);
+        if (seq !== sessionAllowsSeq) {
+          // A newer reset or thread switch superseded this fetch.
+        } else if (allowRes && allowRes.unsupported) {
+          state.chatSessionAllowsUnsupported = true;
+          state.chatSessionAllows = [];
+        } else {
+          state.chatSessionAllows = Array.isArray(allowRes && allowRes.allows)
+            ? allowRes.allows
+            : [];
+        }
+      } catch (_err) {
+        if (seq === sessionAllowsSeq) state.chatSessionAllows = [];
+      }
+    } else if (state.chatNewDraft || !state.chatThreadId) {
+      sessionAllowsSeq += 1;
+      state.chatSessionAllows = [];
     }
     const hasPendingHarness = state.approvals.some(
       (a) => a && a.status === "pending" && String(a.kind || "").toLowerCase() === "harness_tool",
@@ -4001,27 +4050,116 @@ async function sendChatMessage(rawText) {
   }
 }
 
-async function handleDecideApproval(id, decision, note = "", overrides = null) {
+function activeApiThreadId() {
+  return state.chatThreadId === DEFAULT_THREAD_ID ? "" : state.chatThreadId || "";
+}
+
+async function refreshChatSessionAllows({ dotId = state.chatDotId, threadId = activeApiThreadId() } = {}) {
+  if (state.needsSignIn || state.chatSessionAllowsUnsupported) return;
+  if (state.health && !healthHasFeature("session_tool_allows")) return;
+  if (state.chatNewDraft || !state.chatThreadId) {
+    sessionAllowsSeq += 1;
+    state.chatSessionAllows = [];
+    return;
+  }
+  const seq = ++sessionAllowsSeq;
+  try {
+    const res = await fetchSessionAllows(dotId, threadId);
+    if (seq !== sessionAllowsSeq) return;
+    if (res && res.unsupported) {
+      state.chatSessionAllowsUnsupported = true;
+      state.chatSessionAllows = [];
+    } else if (dotId === state.chatDotId && threadId === activeApiThreadId()) {
+      state.chatSessionAllows = Array.isArray(res && res.allows) ? res.allows : [];
+    }
+  } catch (_err) {
+    // Ignore quiet session-allows refresh errors.
+  }
+}
+
+async function handleResetSessionAllows(allowKey = "") {
+  if (state.needsSignIn || state.chatSessionAllowsResetting) return;
+  const dotId = state.chatDotId;
+  const threadId = activeApiThreadId();
+  sessionAllowsSeq += 1;
+  state.chatSessionAllowsResetting = true;
+  if (state.route.name === "chat") renderCurrentRoute();
+  try {
+    await clearSessionAllows(dotId, threadId, allowKey);
+    if (dotId === state.chatDotId && threadId === activeApiThreadId()) {
+      if (allowKey) {
+        state.chatSessionAllows = state.chatSessionAllows.filter(
+          (a) => a && a.allow_key !== allowKey,
+        );
+      } else {
+        state.chatSessionAllows = [];
+      }
+      announce("Cleared tools allowed for this chat.");
+    }
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    state.chatError = err && err.message ? err.message : "Could not reset allowed tools.";
+  } finally {
+    state.chatSessionAllowsResetting = false;
+    if (!state.needsSignIn && state.route.name === "chat") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+async function handleDecideApproval(id, decision, note = "", overrides = null, opts = null) {
   if (!id || state.decidingApprovalId) return;
+  const allowSession = Boolean(opts && opts.allowSession && decision === "approve");
   state.decidingApprovalId = id;
+  state.decidingApprovalSession = allowSession;
   state.confirmingApproval = null;
   state.approvalErrors = { ...state.approvalErrors, [id]: "" };
   renderCurrentRoute();
 
   try {
     // Overrides (a run's changed folder or agent) go only with an approval.
-    const res = await decideApproval(id, decision, note, decision === "approve" ? overrides : null);
+    const res = await decideApproval(
+      id,
+      decision,
+      note,
+      decision === "approve" ? overrides : null,
+      allowSession ? { allowSession: true } : null,
+    );
     const updatedCard = res && (res.card || res.approval) ? res.card || res.approval : null;
+    const sessionAllowed = Boolean(allowSession || (res && res.session_allowed));
     const applyUpdate = (card) => {
       if (!card || card.id !== id) return card;
-      if (updatedCard) return { ...updatedCard, _shownInChat: true };
+      if (updatedCard) {
+        return {
+          ...updatedCard,
+          decision_note:
+            updatedCard.decision_note || (sessionAllowed ? "Allowed for this chat" : updatedCard.decision_note),
+          _sessionAllowed: sessionAllowed || undefined,
+          _shownInChat: true,
+        };
+      }
       return {
         ...card,
         status: decision === "approve" ? "approved" : "declined",
-        decision_note: note && note.trim() ? note.trim() : card.decision_note,
+        decision_note:
+          note && note.trim()
+            ? note.trim()
+            : sessionAllowed
+              ? "Allowed for this chat"
+              : card.decision_note,
+        _sessionAllowed: sessionAllowed || undefined,
         _shownInChat: true,
       };
     };
+    const existingCard =
+      updatedCard ||
+      state.approvals.find((a) => a && a.id === id) ||
+      (state.chatStreaming &&
+        Array.isArray(state.chatStreaming.approvals) &&
+        state.chatStreaming.approvals.find((a) => a && a.id === id)) ||
+      (state.chatStreaming && state.chatStreaming.approval && state.chatStreaming.approval.id === id
+        ? state.chatStreaming.approval
+        : null);
     state.approvals = state.approvals.map(applyUpdate);
     if (state.approvalRunChoices[id]) {
       const { [id]: _done, ...rest } = state.approvalRunChoices;
@@ -4046,6 +4184,29 @@ async function handleDecideApproval(id, decision, note = "", overrides = null) {
         approvals: hasArr ? m.approvals.map(applyUpdate) : m.approvals,
       };
     });
+    if (sessionAllowed) {
+      const payload = parseApprovalPayloadSafe(existingCard);
+      const allowKey =
+        (res && typeof res.session_allow_key === "string" && res.session_allow_key.trim()) ||
+        (payload && typeof payload.session_allow_key === "string" && payload.session_allow_key.trim()) ||
+        "";
+      const allowLabel =
+        (res && typeof res.session_allow_label === "string" && res.session_allow_label.trim()) ||
+        (payload && typeof payload.session_allow_label === "string" && payload.session_allow_label.trim()) ||
+        allowKey;
+      if (allowKey) {
+        const filtered = state.chatSessionAllows.filter((a) => a && a.allow_key !== allowKey);
+        state.chatSessionAllows = [
+          ...filtered,
+          { allow_key: allowKey, label: allowLabel, created_at: new Date().toISOString() },
+        ];
+      }
+      refreshChatSessionAllows().then(() => {
+        if (!state.needsSignIn && state.route.name === "chat") {
+          renderCurrentRoute();
+        }
+      });
+    }
     updateChatBadge();
   } catch (err) {
     if (err && err.unauthorized) return;
@@ -4055,6 +4216,7 @@ async function handleDecideApproval(id, decision, note = "", overrides = null) {
     };
   } finally {
     state.decidingApprovalId = "";
+    state.decidingApprovalSession = false;
     if (!state.needsSignIn && state.route.name === "chat") {
       renderCurrentRoute();
     }
@@ -4070,6 +4232,9 @@ function openChatThread(agentId, threadId) {
   state.chatNewDraft = false;
   state.chatLoaded = false;
   state.chatMessages = [];
+  sessionAllowsSeq += 1;
+  state.chatSessionAllows = [];
+  state.chatSessionAllowsResetting = false;
   state.chatError = "";
   persistChatSelection();
   if (window.location.hash !== "#/") {
@@ -7903,7 +8068,13 @@ function performSignOut() {
   state.chatLoaded = false;
   state.approvals = [];
   state.activeTurnApprovalId = "";
+  state.decidingApprovalId = "";
+  state.decidingApprovalSession = false;
   state.confirmingApproval = null;
+  sessionAllowsSeq += 1;
+  state.chatSessionAllows = [];
+  state.chatSessionAllowsResetting = false;
+  state.chatSessionAllowsUnsupported = false;
   updateChatBadge();
   state.bringChatReport = null;
   state.bringChatError = "";

@@ -147,6 +147,40 @@ pub struct AuditEntry {
     pub created_at: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatSessionAllow {
+    pub dot_id: String,
+    pub thread_id: String,
+    pub allow_key: String,
+    pub label: String,
+    pub created_at: String,
+}
+
+pub(crate) fn upsert_chat_session_allow_on_conn(
+    conn: &Connection,
+    dot_id: &str,
+    thread_id: &str,
+    allow_key: &str,
+    label: &str,
+    created_at: &str,
+) -> Result<(), String> {
+    let dot = dot_id.trim();
+    let thread = thread_id.trim();
+    let key = allow_key.trim();
+    if dot.is_empty() || key.is_empty() {
+        return Err("dot_id and allow_key must be non-empty".to_string());
+    }
+    let clean_label = label.trim();
+    let final_label = if clean_label.is_empty() { key } else { clean_label };
+    conn.execute(
+        "INSERT OR REPLACE INTO chat_session_allows (dot_id, thread_id, allow_key, label, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![dot, thread, key, final_label, created_at],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct EvaDb {
     path: PathBuf,
@@ -243,6 +277,14 @@ impl EvaDb {
                 action TEXT NOT NULL,
                 detail TEXT NOT NULL,
                 created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS chat_session_allows (
+                dot_id TEXT NOT NULL,
+                thread_id TEXT NOT NULL,
+                allow_key TEXT NOT NULL,
+                label TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (dot_id, thread_id, allow_key)
             );",
         )
         .map_err(|e| format!("SQLite schema init failed: {e}"))?;
@@ -848,6 +890,92 @@ impl EvaDb {
             .map_err(|e| e.to_string())?;
         Ok(rows.flatten().collect())
     }
+
+    #[allow(dead_code)]
+    pub fn add_chat_session_allow(
+        &self,
+        dot_id: &str,
+        thread_id: &str,
+        allow_key: &str,
+        label: &str,
+    ) -> Result<(), String> {
+        let conn = self.conn()?;
+        upsert_chat_session_allow_on_conn(&conn, dot_id, thread_id, allow_key, label, &now_iso())
+    }
+
+    pub fn has_chat_session_allow(&self, dot_id: &str, thread_id: &str, allow_key: &str) -> bool {
+        let dot = dot_id.trim();
+        let thread = thread_id.trim();
+        let key = allow_key.trim();
+        if dot.is_empty() || key.is_empty() {
+            return false;
+        }
+        let Ok(conn) = self.conn() else {
+            return false;
+        };
+        conn.query_row(
+            "SELECT 1 FROM chat_session_allows WHERE dot_id = ?1 AND thread_id = ?2 AND allow_key = ?3 LIMIT 1",
+            params![dot, thread, key],
+            |_| Ok(()),
+        )
+        .is_ok()
+    }
+
+    pub fn list_chat_session_allows(
+        &self,
+        dot_id: &str,
+        thread_id: &str,
+    ) -> Result<Vec<ChatSessionAllow>, String> {
+        let dot = dot_id.trim();
+        let thread = thread_id.trim();
+        let conn = self.conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT dot_id, thread_id, allow_key, label, created_at
+                 FROM chat_session_allows
+                 WHERE dot_id = ?1 AND thread_id = ?2
+                 ORDER BY created_at ASC, allow_key ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![dot, thread], |r| {
+                Ok(ChatSessionAllow {
+                    dot_id: r.get(0)?,
+                    thread_id: r.get(1)?,
+                    allow_key: r.get(2)?,
+                    label: r.get(3)?,
+                    created_at: r.get(4)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(rows.flatten().collect())
+    }
+
+    pub fn clear_chat_session_allows(
+        &self,
+        dot_id: &str,
+        thread_id: &str,
+        allow_key: Option<&str>,
+    ) -> Result<usize, String> {
+        let dot = dot_id.trim();
+        let thread = thread_id.trim();
+        let conn = self.conn()?;
+        let deleted = match allow_key.map(str::trim).filter(|k| !k.is_empty()) {
+            Some(key) => conn
+                .execute(
+                    "DELETE FROM chat_session_allows WHERE dot_id = ?1 AND thread_id = ?2 AND allow_key = ?3",
+                    params![dot, thread, key],
+                )
+                .map_err(|e| e.to_string())?,
+            None => conn
+                .execute(
+                    "DELETE FROM chat_session_allows WHERE dot_id = ?1 AND thread_id = ?2",
+                    params![dot, thread],
+                )
+                .map_err(|e| e.to_string())?,
+        };
+        Ok(deleted)
+    }
 }
 
 #[cfg(test)]
@@ -1225,6 +1353,57 @@ mod tests {
         assert_eq!(audit_count, 1);
 
         drop(conn);
+        let _ = std::fs::remove_file(tmp);
+    }
+
+    #[test]
+    fn chat_session_allows_crud_and_thread_isolation() {
+        let tmp = std::env::temp_dir().join(format!("eva-session-allows-{}.db", Uuid::new_v4()));
+        let db = EvaDb::open(tmp.clone()).unwrap();
+
+        assert!(!db.has_chat_session_allow("forge", "th-1", "cmd:cargo"));
+        assert!(db.list_chat_session_allows("forge", "th-1").unwrap().is_empty());
+
+        db.add_chat_session_allow("forge", "th-1", "cmd:cargo", "cargo commands").unwrap();
+        db.add_chat_session_allow(
+            "forge",
+            "th-1",
+            "plugin:blender:execute_blender_code",
+            "Blender: execute_blender_code",
+        )
+        .unwrap();
+        db.add_chat_session_allow("forge", "th-2", "tool:write_file", "file writes").unwrap();
+        db.add_chat_session_allow("eva", "th-1", "tool:send_file", "sending files").unwrap();
+
+        // Isolated per (dot_id, thread_id).
+        assert!(db.has_chat_session_allow("forge", "th-1", "cmd:cargo"));
+        assert!(db.has_chat_session_allow("forge", "th-1", "plugin:blender:execute_blender_code"));
+        assert!(!db.has_chat_session_allow("forge", "th-1", "tool:write_file"));
+        assert!(!db.has_chat_session_allow("forge", "th-2", "cmd:cargo"));
+        assert!(!db.has_chat_session_allow("eva", "th-1", "cmd:cargo"));
+        assert!(db.has_chat_session_allow("eva", "th-1", "tool:send_file"));
+
+        // Upserting same key updates label without duplicating rows.
+        db.add_chat_session_allow("forge", "th-1", "cmd:cargo", "Cargo CLI").unwrap();
+        let listed = db.list_chat_session_allows("forge", "th-1").unwrap();
+        assert_eq!(listed.len(), 2);
+        let cargo_row = listed.iter().find(|r| r.allow_key == "cmd:cargo").unwrap();
+        assert_eq!(cargo_row.label, "Cargo CLI");
+        assert!(!cargo_row.created_at.is_empty());
+
+        // Clear single key.
+        assert_eq!(db.clear_chat_session_allows("forge", "th-1", Some("cmd:cargo")).unwrap(), 1);
+        assert!(!db.has_chat_session_allow("forge", "th-1", "cmd:cargo"));
+        assert!(db.has_chat_session_allow("forge", "th-1", "plugin:blender:execute_blender_code"));
+        // Other thread and dot remain untouched.
+        assert!(db.has_chat_session_allow("forge", "th-2", "tool:write_file"));
+        assert!(db.has_chat_session_allow("eva", "th-1", "tool:send_file"));
+
+        // Clear all for thread.
+        assert_eq!(db.clear_chat_session_allows("forge", "th-1", None).unwrap(), 1);
+        assert!(db.list_chat_session_allows("forge", "th-1").unwrap().is_empty());
+        assert!(db.has_chat_session_allow("forge", "th-2", "tool:write_file"));
+
         let _ = std::fs::remove_file(tmp);
     }
 }

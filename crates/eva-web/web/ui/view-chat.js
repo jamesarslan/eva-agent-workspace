@@ -960,10 +960,83 @@ function buildRunChoices(card, run, { route, choice, inline, disabled, onRunChoi
   );
 }
 
+export function sessionAllowInfo(card, payload = null) {
+  const kind = String((card && card.kind) || "").toLowerCase();
+  if (kind !== "harness_tool") return null;
+  const parsed =
+    payload !== null && payload !== undefined
+      ? payload
+      : parseActionPayload(card && card.action_payload_json);
+  if (!parsed || typeof parsed !== "object") return null;
+  const key = typeof parsed.session_allow_key === "string" ? parsed.session_allow_key.trim() : "";
+  if (!key) return null;
+  const rawLabel =
+    typeof parsed.session_allow_label === "string" ? parsed.session_allow_label.trim() : "";
+  const label = rawLabel || (typeof parsed.tool === "string" && parsed.tool.trim()) || "this tool";
+  return { key, label };
+}
+
+export function buildSessionAllowsBar(allows, { resetting = false, onReset = null } = {}) {
+  const list = Array.isArray(allows) ? allows.filter((a) => a && a.allow_key) : [];
+  if (!list.length) return null;
+  const count = list.length;
+  const summary =
+    count === 1 ? "1 tool allowed in this chat" : count + " tools allowed in this chat";
+  const labels = list
+    .map((a) => String(a.label || a.allow_key || "").trim())
+    .filter(Boolean);
+  const tooltip = labels.length
+    ? "Allowed for this chat: " + labels.join(", ") + ". Click to reset."
+    : "Click to reset session tool approvals for this chat.";
+
+  return el(
+    "div",
+    {
+      class: "chat-session-allows",
+      id: "chat-session-allows",
+      attrs: { role: "region", "aria-label": "Tools allowed for this chat" },
+    },
+    el(
+      "button",
+      {
+        class: "chat-session-allows-chip",
+        id: "chat-session-allows-reset",
+        type: "button",
+        disabled: Boolean(resetting),
+        attrs: {
+          title: tooltip,
+          "aria-label": summary + ". Reset",
+          "data-session-allow-count": String(count),
+        },
+        on: {
+          click: () => {
+            if (onReset && !resetting) onReset("");
+          },
+        },
+      },
+      el("span", { class: "chat-session-allows-dot", attrs: { "aria-hidden": "true" } }),
+      el("span", { class: "chat-session-allows-text", text: summary }),
+      el("span", { class: "chat-session-allows-sep", text: "·", attrs: { "aria-hidden": "true" } }),
+      el("span", {
+        class: "chat-session-allows-action",
+        text: resetting ? "Resetting…" : "Reset",
+      }),
+    ),
+  );
+}
+
+function isSessionAllowedCard(card) {
+  if (!card || typeof card !== "object") return false;
+  if (card._sessionAllowed === true) return true;
+  const note =
+    typeof card.decision_note === "string" ? card.decision_note.trim().toLowerCase() : "";
+  return note === "allowed for this chat";
+}
+
 function decidedOutcomeText(card) {
   const status = String((card && card.status) || "").toLowerCase();
   if (status === "approved" || status === "executed") {
-    return "You approved this";
+    return isSessionAllowedCard(card) ? "Allowed for this chat" : "You approved this";
   }
   if (status === "declined" || status === "denied" || status === "rejected") {
     return "You said no";
@@ -974,11 +1047,12 @@ function decidedOutcomeText(card) {
   return "Decision recorded";
 }
 
-function buildApprovalCard(
+export function buildApprovalCard(
   card,
   {
     dots = [],
     decidingId,
+    decidingSession = false,
     confirming,
     errorById,
     onRequestConfirm,
@@ -1164,6 +1238,7 @@ function buildApprovalCard(
       );
       root.append(confirmRow);
     } else {
+      const sessionAllow = isHarness ? sessionAllowInfo(card, payload) : null;
       root.append(
         el(
           "div",
@@ -1172,7 +1247,7 @@ function buildApprovalCard(
             class: "btn sm primary",
             type: "button",
             disabled: isBusy,
-            text: isBusy ? "Saving…" : "Approve",
+            text: isBusy && !decidingSession ? "Saving…" : "Approve",
             on: {
               click: () =>
                 isHarness
@@ -1180,6 +1255,26 @@ function buildApprovalCard(
                   : onRequestConfirm(card.id, "approve"),
             },
           }),
+          sessionAllow
+            ? el("button", {
+                class: "btn sm quiet approval-session-btn",
+                type: "button",
+                disabled: isBusy,
+                text: isBusy && decidingSession ? "Saving…" : "Allow for this chat",
+                attrs: {
+                  "data-action": "approve-session",
+                  title:
+                    "Allow " +
+                    sessionAllow.label +
+                    " for the rest of this chat without asking again",
+                  "aria-label": "Allow " + sessionAllow.label + " for this chat",
+                },
+                on: {
+                  click: () =>
+                    onConfirmDecide(card.id, "approve", "", null, { allowSession: true }),
+                },
+              })
+            : null,
           el("button", {
             class: "btn sm",
             type: "button",
@@ -1191,13 +1286,15 @@ function buildApprovalCard(
       );
     }
   } else {
-    const outcome = el("p", { class: "approval-card-outcome", text: decidedOutcomeText(card) });
+    const outcomeText = decidedOutcomeText(card);
+    const outcome = el("p", { class: "approval-card-outcome", text: outcomeText });
     root.append(outcome);
-    if (card.decision_note && String(card.decision_note).trim()) {
+    const noteText = card.decision_note ? String(card.decision_note).trim() : "";
+    if (noteText && noteText.toLowerCase() !== outcomeText.toLowerCase()) {
       root.append(
         el("p", {
           class: "approval-card-note",
-          text: "Note: " + String(card.decision_note).trim(),
+          text: "Note: " + noteText,
         }),
       );
     }
@@ -2912,8 +3009,12 @@ export function renderChat(
     streaming,
     draft,
     decidingApprovalId,
+    decidingApprovalSession = false,
     confirmingApproval,
     approvalErrors,
+    sessionAllows = [],
+    resettingSessionAllows = false,
+    onResetSessionAllows = null,
     onSelectDot,
     onSelectThread,
     onNewThread,
@@ -3042,6 +3143,12 @@ export function renderChat(
   const strip = buildAttentionStrip(runsData);
   if (strip) view.append(strip);
 
+  const sessionAllowsBar = buildSessionAllowsBar(sessionAllows, {
+    resetting: resettingSessionAllows,
+    onReset: onResetSessionAllows,
+  });
+  if (sessionAllowsBar) view.append(sessionAllowsBar);
+
   const msgList = Array.isArray(messages) ? messages : [];
   const inlineApprovalIds = new Set();
   for (const m of msgList) {
@@ -3077,6 +3184,7 @@ export function renderChat(
   const approvalProps = {
     dots,
     decidingId: decidingApprovalId,
+    decidingSession: Boolean(decidingApprovalSession),
     confirming: confirmingApproval,
     errorById: approvalErrors,
     onRequestConfirm: onRequestConfirmApproval,

@@ -822,8 +822,90 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: var(--space-3);
+  gap: var(--space-2) var(--space-3);
   margin-top: var(--space-1);
+  min-width: 0;
+}
+
+.approval-session-btn {
+  border-color: var(--border);
+  color: var(--text-muted);
+  white-space: normal;
+  text-align: center;
+  max-width: 100%;
+}
+
+.approval-session-btn:hover:not(:disabled) {
+  color: var(--text);
+  border-color: var(--border-strong);
+  background: var(--surface-hover);
+}
+
+/* Active session-scoped tool allowances chip */
+.chat-session-allows {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.chat-session-allows-chip {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px 11px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  color: var(--text-muted);
+  font: inherit;
+  font-size: var(--text-xs);
+  line-height: 1.4;
+  cursor: pointer;
+  transition: background var(--ease), border-color var(--ease), color var(--ease);
+}
+
+.chat-session-allows-chip:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.chat-session-allows-chip:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.chat-session-allows-chip:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.chat-session-allows-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--ok);
+}
+
+.chat-session-allows-text {
+  color: var(--text);
+  font-weight: var(--weight-medium);
+  overflow-wrap: anywhere;
+}
+
+.chat-session-allows-sep {
+  opacity: 0.6;
+}
+
+.chat-session-allows-action {
+  color: var(--link);
+  font-weight: var(--weight-medium);
 }
 
 .approval-confirm {

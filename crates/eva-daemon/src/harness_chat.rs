@@ -327,6 +327,8 @@ struct ApprovalPrompt {
     fingerprint: String,
     /// Normalized `(tool, trimmed arguments)` key for detecting repeat requests in one turn.
     step_key: String,
+    /// Optional `(allow_key, label)` enabling "Allow for this chat" session-scoped approvals.
+    session_allow: Option<(String, String)>,
 }
 
 #[derive(Default)]
@@ -356,6 +358,7 @@ struct ApprovalContext {
     notices: Arc<Mutex<Vec<MessageNotice>>>,
     timed_out: Arc<AtomicBool>,
     state: Arc<Mutex<ApprovalTurnState>>,
+    lane_read_only: Arc<AtomicBool>,
     #[cfg(test)]
     tg_override: Option<Arc<crate::telegram::Tg>>,
 }
@@ -412,6 +415,30 @@ impl ApprovalContext {
             }
         }
 
+        if !takes_changes && !self.lane_read_only.load(Ordering::Relaxed) {
+            if let Some((ref allow_key, ref allow_label)) = prompt.session_allow {
+                if self
+                    .db
+                    .has_chat_session_allow(&self.dot_id, &self.thread_id, allow_key)
+                {
+                    self.db.append_audit(
+                        &self.actor,
+                        "approval_session_auto_allowed",
+                        &format!(
+                            "dot={} thread={} tool={} allow_key={} label={}",
+                            self.dot_id, self.thread_id, prompt.tool, allow_key, allow_label
+                        ),
+                    );
+                    let _ = self.ui_tx.send(UiMsg::Progress(
+                        "tools".to_string(),
+                        prompt.summary.clone(),
+                        None,
+                    ));
+                    return (ApprovalDecision::Allow, None);
+                }
+            }
+        }
+
         // When the wait below ends and no answer counts as no. Taken before the wait starts and
         // cut to whole seconds, so it is never later than the real end.
         let expires_at = chrono::Duration::from_std(self.wait_timeout)
@@ -428,6 +455,10 @@ impl ApprovalContext {
             "turn_id": self.turn_id,
             "expires_at": expires_at,
         });
+        if let Some((ref allow_key, ref allow_label)) = prompt.session_allow {
+            payload["session_allow_key"] = json!(allow_key);
+            payload["session_allow_label"] = json!(allow_label);
+        }
         if let Some(run) = run {
             payload["run"] = run;
         }
@@ -746,8 +777,82 @@ fn format_args_body(args: &Value) -> String {
     }
 }
 
+pub(crate) fn session_allow_for_plugin_tool(
+    plugin_key: &str,
+    plugin_name: &str,
+    tool_name: &str,
+    tool_title: &str,
+) -> Option<(String, String)> {
+    let key_part = plugin_key.trim().to_ascii_lowercase();
+    let tool_part = tool_name.trim();
+    if key_part.is_empty() || tool_part.is_empty() {
+        return None;
+    }
+    let pname = plugin_name.trim();
+    let ttitle = tool_title.trim();
+    let label = if pname.is_empty() {
+        one_line(if ttitle.is_empty() { tool_part } else { ttitle })
+    } else if ttitle.is_empty() {
+        one_line(&format!("{pname}: {tool_part}"))
+    } else {
+        one_line(&format!("{pname}: {ttitle}"))
+    };
+    Some((format!("plugin:{key_part}:{tool_part}"), label))
+}
+
+pub(crate) fn session_allow_for_run_command(args: &Value) -> Option<(String, String)> {
+    let raw = args.get("program").and_then(Value::as_str)?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    // Cross-platform basename extraction so Windows paths work on Linux and vice versa.
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+    if base.is_empty() {
+        return None;
+    }
+    let lower = base.to_ascii_lowercase();
+    let prog = lower
+        .strip_suffix(".exe")
+        .or_else(|| lower.strip_suffix(".cmd"))
+        .or_else(|| lower.strip_suffix(".bat"))
+        .or_else(|| lower.strip_suffix(".com"))
+        .unwrap_or(&lower)
+        .trim();
+    if prog.is_empty() || prog.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    const DENIED_PROGRAMS: &[&str] = &[
+        "sh", "bash", "zsh", "fish", "dash", "ash", "ksh", "csh", "tcsh",
+        "cmd", "powershell", "pwsh",
+        "sudo", "su", "doas", "runas",
+        "rm", "rmdir", "del", "erase", "dd", "mkfs", "format", "fdisk", "parted",
+        "shutdown", "reboot", "poweroff", "halt",
+        "kill", "pkill", "killall", "taskkill",
+        "chmod", "chown", "icacls", "takeown",
+        "eval", "exec", "env", "xargs",
+    ];
+    if DENIED_PROGRAMS.contains(&prog) || prog.starts_with("mkfs.") {
+        return None;
+    }
+    Some((format!("cmd:{prog}"), format!("{prog} commands")))
+}
+
+pub(crate) fn session_allow_for_builtin_tool(
+    tool_name: &str,
+    args: &Value,
+) -> Option<(String, String)> {
+    match tool_name {
+        "run_command" => session_allow_for_run_command(args),
+        "write_file" => Some(("tool:write_file".to_string(), "file writes".to_string())),
+        "edit_file" => Some(("tool:edit_file".to_string(), "file edits".to_string())),
+        "send_file" => Some(("tool:send_file".to_string(), "sending files".to_string())),
+        _ => None,
+    }
+}
+
 fn prompt_for_builtin_tool(req: &ApprovalRequest, workspace: &Path) -> ApprovalPrompt {
     let step_key = approval_step_key(&req.tool_name, &req.arguments);
+    let session_allow = session_allow_for_builtin_tool(&req.tool_name, &req.arguments);
     match req.tool_name.as_str() {
         "run_command" => {
             let folder = workspace
@@ -769,6 +874,7 @@ fn prompt_for_builtin_tool(req: &ApprovalRequest, workspace: &Path) -> ApprovalP
                 detail,
                 fingerprint: format!("run_command:{}", canonical_json(&req.arguments)),
                 step_key,
+                session_allow,
             }
         }
         "write_file" => {
@@ -804,6 +910,7 @@ fn prompt_for_builtin_tool(req: &ApprovalRequest, workspace: &Path) -> ApprovalP
                 detail,
                 fingerprint: format!("write_file:{}", canonical_json(&req.arguments)),
                 step_key,
+                session_allow,
             }
         }
         "edit_file" => {
@@ -848,6 +955,7 @@ fn prompt_for_builtin_tool(req: &ApprovalRequest, workspace: &Path) -> ApprovalP
                 detail,
                 fingerprint: format!("edit_file:{}", canonical_json(&req.arguments)),
                 step_key,
+                session_allow,
             }
         }
         _ => {
@@ -867,6 +975,7 @@ fn prompt_for_builtin_tool(req: &ApprovalRequest, workspace: &Path) -> ApprovalP
                 detail,
                 fingerprint: format!("{}:{}", req.tool_name, canonical_json(&req.arguments)),
                 step_key,
+                session_allow,
             }
         }
     }
@@ -1401,6 +1510,12 @@ impl PluginSession {
                             "Plugin: {plugin_name}\nTool: {tool_title}\nArguments:\n{args_body}"
                         );
                         let tool_id = format!("{norm_key}__{norm_tool}");
+                        let session_allow = session_allow_for_plugin_tool(
+                            &loaded_key,
+                            &plugin_name,
+                            norm_tool,
+                            &tool_title,
+                        );
                         let prompt = ApprovalPrompt {
                             tool: tool_id.clone(),
                             event_tool_name: "use_plugin_tool".to_string(),
@@ -1414,6 +1529,7 @@ impl PluginSession {
                                 canonical_json(&arguments)
                             ),
                             step_key: approval_step_key(&tool_id, &arguments),
+                            session_allow,
                         };
                         match approval_ctx.ask(prompt) {
                             ApprovalDecision::Allow => {
@@ -2150,6 +2266,7 @@ impl Tool for StartWorkbenchRunTool {
                         detail: body,
                         fingerprint: format!("start_workbench_run:{}", canonical_json(&args)),
                         step_key: approval_step_key("start_workbench_run", &args),
+                        session_allow: None,
                     };
                     match approval_ctx.ask_with_changes(prompt, Some(run)) {
                         (ApprovalDecision::Allow, None) => {}
@@ -2577,6 +2694,7 @@ impl Tool for SendFileTool {
                     detail: body,
                     fingerprint: format!("send_file:{}", canonical_json(&args)),
                     step_key: approval_step_key("send_file", &args),
+                    session_allow: session_allow_for_builtin_tool("send_file", &args),
                 };
                 if let ApprovalDecision::Deny(reason) = approval_ctx.ask(prompt) {
                     let msg = match reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -3713,6 +3831,7 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         notices: Arc::clone(&notices_shared),
         timed_out: Arc::clone(&approval_timed_out),
         state: Arc::clone(&approval_state),
+        lane_read_only: Arc::clone(&lane_read_only),
         #[cfg(test)]
         tg_override: None,
     };
@@ -6161,6 +6280,7 @@ mod tests {
             notices: Arc::new(Mutex::new(Vec::new())),
             timed_out: Arc::new(AtomicBool::new(false)),
             state: Arc::new(Mutex::new(ApprovalTurnState::default())),
+            lane_read_only: Arc::new(AtomicBool::new(false)),
             tg_override: Some(Arc::clone(&tg)),
         };
         let ask_handle = std::thread::spawn(move || {
@@ -6174,6 +6294,7 @@ mod tests {
                 action_label: "start Workbench run in demo-repo".to_string(),
                 step_key: "wb:demo-repo".to_string(),
                 fingerprint: "fp-wb-1".to_string(),
+                session_allow: None,
             })
         });
 
@@ -6227,6 +6348,7 @@ mod tests {
             notices: Arc::new(Mutex::new(Vec::new())),
             timed_out: Arc::new(AtomicBool::new(false)),
             state: Arc::new(Mutex::new(ApprovalTurnState::default())),
+            lane_read_only: Arc::new(AtomicBool::new(false)),
             tg_override: Some(Arc::clone(&tg)),
         };
         let ask_handle2 = std::thread::spawn(move || {
@@ -6240,6 +6362,7 @@ mod tests {
                 action_label: "run cargo test".to_string(),
                 step_key: "cmd:cargo test".to_string(),
                 fingerprint: "fp-cmd-2".to_string(),
+                session_allow: None,
             })
         });
         let approval_id2 = match ui_rx2.recv_timeout(Duration::from_secs(2)).unwrap() {
@@ -6287,6 +6410,7 @@ mod tests {
             notices: Arc::new(Mutex::new(Vec::new())),
             timed_out: Arc::new(AtomicBool::new(false)),
             state: Arc::new(Mutex::new(ApprovalTurnState::default())),
+            lane_read_only: Arc::new(AtomicBool::new(false)),
             tg_override: Some(Arc::clone(&tg)),
         };
         let ask_handle3 = std::thread::spawn(move || {
@@ -6300,6 +6424,7 @@ mod tests {
                 action_label: "run lint".to_string(),
                 step_key: "cmd:lint".to_string(),
                 fingerprint: "fp-cmd-3".to_string(),
+                session_allow: None,
             })
         });
         let approval_id3 = match ui_rx3.recv_timeout(Duration::from_secs(2)).unwrap() {
@@ -6383,6 +6508,7 @@ mod tests {
             notices: Arc::new(Mutex::new(Vec::new())),
             timed_out: Arc::new(AtomicBool::new(false)),
             state: Arc::new(Mutex::new(ApprovalTurnState::default())),
+            lane_read_only: Arc::new(AtomicBool::new(false)),
             tg_override: None,
         };
         let h1 = std::thread::spawn(move || {
@@ -6396,6 +6522,7 @@ mod tests {
                 action_label: "run check".to_string(),
                 step_key: "cmd:check".to_string(),
                 fingerprint: "fp-off-1".to_string(),
+                session_allow: None,
             })
         });
         let id1 = match ui_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
@@ -6430,6 +6557,7 @@ mod tests {
             notices: Arc::new(Mutex::new(Vec::new())),
             timed_out: Arc::new(AtomicBool::new(false)),
             state: Arc::new(Mutex::new(ApprovalTurnState::default())),
+            lane_read_only: Arc::new(AtomicBool::new(false)),
             tg_override: None,
         };
         let h2 = std::thread::spawn(move || {
@@ -6443,6 +6571,7 @@ mod tests {
                 action_label: "run check 2".to_string(),
                 step_key: "cmd:check2".to_string(),
                 fingerprint: "fp-off-2".to_string(),
+                session_allow: None,
             })
         });
         let id2 = match ui_rx2.recv_timeout(Duration::from_secs(2)).unwrap() {
@@ -7201,6 +7330,7 @@ mod tests {
                 notices: Arc::clone(&notices),
                 timed_out: Arc::new(AtomicBool::new(false)),
                 state: Arc::new(Mutex::new(ApprovalTurnState::default())),
+                lane_read_only: Arc::new(AtomicBool::new(read_only_lane)),
                 tg_override: Some(Arc::clone(&self.tg)),
             };
             let tool = SendFileTool {
@@ -7707,6 +7837,7 @@ mod tests {
             notices: Arc::clone(&notices),
             timed_out: Arc::new(AtomicBool::new(false)),
             state: Arc::new(Mutex::new(ApprovalTurnState::default())),
+            lane_read_only: Arc::new(AtomicBool::new(false)),
             tg_override: None,
         };
         let send_tool = SendFileTool {
@@ -7764,6 +7895,157 @@ mod tests {
             rel_out.content
         );
         assert_eq!(delivered.lock().unwrap().len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_allow_key_generation_accepts_concrete_tools_and_denies_shells_and_destructive_bins() {
+        // Plugin tool (e.g. Blender MCP).
+        assert_eq!(
+            session_allow_for_plugin_tool(
+                "Blender",
+                "Blender",
+                "execute_blender_code",
+                "execute_blender_code"
+            ),
+            Some((
+                "plugin:blender:execute_blender_code".to_string(),
+                "Blender: execute_blender_code".to_string()
+            ))
+        );
+        assert_eq!(session_allow_for_plugin_tool("", "Blender", "exec", "exec"), None);
+        assert_eq!(session_allow_for_plugin_tool("blender", "Blender", "", ""), None);
+
+        // Concrete non-shell commands (bare name, Unix path, Windows path + .exe, uppercase).
+        assert_eq!(
+            session_allow_for_builtin_tool("run_command", &json!({ "program": "cargo", "args": ["test"] })),
+            Some(("cmd:cargo".to_string(), "cargo commands".to_string()))
+        );
+        assert_eq!(
+            session_allow_for_builtin_tool("run_command", &json!({ "program": "/usr/local/bin/cargo" })),
+            Some(("cmd:cargo".to_string(), "cargo commands".to_string()))
+        );
+        assert_eq!(
+            session_allow_for_builtin_tool("run_command", &json!({ "program": r"C:\Users\dev\.cargo\bin\CARGO.EXE" })),
+            Some(("cmd:cargo".to_string(), "cargo commands".to_string()))
+        );
+
+        // Builtin file/delivery tools.
+        assert_eq!(
+            session_allow_for_builtin_tool("write_file", &json!({ "path": "a.txt", "content": "hi" })),
+            Some(("tool:write_file".to_string(), "file writes".to_string()))
+        );
+        assert_eq!(
+            session_allow_for_builtin_tool("edit_file", &json!({ "path": "a.txt" })),
+            Some(("tool:edit_file".to_string(), "file edits".to_string()))
+        );
+        assert_eq!(
+            session_allow_for_builtin_tool("send_file", &json!({ "path": "render.png" })),
+            Some(("tool:send_file".to_string(), "sending files".to_string()))
+        );
+        // Sensitive actions keep explicit approval.
+        assert_eq!(
+            session_allow_for_builtin_tool("start_workbench_run", &json!({ "task": "fix" })),
+            None
+        );
+
+        // Broad shells, privilege escalators, destructive binaries, and empty program must return None.
+        for denied in [
+            "",
+            "   ",
+            "sh",
+            "/bin/sh",
+            "bash",
+            "/usr/bin/bash",
+            "zsh",
+            "fish",
+            "dash",
+            "ash",
+            "cmd",
+            r"C:\Windows\System32\cmd.exe",
+            "powershell",
+            "PowerShell.exe",
+            "pwsh",
+            "pwsh.exe",
+            "sudo",
+            "su",
+            "doas",
+            "rm",
+            "/bin/rm",
+            "rmdir",
+            "dd",
+            "mkfs",
+            "mkfs.ext4",
+            "shutdown",
+            "reboot",
+            "kill",
+            "pkill",
+            "chmod",
+            "chown",
+            "eval",
+            "exec",
+            "env",
+            "xargs",
+        ] {
+            assert_eq!(
+                session_allow_for_builtin_tool("run_command", &json!({ "program": denied })),
+                None,
+                "expected None for denied program `{denied}`"
+            );
+        }
+    }
+
+    #[test]
+    fn session_allow_auto_allows_when_present_and_never_bypasses_read_only_lane() {
+        let dir = temp_dir("session-allow-gate");
+        let db = EvaDb::open(dir.join("eva.db")).unwrap();
+        crate::approvals_exec::init_schema(&db).unwrap();
+        db.add_chat_session_allow("forge", "th-1", "cmd:cargo", "cargo commands")
+            .unwrap();
+
+        let (ui_tx, _ui_rx) = mpsc::channel();
+        let make_ctx = |thread_id: &str, ro: bool, timeout_ms: u64| ApprovalContext {
+            cfg: EvaConfig::default(),
+            actor: "owner".to_string(),
+            db: db.clone(),
+            dot_id: "forge".to_string(),
+            thread_id: thread_id.to_string(),
+            turn_id: format!("turn-{}", uuid::Uuid::new_v4().simple()),
+            workspace_path: dir.clone(),
+            wait_timeout: Duration::from_millis(timeout_ms),
+            cancel: Arc::new(AtomicBool::new(false)),
+            ui_tx: ui_tx.clone(),
+            notices: Arc::new(Mutex::new(Vec::new())),
+            timed_out: Arc::new(AtomicBool::new(false)),
+            state: Arc::new(Mutex::new(ApprovalTurnState::default())),
+            lane_read_only: Arc::new(AtomicBool::new(ro)),
+            tg_override: None,
+        };
+        let make_prompt = || {
+            let req = ApprovalRequest {
+                tool_name: "run_command".to_string(),
+                kind: ToolKind::Command,
+                summary: "Run cargo check".to_string(),
+                arguments: json!({ "program": "cargo", "args": ["check"] }),
+            };
+            prompt_for_builtin_tool(&req, &dir)
+        };
+
+        // 1) Matching (dot_id, thread_id, allow_key) auto-allows immediately with ZERO approval cards.
+        let ctx_ok = make_ctx("th-1", false, 5_000);
+        assert_eq!(ctx_ok.ask(make_prompt()), ApprovalDecision::Allow);
+        assert!(db.list_approvals(20).unwrap().is_empty());
+        assert!(db
+            .list_audit(20)
+            .unwrap()
+            .iter()
+            .any(|a| a.action == "approval_session_auto_allowed" && a.detail.contains("cmd:cargo")));
+
+        // 2) On a read-only lane, session_allow MUST NOT auto-allow (creates card & times out).
+        let ctx_ro = make_ctx("th-1", true, 80);
+        assert!(matches!(ctx_ro.ask(make_prompt()), ApprovalDecision::Deny(_)));
+        assert_eq!(db.list_approvals(20).unwrap().len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

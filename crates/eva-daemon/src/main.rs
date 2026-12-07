@@ -371,6 +371,7 @@ fn health_features(local_socket: bool, cfg: &EvaConfig) -> Vec<&'static str> {
     f.push("terminal");
     f.push("mcp_server");
     f.push("plugin_crud");
+    f.push("session_tool_allows");
     f
 }
 
@@ -1020,6 +1021,77 @@ async fn api_thread_activity(
             "activity": snap,
         }))
         .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SessionAllowsQuery {
+    #[serde(default)]
+    thread_id: String,
+    #[serde(default)]
+    allow_key: Option<String>,
+}
+
+async fn api_list_session_allows(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(dot_id): Path<String>,
+    Query(q): Query<SessionAllowsQuery>,
+) -> impl IntoResponse {
+    if let Err(e) = check_cf_access(&st.cfg, &headers) {
+        return e.into_response();
+    }
+    match st.db.list_chat_session_allows(&dot_id, &q.thread_id) {
+        Ok(allows) => Json(json!({
+            "dot_id": dot_id,
+            "thread_id": q.thread_id,
+            "allows": allows,
+        }))
+        .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_clear_session_allows(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(dot_id): Path<String>,
+    Query(q): Query<SessionAllowsQuery>,
+) -> impl IntoResponse {
+    let actor = match check_cf_access(&st.cfg, &headers) {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
+    let key_opt = q
+        .allow_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match st.db.clear_chat_session_allows(&dot_id, &q.thread_id, key_opt) {
+        Ok(cleared) => {
+            st.db.append_audit(
+                &actor,
+                "clear_chat_session_allows",
+                &format!(
+                    "dot={dot_id} thread={} allow_key={} cleared={cleared}",
+                    q.thread_id,
+                    key_opt.unwrap_or("*"),
+                ),
+            );
+            let allows = st
+                .db
+                .list_chat_session_allows(&dot_id, &q.thread_id)
+                .unwrap_or_default();
+            Json(json!({
+                "ok": true,
+                "dot_id": dot_id,
+                "thread_id": q.thread_id,
+                "cleared": cleared,
+                "allows": allows,
+            }))
+            .into_response()
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
     }
 }
@@ -1823,6 +1895,10 @@ fn build_router(state: AppState) -> Router {
         .route("/api/dots/{id}/chat", post(api_chat_dot))
         .route("/api/dots/{id}/chat/stream", post(api_chat_dot_stream))
         .route("/api/dots/{id}/activity", get(api_thread_activity))
+        .route(
+            "/api/dots/{id}/session-allows",
+            get(api_list_session_allows).delete(api_clear_session_allows),
+        )
         .route("/api/spaces", post(api_save_space))
         .route("/api/approvals", get(api_list_approvals))
         .merge(approvals_exec::routes(Arc::clone(&state.cfg), state.db.clone()))
@@ -10245,6 +10321,397 @@ for raw in sys.stdin:
             git_head.status.success(),
             "scratch dir must have an initial commit"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn session_allow_decide_skips_second_turn_same_thread_and_prompts_new_thread() {
+        let dir = std::env::temp_dir().join(format!(
+            "eva-session-allow-e2e-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let ws = dir.join("demo-repo");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let step = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let step_srv = Arc::clone(&step);
+        let (mock_url, _recorded) = spawn_mock_openai(move |_, _| {
+            let s = step_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match s {
+                // Turn 1 (th-s1): call git --version -> prompts, user approves with allow_session: true
+                0 => MockReply::Immediate {
+                    status: 200,
+                    content_type: "text/event-stream",
+                    body: openai_sse_tool_call(
+                        "call_t1",
+                        "run_command",
+                        r#"{"program":"git","args":["--version"]}"#,
+                    ),
+                },
+                1 => MockReply::Immediate {
+                    status: 200,
+                    content_type: "text/event-stream",
+                    body: openai_sse_text(&["Turn 1 ran git."]),
+                },
+                // Turn 2 (SAME thread th-s1): call git --version again -> MUST auto-allow with ZERO cards!
+                2 => MockReply::Immediate {
+                    status: 200,
+                    content_type: "text/event-stream",
+                    body: openai_sse_tool_call(
+                        "call_t2",
+                        "run_command",
+                        r#"{"program":"git","args":["--version"]}"#,
+                    ),
+                },
+                3 => MockReply::Immediate {
+                    status: 200,
+                    content_type: "text/event-stream",
+                    body: openai_sse_text(&["Turn 2 ran git without asking."]),
+                },
+                // Turn 3 (NEW thread th-s2): call git --version -> MUST still prompt!
+                4 => MockReply::Immediate {
+                    status: 200,
+                    content_type: "text/event-stream",
+                    body: openai_sse_tool_call(
+                        "call_t3",
+                        "run_command",
+                        r#"{"program":"git","args":["--version"]}"#,
+                    ),
+                },
+                5 => MockReply::Immediate {
+                    status: 200,
+                    content_type: "text/event-stream",
+                    body: openai_sse_text(&["Turn 3 ran git after new-thread approval."]),
+                },
+                // Turn 4 (th-shell): call bash -> NO session_allow_key emitted, allow_session: true ignored!
+                6 => MockReply::Immediate {
+                    status: 200,
+                    content_type: "text/event-stream",
+                    body: openai_sse_tool_call(
+                        "call_t4",
+                        "run_command",
+                        r#"{"program":"bash","args":["-c","echo nope"]}"#,
+                    ),
+                },
+                _ => MockReply::Immediate {
+                    status: 200,
+                    content_type: "text/event-stream",
+                    body: openai_sse_text(&["Finished shell turn."]),
+                },
+            }
+        })
+        .await;
+
+        let mut cfg = EvaConfig::default();
+        cfg.chat_engine = config::ChatEngine::Harness;
+        cfg.chat.approval_wait_secs = 15;
+        cfg.agents.insert(
+            "forge".into(),
+            config::AgentConfig {
+                chat_engine: Some(config::ChatEngine::Harness),
+                workspace: Some(ws.display().to_string()),
+                kits: Some(Vec::new()),
+                plugins: Some(Vec::new()),
+            },
+        );
+        cfg.lanes = vec![make_openai_lane("local", "Loopback", &mock_url, "m-sess", false)];
+
+        let db = EvaDb::open(dir.join("eva.db")).unwrap();
+        activity::recover_interrupted(&db).unwrap();
+        approvals_exec::recover(&db).unwrap();
+        let state = AppState {
+            cfg: Arc::new(cfg),
+            db: db.clone(),
+            health_cache: Arc::new(RwLock::new(CachedSystemHealth::default())),
+            api_bearer: test_bearer(),
+            local_socket: false,
+            auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()),
+            phone: Default::default(),
+            questions: Arc::new(questions_api::QuestionBroker::new()),
+            terminal: Arc::new(eva_terminal::TerminalManager::new(
+                eva_terminal::TerminalConfig::default(),
+            )),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+
+        // Health advertises "session_tool_allows".
+        let health: Value = tokio::task::spawn_blocking({
+            let b = base.clone();
+            move || ureq::get(&format!("{b}/api/health")).call().unwrap().into_json().unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(
+            health["features"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f == "session_tool_allows"),
+            "missing session_tool_allows feature: {health}"
+        );
+
+        // --- Turn 1 (th-s1): prompts, approve with allow_session: true ---
+        let turn1 = tokio::task::spawn_blocking({
+            let b = base.clone();
+            move || {
+                authed_post(&format!("{b}/api/dots/forge/chat"))
+                    .set("Content-Type", "application/json")
+                    .send_string(r#"{"message":"check git version","thread_id":"th-s1"}"#)
+                    .unwrap()
+                    .into_json::<Value>()
+                    .unwrap()
+            }
+        });
+
+        let card1 = tokio::task::spawn_blocking({
+            let b = base.clone();
+            move || wait_for_pending_harness_card(&b)
+        })
+        .await
+        .unwrap();
+        let id1 = card1["id"].as_str().unwrap().to_string();
+        let p1: Value = serde_json::from_str(card1["action_payload_json"].as_str().unwrap()).unwrap();
+        assert_eq!(p1["session_allow_key"], "cmd:git");
+        assert_eq!(p1["session_allow_label"], "git commands");
+
+        let decide1: Value = tokio::task::spawn_blocking({
+            let b = base.clone();
+            let id = id1.clone();
+            move || {
+                authed_post(&format!("{b}/api/approvals/{id}/decide"))
+                    .set("Content-Type", "application/json")
+                    .send_string(r#"{"decision":"approve","allow_session":true}"#)
+                    .unwrap()
+                    .into_json()
+                    .unwrap()
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(decide1["ok"], true, "{decide1}");
+        assert_eq!(decide1["status"], "approved", "{decide1}");
+        assert_eq!(decide1["session_allowed"], true, "{decide1}");
+        assert_eq!(decide1["session_allow_key"], "cmd:git", "{decide1}");
+        assert_eq!(decide1["session_allow_label"], "git commands", "{decide1}");
+        assert_eq!(decide1["card"]["decision_note"], "Allowed for this chat", "{decide1}");
+
+        let reply1 = turn1.await.unwrap();
+        assert_eq!(reply1["reply"]["content"], "Turn 1 ran git.");
+        assert!(db.has_chat_session_allow("forge", "th-s1", "cmd:git"));
+        assert!(db
+            .list_audit(50)
+            .unwrap()
+            .iter()
+            .any(|a| a.action == "approval_session_allowed" && a.detail.contains("cmd:git")));
+
+        // --- Turn 2 (SAME thread th-s1): ZERO approval prompts! ---
+        let count_before_turn2 = db.list_approvals(50).unwrap().len();
+        assert_eq!(count_before_turn2, 1);
+        let reply2: Value = tokio::task::spawn_blocking({
+            let b = base.clone();
+            move || {
+                authed_post(&format!("{b}/api/dots/forge/chat"))
+                    .set("Content-Type", "application/json")
+                    .send_string(r#"{"message":"check git version again","thread_id":"th-s1"}"#)
+                    .unwrap()
+                    .into_json()
+                    .unwrap()
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(reply2["reply"]["content"], "Turn 2 ran git without asking.");
+        assert_eq!(
+            db.list_approvals(50).unwrap().len(),
+            1,
+            "second turn in same thread must create ZERO new approval cards"
+        );
+        assert!(db
+            .list_audit(50)
+            .unwrap()
+            .iter()
+            .any(|a| a.action == "approval_session_auto_allowed" && a.detail.contains("cmd:git")));
+
+        // --- Turn 3 (NEW thread th-s2): MUST STILL prompt! Approve via scope: "session" ---
+        let turn3 = tokio::task::spawn_blocking({
+            let b = base.clone();
+            move || {
+                authed_post(&format!("{b}/api/dots/forge/chat"))
+                    .set("Content-Type", "application/json")
+                    .send_string(r#"{"message":"check git in new thread","thread_id":"th-s2"}"#)
+                    .unwrap()
+                    .into_json::<Value>()
+                    .unwrap()
+            }
+        });
+        let card3 = tokio::task::spawn_blocking({
+            let b = base.clone();
+            move || wait_for_pending_harness_card(&b)
+        })
+        .await
+        .unwrap();
+        let id3 = card3["id"].as_str().unwrap().to_string();
+        assert_ne!(id3, id1);
+        let decide3: Value = tokio::task::spawn_blocking({
+            let b = base.clone();
+            let id = id3.clone();
+            move || {
+                authed_post(&format!("{b}/api/approvals/{id}/decide"))
+                    .set("Content-Type", "application/json")
+                    .send_string(r#"{"decision":"approve","scope":"session"}"#)
+                    .unwrap()
+                    .into_json()
+                    .unwrap()
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(decide3["session_allowed"], true, "{decide3}");
+        let reply3 = turn3.await.unwrap();
+        assert_eq!(reply3["reply"]["content"], "Turn 3 ran git after new-thread approval.");
+        assert!(db.has_chat_session_allow("forge", "th-s2", "cmd:git"));
+
+        // --- Turn 4 (th-shell): raw bash card has NO session_allow_key and never persists ---
+        let turn4 = tokio::task::spawn_blocking({
+            let b = base.clone();
+            move || {
+                authed_post(&format!("{b}/api/dots/forge/chat"))
+                    .set("Content-Type", "application/json")
+                    .send_string(r#"{"message":"run bash","thread_id":"th-shell"}"#)
+                    .unwrap()
+                    .into_json::<Value>()
+                    .unwrap()
+            }
+        });
+        let card4 = tokio::task::spawn_blocking({
+            let b = base.clone();
+            move || wait_for_pending_harness_card(&b)
+        })
+        .await
+        .unwrap();
+        let id4 = card4["id"].as_str().unwrap().to_string();
+        let p4: Value = serde_json::from_str(card4["action_payload_json"].as_str().unwrap()).unwrap();
+        assert!(p4.get("session_allow_key").is_none(), "bash must never have session_allow_key: {p4}");
+        let decide4: Value = tokio::task::spawn_blocking({
+            let b = base.clone();
+            let id = id4.clone();
+            move || {
+                authed_post(&format!("{b}/api/approvals/{id}/decide"))
+                    .set("Content-Type", "application/json")
+                    .send_string(r#"{"decision":"approve","allow_session":true}"#)
+                    .unwrap()
+                    .into_json()
+                    .unwrap()
+            }
+        })
+        .await
+        .unwrap();
+        assert!(decide4.get("session_allowed").is_none(), "bash must not return session_allowed: {decide4}");
+        let _ = turn4.await.unwrap();
+        assert!(db.list_chat_session_allows("forge", "th-shell").unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn session_allows_routes_require_bearer_and_list_or_clear_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "eva-session-allows-routes-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let state = offline_state(&dir);
+        state
+            .db
+            .add_chat_session_allow("forge", "th-1", "cmd:cargo", "cargo commands")
+            .unwrap();
+        state
+            .db
+            .add_chat_session_allow(
+                "forge",
+                "th-1",
+                "plugin:blender:execute_blender_code",
+                "Blender: execute_blender_code",
+            )
+            .unwrap();
+        state
+            .db
+            .add_chat_session_allow("forge", "th-2", "tool:write_file", "file writes")
+            .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+
+        tokio::task::spawn_blocking(move || {
+            let url = format!("{base}/api/dots/forge/session-allows?thread_id=th-1");
+
+            // 1) Missing or wrong Bearer token -> 401 on both GET and DELETE.
+            for req in [
+                ureq::get(&url),
+                ureq::get(&url).set("Authorization", "Bearer wrong-token"),
+                ureq::delete(&url),
+                ureq::delete(&url).set("Authorization", "Bearer wrong-token"),
+            ] {
+                let r = req.call();
+                assert!(
+                    matches!(r, Err(ureq::Error::Status(401, _))),
+                    "expected 401 without valid bearer, got {r:?}"
+                );
+            }
+
+            // 2) Authenticated GET lists allowances for th-1 only.
+            let got: Value = authed_get(&url).call().unwrap().into_json().unwrap();
+            assert_eq!(got["dot_id"], "forge");
+            assert_eq!(got["thread_id"], "th-1");
+            let allows = got["allows"].as_array().unwrap();
+            assert_eq!(allows.len(), 2, "{got}");
+            assert!(allows.iter().any(|a| a["allow_key"] == "cmd:cargo" && a["label"] == "cargo commands"));
+            assert!(allows
+                .iter()
+                .any(|a| a["allow_key"] == "plugin:blender:execute_blender_code"));
+
+            // 3) Authenticated DELETE with allow_key clears ONLY that key.
+            let del_one: Value = ureq::delete(&format!("{url}&allow_key=cmd:cargo"))
+                .set("Authorization", &format!("Bearer {TEST_BEARER}"))
+                .call()
+                .unwrap()
+                .into_json()
+                .unwrap();
+            assert_eq!(del_one["ok"], true);
+            assert_eq!(del_one["cleared"], 1);
+            assert_eq!(del_one["allows"].as_array().unwrap().len(), 1);
+            assert_eq!(
+                del_one["allows"][0]["allow_key"],
+                "plugin:blender:execute_blender_code"
+            );
+
+            // 4) Authenticated DELETE without allow_key clears remaining keys for th-1.
+            let del_all: Value = ureq::delete(&url)
+                .set("Authorization", &format!("Bearer {TEST_BEARER}"))
+                .call()
+                .unwrap()
+                .into_json()
+                .unwrap();
+            assert_eq!(del_all["ok"], true);
+            assert_eq!(del_all["cleared"], 1);
+            assert!(del_all["allows"].as_array().unwrap().is_empty());
+
+            // 5) th-2 remains untouched.
+            let th2: Value = authed_get(&format!("{base}/api/dots/forge/session-allows?thread_id=th-2"))
+                .call()
+                .unwrap()
+                .into_json()
+                .unwrap();
+            assert_eq!(th2["allows"].as_array().unwrap().len(), 1);
+            assert_eq!(th2["allows"][0]["allow_key"], "tool:write_file");
+        })
+        .await
+        .unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
     }

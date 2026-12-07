@@ -78,6 +78,10 @@ fn http_put(addr: SocketAddr, path: &str, json_body: &str) -> (String, String, S
     http_request(addr, "PUT", path, Some(json_body))
 }
 
+fn http_delete(addr: SocketAddr, path: &str) -> (String, String, String) {
+    http_request(addr, "DELETE", path, None)
+}
+
 #[test]
 fn path_function_refuses_traversal_and_bad_paths() {
     assert!(eva_web::asset("").is_some());
@@ -11673,6 +11677,561 @@ fn phase4_artifacts_lightbox_freeform_vertex_in_headless_browser() {
         "/phase4-flow.js",
         driver,
         "phase4-flow-result",
+        &[("1280,800", false), ("390,844", true)],
+        20000,
+    );
+}
+
+#[test]
+fn preview_serves_session_allow_approval_and_endpoints() {
+    let handle = spawn_preview_ready(PreviewScenario::Default);
+    let addr = handle.addr();
+
+    // /api/health advertises session_tool_allows.
+    let (h_status, _, h_body) = http_get(addr, "/api/health");
+    assert_eq!(h_status, "HTTP/1.1 200 OK");
+    let health: Value = serde_json::from_str(&h_body).expect("parse health JSON");
+    assert!(
+        health["features"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|v| v == "session_tool_allows")),
+        "health features must include session_tool_allows: {health}"
+    );
+
+    // Trigger a pending harness_tool approval turn in th-main.
+    let turn = thread::spawn(move || {
+        http_post(
+            addr,
+            "/api/dots/eva/chat/stream",
+            &serde_json::json!({
+                "message": "Run check that needs approval and wait",
+                "thread_id": "th-main"
+            })
+            .to_string(),
+        )
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let card = loop {
+        let (st, _, body) = http_get(addr, "/api/approvals/apr-harness-wait-01");
+        if st == "HTTP/1.1 200 OK" {
+            let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            if parsed["approval"]["status"] == "pending" {
+                break parsed["approval"].clone();
+            }
+        }
+        assert!(Instant::now() < deadline, "harness approval card did not appear");
+        thread::sleep(Duration::from_millis(40));
+    };
+
+    let payload: Value = serde_json::from_str(
+        card["action_payload_json"]
+            .as_str()
+            .expect("action_payload_json string"),
+    )
+    .expect("parse payload JSON");
+    assert_eq!(payload["session_allow_key"], "cmd:cargo");
+    assert_eq!(payload["session_allow_label"], "cargo commands");
+
+    // Decide with allow_session: true.
+    let (d_status, _, d_body) = http_post(
+        addr,
+        "/api/approvals/apr-harness-wait-01/decide",
+        &serde_json::json!({ "decision": "approve", "allow_session": true }).to_string(),
+    );
+    assert_eq!(d_status, "HTTP/1.1 200 OK", "{d_body}");
+    let decided: Value = serde_json::from_str(&d_body).expect("parse decide response");
+    assert_eq!(decided["session_allowed"], true);
+    assert_eq!(decided["session_allow_key"], "cmd:cargo");
+    assert_eq!(decided["session_allow_label"], "cargo commands");
+    assert_eq!(decided["card"]["decision_note"], "Allowed for this chat");
+    assert_eq!(decided["card"]["status"], "approved");
+
+    assert!(turn.join().unwrap().0.starts_with("HTTP/1.1 200"));
+
+    // GET session-allows for th-main lists cmd:cargo, while another thread stays empty.
+    let (g_status, _, g_body) = http_get(addr, "/api/dots/eva/session-allows?thread_id=th-main");
+    assert_eq!(g_status, "HTTP/1.1 200 OK", "{g_body}");
+    let listed: Value = serde_json::from_str(&g_body).expect("parse session allows");
+    let allows = listed["allows"].as_array().expect("allows array");
+    assert_eq!(allows.len(), 1);
+    assert_eq!(allows[0]["allow_key"], "cmd:cargo");
+    assert_eq!(allows[0]["label"], "cargo commands");
+    assert!(allows[0]["created_at"].as_str().is_some_and(|s| !s.is_empty()));
+
+    let (_, _, other_body) = http_get(addr, "/api/dots/eva/session-allows?thread_id=th-other");
+    let other_listed: Value = serde_json::from_str(&other_body).expect("parse other thread allows");
+    assert_eq!(other_listed["allows"].as_array().unwrap().len(), 0);
+
+    // DELETE clears the session allow cleanly.
+    let (del_status, _, del_body) = http_delete(
+        addr,
+        "/api/dots/eva/session-allows?thread_id=th-main&allow_key=cmd:cargo",
+    );
+    assert_eq!(del_status, "HTTP/1.1 200 OK", "{del_body}");
+    let del_json: Value = serde_json::from_str(&del_body).expect("parse delete response");
+    assert_eq!(del_json["ok"], true);
+    assert_eq!(del_json["cleared"], 1);
+    assert_eq!(del_json["allows"].as_array().unwrap().len(), 0);
+
+    let (_, _, after_body) = http_get(addr, "/api/dots/eva/session-allows?thread_id=th-main");
+    let after_json: Value = serde_json::from_str(&after_body).expect("parse after delete");
+    assert_eq!(after_json["allows"].as_array().unwrap().len(), 0);
+
+    handle.stop();
+}
+
+#[test]
+fn session_allow_approval_ui_and_api_helpers() {
+    let has_node = Command::new("node")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !has_node {
+        return;
+    }
+
+    let handle = spawn_preview_ready(PreviewScenario::Default);
+    let base_url = format!("http://{}", handle.addr());
+    let web_ui_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("web/ui");
+
+    let script = format!(
+        r##"
+import assert from "node:assert/strict";
+import {{ pathToFileURL }} from "node:url";
+
+const base = {base:?};
+const serverBase = {server_base:?};
+const load = (name) => import(pathToFileURL(base + "/" + name).href);
+
+class MiniNode {{
+  constructor(tag) {{
+    this.tagName = tag;
+    this.children = [];
+    this.parentNode = null;
+    this.attrs = new Map();
+    this.listeners = new Map();
+    this.className = "";
+    this.textContent = "";
+    this.id = "";
+    this.disabled = false;
+    this.hidden = false;
+    this.type = "";
+  }}
+  append(...nodes) {{
+    for (const n of nodes) {{
+      if (!n) continue;
+      if (n.tagName === "#fragment") {{
+        for (const c of n.children) {{
+          c.parentNode = this;
+          this.children.push(c);
+        }}
+      }} else {{
+        n.parentNode = this;
+        this.children.push(n);
+      }}
+    }}
+  }}
+  setAttribute(k, v) {{
+    const s = String(v);
+    this.attrs.set(k, s);
+    if (k === "id") this.id = s;
+    if (k === "class") this.className = s;
+  }}
+  getAttribute(k) {{
+    if (k === "id" && this.id) return this.id;
+    if (k === "class" && this.className) return this.className;
+    return this.attrs.has(k) ? this.attrs.get(k) : null;
+  }}
+  addEventListener(ev, fn) {{
+    if (!this.listeners.has(ev)) this.listeners.set(ev, []);
+    this.listeners.get(ev).push(fn);
+  }}
+  click() {{
+    const ev = {{ target: this, currentTarget: this, preventDefault() {{}} }};
+    for (const fn of this.listeners.get("click") || []) fn(ev);
+  }}
+  findAll(pred, out = []) {{
+    if (pred(this)) out.push(this);
+    for (const c of this.children) {{
+      if (c instanceof MiniNode) c.findAll(pred, out);
+    }}
+    return out;
+  }}
+  allText() {{
+    let out = this.textContent || "";
+    for (const c of this.children) {{
+      if (c instanceof MiniNode) out += " " + c.allText();
+    }}
+    return out;
+  }}
+}}
+
+globalThis.Node = MiniNode;
+globalThis.document = {{
+  createElement: (tag) => new MiniNode(String(tag).toUpperCase()),
+  createDocumentFragment: () => new MiniNode("#fragment"),
+  createTextNode: (t) => {{ const n = new MiniNode("#text"); n.textContent = String(t); return n; }},
+  getElementById: () => null,
+  querySelector: () => null,
+}};
+
+const captured = [];
+const realFetch = globalThis.fetch;
+globalThis.fetch = (input, init = {{}}) => {{
+  const raw = typeof input === "string" ? input : input.url;
+  if (raw.includes("/api/dots/old-daemon/session-allows")) {{
+    return Promise.resolve(new Response(JSON.stringify({{ error: "Not found" }}), {{
+      status: 404,
+      headers: {{ "Content-Type": "application/json" }},
+    }}));
+  }}
+  if (raw.startsWith("/api/approvals/mock-card/decide")) {{
+    captured.push(JSON.parse(init.body));
+    return Promise.resolve(new Response(JSON.stringify({{ ok: true, status: "approved", card: {{ id: "mock-card", status: "approved", decision_note: "Allowed for this chat" }} }}), {{
+      status: 200,
+      headers: {{ "Content-Type": "application/json" }},
+    }}));
+  }}
+  const url = raw.startsWith("/") ? serverBase + raw : raw;
+  return realFetch(url, init);
+}};
+
+const api = await load("api.js");
+const chat = await load("view-chat.js");
+
+// 1. decideApproval sends allow_session ONLY when opts.allowSession is true and decision === "approve".
+await api.decideApproval("mock-card", "approve", "", null, {{ allowSession: true }});
+await api.decideApproval("mock-card", "decline", "no", null, {{ allowSession: true }});
+await api.decideApproval("mock-card", "approve");
+assert.deepEqual(captured[0], {{ decision: "approve", allow_session: true }});
+assert.deepEqual(captured[1], {{ decision: "decline", note: "no" }});
+assert.deepEqual(captured[2], {{ decision: "approve" }});
+
+// 2. fetchSessionAllows & clearSessionAllows gracefully handle 404 on older daemons and work against PreviewServer.
+const oldFetch = await api.fetchSessionAllows("old-daemon", "th-1");
+assert.deepEqual(oldFetch, {{ allows: [], unsupported: true }});
+const oldClear = await api.clearSessionAllows("old-daemon", "th-1");
+assert.equal(oldClear.unsupported, true);
+
+const liveEmpty = await api.fetchSessionAllows("eva", "th-main");
+assert.deepEqual(liveEmpty, {{ allows: [], unsupported: false }});
+
+// 3. sessionAllowInfo handles both string and object payloads and rejects missing keys / non-harness cards.
+const stringCard = {{
+  id: "apr-blender-1",
+  kind: "harness_tool",
+  status: "pending",
+  title: "Use Blender: Execute Python",
+  body: "Run Blender script",
+  action_payload_json: JSON.stringify({{
+    tool: "use_plugin_tool",
+    session_allow_key: "plugin:blender:execute_blender_code",
+    session_allow_label: "Blender: Execute Python",
+  }}),
+}};
+const objectCard = {{
+  ...stringCard,
+  id: "apr-blender-2",
+  action_payload_json: {{
+    tool: "use_plugin_tool",
+    session_allow_key: "plugin:blender:execute_blender_code",
+    session_allow_label: "Blender: Execute Python",
+  }},
+}};
+const noKeyCard = {{
+  id: "apr-shell-1",
+  kind: "harness_tool",
+  status: "pending",
+  title: "Run a command",
+  body: "Command:\nbash -lc 'echo hi'",
+  action_payload_json: JSON.stringify({{ tool: "run_command", detail: "bash -lc 'echo hi'" }}),
+}};
+const wbCard = {{
+  id: "apr-wb-1",
+  kind: "wb_approval",
+  status: "pending",
+  title: "Approve plan",
+  body: "Plan",
+  action_payload_json: JSON.stringify({{ session_allow_key: "should:ignore", session_allow_label: "ignored" }}),
+}};
+
+assert.deepEqual(chat.sessionAllowInfo(stringCard), {{
+  key: "plugin:blender:execute_blender_code",
+  label: "Blender: Execute Python",
+}});
+assert.deepEqual(chat.sessionAllowInfo(objectCard), {{
+  key: "plugin:blender:execute_blender_code",
+  label: "Blender: Execute Python",
+}});
+assert.equal(chat.sessionAllowInfo(noKeyCard), null);
+assert.equal(chat.sessionAllowInfo(wbCard), null);
+
+// 4. buildApprovalCard renders "Allow for this chat" with exact attributes & callback on eligible pending harness cards.
+const decidedCalls = [];
+for (const card of [stringCard, objectCard]) {{
+  const dom = chat.buildApprovalCard(card, {{
+    dots: [],
+    decidingId: "",
+    confirming: null,
+    errorById: {{}},
+    onRequestConfirm: () => {{}},
+    onCancelConfirm: () => {{}},
+    onConfirmDecide: (...args) => decidedCalls.push(args),
+    inline: true,
+  }});
+  const sessionBtn = dom.findAll((n) => n.tagName === "BUTTON" && n.getAttribute("data-action") === "approve-session");
+  assert.equal(sessionBtn.length, 1, "expected Allow for this chat button on " + card.id);
+  const btn = sessionBtn[0];
+  assert.equal(btn.className, "btn sm quiet approval-session-btn");
+  assert.equal(btn.textContent, "Allow for this chat");
+  assert.equal(btn.getAttribute("title"), "Allow Blender: Execute Python for the rest of this chat without asking again");
+  assert.equal(btn.getAttribute("aria-label"), "Allow Blender: Execute Python for this chat");
+  btn.click();
+}}
+assert.deepEqual(decidedCalls[0], ["apr-blender-1", "approve", "", null, {{ allowSession: true }}]);
+assert.deepEqual(decidedCalls[1], ["apr-blender-2", "approve", "", null, {{ allowSession: true }}]);
+
+// 5. While deciding, ALL buttons are disabled.
+const busyDom = chat.buildApprovalCard(stringCard, {{
+  dots: [],
+  decidingId: "apr-blender-1",
+  decidingSession: true,
+  confirming: null,
+  errorById: {{}},
+  onRequestConfirm: () => {{}},
+  onCancelConfirm: () => {{}},
+  onConfirmDecide: () => {{}},
+  inline: true,
+}});
+const busyBtns = busyDom.findAll((n) => n.tagName === "BUTTON");
+assert.equal(busyBtns.length, 3);
+for (const b of busyBtns) assert.equal(b.disabled, true);
+
+// 6. Does NOT render Allow for this chat on cards without session_allow_key or non-harness cards.
+for (const card of [noKeyCard, wbCard]) {{
+  const dom = chat.buildApprovalCard(card, {{
+    dots: [],
+    decidingId: "",
+    confirming: null,
+    errorById: {{}},
+    onRequestConfirm: () => {{}},
+    onCancelConfirm: () => {{}},
+    onConfirmDecide: () => {{}},
+    inline: true,
+  }});
+  const sessionBtns = dom.findAll((n) => n.tagName === "BUTTON" && n.getAttribute("data-action") === "approve-session");
+  assert.equal(sessionBtns.length, 0, "must NOT render Allow for this chat on " + card.id);
+}}
+
+// 7. Decided session-allowed card shows "Allowed for this chat" cleanly with zero buttons and no duplicate Note.
+const decidedDom = chat.buildApprovalCard(
+  {{ ...stringCard, status: "approved", decision_note: "Allowed for this chat" }},
+  {{
+    dots: [],
+    decidingId: "",
+    confirming: null,
+    errorById: {{}},
+    onRequestConfirm: () => {{}},
+    onCancelConfirm: () => {{}},
+    onConfirmDecide: () => {{}},
+    inline: true,
+  }},
+);
+assert.equal(decidedDom.findAll((n) => n.tagName === "BUTTON").length, 0);
+const outcomeNodes = decidedDom.findAll((n) => n.className === "approval-card-outcome");
+assert.equal(outcomeNodes.length, 1);
+assert.equal(outcomeNodes[0].textContent, "Allowed for this chat");
+assert.equal(decidedDom.findAll((n) => n.className === "approval-card-note").length, 0);
+
+// 8. buildSessionAllowsBar renders chip & triggers reset.
+assert.equal(chat.buildSessionAllowsBar([]), null);
+let resetCalled = 0;
+const bar = chat.buildSessionAllowsBar(
+  [{{ allow_key: "cmd:cargo", label: "cargo commands", created_at: "2026-12-03T16:41:00Z" }}],
+  {{ onReset: () => {{ resetCalled += 1; }} }},
+);
+assert.ok(bar, "expected session allows bar");
+assert.ok(bar.allText().includes("1 tool allowed in this chat"));
+assert.ok(bar.allText().includes("Reset"));
+bar.findAll((n) => n.tagName === "BUTTON")[0].click();
+assert.equal(resetCalled, 1);
+
+console.log("SESSION_ALLOW_UNIT_OK");
+"##,
+        base = web_ui_dir.to_string_lossy(),
+        server_base = base_url,
+    );
+
+    let out = Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(&script)
+        .output()
+        .expect("run node session allow checks");
+    handle.stop();
+
+    assert!(
+        out.status.success(),
+        "session allow node checks failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("SESSION_ALLOW_UNIT_OK"),
+        "expected SESSION_ALLOW_UNIT_OK output"
+    );
+}
+
+#[test]
+fn session_allow_approval_flow_in_headless_browser() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("Skipping session_allow_approval_flow_in_headless_browser: no headless browser installed");
+        return;
+    };
+
+    let driver = r##"
+    const byId = (id) => document.getElementById(id);
+    const decideRequests = [];
+    const deleteAllowRequests = [];
+    const origFetch = window.fetch.bind(window);
+    window.fetch = (input, init) => {
+      const url = typeof input === "string" ? input : (input && input.url) || "";
+      const method = (init && init.method ? init.method : "GET").toUpperCase();
+      if (method === "POST" && url.endsWith("/decide") && init && init.body) {
+        try { decideRequests.push({ url, body: JSON.parse(init.body) }); } catch (_err) {}
+      }
+      if (method === "DELETE" && url.includes("/session-allows")) {
+        deleteAllowRequests.push(url);
+      }
+      return origFetch(input, init);
+    };
+    const noOverflow = (step) => {
+      if (document.documentElement.scrollWidth > window.innerWidth + 1) {
+        issues.push(step + ": horizontal overflow " + document.documentElement.scrollWidth + " > " + window.innerWidth);
+      }
+    };
+
+    // Wait for chat to settle
+    await waitForState(
+      () => document.querySelector(".chat-thread-item") && byId("chat-input"),
+      "chat composer ready",
+    );
+
+    // 1. Non-harness approval card (wb_approval) must NOT show "Allow for this chat"
+    const wbCard = document.querySelector('.approval-card[data-approval-id="apr-20261203-01"]');
+    if (!wbCard) {
+      issues.push("missing initial wb_approval card");
+    } else if (wbCard.querySelector('[data-action="approve-session"]')) {
+      issues.push("wb_approval card must not render Allow for this chat");
+    }
+    noOverflow("initial chat");
+
+    // 2. Pending harness_tool card WITHOUT session_allow_key (raw shell) must NOT show "Allow for this chat"
+    const sendPrompt = (msg) => {
+      const input = byId("chat-input");
+      input.value = msg;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      byId("chat-send-btn")?.click();
+    };
+
+    sendPrompt("Run raw shell command that needs approval and wait");
+    const noSessionSel = '.approval-card.is-inline[data-approval-id="apr-harness-nosession-01"][data-approval-status="pending"]';
+    const noSessionCard = await waitForState(() => document.querySelector(noSessionSel), "raw shell card");
+    if (noSessionCard) {
+      if (noSessionCard.querySelector('[data-action="approve-session"]')) {
+        issues.push("raw shell harness_tool card must NOT render Allow for this chat");
+      }
+      noOverflow("raw shell card pending");
+      const approveBtn = Array.from(noSessionCard.querySelectorAll("button"))
+        .find((b) => b.textContent.trim() === "Approve");
+      approveBtn?.click();
+      await waitForState(
+        () => {
+          const c = document.querySelector('.approval-card.is-inline[data-approval-id="apr-harness-nosession-01"]');
+          return c && c.getAttribute("data-approval-status") === "approved" && byId("chat-send-btn");
+        },
+        "raw shell turn finished",
+      );
+    }
+
+    // 3. Pending harness_tool card WITH session_allow_key shows "Allow for this chat", sends allow_session: true,
+    //    updates to "Allowed for this chat", and shows the 1-click Reset chip.
+    decideRequests.length = 0;
+    sendPrompt("Run check that needs approval and wait");
+    const cargoSel = '.approval-card.is-inline[data-approval-id="apr-harness-wait-01"][data-approval-status="pending"]';
+    const cargoCard = await waitForState(() => document.querySelector(cargoSel), "cargo harness_tool card");
+    if (cargoCard) {
+      const sessionBtn = cargoCard.querySelector('button[data-action="approve-session"]');
+      if (!sessionBtn) {
+        issues.push("missing Allow for this chat button on pending cargo card");
+      } else {
+        if (!sessionBtn.classList.contains("btn") || !sessionBtn.classList.contains("sm") || !sessionBtn.classList.contains("quiet") || !sessionBtn.classList.contains("approval-session-btn")) {
+          issues.push("unexpected Allow for this chat classes: " + sessionBtn.className);
+        }
+        if (sessionBtn.textContent.trim() !== "Allow for this chat") {
+          issues.push("unexpected button label: " + sessionBtn.textContent);
+        }
+        if (sessionBtn.getAttribute("title") !== "Allow cargo commands for the rest of this chat without asking again") {
+          issues.push("unexpected button title: " + sessionBtn.getAttribute("title"));
+        }
+        if (sessionBtn.getAttribute("aria-label") !== "Allow cargo commands for this chat") {
+          issues.push("unexpected aria-label: " + sessionBtn.getAttribute("aria-label"));
+        }
+        noOverflow("cargo card pending with Allow for this chat");
+
+        sessionBtn.click();
+        await waitForState(
+          () => {
+            const c = document.querySelector('.approval-card.is-inline[data-approval-id="apr-harness-wait-01"]');
+            return c && c.getAttribute("data-approval-status") === "approved" && c.textContent.includes("Allowed for this chat");
+          },
+          "card updated to Allowed for this chat",
+        );
+
+        const decidedCard = document.querySelector('.approval-card.is-inline[data-approval-id="apr-harness-wait-01"]');
+        if (decidedCard && decidedCard.querySelectorAll("button").length !== 0) {
+          issues.push("decided session-allowed card still has buttons");
+        }
+        if (decideRequests.length !== 1 || decideRequests[0].body.decision !== "approve" || decideRequests[0].body.allow_session !== true) {
+          issues.push("expected allow_session: true in decide body, got: " + JSON.stringify(decideRequests));
+        }
+
+        // Wait for turn to finish and verify session-allows Reset chip + persisted outcome
+        const resetBtn = await waitForState(
+          () => byId("chat-send-btn") && byId("chat-session-allows-reset"),
+          "turn settled and session allows chip displayed",
+        );
+        const settledCard = document.querySelector('.approval-card.is-inline[data-approval-id="apr-harness-wait-01"]');
+        if (!settledCard || !settledCard.textContent.includes("Allowed for this chat") || settledCard.querySelectorAll("button").length !== 0) {
+          issues.push("persisted card after turn end lost Allowed for this chat state");
+        }
+        if (resetBtn) {
+          const chipText = resetBtn.textContent || "";
+          if (!chipText.includes("1 tool allowed in this chat") || !chipText.includes("Reset")) {
+            issues.push("unexpected session allows chip text: " + chipText);
+          }
+          noOverflow("session allows chip visible");
+
+          resetBtn.click();
+          await waitForState(() => !byId("chat-session-allows-reset"), "session allows chip cleared");
+          if (!deleteAllowRequests.length) {
+            issues.push("clicking Reset did not send DELETE /session-allows");
+          }
+          noOverflow("after resetting session allows");
+        }
+      }
+    }
+"##;
+
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::Default,
+        "#/",
+        "/session-allow-flow.js",
+        driver,
+        "session-allow-flow-result",
         &[("1280,800", false), ("390,844", true)],
         20000,
     );

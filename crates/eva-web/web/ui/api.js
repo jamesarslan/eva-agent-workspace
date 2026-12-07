@@ -557,15 +557,56 @@ export function fetchApproval(id) {
 
 // `overrides`: a waiting Workbench run's changed folder and/or agent ({ repo, profile }), sent only
 // when the person changed something on the card; without it the request is what it always was.
-export function decideApproval(id, decision, note = "", overrides = null) {
+// `opts`: optional `{ allowSession: true }` for session-scoped tool approval (sent only on approve).
+export function decideApproval(id, decision, note = "", overrides = null, opts = null) {
   const body = { decision };
   if (note && note.trim()) body.note = note.trim();
   if (overrides && typeof overrides === "object" && Object.keys(overrides).length) body.overrides = overrides;
+  if (opts && opts.allowSession && decision === "approve") body.allow_session = true;
   return request("/api/approvals/" + encodeURIComponent(id) + "/decide", {
     method: "POST",
     body,
     headers: { "Idempotency-Key": newIdempotencyKey() },
   });
+}
+
+export async function fetchSessionAllows(dotId = "eva", threadId = "") {
+  const params = new URLSearchParams();
+  params.set("thread_id", String(threadId || ""));
+  try {
+    const data = await request(
+      "/api/dots/" + encodeURIComponent(dotId || "eva") + "/session-allows?" + params.toString(),
+    );
+    return {
+      allows: Array.isArray(data && data.allows) ? data.allows : [],
+      unsupported: false,
+    };
+  } catch (err) {
+    if (err && (err.status === 404 || err.status === 405)) {
+      return { allows: [], unsupported: true };
+    }
+    throw err;
+  }
+}
+
+export async function clearSessionAllows(dotId = "eva", threadId = "", allowKey = "") {
+  const params = new URLSearchParams();
+  params.set("thread_id", String(threadId || ""));
+  if (allowKey && String(allowKey).trim()) {
+    params.set("allow_key", String(allowKey).trim());
+  }
+  try {
+    const data = await request(
+      "/api/dots/" + encodeURIComponent(dotId || "eva") + "/session-allows?" + params.toString(),
+      { method: "DELETE" },
+    );
+    return data || { ok: true, cleared: 0, allows: [] };
+  } catch (err) {
+    if (err && (err.status === 404 || err.status === 405)) {
+      return { ok: true, cleared: 0, allows: [], unsupported: true };
+    }
+    throw err;
+  }
 }
 
 // --- Local machine & models ---

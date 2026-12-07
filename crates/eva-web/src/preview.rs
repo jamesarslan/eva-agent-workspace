@@ -168,6 +168,8 @@ struct PreviewState {
     freehand_batteries_installed: bool,
     /// Pending structured question batches (`GET /api/questions`, `POST /api/questions/{id}/answer`).
     pending_questions: Vec<Value>,
+    /// Session-scoped tool allowances keyed by `(dot_id, thread_id)`.
+    session_allows: std::collections::HashMap<(String, String), Vec<Value>>,
     next_question_batch_id: u64,
     /// Saved plugin accounts with realistic 16-hex IDs (`POST/PUT/DELETE /api/local/plugins/accounts`).
     plugin_accounts: Vec<Value>,
@@ -804,6 +806,7 @@ impl PreviewState {
                 ]
             })],
             next_question_batch_id: 2,
+            session_allows: std::collections::HashMap::new(),
             plugin_accounts: vec![
                 json!({
                     "id": "a1b2c3d4e5f60001",
@@ -1110,6 +1113,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         features.push("terminal");
         features.push("mcp_server");
         features.push("plugin_crud");
+        features.push("session_tool_allows");
         return write_json(
             &mut stream,
             "200 OK",
@@ -1465,6 +1469,64 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                         head_only,
                     );
                 }
+                ("GET" | "HEAD", "session-allows") => {
+                    let thread_id = query_param(query, "thread_id").unwrap_or_default();
+                    let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let allows = st
+                        .session_allows
+                        .get(&(dot_id.to_string(), thread_id.clone()))
+                        .cloned()
+                        .unwrap_or_default();
+                    return write_json(
+                        &mut stream,
+                        "200 OK",
+                        &json!({
+                            "dot_id": dot_id,
+                            "thread_id": thread_id,
+                            "allows": allows
+                        }),
+                        head_only,
+                    );
+                }
+                ("DELETE", "session-allows") => {
+                    let thread_id = query_param(query, "thread_id").unwrap_or_default();
+                    let allow_key = query_param(query, "allow_key")
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let map_key = (dot_id.to_string(), thread_id.clone());
+                    let cleared = if let Some(target_key) = allow_key.as_deref() {
+                        if let Some(list) = st.session_allows.get_mut(&map_key) {
+                            let before = list.len();
+                            list.retain(|entry| entry["allow_key"].as_str() != Some(target_key));
+                            let removed = before.saturating_sub(list.len());
+                            if list.is_empty() {
+                                st.session_allows.remove(&map_key);
+                            }
+                            removed
+                        } else {
+                            0
+                        }
+                    } else {
+                        st.session_allows
+                            .remove(&map_key)
+                            .map(|v| v.len())
+                            .unwrap_or(0)
+                    };
+                    let remaining = st.session_allows.get(&map_key).cloned().unwrap_or_default();
+                    return write_json(
+                        &mut stream,
+                        "200 OK",
+                        &json!({
+                            "ok": true,
+                            "dot_id": dot_id,
+                            "thread_id": thread_id,
+                            "cleared": cleared,
+                            "allows": remaining
+                        }),
+                        false,
+                    );
+                }
                 ("POST", "chat") => {
                     let input: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
                     let user_text = input["message"].as_str().unwrap_or("").trim().to_string();
@@ -1578,6 +1640,10 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                     .as_str()
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
+                let allow_session_requested = input["allow_session"].as_bool().unwrap_or(false)
+                    || input["scope"]
+                        .as_str()
+                        .is_some_and(|s| s.trim().eq_ignore_ascii_case("session"));
                 let approve = match decision.as_str() {
                     "approve" => true,
                     "decline" | "reject" => false,
@@ -1603,71 +1669,122 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                     }
                     _ => None,
                 };
-                let Some(card) = st
-                    .approvals
-                    .iter_mut()
-                    .find(|a| a["id"].as_str() == Some(card_id))
-                else {
-                    return write_json(
-                        &mut stream,
-                        "404 Not Found",
-                        &json!({"error": "Approval card not found"}),
-                        false,
-                    );
+                let (updated, session_allow_record) = {
+                    let Some(card) = st
+                        .approvals
+                        .iter_mut()
+                        .find(|a| a["id"].as_str() == Some(card_id))
+                    else {
+                        return write_json(
+                            &mut stream,
+                            "404 Not Found",
+                            &json!({"error": "Approval card not found"}),
+                            false,
+                        );
+                    };
+                    if let Some((repo, profile)) = &changes {
+                        let mut payload: Value = card["action_payload_json"].as_str().and_then(|p| serde_json::from_str(p).ok()).unwrap_or(Value::Null);
+                        let name = repo.rsplit('/').next().unwrap_or(repo).to_string();
+                        let task = payload["run"]["task"].as_str().unwrap_or("").to_string();
+                        let workflow = payload["run"]["workflow"].as_str().unwrap_or("").to_string();
+                        let title = format!("Start a Workbench run in {name}");
+                        let body = format!(
+                            "Repository: {name} ({repo})\nAgent: {}\nWorkflow: {workflow}\nTask: {task}\nYou changed {} before approving.",
+                            preview_profile_label(profile),
+                            match (*repo != payload["run"]["repo"], *profile != payload["run"]["profile"]) {
+                                (true, true) => "the folder and the agent",
+                                (true, false) => "the folder",
+                                _ => "the agent",
+                            }
+                        );
+                        payload["summary"] = json!(title);
+                        payload["detail"] = json!(body);
+                        payload["run"]["repo"] = json!(repo);
+                        payload["run"]["profile"] = json!(profile);
+                        card["title"] = json!(title);
+                        card["body"] = json!(body);
+                        card["action_payload_json"] = json!(payload.to_string());
+                    }
+                    let session_allow_record = if approve
+                        && allow_session_requested
+                        && card["kind"].as_str() == Some("harness_tool")
+                    {
+                        let payload_val: Value = match &card["action_payload_json"] {
+                            Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
+                            v @ Value::Object(_) => v.clone(),
+                            _ => Value::Null,
+                        };
+                        let key = payload_val["session_allow_key"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        key.map(|allow_key| {
+                            let label = payload_val["session_allow_label"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(allow_key.as_str())
+                                .to_string();
+                            let dot = payload_val["dot_id"]
+                                .as_str()
+                                .or_else(|| card["source_dot"].as_str())
+                                .unwrap_or("eva")
+                                .trim()
+                                .to_string();
+                            let tid = payload_val["thread_id"]
+                                .as_str()
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            (dot, tid, allow_key, label)
+                        })
+                    } else {
+                        None
+                    };
+                    let new_status = if approve { "approved" } else { "declined" };
+                    let decision_word = if approve { "approve" } else { "decline" };
+                    card["status"] = json!(new_status);
+                    card["decided_at"] = json!("2026-12-03T16:41:00Z");
+                    card["decision_note"] = match note {
+                        Some(n) => json!(n),
+                        None if session_allow_record.is_some() => json!("Allowed for this chat"),
+                        None => Value::Null,
+                    };
+                    card["decided_by"] = json!("local-owner");
+                    card["decided_via"] = json!("web");
+                    if let Some(exec) = card.get_mut("execution").and_then(Value::as_object_mut) {
+                        exec.insert("state".into(), json!("done"));
+                        exec.insert("label".into(), json!("Done"));
+                        exec.insert("decision".into(), json!(decision_word));
+                        exec.insert("decided_by".into(), json!("local-owner"));
+                        exec.insert("decided_via".into(), json!("web"));
+                        exec.insert("decided_at".into(), json!("2026-12-03T16:41:00Z"));
+                    }
+                    (card.clone(), session_allow_record)
                 };
-                if let Some((repo, profile)) = &changes {
-                    let mut payload: Value = card["action_payload_json"].as_str().and_then(|p| serde_json::from_str(p).ok()).unwrap_or(Value::Null);
-                    let name = repo.rsplit('/').next().unwrap_or(repo).to_string();
-                    let task = payload["run"]["task"].as_str().unwrap_or("").to_string();
-                    let workflow = payload["run"]["workflow"].as_str().unwrap_or("").to_string();
-                    let title = format!("Start a Workbench run in {name}");
-                    let body = format!(
-                        "Repository: {name} ({repo})\nAgent: {}\nWorkflow: {workflow}\nTask: {task}\nYou changed {} before approving.",
-                        preview_profile_label(profile),
-                        match (*repo != payload["run"]["repo"], *profile != payload["run"]["profile"]) {
-                            (true, true) => "the folder and the agent",
-                            (true, false) => "the folder",
-                            _ => "the agent",
-                        }
-                    );
-                    payload["summary"] = json!(title);
-                    payload["detail"] = json!(body);
-                    payload["run"]["repo"] = json!(repo);
-                    payload["run"]["profile"] = json!(profile);
-                    card["title"] = json!(title);
-                    card["body"] = json!(body);
-                    card["action_payload_json"] = json!(payload.to_string());
-                }
                 let new_status = if approve { "approved" } else { "declined" };
-                let decision_word = if approve { "approve" } else { "decline" };
-                card["status"] = json!(new_status);
-                card["decided_at"] = json!("2026-12-03T16:41:00Z");
-                card["decision_note"] = match note {
-                    Some(n) => json!(n),
-                    None => Value::Null,
-                };
-                card["decided_by"] = json!("local-owner");
-                card["decided_via"] = json!("web");
-                if let Some(exec) = card.get_mut("execution").and_then(Value::as_object_mut) {
-                    exec.insert("state".into(), json!("done"));
-                    exec.insert("label".into(), json!("Done"));
-                    exec.insert("decision".into(), json!(decision_word));
-                    exec.insert("decided_by".into(), json!("local-owner"));
-                    exec.insert("decided_via".into(), json!("web"));
-                    exec.insert("decided_at".into(), json!("2026-12-03T16:41:00Z"));
+                let mut resp = json!({
+                    "ok": true,
+                    "status": new_status,
+                    "card": updated,
+                    "execution": updated["execution"].clone(),
+                });
+                if let Some((dot, tid, allow_key, label)) = session_allow_record {
+                    let list = st.session_allows.entry((dot, tid)).or_default();
+                    list.retain(|entry| entry["allow_key"].as_str() != Some(allow_key.as_str()));
+                    list.push(json!({
+                        "allow_key": allow_key,
+                        "label": label,
+                        "created_at": "2026-12-03T16:41:00Z",
+                    }));
+                    if let Some(obj) = resp.as_object_mut() {
+                        obj.insert("session_allowed".into(), json!(true));
+                        obj.insert("session_allow_key".into(), json!(allow_key));
+                        obj.insert("session_allow_label".into(), json!(label));
+                    }
                 }
-                let updated = card.clone();
-                return write_json(
-                    &mut stream,
-                    "200 OK",
-                    &json!({
-                        "ok": true,
-                        "status": new_status,
-                        "card": updated,
-                        "execution": updated["execution"].clone(),
-                    }),
-                    false,
-                );
+                return write_json(&mut stream, "200 OK", &resp, false);
             }
         }
     }
@@ -4195,15 +4312,35 @@ fn stream_canned_chat(
     if lower_text.contains("approval") {
         // "... workbench run ...": a run waiting for approval, whose folder and agent can change.
         let is_run = lower_text.contains("workbench run");
-        let should_wait = is_run || lower_text.contains("wait");
+        let is_raw_shell = !is_run
+            && (lower_text.contains("raw shell") || lower_text.contains("no session allow"));
+        let should_wait = is_run || is_raw_shell || lower_text.contains("wait");
+        let already_session_allowed = if !is_run && !is_raw_shell {
+            let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.session_allows
+                .get(&(dot_id.to_string(), thread_id.to_string()))
+                .is_some_and(|list| {
+                    list.iter()
+                        .any(|entry| entry["allow_key"].as_str() == Some("cmd:cargo"))
+                })
+        } else {
+            false
+        };
+        if !already_session_allowed {
         let card_id = if is_run {
             "apr-run-wait-01"
+        } else if is_raw_shell {
+            "apr-harness-nosession-01"
         } else if should_wait {
             "apr-harness-wait-01"
         } else {
             "apr-harness-01"
         };
-        let cmd = "cargo test --workspace -- --nocapture --test-threads=1";
+        let cmd = if is_raw_shell {
+            "bash -lc 'echo workspace-check'"
+        } else {
+            "cargo test --workspace -- --nocapture --test-threads=1"
+        };
         let run_task = "Make a small terminal game";
         let (card_title, card_body) = if is_run {
             (
@@ -4226,6 +4363,16 @@ fn stream_canned_chat(
                 "turn_id": turn_id,
                 "run": { "repo": "/home/user/demo-repo", "profile": profile, "workflow": "explain-loop", "policy": policy, "task": run_task },
             })
+        } else if is_raw_shell {
+            json!({
+                "tool": "run_command",
+                "summary": "Run a command in demo-repo",
+                "detail": cmd,
+                "workspace": "/home/user/demo-repo",
+                "dot_id": dot_id,
+                "thread_id": thread_id,
+                "turn_id": turn_id,
+            })
         } else {
             json!({
                 "tool": "run_command",
@@ -4235,6 +4382,8 @@ fn stream_canned_chat(
                 "dot_id": dot_id,
                 "thread_id": thread_id,
                 "turn_id": turn_id,
+                "session_allow_key": "cmd:cargo",
+                "session_allow_label": "cargo commands",
             })
         }
         .to_string();
@@ -4311,6 +4460,7 @@ fn stream_canned_chat(
             }
         } else {
             thread::sleep(Duration::from_millis(120));
+        }
         }
     }
 

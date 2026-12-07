@@ -379,6 +379,8 @@ pub fn card_effect(card: &ApprovalCard) -> CardEffect {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CardAction {
     Approve,
+    /// Approve and allow this tool type for the rest of this chat.
+    ApproveSession,
     Decline,
     /// Second step; carries the minute (unix / 60) the confirm view was shown.
     ConfirmApprove(i64),
@@ -396,6 +398,7 @@ pub enum CardAction {
 pub fn callback_data(card_id: &str, action: &CardAction) -> String {
     let a = match action {
         CardAction::Approve => "y".to_string(),
+        CardAction::ApproveSession => "ys".to_string(),
         CardAction::Decline => "n".to_string(),
         CardAction::ConfirmApprove(m) => format!("cy{m}"),
         CardAction::ConfirmReject(m) => format!("cn{m}"),
@@ -416,6 +419,7 @@ pub fn parse_callback(data: &str) -> Option<(String, CardAction)> {
     }
     let action = match a {
         "y" => CardAction::Approve,
+        "ys" => CardAction::ApproveSession,
         "n" => CardAction::Decline,
         "b" => CardAction::Back,
         "k" => CardAction::CheckRun,
@@ -448,14 +452,22 @@ fn card_head(card: &ApprovalCard) -> String {
     format!("<b>{}</b>{body}", tg_format::esc(&title))
 }
 
-/// A pending card: the question and its two outcome-named buttons.
+/// A pending card: the question and its outcome-named buttons (plus an optional
+/// "Allow in this chat" button when the card carries a `session_allow_key`).
 pub fn card_view(card: &ApprovalCard) -> (String, Value) {
     let fx = card_effect(card);
     let html = format!("{}\n\n{}", card_head(card), fx.question);
-    let kb = keyboard(vec![vec![
+    let mut rows = vec![vec![
         (fx.approve_label, callback_data(&card.id, &CardAction::Approve)),
         (fx.decline_label, callback_data(&card.id, &CardAction::Decline)),
-    ]]);
+    ]];
+    if crate::approvals_exec::session_allow_target(card).is_some() {
+        rows.push(vec![(
+            "Allow in this chat".to_string(),
+            callback_data(&card.id, &CardAction::ApproveSession),
+        )]);
+    }
+    let kb = keyboard(rows);
     (html, kb)
 }
 
@@ -550,6 +562,9 @@ pub fn outcome_view(card: &ApprovalCard, d: &crate::approvals_exec::Decided) -> 
             let line = c.decision_note.as_deref().filter(|n| !n.trim().is_empty()).unwrap_or("Approved via Telegram.");
             (decided_view(c, line), no_keyboard())
         }
+        Decided::Recorded(c) if c.kind == "harness_tool" && c.status == "approved" && c.decision_note.as_deref() == Some("Allowed for this chat") => {
+            (decided_view(c, "Allowed for this chat via Telegram."), no_keyboard())
+        }
         Decided::Recorded(c) => (decided_view(c, &format!("{} via Telegram.", status_word(&c.status))), no_keyboard()),
         Decided::Expired(c, msg) => (decided_view(c, msg), no_keyboard()),
         Decided::NotFound => ("<i>This approval card no longer exists. Nothing was done.</i>".into(), no_keyboard()),
@@ -586,8 +601,34 @@ fn tg_decider(chat_id: i64) -> crate::approvals_exec::Decider {
 /// Applies a decision exactly like `POST /api/approvals/{id}/decide` (same claim, same single
 /// execution). Blocking.
 fn decide_card(cfg: &EvaConfig, db: &EvaDb, card: &ApprovalCard, approve: bool, chat_id: i64) -> crate::approvals_exec::Decided {
-    match crate::approvals_exec::decide(cfg, db, &card.id, approve, Some("via Telegram"), &tg_decider(chat_id), None) {
-        Ok(d) => {
+    decide_card_with_session(cfg, db, card, approve, false, chat_id)
+}
+
+fn decide_card_with_session(
+    cfg: &EvaConfig,
+    db: &EvaDb,
+    card: &ApprovalCard,
+    approve: bool,
+    allow_session: bool,
+    chat_id: i64,
+) -> crate::approvals_exec::Decided {
+    let note = if approve && allow_session && crate::approvals_exec::session_allow_target(card).is_some() {
+        None
+    } else {
+        Some("via Telegram")
+    };
+    match crate::approvals_exec::decide_with_session(
+        cfg,
+        db,
+        &card.id,
+        approve,
+        note,
+        &tg_decider(chat_id),
+        None,
+        None,
+        allow_session,
+    ) {
+        Ok((d, _)) => {
             db.append_audit(&format!("tg:{chat_id}"), "tg_decide", &format!("card={} status={}", card.id, decided_status(&d)));
             d
         }
@@ -757,7 +798,8 @@ pub(crate) fn handle_callback(cfg: &Arc<EvaConfig>, db: &EvaDb, tg: &Arc<Tg>, cq
         db.append_audit(&actor, "tg_stale_card_press", &format!("card={} status={}", card.id, card.status));
         return;
     }
-    let approve = matches!(action, CardAction::Approve | CardAction::ConfirmApprove(_));
+    let approve = matches!(action, CardAction::Approve | CardAction::ApproveSession | CardAction::ConfirmApprove(_));
+    let allow_session = matches!(action, CardAction::ApproveSession);
     match action {
         CardAction::Back => {
             let (html, kb) = card_view(&card);
@@ -788,12 +830,19 @@ pub(crate) fn handle_callback(cfg: &Arc<EvaConfig>, db: &EvaDb, tg: &Arc<Tg>, cq
             run_decision_async(cfg, db, tg, chat_id, msg_id, card, move |c, d| decide_card(c, d, &c2, true, chat_id), "<i>Sending the pictures…</i>".to_string());
         }
         _ => {
-            let d = decide_card(cfg, db, &card, approve, chat_id);
+            let d = decide_card_with_session(cfg, db, &card, approve, allow_session, chat_id);
             let (html, kb) = outcome_view(&card, &d);
             let _ = tg.edit_html(chat_id, msg_id, &html, Some(&kb));
             match &d {
                 crate::approvals_exec::Decided::Expired(_, msg) => {
                     tg.answer_callback(cb_id, &short(msg, 190), true);
+                }
+                crate::approvals_exec::Decided::Recorded(c)
+                    if allow_session
+                        && c.status == "approved"
+                        && c.decision_note.as_deref() == Some("Allowed for this chat") =>
+                {
+                    tg.answer_callback(cb_id, "Allowed for this chat", false);
                 }
                 _ => {
                     tg.answer_callback(cb_id, status_word(&decided_status(&d)), false);
@@ -1992,6 +2041,98 @@ mod tests {
         assert_eq!(sends2.len(), 2, "{sends2:?}");
         assert!(!sends2[0].contains("http://") && !sends2[0].contains("https://"), "card notice leaked URL: {}", sends2[0]);
         assert!(!sends2[1].contains("http://") && !sends2[1].contains("https://"), "plain notice leaked URL: {}", sends2[1]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn telegram_session_allow_button_renders_only_when_key_present_and_persists_allowance() {
+        let fake = FakeTelegramGuard::spawn();
+        let dir = std::env::temp_dir().join(format!("eva-tg-session-allow-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = EvaDb::open(dir.join("eva.db")).unwrap();
+        crate::approvals_exec::init_schema(&db).unwrap();
+
+        let mut cfg = EvaConfig::default();
+        cfg.telegram.enabled = true;
+        cfg.telegram.owner_chat_id = 777;
+        cfg.telegram.allowed_user_ids = vec![101];
+        cfg.telegram.api_base = fake.base_url.clone();
+        let tg = Arc::new(Tg::from_config_with_token(&cfg, "test-token"));
+        let cfg_arc = Arc::new(cfg.clone());
+
+        // Callback data round-trips within Telegram's 64-byte limit.
+        let sample_id = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        let ys = callback_data(sample_id, &CardAction::ApproveSession);
+        assert!(ys.len() <= 64, "{ys}");
+        assert_eq!(parse_callback(&ys), Some((sample_id.to_string(), CardAction::ApproveSession)));
+
+        // Without session_allow_key -> only 1 row [Approve, Decline].
+        let plain_card = card("harness_tool", r#"{"dot_id":"forge","thread_id":"th-1"}"#, "pending");
+        let (_, plain_kb) = card_view(&plain_card);
+        assert_eq!(plain_kb["inline_keyboard"].as_array().unwrap().len(), 1);
+
+        // With session_allow_key -> 2nd row has "Allow in this chat".
+        let payload = json!({
+            "tool": "blender__execute_blender_code",
+            "dot_id": "eva",
+            "thread_id": "th-tg-session",
+            "session_allow_key": "plugin:blender:execute_blender_code",
+            "session_allow_label": "Blender: execute_blender_code"
+        })
+        .to_string();
+        let id = db
+            .create_harness_approval("eva", "Use Blender: execute_blender_code", "Plugin: Blender", &payload)
+            .unwrap();
+        let c = db.get_approval(&id).unwrap().unwrap();
+        let (_, kb) = card_view(&c);
+        let rows = kb["inline_keyboard"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0][0]["text"], "Approve");
+        assert_eq!(rows[0][1]["text"], "Decline");
+        assert_eq!(rows[1][0]["text"], "Allow in this chat");
+        let session_cb = rows[1][0]["callback_data"].as_str().unwrap().to_string();
+
+        // Register waiter and press "Allow in this chat".
+        let handle = crate::approvals_exec::register_harness_waiter(&id, "turn-s1", "fp-s1");
+        let id_wait = id.clone();
+        let waiter = std::thread::spawn(move || {
+            let cancel = AtomicBool::new(false);
+            crate::approvals_exec::wait_for_harness_decision_handle(
+                handle,
+                &id_wait,
+                "turn-s1",
+                "fp-s1",
+                Duration::from_secs(5),
+                &cancel,
+            )
+        });
+        handle_callback(
+            &cfg_arc,
+            &db,
+            &tg,
+            &json!({
+                "id": "cb-session-1",
+                "from": { "id": 101 },
+                "data": session_cb,
+                "message": { "chat": { "id": 777 }, "message_id": 42 }
+            }),
+        );
+        assert_eq!(waiter.join().unwrap(), crate::approvals_exec::HarnessWaitOutcome::Approved);
+        assert!(db.has_chat_session_allow("eva", "th-tg-session", "plugin:blender:execute_blender_code"));
+        let decided = db.get_approval(&id).unwrap().unwrap();
+        assert_eq!(decided.status, "approved");
+        assert_eq!(decided.decision_note.as_deref(), Some("Allowed for this chat"));
+
+        let calls = fake.calls();
+        let edit = calls.iter().find(|c| c["method"] == "editMessageText").unwrap();
+        assert!(
+            edit["body"]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Allowed for this chat via Telegram."),
+            "{edit}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
