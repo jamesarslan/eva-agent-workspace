@@ -225,6 +225,23 @@ pub const RISKY_RULES: &[(&str, &str)] = &[
     ("raise-level", "Raising Eva's own safety level (`eva level`, `eva setup --level`)"),
 ];
 
+/// A few plain words for one risky rule, for the one-line notes wb shows at a pause.
+pub fn risky_rule_short(rule: &str) -> &'static str {
+    match rule {
+        "delete-outside" => "it deletes outside the work copy",
+        "force-push" => "it force-pushes with git",
+        "admin" => "it runs as administrator",
+        "download-to-shell" => "it runs a download in a shell",
+        "system-install" => "it installs software outside the work copy",
+        "open-permissions" => "it opens permissions wide",
+        "disk-tools" => "it can erase or format a disk",
+        "system-config" => "it changes the registry or system services",
+        "reset-other-branch" => "it resets a branch that is not the run's own",
+        "raise-level" => "it raises Eva's safety level",
+        _ => "it is on the risky list",
+    }
+}
+
 /// Check the commands a worker reported against the built-in risky list.
 pub fn risky_command_findings(commands: &[String], work_dir: &Path, run_branch: &str) -> Vec<GuardFinding> {
     let mut out = Vec::new();
@@ -967,6 +984,14 @@ mod tests {
         assert_eq!(Safety::default(), Safety::Balanced);
         assert!(Safety::parse("yolo").is_err());
         assert!(Safety::Safe < Safety::Balanced && Safety::Balanced < Safety::Turbo);
+    }
+
+    #[test]
+    fn every_risky_rule_has_its_own_short_words() {
+        for (rule, _) in RISKY_RULES {
+            assert_ne!(risky_rule_short(rule), "it is on the risky list", "no short words for `{rule}`");
+        }
+        assert_eq!(risky_rule_short("something-new"), "it is on the risky list");
     }
 
     #[test]
