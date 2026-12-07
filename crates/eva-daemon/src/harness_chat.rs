@@ -1156,6 +1156,7 @@ struct PluginSession {
     candidates: Vec<PluginCandidate>,
     loaded: Mutex<HashMap<String, LoadedAccount>>,
     failed_notices: Mutex<BTreeSet<String>>,
+    approved_this_turn: Mutex<BTreeSet<(String, String)>>,
     notices: Arc<Mutex<Vec<MessageNotice>>>,
     approval: PluginApprovalMode,
     lane_read_only: Arc<AtomicBool>,
@@ -1176,6 +1177,7 @@ impl PluginSession {
             candidates,
             loaded: Mutex::new(HashMap::new()),
             failed_notices: Mutex::new(BTreeSet::new()),
+            approved_this_turn: Mutex::new(BTreeSet::new()),
             notices,
             approval: PluginApprovalMode::Interactive(approval),
             lane_read_only,
@@ -1195,6 +1197,7 @@ impl PluginSession {
             candidates,
             loaded: Mutex::new(HashMap::new()),
             failed_notices: Mutex::new(BTreeSet::new()),
+            approved_this_turn: Mutex::new(BTreeSet::new()),
             notices,
             approval: PluginApprovalMode::Unattended { refused },
             lane_read_only,
@@ -1320,7 +1323,17 @@ impl PluginSession {
     ) -> ToolOutput {
         let norm_key = plugin_key.trim();
         let norm_tool = tool_name.trim();
-        let (loaded_key, plugin_name, setup_guidance, client, def, allowed) = {
+        let needs_load = self
+            .loaded
+            .lock()
+            .map(|guard| !guard.iter().any(|(k, _)| k.eq_ignore_ascii_case(norm_key)))
+            .unwrap_or(false);
+        if needs_load {
+            if let Err(err) = self.load_plugin(norm_key) {
+                return ToolOutput::err(err);
+            }
+        }
+        let (loaded_key, plugin_name, setup_guidance, client, def, allowed_static, allowed_turn) = {
             let Ok(guard) = self.loaded.lock() else {
                 return ToolOutput::err("Plugin session is unavailable.");
             };
@@ -1338,19 +1351,25 @@ impl PluginSession {
                     loaded.plugin_name
                 ));
             };
-            let allowed = loaded.allowed_without_asking.contains(norm_tool);
+            let allowed_static = loaded.allowed_without_asking.contains(norm_tool);
+            let allowed_turn = self
+                .approved_this_turn
+                .lock()
+                .map(|s| s.contains(&(loaded.key.to_ascii_lowercase(), norm_tool.to_string())))
+                .unwrap_or(false);
             (
                 loaded.key.clone(),
                 loaded.plugin_name.clone(),
                 loaded.setup_guidance.clone(),
                 Arc::clone(&loaded.client),
                 def,
-                allowed,
+                allowed_static,
+                allowed_turn,
             )
         };
 
         let tool_title = tool_display_title(&def);
-        if !allowed {
+        if !allowed_static {
             let action_label = one_line(&format!("{plugin_name}: {tool_title}"));
             match &self.approval {
                 PluginApprovalMode::Unattended { refused } => {
@@ -1374,44 +1393,56 @@ impl PluginSession {
                             "Cannot use {plugin_name}: {tool_title} on the read-only backup model."
                         ));
                     }
-                    let title = format!("Use {plugin_name}: {tool_title}");
-                    let args_body = format_args_body(&arguments);
-                    let detail = format!("{plugin_name}: {tool_title}\n{args_body}");
-                    let body =
-                        format!("Plugin: {plugin_name}\nTool: {tool_title}\nArguments:\n{args_body}");
-                    let tool_id = format!("{norm_key}__{norm_tool}");
-                    let prompt = ApprovalPrompt {
-                        tool: tool_id.clone(),
-                        event_tool_name: "use_plugin_tool".to_string(),
-                        title: title.clone(),
-                        action_label: action_label.clone(),
-                        summary: one_line(&title),
-                        body,
-                        detail,
-                        fingerprint: format!(
-                            "plugin:{norm_key}:{norm_tool}:{}",
-                            canonical_json(&arguments)
-                        ),
-                        step_key: approval_step_key(&tool_id, &arguments),
-                    };
-                    match approval_ctx.ask(prompt) {
-                        ApprovalDecision::Allow => {}
-                        ApprovalDecision::Deny(reason) => {
-                            let msg = match reason
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                Some(why) => {
-                                    format!("Cannot use {action_label}: {why}.")
+                    if !allowed_turn {
+                        let title = format!("Use {plugin_name}: {tool_title}");
+                        let args_body = format_args_body(&arguments);
+                        let detail = format!("{plugin_name}: {tool_title}\n{args_body}");
+                        let body = format!(
+                            "Plugin: {plugin_name}\nTool: {tool_title}\nArguments:\n{args_body}"
+                        );
+                        let tool_id = format!("{norm_key}__{norm_tool}");
+                        let prompt = ApprovalPrompt {
+                            tool: tool_id.clone(),
+                            event_tool_name: "use_plugin_tool".to_string(),
+                            title: title.clone(),
+                            action_label: action_label.clone(),
+                            summary: one_line(&title),
+                            body,
+                            detail,
+                            fingerprint: format!(
+                                "plugin:{norm_key}:{norm_tool}:{}",
+                                canonical_json(&arguments)
+                            ),
+                            step_key: approval_step_key(&tool_id, &arguments),
+                        };
+                        match approval_ctx.ask(prompt) {
+                            ApprovalDecision::Allow => {
+                                if let Ok(mut s) = self.approved_this_turn.lock() {
+                                    s.insert((
+                                        loaded_key.to_ascii_lowercase(),
+                                        norm_tool.to_string(),
+                                    ));
                                 }
-                                None => format!("Cannot use {action_label}: the user said no."),
-                            };
-                            return ToolOutput {
-                                content: msg,
-                                summary: format!("You said no to: {action_label}"),
-                                is_error: true,
-                            };
+                            }
+                            ApprovalDecision::Deny(reason) => {
+                                let msg = match reason
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    Some(why) => {
+                                        format!("Cannot use {action_label}: {why}.")
+                                    }
+                                    None => {
+                                        format!("Cannot use {action_label}: the user said no.")
+                                    }
+                                };
+                                return ToolOutput {
+                                    content: msg,
+                                    summary: format!("You said no to: {action_label}"),
+                                    is_error: true,
+                                };
+                            }
                         }
                     }
                 }
@@ -2404,27 +2435,74 @@ impl Tool for SendFileTool {
                         (root, name)
                     }
                 };
-                let file = match crate::job_files::check_sendable(
+                match crate::job_files::check_sendable(
                     &base,
                     &folder_name,
                     &path,
                     &self.cfg.runs.private_folders,
                 ) {
-                    Ok(f) => f,
-                    Err(msg) => return ToolOutput::err(msg),
-                };
-                let place = file.place(&folder_name);
-                let is_photo = file.is_photo();
-                let content_type = file.content_type();
-                (
-                    file.real,
-                    file.name,
-                    file.bytes,
-                    is_photo,
-                    content_type,
-                    place,
-                    None,
-                )
+                    Ok(file) => {
+                        let place = file.place(&folder_name);
+                        let is_photo = file.is_photo();
+                        let content_type = file.content_type();
+                        (
+                            file.real,
+                            file.name,
+                            file.bytes,
+                            is_photo,
+                            content_type,
+                            place,
+                            None,
+                        )
+                    }
+                    Err(msg) => {
+                        // When no run_id is given and a relative filename (e.g. a Blender render)
+                        // wasn't inside the chat workspace, also check Eva's safe artifact folders
+                        // (`blender-workspace` and `artifacts`) before failing.
+                        let has_traversal = path.split(['/', '\\']).any(|s| s == "..");
+                        let fallback_valid = if run_id.is_none() && !has_traversal {
+                            let dd = self.db.data_dir();
+                            ["blender-workspace", "artifacts"].into_iter().find_map(|sub| {
+                                let cand = dd.join(sub).join(&path);
+                                crate::artifacts_api::validate_artifact_path(
+                                    &dd,
+                                    &self.db,
+                                    &cand.to_string_lossy(),
+                                )
+                                .ok()
+                            })
+                        } else {
+                            None
+                        };
+                        let Some(valid) = fallback_valid else {
+                            return ToolOutput::err(msg);
+                        };
+                        match std::fs::read(&valid.canonical_path) {
+                            Ok(b) => {
+                                if crate::job_files::text_holds_secret(&b) {
+                                    return ToolOutput::err(
+                                        "That file holds a secret, so nothing was sent.",
+                                    );
+                                }
+                            }
+                            Err(_) => {
+                                return ToolOutput::err(
+                                    "Eva could not read that file, so nothing was sent.",
+                                );
+                            }
+                        }
+                        let place = valid.file_name.clone();
+                        (
+                            valid.canonical_path.clone(),
+                            valid.file_name.clone(),
+                            valid.size_bytes,
+                            valid.is_image,
+                            valid.mime,
+                            place,
+                            Some(valid),
+                        )
+                    }
+                }
             };
         let size = format_decimal_bytes(file_bytes);
 
@@ -2529,16 +2607,22 @@ impl Tool for SendFileTool {
         let run_part = run_id.as_deref().map(|id| format!(" run={id}")).unwrap_or_default();
         match tg.upload_file(chat_id, caption.as_deref(), &upload) {
             Ok(_) => {
-                if let Some(valid) = web_validated {
-                    self.record_delivered(crate::artifacts_api::delivered_from_validated(
-                        &valid,
-                        caption.as_deref(),
-                    ));
-                }
+                let web_md = if let Some(valid) = web_validated {
+                    let delivered =
+                        crate::artifacts_api::delivered_from_validated(&valid, caption.as_deref());
+                    let md = crate::artifacts_api::format_artifact_markdown(&delivered);
+                    self.record_delivered(delivered);
+                    Some(md)
+                } else {
+                    None
+                };
                 let sent = format!("Sent {} ({size}) to you on Telegram.", file_name);
                 self.db.append_audit(&self.actor, "send_file", &format!("file={} bytes={}{run_part} method={method}", file_name, file_bytes));
                 push_notice(&self.notices, MessageNotice::new("file_sent", sent.clone()));
-                ToolOutput::ok(format!("{sent} The owner approved it and it has arrived. It came from {place}."), format!("Sent {} on Telegram", file_name))
+                let web_hint = web_md
+                    .map(|md| format!(" Also ready inline in Web Chat: {md} (include this Markdown verbatim in your reply)."))
+                    .unwrap_or_default();
+                ToolOutput::ok(format!("{sent} The owner approved it and it has arrived. It came from {place}.{web_hint}"), format!("Sent {} on Telegram", file_name))
             }
             Err(why) => {
                 self.db.append_audit(&self.actor, "send_file_failed", &format!("file={} bytes={}{run_part}: {why}", file_name, file_bytes));
@@ -7659,6 +7743,27 @@ mod tests {
         );
         assert_eq!(delivered.lock().unwrap().len(), 1);
         assert!(db.list_approvals(20).unwrap().is_empty());
+
+        // Relative filename inside `<data_dir>/blender-workspace` also resolves cleanly via send_file.
+        let rel_out = send_tool.run(
+            json!({
+                "path": "gnome_render.png",
+                "caption": "Relative Blender render"
+            }),
+            &tctx,
+        );
+        assert!(
+            !rel_out.is_error,
+            "send_file relative blender-workspace lookup must succeed: {rel_out:?}"
+        );
+        assert!(
+            rel_out
+                .content
+                .contains("![Relative Blender render](/api/files/artifact?path="),
+            "unexpected relative send_file output: {}",
+            rel_out.content
+        );
+        assert_eq!(delivered.lock().unwrap().len(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
