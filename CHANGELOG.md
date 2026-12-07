@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+
+- **Archiving runs no longer empties the run list.** `wb list`, `wb status`, `wb inbox` and Eva's Runs page read the most recently changed runs and then hide the archived ones. Archiving counts as a change, so after archiving many runs at once every place on the page went to an archived run, and the list showed nothing, even though the other runs were all there. Archived runs now come last, and `wb list --filter archived` reads only archived runs. A run whose time was stored as text, as a hand edit of the run list can leave it, is now read and sorted by that time instead of always coming first or being skipped.
+
 ## [0.12.0] - 2026-12-07
 
 ### Added

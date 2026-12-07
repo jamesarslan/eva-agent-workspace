@@ -1245,7 +1245,12 @@ fn instance_json(rec: &registry_db::InstanceRecord) -> serde_json::Value {
 
 fn print_numbered_list(db: &RegistryDb, filter: &str, limit: usize, as_json: bool) {
     let reconciled = db.reconcile_stale_running();
-    let rows = db.list(limit).unwrap_or_default();
+    // Archived runs come last in `list`, so a page of other runs is never filled with them.
+    let rows = if filter.eq_ignore_ascii_case("archived") {
+        db.list_archived(limit).unwrap_or_default()
+    } else {
+        db.list(limit).unwrap_or_default()
+    };
     let filtered: Vec<_> = rows
         .into_iter()
         .filter(|r| match filter.to_lowercase().as_str() {

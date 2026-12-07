@@ -112,6 +112,11 @@ pub struct RegistryDb {
     path: PathBuf,
 }
 
+/// How recently a row changed, as seconds. `updated_at` is a number, but a row edited by hand can
+/// hold an ISO time as text, which SQLite sorts above every number: read such a time as seconds.
+const RECENCY: &str =
+    "CASE WHEN typeof(updated_at) = 'text' THEN COALESCE(CAST(strftime('%s', updated_at) AS REAL), 0) ELSE updated_at END";
+
 impl RegistryDb {
     pub fn open_default() -> Result<Self, String> {
         Self::open(global_db_path())
@@ -647,15 +652,41 @@ impl RegistryDb {
         let conn = self.conn()?;
         let mut stmt = conn
             .prepare(
-                "SELECT instance_id, pid, repo, task, harness, profile_id, autonomy,
+                &"SELECT instance_id, pid, repo, task, harness, profile_id, autonomy,
                         status, stage_id, stage_label, progress_pct,
                         prompt_tokens, completion_tokens, tok_per_s, cost_usd, local_saved_usd,
                         bubble, branch, diff_sha, started_at, updated_at, COALESCE(checkpoint_json, ''),
                         COALESCE(pid_ns, '')
                  FROM instances
-                 ORDER BY CASE WHEN status IN ('running','awaiting_approval','needs_input','paused','queued') THEN 0 ELSE 1 END,
-                          updated_at DESC
-                 LIMIT ?1",
+                 ORDER BY CASE WHEN status IN ('running','awaiting_approval','needs_input','paused','queued') THEN 0
+                               WHEN status = 'archived' THEN 2
+                               ELSE 1 END,
+                          {RECENCY} DESC
+                 LIMIT ?1"
+                .replace("{RECENCY}", RECENCY),
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![limit as i64], row_to_instance)
+            .map_err(|e| e.to_string())?;
+        Ok(rows.flatten().collect())
+    }
+
+    /// The archived runs only, most recently changed first.
+    pub fn list_archived(&self, limit: usize) -> Result<Vec<InstanceRecord>, String> {
+        let conn = self.conn()?;
+        let mut stmt = conn
+            .prepare(
+                &"SELECT instance_id, pid, repo, task, harness, profile_id, autonomy,
+                        status, stage_id, stage_label, progress_pct,
+                        prompt_tokens, completion_tokens, tok_per_s, cost_usd, local_saved_usd,
+                        bubble, branch, diff_sha, started_at, updated_at, COALESCE(checkpoint_json, ''),
+                        COALESCE(pid_ns, '')
+                 FROM instances
+                 WHERE status = 'archived'
+                 ORDER BY {RECENCY} DESC
+                 LIMIT ?1"
+                    .replace("{RECENCY}", RECENCY),
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -846,6 +877,24 @@ fn add_column_if_missing(conn: &Connection, table: &str, column: &str, decl: &st
     }
 }
 
+/// A time column as seconds. Rows written by wb hold a number; a row edited by hand may hold an
+/// ISO time such as `2026-12-05T09:36:20Z`, which is read as the same moment instead of failing.
+fn timestamp(r: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<f64> {
+    use rusqlite::types::ValueRef;
+    match r.get_ref(idx)? {
+        ValueRef::Real(f) => Ok(f),
+        ValueRef::Integer(i) => Ok(i as f64),
+        ValueRef::Text(t) => {
+            let text = String::from_utf8_lossy(t);
+            Ok(chrono::DateTime::parse_from_rfc3339(text.trim())
+                .map(|d| d.timestamp() as f64)
+                .or_else(|_| text.trim().parse::<f64>())
+                .unwrap_or(0.0))
+        }
+        _ => Ok(0.0),
+    }
+}
+
 fn row_to_instance(r: &rusqlite::Row<'_>) -> rusqlite::Result<InstanceRecord> {
     Ok(InstanceRecord {
         instance_id: r.get(0)?,
@@ -867,8 +916,8 @@ fn row_to_instance(r: &rusqlite::Row<'_>) -> rusqlite::Result<InstanceRecord> {
         bubble: r.get(16)?,
         branch: r.get(17)?,
         diff_sha: r.get(18)?,
-        started_at: r.get(19)?,
-        updated_at: r.get(20)?,
+        started_at: timestamp(r, 19)?,
+        updated_at: timestamp(r, 20)?,
         checkpoint_json: r.get(21)?,
         pid_ns: r.get(22)?,
     })
@@ -1088,6 +1137,49 @@ mod tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
+    }
+
+    #[test]
+    fn archived_runs_never_fill_a_page_of_other_runs() {
+        let (path, db) = ns_temp_db("archived-last");
+        let conn = Connection::open(&path).unwrap();
+        let set = |id: &str, status: &str, updated: f64| {
+            conn.execute("UPDATE instances SET status = ?1, updated_at = ?2 WHERE instance_id = ?3", params![status, updated, id])
+                .unwrap();
+        };
+        let now = now_unix();
+        // Three finished runs from last week, then forty runs archived a minute ago (archiving
+        // updates the time), so the archived ones are the most recently changed.
+        for (i, id) in ["run-old-1", "run-old-2", "run-old-3"].iter().enumerate() {
+            put_quiet_running_row(&path, &db, id, 0, "");
+            set(id, "completed", now - 7.0 * 86400.0 + i as f64);
+        }
+        for i in 0..40 {
+            let id = format!("run-archived-{i:02}");
+            put_quiet_running_row(&path, &db, &id, 0, "");
+            set(&id, "archived", now - 60.0 + i as f64);
+        }
+        // A row edited by hand keeps its time as text; SQLite sorts text above every number.
+        put_quiet_running_row(&path, &db, "run-text-time", 0, "");
+        conn.execute(
+            "UPDATE instances SET status = 'archived', updated_at = '2026-01-05T09:36:20Z' WHERE instance_id = 'run-text-time'",
+            [],
+        )
+        .unwrap();
+
+        let page: Vec<String> = db.list(5).unwrap().into_iter().map(|r| r.instance_id).collect();
+        assert_eq!(&page[..3], ["run-old-3", "run-old-2", "run-old-1"], "{page:?}");
+        assert!(page[3..].iter().all(|id| id.starts_with("run-archived-")), "{page:?}");
+
+        let archived = db.list_archived(50).unwrap();
+        assert_eq!(archived.len(), 41);
+        assert!(archived.iter().all(|r| r.status == "archived"));
+        assert_eq!(archived[0].instance_id, "run-archived-39");
+        // The text time is read as the moment it names, so the row sorts by it and is not lost.
+        let text_row = archived.last().unwrap();
+        assert_eq!(text_row.instance_id, "run-text-time");
+        assert!((text_row.updated_at - 1_767_605_780.0).abs() < 1.0, "{}", text_row.updated_at);
+        remove_db(&path);
     }
 
     #[test]
