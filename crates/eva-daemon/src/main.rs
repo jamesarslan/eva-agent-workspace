@@ -2894,6 +2894,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_chat_turn_that_panics_still_answers_and_the_next_message_works() {
+        let dir = std::env::temp_dir().join(format!("eva-turn-panic-{}", uuid::Uuid::new_v4().simple()));
+        let (mock_url, recorded) = spawn_mock_openai(|_, _| MockReply::Immediate {
+            status: 200,
+            content_type: "application/json",
+            body: json!({ "choices": [{"message": {"role": "assistant", "content": "Classic reply"}}] }).to_string(),
+        })
+        .await;
+        let cfg = EvaConfig {
+            lanes: vec![make_openai_lane("classic-lane", "Classic Mock", &mock_url, "mock-classic", false)],
+            ..Default::default()
+        };
+        let db = EvaDb::open(dir.join("eva.db")).unwrap();
+        activity::recover_interrupted(&db).unwrap();
+        let check_db = db.clone();
+        let state = AppState {
+            cfg: Arc::new(cfg),
+            db,
+            health_cache: Arc::new(RwLock::new(CachedSystemHealth::default())),
+            api_bearer: test_bearer(),
+            local_socket: false,
+            auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()),
+            phone: Default::default(),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+
+        let crash_plain = format!("make the turn crash {}", uuid::Uuid::new_v4().simple());
+        let crash_stream = format!("make the stream turn crash {}", uuid::Uuid::new_v4().simple());
+        activity::test_hooks::panic_on_message(&crash_plain);
+        activity::test_hooks::panic_on_message(&crash_stream);
+        let (b, p, s) = (base.clone(), crash_plain.clone(), crash_stream.clone());
+        let (plain, stream_raw, after) = tokio::task::spawn_blocking(move || {
+            let plain: Value = authed_post(&format!("{b}/api/dots/eva/chat"))
+                .send_json(json!({ "message": p, "thread_id": "th-crash" }))
+                .unwrap()
+                .into_json()
+                .unwrap();
+            let stream_raw = authed_post(&format!("{b}/api/dots/eva/chat/stream"))
+                .send_json(json!({ "message": s, "thread_id": "th-crash-stream" }))
+                .unwrap()
+                .into_string()
+                .unwrap();
+            let after: Value = authed_post(&format!("{b}/api/dots/eva/chat"))
+                .send_json(json!({ "message": "hi again", "thread_id": "th-crash" }))
+                .unwrap()
+                .into_json()
+                .unwrap();
+            (plain, stream_raw, after)
+        })
+        .await
+        .unwrap();
+
+        // The web chat gets the plain reply, as any answer.
+        assert_eq!(plain["reply"]["content"], activity::TURN_CRASHED_TEXT, "{plain}");
+        let frames = sse_frames(&stream_raw);
+        let reply = frames.iter().find(|(ev, _)| ev == "reply").expect("a reply event after the crash");
+        assert_eq!(reply.1["reply"]["content"], activity::TURN_CRASHED_TEXT);
+        assert!(!frames.iter().any(|(ev, _)| ev == "error"), "{frames:?}");
+        // The reply is stored in each thread, and neither thread is left busy.
+        for th in ["th-crash", "th-crash-stream"] {
+            let msgs = check_db.list_messages_for_thread("eva", th, 20).unwrap();
+            assert!(msgs.iter().any(|m| m.sender == "assistant" && m.content == activity::TURN_CRASHED_TEXT), "{th}: {msgs:?}");
+        }
+        let snap = activity::thread_snapshot(&check_db, "eva", "th-crash-stream").unwrap().unwrap();
+        assert_eq!((snap.running, snap.outcome.as_deref()), (false, Some("failed")));
+        assert!(check_db.list_audit(50).unwrap().iter().any(|a| a.action == "chat_turn_crashed"));
+        // The next message in the same chat is answered normally.
+        assert_eq!(after["reply"]["content"], "Classic reply", "{after}");
+        assert_eq!(recorded.lock().unwrap().len(), 1, "only the healthy turn asked the model");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn harness_failover_before_output_emits_progress_and_answers_on_backup() {
         let dir = std::env::temp_dir().join(format!("eva-harness-failover-{}", uuid::Uuid::new_v4().simple()));
         let (bad_url, _) = spawn_mock_openai(|_, _| MockReply::Immediate {
