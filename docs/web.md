@@ -47,6 +47,26 @@ The Runs view lists background Workbench runs grouped by All, Active, Needs atte
 
 ![Runs view](images/runs.png)
 
+### Starting a run
+
+**New run**, at the top of the Runs view, opens a form. It is shown when the daemon lists `run_start`.
+
+- **Folder on the server**: your main project (`default_repo`), the scratch folder, and each folder listed under `[workbench] run_folders` in `eva.toml`. **Folder inside it** takes a path below the chosen folder, such as `services/api`. Eva starts runs only in these folders; for any other folder the server refuses and names the setting to change (see [Who does the work](who-does-the-work.md#which-folder-a-run-works-in)).
+- **Task**: one task, in your own words.
+- **What should the agent do?** With **Look into it and ask me first** (chosen for you) the agent looks into the task, writes a plan and waits for your answer before it changes anything. With **Make the change** the agent plans and makes the change without stopping to ask; your project's checks still run.
+- **Agent**: the agents installed on the server that the run route allows, with Eva's first pick chosen for you. Under **Antigravity only** that is the only one.
+
+**Start run** hands the task to the Workbench. The run is started as the assistant Eva: the server checks that Eva may start runs, the same check a run asked for in chat gets, and writes the start to the audit log. The new run appears in the list a moment later. When the server refuses, the form shows the server's own sentence and keeps what you typed. Fresh data in the background does not redraw the form while you are using it.
+
+### Replying to a run
+
+A run that waits for you shows what the agent wrote under **Plan and questions**, with **Your reply** under it. The reply box is shown when the daemon lists `run_reply`.
+
+- **Reply** sends your answer. The agent reads it and comes back with a new plan, without changing anything.
+- **Reply and do it** asks once more, then sends your answer and tells the agent to go ahead and make the changes.
+
+Only a run that is waiting takes a reply; for any other run the server refuses. A run on another machine has no reply box. A plan can still be approved or declined from its approval card.
+
 ## Factories
 
 The Factories view (`#/factories`) sets up and runs structured code jobs against Git folders without leaving the browser:

@@ -144,6 +144,10 @@ struct PreviewState {
     work_level_history: Vec<Value>,
     next_work_level_change: u64,
     phone: PreviewPhone,
+    /// Runs started from the "New run" form (`POST /api/wb/launch`), newest first.
+    started_runs: Vec<Value>,
+    /// Replies sent to waiting runs (`POST /api/runs/{id}/reply`): run id to `execute`.
+    run_replies: std::collections::HashMap<String, bool>,
 }
 
 /// Phone pairing as the preview plays it: one waiting code at most, and the last phone that connected.
@@ -731,6 +735,8 @@ impl PreviewState {
                     "at": "2026-12-03T08:30:00Z"
                 })),
             },
+            started_runs: Vec::new(),
+            run_replies: std::collections::HashMap::new(),
             custom_mcp_servers: vec![json!({
                 "id": "demo-fs",
                 "name": "Demo file helper",
@@ -974,6 +980,8 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         if first_pick_feature {
             features.push("run_route_first_pick");
         }
+        features.push("run_start");
+        features.push("run_reply");
         return write_json(
             &mut stream,
             "200 OK",
@@ -990,19 +998,32 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
 
     // --- Runs & Overview ---
     if path == "/api/runs" && is_get {
-        let machines: Vec<String> = {
+        let (machines, runs): (Vec<String>, Vec<Value>) = {
             let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.machines
-                .iter()
-                .filter_map(|m| m["name"].as_str().map(str::to_string))
-                .collect()
+            (
+                st.machines
+                    .iter()
+                    .filter_map(|m| m["name"].as_str().map(str::to_string))
+                    .collect(),
+                preview_runs(&ctx.fixture, &st),
+            )
         };
         return write_json(
             &mut stream,
             "200 OK",
-            &runs_list_json(&ctx.fixture, query, &machines),
+            &runs_list_json(&ctx.fixture, &runs, query, &machines),
             head_only,
         );
+    }
+
+    // --- Starting a run from the "New run" form (/api/wb/launch) ---
+    if path == "/api/wb/launch" && method == "POST" {
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (status, body) = match launch_preview_run(&ctx.fixture, &mut st, &req_body) {
+            Ok(body) => ("200 OK", body),
+            Err(refusal) => refusal,
+        };
+        return write_json(&mut stream, status, &body, false);
     }
 
     if path == "/api/overview" && (method == "GET" || method == "HEAD") {
@@ -1205,14 +1226,21 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
     }
 
     if let Some(id) = path.strip_prefix("/api/runs/") {
+        if let (Some(run_id), true) = (id.strip_suffix("/reply"), method == "POST") {
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            let (status, body) = match reply_preview_run(&ctx.fixture, &mut st, run_id, &req_body) {
+                Ok(body) => ("200 OK", body),
+                Err(refusal) => refusal,
+            };
+            return write_json(&mut stream, status, &body, false);
+        }
         if is_get {
             if !id.is_empty() && !id.contains('/') {
-                if let Some(run) = ctx
-                    .fixture
-                    .runs
-                    .iter()
-                    .find(|r| r["id"].as_str() == Some(id))
-                {
+                let runs = {
+                    let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                    preview_runs(&ctx.fixture, &st)
+                };
+                if let Some(run) = runs.iter().find(|r| r["id"].as_str() == Some(id)) {
                     return write_json(&mut stream, "200 OK", &json!({ "run": run }), head_only);
                 }
             }
@@ -4943,6 +4971,7 @@ fn strip_run_detail_fields(run: &Value) -> Value {
             "phases",
             "workspace",
             "result",
+            "plan",
             "evidence",
             "steps_total",
         ] {
@@ -4971,7 +5000,7 @@ fn local_update_status_json() -> Value {
     })
 }
 
-fn runs_list_json(fixture: &FixtureData, query: &str, machines: &[String]) -> Value {
+fn runs_list_json(fixture: &FixtureData, all_runs: &[Value], query: &str, machines: &[String]) -> Value {
     let mut scope = "all";
     let mut limit: usize = 100;
     let mut machine_filter: Option<&str> = None;
@@ -4989,8 +5018,7 @@ fn runs_list_json(fixture: &FixtureData, query: &str, machines: &[String]) -> Va
         }
     }
 
-    let mut runs: Vec<Value> = fixture
-        .runs
+    let mut runs: Vec<Value> = all_runs
         .iter()
         .filter(|r| {
             let state = r["state"].as_str().unwrap_or("");
@@ -5023,6 +5051,166 @@ fn runs_list_json(fixture: &FixtureData, query: &str, machines: &[String]) -> Va
         "machines": machines,
         "warnings": [],
     })
+}
+
+/// The folders the preview lets a run start in, as `run_folders` of `GET /api/workbench/route`.
+const PREVIEW_RUN_FOLDERS: [(&str, &str, &str); 3] = [
+    ("default", "/home/user/demo-repo", "demo-repo"),
+    ("scratch", "/home/user/eva-scratch", "eva-scratch"),
+    ("listed", "/home/user/work", "work"),
+];
+
+/// The runs the preview shows: the ones started from the form first, then the fixture's, with a
+/// waiting run that got a reply shown as working again.
+fn preview_runs(fixture: &FixtureData, st: &PreviewState) -> Vec<Value> {
+    let mut runs: Vec<Value> = st.started_runs.clone();
+    for run in &fixture.runs {
+        let mut run = run.clone();
+        let replied = run["id"].as_str().and_then(|id| st.run_replies.get(id).copied());
+        if let Some(execute) = replied {
+            run["status"] = json!("running");
+            run["state"] = json!("running");
+            run["state_label"] = json!("Running");
+            run["needs"] = Value::Null;
+            run["plan"] = Value::Null;
+            run["live"] = json!({
+                "line": if execute { "Making the change you approved" } else { "Reading your reply" },
+                "recent": []
+            });
+        }
+        runs.push(run);
+    }
+    runs
+}
+
+/// `POST /api/wb/launch` as the daemon answers it: the assistant's capability, then the folder
+/// limit, then a new run at the top of the list.
+fn launch_preview_run(fixture: &FixtureData, st: &mut PreviewState, body: &[u8]) -> Result<Value, Refusal> {
+    let Ok(input) = serde_json::from_slice::<Value>(body) else {
+        return Err(refusal("422 Unprocessable Entity", "bad_request", "The body must be JSON.".into()));
+    };
+    let field = |name: &str| input[name].as_str().map(str::trim).unwrap_or("").to_string();
+    let dots = preview_dots_json();
+    let Some(dot) = dots.as_array().and_then(|a| a.iter().find(|d| d["id"].as_str() == Some(field("dot_id").as_str()))) else {
+        return Err(("404 Not Found", json!({ "error": "Dot not found" })));
+    };
+    match dot["capability"].as_str() {
+        Some("orchestrator" | "worktree_write") => {}
+        Some("draft_only") => {
+            return Err(refusal(
+                "403 Forbidden",
+                "policy_denied",
+                "This assistant can only save notes and prepare drafts for review. It cannot start coding tasks or run approved actions.".into(),
+            ))
+        }
+        _ => {
+            return Err(refusal(
+                "403 Forbidden",
+                "policy_denied",
+                "This assistant can only look up information and cannot make changes or start tasks.".into(),
+            ))
+        }
+    }
+    let asked = field("repo");
+    if asked.is_empty() {
+        return Err(refusal("422 Unprocessable Entity", "folder_missing", "Name the folder the run should start in.".into()));
+    }
+    let folder = if asked.eq_ignore_ascii_case("scratch") { "/home/user/eva-scratch".to_string() } else { asked.trim_end_matches('/').to_string() };
+    let inside = PREVIEW_RUN_FOLDERS
+        .iter()
+        .any(|(_, root, _)| folder == *root || folder.strip_prefix(root).is_some_and(|rest| rest.starts_with('/')));
+    if !inside || folder.split('/').any(|part| part == "..") {
+        return Err(refusal(
+            "403 Forbidden",
+            "folder_not_allowed",
+            format!("Eva starts runs only in her default folder, the scratch folder and the folders listed under `[workbench] run_folders` in eva.toml. Add {folder} to that list and restart Eva."),
+        ));
+    }
+    let workflow = match field("workflow").as_str() {
+        "sdlc" => "sdlc",
+        "direct" => "direct",
+        _ => "explain-loop",
+    };
+    let profile = if st.route_policy == "agy-only" { "agy-cli".to_string() } else { field("profile") };
+    let task = field("task");
+    let title: String = task.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("Untitled run").chars().take(140).collect();
+    let n = st.started_runs.len() + 1;
+    let repo_name = folder.rsplit('/').next().unwrap_or("").to_string();
+    st.started_runs.insert(
+        0,
+        json!({
+            "id": format!("run-20261203-17{n:02}00-new{n}"),
+            "title": title,
+            "kind": "run",
+            "workflow": workflow,
+            "repo": repo_name,
+            "profile": profile,
+            "harness": "agent",
+            "autonomy": "default",
+            "status": "running",
+            "state": "running",
+            "state_label": "Running",
+            "verification": { "state": "pending", "label": "Not finished", "detail": "The run has not finished yet, so there is nothing to verify." },
+            "stage": { "id": "intake", "title": "Getting ready", "index": 1, "count": if workflow == "explain-loop" { 7 } else { 6 } },
+            "progress_pct": 4,
+            "started_at": fixture.as_of,
+            "updated_at": fixture.as_of,
+            "finished_at": null,
+            "elapsed_s": 2,
+            "cost_usd": 0.0,
+            "tokens": { "prompt": 0, "completion": 0 },
+            "live": { "line": "Getting ready", "recent": [] },
+            "needs": null,
+            "task": { "text": task, "chars": task.chars().count(), "truncated": false },
+            "timeline": [],
+            "result": null,
+            "evidence": []
+        }),
+    );
+    Ok(json!({
+        "ok": true,
+        "output": format!("Detached background factory spawned (pid=4242, workflow={workflow}, profile={profile}).")
+    }))
+}
+
+/// `POST /api/runs/{id}/reply` as the daemon answers it: only a run that waits takes a reply.
+fn reply_preview_run(fixture: &FixtureData, st: &mut PreviewState, id: &str, body: &[u8]) -> Result<Value, Refusal> {
+    let Ok(input) = serde_json::from_slice::<Value>(body) else {
+        return Err(refusal("422 Unprocessable Entity", "bad_request", "The body must be JSON.".into()));
+    };
+    let runs = preview_runs(fixture, st);
+    let Some(run) = runs.iter().find(|r| r["id"].as_str() == Some(id)) else {
+        return Err(refusal("404 Not Found", "not_found", "There is no run with that id.".into()));
+    };
+    if input["text"].as_str().map(str::trim).unwrap_or("").is_empty() {
+        return Err(refusal("422 Unprocessable Entity", "empty_reply", "Write your reply first.".into()));
+    }
+    match run["state"].as_str() {
+        Some("waiting") => {}
+        Some("running") => {
+            return Err(refusal(
+                "409 Conflict",
+                "not_waiting",
+                "This run is still working and is not waiting for an answer, so Eva did not send your reply.".into(),
+            ))
+        }
+        _ => {
+            return Err(refusal(
+                "409 Conflict",
+                "not_waiting",
+                "This run is not waiting for an answer, so Eva did not send your reply.".into(),
+            ))
+        }
+    }
+    let execute = input["execute"].as_bool().unwrap_or(false);
+    st.run_replies.insert(id.to_string(), execute);
+    let what = if execute { "Executing follow-up on" } else { "Iterating explain-loop on" };
+    Ok(json!({
+        "ok": true,
+        "run_id": id,
+        "execute": execute,
+        "output": format!("{what} `{id}` in background (pid=4242). Watch live in `wb` or wait for email.")
+    }))
 }
 
 fn preview_dots_json() -> Value {
@@ -5140,6 +5328,11 @@ fn workbench_route_json(st: &PreviewState) -> Value {
             "enforced_by_wb": true
         },
         "default_profile": st.route_first_pick.as_deref().unwrap_or(PREVIEW_FILE_PROFILE),
+        "run_profile": if policy == "agy-only" { "agy-cli" } else { st.route_first_pick.as_deref().unwrap_or(PREVIEW_FILE_PROFILE) },
+        "run_folders": PREVIEW_RUN_FOLDERS
+            .iter()
+            .map(|(kind, path, name)| json!({ "kind": kind, "path": path, "name": name, "exists": true, "inside": true }))
+            .collect::<Vec<Value>>(),
         "profiles": profiles,
         "workflows": [
             { "id": "explain-loop", "label": "Plan first, then build", "detail": "Writes a plan, waits for your approval, then builds and checks." },

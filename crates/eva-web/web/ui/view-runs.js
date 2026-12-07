@@ -38,6 +38,307 @@ function filterRuns(runs, filterId) {
   }
 }
 
+// --- New run form ---
+
+// What the person can ask the agent to do, and the workflow each choice starts.
+export const RUN_MODES = [
+  {
+    id: "explain-loop",
+    label: "Look into it and ask me first",
+    hint: "The agent looks into it, writes a plan and waits for your answer before it changes anything.",
+  },
+  {
+    id: "sdlc",
+    label: "Make the change",
+    hint: "The agent plans and makes the change without stopping to ask. Your project’s checks still run.",
+  },
+];
+
+// The folders a run can start in, as the run route lists them.
+export function runFolderChoices(route) {
+  const list = route && Array.isArray(route.run_folders) ? route.run_folders : [];
+  return list
+    .filter((f) => f && typeof f.path === "string" && f.path)
+    .map((f) => {
+      const name = f.name || f.path;
+      const kind = f.kind === "default" || f.kind === "scratch" ? f.kind : "listed";
+      // The scratch folder is made the first time a run uses it, so it can be picked before it exists.
+      const usable = f.exists !== false || kind === "scratch";
+      let label = name;
+      if (kind === "default") label = name + " (your main project)";
+      else if (kind === "scratch") label = name + " (scratch folder, for one-off jobs)";
+      if (!usable) label += " (not found on the server)";
+      return { kind, path: f.path, name, usable, label };
+    });
+}
+
+// The agents a run can use now: installed, and allowed by the run route.
+export function runAgentChoices(route) {
+  const list = route && Array.isArray(route.profiles) ? route.profiles : [];
+  const pick = route ? route.run_profile || route.default_profile || "" : "";
+  return list
+    .filter((p) => p && p.id && p.installed !== false && p.allowed !== false)
+    .map((p) => ({
+      id: p.id,
+      label: (p.label || p.id) + (p.id === pick ? " (Eva’s first pick)" : ""),
+      isPick: p.id === pick,
+    }));
+}
+
+// Returns a sentence when the typed path would not stay inside the chosen folder, else "".
+export function checkSubfolder(raw) {
+  const sub = String(raw || "").trim();
+  if (!sub) return "";
+  if (/^[/\\~]/.test(sub) || /^[a-zA-Z]:/.test(sub)) {
+    return "Give a path inside the chosen folder, without a leading / or ~.";
+  }
+  if (sub.split(/[/\\]/).some((part) => part === "..")) {
+    return "A path with .. leaves the chosen folder, so Eva cannot use it.";
+  }
+  return "";
+}
+
+// The folder a run is asked to start in: the chosen folder, or the typed path inside it.
+export function buildRunRepo(folder, subfolder) {
+  if (!folder) return "";
+  const sub = String(subfolder || "")
+    .trim()
+    .replace(/^(\.[/\\])+/, "")
+    .replace(/[/\\]+$/, "");
+  if (!sub || sub === ".") return folder.kind === "scratch" ? "scratch" : folder.path;
+  const sep = folder.path.includes("\\") && !folder.path.includes("/") ? "\\" : "/";
+  return folder.path.replace(/[/\\]+$/, "") + sep + sub;
+}
+
+function buildNewRunPanel(newRun, { onChange, onSubmit, onCancel, onRetryLoad }) {
+  const p = panel("New run", { id: "new-run-panel" });
+  p.el.tabIndex = -1;
+  p.el.setAttribute("aria-label", "New run");
+
+  if (newRun.loading && !newRun.route) {
+    p.body.append(skeleton(4, "the folders and agents"));
+    return p.el;
+  }
+  if (newRun.loadError && !newRun.route) {
+    p.body.append(
+      notice("danger", newRun.loadError, {
+        title: "Could not load the folders",
+        actions: [
+          el("button", { class: "btn sm primary", type: "button", text: "Try again", on: { click: onRetryLoad } }),
+          el("button", { class: "btn sm", type: "button", text: "Cancel", on: { click: onCancel } }),
+        ],
+      }),
+    );
+    return p.el;
+  }
+
+  const busy = Boolean(newRun.busy);
+  const folders = runFolderChoices(newRun.route);
+  const usableFolders = folders.filter((f) => f.usable);
+  const folder = usableFolders.find((f) => f.path === newRun.folder) || usableFolders[0] || null;
+  const agents = runAgentChoices(newRun.route);
+  const agent = agents.find((a) => a.id === newRun.profile) || agents.find((a) => a.isPick) || agents[0] || null;
+  const mode = RUN_MODES.some((m) => m.id === newRun.mode) ? newRun.mode : RUN_MODES[0].id;
+  const fieldErr = (name) => (newRun.errorField === name ? newRun.error : "");
+  const invalid = (name) => (fieldErr(name) ? { "aria-invalid": "true" } : {});
+
+  if (!folder || !agent) {
+    p.body.append(
+      notice(
+        "warn",
+        !folder
+          ? "None of the folders a run may start in exists on the server. Set default_repo, or list folders under [workbench] run_folders, in eva.toml and restart Eva."
+          : "No agent is installed on the server that runs may use now, so a run cannot start. Settings shows which agents Eva knows.",
+        { title: "A run cannot start yet" },
+      ),
+      el("div", { class: "actions" }, el("button", { class: "btn", type: "button", text: "Close", id: "new-run-cancel", on: { click: onCancel } })),
+    );
+    return p.el;
+  }
+
+  // Where the run would start, for the folder and the typed path as they are now.
+  const whereText = (chosen, sub) => {
+    const repo = buildRunRepo(chosen, checkSubfolder(sub) ? "" : sub);
+    return repo === "scratch" ? chosen.path : repo;
+  };
+  const whereNode = el("code", {
+    class: "new-run-path",
+    id: "new-run-where",
+    text: whereText(folder, newRun.subfolder),
+  });
+  // Choices are kept as the person makes them; the form itself is not redrawn while it is in use,
+  // only this line follows along.
+  const showWhere = () => {
+    const chosen = usableFolders.find((f) => f.path === folderSelect.value) || folder;
+    whereNode.textContent = whereText(chosen, subInput.value);
+  };
+  const folderSelect = el(
+    "select",
+    {
+      id: "new-run-folder",
+      disabled: busy,
+      attrs: { "aria-describedby": "new-run-folder-hint" },
+      on: {
+        change: (ev) => {
+          onChange("folder", ev.target.value);
+          showWhere();
+        },
+      },
+    },
+    folders.map((f) =>
+      el("option", { value: f.path, selected: f.path === folder.path, disabled: !f.usable, text: f.label }),
+    ),
+  );
+  const subInput = el("input", {
+    id: "new-run-subfolder",
+    type: "text",
+    value: newRun.subfolder || "",
+    placeholder: "for example services/api",
+    disabled: busy,
+    attrs: {
+      autocapitalize: "off",
+      autocomplete: "off",
+      spellcheck: "false",
+      ...invalid("subfolder"),
+      ...(fieldErr("subfolder") ? { "aria-describedby": "new-run-subfolder-error" } : {}),
+    },
+    on: {
+      input: (ev) => {
+        onChange("subfolder", ev.target.value);
+        showWhere();
+      },
+    },
+  });
+
+  const modeField = el(
+    "fieldset",
+    { class: "field new-run-modes" },
+    el("legend", { class: "field-label", text: "What should the agent do?" }),
+    RUN_MODES.map((m) =>
+      el(
+        "label",
+        { class: "new-run-mode", attrs: { for: "new-run-mode-" + m.id } },
+        el("input", {
+          type: "radio",
+          name: "new-run-mode",
+          id: "new-run-mode-" + m.id,
+          value: m.id,
+          checked: m.id === mode,
+          disabled: busy,
+          attrs: { "aria-describedby": "new-run-mode-hint-" + m.id },
+          on: { change: () => onChange("mode", m.id) },
+        }),
+        el(
+          "span",
+          { class: "new-run-mode-text" },
+          el("span", { class: "new-run-mode-label", text: m.label }),
+          el("span", { class: "hint", id: "new-run-mode-hint-" + m.id, text: m.hint }),
+        ),
+      ),
+    ),
+  );
+
+  const agentSelect = el(
+    "select",
+    {
+      id: "new-run-agent",
+      disabled: busy,
+      attrs: { "aria-describedby": "new-run-agent-hint" },
+      on: { change: (ev) => onChange("profile", ev.target.value) },
+    },
+    agents.map((a) => el("option", { value: a.id, selected: a.id === agent.id, text: a.label })),
+  );
+  const onlyAgy = newRun.route && newRun.route.policy === "agy-only";
+
+  const form = el(
+    "form",
+    {
+      class: "new-run-form",
+      id: "new-run-form",
+      attrs: { novalidate: "" },
+      on: {
+        submit: (ev) => {
+          ev.preventDefault();
+          onSubmit();
+        },
+      },
+    },
+    newRun.error && !newRun.errorField
+      ? el("div", { class: "field", id: "new-run-error" }, notice("danger", newRun.error, { title: "The run did not start" }))
+      : null,
+    el(
+      "div",
+      { class: "field" },
+      el("label", { class: "field-label", attrs: { for: "new-run-folder" }, text: "Folder on the server" }),
+      folderSelect,
+      el(
+        "small",
+        { class: "hint", id: "new-run-folder-hint" },
+        "The run starts in ",
+        whereNode,
+        ". Eva starts runs only in these folders; more can be listed under [workbench] run_folders in eva.toml.",
+      ),
+    ),
+    el(
+      "div",
+      { class: "field" },
+      el("label", { class: "field-label", attrs: { for: "new-run-subfolder" }, text: "Folder inside it (optional)" }),
+      subInput,
+      fieldErr("subfolder")
+        ? el("small", { class: "field-error", id: "new-run-subfolder-error", text: fieldErr("subfolder") })
+        : null,
+    ),
+    el(
+      "div",
+      { class: "field" },
+      el("label", { class: "field-label", attrs: { for: "new-run-task" }, text: "Task" }),
+      el("textarea", {
+        id: "new-run-task",
+        rows: 4,
+        value: newRun.task || "",
+        placeholder: "Say what you want done, for example: find out why the login test fails",
+        disabled: busy,
+        attrs: {
+          required: "",
+          ...invalid("task"),
+          ...(fieldErr("task") ? { "aria-describedby": "new-run-task-error" } : {}),
+        },
+        on: { input: (ev) => onChange("task", ev.target.value) },
+      }),
+      fieldErr("task") ? el("small", { class: "field-error", id: "new-run-task-error", text: fieldErr("task") }) : null,
+    ),
+    modeField,
+    el(
+      "div",
+      { class: "field" },
+      el("label", { class: "field-label", attrs: { for: "new-run-agent" }, text: "Agent" }),
+      agentSelect,
+      el("small", {
+        class: "hint",
+        id: "new-run-agent-hint",
+        text: onlyAgy
+          ? "Runs are set to Antigravity only, so every run uses it. Settings changes that."
+          : "The agent that does the work. Eva’s first pick is chosen for you; Settings changes it.",
+      }),
+    ),
+    el(
+      "div",
+      { class: "actions" },
+      el("button", {
+        class: "btn primary",
+        type: "submit",
+        id: "new-run-start",
+        disabled: busy,
+        text: busy ? "Starting…" : "Start run",
+      }),
+      el("button", { class: "btn", type: "button", id: "new-run-cancel", disabled: busy, text: "Cancel", on: { click: onCancel } }),
+    ),
+  );
+
+  p.body.append(form);
+  return p.el;
+}
+
 function buildRunListRow(run) {
   const label = runStateLabel(run);
   const activity = currentActivity(run);
@@ -72,9 +373,41 @@ function buildRunListRow(run) {
 
 export function renderRunsList(
   root,
-  { loading, error, data, filter = "all", machine = "local", onFilter, onMachineChange, onRetry },
+  {
+    loading,
+    error,
+    data,
+    filter = "all",
+    machine = "local",
+    onFilter,
+    onMachineChange,
+    onRetry,
+    // The "New run" form: null when this Eva cannot start runs from the browser.
+    newRun = null,
+    onOpenNewRun,
+    onCloseNewRun,
+    onNewRunChange,
+    onStartRun,
+    onRetryNewRun,
+  },
 ) {
   clear(root);
+
+  const formOpen = Boolean(newRun && newRun.open);
+  const headActions =
+    newRun && !formOpen
+      ? el(
+          "div",
+          { class: "page-head-actions" },
+          el("button", {
+            class: "btn primary",
+            type: "button",
+            id: "new-run-open",
+            text: "New run",
+            on: { click: onOpenNewRun },
+          }),
+        )
+      : null;
 
   const page = el(
     "div",
@@ -91,8 +424,23 @@ export function renderRunsList(
           text: "What your agents are working on, waiting for, or finished.",
         }),
       ),
+      headActions,
     ),
   );
+
+  if (newRun && newRun.notice && !formOpen) {
+    page.append(el("div", { class: "field", id: "new-run-notice" }, notice("ok", newRun.notice, { title: "Run started" })));
+  }
+  if (formOpen) {
+    page.append(
+      buildNewRunPanel(newRun, {
+        onChange: onNewRunChange,
+        onSubmit: onStartRun,
+        onCancel: onCloseNewRun,
+        onRetryLoad: onRetryNewRun,
+      }),
+    );
+  }
 
   if (loading && !data) {
     const loadPanel = panel("Loading runs");
@@ -570,6 +918,143 @@ function buildChecksPanel(run) {
   return p.el;
 }
 
+// --- Reply to a run that waits ---
+
+// What a waiting run wrote for its owner: the plan, and any questions it has.
+function buildPlanPanel(run) {
+  const plan = run.plan;
+  if (run.state !== "waiting" || !plan || typeof plan.text !== "string" || !plan.text.trim()) return null;
+  const p = panel("Plan and questions", { id: "run-plan-panel" });
+  const body = el("div", { class: "result-body md-body" });
+  body.append(renderMarkdown(plan.text));
+  p.body.append(body);
+  if (plan.truncated) {
+    p.body.append(el("p", { class: "hint", text: "This text was shortened for display." }));
+  }
+  return p.el;
+}
+
+// True while a reply that was just sent has not shown up in the run yet (at most a minute).
+export function replyStillOnItsWay(run, reply, now = Date.now()) {
+  return Boolean(
+    reply &&
+      run &&
+      reply.sentRunId === run.id &&
+      run.state === "waiting" &&
+      (run.updated_at || "") === (reply.sentUpdatedAt || "") &&
+      now - (reply.sentAt || 0) < 60000,
+  );
+}
+
+function buildReplyPanel(run, reply, { onInput, onSend, onAskExecute, onCancelExecute }) {
+  const p = panel("Your reply", { id: "run-reply-panel" });
+  const busy = Boolean(reply.busy);
+  const textErr = reply.errorField === "text" ? reply.error : "";
+
+  const form = el(
+    "form",
+    {
+      class: "run-reply-form",
+      id: "run-reply-form",
+      attrs: { novalidate: "" },
+      on: {
+        submit: (ev) => {
+          ev.preventDefault();
+          if (!reply.confirming) onSend(false);
+        },
+      },
+    },
+    reply.error && !textErr
+      ? el("div", { class: "field", id: "run-reply-error" }, notice("danger", reply.error, { title: "Your reply was not sent" }))
+      : null,
+    el(
+      "div",
+      { class: "field" },
+      el("label", {
+        class: "field-label",
+        attrs: { for: "run-reply-text" },
+        text: "Answer the run’s questions, or say what should change",
+      }),
+      el("textarea", {
+        id: "run-reply-text",
+        rows: 4,
+        value: reply.text || "",
+        disabled: busy,
+        attrs: {
+          "aria-describedby": textErr ? "run-reply-text-error run-reply-hint" : "run-reply-hint",
+          ...(textErr ? { "aria-invalid": "true" } : {}),
+        },
+        on: { input: (ev) => onInput(ev.target.value) },
+      }),
+      textErr ? el("small", { class: "field-error", id: "run-reply-text-error", text: textErr }) : null,
+      el("small", {
+        class: "hint",
+        id: "run-reply-hint",
+        text: "Reply: the agent reads your answer and comes back with a new plan, without changing anything. Reply and do it: the agent goes ahead and makes the changes.",
+      }),
+    ),
+  );
+
+  if (reply.confirming) {
+    form.append(
+      el(
+        "div",
+        { class: "run-reply-confirm", id: "run-reply-confirm-box", attrs: { role: "group", "aria-labelledby": "run-reply-confirm-text" } },
+        el("p", {
+          class: "run-reply-confirm-text",
+          id: "run-reply-confirm-text",
+          text: "The agent will read your reply and then make the changes, without asking again. Go ahead?",
+        }),
+        el(
+          "div",
+          { class: "actions" },
+          el("button", {
+            class: "btn primary",
+            type: "button",
+            id: "run-reply-confirm",
+            disabled: busy,
+            text: busy ? "Sending…" : "Yes, do it",
+            on: { click: () => onSend(true) },
+          }),
+          el("button", {
+            class: "btn",
+            type: "button",
+            id: "run-reply-cancel",
+            disabled: busy,
+            text: "Cancel",
+            on: { click: onCancelExecute },
+          }),
+        ),
+      ),
+    );
+  } else {
+    form.append(
+      el(
+        "div",
+        { class: "actions" },
+        el("button", {
+          class: "btn primary",
+          type: "submit",
+          id: "run-reply-send",
+          disabled: busy,
+          text: busy ? "Sending…" : "Reply",
+        }),
+        el("button", {
+          class: "btn",
+          type: "button",
+          id: "run-reply-do",
+          disabled: busy,
+          text: "Reply and do it",
+          on: { click: onAskExecute },
+        }),
+      ),
+    );
+  }
+
+  p.body.append(form);
+  return p.el;
+}
+
 function buildDetailsPanel(run) {
   const p = panel("Details");
   const tokenTotal =
@@ -597,7 +1082,20 @@ function buildDetailsPanel(run) {
 
 export function renderRunDetail(
   root,
-  { loading, error, run, taskExpanded = false, onToggleTask, onRetry },
+  {
+    loading,
+    error,
+    run,
+    taskExpanded = false,
+    onToggleTask,
+    onRetry,
+    // The reply box of a waiting run: null when this Eva cannot take replies from the browser.
+    reply = null,
+    onReplyInput,
+    onReply,
+    onAskReplyExecute,
+    onCancelReplyExecute,
+  },
 ) {
   clear(root);
 
@@ -661,7 +1159,26 @@ export function renderRunDetail(
   );
   page.append(head);
 
-  if (held) {
+  // A run on another machine is answered there; this box talks to the Workbench on this computer.
+  const canReply = Boolean(reply) && !held && run.state === "waiting" && !run.machine;
+  const replySent = Boolean(reply) && reply.sentRunId === run.id && (run.state !== "waiting" || replyStillOnItsWay(run, reply));
+  const showReplyBox = canReply && !replySent;
+
+  if (replySent && Date.now() - (reply.sentAt || 0) < 60000) {
+    page.append(
+      el(
+        "div",
+        { class: "field", id: "run-reply-sent" },
+        notice(
+          "ok",
+          reply.sentExecute
+            ? "The agent has your reply and is going ahead with the changes. It can take a moment before this page shows it."
+            : "The agent has your reply and will come back with a new plan. It can take a moment before this page shows it.",
+          { title: "Reply sent" },
+        ),
+      ),
+    );
+  } else if (held) {
     page.append(
       el(
         "div",
@@ -673,11 +1190,30 @@ export function renderRunDetail(
     const waitingText =
       (run.needs && run.needs.summary) ||
       "This run paused and is waiting for your approval or reply.";
+    const jump = showReplyBox
+      ? [
+          el("button", {
+            class: "btn sm",
+            type: "button",
+            id: "run-reply-jump",
+            text: "Write a reply",
+            on: {
+              click: () => {
+                const box = document.getElementById("run-reply-text");
+                if (box) {
+                  box.scrollIntoView({ block: "center" });
+                  box.focus({ preventScroll: true });
+                }
+              },
+            },
+          }),
+        ]
+      : null;
     page.append(
       el(
         "div",
         { class: "field" },
-        notice("warn", waitingText, { title: "Waiting for you" }),
+        notice("warn", waitingText, { title: "Waiting for you", actions: jump }),
       ),
     );
   }
@@ -714,13 +1250,27 @@ export function renderRunDetail(
   const livePanel = run.live ? buildLiveStepsPanel(run) : null;
   const resultPanel = buildResultPanel(run);
 
+  const replyPanel = showReplyBox
+    ? buildReplyPanel(run, reply, {
+        onInput: onReplyInput,
+        onSend: onReply,
+        onAskExecute: onAskReplyExecute,
+        onCancelExecute: onCancelReplyExecute,
+      })
+    : null;
+
+  // A waiting run has no result yet; what it wrote for its owner stands in that place, with the
+  // reply box right under it.
+  const planPanel = buildPlanPanel(run);
+
   const mainCol = el(
     "div",
     { class: "stack" },
     taskPanel,
     isFinished ? resultPanel : timelinePanel,
     isFinished ? timelinePanel : livePanel,
-    isFinished ? livePanel : resultPanel,
+    isFinished ? livePanel : planPanel || resultPanel,
+    replyPanel,
   );
 
   const sideCol = el(

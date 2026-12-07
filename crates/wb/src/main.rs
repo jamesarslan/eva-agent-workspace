@@ -4608,6 +4608,35 @@ mod tests {
         assert!(app.instances.iter().any(|i| i.harness == "DEEPSEEK"));
     }
 
+    /// Eva sends a reply as `wb reply <id> [-x] -- <text>`. Everything after `--` is feedback
+    /// text, so a reply that starts with `-x` (or any other option) is never read as one.
+    #[test]
+    fn reply_takes_everything_after_a_double_dash_as_feedback() {
+        fn parse(args: &[&str]) -> (String, bool, bool, bool, bool, Vec<String>) {
+            let cli = Cli::try_parse_from(args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            match cli.command {
+                Some(Commands::Reply { target, execute, bg, fg, json, feedback }) => (target, execute, bg, fg, json, feedback),
+                _ => panic!("{args:?} did not parse as `reply`"),
+            }
+        }
+        let id = "run-20261203-150000-c3d4";
+        let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        // A read-only reply whose text starts with -x: not executed.
+        assert_eq!(parse(&["wb", "reply", id, "--", "-x please also update the docs"]), (id.to_string(), false, false, false, false, words(&["-x please also update the docs"])));
+        assert_eq!(parse(&["wb", "reply", id, "--", "-x"]), (id.to_string(), false, false, false, false, words(&["-x"])));
+        assert_eq!(parse(&["wb", "reply", id, "--", "--execute", "--fg", "--json"]).1, false);
+        assert_eq!(parse(&["wb", "reply", id, "--", "--execute", "--fg", "--json"]).5, words(&["--execute", "--fg", "--json"]));
+        // Execute is only the -x before the double dash.
+        assert_eq!(parse(&["wb", "reply", id, "-x", "--", "-x"]), (id.to_string(), true, false, false, false, words(&["-x"])));
+        assert_eq!(parse(&["wb", "reply", id, "--execute", "--", "Yes, go ahead."]), (id.to_string(), true, false, false, false, words(&["Yes, go ahead."])));
+        // Without the double dash the old forms still work.
+        assert_eq!(parse(&["wb", "reply", id, "looks", "good"]), (id.to_string(), false, false, false, false, words(&["looks", "good"])));
+        assert_eq!(parse(&["wb", "reply", id, "-x", "go", "ahead"]).1, true);
+        // A reply needs some text.
+        assert!(Cli::try_parse_from(["wb", "reply", id, "--"]).is_err());
+    }
+
     #[test]
     fn headless_renders_all_tabs() {
         let mut app = App::new(PathBuf::from("nonexistent.db"), None, true);

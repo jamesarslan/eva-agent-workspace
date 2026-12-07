@@ -84,6 +84,8 @@ import {
   startPhonePair,
   fetchPhonePairStatus,
   cancelPhonePair,
+  startRun,
+  replyToRun,
 } from "./api.js";
 import { $, announce, clear, el, needsAttention, prefersReducedMotion, shortRunTitle } from "./dom.js";
 import { commandBox, notice, setMark, workLevelTitle } from "./components.js";
@@ -120,7 +122,15 @@ import { renderModels } from "./view-models.js";
 import { renderPacks } from "./view-packs.js";
 import { renderPlugins } from "./view-plugins.js";
 import { renderRoutines } from "./view-routines.js";
-import { renderRunDetail, renderRunsList } from "./view-runs.js";
+import {
+  RUN_MODES,
+  buildRunRepo,
+  checkSubfolder,
+  renderRunDetail,
+  renderRunsList,
+  runAgentChoices,
+  runFolderChoices,
+} from "./view-runs.js";
 import { phoneCountdownText, renderSettings } from "./view-settings.js";
 import { renderTemplates } from "./view-templates.js";
 import { renderSessions } from "./view-sessions.js";
@@ -175,6 +185,43 @@ const THEME_LABELS = {
   dark: "Appearance: Dark",
 };
 
+// Runs started and answered from this app act as Eva, the assistant this app talks to by default:
+// the daemon checks her permission to start runs, the same check a run asked for in chat gets.
+const RUNS_DOT_ID = "eva";
+
+function newRunDefaults() {
+  return {
+    open: false,
+    loading: false,
+    loadError: "",
+    route: null,
+    folder: "",
+    subfolder: "",
+    task: "",
+    mode: RUN_MODES[0].id,
+    profile: "",
+    busy: false,
+    error: "",
+    errorField: "",
+    notice: "",
+  };
+}
+
+function runReplyDefaults() {
+  return {
+    runId: "",
+    text: "",
+    busy: false,
+    confirming: false,
+    error: "",
+    errorField: "",
+    sentRunId: "",
+    sentUpdatedAt: "",
+    sentAt: 0,
+    sentExecute: false,
+  };
+}
+
 const state = {
   route: { name: "chat", params: {} },
   // Runs
@@ -188,6 +235,9 @@ const state = {
   detailError: "",
   detailLoading: false,
   expandedRunTasks: {},
+  // The "New run" form and the reply box of a waiting run
+  newRun: newRunDefaults(),
+  runReply: runReplyDefaults(),
   // Routines
   routinesLoading: false,
   routinesError: "",
@@ -1983,6 +2033,13 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
         loadRuns();
       },
       onRetry: () => loadRuns({ force: true }),
+      // Older daemons do not list "run_start"; then there is no form.
+      newRun: healthHasFeature("run_start") ? state.newRun : null,
+      onOpenNewRun: () => openNewRun(),
+      onCloseNewRun: () => closeNewRun(),
+      onNewRunChange: (field, value) => changeNewRun(field, value),
+      onStartRun: () => submitNewRun(),
+      onRetryNewRun: () => loadNewRunChoices(),
     });
   } else if (name === "run-detail") {
     const title = state.detailRun && state.detailRun.title ? shortRunTitle(state.detailRun.title) : "Run";
@@ -1998,6 +2055,18 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
         renderCurrentRoute();
       },
       onRetry: () => loadRunDetail(runId, { force: true }),
+      // Older daemons do not list "run_reply"; then there is no reply box.
+      reply: healthHasFeature("run_reply") ? runReplyFor(runId) : null,
+      onReplyInput: (value) => {
+        runReplyFor(runId).text = value;
+      },
+      onReply: (execute) => sendRunReply(runId, execute),
+      onAskReplyExecute: () => askRunReplyExecute(runId),
+      onCancelReplyExecute: () => {
+        runReplyFor(runId).confirming = false;
+        renderCurrentRoute();
+        focusById("run-reply-do");
+      },
     });
   } else if (name === "routines") {
     updatePageChrome("Routines", "Routines");
@@ -2594,6 +2663,46 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
   }
 }
 
+function focusById(id) {
+  const node = id ? $(id) : null;
+  if (node && typeof node.focus === "function") node.focus();
+}
+
+// True when focus is inside the element with this id: the person is using that form right now.
+function focusIsInside(id) {
+  const box = $(id);
+  const active = document.activeElement;
+  return Boolean(box && active && active !== document.body && box.contains(active));
+}
+
+// Renders the current view again and puts focus (and the caret) back on the control that had it.
+function renderKeepingFocus() {
+  const host = $("main-content");
+  const active = document.activeElement;
+  const activeId = active && active.id ? active.id : "";
+  const onHeading = Boolean(active && active.tagName === "H1" && host && host.contains(active));
+  const selStart = active && typeof active.selectionStart === "number" ? active.selectionStart : null;
+  const selEnd = active && typeof active.selectionEnd === "number" ? active.selectionEnd : null;
+  const innerScroll = active && typeof active.scrollTop === "number" ? active.scrollTop : 0;
+  renderCurrentRoute();
+  if (onHeading) {
+    focusHeading(host);
+    return;
+  }
+  if (!activeId) return;
+  const next = $(activeId);
+  if (!next || next === document.activeElement || typeof next.focus !== "function") return;
+  next.focus({ preventScroll: true });
+  if (selStart !== null && selEnd !== null && typeof next.setSelectionRange === "function") {
+    try {
+      next.setSelectionRange(selStart, selEnd);
+    } catch (_err) {
+      // Some controls have no caret to restore.
+    }
+  }
+  if (innerScroll) next.scrollTop = innerScroll;
+}
+
 async function loadRuns({ silent = false } = {}) {
   if (state.needsSignIn) return;
   if (!silent) {
@@ -2613,12 +2722,221 @@ async function loadRuns({ silent = false } = {}) {
     state.runsLoading = false;
     if (!state.needsSignIn) {
       if (state.route.name === "runs") {
-        renderCurrentRoute();
+        // Fresh data in the background does not redraw the page under a form that is in use:
+        // an open list of choices would close and a press could be lost. The next draw shows it.
+        if (!(silent && focusIsInside("new-run-panel"))) renderKeepingFocus();
       } else if (state.route.name === "chat") {
         patchChatAttentionStrip(state.runsData);
       }
     }
   }
+}
+
+// --- New run form (Runs view) ---
+
+// Reads the folders a run may start in and the agents it can use, from the run route.
+async function loadNewRunChoices() {
+  const nr = state.newRun;
+  if (state.needsSignIn || nr.loading) return;
+  const before = nr.route ? JSON.stringify(nr.route) : "";
+  nr.loading = true;
+  nr.loadError = "";
+  if (!before && state.route.name === "runs") renderKeepingFocus();
+  try {
+    nr.route = await fetchWorkbenchRoute();
+  } catch (err) {
+    if (err && err.unauthorized) {
+      nr.loading = false;
+      return;
+    }
+    nr.loadError = serverSentence(err, "Could not load the folders a run can start in.");
+  } finally {
+    nr.loading = false;
+  }
+  if (state.needsSignIn || state.route.name !== "runs" || !nr.open) return;
+  // A form that is already showing is redrawn only when the choices changed.
+  if (before && (nr.loadError || JSON.stringify(nr.route) === before)) return;
+  renderKeepingFocus();
+  // The form was not there yet when it was opened: now its first field takes focus.
+  const active = document.activeElement;
+  if (!active || active === document.body || active.id === "new-run-panel") {
+    focusById($("new-run-folder") ? "new-run-folder" : "new-run-panel");
+  }
+}
+
+function openNewRun() {
+  const nr = state.newRun;
+  nr.open = true;
+  nr.error = "";
+  nr.errorField = "";
+  nr.notice = "";
+  renderCurrentRoute();
+  focusById($("new-run-folder") ? "new-run-folder" : "new-run-panel");
+  // Read again each time the form opens: folders and the first pick can change while Eva runs.
+  loadNewRunChoices();
+}
+
+function closeNewRun() {
+  const nr = state.newRun;
+  if (nr.busy) return;
+  nr.open = false;
+  nr.error = "";
+  nr.errorField = "";
+  renderCurrentRoute();
+  focusById("new-run-open");
+}
+
+// Keeps what the person chose or typed. The form is not redrawn for it: the controls already show it.
+function changeNewRun(field, value) {
+  const nr = state.newRun;
+  if (!["folder", "subfolder", "task", "mode", "profile"].includes(field)) return;
+  nr[field] = value;
+}
+
+async function submitNewRun() {
+  const nr = state.newRun;
+  if (nr.busy || state.needsSignIn || !nr.route) return;
+  const folders = runFolderChoices(nr.route).filter((f) => f.usable);
+  const folder = folders.find((f) => f.path === nr.folder) || folders[0];
+  const agents = runAgentChoices(nr.route);
+  const agent = agents.find((a) => a.id === nr.profile) || agents.find((a) => a.isPick) || agents[0];
+  if (!folder || !agent) return;
+  const fail = (field, message, focusId) => {
+    nr.error = message;
+    nr.errorField = field;
+    renderCurrentRoute();
+    focusById(focusId);
+    announce(message);
+  };
+  const subProblem = checkSubfolder(nr.subfolder);
+  if (subProblem) return fail("subfolder", subProblem, "new-run-subfolder");
+  const task = String(nr.task || "").trim();
+  if (!task) return fail("task", "Say what you want done first.", "new-run-task");
+  const workflow = RUN_MODES.some((m) => m.id === nr.mode) ? nr.mode : RUN_MODES[0].id;
+
+  nr.busy = true;
+  nr.error = "";
+  nr.errorField = "";
+  renderKeepingFocus();
+  let started = false;
+  try {
+    await startRun({
+      dotId: RUNS_DOT_ID,
+      repo: buildRunRepo(folder, nr.subfolder),
+      profile: agent.id,
+      workflow,
+      task,
+    });
+    started = true;
+    nr.open = false;
+    nr.task = "";
+    nr.subfolder = "";
+    nr.notice = "Eva started the run in " + folder.name + ". It shows up in the list below in a moment.";
+  } catch (err) {
+    if (err && err.unauthorized) {
+      nr.busy = false;
+      return;
+    }
+    nr.error = serverSentence(err, "Could not start the run.");
+  } finally {
+    nr.busy = false;
+  }
+  if (state.needsSignIn) return;
+  if (state.route.name === "runs") {
+    renderCurrentRoute();
+    focusById(started ? "new-run-open" : "new-run-start");
+  }
+  announce(started ? nr.notice : nr.error);
+  if (started) {
+    // The run takes a moment to register with the Workbench: look now, and once more shortly after.
+    loadRuns({ silent: true });
+    window.setTimeout(() => {
+      if (!state.needsSignIn && state.route.name === "runs") loadRuns({ silent: true });
+    }, 3000);
+  }
+}
+
+// --- Reply box (run detail) ---
+
+// The reply being written for a run; a different run starts with an empty box.
+function runReplyFor(runId) {
+  if (state.runReply.runId !== runId) {
+    const kept = state.runReply;
+    state.runReply = {
+      ...runReplyDefaults(),
+      runId,
+      sentRunId: kept.sentRunId,
+      sentUpdatedAt: kept.sentUpdatedAt,
+      sentAt: kept.sentAt,
+      sentExecute: kept.sentExecute,
+    };
+  }
+  return state.runReply;
+}
+
+function replyTextProblem(reply) {
+  if (String(reply.text || "").trim()) return false;
+  reply.error = "Write your reply first.";
+  reply.errorField = "text";
+  reply.confirming = false;
+  renderCurrentRoute();
+  focusById("run-reply-text");
+  announce(reply.error);
+  return true;
+}
+
+function askRunReplyExecute(runId) {
+  const reply = runReplyFor(runId);
+  if (reply.busy || replyTextProblem(reply)) return;
+  reply.error = "";
+  reply.errorField = "";
+  reply.confirming = true;
+  renderCurrentRoute();
+  focusById("run-reply-confirm");
+}
+
+async function sendRunReply(runId, execute) {
+  const reply = runReplyFor(runId);
+  if (reply.busy || state.needsSignIn || replyTextProblem(reply)) return;
+  const run = state.detailId === runId ? state.detailRun : null;
+  reply.busy = true;
+  reply.error = "";
+  reply.errorField = "";
+  renderKeepingFocus();
+  let sent = false;
+  try {
+    await replyToRun(runId, String(reply.text).trim(), { execute: Boolean(execute), dotId: RUNS_DOT_ID });
+    sent = true;
+    reply.text = "";
+    reply.sentRunId = runId;
+    reply.sentUpdatedAt = (run && run.updated_at) || "";
+    reply.sentAt = Date.now();
+    reply.sentExecute = Boolean(execute);
+  } catch (err) {
+    if (err && err.unauthorized) {
+      reply.busy = false;
+      return;
+    }
+    reply.error = serverSentence(err, "Could not send your reply.");
+  } finally {
+    reply.busy = false;
+    reply.confirming = false;
+  }
+  if (state.needsSignIn) return;
+  const onPage = state.route.name === "run-detail" && state.route.params.id === runId;
+  if (onPage) {
+    renderCurrentRoute();
+    if (sent) focusHeading($("main-content"));
+    else focusById(execute ? "run-reply-do" : "run-reply-send");
+  }
+  announce(
+    sent
+      ? execute
+        ? "Reply sent. The agent is going ahead with the changes."
+        : "Reply sent. The agent will come back with a new plan."
+      : reply.error,
+  );
+  if (sent && onPage) loadRunDetail(runId, { silent: true });
 }
 
 async function loadRunDetail(id, { silent = false } = {}) {
@@ -2643,7 +2961,8 @@ async function loadRunDetail(id, { silent = false } = {}) {
   } finally {
     state.detailLoading = false;
     if (!state.needsSignIn && state.route.name === "run-detail" && state.route.params.id === id) {
-      renderCurrentRoute();
+      // As in the Runs list: fresh data in the background waits while the reply box is in use.
+      if (!(silent && focusIsInside("run-reply-panel"))) renderKeepingFocus();
     }
   }
 }
@@ -6116,6 +6435,8 @@ function performSignOut() {
   state.runsData = null;
   state.detailRun = null;
   state.expandedRunTasks = {};
+  state.newRun = newRunDefaults();
+  state.runReply = runReplyDefaults();
   state.routinesData = null;
   state.routinesError = "";
   state.routinesUnavailable = false;

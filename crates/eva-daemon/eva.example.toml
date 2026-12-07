@@ -48,6 +48,11 @@ default_repo = "."
 # Folder for one-off jobs that belong to no project (a picture, a 3D scene, an experiment), so they
 # do not write into default_repo. Eva creates it when first used.
 scratch_repo = "~/eva-scratch"
+# More folders a run may start in. Eva starts runs only in default_repo, the scratch folder, a
+# folder listed here, or a folder inside one of them. Full paths, or paths that start with ~/.
+# When default_repo is the home folder or the root of the disk (a service often starts there, and
+# "." means that folder), only that folder itself is allowed, not the folders inside it.
+run_folders = []
 # v0.9.4 run route: "default" (Eva chooses the agent per task) or "agy-only" (every run uses the
 # agy-cli profile, the Antigravity CLI on your Gemini subscription). Changing it in the app wins.
 run_policy = "default"
