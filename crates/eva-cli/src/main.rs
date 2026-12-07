@@ -1069,30 +1069,33 @@ fn detected_local_page_reader(rows: &[DoctorRow]) -> Option<&'static str> {
     })
 }
 
-fn check_page_reading(
-    settings: Option<&settings_cmd::EffectiveSettings>,
-    local_reader_url: Option<&str>,
-) -> DoctorRow {
-    let reader_url = settings.and_then(|s| s.web_reader_url.value.as_deref());
-    let key_env = settings.and_then(|s| s.web_reader_key_env.value.as_deref());
+/// How a page-reading service answered the doctor's one request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReaderProbe {
+    Answering,
+    Rejected(u16),
+    BadStatus(u16),
+    NoAnswer(String),
+}
 
-    let Some(url) = reader_url else {
-        if let Some(detected) = local_reader_url {
-            return DoctorRow::ok(
-                PAGE_READING_CHECK_ID,
-                "Page reading",
-                format!(
-                    "A page-reading service is answering on this computer at {detected}, but no reader address is set (using the built-in page reader). Use it with: eva settings set web.reader_url {detected}"
-                ),
-            );
+impl ReaderProbe {
+    fn is_answering(&self) -> bool {
+        matches!(self, ReaderProbe::Answering)
+    }
+
+    /// The end of a sentence about the service, such as "is answering".
+    fn says(&self) -> String {
+        match self {
+            ReaderProbe::Answering => "is answering".to_string(),
+            ReaderProbe::Rejected(status) => format!("rejected the request (HTTP {status})"),
+            ReaderProbe::BadStatus(status) => format!("returned HTTP {status}"),
+            ReaderProbe::NoAnswer(err) => format!("did not answer ({err})"),
         }
-        return DoctorRow::ok(
-            PAGE_READING_CHECK_ID,
-            "Page reading",
-            "Using the built-in page reader. Set a service with: eva settings set web.reader_url <url>",
-        );
-    };
+    }
+}
 
+/// Send one GET to a page-reading service, with the key from `key_env` when that variable is set.
+fn probe_page_reader(url: &str, key_env: Option<&str>) -> ReaderProbe {
     let mut headers = Vec::new();
     if let Some(env_name) = key_env {
         if let Ok(key) = env::var(env_name) {
@@ -1114,34 +1117,180 @@ fn check_page_reading(
     };
 
     match eva_webtools::HttpTransport::send(&transport, req) {
-        Ok(resp) if matches!(resp.status, 200..=405) && resp.status != 401 && resp.status != 403 => {
+        Ok(resp) if resp.status == 401 || resp.status == 403 => ReaderProbe::Rejected(resp.status),
+        Ok(resp) if matches!(resp.status, 200..=405) => ReaderProbe::Answering,
+        Ok(resp) => ReaderProbe::BadStatus(resp.status),
+        Err(err) => ReaderProbe::NoAnswer(err.to_string()),
+    }
+}
+
+/// Two reader addresses are the same service when they differ only by a closing slash.
+fn same_reader_address(a: &str, b: &str) -> bool {
+    a.trim().trim_end_matches('/') == b.trim().trim_end_matches('/')
+}
+
+/// What the doctor knows about the page reader of Eva's own chat (`eva-d`): the `eva.toml` it
+/// was read from, and `[web]` in that file or the reason the file could not be read.
+struct PageReadingDaemon<'a> {
+    config_path: &'a Path,
+    reader: Result<&'a settings_cmd::DaemonWebReader, &'a str>,
+}
+
+/// The "Page reading" row. Two programs read pages and each has its own setting:
+/// `eva chat` and `eva run` read `web.reader_url` from `settings.toml` (`settings`), and Eva's
+/// own chat (`eva-d`) reads `reader_url` under `[web]` in `eva.toml` (`daemon`). The row names
+/// both, and asks each distinct address once whether it answers.
+fn check_page_reading(
+    settings: Option<&settings_cmd::EffectiveSettings>,
+    local_reader_url: Option<&str>,
+    daemon: &PageReadingDaemon<'_>,
+) -> DoctorRow {
+    let cli_url = settings.and_then(|s| s.web_reader_url.value.as_deref());
+    let cli_key_env = settings.and_then(|s| s.web_reader_key_env.value.as_deref());
+    let settings_file = settings
+        .map(|s| s.settings_path.display().to_string())
+        .unwrap_or_else(|| settings_cmd::SETTINGS_FILE_NAME.to_string());
+    let config_file = daemon.config_path.display().to_string();
+
+    let reader = match daemon.reader {
+        Ok(reader) => reader,
+        Err(err) => {
+            return DoctorRow::new(
+                PAGE_READING_CHECK_ID,
+                "Page reading",
+                DoctorStatus::Warn,
+                format!(
+                    "Could not tell which page reader Eva's own chat (eva-d) is set to use. {err}"
+                ),
+                format!("Correct {config_file}, then run: eva doctor page-reading"),
+            );
+        }
+    };
+    let daemon_url = reader.reader_url.as_deref();
+    let daemon_key_env = reader.reader_key_env.as_deref();
+
+    const CLI_START_FIX: &str = "Start the page-reading service or run `eva settings unset web.reader_url` to use the built-in reader.";
+    const CLI_KEY_FIX: &str =
+        "Check the API key environment variable configured in web.reader_key_env.";
+    let cli_fix = |probe: &ReaderProbe| match probe {
+        ReaderProbe::Rejected(_) => CLI_KEY_FIX.to_string(),
+        _ => CLI_START_FIX.to_string(),
+    };
+    let daemon_fix = |probe: &ReaderProbe| {
+        match probe {
+            ReaderProbe::Rejected(_) => format!(
+                "Check the API key in the environment variable named by `reader_key_env` under `[web]` in {config_file}."
+            ),
+            _ => format!(
+                "Start the page-reading service, or remove `reader_url` under `[web]` in {config_file} and restart Eva (`eva service restart`) to use the built-in reader."
+            ),
+        }
+    };
+    let row = |all_answer: bool, detail: String, fix: String| {
+        if all_answer {
+            DoctorRow::ok(PAGE_READING_CHECK_ID, "Page reading", detail)
+        } else {
+            DoctorRow::new(
+                PAGE_READING_CHECK_ID,
+                "Page reading",
+                DoctorStatus::Warn,
+                detail,
+                fix,
+            )
+        }
+    };
+
+    match (daemon_url, cli_url) {
+        (None, None) => {
+            if let Some(detected) = local_reader_url {
+                return DoctorRow::ok(
+                    PAGE_READING_CHECK_ID,
+                    "Page reading",
+                    format!(
+                        "A page-reading service is answering on this computer at {detected}, but neither Eva's own chat (eva-d) nor `eva chat`/`eva run` is set to use it (pages are read with the built-in page reader). For Eva's own chat: add `reader_url = \"{detected}\"` under `[web]` in {config_file}, then restart Eva (`eva service restart`). For `eva chat` and `eva run`: eva settings set web.reader_url {detected}"
+                    ),
+                );
+            }
             DoctorRow::ok(
                 PAGE_READING_CHECK_ID,
                 "Page reading",
-                format!("Configured page-reading service at {url} is answering."),
+                format!(
+                    "Using the built-in page reader: no page-reading service is set. To set one for `eva chat` and `eva run`: eva settings set web.reader_url <url>. For Eva's own chat (eva-d): add `reader_url` under `[web]` in {config_file}, then restart Eva (`eva service restart`)."
+                ),
             )
         }
-        Ok(resp) if resp.status == 401 || resp.status == 403 => DoctorRow::new(
-            PAGE_READING_CHECK_ID,
-            "Page reading",
-            DoctorStatus::Warn,
-            format!("Configured page-reading service at {url} rejected the request (HTTP {}).", resp.status),
-            "Check the API key environment variable configured in web.reader_key_env.",
-        ),
-        Ok(resp) => DoctorRow::new(
-            PAGE_READING_CHECK_ID,
-            "Page reading",
-            DoctorStatus::Warn,
-            format!("Configured page-reading service at {url} returned HTTP {}.", resp.status),
-            "Start the page-reading service or run `eva settings unset web.reader_url` to use the built-in reader.",
-        ),
-        Err(err) => DoctorRow::new(
-            PAGE_READING_CHECK_ID,
-            "Page reading",
-            DoctorStatus::Warn,
-            format!("Configured page-reading service at {url} did not answer ({err})."),
-            "Start the page-reading service or run `eva settings unset web.reader_url` to use the built-in reader.",
-        ),
+        (Some(url), Some(other)) if same_reader_address(url, other) => {
+            let probe = probe_page_reader(url, cli_key_env.or(daemon_key_env));
+            let fix = match probe {
+                ReaderProbe::Rejected(_) => format!(
+                    "Check the API key environment variable configured in web.reader_key_env, and the one named by `reader_key_env` under `[web]` in {config_file}."
+                ),
+                _ => "Start the page-reading service.".to_string(),
+            };
+            row(
+                probe.is_answering(),
+                format!(
+                    "The page-reading service at {url} {}. Eva's own chat (eva-d) and `eva chat`/`eva run` are both set to use it.",
+                    probe.says()
+                ),
+                fix,
+            )
+        }
+        (Some(url), None) => {
+            let probe = probe_page_reader(url, daemon_key_env);
+            let mut detail = format!(
+                "Eva's own chat (eva-d) is set to use the page-reading service at {url} ({config_file}); it {}.",
+                probe.says()
+            );
+            // With no settings loaded (settings.toml could not be read), nothing is known
+            // about `eva chat` and `eva run`, so the row says nothing about them.
+            if settings.is_some() {
+                detail.push_str(" `eva chat` and `eva run` use the built-in page reader.");
+                if probe.is_answering() {
+                    detail.push_str(&format!(
+                        " To use the service there too: eva settings set web.reader_url {url}"
+                    ));
+                }
+            }
+            row(probe.is_answering(), detail, daemon_fix(&probe))
+        }
+        (None, Some(url)) => {
+            let probe = probe_page_reader(url, cli_key_env);
+            let mut detail = format!(
+                "`eva chat` and `eva run` use the page-reading service at {url} ({settings_file}); it {}. Eva's own chat (eva-d) has no page-reading service set.",
+                probe.says()
+            );
+            if probe.is_answering() {
+                detail.push_str(&format!(
+                    " To use the service there too: add `reader_url = \"{url}\"` under `[web]` in {config_file}, then restart Eva (`eva service restart`)."
+                ));
+            }
+            row(probe.is_answering(), detail, cli_fix(&probe))
+        }
+        (Some(daemon_url), Some(cli_url)) => {
+            let daemon_probe = probe_page_reader(daemon_url, daemon_key_env);
+            let cli_probe = probe_page_reader(cli_url, cli_key_env);
+            let detail = format!(
+                "Eva's own chat (eva-d) is set to use the page-reading service at {daemon_url} ({config_file}); it {}. `eva chat` and `eva run` use the one at {cli_url} ({settings_file}); it {}.",
+                daemon_probe.says(),
+                cli_probe.says()
+            );
+            let fix = match (daemon_probe.is_answering(), cli_probe.is_answering()) {
+                (true, true) => String::new(),
+                (false, true) => daemon_fix(&daemon_probe),
+                (true, false) => cli_fix(&cli_probe),
+                (false, false) => format!(
+                    "For Eva's own chat: {} For `eva chat` and `eva run`: {}",
+                    daemon_fix(&daemon_probe),
+                    cli_fix(&cli_probe)
+                ),
+            };
+            row(
+                daemon_probe.is_answering() && cli_probe.is_answering(),
+                detail,
+                fix,
+            )
+        }
     }
 }
 
@@ -1631,7 +1780,16 @@ fn run_doctor(ids: &[String], active: bool, json: bool, style: &Style) -> io::Re
                     .and_then(|port_rows| detected_local_page_reader(&port_rows))
             }
         });
-        rows.push(check_page_reading(settings.as_ref(), local_reader));
+        let daemon_config = settings_cmd::daemon_config_path();
+        let daemon_reader = settings_cmd::read_web_reader_from_config(&daemon_config);
+        rows.push(check_page_reading(
+            settings.as_ref(),
+            local_reader,
+            &PageReadingDaemon {
+                config_path: &daemon_config,
+                reader: daemon_reader.as_ref().map_err(String::as_str),
+            },
+        ));
     }
     if want_chat_engine {
         rows.push(check_chat_engine(&settings_cmd::daemon_config_path()));
@@ -3081,7 +3239,15 @@ mod tests {
         let detected = detected_local_page_reader(&rows);
         assert_eq!(detected, Some("http://127.0.0.1:3002"));
 
-        let row = check_page_reading(None, detected);
+        // Nothing set in settings.toml (first argument) or in eva.toml (third argument).
+        let no_reader = settings_cmd::DaemonWebReader::default();
+        let config_path = Path::new("/home/user/.eva-runtime/eva.toml");
+        let daemon = PageReadingDaemon {
+            config_path,
+            reader: Ok(&no_reader),
+        };
+
+        let row = check_page_reading(None, detected, &daemon);
         assert_eq!(row.id, PAGE_READING_CHECK_ID);
         assert_eq!(row.status, DoctorStatus::Ok);
         assert!(
@@ -3091,8 +3257,400 @@ mod tests {
             row.detail
         );
 
-        let fallback = check_page_reading(None, None);
+        let fallback = check_page_reading(None, None, &daemon);
         assert!(fallback.detail.contains("Using the built-in page reader"));
+        assert_eq!(fallback.status, DoctorStatus::Ok);
+    }
+
+    #[test]
+    fn page_reading_check_names_both_places_when_no_service_is_set() {
+        // Nothing set in settings.toml or in eva.toml.
+        let (settings, settings_file) = scratch_settings("none-set", None);
+        let reader = daemon_reader(None);
+        let daemon = PageReadingDaemon {
+            config_path: Path::new(DEMO_EVA_TOML),
+            reader: Ok(&reader),
+        };
+
+        // A local service is answering: the row says how to use it in each program.
+        let found = check_page_reading(Some(&settings), Some(LOCAL_PAGE_READER_URL), &daemon);
+        assert_eq!(found.status, DoctorStatus::Ok);
+        assert!(found.fix.is_empty());
+        assert_eq!(
+            found.detail,
+            format!(
+                "A page-reading service is answering on this computer at {LOCAL_PAGE_READER_URL}, but neither Eva's own chat (eva-d) nor `eva chat`/`eva run` is set to use it (pages are read with the built-in page reader). For Eva's own chat: add `reader_url = \"{LOCAL_PAGE_READER_URL}\"` under `[web]` in {DEMO_EVA_TOML}, then restart Eva (`eva service restart`). For `eva chat` and `eva run`: eva settings set web.reader_url {LOCAL_PAGE_READER_URL}"
+            )
+        );
+
+        // No service anywhere: the short row still names both places.
+        let fallback = check_page_reading(Some(&settings), None, &daemon);
+        assert_eq!(fallback.status, DoctorStatus::Ok);
+        assert!(fallback.fix.is_empty());
+        assert_eq!(
+            fallback.detail,
+            format!(
+                "Using the built-in page reader: no page-reading service is set. To set one for `eva chat` and `eva run`: eva settings set web.reader_url <url>. For Eva's own chat (eva-d): add `reader_url` under `[web]` in {DEMO_EVA_TOML}, then restart Eva (`eva service restart`)."
+            )
+        );
+
+        // Each row names the file Eva's own chat reads and the command for `eva chat`/`eva run`.
+        for row in [&found, &fallback] {
+            assert!(
+                row.detail.contains("built-in page reader"),
+                "{}",
+                row.detail
+            );
+            assert!(row.detail.contains(DEMO_EVA_TOML), "{}", row.detail);
+            assert!(row.detail.contains("`[web]`"), "{}", row.detail);
+            assert!(
+                row.detail.contains("eva settings set web.reader_url"),
+                "{}",
+                row.detail
+            );
+        }
+        let _ = fs::remove_file(settings_file);
+    }
+
+    /// A loopback page-reading service for one test. It answers every request with the same
+    /// status line and counts the requests.
+    struct FakeReader {
+        url: String,
+        hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl FakeReader {
+        fn start(status_line: &'static str) -> Self {
+            use std::io::{Read, Write};
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+            use std::sync::Arc;
+
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            listener.set_nonblocking(true).expect("nonblocking");
+            let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+            let hits = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (hits_srv, stop_srv) = (Arc::clone(&hits), Arc::clone(&stop));
+            let thread = std::thread::spawn(move || {
+                while !stop_srv.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut buf = [0u8; 2048];
+                            let _ = stream.read(&mut buf);
+                            hits_srv.fetch_add(1, Ordering::SeqCst);
+                            let _ = stream.write_all(
+                                format!(
+                                    "HTTP/1.1 {status_line}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                                )
+                                .as_bytes(),
+                            );
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                url,
+                hits,
+                stop,
+                thread: Some(thread),
+            }
+        }
+
+        fn hits(&self) -> usize {
+            self.hits.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for FakeReader {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// Settings as `eva chat` and `eva run` load them, from a scratch settings.toml that sets
+    /// `web.reader_url` when `reader_url` is given. Returns the settings and the scratch file.
+    fn scratch_settings(
+        tag: &str,
+        reader_url: Option<&str>,
+    ) -> (settings_cmd::EffectiveSettings, PathBuf) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = env::temp_dir().join(format!(
+            "eva-cli-page-reading-{tag}-{}-{nanos}.toml",
+            std::process::id()
+        ));
+        if let Some(url) = reader_url {
+            fs::write(&path, format!("[web]\nreader_url = \"{url}\"\n")).unwrap();
+        }
+        let settings = settings_cmd::load_settings_from_path(
+            &path,
+            &settings_cmd::SettingsOverrides::default(),
+        )
+        .expect("load scratch settings");
+        (settings, path)
+    }
+
+    fn daemon_reader(url: Option<&str>) -> settings_cmd::DaemonWebReader {
+        settings_cmd::DaemonWebReader {
+            reader_url: url.map(str::to_string),
+            reader_key_env: None,
+        }
+    }
+
+    const DEMO_EVA_TOML: &str = "/home/user/.eva-runtime/eva.toml";
+
+    #[test]
+    fn page_reading_check_same_address_in_both_files_is_asked_once() {
+        let service = FakeReader::start("200 OK");
+        let (settings, settings_file) = scratch_settings("same", Some(&service.url));
+        // The same service, written with a closing slash in eva.toml.
+        let reader = daemon_reader(Some(&format!("{}/", service.url)));
+        let row = check_page_reading(
+            Some(&settings),
+            None,
+            &PageReadingDaemon {
+                config_path: Path::new(DEMO_EVA_TOML),
+                reader: Ok(&reader),
+            },
+        );
+        assert_eq!(row.status, DoctorStatus::Ok, "{}", row.detail);
+        assert_eq!(
+            row.detail,
+            format!(
+                "The page-reading service at {}/ is answering. Eva's own chat (eva-d) and `eva chat`/`eva run` are both set to use it.",
+                service.url
+            )
+        );
+        assert_eq!(service.hits(), 1, "one address is asked once");
+        let _ = fs::remove_file(settings_file);
+    }
+
+    #[test]
+    fn page_reading_check_reports_a_service_set_only_in_eva_toml() {
+        let service = FakeReader::start("200 OK");
+        let url = service.url.clone();
+        let (settings, settings_file) = scratch_settings("daemon-only", None);
+        let reader = daemon_reader(Some(&url));
+        let daemon = PageReadingDaemon {
+            config_path: Path::new(DEMO_EVA_TOML),
+            reader: Ok(&reader),
+        };
+
+        // The local service found on port 3002 does not change the answer: a service is set.
+        for local in [None, Some(LOCAL_PAGE_READER_URL)] {
+            let row = check_page_reading(Some(&settings), local, &daemon);
+            assert_eq!(row.status, DoctorStatus::Ok, "{}", row.detail);
+            assert_eq!(
+                row.detail,
+                format!(
+                    "Eva's own chat (eva-d) is set to use the page-reading service at {url} ({DEMO_EVA_TOML}); it is answering. `eva chat` and `eva run` use the built-in page reader. To use the service there too: eva settings set web.reader_url {url}"
+                )
+            );
+            assert!(!row.detail.contains("neither Eva's own chat"));
+        }
+        // With no settings loaded at all, the row says nothing about `eva chat` and `eva run`.
+        let row = check_page_reading(None, None, &daemon);
+        assert_eq!(
+            row.detail,
+            format!(
+                "Eva's own chat (eva-d) is set to use the page-reading service at {url} ({DEMO_EVA_TOML}); it is answering."
+            )
+        );
+        assert_eq!(service.hits(), 3);
+        let _ = fs::remove_file(settings_file);
+    }
+
+    #[test]
+    fn page_reading_check_reports_a_service_set_only_in_settings_toml() {
+        let service = FakeReader::start("200 OK");
+        let url = service.url.clone();
+        let (settings, settings_file) = scratch_settings("cli-only", Some(&url));
+        let reader = daemon_reader(None);
+        let row = check_page_reading(
+            Some(&settings),
+            None,
+            &PageReadingDaemon {
+                config_path: Path::new(DEMO_EVA_TOML),
+                reader: Ok(&reader),
+            },
+        );
+        assert_eq!(row.status, DoctorStatus::Ok, "{}", row.detail);
+        assert_eq!(
+            row.detail,
+            format!(
+                "`eva chat` and `eva run` use the page-reading service at {url} ({}); it is answering. Eva's own chat (eva-d) has no page-reading service set. To use the service there too: add `reader_url = \"{url}\"` under `[web]` in {DEMO_EVA_TOML}, then restart Eva (`eva service restart`).",
+                settings_file.display()
+            )
+        );
+        assert_eq!(service.hits(), 1);
+        let _ = fs::remove_file(settings_file);
+    }
+
+    #[test]
+    fn page_reading_check_names_both_services_when_the_files_differ() {
+        let for_daemon = FakeReader::start("200 OK");
+        let for_cli = FakeReader::start("200 OK");
+        let (settings, settings_file) = scratch_settings("differ", Some(&for_cli.url));
+        let reader = daemon_reader(Some(&for_daemon.url));
+        let row = check_page_reading(
+            Some(&settings),
+            None,
+            &PageReadingDaemon {
+                config_path: Path::new(DEMO_EVA_TOML),
+                reader: Ok(&reader),
+            },
+        );
+        assert_eq!(row.status, DoctorStatus::Ok, "{}", row.detail);
+        assert!(row.fix.is_empty());
+        assert_eq!(
+            row.detail,
+            format!(
+                "Eva's own chat (eva-d) is set to use the page-reading service at {} ({DEMO_EVA_TOML}); it is answering. `eva chat` and `eva run` use the one at {} ({}); it is answering.",
+                for_daemon.url,
+                for_cli.url,
+                settings_file.display()
+            )
+        );
+        assert_eq!((for_daemon.hits(), for_cli.hits()), (1, 1));
+        let _ = fs::remove_file(settings_file);
+    }
+
+    #[test]
+    fn page_reading_check_warns_when_one_of_two_services_does_not_answer() {
+        let for_daemon = FakeReader::start("500 Internal Server Error");
+        let for_cli = FakeReader::start("200 OK");
+        let (settings, settings_file) = scratch_settings("one-down", Some(&for_cli.url));
+        let reader = daemon_reader(Some(&for_daemon.url));
+        let daemon = PageReadingDaemon {
+            config_path: Path::new(DEMO_EVA_TOML),
+            reader: Ok(&reader),
+        };
+        let row = check_page_reading(Some(&settings), None, &daemon);
+        assert_eq!(row.status, DoctorStatus::Warn, "{}", row.detail);
+        assert!(
+            row.detail.contains(&format!(
+                "at {} ({DEMO_EVA_TOML}); it returned HTTP 500.",
+                for_daemon.url
+            )),
+            "{}",
+            row.detail
+        );
+        assert!(
+            row.detail.contains(&format!(
+                "the one at {} ({}); it is answering.",
+                for_cli.url,
+                settings_file.display()
+            )),
+            "{}",
+            row.detail
+        );
+        // The fix is for the file that names the silent service.
+        assert!(row.fix.contains(DEMO_EVA_TOML), "{}", row.fix);
+        assert!(row.fix.contains("eva service restart"), "{}", row.fix);
+        assert!(!row.fix.contains("eva settings unset"), "{}", row.fix);
+        let _ = fs::remove_file(settings_file);
+
+        // The other way round: the service in settings.toml refuses the key.
+        let for_daemon = FakeReader::start("200 OK");
+        let for_cli = FakeReader::start("401 Unauthorized");
+        let (settings, settings_file) = scratch_settings("one-refuses", Some(&for_cli.url));
+        let reader = daemon_reader(Some(&for_daemon.url));
+        let daemon = PageReadingDaemon {
+            config_path: Path::new(DEMO_EVA_TOML),
+            reader: Ok(&reader),
+        };
+        let row = check_page_reading(Some(&settings), None, &daemon);
+        assert_eq!(row.status, DoctorStatus::Warn, "{}", row.detail);
+        assert!(
+            row.detail.contains("it rejected the request (HTTP 401)."),
+            "{}",
+            row.detail
+        );
+        assert!(row.fix.contains("web.reader_key_env"), "{}", row.fix);
+        assert!(!row.fix.contains(DEMO_EVA_TOML), "{}", row.fix);
+        let _ = fs::remove_file(settings_file);
+    }
+
+    #[test]
+    fn page_reading_check_warns_when_the_only_service_does_not_answer() {
+        // Set in eva.toml only: the fix names that file, and no "use it there too" advice.
+        let service = FakeReader::start("503 Service Unavailable");
+        let reader = daemon_reader(Some(&service.url));
+        let row = check_page_reading(
+            None,
+            None,
+            &PageReadingDaemon {
+                config_path: Path::new(DEMO_EVA_TOML),
+                reader: Ok(&reader),
+            },
+        );
+        assert_eq!(row.status, DoctorStatus::Warn, "{}", row.detail);
+        assert!(
+            row.detail.contains("it returned HTTP 503."),
+            "{}",
+            row.detail
+        );
+        assert!(!row.detail.contains("To use the service there too"));
+        assert!(row.fix.contains(DEMO_EVA_TOML), "{}", row.fix);
+
+        // Set in settings.toml only: the fix is the settings command.
+        let (settings, settings_file) = scratch_settings("cli-down", Some(&service.url));
+        let reader = daemon_reader(None);
+        let row = check_page_reading(
+            Some(&settings),
+            None,
+            &PageReadingDaemon {
+                config_path: Path::new(DEMO_EVA_TOML),
+                reader: Ok(&reader),
+            },
+        );
+        assert_eq!(row.status, DoctorStatus::Warn, "{}", row.detail);
+        assert!(
+            row.detail.contains("it returned HTTP 503."),
+            "{}",
+            row.detail
+        );
+        assert!(!row.detail.contains("To use the service there too"));
+        assert!(
+            row.fix.contains("eva settings unset web.reader_url"),
+            "{}",
+            row.fix
+        );
+        let _ = fs::remove_file(settings_file);
+    }
+
+    #[test]
+    fn page_reading_check_warns_when_eva_toml_cannot_be_read() {
+        let row = check_page_reading(
+            None,
+            Some(LOCAL_PAGE_READER_URL),
+            &PageReadingDaemon {
+                config_path: Path::new(DEMO_EVA_TOML),
+                reader: Err("The file is not valid TOML."),
+            },
+        );
+        assert_eq!(row.id, PAGE_READING_CHECK_ID);
+        assert_eq!(row.status, DoctorStatus::Warn);
+        assert!(
+            row.detail.contains("The file is not valid TOML."),
+            "{}",
+            row.detail
+        );
+        assert!(!row.detail.contains("built-in"), "{}", row.detail);
+        assert!(row.fix.contains(DEMO_EVA_TOML), "{}", row.fix);
     }
 
     #[test]

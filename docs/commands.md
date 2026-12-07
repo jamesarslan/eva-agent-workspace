@@ -202,6 +202,8 @@ Waiting for the phone to connect (press Ctrl-C to stop)...
 
 Show, set, or unset Eva's chat engine (`eva.toml`) and CLI harness model, provider, and web-reading settings (`settings.toml`).
 
+The `web.*` settings are for `eva chat` and `eva run`. Eva's own chat (`eva-d`) does not read `settings.toml`; it reads `[web]` in `eva.toml`. `eva settings set web.reader_url` says so after it sets the value. See [Web reading](web-reading.md#connecting-a-page-reading-service).
+
 Valid setting keys: `chat_engine`, `model.provider`, `vertex.project`, `vertex.location`, `vertex.model`, `vertex.thinking_level`, `vertex.thinking_room_tokens`, `web.reader_url`, `web.reader_key_env`, `web.allow_hosts`.
 
 ```sh
@@ -233,6 +235,13 @@ Example output (`eva settings set` and `eva settings unset`):
 Set chat_engine = classic in /tmp/eva-demo/eva-home/eva.toml.
 Set chat_engine = harness in /tmp/eva-demo/eva-home/eva.toml.
 Unset chat_engine in /tmp/eva-demo/eva-home/eva.toml (reverted to default).
+```
+
+Example output (`eva settings set web.reader_url http://127.0.0.1:3002`):
+
+```text
+Set web.reader_url = http://127.0.0.1:3002 in /tmp/eva-demo/eva-home/settings.toml.
+This is for `eva chat` and `eva run`. Eva's own chat reads `[web]` in /tmp/eva-demo/eva-home/eva.toml.
 ```
 
 ---
@@ -267,7 +276,7 @@ Example output:
 [ok]   SSH client           OpenSSH_10.2p1, OpenSSL 3.5.9 29 Sep 2026
 [ok]   SSH key exchange     mlkem768x25519-sha256, sntrup761x25519-sha512 (OpenSSH_10.2p1, OpenSSL 3.5.9 29 Sep 2026)
 [ok]   Proxy and loopback   No proxy is configured.
-[ok]   Page reading         A page-reading service is answering on this computer at http://127.0.0.1:3002, but no reader address is set (using the built-in page reader). Use it with: eva settings set web.reader_url http://127.0.0.1:3002
+[ok]   Page reading         A page-reading service is answering on this computer at http://127.0.0.1:3002, but neither Eva's own chat (eva-d) nor `eva chat`/`eva run` is set to use it (pages are read with the built-in page reader). For Eva's own chat: add `reader_url = "http://127.0.0.1:3002"` under `[web]` in /tmp/eva-demo/eva-home/eva.toml, then restart Eva (`eva service restart`). For `eva chat` and `eva run`: eva settings set web.reader_url http://127.0.0.1:3002
 [ok]   Chat engine          Using "harness" (from /tmp/eva-demo/eva-home/eva.toml).
 
 [ok]   Safety level           Safe: Eva asks first.
@@ -276,6 +285,8 @@ Nothing is broken. All checks passed (19 ok, 0 warnings, 0 failed, 1 skipped).
 ```
 
 At Turbo the `Safety level` row is a warning: `Turbo: Eva never asks before changing or deleting anything on this computer.`
+
+The `Page reading` row covers two files: `settings.toml`, which `eva chat` and `eva run` read, and `[web]` in `eva.toml`, which Eva's own chat (`eva-d`) reads. In the example above neither file names a page-reading service, so the row says how to set one in each. When one or both do, the row says which program is set to use which service and whether it answers. See [Web reading](web-reading.md#connecting-a-page-reading-service).
 
 ### `eva level`
 
