@@ -429,6 +429,8 @@
 
 .proj-sandbox-head .field-label {
   margin: 0;
+  flex: 1 1 200px;
+  min-width: 0;
 }
 
 .proj-sandbox-option .hint {

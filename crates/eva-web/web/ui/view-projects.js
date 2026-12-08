@@ -730,7 +730,7 @@ function renderAdd() {
 // ------------------------------------------------------------------------------------------------
 
 const SANDBOX_EXPLANATION =
-  "When on, agents can write only inside this project folder and a private temp folder; SSH keys and other projects stay hidden. Off by default.";
+  "Agents can then change files only in this project folder and cannot see your SSH keys or other projects. Off by default.";
 
 function sandboxBackendLabel(backend) {
   const clean = String(backend || "").trim().toLowerCase();
@@ -949,7 +949,7 @@ export function openProjectOptionsDialog({ project, chatCount = 0, sandboxInfo =
         el(
           "div",
           { class: "proj-sandbox-head" },
-          el("span", { class: "field-label", id: "proj-sandbox-label", text: "Sandbox" }),
+          el("span", { class: "field-label", id: "proj-sandbox-label", text: "Run Work sessions for this project in a sandbox" }),
           el(
             "div",
             { class: "segmented", attrs: { role: "group", "aria-labelledby": "proj-sandbox-label" } },

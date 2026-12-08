@@ -466,6 +466,8 @@ const state = {
   freehandActiveConnection: "",
   freehandActiveProvider: "",
   freehandChatgptSignedIn: null,
+  freehandLimitSaving: false,
+  freehandLimitError: "",
   freehandSwitchedInSession: false,
   freehandSwitchingId: "",
   freehandSwitchMessage: "",
@@ -1236,9 +1238,9 @@ function refreshCurrentView() {
 }
 
 const PALETTE_ITEMS = [
-  { id: "view-chat", group: "Space", label: "Chat", hint: "Ask and talk", href: "#/", minLevel: "chat", keywords: "messages conversation g c" },
-  { id: "view-work", group: "Space", label: "Work", hint: "Live coding sessions", href: "#/work", minLevel: "chat", keywords: "sessions projects agents coding needs you g w" },
-  { id: "view-factories", group: "Space", label: "Build", hint: "Software factories", href: "#/factories", minLevel: "chat", keywords: "factories code pipelines makers proof g b" },
+  { id: "view-chat", group: "Space", label: "Chat", hint: "Quick questions and small jobs", href: "#/", minLevel: "chat", keywords: "messages conversation g c" },
+  { id: "view-work", group: "Space", label: "Work", hint: "Coding sessions in your projects", href: "#/work", minLevel: "chat", keywords: "sessions projects agents coding needs you g w" },
+  { id: "view-factories", group: "Space", label: "Build", hint: "Larger builds, planned and proved", href: "#/factories", minLevel: "chat", keywords: "factories code pipelines makers proof g b" },
   { id: "view-first-steps", group: "Tool", label: "First steps", hint: "Setup guide", href: "#/first-steps", minLevel: "chat", keywords: "onboarding start setup" },
   { id: "view-templates", group: "Tool", label: "Templates", hint: "Starter prompts", href: "#/templates", minLevel: "chat", keywords: "prompts gallery" },
   { id: "view-models", group: "Tool", label: "Models", hint: "Local and cloud models", href: "#/models", minLevel: "chat", keywords: "ai llm providers" },
@@ -2524,7 +2526,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       onRetry: () => loadSessions({ folder: state.sessionsFolder }),
     });
   } else if (name === "factories") {
-    updatePageChrome("Factories", "Factories");
+    updatePageChrome("Build", "Build");
     renderFactories(host, {
       uiLevel: state.level,
       workLevel: workLevelSupported() ? state.workLevel : null,
@@ -6242,10 +6244,11 @@ async function loadHarnessSettings({ silent = false } = {}) {
           ? harnessRes.value.freehand
           : null;
       if (fh && !state.freehandSwitchedInSession) {
-        if (!state.freehandConnections.length && Array.isArray(fh.connections) && fh.connections.length) {
+        // The settings answer is the fuller source (it says which connections use a ChatGPT plan).
+        if (Array.isArray(fh.connections) && fh.connections.length) {
           state.freehandConnections = fh.connections;
         }
-        if (!state.freehandActiveConnection && typeof fh.active_connection === "string") {
+        if (typeof fh.active_connection === "string" && fh.active_connection) {
           state.freehandActiveConnection = fh.active_connection;
         }
         if (typeof fh.chatgpt_signed_in === "boolean") {
@@ -6307,6 +6310,41 @@ async function handleSaveHarnessSettings() {
     state.harnessSaving = false;
     if (!state.needsSignIn && state.route.name === "settings") {
       renderCurrentRoute();
+    }
+  }
+}
+
+// Saves only the "switch to the ChatGPT plan at the Gemini limit" choice, so other unsaved
+// engine edits on the page stay as they are.
+async function handleToggleFreehandSwitchOnLimit(next) {
+  if (state.freehandLimitSaving || state.needsSignIn) return;
+  const on = Boolean(next);
+  state.freehandLimitSaving = true;
+  state.freehandLimitError = "";
+  if (state.harnessData && state.harnessData.freehand) {
+    state.harnessData = { ...state.harnessData, freehand: { ...state.harnessData.freehand, switch_on_limit: on } };
+  }
+  if (state.route.name === "settings") renderKeepingFocus();
+  try {
+    const updated = await saveHarnessSettings({ freehand: { switch_on_limit: on } });
+    if (updated && typeof updated === "object") {
+      state.harnessData = updated;
+    }
+    announce(
+      on
+        ? "FreeHand will switch to your ChatGPT plan when Gemini reaches its limit."
+        : "FreeHand will stay on Gemini when it reaches its limit.",
+    );
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    if (state.harnessData && state.harnessData.freehand) {
+      state.harnessData = { ...state.harnessData, freehand: { ...state.harnessData.freehand, switch_on_limit: !on } };
+    }
+    state.freehandLimitError = (err && err.message) || "Could not save this choice.";
+  } finally {
+    state.freehandLimitSaving = false;
+    if (!state.needsSignIn && state.route.name === "settings") {
+      renderKeepingFocus();
     }
   }
 }
@@ -6450,6 +6488,8 @@ function harnessSettingsViewProps() {
     freehandCallbackBusy: state.freehandCallbackBusy,
     freehandCallbackMessage: state.freehandCallbackMessage,
     freehandCallbackError: state.freehandCallbackError,
+    freehandLimitSaving: state.freehandLimitSaving,
+    freehandLimitError: state.freehandLimitError,
     onChangeDraft: (field, value) => {
       const base = state.harnessDraft || {};
       state.harnessDraft = { ...base, [field]: value };
@@ -6468,6 +6508,7 @@ function harnessSettingsViewProps() {
     onInstallBatteries: () => handleInstallFreehandBatteries(),
     onSwitchFreehandConnection: (id) => handleSwitchFreehandConnection(id),
     onRelayFreehandCallback: (url) => handleRelayFreehandCallback(url),
+    onToggleFreehandSwitchOnLimit: (on) => handleToggleFreehandSwitchOnLimit(on),
     onRetry: () => loadHarnessSettings(),
   };
 }

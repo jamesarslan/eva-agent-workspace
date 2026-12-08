@@ -2178,7 +2178,7 @@ function buildImportDrawer(props) {
 export function renderFactories(host, props) {
   clear(host);
 
-  const root = el("div", { class: "factories-view", attrs: { "data-loaded": props.loading ? "false" : "true" } });
+  const root = el("div", { class: "view factories-view", attrs: { "data-loaded": props.loading ? "false" : "true" } });
   const importOpen = Boolean(props.importDrawer && props.importDrawer.open);
 
   const head = el(
@@ -2187,10 +2187,10 @@ export function renderFactories(host, props) {
     el(
       "div",
       { class: "factories-head-copy" },
-      el("h1", { class: "page-title", text: "Factories" }),
+      el("h1", { class: "title", text: "Build" }),
       el("p", {
-        class: "factories-subtitle",
-        text: "Turn a code folder into a repeatable pipeline with clear steps, proven checks, and explicit limits.",
+        class: "lede factories-subtitle",
+        text: "Larger builds that a team of agents plans, checks and proves.",
       }),
     ),
     el(

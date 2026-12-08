@@ -38,8 +38,8 @@ const ROUTE_CHOICES = [
 const SETTINGS_MAP_GROUPS = [
   {
     level: "chat",
-    title: "Chat",
-    subtitle: "Everyday basics for chatting with Eva",
+    title: "Essentials",
+    subtitle: "Everyday settings",
     items: [
       {
         id: "general",
@@ -50,7 +50,7 @@ const SETTINGS_MAP_GROUPS = [
       {
         id: "models",
         title: "Models",
-        desc: "Choose which model answers your questions.",
+        desc: "Add, download and switch the models Eva can use.",
         href: "#/models",
       },
       {
@@ -82,8 +82,8 @@ const SETTINGS_MAP_GROUPS = [
   },
   {
     level: "work",
-    title: "Work",
-    subtitle: "Tools, routines, factories, other computers, models and agents",
+    title: "More tools",
+    subtitle: "Tools, routines, builds and agents",
     items: [
       {
         id: "packs",
@@ -105,8 +105,8 @@ const SETTINGS_MAP_GROUPS = [
       },
       {
         id: "factories",
-        title: "Workers & factories",
-        desc: "Code factories, workers, and run history.",
+        title: "Build",
+        desc: "Code factories, their workers, and run history.",
         href: "#/factories",
       },
       {
@@ -117,8 +117,8 @@ const SETTINGS_MAP_GROUPS = [
       },
       {
         id: "model-order",
-        title: "Models, in order",
-        desc: "Choose which model answers first and the order Eva tries them.",
+        title: "Model order",
+        desc: "Which model Eva tries first, and which next if it is busy.",
         anchor: "settings-models-order-panel",
       },
       {
@@ -1825,6 +1825,72 @@ function safeConnectionDomId(raw) {
   return String(raw || "").replace(/[^A-Za-z0-9_-]/g, "_");
 }
 
+// The active FreeHand connection, and whether FreeHand may move to the ChatGPT plan when Gemini
+// reaches its limit. Saved on its own, straight away, like a switch in system settings.
+function buildFreehandPlanBlock({ fh, connections, activeId, chatgptSignedIn, saving, error, onToggle }) {
+  const list = Array.isArray(connections) ? connections : [];
+  const active =
+    list.find((c) => c && activeId && String(c.id || "") === activeId) || list.find((c) => c && c.active) || null;
+  const activeName = String(
+    (active && (active.name || active.id)) || fh.active_connection_name || fh.active_connection || "",
+  ).trim();
+  let activeIsChatgpt = Boolean(fh.active_is_chatgpt);
+  if (active && Object.prototype.hasOwnProperty.call(active, "chatgpt_plan")) {
+    activeIsChatgpt = Boolean(active.chatgpt_plan);
+  } else if (active && fh.active_connection && String(active.id || "") !== fh.active_connection) {
+    activeIsChatgpt = String(active.auth_kind || "").toLowerCase() === "chatgpt";
+  }
+  const hasSwitch = typeof fh.switch_on_limit === "boolean";
+  if (!activeName && !hasSwitch) return null;
+
+  const block = el("div", { class: "fh-plan-block", id: "settings-freehand-plan" });
+  if (activeName) {
+    block.append(
+      el(
+        "div",
+        { class: "fh-plan-active", attrs: { "data-freehand-active-name": activeName } },
+        el("span", { class: "fh-plan-label", text: "Active connection" }),
+        el("span", { class: "fh-plan-name", text: activeName }),
+        activeIsChatgpt
+          ? el("span", { class: "chip", attrs: { "data-freehand-chatgpt-plan": "true" }, text: "ChatGPT plan" })
+          : null,
+      ),
+    );
+  }
+  if (hasSwitch) {
+    const toggle = el("input", {
+      type: "checkbox",
+      id: "settings-freehand-switch-on-limit",
+      checked: Boolean(fh.switch_on_limit),
+      disabled: Boolean(saving),
+      attrs: {
+        role: "switch",
+        "aria-describedby": chatgptSignedIn === false ? "settings-freehand-switch-on-limit-note" : null,
+      },
+      on: { change: (ev) => onToggle && onToggle(Boolean(ev.target.checked)) },
+    });
+    block.append(
+      el(
+        "label",
+        { class: "plugin-check-label fh-plan-switch", attrs: { for: "settings-freehand-switch-on-limit" } },
+        toggle,
+        el("span", { text: "Switch to your ChatGPT plan when Gemini reaches its limit" }),
+      ),
+    );
+    if (chatgptSignedIn === false) {
+      block.append(
+        el("p", {
+          class: "fh-conn-note",
+          id: "settings-freehand-switch-on-limit-note",
+          text: "Sign in to ChatGPT in FreeHand to use this.",
+        }),
+      );
+    }
+    if (error) block.append(notice("danger", error));
+  }
+  return block;
+}
+
 function buildFreehandConnectionsBlock({
   connections,
   activeConnection,
@@ -1925,6 +1991,7 @@ function buildFreehandConnectionsBlock({
               el("span", { class: "fh-conn-name", text: displayName }),
               showProviderTag ? el("span", { class: "fh-conn-provider", text: providerLabel }) : null,
               isActive ? chip("Active", "accent") : null,
+              conn.chatgpt_plan ? chip("ChatGPT plan") : null,
               chip(readinessLabel, conn.ready ? "ok" : "warn"),
             ),
             metaBits.length ? el("span", { class: "fh-conn-meta", text: metaBits.join(" · ") }) : null,
@@ -2099,12 +2166,15 @@ function buildHarnessPanel(props) {
     freehandCallbackBusy = false,
     freehandCallbackMessage = "",
     freehandCallbackError = "",
+    freehandLimitSaving = false,
+    freehandLimitError = "",
     isRemoteHost = undefined,
     onChangeDraft,
     onSave,
     onInstallBatteries,
     onSwitchFreehandConnection,
     onRelayFreehandCallback,
+    onToggleFreehandSwitchOnLimit,
     onRetry,
   } = props || {};
   if (unavailable) return null;
@@ -2247,6 +2317,26 @@ function buildHarnessPanel(props) {
       : Array.isArray(fh.connections)
         ? fh.connections
         : [];
+  const activeId = freehandActiveConnection || fh.active_connection || "";
+  const chatgptSignedIn =
+    typeof freehandChatgptSignedIn === "boolean"
+      ? freehandChatgptSignedIn
+      : typeof fh.chatgpt_signed_in === "boolean"
+        ? fh.chatgpt_signed_in
+        : null;
+  const limitBlock = buildFreehandPlanBlock({
+    fh,
+    connections: effectiveConnections,
+    activeId,
+    chatgptSignedIn,
+    saving: freehandLimitSaving,
+    error: freehandLimitError,
+    onToggle: onToggleFreehandSwitchOnLimit,
+  });
+  if (limitBlock) {
+    p.body.append(limitBlock);
+  }
+
   const connectionsBlock = buildFreehandConnectionsBlock({
     connections: effectiveConnections,
     activeConnection: freehandActiveConnection || fh.active_connection || "",
