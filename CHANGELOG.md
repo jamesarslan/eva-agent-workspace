@@ -6,14 +6,37 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-12-09
+
+Work sessions you can leave running, safe defaults that stay out of your way, and FreeHand that really switches to your ChatGPT plan.
+
+### Added
+
+- **Sessions survive an Eva restart or update.** Open Work sessions now show as **interrupted** instead of silently dying. Press **Resume**, run `eva session resume <id>`, or just send a message: Eva relaunches the coding tool on the same conversation (OMP `--session-id`), so the agent still knows what it was doing. Approvals that were waiting are marked expired. New `POST /api/local/work-sessions/{id}/resume`. See [docs/work.md](docs/work.md).
+- **FreeHand moves to your ChatGPT plan when Gemini reaches its limit.** With a ChatGPT sign-in in FreeHand, Eva switches the connection and tries the message again once (only if no step had run yet; otherwise it asks you to send it again). Turn it off with `[freehand] switch_on_limit = false` or in **Settings**. It never switches back on its own.
+- **Questions with forms.** When the agent asks for several values at once (a remote, a branch, a push mode), web, CLI and the iPhone app show real fields. Answer from the CLI with `eva session answer <id> name=value …`.
+- **A guide to Work sessions:** [docs/work.md](docs/work.md) explains Chat versus Work versus Build, trust modes, approvals, queue/steer/interrupt, resume and the sandbox.
+
 ### Changed
 
-- **Work Sessions judge the real command, and Experienced engineer is the default at Balanced.** Eva now reads the bare command or file path out of OMP's approval dialog and judges every part of a command (`;`, `&&`, `||`, pipes, `&`, new lines, `$( )`, backticks, `sh -c` / `bash -c`). **Experienced engineer** needs Balanced instead of Turbo and is the default for new sessions at Balanced and Turbo (strict at Safe; a project's saved profile wins). It works on its own inside the project and asks before pushing, deleting folders, admin rights, installs, network writes, reading secrets, infrastructure changes, deploys, stopping processes, anything outside the project, and OMP tools that run code Eva cannot read or act on GitHub and GitLab. **Ask for changes** now runs recognised tests, builds, linters and reads (such as `go test ./...` and `python3 test_notes.py`) on its own. Commands Eva cannot read in full, possibly cut short, or fed to an unknown program always ask. See [docs/safety.md](docs/safety.md#work-session-policy-engine).
-- **Approval requests carry `command`, `path` and `summary`, and presets carry `trust_modes`.** `approval_request` events and pending approvals add the bare command, the file, and one plain line such as ``Run `cargo test` ``. `GET /api/local/presets` adds `trust_modes` with labels, descriptions and whether this computer allows each one. See [docs/api-newer.md](docs/api-newer.md#trust-modes).
+- **Experienced engineer is the default at Balanced, and it judges the real command.** Eva reads the bare command out of the coding tool's approval dialog and checks every part of a chained command. Inside the project the agent edits, tests, builds and commits on its own. It asks before pushing, deleting folders (build output and caches excepted), `sudo`, installs from the internet, network writes, reading secrets, deploys, and anything outside the project. Commands Eva cannot read in full always ask. **Ask for changes** now runs recognised tests and builds on its own instead of asking before every command. See [docs/safety.md](docs/safety.md#work-session-policy-engine).
+- **Long sessions open at the newest output.** The web page, CLI and app load the latest 300 events with **Show earlier** for older ones; finished messages are stored whole instead of as thousands of fragments.
+- **A calmer Work screen.** Plain-language steps ("Ran `python3 test_notes.py`", "Edited notes.py"), automatic approvals folded into one grey line, approval cards that lead with what will happen, status that updates live, and one sentence at the top of Chat, Work and Build saying what each is for.
+- **`eva session allow` and `deny` need no ids** when only one request is waiting; `eva session ls` uses plain words (working, needs you, interrupted, failed).
+- **The needs-you list carries the command and the question**, so phone and web can act without opening the session.
 
 ### Fixed
 
-- **"Allow for this session" no longer lets OMP skip Eva.** Eva answered OMP with its own session grant, so OMP stopped asking and later risky steps (even force pushes) were not checked. Eva now always answers OMP with the one-time option and keeps the session allow itself, so risky and irreversible steps still ask.
+- **Switching FreeHand to ChatGPT works.** Eva wrote the model `gpt-5.1`, which ChatGPT plans reject; it now reuses FreeHand's own ChatGPT connection and lets FreeHand pick its default model. Switching back restores the Gemini settings exactly.
+- **"Allow for this session" no longer lets the coding tool skip Eva.** Eva used to pass OMP's own session grant on, so later risky steps (even force pushes) were never checked. Eva now keeps the grant itself.
+- **A coding tool that crashes shows as failed, with the reason**, instead of "ended"; its process is cleaned up.
+- **Status no longer gets stuck** on "Running" after a turn, after a refused message, or during OMP's own pauses; a message queued after an error is no longer dropped; two open browsers no longer miss each other's approvals.
+- **Coding tools start under the background service** when they live in `~/.bun/bin` or `~/.local/bin`.
+- **The sandbox hides Eva's own folder** (secrets and the control socket) and lets OMP write its own data, so it can start and resume inside it.
+- **Coding tools never receive Eva's sign-in token** in their environment.
+- **Reading a project's Git status cannot run a program** set up by that project (`core.fsmonitor` is off for Eva's reads).
+- **The web terminal refuses unknown sessions before logging anything.**
+- **Release gates pass on machines that run a local page reader.**
 
 ## [0.15.0] - 2026-12-08
 
