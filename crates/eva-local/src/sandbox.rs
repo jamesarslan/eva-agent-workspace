@@ -5,7 +5,8 @@
 //! runtime folders, while hiding sensitive home folders (`~/.ssh`, `~/.aws`, `~/.gnupg`) and Eva's
 //! own private folders (its data folder with `secrets.env`, `eva.db` and the `eva.sock` control
 //! socket, the workbench's key store, the gates' private-names list). Everything else, including
-//! vendor sign-in files, stays read-only. The network stays reachable: models need it.
+//! vendor sign-in files outside those runtime folders, stays read-only. The network stays
+//! reachable: models need it.
 //! Always fails closed when the OS backend is unavailable — never silently runs unsandboxed.
 
 use std::collections::HashSet;
@@ -251,8 +252,8 @@ fn hidden_paths(
     all
 }
 
-/// Writable runtime folders a harness needs. Everything else under the harness's home folder,
-/// including vendor sign-in files, stays read-only (AGENTS.md rule 3).
+/// Writable runtime folders a harness needs. Everything else under the harness's home folder
+/// stays read-only.
 fn harness_writable_runtime_dirs(home: &Path, harness: &str) -> Vec<PathBuf> {
     match harness.trim().to_ascii_lowercase().as_str() {
         // omp keeps its databases, sessions and settings in `~/.omp/agent`; it cannot start or

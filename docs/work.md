@@ -10,14 +10,14 @@ Eva has three spaces. They do different jobs.
 - **Work** (`#/work`, `eva work`) is a live coding tool in a project folder. You talk to it, it reads and changes files and runs commands, and it asks you when it needs you. One project can have several sessions.
 - **Build** (`#/factories`) runs repeatable factory runs: a task goes through fixed steps, and checks prove the result before anything is kept.
 
-From a chat, **Open in Work →** takes the conversation to a new Work session.
+From a chat, **Open in Work →** opens Work at the chat's project, where you can start a session. The chat itself stays in Chat.
 
 ## Starting a session
 
 You need a [project](projects.md) first: the folder the tool works in.
 
 - **Web interface:** open **Work**. Each project row has a **Start** button. It starts with what you used last time in that project. The arrow next to it opens the full form: the coding tool, the preset, the trust mode, the advisor, and whether to work in a separate Git work copy.
-- **Command line, on the computer Eva runs on:**
+- **Command line:**
 
   ```sh
   eva work start web-app "Fix the failing date test" --preset fast
@@ -40,7 +40,7 @@ The trust mode decides which of the tool's requests Eva answers for you and whic
 |---|---|---|
 | **Strict** | Reading and searching files. | Every file change and every command. |
 | **Ask** | Reading and searching files, and simple check commands such as `cargo test`, `npm test`, `pytest` and `git status` (one command, nothing chained or redirected). | File changes and every other command. |
-| **Experienced engineer** | Normal work inside the project: reading, editing files and running commands. | Steps that cannot be taken back: force-pushing, deleting with `rm -rf` outside the project folder, deploying, `kubectl delete`, dropping or emptying database tables, publishing a package, merging a pull request, sending email or messages, and sending data to another computer with `curl`. |
+| **Experienced engineer** | Normal work inside the project: reading, editing files and running commands. | Steps that cannot be taken back: force-pushing, deleting with `rm -rf` outside the project folder, deploying, `kubectl delete`, `DROP TABLE`, `DROP DATABASE` and `TRUNCATE TABLE`, publishing a package, merging a pull request, sending email or messages, and sending data to another computer with `curl`. |
 
 Steps that cannot be taken back always ask, in every trust mode, even after **Allow in session**.
 
