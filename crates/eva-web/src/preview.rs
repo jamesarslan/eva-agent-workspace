@@ -169,6 +169,8 @@ struct PreviewState {
     freehand_effort: String,
     freehand_local_lane: Option<String>,
     freehand_enable_thinking: bool,
+    /// FreeHand moves to the ChatGPT plan when Gemini reaches its limit.
+    freehand_switch_on_limit: bool,
     freehand_batteries_installed: bool,
     /// Pending structured question batches (`GET /api/questions`, `POST /api/questions/{id}/answer`).
     pending_questions: Vec<Value>,
@@ -777,6 +779,7 @@ impl PreviewState {
             freehand_effort: "medium".to_string(),
             freehand_local_lane: Some("local-gpu".to_string()),
             freehand_enable_thinking: true,
+            freehand_switch_on_limit: false,
             freehand_batteries_installed: false,
             pending_questions: vec![json!({
                 "id": "qb-preview-1",
@@ -1088,7 +1091,8 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
     if projects::handle(&mut stream, method, path, query, &req_body, &ctx.projects)? {
         return Ok(());
     }
-    if work::handle(&mut stream, method, path, query, &req_body, &ctx.work, &ctx.projects)? {
+    let work_level = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).work_level.clone();
+    if work::handle(&mut stream, method, path, query, &req_body, &ctx.work, &ctx.projects, &work_level)? {
         return Ok(());
     }
     if build::handle(&mut stream, method, path, query, &req_body, &ctx.build)? {
@@ -2642,8 +2646,10 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
 
     // --- Chat engine & FreeHand settings (GET/PUT /api/settings/harness) ---
     if path == "/api/settings/harness" && is_get {
+        let fh_fields = ctx.build.lock().unwrap_or_else(|e| e.into_inner()).freehand_settings_fields();
         let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-        return write_json(&mut stream, "200 OK", &preview_harness_settings_json(&st), head_only);
+        let out = with_freehand_fields(preview_harness_settings_json(&st), fh_fields);
+        return write_json(&mut stream, "200 OK", &out, head_only);
     }
 
     if path == "/api/settings/harness" && method == "PUT" {
@@ -2702,8 +2708,14 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
             if let Some(th) = fh.get("enable_thinking").and_then(Value::as_bool) {
                 st.freehand_enable_thinking = th;
             }
+            if let Some(on) = fh.get("switch_on_limit").and_then(Value::as_bool) {
+                st.freehand_switch_on_limit = on;
+            }
         }
-        return write_json(&mut stream, "200 OK", &preview_harness_settings_json(&st), false);
+        let out = preview_harness_settings_json(&st);
+        drop(st);
+        let fh_fields = ctx.build.lock().unwrap_or_else(|e| e.into_inner()).freehand_settings_fields();
+        return write_json(&mut stream, "200 OK", &with_freehand_fields(out, fh_fields), false);
     }
 
     if path == "/api/local/freehand/install-batteries" && method == "POST" {
@@ -5167,6 +5179,16 @@ fn local_models_json(checked_at: &str) -> Value {
     })
 }
 
+/// Adds the FreeHand connection fields (kept with the Build preview state) to a harness settings answer.
+fn with_freehand_fields(mut out: Value, fields: Value) -> Value {
+    if let (Some(fh), Some(extra)) = (out["freehand"].as_object_mut(), fields.as_object()) {
+        for (k, v) in extra {
+            fh.insert(k.clone(), v.clone());
+        }
+    }
+    out
+}
+
 fn preview_harness_settings_json(st: &PreviewState) -> Value {
     let vertex_configured = st.freehand_provider == "vertex";
     let freehand_ready = st.freehand_provider == "openai-chat" || vertex_configured;
@@ -5320,6 +5342,7 @@ fn preview_harness_settings_json(st: &PreviewState) -> Value {
             "effort": st.freehand_effort,
             "local_lane": st.freehand_local_lane,
             "enable_thinking": st.freehand_enable_thinking,
+            "switch_on_limit": st.freehand_switch_on_limit,
             "batteries_installed": st.freehand_batteries_installed,
             "models": ["gpt-5.4", "claude-sonnet-4-5", "qwen4-35b-a3b-pi"]
         },

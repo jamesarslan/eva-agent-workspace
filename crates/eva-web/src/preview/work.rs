@@ -1,8 +1,10 @@
 //! Preview answers for Work sessions: `/api/local/presets` and `/api/local/work-sessions*`
 //! (including the SSE event stream). Owned by the Work space.
 //!
-//! Shapes follow `crates/eva-daemon/src/work_sessions.rs` and `work_sessions_api.rs`. All data
-//! is neutral demo data (demo-repo, /home/user, example.com).
+//! Shapes follow the Work sessions API of Eva 0.15.1: `session_status` events, tail loading with
+//! `?tail=N`, `/history?before=SEQ`, `/resume`, form questions with `fields`, approval requests
+//! with `command`/`path`/`summary`, and `trust_modes` in the presets. All data is neutral demo
+//! data (notes-app, example-api, /home/user, example.com).
 
 use std::collections::HashSet;
 use std::io::{self, Write};
@@ -22,8 +24,12 @@ const SSE_MAX_OPEN: Duration = Duration::from_secs(20);
 const SSE_POLL: Duration = Duration::from_millis(100);
 /// How often an open SSE connection writes a `: ping` comment.
 const SSE_PING_EVERY: Duration = Duration::from_secs(5);
+/// How long a scripted preview turn "types" before it finishes.
+const TURN_TYPING_TIME: Duration = Duration::from_millis(700);
 
-const WORK_LEVEL: &str = "balanced";
+/// Default and largest number of events a tail load returns.
+const TAIL_DEFAULT: usize = 300;
+const TAIL_MAX: usize = 2000;
 
 /// One preview Work session, shaped like the daemon's `WorkSession` plus its live state.
 struct MockSession {
@@ -41,6 +47,9 @@ struct MockSession {
     status: String,
     title: String,
     last_error: Option<String>,
+    resumable: bool,
+    /// Seconds after 2026-12-07T00:00:00Z that this session's clock starts at.
+    clock: i64,
     created_at: String,
     updated_at: String,
     ended_at: Option<String>,
@@ -52,6 +61,10 @@ struct MockSession {
     submission_ids: HashSet<String>,
     next_seq: i64,
     next_queue_id: u32,
+    /// A scripted turn that is still "typing": when it finishes.
+    finish_at: Option<Instant>,
+    /// Resuming starts the agent without its earlier conversation (a `context_lost` note).
+    context_lost_on_resume: bool,
 }
 
 fn capabilities(harness: &str) -> Value {
@@ -66,12 +79,18 @@ fn capabilities(harness: &str) -> Value {
     })
 }
 
-fn stamp(base_minute: u32, seq: i64) -> String {
-    let total = i64::from(base_minute) * 60 + seq * 7;
-    let hours = 9 + (total / 3600) % 12;
-    let minutes = (total / 60) % 60;
-    let seconds = total % 60;
-    format!("2026-12-08T{hours:02}:{minutes:02}:{seconds:02}Z")
+/// An RFC 3339 time `secs` seconds after 2026-12-07T00:00:00Z.
+fn stamp(secs: i64) -> String {
+    let day = 7 + secs / 86_400;
+    let rest = secs % 86_400;
+    let hours = rest / 3600;
+    let minutes = (rest / 60) % 60;
+    let seconds = rest % 60;
+    format!("2026-12-{day:02}T{hours:02}:{minutes:02}:{seconds:02}Z")
+}
+
+fn is_live_status(status: &str) -> bool {
+    matches!(status, "starting" | "running" | "needs_you" | "idle")
 }
 
 impl MockSession {
@@ -86,7 +105,7 @@ impl MockSession {
         trust_mode: &str,
         sandbox_enabled: bool,
         title: &str,
-        created_at: &str,
+        clock: i64,
     ) -> Self {
         Self {
             id: id.to_string(),
@@ -100,11 +119,13 @@ impl MockSession {
             worktree: false,
             sandbox_enabled,
             sandbox_backend: if sandbox_enabled { "bubblewrap".to_string() } else { String::new() },
-            status: "idle".to_string(),
+            status: "starting".to_string(),
             title: title.to_string(),
             last_error: None,
-            created_at: created_at.to_string(),
-            updated_at: created_at.to_string(),
+            resumable: false,
+            clock,
+            created_at: stamp(clock),
+            updated_at: stamp(clock),
             ended_at: None,
             events: Vec::new(),
             pending_approvals: Vec::new(),
@@ -114,13 +135,19 @@ impl MockSession {
             submission_ids: HashSet::new(),
             next_seq: 1,
             next_queue_id: 1,
+            finish_at: None,
+            context_lost_on_resume: false,
         }
+    }
+
+    fn now(&self) -> String {
+        stamp(self.clock + self.next_seq * 7)
     }
 
     fn push(&mut self, kind: &str, payload: Value) {
         let seq = self.next_seq;
+        let created_at = self.now();
         self.next_seq += 1;
-        let created_at = stamp(30, seq);
         self.updated_at = created_at.clone();
         self.events.push(json!({
             "session_id": self.id,
@@ -131,13 +158,22 @@ impl MockSession {
         }));
     }
 
-    fn set_status(&mut self, state: &str, text: &str) {
-        self.status = state.to_string();
-        self.push("status", json!({ "state": state, "text": text }));
+    fn live(&self) -> bool {
+        is_live_status(&self.status)
+    }
+
+    /// Every status change is a `session_status` event (contract section 2).
+    fn set_status(&mut self, status: &str, text: &str) {
+        self.status = status.to_string();
+        let last_error = self.last_error.clone().map(Value::String).unwrap_or(Value::Null);
+        self.push(
+            "session_status",
+            json!({ "status": status, "text": text, "last_error": last_error }),
+        );
     }
 
     fn refresh_status_from_pending(&mut self) {
-        if self.status == "ended" {
+        if !self.live() {
             return;
         }
         if self.pending_approvals.is_empty() && self.pending_questions.is_empty() {
@@ -151,6 +187,75 @@ impl MockSession {
 
     fn is_running(&self) -> bool {
         matches!(self.status.as_str(), "running" | "starting" | "needs_you")
+    }
+
+    // --- Fixture helpers -------------------------------------------------------------------
+
+    fn user(&mut self, message: &str) {
+        self.push(
+            "user_message",
+            json!({ "mode": "send", "message": message, "submission_id": Value::Null, "actor": "web" }),
+        );
+    }
+
+    fn think(&mut self, text: &str) {
+        self.push("thinking_text", json!({ "text": text }));
+    }
+
+    fn say(&mut self, text: &str) {
+        self.push("assistant_text", json!({ "text": text }));
+    }
+
+    fn tool(&mut self, call_id: &str, name: &str, args: Value, result: &str, is_error: bool) {
+        self.push(
+            "tool_start",
+            json!({ "tool_call_id": call_id, "tool_name": name, "args": args }),
+        );
+        self.push(
+            "tool_end",
+            json!({ "tool_call_id": call_id, "tool_name": name, "result": result, "is_error": is_error }),
+        );
+    }
+
+    fn auto(&mut self, tool: &str) {
+        self.push(
+            "status",
+            json!({
+                "state": "policy_auto_approved",
+                "tool_name": tool,
+                "text": format!("Normal dev tool '{tool}' auto-approved under Experienced Engineer policy."),
+            }),
+        );
+    }
+
+    fn set_todos(&mut self, items: &[(&str, &str)]) {
+        let list: Vec<Value> = items
+            .iter()
+            .enumerate()
+            .map(|(i, (title, status))| {
+                json!({ "id": format!("t{}", i + 1), "title": title, "status": status, "phase": "Tasks" })
+            })
+            .collect();
+        self.todos = list.clone();
+        self.push("todo_update", json!({ "phases": ["Tasks"], "items": list }));
+    }
+
+    fn turn_end(&mut self) {
+        self.push("turn_end", json!({ "status": "completed" }));
+    }
+
+    fn add_question(&mut self, question: Value) {
+        let mut q = question;
+        q["created_at"] = json!(self.now());
+        self.pending_questions.push(q.clone());
+        self.push("question", q);
+    }
+
+    fn add_approval(&mut self, approval: Value) {
+        let mut a = approval;
+        a["created_at"] = json!(self.now());
+        self.pending_approvals.push(a.clone());
+        self.push("approval_request", a);
     }
 
     fn queue_update(&mut self) {
@@ -173,6 +278,114 @@ impl MockSession {
         );
     }
 
+    /// Start a scripted reply: a few `text_delta` events now; they are merged when the turn ends.
+    fn start_scripted_reply(&mut self, full: &str) {
+        let message_id = format!("m{}", self.next_seq);
+        let mut parts: Vec<String> = Vec::new();
+        let words: Vec<&str> = full.split(' ').collect();
+        let half = words.len() / 2;
+        if half > 0 {
+            parts.push(format!("{} ", words[..half].join(" ")));
+            parts.push(words[half..].join(" "));
+        } else {
+            parts.push(full.to_string());
+        }
+        for part in parts {
+            self.push("text_delta", json!({ "delta": part, "message_id": message_id }));
+        }
+        self.finish_at = Some(Instant::now() + TURN_TYPING_TIME);
+    }
+
+    /// Compacts like Eva at the end of a turn: each run of consecutive `text_delta` rows becomes
+    /// one `assistant_text`, and each run of `thinking_delta` one `thinking_text`. The merged row
+    /// keeps the seq of the first delta it replaced, so it is older than what the stream already
+    /// sent and is not streamed; clients read the tail again when the turn ends.
+    fn compact_deltas(&mut self) {
+        let mut out: Vec<Value> = Vec::with_capacity(self.events.len());
+        for ev in self.events.drain(..) {
+            let merged_kind = match ev["kind"].as_str() {
+                Some("text_delta") => "assistant_text",
+                Some("thinking_delta") => "thinking_text",
+                _ => {
+                    out.push(ev);
+                    continue;
+                }
+            };
+            let piece = ev["payload"]["delta"].as_str().unwrap_or("").to_string();
+            if let Some(last) = out.last_mut() {
+                if last["kind"] == merged_kind && last["merging"] == true {
+                    let text = format!("{}{piece}", last["payload"]["text"].as_str().unwrap_or(""));
+                    last["payload"]["text"] = json!(text);
+                    continue;
+                }
+            }
+            out.push(json!({
+                "session_id": ev["session_id"],
+                "seq": ev["seq"],
+                "kind": merged_kind,
+                "payload": { "text": piece },
+                "created_at": ev["created_at"],
+                "merging": true,
+            }));
+        }
+        for ev in &mut out {
+            if let Some(obj) = ev.as_object_mut() {
+                obj.remove("merging");
+            }
+        }
+        self.events = out;
+    }
+
+    /// Finish a scripted reply: the turn's typed pieces become one finished message.
+    fn finish_scripted_reply(&mut self) {
+        if self.finish_at.take().is_none() {
+            return;
+        }
+        self.compact_deltas();
+        self.turn_end();
+        if self.status == "running" {
+            self.set_status("idle", "Turn finished");
+        }
+    }
+
+    fn resume(&mut self) {
+        self.resumable = false;
+        self.last_error = None;
+        self.set_status("starting", "Resuming the session");
+        if self.context_lost_on_resume {
+            self.context_lost_on_resume = false;
+            self.push(
+                "status",
+                json!({
+                    "state": "context_lost",
+                    "text": "The agent could not find its earlier conversation, so it starts fresh.",
+                }),
+            );
+        }
+        self.set_status("idle", "Session ready");
+    }
+
+    /// A slash command the agent answers by itself, without starting a turn.
+    fn command_without_turn(&mut self, command: &str) {
+        if command.trim() == "/model" {
+            let model = match self.preset.as_str() {
+                "fast" => "google/gemini-2.5-flash (low thinking)",
+                "deep" => "openai/gpt-5 (high thinking)",
+                _ => "anthropic/claude-sonnet-4 (medium thinking)",
+            };
+            self.push("status", json!({ "state": "command_output", "text": format!("Model: {model}") }));
+        }
+        self.push(
+            "status",
+            json!({
+                "state": "handled_without_turn",
+                "text": "The agent handled this command without starting a turn.",
+            }),
+        );
+    }
+
+    // --- JSON shapes -------------------------------------------------------------------------
+
     fn to_json(&self) -> Value {
         let mut out = json!({
             "id": self.id,
@@ -190,7 +403,9 @@ impl MockSession {
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "capabilities": capabilities(&self.harness),
-            "live": self.status != "ended",
+            "live": self.live(),
+            "resumable": self.resumable,
+            "last_error": self.last_error,
             "pending_approvals_count": self.pending_approvals.len(),
             "pending_questions_count": self.pending_questions.len(),
             "queue_len": self.queue.len(),
@@ -198,24 +413,40 @@ impl MockSession {
         if let Some(pid) = &self.project_id {
             out["project_id"] = json!(pid);
         }
-        if let Some(err) = &self.last_error {
-            out["last_error"] = json!(err);
-        }
         if let Some(ended) = &self.ended_at {
             out["ended_at"] = json!(ended);
         }
         out
     }
 
-    fn detail_json(&self) -> Value {
+    fn seq_of(ev: &Value) -> i64 {
+        ev["seq"].as_i64().unwrap_or(0)
+    }
+
+    /// The session detail with the last `tail` events (contract section 3).
+    fn detail_json(&self, tail: usize) -> Value {
+        let start = self.events.len().saturating_sub(tail);
+        let events: Vec<Value> = self.events[start..].to_vec();
+        let first = events.first().map(Self::seq_of).unwrap_or(0);
+        let last = events.last().map(Self::seq_of).unwrap_or(0);
         json!({
             "session": self.to_json(),
-            "events": self.events,
+            "events": events,
+            "events_has_more_before": start > 0,
+            "events_first_seq": first,
+            "events_last_seq": last,
             "pending_approvals": self.pending_approvals,
             "pending_questions": self.pending_questions,
             "queue": self.queue,
             "todos": self.todos,
         })
+    }
+
+    fn history_json(&self, before: i64, limit: usize) -> Value {
+        let older: Vec<&Value> = self.events.iter().filter(|e| Self::seq_of(e) < before).collect();
+        let start = older.len().saturating_sub(limit);
+        let events: Vec<Value> = older[start..].iter().map(|e| (*e).clone()).collect();
+        json!({ "events": events, "has_more_before": start > 0 })
     }
 
     fn needs_you(&self) -> Vec<Value> {
@@ -228,14 +459,15 @@ impl MockSession {
                 "harness": self.harness,
                 "kind": "approval",
                 "request_id": a["request_id"],
-                "title": a["title"],
-                "detail": a["detail"],
+                "title": a["summary"].as_str().or_else(|| a["title"].as_str()).unwrap_or("Approval needed"),
+                "detail": a["command"].as_str().or_else(|| a["path"].as_str()).unwrap_or(""),
                 "irreversible": a["irreversible"],
                 "options": a["options"],
                 "created_at": a["created_at"],
             }));
         }
         for q in &self.pending_questions {
+            let text = q["text"].as_str().unwrap_or("The agent has a question.");
             out.push(json!({
                 "session_id": self.id,
                 "project_id": self.project_id,
@@ -243,8 +475,8 @@ impl MockSession {
                 "harness": self.harness,
                 "kind": "question",
                 "request_id": q["request_id"],
-                "title": q.get("title").cloned().unwrap_or_else(|| json!("Question")),
-                "detail": q.get("message").cloned().unwrap_or_else(|| json!("")),
+                "title": q["title"].as_str().filter(|t| !t.is_empty()).unwrap_or(text),
+                "detail": text,
                 "irreversible": false,
                 "options": q.get("options").cloned().unwrap_or_else(|| json!([])),
                 "created_at": q["created_at"],
@@ -254,237 +486,396 @@ impl MockSession {
     }
 }
 
-fn demo_running_session() -> MockSession {
+// --- Fixtures ----------------------------------------------------------------------------------
+
+const NOTES_ID: &str = "p_notes";
+const NOTES_NAME: &str = "notes-app";
+const NOTES_DIR: &str = "/home/user/notes-app";
+const API_ID: &str = "p_api";
+const API_NAME: &str = "example-api";
+const API_DIR: &str = "/home/user/example-api";
+
+const DAY: i64 = 86_400;
+
+/// A session that is working right now: tools ran, the reply is still being typed.
+fn demo_working_session() -> MockSession {
+    let mut s = MockSession::new(
+        "ws_work1",
+        Some(NOTES_ID),
+        NOTES_NAME,
+        NOTES_DIR,
+        "omp",
+        "default",
+        "experienced_engineer",
+        false,
+        "The test test_blank_note_is_ignored fails. Fix notes.py so blank or empty notes are ignored, then run python3 test_notes.py and commit the fix.",
+        DAY + 10 * 3600 + 40 * 60,
+    );
+    s.set_status("starting", "Starting the agent");
+    s.set_status("idle", "Session ready");
+    s.user("The test test_blank_note_is_ignored fails. Fix notes.py so blank or empty notes are ignored, then run python3 test_notes.py and commit the fix.");
+    s.set_status("running", "Working");
+    s.think("The failing test is about blank notes. I should read notes.py and the test file before changing anything.");
+    s.tool(
+        "c1",
+        "todo",
+        json!({ "items": ["Fix blank and empty notes in notes.py", "Run python3 test_notes.py", "Commit the fix"] }),
+        "Saved 3 tasks.",
+        false,
+    );
+    s.set_todos(&[
+        ("Fix blank and empty notes in notes.py", "in_progress"),
+        ("Run python3 test_notes.py", "pending"),
+        ("Commit the fix", "pending"),
+    ]);
+    s.tool(
+        "c2",
+        "read",
+        json!({ "path": "notes.py" }),
+        "def add_note(notes, text):\n    notes.append(text)\n    return notes\n",
+        false,
+    );
+    s.tool(
+        "c3",
+        "read",
+        json!({ "path": "test_notes.py" }),
+        "def test_blank_note_is_ignored():\n    assert add_note([], \"   \") == []\n",
+        false,
+    );
+    s.tool("c4", "read", json!({ "path": "README.md" }), "# notes-app\nA tiny notes keeper.\n", false);
+    s.say("`add_note` appends whatever it gets, including empty strings and text made only of spaces. I will skip text that is empty after trimming.");
+    s.push(
+        "tool_start",
+        json!({
+            "tool_call_id": "c5",
+            "tool_name": "edit",
+            "args": { "input": "[notes.py#ACE4]\nPUT 2.=2:\n+    if text.strip():\n+        notes.append(text)\n-    notes.append(text)" },
+        }),
+    );
+    s.auto("edit");
+    s.push(
+        "tool_end",
+        json!({ "tool_call_id": "c5", "tool_name": "edit", "result": "Updated notes.py (1 change).", "is_error": false }),
+    );
+    s.tool("c6", "todo", json!({ "op": "done", "task": "Fix blank and empty notes in notes.py" }), "Done.", false);
+    s.push(
+        "tool_start",
+        json!({ "tool_call_id": "c7", "tool_name": "bash", "args": { "command": "python3 test_notes.py" } }),
+    );
+    s.auto("bash");
+    s.push(
+        "tool_end",
+        json!({
+            "tool_call_id": "c7",
+            "tool_name": "bash",
+            "result": "....\n----------------------------------------------------------------------\nRan 4 tests in 0.002s\n\nOK",
+            "is_error": false,
+        }),
+    );
+    s.set_todos(&[
+        ("Fix blank and empty notes in notes.py", "completed"),
+        ("Run python3 test_notes.py", "completed"),
+        ("Commit the fix", "in_progress"),
+    ]);
+    s.push(
+        "text_delta",
+        json!({ "delta": "All four tests pass now. ", "message_id": "m-live" }),
+    );
+    s.push(
+        "text_delta",
+        json!({ "delta": "Next I will commit the fix with a short message that names the test", "message_id": "m-live" }),
+    );
+    s
+}
+
+/// A session that needs you: one approval with a long command and one form question.
+fn demo_needs_you_session() -> MockSession {
     let mut s = MockSession::new(
         "ws_demo1",
-        Some("p_demo"),
-        "demo-repo",
-        "/home/user/demo-repo",
+        Some(API_ID),
+        API_NAME,
+        API_DIR,
         "omp",
         "default",
         "ask",
         true,
-        "Add input validation to the signup form",
-        "2026-12-08T09:30:00Z",
+        "Get example-api ready for the 1.4 release",
+        DAY + 10 * 3600 + 20 * 60,
     );
     s.advisor = true;
-    s.push(
-        "status",
-        json!({
-            "state": "starting",
-            "text": "Starting omp session in demo-repo",
-            "harness": "omp",
-            "trust_mode": "ask",
-            "worktree": false,
-            "sandbox_enabled": true,
-            "sandbox_backend": "bubblewrap",
-        }),
-    );
-    s.push("status", json!({ "state": "idle", "text": "Session ready" }));
-    s.push(
-        "user_message",
-        json!({
-            "mode": "send",
-            "message": "Add input validation to the signup form and run the tests.",
-            "submission_id": "sub-demo-1",
-            "actor": "web",
-        }),
-    );
+    s.set_status("starting", "Starting the agent");
+    s.set_status("idle", "Session ready");
+    s.user("Get example-api ready for the 1.4 release: run the tests, bump the version and push the tag.");
     s.set_status("running", "Working");
-    s.push(
-        "thinking_delta",
-        json!({
-            "delta": "The form lives in src/forms/signup.ts. I should read it and the existing tests first.",
-            "message_id": "m1",
-        }),
-    );
-    s.push(
-        "tool_start",
-        json!({
-            "tool_call_id": "call_1",
-            "tool_name": "read",
-            "args": { "path": "src/forms/signup.ts" },
-            "intent": "Read the signup form",
-        }),
-    );
-    s.push(
-        "tool_end",
-        json!({
-            "tool_call_id": "call_1",
-            "tool_name": "read",
-            "result": "export function validateSignup(input) {\n  return true;\n}",
-            "is_error": false,
-        }),
-    );
-    let todos = vec![
-        json!({ "id": "t1", "title": "Read the signup form", "status": "completed", "phase": "Explore" }),
-        json!({ "id": "t2", "title": "Add email and password checks", "status": "in_progress", "phase": "Build" }),
-        json!({ "id": "t3", "title": "Run the test suite", "status": "pending", "phase": "Verify" }),
-    ];
-    s.todos = todos.clone();
-    s.push(
-        "todo_update",
-        json!({ "phases": ["Explore", "Build", "Verify"], "items": todos }),
-    );
-    s.push(
-        "text_delta",
-        json!({
-            "delta": "I read the form. Today it accepts **any** email address.\n\nPlan:\n\n",
-            "message_id": "m2",
-        }),
-    );
-    s.push(
-        "text_delta",
-        json!({
-            "delta": "1. Check the email format.\n2. Require a longer password.\n3. Run `npm test`.\n",
-            "message_id": "m2",
-        }),
-    );
-    s.push(
-        "tool_start",
-        json!({
-            "tool_call_id": "call_2",
-            "tool_name": "bash",
-            "args": { "command": "npm test" },
-            "intent": "Run the tests",
-        }),
-    );
-    s.push(
-        "tool_end",
-        json!({
-            "tool_call_id": "call_2",
-            "tool_name": "bash",
-            "result": "14 passed, 1 failed\nFAIL signup rejects a short password",
-            "is_error": true,
-        }),
+    s.think("The version lives in pyproject.toml. I will run the tests first so nothing broken gets tagged.");
+    s.set_todos(&[
+        ("Run the tests", "completed"),
+        ("Bump the version to 1.4.0", "completed"),
+        ("Tag and push the release", "in_progress"),
+    ]);
+    s.tool("c1", "read", json!({ "path": "pyproject.toml" }), "[project]\nname = \"example-api\"\nversion = \"1.3.2\"\n", false);
+    s.tool("c2", "read", json!({ "path": "CHANGELOG.md" }), "# Changelog\n\n## Unreleased\n- Rate limits for /notes\n", false);
+    s.tool(
+        "c3",
+        "bash",
+        json!({ "command": "python3 -m pytest -q" }),
+        "........................                                   [100%]\n24 passed in 1.84s",
+        false,
     );
     s.push(
         "proof",
         json!({
             "status": "unproven",
             "candidate_sha": "3f9c2a1d7b4e8f60a1c2d3e4f5a6b7c8d9e0f1a2",
-            "summary": "Tests ran, but one check failed and no browser check was recorded.",
+            "summary": "The tests pass, but the release is not pushed yet.",
             "command_checks": [
-                {
-                    "command": "npm test",
-                    "outcome": "failed",
-                    "exit_code": 1,
-                    "output_excerpt": "1 failed: signup rejects a short password",
-                }
+                { "command": "python3 -m pytest -q", "outcome": "passed", "exit_code": 0, "output_excerpt": "24 passed in 1.84s" }
             ],
             "artifacts": [],
         }),
     );
-    let question = json!({
-        "request_id": "q_demo1",
-        "method": "select",
-        "title": "Which password rule should I use?",
-        "message": "The form has no password rule yet. Pick one and I will add it with a test.",
-        "options": ["At least 12 characters", "At least 8 characters and one number", "Keep the current rule"],
-        "secret": false,
-        "created_at": "2026-12-08T09:33:10Z",
-    });
-    s.pending_questions.push(question.clone());
-    s.push(
-        "question",
-        json!({
-            "request_id": question["request_id"],
-            "method": question["method"],
-            "title": question["title"],
-            "message": question["message"],
-            "options": question["options"],
-        }),
+    s.say("All 24 tests pass. The version is 1.3.2. I wrote a short release script that bumps it to 1.4.0, tags the commit and pushes it.");
+    s.tool(
+        "c4",
+        "write",
+        json!({ "path": "scripts/release.sh", "content": "set -e\npython3 -m pytest -q\n" }),
+        "Wrote scripts/release.sh (7 lines).",
+        false,
     );
-    let approval = json!({
+    s.add_question(json!({
+        "request_id": "q_demo1",
+        "method": "form",
+        "title": "Push settings",
+        "text": "Where should the release go? Check the branch and remote before I push.",
+        "message": "",
+        "html": "<form><label>Target branch <input name=\"branch\" value=\"main\" required></label></form>",
+        "options": [],
+        "secret": false,
+        "fields": [
+            { "name": "branch", "label": "Target branch", "kind": "text", "options": [], "value": "main", "required": true },
+            { "name": "remote", "label": "Remote", "kind": "url", "options": [], "value": "ssh://git@example.com/team/example-api.git", "required": true },
+            {
+                "name": "mode",
+                "label": "Push mode",
+                "kind": "radio",
+                "options": [
+                    { "value": "normal", "label": "Normal push (rejects non-fast-forward updates)" },
+                    { "value": "lease", "label": "Force with lease (only if nobody else pushed)" }
+                ],
+                "value": "normal",
+                "required": true
+            },
+            {
+                "name": "reviewer",
+                "label": "Ask for a review from",
+                "kind": "select",
+                "options": [
+                    { "value": "", "label": "Nobody" },
+                    { "value": "backend", "label": "Backend team" },
+                    { "value": "release", "label": "Release team" }
+                ],
+                "value": null,
+                "required": false
+            },
+            { "name": "tags", "label": "Push tags too", "kind": "checkbox", "options": [], "value": true, "required": false },
+            { "name": "notes", "label": "Release notes", "kind": "textarea", "options": [], "value": null, "required": false }
+        ],
+    }));
+    s.add_approval(json!({
         "request_id": "a_demo1",
         "tool_name": "bash",
         "title": "Run a command",
-        "detail": "npm install zod@3",
+        "detail": "Command:\nset -e\npython3 -m pytest -q\npython3 scripts/bump_version.py --part minor\ngit add pyproject.toml CHANGELOG.md\ngit commit -m \"Release 1.4.0\"\ngit tag v1.4.0\ngit push origin main --follow-tags",
+        "command": "set -e\npython3 -m pytest -q\npython3 scripts/bump_version.py --part minor\ngit add pyproject.toml CHANGELOG.md\ngit commit -m \"Release 1.4.0\"\ngit tag v1.4.0\ngit push origin main --follow-tags",
+        "path": Value::Null,
+        "summary": "Run the release script and push the tag",
         "options": ["Allow", "Deny", "Allow in session"],
         "irreversible": false,
-        "reason": "Installs a new package. Ask on writes needs your OK for this.",
-        "created_at": "2026-12-08T09:33:20Z",
-    });
-    s.pending_approvals.push(approval.clone());
-    s.push(
-        "approval_request",
-        json!({
-            "request_id": approval["request_id"],
-            "tool_name": approval["tool_name"],
-            "title": approval["title"],
-            "detail": approval["detail"],
-            "options": approval["options"],
-            "irreversible": false,
-            "reason": approval["reason"],
-        }),
-    );
+        "reason": "Pushing changes the shared remote, so Ask for changes needs your OK.",
+    }));
     s.set_status("needs_you", "Waiting for you");
     s
 }
 
+/// An idle session with one finished turn (Claude Code: no steering).
 fn demo_idle_session() -> MockSession {
     let mut s = MockSession::new(
         "ws_demo2",
-        Some("p_web"),
-        "web-app",
-        "/home/user/dev/web-app",
+        Some(NOTES_ID),
+        NOTES_NAME,
+        NOTES_DIR,
         "claude",
         "default",
         "strict",
         false,
-        "Explain the routing setup",
-        "2026-12-08T08:10:00Z",
+        "Explain how notes are saved",
+        DAY + 9 * 3600 + 5 * 60,
     );
-    s.push(
-        "status",
-        json!({
-            "state": "starting",
-            "text": "Starting claude session in web-app",
-            "harness": "claude",
-            "trust_mode": "strict",
-            "worktree": false,
-            "sandbox_enabled": false,
-            "sandbox_backend": "",
-        }),
-    );
-    s.push("status", json!({ "state": "idle", "text": "Session ready" }));
-    s.push(
-        "user_message",
-        json!({ "mode": "send", "message": "Explain the routing setup.", "submission_id": "sub-demo-2", "actor": "web" }),
-    );
-    s.set_status("running", "Working");
-    s.push(
-        "text_delta",
-        json!({
-            "delta": "Routes live in `src/routes.ts`. Each page is loaded on demand, and unknown paths fall back to the home page.",
-            "message_id": "m1",
-        }),
-    );
-    s.push("turn_end", json!({ "status": "completed" }));
+    s.set_status("starting", "Starting the agent");
     s.set_status("idle", "Session ready");
+    s.user("Explain how notes are saved.");
+    s.set_status("running", "Working");
+    s.tool("c1", "read", json!({ "path": "storage.py" }), "def save(notes, path):\n    path.write_text(json.dumps(notes))\n", false);
+    s.say("Notes live in a plain list in memory. `storage.save` writes that list as JSON to `notes.json` each time you add or remove a note, and `storage.load` reads it back when the app starts. Nothing is cached anywhere else.");
+    s.turn_end();
+    s.set_status("idle", "Turn finished");
     s
 }
 
-fn demo_ended_session() -> MockSession {
+/// A session Eva lost when she restarted. It can be resumed.
+fn demo_interrupted_session() -> MockSession {
     let mut s = MockSession::new(
-        "ws_demo3",
-        Some("p_demo"),
-        "demo-repo",
-        "/home/user/demo-repo",
-        "codex",
+        "ws_int1",
+        Some(API_ID),
+        API_NAME,
+        API_DIR,
+        "omp",
         "default",
         "ask",
         true,
-        "Update the README badges",
-        "2026-12-07T15:00:00Z",
+        "Add rate limiting to the /notes endpoint",
+        DAY + 8 * 3600 + 30 * 60,
     );
-    s.push("status", json!({ "state": "idle", "text": "Session ready" }));
+    s.set_status("starting", "Starting the agent");
+    s.set_status("idle", "Session ready");
+    s.user("/model");
+    s.command_without_turn("/model");
+    s.user("Add rate limiting to the /notes endpoint: 60 requests a minute for each API key.");
+    s.set_status("running", "Working");
+    s.tool("c1", "read", json!({ "path": "app/routes/notes.py" }), "@router.get(\"/notes\")\ndef list_notes(key: ApiKey):\n    ...\n", false);
+    s.tool("c2", "grep", json!({ "pattern": "RateLimiter" }), "No matches.", false);
+    s.say("There is no limiter yet. I will add a small token bucket in `app/limits.py` and use it in the notes routes.");
+    s.add_approval(json!({
+        "request_id": "a_int1",
+        "tool_name": "write",
+        "title": "Write a file",
+        "detail": "app/limits.py",
+        "command": Value::Null,
+        "path": "app/limits.py",
+        "summary": "Create app/limits.py",
+        "options": ["Allow", "Deny"],
+        "irreversible": false,
+        "reason": "Ask for changes needs your OK for new files.",
+    }));
+    s.set_status("needs_you", "Waiting for you");
+    s.pending_approvals.clear();
+    s.resumable = true;
+    s.context_lost_on_resume = true;
+    s.set_status("interrupted", "Eva restarted while this session was open.");
     s.push(
-        "user_message",
-        json!({ "mode": "send", "message": "Update the README badges.", "submission_id": "sub-demo-3", "actor": "web" }),
+        "status",
+        json!({ "state": "expired", "text": "1 pending approval expired when Eva restarted." }),
     );
-    s.push("text_delta", json!({ "delta": "Updated the two badges in README.md.", "message_id": "m1" }));
-    s.push("turn_end", json!({ "status": "completed" }));
+    s
+}
+
+/// A session whose agent exited by itself. It can be resumed.
+fn demo_failed_session() -> MockSession {
+    let mut s = MockSession::new(
+        "ws_fail1",
+        Some(NOTES_ID),
+        NOTES_NAME,
+        NOTES_DIR,
+        "omp",
+        "fast",
+        "experienced_engineer",
+        false,
+        "Add a command that exports all notes to Markdown",
+        DAY + 7 * 3600 + 50 * 60,
+    );
+    s.set_status("starting", "Starting the agent");
+    s.set_status("idle", "Session ready");
+    s.user("Add a command that exports all notes to Markdown.");
+    s.set_status("running", "Working");
+    s.tool("c1", "read", json!({ "path": "cli.py" }), "import argparse\n\ndef main():\n    ...\n", false);
+    s.push(
+        "tool_start",
+        json!({ "tool_call_id": "c2", "tool_name": "bash", "args": { "command": "python3 cli.py --help" } }),
+    );
+    s.auto("bash");
+    s.push(
+        "tool_end",
+        json!({
+            "tool_call_id": "c2",
+            "tool_name": "bash",
+            "result": "usage: cli.py [-h] {add,list,remove} ...",
+            "is_error": false,
+        }),
+    );
+    s.last_error = Some("The agent stopped unexpectedly (exit code 1). Last message: the model provider answered 401 Unauthorized.".to_string());
+    s.resumable = true;
+    s.set_status("failed", "The agent stopped unexpectedly.");
+    s
+}
+
+/// An ended session with a long history, for tail loading and "Show earlier".
+fn demo_long_session() -> MockSession {
+    let mut s = MockSession::new(
+        "ws_demo3",
+        Some(NOTES_ID),
+        NOTES_NAME,
+        NOTES_DIR,
+        "omp",
+        "deep",
+        "experienced_engineer",
+        false,
+        "Tidy up notes-app one file at a time",
+        9 * 3600,
+    );
+    s.set_status("starting", "Starting the agent");
+    s.set_status("idle", "Session ready");
+    let files = [
+        "notes.py", "storage.py", "cli.py", "search.py", "export.py", "tags.py", "dates.py", "config.py",
+        "sync.py", "undo.py", "format.py", "paths.py", "history.py", "backup.py", "colors.py", "help.py",
+        "errors.py", "limits.py", "lock.py", "trash.py", "pins.py", "sort.py", "merge.py", "stats.py",
+        "theme.py", "share.py", "import.py", "links.py", "ids.py", "cache.py", "words.py", "main.py",
+        "logs.py", "keys.py", "views.py", "titles.py", "draft.py", "flags.py", "time.py", "setup.py",
+    ];
+    for (i, file) in files.iter().enumerate() {
+        let n = i + 1;
+        let test = format!("test_{}", file);
+        if n == 1 {
+            s.user("Tidy up notes-app one file at a time. Start with notes.py, keep the tests green, and tell me what changed.");
+        } else {
+            s.user(&format!("Good. Now do the same for {file}."));
+        }
+        s.set_status("running", "Working");
+        s.think(&format!("{file} is next. I will read it and its test, then make the smallest clean change."));
+        s.tool(&format!("r{n}a"), "read", json!({ "path": file }), "# file contents", false);
+        s.tool(&format!("r{n}b"), "read", json!({ "path": test }), "# test contents", false);
+        s.push(
+            "tool_start",
+            json!({
+                "tool_call_id": format!("e{n}"),
+                "tool_name": "edit",
+                "args": { "path": file, "old_text": "def f(x):", "new_text": "def f(value):" },
+            }),
+        );
+        s.auto("edit");
+        s.push(
+            "tool_end",
+            json!({ "tool_call_id": format!("e{n}"), "tool_name": "edit", "result": format!("Updated {file}."), "is_error": false }),
+        );
+        s.push(
+            "tool_start",
+            json!({ "tool_call_id": format!("b{n}"), "tool_name": "bash", "args": { "command": format!("python3 -m pytest -q {test}") } }),
+        );
+        s.auto("bash");
+        s.push(
+            "tool_end",
+            json!({
+                "tool_call_id": format!("b{n}"),
+                "tool_name": "bash",
+                "result": format!("{} passed in 0.{:02}s", 3 + n % 5, 10 + n),
+                "is_error": false,
+            }),
+        );
+        s.say(&format!(
+            "Step {n}: {file} now uses clear names and one small helper instead of repeated code. Its tests still pass."
+        ));
+        s.turn_end();
+        s.set_status("idle", "Turn finished");
+    }
     s.set_status("ended", "Session ended");
     s.ended_at = Some(s.updated_at.clone());
     s
@@ -504,18 +895,37 @@ impl WorkPreview {
             (Vec::new(), Vec::new())
         } else {
             (
-                vec![demo_running_session(), demo_idle_session(), demo_ended_session()],
+                vec![
+                    demo_working_session(),
+                    demo_needs_you_session(),
+                    demo_idle_session(),
+                    demo_interrupted_session(),
+                    demo_failed_session(),
+                    demo_long_session(),
+                ],
                 vec![
                     (
-                        "p_demo".to_string(),
+                        API_ID.to_string(),
                         json!({
-                            "project_id": "p_demo",
+                            "project_id": API_ID,
                             "harness": "omp",
                             "preset": "default",
                             "trust_mode": "ask",
                             "advisor": true,
                             "worktree": false,
-                            "updated_at": "2026-12-08T09:30:00Z",
+                            "updated_at": "2026-12-08T10:20:00Z",
+                        }),
+                    ),
+                    (
+                        NOTES_ID.to_string(),
+                        json!({
+                            "project_id": NOTES_ID,
+                            "harness": "omp",
+                            "preset": "default",
+                            "trust_mode": "experienced_engineer",
+                            "advisor": false,
+                            "worktree": false,
+                            "updated_at": "2026-12-08T10:40:00Z",
                         }),
                     ),
                     (
@@ -527,7 +937,7 @@ impl WorkPreview {
                             "trust_mode": "strict",
                             "advisor": false,
                             "worktree": false,
-                            "updated_at": "2026-12-08T08:10:00Z",
+                            "updated_at": "2026-12-07T08:10:00Z",
                         }),
                     ),
                 ],
@@ -543,6 +953,16 @@ impl WorkPreview {
 
     fn find_mut(&mut self, id: &str) -> Option<&mut MockSession> {
         self.sessions.iter_mut().find(|s| s.id == id)
+    }
+
+    /// Finish scripted turns whose typing time is over.
+    fn tick(&mut self) {
+        let now = Instant::now();
+        for s in &mut self.sessions {
+            if matches!(s.finish_at, Some(at) if at <= now) {
+                s.finish_scripted_reply();
+            }
+        }
     }
 
     fn sandbox_json(&self) -> Value {
@@ -570,7 +990,58 @@ impl WorkPreview {
     }
 }
 
-fn presets_json(sandbox: Value) -> Value {
+fn level_title(level: &str) -> &'static str {
+    match level {
+        "safe" => "Safe",
+        "turbo" => "Turbo",
+        _ => "Balanced",
+    }
+}
+
+/// Which trust modes the computer's safety level allows (contract section 7).
+fn trust_allowed(trust: &str, level: &str) -> bool {
+    match trust {
+        "strict" => true,
+        _ => matches!(level, "balanced" | "turbo"),
+    }
+}
+
+fn default_trust(level: &str) -> &'static str {
+    if level == "safe" {
+        "strict"
+    } else {
+        "experienced_engineer"
+    }
+}
+
+fn trust_modes_json(level: &str) -> Value {
+    let modes = [
+        ("strict", "Ask for everything", "Asks before every change and command."),
+        ("ask", "Ask for changes", "Runs tests and reads on its own. Asks before edits and other commands."),
+        (
+            "experienced_engineer",
+            "Experienced engineer",
+            "Works on its own inside the project. Asks before pushing, deleting, installing, network writes, secrets, or anything outside the project.",
+        ),
+    ];
+    let list: Vec<Value> = modes
+        .iter()
+        .map(|(id, label, description)| {
+            let allowed = trust_allowed(id, level);
+            let mut out = json!({ "id": id, "label": label, "description": description, "allowed": allowed });
+            if !allowed {
+                out["reason"] = json!(format!(
+                    "Needs the Balanced level. This computer is at the {} level. Raise it at the computer with: eva level balanced",
+                    level_title(level)
+                ));
+            }
+            out
+        })
+        .collect();
+    Value::Array(list)
+}
+
+fn presets_json(sandbox: Value, level: &str) -> Value {
     let omp = |name: &str, model: &str, thinking: &str| {
         json!({
             "id": format!("omp:{name}"),
@@ -582,7 +1053,7 @@ fn presets_json(sandbox: Value) -> Value {
             "model": model,
             "thinking_level": thinking,
             "ready": true,
-            "active": false,
+            "active": name == "default",
             "detail": "Ready (omp 13.2.0)",
         })
     };
@@ -663,6 +1134,7 @@ fn presets_json(sandbox: Value) -> Value {
     json!({
         "checked_at": "2026-12-08T09:40:00Z",
         "sandbox": sandbox,
+        "trust_modes": trust_modes_json(level),
         "omp": {
             "installed": true,
             "version": "13.2.0",
@@ -712,20 +1184,19 @@ fn git_for(project_id: &str) -> (Value, Value) {
     match project_id {
         "p_demo" => (json!("main"), json!(true)),
         "p_web" => (json!("feature/forms"), json!(false)),
+        NOTES_ID => (json!("main"), json!(true)),
+        API_ID => (json!("release/1.4"), json!(false)),
         _ => (Value::Null, Value::Null),
     }
 }
 
-fn work_level_json() -> Value {
-    json!({ "level": WORK_LEVEL, "title": "Balanced", "tagline": "Eva works, and stops at risky steps." })
-}
-
-fn trust_rank(trust: &str) -> u8 {
-    match trust {
-        "strict" => 0,
-        "ask" => 1,
-        _ => 2,
-    }
+fn work_level_json(level: &str) -> Value {
+    let tagline = match level {
+        "safe" => "Eva only reads and asks before every change.",
+        "turbo" => "Eva never asks before changing or deleting anything.",
+        _ => "Eva works, and stops at risky steps.",
+    };
+    json!({ "level": level, "title": level_title(level), "tagline": tagline })
 }
 
 fn normalize_trust(raw: &str) -> Option<&'static str> {
@@ -737,10 +1208,10 @@ fn normalize_trust(raw: &str) -> Option<&'static str> {
     }
 }
 
-fn hub_json(st: &WorkPreview, projects: &ProjectsPreview) -> Value {
+fn hub_json(st: &WorkPreview, projects: &ProjectsPreview, level: &str) -> Value {
     let mut needs: Vec<Value> = Vec::new();
     for s in &st.sessions {
-        if s.status != "ended" {
+        if s.live() {
             needs.extend(s.needs_you());
         }
     }
@@ -753,7 +1224,7 @@ fn hub_json(st: &WorkPreview, projects: &ProjectsPreview) -> Value {
             let active = st
                 .sessions
                 .iter()
-                .filter(|s| s.project_id.as_deref() == Some(p.id.as_str()) && s.status != "ended")
+                .filter(|s| s.project_id.as_deref() == Some(p.id.as_str()) && s.live())
                 .count();
             let needs_count = needs
                 .iter()
@@ -772,12 +1243,12 @@ fn hub_json(st: &WorkPreview, projects: &ProjectsPreview) -> Value {
     sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
     let sessions: Vec<Value> = sessions.iter().map(|s| s.to_json()).collect();
     json!({
-        "checked_at": "2026-12-08T09:40:00Z",
+        "checked_at": "2026-12-08T10:45:00Z",
         "needs_you": needs,
         "projects": project_list,
         "sessions": sessions,
         "sandbox": st.sandbox_json(),
-        "work_level": work_level_json(),
+        "work_level": work_level_json(level),
     })
 }
 
@@ -786,6 +1257,7 @@ fn create_session(
     body: &[u8],
     state: &Mutex<WorkPreview>,
     projects: &Mutex<ProjectsPreview>,
+    level: &str,
 ) -> io::Result<bool> {
     let input = body_json(body);
     let project_id = input["project_id"].as_str().unwrap_or("").trim().to_string();
@@ -855,8 +1327,13 @@ fn create_session(
         .as_str()
         .or_else(|| input["trust"].as_str())
         .map(str::to_string)
-        .or_else(|| profile.as_ref().and_then(|p| p["trust_mode"].as_str().map(str::to_string)))
-        .unwrap_or_else(|| "ask".to_string());
+        .or_else(|| {
+            profile
+                .as_ref()
+                .and_then(|p| p["trust_mode"].as_str().map(str::to_string))
+                .filter(|t| normalize_trust(t).is_some_and(|n| trust_allowed(n, level)))
+        })
+        .unwrap_or_else(|| default_trust(level).to_string());
     let Some(trust) = normalize_trust(&trust_raw) else {
         return error(
             stream,
@@ -865,16 +1342,17 @@ fn create_session(
             &format!("Unknown trust_mode '{trust_raw}'. Choose strict, ask, or experienced_engineer."),
         );
     };
-    if trust_rank(trust) > trust_rank("ask") {
+    if !trust_allowed(trust, level) {
+        let label = if trust == "ask" { "Ask for changes" } else { "Experienced engineer" };
         write_json(
             stream,
             "403 Forbidden",
             &json!({
-                "error": "Experienced Engineer trust mode needs the Turbo safety level. This computer is at Balanced. Raise it at the computer with: eva level turbo",
+                "error": format!("{label} needs the Balanced level. This computer is at the {} level. Raise it at the computer with: eva level balanced", level_title(level)),
                 "code": "above_work_level",
-                "work_level": WORK_LEVEL,
-                "needs": "turbo",
-                "command": "eva level turbo",
+                "work_level": level,
+                "needs": "balanced",
+                "command": "eva level balanced",
             }),
             false,
         )?;
@@ -908,9 +1386,9 @@ fn create_session(
         .map(str::to_string)
         .unwrap_or_else(|| {
             if prompt.is_empty() {
-                format!("{harness} session in {project_name}")
+                String::new()
             } else {
-                prompt.chars().take(80).collect()
+                prompt.chars().take(120).collect()
             }
         });
     let effective_cwd = if worktree {
@@ -928,7 +1406,7 @@ fn create_session(
         trust,
         sandbox_enabled,
         &title,
-        "2026-12-08T10:00:00Z",
+        DAY + 11 * 3600,
     );
     s.advisor = advisor;
     s.worktree = worktree;
@@ -936,7 +1414,7 @@ fn create_session(
         "status",
         json!({
             "state": "starting",
-            "text": format!("Starting {harness} session in {project_name}"),
+            "text": format!("Starting {harness} in {project_name}"),
             "harness": harness,
             "trust_mode": trust,
             "worktree": worktree,
@@ -944,17 +1422,12 @@ fn create_session(
             "sandbox_backend": s.sandbox_backend,
         }),
     );
+    s.set_status("starting", "Starting the agent");
     s.set_status("idle", "Session ready");
     if !prompt.is_empty() {
-        s.push(
-            "user_message",
-            json!({ "mode": "send", "message": prompt, "submission_id": Value::Null, "actor": "web" }),
-        );
+        s.user(&prompt);
         s.set_status("running", "Working");
-        s.push(
-            "text_delta",
-            json!({ "delta": "Looking at the project now.", "message_id": "m1" }),
-        );
+        s.start_scripted_reply("I am looking at the project now. I will start with the files you named.");
     }
     if let Some(p) = &project {
         st.save_profile(
@@ -966,7 +1439,7 @@ fn create_session(
                 "trust_mode": trust,
                 "advisor": advisor,
                 "worktree": worktree,
-                "updated_at": "2026-12-08T10:00:00Z",
+                "updated_at": "2026-12-08T11:00:00Z",
             }),
         );
     }
@@ -992,6 +1465,14 @@ fn handle_input(stream: &mut TcpStream, s: &mut MockSession, body: &[u8]) -> io:
             "409 Conflict",
             "session_ended",
             "This session has ended. Start a new one to keep working.",
+        );
+    }
+    if !s.live() && !s.resumable {
+        return error(
+            stream,
+            "409 Conflict",
+            "not_resumable",
+            "This session stopped and cannot be resumed. Start a new one to keep working.",
         );
     }
     let mode = input["mode"].as_str().unwrap_or("send").trim().to_ascii_lowercase();
@@ -1023,6 +1504,10 @@ fn handle_input(stream: &mut TcpStream, s: &mut MockSession, body: &[u8]) -> io:
             return Ok(true);
         }
     }
+    // A message to an interrupted or failed session resumes it first (contract section 5).
+    if !s.live() {
+        s.resume();
+    }
     // A plain send while a turn is running waits in the queue, like the daemon's follow-up.
     let effective = if mode == "send" && s.is_running() { "queue" } else { mode.as_str() };
     s.push(
@@ -1032,42 +1517,26 @@ fn handle_input(stream: &mut TcpStream, s: &mut MockSession, body: &[u8]) -> io:
     match effective {
         "send" => {
             if message.to_ascii_lowercase().contains("git push --force") {
+                s.set_status("running", "Working");
                 let req_id = format!("a_irrev_{}", s.next_seq);
-                let approval = json!({
+                s.add_approval(json!({
                     "request_id": req_id,
                     "tool_name": "bash",
-                    "title": "Force-push to remote",
-                    "detail": message,
+                    "title": "Run a command",
+                    "detail": format!("Command:\n{message}"),
+                    "command": message,
+                    "path": Value::Null,
+                    "summary": "Force-push to the remote",
                     "options": ["Allow", "Deny"],
                     "irreversible": true,
-                    "reason": "This overwrites remote history and cannot be undone.",
-                    "created_at": stamp(30, s.next_seq),
-                });
-                s.pending_approvals.push(approval.clone());
-                s.push(
-                    "approval_request",
-                    json!({
-                        "request_id": approval["request_id"],
-                        "tool_name": approval["tool_name"],
-                        "title": approval["title"],
-                        "detail": approval["detail"],
-                        "options": approval["options"],
-                        "irreversible": true,
-                        "reason": approval["reason"],
-                    }),
-                );
+                    "reason": "This overwrites history on the remote and cannot be undone.",
+                }));
                 s.set_status("needs_you", "Waiting for you");
+            } else if message.starts_with('/') && s.harness == "omp" {
+                s.command_without_turn(&message);
             } else {
                 s.set_status("running", "Working");
-                s.push(
-                    "text_delta",
-                    json!({
-                        "delta": format!("Got it. Working on: {message}"),
-                        "message_id": format!("m{}", s.next_seq),
-                    }),
-                );
-                s.push("turn_end", json!({ "status": "completed" }));
-                s.set_status("idle", "Session ready");
+                s.start_scripted_reply(&format!("Got it. Working on: {message}"));
             }
         }
         _ => {
@@ -1078,7 +1547,7 @@ fn handle_input(stream: &mut TcpStream, s: &mut MockSession, body: &[u8]) -> io:
                 "mode": effective,
                 "message": message,
                 "submission_id": submission_id,
-                "created_at": stamp(30, s.next_seq),
+                "created_at": s.now(),
             }));
             s.queue_update();
         }
@@ -1090,6 +1559,55 @@ fn handle_input(stream: &mut TcpStream, s: &mut MockSession, body: &[u8]) -> io:
         false,
     )?;
     Ok(true)
+}
+
+/// Checks a form answer against the question's fields; returns a plain sentence when one is missing.
+fn missing_required(question: &Value, data: &Value) -> Option<String> {
+    let fields = question["fields"].as_array()?;
+    for f in fields {
+        if !f["required"].as_bool().unwrap_or(false) {
+            continue;
+        }
+        let name = f["name"].as_str().unwrap_or("");
+        let v = &data[name];
+        let empty = match v {
+            Value::Null => true,
+            Value::String(s) => s.trim().is_empty(),
+            Value::Array(a) => a.is_empty(),
+            Value::Bool(b) => !b,
+            _ => false,
+        };
+        if empty {
+            let label = f["label"].as_str().unwrap_or(name);
+            return Some(format!("Fill in “{label}” first."));
+        }
+    }
+    None
+}
+
+/// Checks the shape of form answers, like Eva does; returns a plain sentence for the first bad one.
+fn invalid_field(question: &Value, data: &Value) -> Option<String> {
+    for f in question["fields"].as_array()? {
+        let name = f["name"].as_str().unwrap_or("");
+        let label = f["label"].as_str().unwrap_or(name);
+        let Some(v) = data[name].as_str().map(str::trim) else {
+            continue;
+        };
+        if v.is_empty() {
+            continue;
+        }
+        if f["kind"] == "url" && !v.contains("://") {
+            return Some(format!("“{label}” needs a full address, such as ssh://git@example.com/team/repo.git."));
+        }
+        let options: Vec<&str> = f["options"]
+            .as_array()
+            .map(|opts| opts.iter().filter_map(|o| o["value"].as_str()).collect())
+            .unwrap_or_default();
+        if matches!(f["kind"].as_str(), Some("radio" | "select")) && !options.is_empty() && !options.contains(&v) {
+            return Some(format!("Choose one of the options for “{label}”."));
+        }
+    }
+    None
 }
 
 fn write_sse_header(stream: &mut TcpStream) -> io::Result<()> {
@@ -1114,8 +1632,9 @@ fn stream_events(stream: &mut TcpStream, id: &str, after: i64, state: &Mutex<Wor
     let mut last_ping = Instant::now();
     let mut last = after;
     loop {
-        let (pending, ended): (Vec<Value>, bool) = {
-            let st = state.lock().unwrap_or_else(|e| e.into_inner());
+        let (pending, live): (Vec<Value>, bool) = {
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            st.tick();
             match st.sessions.iter().find(|s| s.id == id) {
                 Some(s) => (
                     s.events
@@ -1123,9 +1642,9 @@ fn stream_events(stream: &mut TcpStream, id: &str, after: i64, state: &Mutex<Wor
                         .filter(|e| e["seq"].as_i64().unwrap_or(0) > last)
                         .cloned()
                         .collect(),
-                    s.status == "ended",
+                    s.live(),
                 ),
-                None => (Vec::new(), true),
+                None => (Vec::new(), false),
             }
         };
         for ev in &pending {
@@ -1138,7 +1657,8 @@ fn stream_events(stream: &mut TcpStream, id: &str, after: i64, state: &Mutex<Wor
         if !pending.is_empty() {
             stream.flush()?;
         }
-        if ended && pending.is_empty() && started.elapsed() > Duration::from_secs(1) {
+        // A session that is not live replays and then closes (contract section 3).
+        if !live && pending.is_empty() {
             break;
         }
         if started.elapsed() >= SSE_MAX_OPEN {
@@ -1155,6 +1675,14 @@ fn stream_events(stream: &mut TcpStream, id: &str, after: i64, state: &Mutex<Wor
     Ok(())
 }
 
+fn parse_usize(query: &str, name: &str) -> Option<usize> {
+    query_param(query, name).and_then(|v| v.trim().parse::<usize>().ok())
+}
+
+fn parse_i64(query: &str, name: &str) -> Option<i64> {
+    query_param(query, name).and_then(|v| v.trim().parse::<i64>().ok())
+}
+
 /// Answers Work routes. Returns `Ok(true)` when the request was handled.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn handle(
@@ -1165,13 +1693,14 @@ pub(crate) fn handle(
     body: &[u8],
     state: &Mutex<WorkPreview>,
     projects: &Mutex<ProjectsPreview>,
+    work_level: &str,
 ) -> io::Result<bool> {
     let is_get = method == "GET" || method == "HEAD";
     let head_only = method == "HEAD";
 
     if path == "/api/local/presets" && is_get {
         let sandbox = state.lock().unwrap_or_else(|e| e.into_inner()).sandbox_json();
-        write_json(stream, "200 OK", &presets_json(sandbox), head_only)?;
+        write_json(stream, "200 OK", &presets_json(sandbox, work_level), head_only)?;
         return Ok(true);
     }
 
@@ -1188,15 +1717,16 @@ pub(crate) fn handle(
     if path == "/api/local/work-sessions" {
         if is_get {
             let pp = projects.lock().unwrap_or_else(|e| e.into_inner());
-            let st = state.lock().unwrap_or_else(|e| e.into_inner());
-            let out = hub_json(&st, &pp);
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            st.tick();
+            let out = hub_json(&st, &pp, work_level);
             drop(st);
             drop(pp);
             write_json(stream, "200 OK", &out, head_only)?;
             return Ok(true);
         }
         if method == "POST" {
-            return create_session(stream, body, state, projects);
+            return create_session(stream, body, state, projects, work_level);
         }
         return Ok(false);
     }
@@ -1210,7 +1740,7 @@ pub(crate) fn handle(
         return Ok(false);
     }
 
-    // SSE event stream: replay after `after`, then follow new events for a while.
+    // SSE event stream: replay after `after`, then follow new events while the session is live.
     if parts.len() == 2 && parts[1] == "events" && is_get {
         let exists = state
             .lock()
@@ -1221,9 +1751,7 @@ pub(crate) fn handle(
         if !exists {
             return no_such_session(stream);
         }
-        let after = query_param(query, "after")
-            .and_then(|v| v.trim().parse::<i64>().ok())
-            .unwrap_or(0);
+        let after = parse_i64(query, "after").unwrap_or(0);
         if head_only {
             write_sse_header(stream)?;
             return Ok(true);
@@ -1234,6 +1762,7 @@ pub(crate) fn handle(
     }
 
     let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    st.tick();
     let Some(s) = st.find_mut(id) else {
         drop(st);
         return no_such_session(stream);
@@ -1241,24 +1770,57 @@ pub(crate) fn handle(
 
     match (method, parts.len(), parts.get(1).copied()) {
         ("GET" | "HEAD", 1, None) => {
-            let after = query_param(query, "after")
-                .and_then(|v| v.trim().parse::<i64>().ok())
-                .unwrap_or(0);
-            let mut out = s.detail_json();
-            if after > 0 {
+            let out = if let Some(after) = parse_i64(query, "after") {
+                let limit = parse_usize(query, "limit").unwrap_or(TAIL_MAX).clamp(1, TAIL_MAX);
+                let mut out = s.detail_json(usize::MAX);
                 let filtered: Vec<Value> = s
                     .events
                     .iter()
                     .filter(|e| e["seq"].as_i64().unwrap_or(0) > after)
+                    .take(limit)
                     .cloned()
                     .collect();
                 out["events"] = Value::Array(filtered);
-            }
+                out
+            } else {
+                let tail = parse_usize(query, "tail").unwrap_or(TAIL_DEFAULT).clamp(1, TAIL_MAX);
+                s.detail_json(tail)
+            };
+            drop(st);
+            write_json(stream, "200 OK", &out, head_only)?;
+            Ok(true)
+        }
+        ("GET" | "HEAD", 2, Some("history")) => {
+            let before = parse_i64(query, "before").unwrap_or(i64::MAX);
+            let limit = parse_usize(query, "limit").unwrap_or(TAIL_DEFAULT).clamp(1, TAIL_MAX);
+            let out = s.history_json(before, limit);
             drop(st);
             write_json(stream, "200 OK", &out, head_only)?;
             Ok(true)
         }
         ("POST", 2, Some("input")) => handle_input(stream, s, body),
+        ("POST", 2, Some("resume")) => {
+            if s.status == "ended" {
+                return error(
+                    stream,
+                    "409 Conflict",
+                    "session_ended",
+                    "This session has ended. Start a new one to keep working.",
+                );
+            }
+            if !s.resumable || s.live() {
+                return error(
+                    stream,
+                    "409 Conflict",
+                    "not_resumable",
+                    "This session cannot be resumed.",
+                );
+            }
+            s.resume();
+            let out = json!({ "ok": true, "session": s.to_json() });
+            write_json(stream, "200 OK", &out, false)?;
+            Ok(true)
+        }
         ("DELETE", 3, Some("queue")) => {
             let Ok(index) = parts[2].parse::<usize>() else {
                 return error(stream, "400 Bad Request", "bad_index", "The queue position must be a number.");
@@ -1281,16 +1843,21 @@ pub(crate) fn handle(
             if s.status == "ended" {
                 return error(stream, "409 Conflict", "session_ended", "This session has ended.");
             }
+            if !s.live() {
+                return error(stream, "409 Conflict", "not_live", "This session is not running.");
+            }
             s.push(
                 "status",
                 json!({ "state": "interrupt_requested", "text": "Interrupt requested" }),
             );
             if s.is_running() {
+                s.finish_at = None;
+                s.compact_deltas();
                 s.push("turn_end", json!({ "status": "aborted" }));
             }
             s.pending_questions.clear();
             s.pending_approvals.clear();
-            s.set_status("idle", "Session ready");
+            s.set_status("idle", "Stopped");
             let out = json!({ "ok": true, "session": s.to_json() });
             write_json(stream, "200 OK", &out, false)?;
             Ok(true)
@@ -1311,23 +1878,36 @@ pub(crate) fn handle(
                 );
             };
             let cancelled = input["cancelled"].as_bool().unwrap_or(false);
+            let data = input.get("data").filter(|d| d.is_object()).cloned();
             let answer = input["answer"]
                 .as_str()
                 .or_else(|| input["value"].as_str())
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            if answer.is_empty() && !cancelled {
-                return error(stream, "400 Bad Request", "empty_answer", "Pick or type an answer first.");
+            if !cancelled {
+                if let Some(d) = &data {
+                    if let Some(msg) = missing_required(&s.pending_questions[pos], d) {
+                        return error(stream, "400 Bad Request", "missing_field", &msg);
+                    }
+                } else if answer.is_empty() {
+                    return error(stream, "400 Bad Request", "empty_answer", "Pick or type an answer first.");
+                }
+                if let Some(d) = &data {
+                    if let Some(msg) = invalid_field(&s.pending_questions[pos], d) {
+                        return error(stream, "400 Bad Request", "invalid_answer", &msg);
+                    }
+                }
+                let method = s.pending_questions[pos]["method"].as_str().unwrap_or("");
+                if method == "confirm" && !matches!(answer.as_str(), "yes" | "no") {
+                    return error(stream, "400 Bad Request", "invalid_answer", "Answer yes or no.");
+                }
             }
             s.pending_questions.remove(pos);
+            // Like Eva: the same quiet text for every answer, so secrets never reach the log.
             s.push(
                 "status",
-                json!({
-                    "state": "question_answered",
-                    "request_id": request_id,
-                    "text": if cancelled { "Question skipped".to_string() } else { format!("Answered: {answer}") },
-                }),
+                json!({ "state": "question_answered", "request_id": request_id, "text": "Question answered" }),
             );
             s.refresh_status_from_pending();
             let out = json!({ "ok": true, "session": s.to_json() });
@@ -1377,9 +1957,11 @@ pub(crate) fn handle(
         }
         ("POST", 2, Some("end")) => {
             if s.status != "ended" {
+                s.finish_at = None;
                 s.pending_questions.clear();
                 s.pending_approvals.clear();
                 s.queue.clear();
+                s.resumable = false;
                 s.set_status("ended", "Session ended");
                 s.ended_at = Some(s.updated_at.clone());
             }

@@ -500,6 +500,14 @@
   .header-threads-btn:not([hidden]) {
     display: inline-flex;
     flex: none;
+    font-size: var(--text-base);
+    font-weight: var(--weight-strong);
+    color: var(--text);
+  }
+
+  /* On Chat the "Chats" button names the page, so the section name would only repeat it. */
+  .header-threads-btn:not([hidden]) ~ #header-section {
+    display: none;
   }
 
   #rail {
@@ -580,7 +588,10 @@
   }
 
   .bar-item span {
+    max-width: 100%;
     white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .dialog.sheet {

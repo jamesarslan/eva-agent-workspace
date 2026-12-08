@@ -10459,6 +10459,22 @@ fn preview_serves_harness_questions_plugin_crud_and_terminal_routes() {
     let prof_list = wb_opts["profiles"].as_array().expect("wb_options.profiles");
     assert!(prof_list.iter().any(|p| p["id"] == "freehand" && p["available"] == true));
 
+    // FreeHand: active connection, ChatGPT plan, and the switch at the Gemini limit.
+    assert_eq!(hs["freehand"]["active_connection"], "vertex");
+    assert_eq!(hs["freehand"]["active_connection_name"], "Vertex AI");
+    assert_eq!(hs["freehand"]["active_is_chatgpt"], false);
+    assert_eq!(hs["freehand"]["switch_on_limit"], false);
+    assert_eq!(hs["freehand"]["chatgpt_signed_in"], false);
+    let fh_conns = hs["freehand"]["connections"].as_array().expect("freehand.connections");
+    assert!(fh_conns.iter().any(|c| c["id"] == "chatgpt" && c["chatgpt_plan"] == true));
+    assert!(fh_conns.iter().any(|c| c["id"] == "vertex" && c["chatgpt_plan"] == false));
+    let (status, _, body) = http_put(addr, "/api/settings/harness", r#"{"freehand":{"switch_on_limit":true}}"#);
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let limit_on: Value = serde_json::from_str(&body).expect("switch_on_limit JSON");
+    assert_eq!(limit_on["freehand"]["switch_on_limit"], true);
+    assert_eq!(limit_on["freehand"]["provider"], hs["freehand"]["provider"]);
+    assert_eq!(limit_on["freehand"]["active_connection_name"], "Vertex AI");
+
     let (status, _, body) = http_put(
         addr,
         "/api/settings/harness",

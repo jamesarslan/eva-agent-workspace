@@ -61,6 +61,21 @@ impl ProjectsPreview {
                     shown: true,
                     sandbox_enabled: false,
                 },
+                // The Work space's demo sessions run in these two.
+                PreviewProject {
+                    id: "p_notes".to_string(),
+                    name: "notes-app".to_string(),
+                    folder: "/home/user/notes-app".to_string(),
+                    shown: true,
+                    sandbox_enabled: false,
+                },
+                PreviewProject {
+                    id: "p_api".to_string(),
+                    name: "example-api".to_string(),
+                    folder: "/home/user/example-api".to_string(),
+                    shown: true,
+                    sandbox_enabled: true,
+                },
             ]
         };
         Self { projects, next_id: 1 }

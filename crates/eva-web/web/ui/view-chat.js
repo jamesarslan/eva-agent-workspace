@@ -460,6 +460,11 @@ export function handleArtifactClick(ev) {
   }
 }
 
+function isOrchestratorDot(dot) {
+  if (!dot) return true;
+  return String(dot.capability || "").toLowerCase() === "orchestrator" || dot.id === "eva";
+}
+
 function dotDescription(dot) {
   if (!dot) return "";
   if (dot.role && dot.role.trim()) return dot.role.trim();
@@ -2939,7 +2944,7 @@ function buildFirstRunWelcome({
         el("h2", { class: "chat-welcome-title", id: "chat-welcome-title", text: "Welcome to Eva" }),
         el("p", {
           class: "chat-welcome-lede",
-          text: "Eva is your local assistant for everyday questions, coding runs, and approvals across your machines.",
+          text: "Talk with Eva. Quick questions and small jobs, kept in Eva's own folder. Coding in your projects happens in Work.",
         }),
       ),
       onDismiss
@@ -3287,9 +3292,10 @@ export function renderChat(
             }),
             el("p", {
               class: "chat-empty-lede",
+              // Eva herself gets the one sentence that says what Chat is; other agents keep their role.
               text:
-                dotDescription(activeDot) ||
-                "Quick questions, summaries, and workspace chat. Open Work for live coding sessions.",
+                (isOrchestratorDot(activeDot) ? "" : dotDescription(activeDot)) ||
+                "Talk with Eva. Quick questions and small jobs, kept in Eva's own folder.",
             }),
             prompts,
           ),

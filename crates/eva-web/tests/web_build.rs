@@ -391,7 +391,7 @@ fn build_assets_follow_strict_csp_tokens_and_plain_words() {
     }
     assert!(
         projects_js.contains(
-            "When on, agents can write only inside this project folder and a private temp folder; SSH keys and other projects stay hidden. Off by default."
+            "Agents can then change files only in this project folder and cannot see your SSH keys or other projects. Off by default."
         ),
         "ui/view-projects.js must carry the exact sandbox explanation"
     );
@@ -743,7 +743,7 @@ function checkNoOverflow(screen) {
       "Project options dialog opened with sandbox toggle and bubblewrap backend",
     );
     const dlgText = document.getElementById("project-dialog").textContent || "";
-    if (!dlgText.includes("When on, agents can write only inside this project folder and a private temp folder; SSH keys and other projects stay hidden. Off by default.")) {
+    if (!dlgText.includes("Agents can then change files only in this project folder and cannot see your SSH keys or other projects. Off by default.")) {
       issues.push("Project options dialog missing exact sandbox explanation text");
     }
     document.getElementById("proj-sandbox-on").click();

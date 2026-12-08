@@ -10,21 +10,21 @@ export const SPACES = [
     label: "Chat",
     route: "chat",
     href: "#/",
-    description: "Ask and talk, with or without a project.",
+    description: "Talk with Eva. Quick questions and small jobs, kept in Eva's own folder.",
   },
   {
     id: "work",
     label: "Work",
     route: "work",
     href: "#/work",
-    description: "Live coding sessions in your projects. They keep running when you close the page.",
+    description: "Coding sessions that run in your projects, even when this page is closed.",
   },
   {
     id: "build",
     label: "Build",
     route: "factories",
     href: "#/factories",
-    description: "Repeatable software factories whose results are checked with proof.",
+    description: "Larger builds that a team of agents plans, checks and proves.",
   },
 ];
 

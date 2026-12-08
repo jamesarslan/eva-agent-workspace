@@ -35,7 +35,13 @@ impl MockConnection {
             "active": self.active,
             "ready": self.ready,
             "detail": self.detail,
+            "chatgpt_plan": self.uses_chatgpt_plan(),
         })
+    }
+
+    /// True when the connection runs on the person's ChatGPT plan (not an API key).
+    fn uses_chatgpt_plan(&self) -> bool {
+        self.provider == "openai-responses" && self.auth_kind == "chatgpt"
     }
 }
 
@@ -100,6 +106,20 @@ impl BuildPreview {
             connections,
             chatgpt_signed_in: false,
         }
+    }
+}
+
+impl BuildPreview {
+    /// FreeHand connection fields that `GET/PUT /api/settings/harness` reports in its `freehand` section.
+    pub(crate) fn freehand_settings_fields(&self) -> Value {
+        let active = self.connections.iter().find(|c| c.active);
+        json!({
+            "active_connection": active.map(|c| c.id.clone()),
+            "active_connection_name": active.map(|c| c.name.clone()),
+            "active_is_chatgpt": active.is_some_and(MockConnection::uses_chatgpt_plan),
+            "chatgpt_signed_in": self.chatgpt_signed_in,
+            "connections": self.connections.iter().map(MockConnection::to_json).collect::<Vec<Value>>(),
+        })
     }
 }
 

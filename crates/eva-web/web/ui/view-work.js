@@ -1,17 +1,7 @@
 // Work space: live project sessions hub (#/work, #/work/p/:project) and session screen (#/work/s/:id).
 
-import { announce, clear, el, formatDateTime } from "./dom.js";
-import {
-  buildChoiceQuestionCard,
-  chip,
-  commandBox,
-  empty,
-  kv,
-  mark,
-  notice,
-  panel,
-  skeleton,
-} from "./components.js";
+import { announce, clear, el, formatDateTime, shortRunTitle } from "./dom.js";
+import { chip, commandBox, empty, kv, mark, notice, skeleton } from "./components.js";
 import { renderMarkdown } from "./markdown.js";
 import {
   answerWorkSessionQuestion,
@@ -20,16 +10,36 @@ import {
   endWorkSession,
   fetchLocalPresets,
   fetchWorkSession,
+  fetchWorkSessionHistory,
   fetchWorkSessions,
   interruptWorkSession,
   patchProject,
   removeWorkSessionQueueItem,
+  resumeWorkSession,
   sendWorkSessionInput,
   streamWorkSessionEvents,
 } from "./api.js";
 
+export const WORK_LEDE = "Coding sessions that run in your projects, even when this page is closed.";
+
+const SANDBOX_TITLE = "Run Work sessions for this project in a sandbox";
 const SANDBOX_COPY =
-  "When on, agents can write only inside this project folder and a private temp folder; SSH keys and other projects stay hidden. Off by default.";
+  "Agents can then change files only in this project folder and cannot see your SSH keys or other projects. Off by default.";
+
+// How many events a session screen loads first, and how many each "Show earlier" adds.
+const TAIL_SIZE = 300;
+const HISTORY_PAGE = 200;
+// The live stream reconnects after these pauses (then stays at the last one).
+const RECONNECT_DELAYS_MS = [1000, 2000, 5000, 10000];
+// A stream that stayed open this long counts as healthy, so the next pause starts short again.
+const HEALTHY_STREAM_MS = 15000;
+// Commands longer than this many lines start folded on approval cards.
+const COMMAND_PREVIEW_LINES = 4;
+const COMMAND_PREVIEW_CHARS = 360;
+// Ended sessions shown per project before "Show older sessions".
+const ENDED_SHOWN_PER_PROJECT = 3;
+// Tool output longer than this shows only its end.
+const OUTPUT_MAX_CHARS = 6000;
 
 const HARNESS_CHOICES = [
   { id: "omp", label: "OMP" },
@@ -38,21 +48,26 @@ const HARNESS_CHOICES = [
   { id: "codex", label: "Codex" },
 ];
 
-const TRUST_CHOICES = [
+// Used only when the server does not list its trust modes.
+const TRUST_FALLBACK = [
   {
     id: "strict",
-    label: "Strict",
-    hint: "Asks before any tool that changes files or runs commands.",
+    label: "Ask for everything",
+    description: "Asks before every change and command.",
+    allowed: true,
   },
   {
     id: "ask",
-    label: "Ask on writes",
-    hint: "Reads files freely and asks before writes or shell commands.",
+    label: "Ask for changes",
+    description: "Runs tests and reads on its own. Asks before edits and other commands.",
+    allowed: true,
   },
   {
     id: "experienced_engineer",
-    label: "Experienced Engineer (Auto)",
-    hint: "Approves routine steps automatically. Irreversible actions still ask.",
+    label: "Experienced engineer",
+    description:
+      "Works on its own inside the project. Asks before pushing, deleting, installing, network writes, secrets, or anything outside the project.",
+    allowed: true,
   },
 ];
 
@@ -70,7 +85,11 @@ const state = {
   hubBanner: null,
   hubInFlight: false,
   lastHubJson: "",
+  expandedProjects: new Set(),
   presets: null,
+  trustNamesLoading: false,
+  // Questions skipped from this page; Eva logs every answer as "Question answered".
+  skippedQuestions: new Set(),
   startingProjectId: "",
   openDialog: null,
   session: null,
@@ -78,6 +97,9 @@ const state = {
   sessionError: "",
   eventsBySeq: new Map(),
   lastSeq: 0,
+  hasMoreBefore: false,
+  loadingEarlier: false,
+  earlierError: "",
   pendingApprovals: [],
   pendingQuestions: [],
   queue: [],
@@ -85,9 +107,9 @@ const state = {
   reconnecting: false,
   streamAbort: null,
   reconnectTimer: null,
-  reconnectAttempt: 0,
   drawerOpen: false,
   openDetails: new Set(),
+  expandedCommands: new Set(),
   questionDrafts: new Map(),
   questionBusy: new Map(),
   questionError: new Map(),
@@ -101,10 +123,19 @@ const state = {
   pendingSubmissionId: "",
   headerActionBusy: "",
   headerError: "",
+  resumeBusy: false,
+  resumeError: "",
   hubSlots: null,
   sessionSlots: null,
   lastPendingSig: "",
+  dirty: new Set(),
+  renderQueued: false,
+  scrolledInitially: false,
 };
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
 
 function cssEscape(value) {
   const s = String(value || "");
@@ -114,11 +145,24 @@ function cssEscape(value) {
   return s.replace(/["\\]/g, "\\$&");
 }
 
+function safeId(value) {
+  return String(value || "").replace(/[^a-zA-Z0-9_-]/g, "_");
+}
+
 function freshSubmissionId() {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
     return crypto.randomUUID();
   }
   return "sub-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
+}
+
+function plural(n, one, many) {
+  return n + " " + (n === 1 ? one : many);
+}
+
+function joinWords(list) {
+  if (list.length <= 1) return list.join("");
+  return list.slice(0, -1).join(", ") + " and " + list[list.length - 1];
 }
 
 function harnessLabel(raw) {
@@ -139,29 +183,38 @@ function harnessLabel(raw) {
   }
 }
 
+// The server names the trust modes (GET /api/local/presets `trust_modes`); these words are only
+// for older servers and for the moment before presets have loaded.
 function trustLabel(raw) {
   const key = String(raw || "").trim().toLowerCase();
-  if (key === "strict") return "Strict";
-  if (key === "experienced_engineer" || key === "auto") return "Experienced Engineer";
-  return "Ask on writes";
+  const id = key === "auto" ? "experienced_engineer" : key === "strict" || key === "experienced_engineer" ? key : "ask";
+  const list = state.presets && Array.isArray(state.presets.trust_modes) ? state.presets.trust_modes : [];
+  const named = list.find((m) => m && String(m.id || "") === id && m.label);
+  if (named) return String(named.label);
+  const fallback = TRUST_FALLBACK.find((m) => m.id === id);
+  return fallback ? fallback.label : "Ask for changes";
 }
 
 function statusInfo(raw) {
   const key = String(raw || "").trim().toLowerCase();
   switch (key) {
     case "needs_you":
-      return { label: "Needs you", chipKind: "warn", markState: "warn" };
+      return { key, label: "Needs you", chipKind: "warn", markState: "warn" };
     case "running":
+      return { key, label: "Working", chipKind: "accent", markState: "busy" };
     case "starting":
-      return { label: key === "starting" ? "Starting" : "Running", chipKind: "accent", markState: "busy" };
+      return { key, label: "Starting", chipKind: "accent", markState: "busy" };
     case "idle":
-      return { label: "Idle", chipKind: "ok", markState: "ok" };
+      return { key, label: "Ready", chipKind: "ok", markState: "ok" };
+    case "interrupted":
+      return { key, label: "Interrupted", chipKind: "warn", markState: "idle" };
+    case "failed":
     case "error":
-      return { label: "Error", chipKind: "danger", markState: "down" };
+      return { key: "failed", label: "Failed", chipKind: "danger", markState: "down" };
     case "ended":
-      return { label: "Ended", chipKind: "", markState: "idle" };
+      return { key, label: "Ended", chipKind: "", markState: "idle" };
     default:
-      return { label: raw ? String(raw) : "Idle", chipKind: "", markState: "idle" };
+      return { key, label: raw ? String(raw) : "Ready", chipKind: "", markState: "idle" };
   }
 }
 
@@ -170,33 +223,40 @@ function isSessionBusyStatus(status) {
   return key === "running" || key === "starting" || key === "needs_you";
 }
 
+function isLiveSession(s) {
+  if (!s) return false;
+  if (typeof s.live === "boolean") return s.live;
+  const key = String(s.status || "").toLowerCase();
+  return key !== "ended" && key !== "interrupted" && key !== "failed" && key !== "error";
+}
+
+function isResumable(s) {
+  return Boolean(s && !isLiveSession(s) && s.resumable && s.status !== "ended");
+}
+
 function sandboxBadge(enabled) {
   return enabled ? chip("Sandboxed", "ok") : chip("Host");
 }
 
 function sandboxBackendLine(sandbox) {
   if (!sandbox || typeof sandbox !== "object") {
-    return "Checking OS sandbox availability…";
+    return "Checking whether this computer can run a sandbox…";
   }
   const backend = String(sandbox.backend || "").toLowerCase();
   if (sandbox.available) {
-    if (backend === "bubblewrap") return "Detected backend: Bubblewrap (Linux). Ready.";
-    if (backend === "seatbelt") return "Detected backend: Seatbelt (macOS). Ready.";
-    return "Detected backend: " + (sandbox.backend || "available") + ". Ready.";
+    if (backend === "bubblewrap") return "This computer uses Bubblewrap (Linux) for the sandbox. Ready.";
+    if (backend === "seatbelt") return "This computer uses Seatbelt (macOS) for the sandbox. Ready.";
+    return "Sandbox ready (" + (sandbox.backend || "available") + ").";
   }
   const reason = String(sandbox.reason || "").trim();
-  return reason
-    ? "Sandbox backend unavailable: " + reason
-    : "Sandbox backend unavailable on this computer.";
+  return reason ? "The sandbox is not available: " + reason : "The sandbox is not available on this computer.";
 }
 
 function profileSummary(profile) {
-  if (!profile || typeof profile !== "object") return "Default profile";
+  if (!profile || typeof profile !== "object") return "";
   const parts = [harnessLabel(profile.harness)];
   if (profile.preset) parts.push(profile.preset);
   parts.push(trustLabel(profile.trust_mode));
-  if (profile.advisor) parts.push("Advisor");
-  if (profile.worktree) parts.push("Worktree");
   return parts.join(" · ");
 }
 
@@ -213,20 +273,76 @@ function currentWorkLevel() {
   return "balanced";
 }
 
-function workLevelCeilingHint(level) {
-  if (level === "safe") {
-    return "This computer is at Safe. Ask on writes needs Balanced (eva level balanced), and Experienced Engineer needs Turbo (eva level turbo).";
+function trustModes() {
+  const list = state.presets && Array.isArray(state.presets.trust_modes) ? state.presets.trust_modes : null;
+  if (list && list.length) {
+    return list
+      .filter((m) => m && m.id)
+      .map((m) => ({
+        id: String(m.id),
+        label: m.label || trustLabel(m.id),
+        description: m.description || "",
+        allowed: m.allowed !== false,
+        reason: m.reason || "",
+        isDefault: Boolean(m.default),
+      }));
   }
-  if (level === "balanced") {
-    return "This computer is at Balanced. Experienced Engineer requires Turbo; raise it at the computer with: eva level turbo";
-  }
-  return "";
+  // Older servers: the safety level decides (Safe allows only Strict).
+  const safe = currentWorkLevel() === "safe";
+  return TRUST_FALLBACK.map((m) => ({
+    ...m,
+    allowed: !safe || m.id === "strict",
+    reason: safe && m.id !== "strict" ? "Needs the Balanced safety level. Raise it at the computer with: eva level balanced" : "",
+    isDefault: false,
+  }));
+}
+
+// The trust mode a new session starts with: the project's saved choice when it is still allowed,
+// then the server's default, then the most capable allowed mode (Experienced engineer from the
+// Balanced level up, Ask for everything at Safe).
+function defaultTrust(profileTrust) {
+  const modes = trustModes();
+  const allowed = (id) => modes.some((m) => m.id === id && m.allowed);
+  const saved = String(profileTrust || "").toLowerCase();
+  if (saved && allowed(saved)) return saved;
+  const marked = modes.find((m) => m.isDefault && m.allowed);
+  if (marked) return marked.id;
+  if (allowed("experienced_engineer")) return "experienced_engineer";
+  if (allowed("ask")) return "ask";
+  return "strict";
 }
 
 function presetsForHarness(harness) {
-  const list =
-    state.presets && Array.isArray(state.presets.presets) ? state.presets.presets : [];
+  const list = state.presets && Array.isArray(state.presets.presets) ? state.presets.presets : [];
   return list.filter((p) => p && String(p.harness || "").toLowerCase() === harness);
+}
+
+// One quiet line that says what a preset uses.
+function presetUsesLine(p) {
+  if (!p) return "";
+  if (p.ready === false) return p.detail || "Not ready yet.";
+  const harness = String(p.harness || "").toLowerCase();
+  if (harness === "omp") {
+    const think = p.thinking_level ? ", " + p.thinking_level + " thinking" : "";
+    return p.model ? "Uses " + p.model + think + "." : p.detail || "";
+  }
+  if (harness === "freehand") {
+    return p.model ? "Uses " + p.model + " through " + (p.label || p.name) + "." : p.detail || "";
+  }
+  if (harness === "claude") return "Uses your Claude Code sign-in on this computer.";
+  if (harness === "codex") return "Uses your Codex sign-in on this computer.";
+  if (harness === "eva") return "Uses Eva's own models.";
+  return p.detail || "";
+}
+
+function sessionTitle(s, events = null) {
+  let raw = s && s.title ? String(s.title) : "";
+  if (!raw.trim() && events) {
+    const first = events.find((ev) => ev && ev.kind === "user_message" && ev.payload && ev.payload.message);
+    if (first) raw = String(first.payload.message);
+  }
+  if (!raw.trim()) return s && s.project_name ? "New session in " + s.project_name : "New session";
+  return shortRunTitle(raw, 72);
 }
 
 function navigateTo(hash) {
@@ -284,14 +400,17 @@ function resetSessionState(sessionId) {
   state.sessionError = "";
   state.eventsBySeq = new Map();
   state.lastSeq = 0;
+  state.hasMoreBefore = false;
+  state.loadingEarlier = false;
+  state.earlierError = "";
   state.pendingApprovals = [];
   state.pendingQuestions = [];
   state.queue = [];
   state.todos = [];
   state.reconnecting = false;
-  state.reconnectAttempt = 0;
   state.drawerOpen = false;
   state.openDetails = new Set();
+  state.expandedCommands = new Set();
   state.questionDrafts = new Map();
   state.questionBusy = new Map();
   state.questionError = new Map();
@@ -305,7 +424,11 @@ function resetSessionState(sessionId) {
   state.pendingSubmissionId = "";
   state.headerActionBusy = "";
   state.headerError = "";
+  state.resumeBusy = false;
+  state.resumeError = "";
   state.lastPendingSig = "";
+  state.dirty = new Set();
+  state.scrolledInitially = false;
 }
 
 async function refreshNeedsYouCountQuietly() {
@@ -320,6 +443,21 @@ async function refreshNeedsYouCountQuietly() {
   }
 }
 
+function scrollHost() {
+  return typeof document !== "undefined" ? document.getElementById("view-host") : null;
+}
+
+function isNearBottom() {
+  const host = scrollHost();
+  if (!host) return false;
+  return host.scrollHeight - host.scrollTop - host.clientHeight < 160;
+}
+
+function scrollToBottom() {
+  const host = scrollHost();
+  if (host) host.scrollTop = host.scrollHeight;
+}
+
 // ---------------------------------------------------------------------------
 // Hub view (#/work and #/work/p/:project)
 // ---------------------------------------------------------------------------
@@ -328,9 +466,10 @@ function mountHubShell(host) {
   clear(host);
   const backSlot = el("div", { class: "work-back-slot" });
   const heading = el("h1", { class: "title", text: "Work" });
-  const lede = el("p", {
-    class: "lede",
-    text: "Start and follow live coding sessions across your projects.",
+  const lede = el("p", { class: "lede work-lede", text: WORK_LEDE });
+  const summary = el("p", {
+    class: "work-summary",
+    attrs: { "data-work-summary": "true", "aria-live": "polite" },
   });
   const startBtn = el("button", {
     class: "btn primary",
@@ -339,7 +478,7 @@ function mountHubShell(host) {
     attrs: { "data-work-new-session": "true" },
     on: {
       click: () => {
-        const projects = getHubProjects();
+        const projects = orderedProjects();
         const preferred = state.projectFilter || (projects[0] ? projects[0].id : "");
         openLauncherDialog(preferred);
       },
@@ -348,8 +487,7 @@ function mountHubShell(host) {
 
   const bannerSlot = el("div", { class: "work-banner-slot" });
   const needsSlot = el("div", { class: "work-needs-slot" });
-  const projectsSlot = el("div", { class: "work-projects-slot" });
-  const sessionsSlot = el("div", { class: "work-sessions-slot" });
+  const groupsSlot = el("div", { class: "work-groups-slot" });
 
   const root = el(
     "div",
@@ -357,27 +495,17 @@ function mountHubShell(host) {
     el(
       "div",
       { class: "work-page-head" },
-      el("div", { class: "work-page-head-main" }, backSlot, heading, lede),
+      el("div", { class: "work-page-head-main" }, backSlot, heading, lede, summary),
       el("div", { class: "work-page-actions" }, startBtn),
     ),
     bannerSlot,
     needsSlot,
-    projectsSlot,
-    sessionsSlot,
+    groupsSlot,
   );
 
   host.append(root);
   state.root = root;
-  state.hubSlots = {
-    backSlot,
-    heading,
-    lede,
-    startBtn,
-    bannerSlot,
-    needsSlot,
-    projectsSlot,
-    sessionsSlot,
-  };
+  state.hubSlots = { backSlot, heading, lede, summary, startBtn, bannerSlot, needsSlot, groupsSlot };
   state.sessionSlots = null;
 }
 
@@ -393,11 +521,222 @@ function getHubNeedsYou() {
   return state.hub && Array.isArray(state.hub.needs_you) ? state.hub.needs_you : [];
 }
 
+function sessionTime(s) {
+  const t = Date.parse(s && (s.updated_at || s.created_at) ? s.updated_at || s.created_at : "");
+  return Number.isFinite(t) ? t : 0;
+}
+
+// Projects with sessions first (newest activity first), then the rest in their saved order.
+function orderedProjects() {
+  const projects = getHubProjects();
+  const latest = new Map();
+  for (const s of getHubSessions()) {
+    if (!s.project_id) continue;
+    latest.set(s.project_id, Math.max(latest.get(s.project_id) || 0, sessionTime(s)));
+  }
+  return projects
+    .map((p, idx) => ({ p, idx, t: latest.get(p.id) || 0 }))
+    .sort((a, b) => b.t - a.t || a.idx - b.idx)
+    .map((x) => x.p);
+}
+
+// "2 working · 1 needs you · 1 ready · 2 stopped"
+function hubSummaryParts(sessions) {
+  let working = 0;
+  let needs = 0;
+  let ready = 0;
+  let stopped = 0;
+  for (const s of sessions) {
+    const key = statusInfo(s.status).key;
+    if (key === "running" || key === "starting") working += 1;
+    else if (key === "needs_you") needs += 1;
+    else if (key === "idle") ready += 1;
+    else if (key === "interrupted" || key === "failed") stopped += 1;
+  }
+  const parts = [];
+  if (working) parts.push({ text: working + " working", tone: "busy" });
+  if (needs) parts.push({ text: needs === 1 ? "1 needs you" : needs + " need you", tone: "warn" });
+  if (ready) parts.push({ text: ready + " ready", tone: "ok" });
+  if (stopped) parts.push({ text: stopped + " stopped", tone: "idle" });
+  return parts;
+}
+
+function buildSessionRow(s) {
+  const st = statusInfo(s.status);
+  const metaParts = [harnessLabel(s.harness)];
+  const when = formatDateTime(s.updated_at || s.created_at);
+  if (when) metaParts.push(when);
+  return el(
+    "a",
+    {
+      class: "work-session-row",
+      href: "#/work/s/" + encodeURIComponent(s.id),
+      attrs: { "data-session-id": s.id, "data-session-status": s.status || "" },
+    },
+    mark(st.markState),
+    el(
+      "span",
+      { class: "work-session-row-main" },
+      el("span", { class: "work-session-row-title", text: sessionTitle(s) }),
+      el(
+        "span",
+        { class: "work-session-row-meta" },
+        el("span", { class: "work-status-word", attrs: { "data-tone": st.chipKind || "idle" }, text: st.label }),
+        el("span", { text: " · " + metaParts.join(" · ") }),
+      ),
+    ),
+    el("span", { class: "work-row-chev", text: "›", attrs: { "aria-hidden": "true" } }),
+  );
+}
+
+function buildProjectCard(project, sessions, filterId) {
+  const isStarting = state.startingProjectId === project.id;
+  const titleNode = filterId
+    ? el("span", { class: "work-project-name", text: project.name })
+    : el("a", {
+        class: "work-project-name",
+        href: "#/work/p/" + encodeURIComponent(project.id),
+        text: project.name,
+      });
+
+  const metaBits = [];
+  if (project.git_branch) {
+    metaBits.push(
+      el(
+        "span",
+        { class: "work-git-meta", attrs: { "data-git-dirty": project.git_dirty ? "true" : "false" } },
+        el("span", { class: "mono", text: project.git_branch }),
+        project.git_dirty
+          ? el("span", { class: "work-git-dirty", text: "uncommitted changes" })
+          : el("span", { text: "clean" }),
+      ),
+    );
+  }
+  const active = Number(project.active_sessions) || 0;
+  metaBits.push(el("span", { text: active === 0 ? "No active sessions" : plural(active, "active session", "active sessions") }));
+
+  const lastProfile = profileSummary(project.last_profile);
+  const split = el(
+    "div",
+    { class: "work-split" },
+    el("button", {
+      class: "btn sm work-split-main",
+      type: "button",
+      disabled: isStarting,
+      text: isStarting ? "Starting…" : "Start",
+      title: lastProfile ? "Start with " + lastProfile : "Start a session",
+      attrs: {
+        "data-work-start": project.id,
+        "aria-label": "Start a session in " + project.name + (lastProfile ? " with " + lastProfile : ""),
+      },
+      on: { click: () => handleQuickStart(project) },
+    }),
+    el("button", {
+      class: "btn sm work-split-caret",
+      type: "button",
+      disabled: isStarting,
+      text: "▾",
+      attrs: {
+        "data-work-launcher": project.id,
+        "aria-label": "Choose how to start a session in " + project.name,
+        "aria-haspopup": "dialog",
+      },
+      on: { click: () => openLauncherDialog(project.id) },
+    }),
+  );
+
+  const card = el(
+    "section",
+    {
+      class: "work-project-card",
+      attrs: { "aria-label": project.name, "data-project-card": project.id },
+    },
+    el(
+      "div",
+      {
+        class: "work-project-row",
+        attrs: {
+          "data-project-id": project.id,
+          "data-sandbox-enabled": project.sandbox_enabled ? "true" : "false",
+        },
+      },
+      el(
+        "div",
+        { class: "work-project-info" },
+        el(
+          "div",
+          { class: "work-project-title-line" },
+          el("h2", { class: "work-project-heading" }, titleNode),
+          sandboxBadge(Boolean(project.sandbox_enabled)),
+        ),
+        el("div", { class: "work-project-meta" }, metaBits),
+      ),
+      el(
+        "div",
+        { class: "work-project-actions" },
+        el("button", {
+          class: "btn sm quiet",
+          type: "button",
+          text: "Options",
+          attrs: {
+            "data-project-options": project.id,
+            "aria-label": "Options for " + project.name,
+          },
+          on: { click: () => openProjectOptionsDialog(project) },
+        }),
+        split,
+      ),
+    ),
+  );
+
+  if (!sessions.length) {
+    card.append(el("p", { class: "work-project-empty", text: "No sessions yet." }));
+    return card;
+  }
+  const expanded = state.expandedProjects.has(project.id) || Boolean(filterId);
+  const shown = [];
+  let endedShown = 0;
+  let hidden = 0;
+  for (const s of sessions) {
+    if (s.status === "ended" && !expanded) {
+      if (endedShown >= ENDED_SHOWN_PER_PROJECT) {
+        hidden += 1;
+        continue;
+      }
+      endedShown += 1;
+    }
+    shown.push(s);
+  }
+  const list = el("div", { class: "work-sessions-list", attrs: { role: "list" } });
+  for (const s of shown) {
+    const row = buildSessionRow(s);
+    row.setAttribute("role", "listitem");
+    list.append(row);
+  }
+  card.append(list);
+  if (hidden > 0) {
+    card.append(
+      el("button", {
+        class: "btn link sm work-show-older",
+        type: "button",
+        text: "Show " + plural(hidden, "older session", "older sessions"),
+        on: {
+          click: () => {
+            state.expandedProjects.add(project.id);
+            renderHubIntoSlots();
+          },
+        },
+      }),
+    );
+  }
+  return card;
+}
+
 function renderHubIntoSlots() {
   const slots = state.hubSlots;
   if (!slots) return;
 
-  const projects = getHubProjects();
+  const projects = orderedProjects();
   const sessions = getHubSessions();
   const allNeeds = getHubNeedsYou();
   const filterId = state.projectFilter;
@@ -405,17 +744,24 @@ function renderHubIntoSlots() {
 
   clear(slots.backSlot);
   if (filterId) {
-    slots.backSlot.append(
-      el("a", { class: "back-link", href: "#/work", text: "← All projects" }),
-    );
+    slots.backSlot.append(el("a", { class: "back-link", href: "#/work", text: "← All projects" }));
     slots.heading.textContent = filteredProject ? filteredProject.name : "Work";
-    slots.lede.textContent = filteredProject
-      ? filteredProject.folder
-      : "Showing sessions for one project.";
+    slots.lede.textContent = filteredProject ? filteredProject.folder : "Sessions for one project.";
+    slots.lede.classList.toggle("mono", Boolean(filteredProject));
   } else {
     slots.heading.textContent = "Work";
-    slots.lede.textContent = "Start and follow live coding sessions across your projects.";
+    slots.lede.textContent = WORK_LEDE;
+    slots.lede.classList.remove("mono");
   }
+
+  const visibleSessions = filterId ? sessions.filter((s) => s.project_id === filterId) : sessions;
+  clear(slots.summary);
+  const parts = hubSummaryParts(visibleSessions);
+  slots.summary.hidden = parts.length === 0;
+  parts.forEach((part, idx) => {
+    if (idx > 0) slots.summary.append(el("span", { class: "work-summary-sep", text: " · ", attrs: { "aria-hidden": "true" } }));
+    slots.summary.append(el("span", { class: "work-summary-item", attrs: { "data-tone": part.tone }, text: part.text }));
+  });
 
   slots.startBtn.disabled = !state.hubLoading && projects.length === 0;
 
@@ -426,12 +772,7 @@ function renderHubIntoSlots() {
       notice("danger", state.hubError, {
         title: "Could not load Work sessions",
         actions: [
-          el("button", {
-            class: "btn sm",
-            type: "button",
-            text: "Try again",
-            on: { click: () => loadHubData() },
-          }),
+          el("button", { class: "btn sm", type: "button", text: "Try again", on: { click: () => loadHubData() } }),
         ],
       }),
     );
@@ -465,24 +806,18 @@ function renderHubIntoSlots() {
       }),
     );
     const box = notice(b.kind || "danger", b.text, { title: b.title || "", actions });
-    if (b.command) {
-      box.append(commandBox(b.command));
-    }
+    if (b.command) box.append(commandBox(b.command));
     slots.bannerSlot.append(box);
   }
 
   // Needs-you strip (only when items exist)
   clear(slots.needsSlot);
-  const visibleNeeds = filterId
-    ? allNeeds.filter((item) => item.project_id === filterId)
-    : allNeeds;
+  const visibleNeeds = filterId ? allNeeds.filter((item) => item.project_id === filterId) : allNeeds;
   if (visibleNeeds.length > 0) {
     const list = el("div", { class: "work-needs-list" });
     for (const item of visibleNeeds) {
-      const kindChip =
-        item.kind === "approval" ? chip("Approval", "warn") : chip("Question", "warn");
-      const metaParts = [item.project_name, harnessLabel(item.harness)];
-      if (item.detail) metaParts.push(item.detail);
+      const kindText = item.kind === "approval" ? "Approval" : "Question";
+      const eyebrow = [kindText, item.project_name].filter(Boolean).join(" · ");
       list.append(
         el(
           "a",
@@ -492,281 +827,72 @@ function renderHubIntoSlots() {
             attrs: {
               "data-needs-you-session": item.session_id,
               "data-needs-you-kind": item.kind || "",
+              "data-irreversible": item.irreversible ? "true" : "false",
             },
           },
           el(
-            "div",
+            "span",
             { class: "work-needs-item-main" },
-            el(
-              "div",
-              { class: "work-needs-item-top" },
-              kindChip,
-              item.irreversible ? chip("Irreversible", "danger") : null,
-              el("span", { class: "work-needs-item-label", text: item.title || "Waiting for you" }),
-            ),
-            el("div", { class: "work-needs-item-meta", text: metaParts.join(" · ") }),
+            el("span", {
+              class: "work-needs-item-kind",
+              text: item.irreversible ? eyebrow + " · Cannot be undone" : eyebrow,
+            }),
+            el("span", { class: "work-needs-item-label", text: item.title || "Waiting for you" }),
           ),
-          el("span", { class: "work-needs-item-cta", text: "Open →" }),
+          el("span", { class: "work-needs-item-cta", text: "Open ›" }),
         ),
       );
     }
     slots.needsSlot.append(
       el(
         "section",
-        {
-          class: "work-needs-strip",
-          attrs: { "aria-label": "Needs you", "data-work-needs-strip": "true" },
-        },
+        { class: "work-needs-strip", attrs: { "aria-label": "Needs you", "data-work-needs-strip": "true" } },
         el(
-          "div",
-          { class: "work-needs-head" },
-          el(
-            "h2",
-            { class: "work-needs-title" },
-            "Needs you",
-            chip(String(visibleNeeds.length), "warn"),
-          ),
+          "h2",
+          { class: "work-needs-title" },
+          "Needs you",
+          el("span", { class: "work-needs-count", text: String(visibleNeeds.length) }),
         ),
         list,
       ),
     );
   }
 
-  // Projects panel
-  clear(slots.projectsSlot);
-  const visibleProjects = filterId
-    ? projects.filter((p) => p.id === filterId)
-    : projects;
-  const projPanel = panel(filterId ? "Project" : "Projects", {
-    count: state.hub ? visibleProjects.length : undefined,
-    id: "work-projects-panel",
-  });
+  // Projects, each with its sessions (newest first).
+  clear(slots.groupsSlot);
   if (state.hubLoading && !state.hub) {
-    projPanel.body.append(skeleton(3, "projects"));
-  } else if (filterId && !filteredProject) {
-    projPanel.body.append(
+    slots.groupsSlot.append(skeleton(4, "projects and sessions"));
+    return;
+  }
+  if (filterId && !filteredProject) {
+    slots.groupsSlot.append(
       empty("That project was not found.", {
         actions: [el("a", { class: "btn sm", href: "#/work", text: "Show all projects" })],
       }),
     );
-  } else if (!visibleProjects.length) {
-    projPanel.body.append(
-      empty("No projects added yet.", {
-        detail: "Add a project folder first, then start a Work session here.",
+    return;
+  }
+  const visibleProjects = filterId ? [filteredProject] : projects;
+  if (!visibleProjects.length) {
+    slots.groupsSlot.append(
+      empty("No projects yet.", {
+        detail: "Add a project folder in Chat first. Then start a Work session in it here.",
       }),
     );
-  } else {
-    const list = el("div", { class: "work-projects-list" });
-    for (const project of visibleProjects) {
-      const activeCount = Number(project.active_sessions) || 0;
-      const activeText =
-        activeCount === 0
-          ? "No active sessions"
-          : activeCount === 1
-            ? "1 active session"
-            : activeCount + " active sessions";
-      const isStarting = state.startingProjectId === project.id;
-
-      const titleNode = filterId
-        ? el("span", { class: "work-project-name", text: project.name })
-        : el("a", {
-            class: "work-project-name",
-            href: "#/work/p/" + encodeURIComponent(project.id),
-            text: project.name,
-          });
-
-      const gitNode = project.git_branch
-        ? el(
-            "span",
-            {
-              class: "work-git-meta",
-              attrs: { "data-git-dirty": project.git_dirty ? "true" : "false" },
-            },
-            el("span", { class: "mono", text: project.git_branch }),
-            project.git_dirty
-              ? el("span", { class: "work-git-dirty", text: "uncommitted changes" })
-              : el("span", { text: "clean" }),
-          )
-        : null;
-
-      const split = el(
-        "div",
-        { class: "work-split" },
-        el("button", {
-          class: "btn sm work-split-main",
-          type: "button",
-          disabled: isStarting,
-          text: isStarting ? "Starting…" : "Start",
-          attrs: {
-            "data-work-start": project.id,
-            "aria-label": "Start session in " + project.name + " with last profile",
-          },
-          on: { click: () => handleQuickStart(project) },
-        }),
-        el("button", {
-          class: "btn sm work-split-caret",
-          type: "button",
-          disabled: isStarting,
-          text: "▾",
-          attrs: {
-            "data-work-launcher": project.id,
-            "aria-label": "Choose session options for " + project.name,
-            "aria-haspopup": "dialog",
-          },
-          on: { click: () => openLauncherDialog(project.id) },
-        }),
-      );
-
-      list.append(
-        el(
-          "div",
-          {
-            class: "work-project-row",
-            attrs: {
-              "data-project-id": project.id,
-              "data-sandbox-enabled": project.sandbox_enabled ? "true" : "false",
-            },
-          },
-          el(
-            "div",
-            { class: "work-project-info" },
-            el(
-              "div",
-              { class: "work-project-title-line" },
-              titleNode,
-              sandboxBadge(Boolean(project.sandbox_enabled)),
-              project.needs_you_count > 0
-                ? chip(project.needs_you_count + " waiting", "warn")
-                : null,
-            ),
-            el("div", { class: "work-project-folder mono", text: project.folder }),
-            el(
-              "div",
-              { class: "work-project-meta" },
-              gitNode,
-              el("span", { text: activeText }),
-              el("span", { text: "Last: " + profileSummary(project.last_profile) }),
-            ),
-          ),
-          el(
-            "div",
-            { class: "work-project-actions" },
-            el("button", {
-              class: "btn sm",
-              type: "button",
-              text: "Options",
-              attrs: {
-                "data-project-options": project.id,
-                "aria-label": "Project options for " + project.name,
-              },
-              on: { click: () => openProjectOptionsDialog(project) },
-            }),
-            split,
-          ),
-        ),
-      );
-    }
-    projPanel.body.append(list);
+    return;
   }
-  slots.projectsSlot.append(projPanel.el);
-
-  // Sessions panel
-  clear(slots.sessionsSlot);
-  const visibleSessions = filterId
-    ? sessions.filter((s) => s.project_id === filterId)
-    : sessions;
-  const filterActions = [];
-  if (projects.length > 0) {
-    const sel = el(
-      "select",
-      {
-        class: "work-filter-select",
-        attrs: {
-          "aria-label": "Filter sessions by project",
-          "data-work-project-filter": "true",
-        },
-        on: {
-          change: (ev) => {
-            const picked = ev.target.value;
-            navigateTo(picked ? "#/work/p/" + encodeURIComponent(picked) : "#/work");
-          },
-        },
-      },
-      el("option", { value: "", text: "All projects", selected: !filterId }),
-      ...projects.map((p) =>
-        el("option", {
-          value: p.id,
-          text: p.name,
-          selected: filterId === p.id,
-        }),
-      ),
-    );
-    filterActions.push(sel);
+  const byProject = new Map();
+  for (const s of sessions) {
+    const key = s.project_id || "";
+    if (!byProject.has(key)) byProject.set(key, []);
+    byProject.get(key).push(s);
   }
-  const sessPanel = panel("Sessions", {
-    count: state.hub ? visibleSessions.length : undefined,
-    actions: filterActions,
-    id: "work-sessions-panel",
-  });
-  if (state.hubLoading && !state.hub) {
-    sessPanel.body.append(skeleton(3, "sessions"));
-  } else if (!visibleSessions.length) {
-    sessPanel.body.append(
-      empty(
-        filterId ? "No sessions for this project yet." : "No sessions yet.",
-        { detail: "Pick a project above and choose Start to begin a live session." },
-      ),
-    );
-  } else {
-    const activeSessions = visibleSessions.filter((s) => s.status !== "ended");
-    const recentSessions = visibleSessions.filter((s) => s.status === "ended");
-    const renderGroup = (labelText, items) => {
-      if (!items.length) return;
-      if (activeSessions.length && recentSessions.length) {
-        sessPanel.body.append(el("div", { class: "work-session-group-label", text: labelText }));
-      }
-      const list = el("div", { class: "work-sessions-list" });
-      for (const s of items) {
-        const st = statusInfo(s.status);
-        const metaParts = [s.project_name, harnessLabel(s.harness)];
-        if (s.preset) metaParts.push(s.preset);
-        metaParts.push(trustLabel(s.trust_mode));
-        const when = formatDateTime(s.updated_at || s.created_at);
-        if (when) metaParts.push(when);
-        list.append(
-          el(
-            "a",
-            {
-              class: "work-session-row",
-              href: "#/work/s/" + encodeURIComponent(s.id),
-              attrs: {
-                "data-session-id": s.id,
-                "data-session-status": s.status || "",
-              },
-            },
-            mark(st.markState),
-            el(
-              "div",
-              { class: "work-session-row-main" },
-              el("div", { class: "work-session-row-title", text: s.title || s.id }),
-              el("div", { class: "work-session-row-meta", text: metaParts.join(" · ") }),
-            ),
-            el(
-              "div",
-              { class: "work-session-row-end" },
-              sandboxBadge(Boolean(s.sandbox_enabled)),
-              chip(st.label, st.chipKind),
-              el("span", { class: "work-session-row-open", text: "Open →" }),
-            ),
-          ),
-        );
-      }
-      sessPanel.body.append(list);
-    };
-    renderGroup("Active", activeSessions);
-    renderGroup("Recent", recentSessions);
+  for (const list of byProject.values()) list.sort((a, b) => sessionTime(b) - sessionTime(a));
+  const groups = el("div", { class: "work-project-groups" });
+  for (const project of visibleProjects) {
+    groups.append(buildProjectCard(project, byProject.get(project.id) || [], filterId));
   }
-  slots.sessionsSlot.append(sessPanel.el);
+  slots.groupsSlot.append(groups);
 }
 
 async function loadHubData({ silent = false } = {}) {
@@ -790,9 +916,7 @@ async function loadHubData({ silent = false } = {}) {
     state.hubError = "";
     state.hubLoading = false;
     reportNeedsYou(Array.isArray(hubRes && hubRes.needs_you) ? hubRes.needs_you.length : 0);
-    if (!silent || changed) {
-      renderHubIntoSlots();
-    }
+    if (!silent || changed) renderHubIntoSlots();
   } catch (err) {
     if (state.mode !== "hub") return;
     state.hubLoading = false;
@@ -814,7 +938,7 @@ async function handleQuickStart(project) {
     const res = await createWorkSession({ project_id: project.id });
     state.startingProjectId = "";
     if (res && res.session && res.session.id) {
-      announce("Started session in " + project.name);
+      announce("Started a session in " + project.name);
       navigateTo("#/work/s/" + encodeURIComponent(res.session.id));
     } else {
       await loadHubData({ silent: true });
@@ -829,7 +953,7 @@ async function handleQuickStart(project) {
           ? "Sandbox is not available"
           : code === "above_work_level"
             ? "Safety level too low"
-            : "Could not start session",
+            : "Could not start the session",
       text: (err && err.message) || "Could not start the session.",
       command: err && err.command ? err.command : "",
       projectId: code === "sandbox_unavailable" ? project.id : "",
@@ -861,7 +985,7 @@ function mountDialog(dialog) {
 }
 
 function openLauncherDialog(initialProjectId = "") {
-  const projects = getHubProjects();
+  const projects = orderedProjects();
   let selectedProjectId =
     initialProjectId && projects.some((p) => p.id === initialProjectId)
       ? initialProjectId
@@ -872,15 +996,11 @@ function openLauncherDialog(initialProjectId = "") {
   const initProj = findProject();
   const initProf = initProj && initProj.last_profile ? initProj.last_profile : null;
 
-  let selectedHarness =
-    initProf && initProf.harness ? String(initProf.harness).toLowerCase() : "omp";
+  let selectedHarness = initProf && initProf.harness ? String(initProf.harness).toLowerCase() : "omp";
   let selectedPreset = initProf && initProf.preset ? String(initProf.preset) : "";
-  let selectedTrust =
-    initProf && initProf.trust_mode
-      ? String(initProf.trust_mode).toLowerCase()
-      : currentWorkLevel() === "safe"
-        ? "strict"
-        : "ask";
+  let savedTrust = initProf && initProf.trust_mode ? String(initProf.trust_mode).toLowerCase() : "";
+  let selectedTrust = defaultTrust(savedTrust);
+  let trustTouched = false;
   let advisor = Boolean(initProf && initProf.advisor);
   let worktree =
     initProf && typeof initProf.worktree === "boolean"
@@ -890,10 +1010,7 @@ function openLauncherDialog(initialProjectId = "") {
 
   const dialog = el("dialog", {
     class: "dialog work-dialog",
-    attrs: {
-      "aria-labelledby": "work-launcher-title",
-      "data-work-dialog": "launcher",
-    },
+    attrs: { "aria-labelledby": "work-launcher-title", "data-work-dialog": "launcher" },
   });
 
   const projectBadgeSlot = el("span", { class: "work-launcher-sandbox-slot" });
@@ -908,41 +1025,35 @@ function openLauncherDialog(initialProjectId = "") {
           if (p && p.last_profile) {
             selectedHarness = String(p.last_profile.harness || "omp").toLowerCase();
             selectedPreset = String(p.last_profile.preset || "");
-            selectedTrust = String(p.last_profile.trust_mode || "ask").toLowerCase();
+            savedTrust = String(p.last_profile.trust_mode || "").toLowerCase();
             advisor = Boolean(p.last_profile.advisor);
             worktree = Boolean(p.last_profile.worktree);
             advisorCheck.checked = advisor;
             worktreeCheck.checked = worktree;
+            if (!trustTouched) selectedTrust = defaultTrust(savedTrust);
             syncHarnessButtons();
             syncPresets();
-            syncTrustButtons();
+            syncTrust();
           }
           syncProjectWarnings();
         },
       },
     },
-    ...projects.map((p) =>
-      el("option", { value: p.id, text: p.name, selected: p.id === selectedProjectId }),
-    ),
+    ...projects.map((p) => el("option", { value: p.id, text: p.name, selected: p.id === selectedProjectId })),
   );
 
   const harnessGroup = el("div", {
     class: "segmented",
-    attrs: { role: "group", "aria-label": "Harness", "data-work-harness-group": "true" },
+    attrs: { role: "group", "aria-label": "Agent", "data-work-harness-group": "true" },
   });
   const harnessList = HARNESS_CHOICES.slice();
-  if (selectedHarness === "eva") {
-    harnessList.push({ id: "eva", label: "Eva Built-in" });
-  }
+  if (selectedHarness === "eva") harnessList.push({ id: "eva", label: "Eva Built-in" });
   const harnessBtns = harnessList.map((h) => {
     const btn = el("button", {
       class: "seg-btn",
       type: "button",
       text: h.label,
-      attrs: {
-        "data-harness": h.id,
-        "aria-pressed": selectedHarness === h.id ? "true" : "false",
-      },
+      attrs: { "data-harness": h.id, "aria-pressed": selectedHarness === h.id ? "true" : "false" },
       on: {
         click: () => {
           selectedHarness = h.id;
@@ -964,6 +1075,7 @@ function openLauncherDialog(initialProjectId = "") {
 
   const presetSelect = el("select", {
     id: "work-launch-preset",
+    attrs: { "aria-describedby": "work-launch-preset-uses" },
     on: {
       change: (ev) => {
         selectedPreset = ev.target.value;
@@ -971,18 +1083,14 @@ function openLauncherDialog(initialProjectId = "") {
       },
     },
   });
-  const presetHint = el("span", { class: "hint" });
+  const presetHint = el("span", { class: "hint work-preset-uses", id: "work-launch-preset-uses" });
 
   function syncPresetDetail() {
     const list = presetsForHarness(selectedHarness);
     const cur = list.find((p) => p.name === selectedPreset) || list[0] || null;
-    if (cur && cur.detail) {
-      presetHint.textContent = cur.detail;
-      presetHint.hidden = false;
-    } else {
-      presetHint.textContent = "";
-      presetHint.hidden = true;
-    }
+    const line = cur ? presetUsesLine(cur) : "";
+    presetHint.textContent = line;
+    presetHint.hidden = !line;
   }
 
   function syncPresets() {
@@ -994,19 +1102,16 @@ function openLauncherDialog(initialProjectId = "") {
       syncPresetDetail();
       return;
     }
-    const hasMatch = list.some((p) => p.name === selectedPreset);
-    if (!hasMatch) {
+    if (!list.some((p) => p.name === selectedPreset)) {
       const preferred = list.find((p) => p.active && p.ready) || list.find((p) => p.ready) || list[0];
       selectedPreset = preferred ? preferred.name : list[0].name;
     }
     for (const p of list) {
-      const parts = [p.label || p.name];
-      if (p.model) parts.push(p.model);
-      if (!p.ready) parts.push("not ready");
+      const name = p.label || p.name;
       presetSelect.append(
         el("option", {
           value: p.name,
-          text: parts.join(" · "),
+          text: p.ready === false ? name + " (not ready)" : name,
           selected: p.name === selectedPreset,
         }),
       );
@@ -1014,48 +1119,74 @@ function openLauncherDialog(initialProjectId = "") {
     syncPresetDetail();
   }
 
-  const trustGroup = el("div", {
-    class: "segmented",
-    attrs: { role: "group", "aria-label": "Trust mode", "data-work-trust-group": "true" },
+  const trustList = el("div", {
+    class: "work-trust-list",
+    attrs: { role: "radiogroup", "aria-labelledby": "work-launch-trust-label", "data-work-trust-group": "true" },
   });
-  const trustDesc = el("span", { class: "hint" });
-  const trustBtns = TRUST_CHOICES.map((t) => {
-    const btn = el("button", {
-      class: "seg-btn",
-      type: "button",
-      text: t.label,
-      attrs: {
-        "data-trust": t.id,
-        "aria-pressed": selectedTrust === t.id ? "true" : "false",
-      },
-      on: {
-        click: () => {
-          selectedTrust = t.id;
-          syncTrustButtons();
-          syncProjectWarnings();
-        },
-      },
-    });
-    trustGroup.append(btn);
-    return btn;
-  });
+  let trustInputs = [];
 
-  function syncTrustButtons() {
-    for (const btn of trustBtns) {
-      btn.setAttribute("aria-pressed", btn.dataset.trust === selectedTrust ? "true" : "false");
+  function buildTrustOptions() {
+    clear(trustList);
+    trustInputs = [];
+    for (const m of trustModes()) {
+      const inputId = "work-trust-" + safeId(m.id);
+      const input = el("input", {
+        type: "radio",
+        id: inputId,
+        name: "work-launch-trust",
+        value: m.id,
+        disabled: !m.allowed,
+        checked: m.id === selectedTrust,
+        attrs: {
+          "data-trust": m.id,
+          "aria-describedby": inputId + "-desc",
+        },
+        on: {
+          change: () => {
+            if (!m.allowed) return;
+            selectedTrust = m.id;
+            trustTouched = true;
+            syncTrust();
+            syncProjectWarnings();
+          },
+        },
+      });
+      trustInputs.push(input);
+      trustList.append(
+        el(
+          "label",
+          {
+            class: "work-trust-option",
+            htmlFor: inputId,
+            attrs: { "data-allowed": m.allowed ? "true" : "false", "data-trust-option": m.id },
+          },
+          input,
+          el(
+            "span",
+            { class: "work-trust-copy" },
+            el("span", { class: "work-trust-title", text: m.label }),
+            el("span", {
+              class: "work-trust-desc",
+              id: inputId + "-desc",
+              text: m.allowed ? m.description : m.reason || "Not allowed at this computer's safety level.",
+            }),
+          ),
+        ),
+      );
     }
-    const found = TRUST_CHOICES.find((t) => t.id === selectedTrust);
-    trustDesc.textContent = found ? found.hint : "";
   }
 
-  const ceilingText = workLevelCeilingHint(currentWorkLevel());
-  const ceilingHint = ceilingText
-    ? el("span", {
-        class: "hint work-ceiling-hint",
-        text: ceilingText,
-        attrs: { "data-work-ceiling-hint": "true" },
-      })
-    : null;
+  function syncTrust() {
+    const modes = trustModes();
+    if (!modes.some((m) => m.id === selectedTrust && m.allowed)) {
+      selectedTrust = defaultTrust(savedTrust);
+    }
+    for (const input of trustInputs) {
+      input.checked = input.value === selectedTrust;
+      const row = input.closest(".work-trust-option");
+      if (row) row.classList.toggle("is-selected", input.checked);
+    }
+  }
 
   const warningsSlot = el("div", { class: "work-launcher-warnings" });
   const worktreeHint = el("span", { class: "work-check-desc" });
@@ -1064,27 +1195,28 @@ function openLauncherDialog(initialProjectId = "") {
     clear(projectBadgeSlot);
     clear(warningsSlot);
     const p = findProject();
-    if (p) {
-      projectBadgeSlot.append(sandboxBadge(Boolean(p.sandbox_enabled)));
-      worktreeHint.textContent =
-        p.active_sessions > 0
-          ? "Suggested: another session is already active in this checkout."
-          : "Work in a separate git worktree so your main checkout stays clean.";
-      if (selectedTrust === "experienced_engineer" && !p.sandbox_enabled) {
-        warningsSlot.append(
-          notice(
-            "warn",
-            "Sandbox is off for this project. Experienced Engineer mode approves routine steps automatically, so commands can write outside this project folder. Turn Sandbox on in project options to limit writes to this folder.",
-            { title: "Higher blast radius" },
-          ),
-        );
-      }
-      const sb = currentSandboxInfo();
-      if (p.sandbox_enabled && sb && !sb.available) {
-        warningsSlot.append(
-          notice("warn", sandboxBackendLine(sb), { title: "Sandbox unavailable" }),
-        );
-      }
+    if (!p) return;
+    projectBadgeSlot.append(sandboxBadge(Boolean(p.sandbox_enabled)));
+    worktreeHint.textContent =
+      p.active_sessions > 0
+        ? "Suggested: another session is already working in this folder."
+        : "Work in a separate git worktree so your main checkout stays clean.";
+    if (selectedTrust === "experienced_engineer" && !p.sandbox_enabled) {
+      warningsSlot.append(
+        notice(
+          "warn",
+          "The sandbox is off for " +
+            p.name +
+            ". " +
+            trustLabel("experienced_engineer") +
+            " runs routine commands without asking, and they can reach files outside the project.",
+          { title: "Higher blast radius" },
+        ),
+      );
+    }
+    const sb = currentSandboxInfo();
+    if (p.sandbox_enabled && sb && !sb.available) {
+      warningsSlot.append(notice("warn", sandboxBackendLine(sb), { title: "Sandbox unavailable" }));
     }
   }
 
@@ -1103,7 +1235,7 @@ function openLauncherDialog(initialProjectId = "") {
   const promptInput = el("textarea", {
     id: "work-launch-prompt",
     rows: 3,
-    placeholder: "Optional opening instruction…",
+    placeholder: "For example: fix the failing test in notes.py",
   });
 
   const errorSlot = el("div", {
@@ -1149,7 +1281,7 @@ function openLauncherDialog(initialProjectId = "") {
             const res = await createWorkSession(payload);
             dialog.close();
             if (res && res.session && res.session.id) {
-              announce("Started session in " + p.name);
+              announce("Started a session in " + p.name);
               navigateTo("#/work/s/" + encodeURIComponent(res.session.id));
             } else {
               loadHubData({ silent: true });
@@ -1159,11 +1291,8 @@ function openLauncherDialog(initialProjectId = "") {
             submitBtn.disabled = false;
             submitBtn.textContent = "Start session";
             clear(errorSlot);
-            const msg = (err && err.message) || "Could not start the session.";
-            const box = notice("danger", msg);
-            if (err && err.command) {
-              box.append(commandBox(err.command));
-            }
+            const box = notice("danger", (err && err.message) || "Could not start the session.");
+            if (err && err.command) box.append(commandBox(err.command));
             errorSlot.append(box);
           }
         },
@@ -1183,9 +1312,10 @@ function openLauncherDialog(initialProjectId = "") {
     el(
       "div",
       { class: "field" },
-      el("span", { class: "field-label", text: "Harness" }),
-      harnessGroup,
+      el("label", { class: "field-label", htmlFor: "work-launch-prompt", text: "What should it do? (optional)" }),
+      promptInput,
     ),
+    el("div", { class: "field" }, el("span", { class: "field-label", text: "Agent" }), harnessGroup),
     el(
       "div",
       { class: "field" },
@@ -1196,10 +1326,8 @@ function openLauncherDialog(initialProjectId = "") {
     el(
       "div",
       { class: "field" },
-      el("span", { class: "field-label", text: "Trust mode" }),
-      trustGroup,
-      trustDesc,
-      ceilingHint,
+      el("span", { class: "field-label", id: "work-launch-trust-label", text: "Trust" }),
+      trustList,
     ),
     warningsSlot,
     el(
@@ -1213,10 +1341,7 @@ function openLauncherDialog(initialProjectId = "") {
           "span",
           { class: "work-check-copy" },
           el("span", { class: "work-check-title", text: "Advisor" }),
-          el("span", {
-            class: "work-check-desc",
-            text: "Use a read-only second opinion on plans and tricky edits.",
-          }),
+          el("span", { class: "work-check-desc", text: "A read-only second opinion on plans and tricky edits." }),
         ),
       ),
       el(
@@ -1226,31 +1351,16 @@ function openLauncherDialog(initialProjectId = "") {
         el(
           "span",
           { class: "work-check-copy" },
-          el("span", { class: "work-check-title", text: "Isolated worktree" }),
+          el("span", { class: "work-check-title", text: "Separate worktree" }),
           worktreeHint,
         ),
       ),
-    ),
-    el(
-      "div",
-      { class: "field" },
-      el("label", {
-        class: "field-label",
-        htmlFor: "work-launch-prompt",
-        text: "Opening prompt (optional)",
-      }),
-      promptInput,
     ),
     errorSlot,
     el(
       "div",
       { class: "work-dialog-actions" },
-      el("button", {
-        class: "btn",
-        type: "button",
-        text: "Cancel",
-        on: { click: () => dialog.close() },
-      }),
+      el("button", { class: "btn", type: "button", text: "Cancel", on: { click: () => dialog.close() } }),
       submitBtn,
     ),
   );
@@ -1259,34 +1369,33 @@ function openLauncherDialog(initialProjectId = "") {
     el(
       "div",
       { class: "dialog-head" },
-      el("h2", { class: "dialog-title", id: "work-launcher-title", text: "Start Work session" }),
-      el("button", {
-        class: "btn quiet sm",
-        type: "button",
-        text: "Close",
-        on: { click: () => dialog.close() },
-      }),
+      el("h2", { class: "dialog-title", id: "work-launcher-title", text: "Start a Work session" }),
+      el("button", { class: "btn quiet sm", type: "button", text: "Close", on: { click: () => dialog.close() } }),
     ),
     el("div", { class: "dialog-body" }, form),
   );
 
   syncHarnessButtons();
   syncPresets();
-  syncTrustButtons();
+  buildTrustOptions();
+  syncTrust();
   syncProjectWarnings();
   mountDialog(dialog);
 
-  if (!state.presets) {
-    fetchLocalPresets()
-      .then((res) => {
-        state.presets = res;
-        if (dialog.open) {
-          syncPresets();
-          syncProjectWarnings();
-        }
-      })
-      .catch(() => {});
-  }
+  // Ask again each time: the safety level may have changed at the computer since the page loaded.
+  fetchLocalPresets()
+    .then((res) => {
+      if (!res) return;
+      state.presets = res;
+      if (dialog.open && !submitting) {
+        syncPresets();
+        if (!trustTouched) selectedTrust = defaultTrust(savedTrust);
+        buildTrustOptions();
+        syncTrust();
+        syncProjectWarnings();
+      }
+    })
+    .catch(() => {});
 }
 
 function openProjectOptionsDialog(project) {
@@ -1317,10 +1426,7 @@ function openProjectOptionsDialog(project) {
     on: { click: () => setSandbox(true) },
   });
 
-  const backendLine = el("div", {
-    class: "work-sandbox-backend",
-    text: sandboxBackendLine(currentSandboxInfo()),
-  });
+  const backendLine = el("p", { class: "work-sandbox-backend", text: sandboxBackendLine(currentSandboxInfo()) });
   const blastSlot = el("div", { class: "work-blast-slot" });
   const errorSlot = el("div", { class: "work-dialog-error", attrs: { role: "alert" } });
 
@@ -1331,25 +1437,17 @@ function openProjectOptionsDialog(project) {
     onBtn.disabled = saving;
     backendLine.textContent = sandboxBackendLine(currentSandboxInfo());
     clear(blastSlot);
-    if (!sandboxOn) {
-      const autoProfile =
-        project.last_profile && project.last_profile.trust_mode === "experienced_engineer";
-      if (autoProfile) {
-        blastSlot.append(
-          notice(
-            "warn",
-            "This project's last profile uses Experienced Engineer (Auto) with Sandbox off. Routine commands can write outside this project folder.",
-            { title: "Higher blast radius" },
-          ),
-        );
-      } else {
-        blastSlot.append(
-          el("p", {
-            class: "hint",
-            text: "With Sandbox off and Experienced Engineer (Auto), commands can write anywhere your account can reach.",
-          }),
-        );
-      }
+    const autoProfile = project.last_profile && project.last_profile.trust_mode === "experienced_engineer";
+    if (!sandboxOn && autoProfile) {
+      blastSlot.append(
+        notice(
+          "warn",
+          "This project's last session used " +
+            trustLabel("experienced_engineer") +
+            " with the sandbox off, so routine commands could reach files outside the project.",
+          { title: "Higher blast radius" },
+        ),
+      );
     }
   }
 
@@ -1361,9 +1459,7 @@ function openProjectOptionsDialog(project) {
     try {
       const res = await patchProject(project.id, { sandbox_enabled: nextVal });
       const updated =
-        res && res.project && typeof res.project.sandbox_enabled === "boolean"
-          ? res.project.sandbox_enabled
-          : nextVal;
+        res && res.project && typeof res.project.sandbox_enabled === "boolean" ? res.project.sandbox_enabled : nextVal;
       sandboxOn = updated;
       project.sandbox_enabled = updated;
       state.lastHubJson = "";
@@ -1375,9 +1471,7 @@ function openProjectOptionsDialog(project) {
       saving = false;
       syncDialogState();
       clear(errorSlot);
-      errorSlot.append(
-        notice("danger", (err && err.message) || "Could not update sandbox setting."),
-      );
+      errorSlot.append(notice("danger", (err && err.message) || "Could not update the sandbox setting."));
     }
   }
 
@@ -1385,17 +1479,8 @@ function openProjectOptionsDialog(project) {
     el(
       "div",
       { class: "dialog-head" },
-      el("h2", {
-        class: "dialog-title",
-        id: "work-project-options-title",
-        text: project.name + " options",
-      }),
-      el("button", {
-        class: "btn quiet sm",
-        type: "button",
-        text: "Close",
-        on: { click: () => dialog.close() },
-      }),
+      el("h2", { class: "dialog-title", id: "work-project-options-title", text: project.name }),
+      el("button", { class: "btn quiet sm", type: "button", text: "Close", on: { click: () => dialog.close() } }),
     ),
     el(
       "div",
@@ -1406,35 +1491,30 @@ function openProjectOptionsDialog(project) {
         el("div", { class: "work-dialog-project-path mono", text: project.folder }),
         el(
           "div",
-          { class: "field" },
-          el("span", { class: "field-label", text: "Sandbox" }),
+          { class: "work-sandbox-row" },
+          el(
+            "div",
+            { class: "work-sandbox-copy-col" },
+            el("span", { class: "work-sandbox-title", id: "work-sandbox-title", text: SANDBOX_TITLE }),
+            el("p", { class: "work-sandbox-copy", text: SANDBOX_COPY }),
+          ),
           el(
             "div",
             {
               class: "segmented",
-              attrs: {
-                role: "group",
-                "aria-label": "Sandbox",
-                "data-sandbox-toggle": project.id,
-              },
+              attrs: { role: "group", "aria-labelledby": "work-sandbox-title", "data-sandbox-toggle": project.id },
             },
             offBtn,
             onBtn,
           ),
         ),
-        el("p", { class: "work-sandbox-copy", text: SANDBOX_COPY }),
         backendLine,
         blastSlot,
         errorSlot,
         el(
           "div",
           { class: "work-dialog-actions" },
-          el("button", {
-            class: "btn",
-            type: "button",
-            text: "Done",
-            on: { click: () => dialog.close() },
-          }),
+          el("button", { class: "btn", type: "button", text: "Done", on: { click: () => dialog.close() } }),
         ),
       ),
     ),
@@ -1463,6 +1543,7 @@ function mountSessionShell(host) {
   const titleEl = el("h1", { class: "work-session-title", text: "Work session" });
   const metaSlot = el("div", { class: "work-session-meta" });
   const headErrorSlot = el("div", { class: "work-head-error", attrs: { role: "alert" } });
+  const bannerSlot = el("div", { class: "work-session-banner", attrs: { "data-work-session-banner": "true" } });
 
   const interruptBtn = el("button", {
     class: "btn sm",
@@ -1472,7 +1553,7 @@ function mountSessionShell(host) {
     on: { click: () => handleInterruptSession() },
   });
   const endBtn = el("button", {
-    class: "btn sm danger",
+    class: "btn sm quiet",
     type: "button",
     text: "End session",
     attrs: { "data-session-end": "true" },
@@ -1482,10 +1563,7 @@ function mountSessionShell(host) {
     class: "btn sm work-drawer-toggle",
     type: "button",
     text: "Details",
-    attrs: {
-      "aria-expanded": "false",
-      "data-work-drawer-toggle": "true",
-    },
+    attrs: { "aria-expanded": "false", "data-work-drawer-toggle": "true" },
     on: {
       click: () => {
         state.drawerOpen = !state.drawerOpen;
@@ -1494,14 +1572,12 @@ function mountSessionShell(host) {
     },
   });
 
+  const earlierSlot = el("div", { class: "work-earlier", attrs: { "data-work-earlier": "true" } });
   const timelineSlot = el("div", {
     class: "work-timeline",
-    attrs: { "data-work-timeline": "true" },
+    attrs: { "data-work-timeline": "true", "aria-live": "off" },
   });
-  const pendingSlot = el("div", {
-    class: "work-pending-cards",
-    attrs: { "data-work-pending": "true" },
-  });
+  const pendingSlot = el("div", { class: "work-pending-cards", attrs: { "data-work-pending": "true" } });
 
   // Composer stays mounted in place so text and focus are never lost on updates.
   const queueBar = el("div", {
@@ -1513,8 +1589,8 @@ function mountSessionShell(host) {
     id: "work-composer-input",
     class: "work-composer-input",
     rows: 2,
-    placeholder: "Message the session…",
-    attrs: { "aria-label": "Session message" },
+    placeholder: "Message the agent…",
+    attrs: { "aria-label": "Message to the agent" },
     on: {
       input: (ev) => {
         state.composerDraft = ev.target.value;
@@ -1523,7 +1599,7 @@ function mountSessionShell(host) {
       },
       keydown: (ev) => {
         if (ev.key === "Escape") {
-          if (state.session && isSessionBusyStatus(state.session.status)) {
+          if (state.session && isSessionBusyStatus(state.session.status) && isLiveSession(state.session)) {
             ev.preventDefault();
             handleInterruptSession();
           }
@@ -1532,11 +1608,9 @@ function mountSessionShell(host) {
         if (ev.key === "Enter" && !ev.shiftKey && !ev.ctrlKey && !ev.metaKey) {
           if (ev.altKey) {
             ev.preventDefault();
-            const canSteer = Boolean(
-              state.session && state.session.capabilities && state.session.capabilities.steer,
-            );
+            const canSteer = Boolean(state.session && state.session.capabilities && state.session.capabilities.steer);
             if (!canSteer) {
-              state.composerError = "This harness cannot steer mid-turn. Press Enter to queue instead.";
+              state.composerError = "This agent cannot change course mid-turn. Press Enter to queue instead.";
               syncComposerButtons();
               return;
             }
@@ -1544,16 +1618,14 @@ function mountSessionShell(host) {
             return;
           }
           ev.preventDefault();
-          const mode =
-            state.session && isSessionBusyStatus(state.session.status) ? "queue" : "send";
-          handleComposerSubmit(mode);
+          handleComposerSubmit(composerMode());
         }
       },
     },
   });
   const composerHint = el("div", { class: "work-composer-hint" });
   const stopBtn = el("button", {
-    class: "btn sm danger",
+    class: "btn sm",
     type: "button",
     text: "Stop",
     hidden: true,
@@ -1572,13 +1644,7 @@ function mountSessionShell(host) {
     type: "button",
     text: "Send",
     attrs: { "data-composer-send": "true" },
-    on: {
-      click: () => {
-        const mode =
-          state.session && isSessionBusyStatus(state.session.status) ? "queue" : "send";
-        handleComposerSubmit(mode);
-      },
-    },
+    on: { click: () => handleComposerSubmit(composerMode()) },
   });
   const composerErrorEl = el("div", {
     class: "work-composer-error",
@@ -1601,14 +1667,8 @@ function mountSessionShell(host) {
 
   // Side pane / drawer
   const tasksSlot = el("div", { class: "work-side-section", attrs: { "data-side-section": "tasks" } });
-  const sideQueueSlot = el("div", {
-    class: "work-side-section",
-    attrs: { "data-side-section": "queue" },
-  });
-  const proofsSlot = el("div", {
-    class: "work-side-section",
-    attrs: { "data-side-section": "proofs" },
-  });
+  const sideQueueSlot = el("div", { class: "work-side-section", attrs: { "data-side-section": "queue" } });
+  const proofsSlot = el("div", { class: "work-side-section", attrs: { "data-side-section": "proofs" } });
   const infoSlot = el("div", { class: "work-side-section", attrs: { "data-side-section": "info" } });
 
   const sidePane = el(
@@ -1642,7 +1702,7 @@ function mountSessionShell(host) {
     el(
       "div",
       { class: "work-main-col" },
-      el("div", { class: "work-stream-col" }, timelineSlot, pendingSlot, composer),
+      el("div", { class: "work-stream-col" }, earlierSlot, timelineSlot, pendingSlot, composer),
     ),
     sidePane,
   );
@@ -1656,13 +1716,14 @@ function mountSessionShell(host) {
       el(
         "div",
         { class: "work-session-head-top" },
-        el("a", { class: "back-link", href: "#/work", text: "← Work" }),
+        el("a", { class: "back-link", href: "#/work", text: "‹ Work" }),
         el("div", { class: "work-session-head-actions" }, drawerBtn, interruptBtn, endBtn),
       ),
       titleEl,
       metaSlot,
       headErrorSlot,
     ),
+    bannerSlot,
     layout,
   );
 
@@ -1673,10 +1734,12 @@ function mountSessionShell(host) {
     titleEl,
     metaSlot,
     headErrorSlot,
+    bannerSlot,
     interruptBtn,
     endBtn,
     drawerBtn,
     layout,
+    earlierSlot,
     timelineSlot,
     pendingSlot,
     queueBar,
@@ -1693,21 +1756,28 @@ function mountSessionShell(host) {
   };
 }
 
+function composerMode() {
+  return state.session && isLiveSession(state.session) && isSessionBusyStatus(state.session.status) ? "queue" : "send";
+}
+
 function syncDrawerState() {
   const slots = state.sessionSlots;
   if (!slots) return;
   slots.layout.setAttribute("data-drawer-open", state.drawerOpen ? "true" : "false");
   slots.drawerBtn.setAttribute("aria-expanded", state.drawerOpen ? "true" : "false");
-  const count = state.todos.length + state.queue.length + collectProofs().length;
-  slots.drawerBtn.textContent = state.drawerOpen
-    ? "Hide details"
-    : count > 0
-      ? "Details (" + count + ")"
-      : "Details";
+  slots.drawerBtn.textContent = state.drawerOpen ? "Hide details" : "Details";
 }
 
 function sortedEvents() {
   return Array.from(state.eventsBySeq.values()).sort((a, b) => (a.seq || 0) - (b.seq || 0));
+}
+
+function firstLoadedSeq() {
+  let min = 0;
+  for (const seq of state.eventsBySeq.keys()) {
+    if (seq > 0 && (min === 0 || seq < min)) min = seq;
+  }
+  return min;
 }
 
 function collectProofs() {
@@ -1742,10 +1812,7 @@ function buildProofCard(proof) {
 
   const card = el(
     "article",
-    {
-      class: "work-proof-card",
-      attrs: { "data-proof-status": status },
-    },
+    { class: "work-proof-card", attrs: { "data-proof-status": status } },
     el(
       "div",
       { class: "work-proof-head" },
@@ -1777,12 +1844,10 @@ function buildProofCard(proof) {
           el(
             "div",
             { class: "work-proof-check-head" },
-            el("span", { class: "work-proof-check-cmd", text: c.command || "Check" }),
+            el("code", { class: "work-proof-check-cmd", text: c.command || "Check" }),
             outcomeChip,
           ),
-          c.output_excerpt
-            ? el("div", { class: "work-proof-check-excerpt", text: c.output_excerpt })
-            : null,
+          c.output_excerpt ? el("div", { class: "work-proof-check-excerpt", text: c.output_excerpt }) : null,
         ),
       );
     }
@@ -1793,91 +1858,425 @@ function buildProofCard(proof) {
     const names = artifacts
       .map((a) => (typeof a === "string" ? a : a.path || a.screenshot_path || a.url || "artifact"))
       .join(", ");
-    card.append(el("div", { class: "work-proof-artifacts", text: "Artifacts: " + names }));
-  } else {
-    card.append(el("div", { class: "work-proof-artifacts", text: "No artifacts recorded." }));
+    card.append(el("div", { class: "work-proof-artifacts", text: "Files: " + names }));
   }
   return card;
 }
 
-function summarizeToolArgs(toolName, args, intent) {
-  if (intent && String(intent).trim()) return String(intent).trim();
-  if (!args) return "";
-  if (typeof args === "string") return args.trim();
-  if (typeof args === "object") {
-    const pick = args.command || args.path || args.file || args.query || args.pattern || args.url;
-    if (typeof pick === "string" && pick.trim()) return pick.trim();
-    try {
-      return JSON.stringify(args);
-    } catch (_err) {
-      return "";
+// ---------------------------------------------------------------------------
+// Timeline: tool calls in plain words
+// ---------------------------------------------------------------------------
+
+function firstLine(text, max = 90) {
+  const line = String(text || "").split("\n").find((l) => l.trim()) || "";
+  const clean = line.trim();
+  return clean.length > max ? clean.slice(0, max - 1) + "…" : clean;
+}
+
+function argsObject(args) {
+  return args && typeof args === "object" && !Array.isArray(args) ? args : {};
+}
+
+function pickString(obj, keys) {
+  for (const k of keys) {
+    const v = obj[k];
+    if (typeof v === "string" && v.trim()) return v.trim();
+  }
+  return "";
+}
+
+function toolPath(args) {
+  const a = argsObject(args);
+  const direct = pickString(a, ["path", "file_path", "file", "filename", "target", "notebook_path"]);
+  if (direct) return direct;
+  // OMP hash-anchored edits start with "[file#HASH]".
+  const input = typeof a.input === "string" ? a.input : typeof args === "string" ? args : "";
+  const m = /^\s*\[([^\]#\n]+)#?[^\]\n]*\]/.exec(input);
+  return m ? m[1].trim() : "";
+}
+
+function shortPath(path) {
+  const clean = String(path || "");
+  const parts = clean.split("/").filter(Boolean);
+  if (parts.length <= 3) return clean;
+  return "…/" + parts.slice(-2).join("/");
+}
+
+function stripScheme(url) {
+  return String(url || "").replace(/^[a-z][a-z0-9+.-]*:\/\//i, "");
+}
+
+function toolKind(name) {
+  const n = String(name || "").toLowerCase();
+  if (["bash", "shell", "exec", "run", "run_command", "terminal", "command", "sh"].includes(n)) return "command";
+  if (["read", "read_file", "view", "cat", "open_file"].includes(n)) return "read";
+  if (["edit", "edit_file", "str_replace", "str_replace_editor", "apply_patch", "patch", "multi_edit", "multiedit"].includes(n)) return "edit";
+  if (["write", "write_file", "create", "create_file"].includes(n)) return "write";
+  if (["grep", "search", "rg", "ripgrep", "search_files"].includes(n)) return "search";
+  if (["find", "glob", "ls", "list", "list_dir", "list_files"].includes(n)) return "list";
+  if (["fetch", "web_fetch", "webfetch", "browse", "open_url"].includes(n)) return "fetch";
+  if (["web_search", "websearch", "search_web"].includes(n)) return "websearch";
+  if (["todo", "todowrite", "todo_write", "todos", "update_plan"].includes(n)) return "todo";
+  if (["eval", "python", "run_code", "notebook"].includes(n)) return "script";
+  if (["commit", "git_commit"].includes(n)) return "commit";
+  if (["task", "agent", "subagent", "spawn"].includes(n)) return "helper";
+  if (["ask", "question", "ask_user"].includes(n)) return "ask";
+  return "other";
+}
+
+function humanToolName(name) {
+  const clean = String(name || "a tool").replace(/[_-]+/g, " ").trim();
+  return clean || "a tool";
+}
+
+// Returns { lead, code, rest } so commands can be shown in code type: "Ran `npm test`".
+function describeTool(item) {
+  const a = argsObject(item.args);
+  const done = item.done;
+  const kind = toolKind(item.toolName);
+  const path = toolPath(item.args);
+  const intent = typeof item.intent === "string" ? item.intent.trim() : "";
+  switch (kind) {
+    case "command": {
+      const cmd = pickString(a, ["command", "cmd", "script"]) || (typeof item.args === "string" ? item.args : "");
+      if (!cmd) return { lead: done ? "Ran a command" : "Running a command" };
+      return { lead: done ? "Ran" : "Running", code: firstLine(cmd, 80) };
+    }
+    case "read":
+      return { lead: (done ? "Read " : "Reading ") + (path ? shortPath(path) : "a file") };
+    case "edit":
+      return { lead: (done ? "Edited " : "Editing ") + (path ? shortPath(path) : "a file") };
+    case "write":
+      return { lead: (done ? "Wrote " : "Writing ") + (path ? shortPath(path) : "a file") };
+    case "search": {
+      const q = pickString(a, ["pattern", "query", "regex", "q"]);
+      return q ? { lead: done ? "Searched for" : "Searching for", code: firstLine(q, 60) } : { lead: done ? "Searched the code" : "Searching the code" };
+    }
+    case "list": {
+      const pattern = pickString(a, ["pattern", "glob"]);
+      if (pattern) return { lead: done ? "Looked for files matching" : "Looking for files matching", code: firstLine(pattern, 60) };
+      return { lead: (done ? "Listed " : "Listing ") + (path ? shortPath(path) : "files") };
+    }
+    case "fetch": {
+      const url = pickString(a, ["url", "uri", "href"]);
+      return { lead: (done ? "Opened " : "Opening ") + (url ? firstLine(stripScheme(url), 70) : "a web page") };
+    }
+    case "websearch": {
+      const q = pickString(a, ["query", "q"]);
+      return { lead: (done ? "Searched the web for " : "Searching the web for ") + (q ? "“" + firstLine(q, 60) + "”" : "an answer") };
+    }
+    case "todo": {
+      if (Array.isArray(a.items) || Array.isArray(a.todos)) {
+        const n = (a.items || a.todos).length;
+        return { lead: "Planned " + plural(n, "task", "tasks") };
+      }
+      const task = pickString(a, ["task", "title", "content"]);
+      const op = String(a.op || a.action || "").toLowerCase();
+      if (task && (op === "done" || op === "complete" || op === "completed")) return { lead: "Finished “" + firstLine(task, 60) + "”" };
+      if (task && (op === "start" || op === "in_progress")) return { lead: "Started “" + firstLine(task, 60) + "”" };
+      return { lead: "Updated the task list" };
+    }
+    case "script":
+      return { lead: intent || (done ? "Ran a short script" : "Running a short script") };
+    case "commit": {
+      const msg = pickString(a, ["message", "msg", "title"]);
+      return msg ? { lead: done ? "Committed" : "Committing", code: firstLine(msg, 60) } : { lead: done ? "Made a commit" : "Making a commit" };
+    }
+    case "helper": {
+      const what = pickString(a, ["description", "task", "prompt"]);
+      return { lead: (done ? "Asked a helper to " : "Asking a helper to ") + (what ? firstLine(what, 60).replace(/^[A-Z]/, (c) => c.toLowerCase()) : "help") };
+    }
+    case "ask":
+      return { lead: "Asked you a question" };
+    default:
+      if (intent) return { lead: intent };
+      return { lead: (done ? "Used " : "Using ") + humanToolName(item.toolName) };
+  }
+}
+
+function contentText(value) {
+  if (Array.isArray(value)) {
+    const texts = value
+      .map((part) => (part && typeof part === "object" && typeof part.text === "string" ? part.text : typeof part === "string" ? part : ""))
+      .filter(Boolean);
+    if (texts.length) return texts.join("\n");
+  }
+  return "";
+}
+
+// Turns any tool result into plain text or a small list; never raw JSON unless nothing else fits.
+function outputNode(result) {
+  if (result === undefined || result === null || result === "") return null;
+  let text = "";
+  if (typeof result === "string") text = result;
+  else if (typeof result === "number" || typeof result === "boolean") text = String(result);
+  else if (Array.isArray(result)) text = contentText(result) || result.map((r) => (typeof r === "string" ? r : "")).filter(Boolean).join("\n");
+  else if (typeof result === "object") {
+    text = contentText(result.content) || pickString(result, ["text", "output", "stdout", "message", "result"]);
+    if (!text) {
+      const pairs = [];
+      for (const [k, v] of Object.entries(result)) {
+        if (v === null || v === undefined || typeof v === "object") continue;
+        pairs.push([humanToolName(k).replace(/^./, (c) => c.toUpperCase()), String(v)]);
+      }
+      if (pairs.length) return kv(pairs);
+      try {
+        text = JSON.stringify(result, null, 2);
+      } catch (_err) {
+        text = String(result);
+      }
     }
   }
-  return String(toolName || "");
-}
-
-function formatPreValue(val) {
-  if (val === undefined || val === null) return "";
-  if (typeof val === "string") return val;
-  try {
-    return JSON.stringify(val, null, 2);
-  } catch (_err) {
-    return String(val);
+  if (!text.trim()) return null;
+  let note = null;
+  if (text.length > OUTPUT_MAX_CHARS) {
+    text = text.slice(-OUTPUT_MAX_CHARS);
+    note = el("p", { class: "work-tool-note", text: "Showing the end of a long output." });
   }
+  return el("div", null, note, el("pre", { class: "work-code-pre", text }));
 }
 
-function buildTimelineBlocks(events) {
+function argsListNode(args) {
+  if (args === null || args === undefined) return null;
+  if (typeof args === "string") return args.trim() ? el("pre", { class: "work-code-pre", text: args }) : null;
+  const pairs = [];
+  for (const [k, v] of Object.entries(argsObject(args))) {
+    if (v === null || v === undefined || v === "") continue;
+    let shown = "";
+    if (typeof v === "string") shown = v;
+    else if (typeof v === "number" || typeof v === "boolean") shown = String(v);
+    else if (Array.isArray(v) && v.every((x) => typeof x === "string")) shown = v.join("\n");
+    else continue;
+    pairs.push([humanToolName(k).replace(/^./, (c) => c.toUpperCase()), el("span", { class: "work-kv-value", text: shown })]);
+  }
+  return pairs.length ? kv(pairs) : null;
+}
+
+function toolBodyNodes(item) {
+  const a = argsObject(item.args);
+  const kind = toolKind(item.toolName);
+  const nodes = [];
+  if (kind === "command") {
+    const cmd = pickString(a, ["command", "cmd", "script"]) || (typeof item.args === "string" ? item.args : "");
+    if (cmd) nodes.push(el("pre", { class: "work-code-pre work-code-cmd", text: "$ " + cmd }));
+  } else if (kind === "edit") {
+    const input = typeof a.input === "string" ? a.input : "";
+    const oldText = pickString(a, ["old_text", "old_string", "old"]);
+    const newText = pickString(a, ["new_text", "new_string", "new"]);
+    const patch = pickString(a, ["patch", "diff"]);
+    let diff = "";
+    if (input) diff = input.replace(/^\s*\[[^\]\n]*\]\s*\n?/, "");
+    else if (patch) diff = patch;
+    else if (oldText || newText) {
+      diff =
+        oldText.split("\n").map((l) => "- " + l).join("\n") +
+        "\n" +
+        newText.split("\n").map((l) => "+ " + l).join("\n");
+    }
+    if (diff.trim()) nodes.push(el("pre", { class: "work-code-pre work-code-diff", text: diff }));
+  } else if (kind === "write") {
+    const content = pickString(a, ["content", "text", "data"]);
+    if (content) {
+      const lines = content.split("\n");
+      const shown = lines.length > 40 ? lines.slice(0, 40).join("\n") + "\n…" : content;
+      nodes.push(el("pre", { class: "work-code-pre", text: shown }));
+    }
+  } else if (!["read", "todo", "list", "search", "fetch", "websearch"].includes(kind)) {
+    const list = argsListNode(item.args);
+    if (list) nodes.push(list);
+  }
+  if (item.done) {
+    const out = outputNode(item.result);
+    if (out) nodes.push(out);
+  } else {
+    nodes.push(el("p", { class: "work-tool-note", text: "Still running…" }));
+  }
+  return nodes;
+}
+
+function toolLineNode(desc) {
+  return el(
+    "span",
+    { class: "work-tool-line" },
+    desc.lead,
+    desc.code ? " " : null,
+    desc.code ? el("code", { class: "work-tool-code", text: desc.code }) : null,
+  );
+}
+
+function toolStateText(item) {
+  return !item.done ? "Running" : item.isError ? "Failed" : "Done";
+}
+
+function buildDisclosure(key, summaryChildren, bodyNodes, attrs = {}) {
+  const hasBody = bodyNodes.length > 0;
+  if (!hasBody) {
+    return el("div", { class: "work-tool work-tool-static", attrs }, el("div", { class: "work-tool-summary" }, summaryChildren));
+  }
+  return el(
+    "details",
+    {
+      class: "work-tool",
+      open: state.openDetails.has(key),
+      attrs,
+      on: {
+        toggle: (ev) => {
+          if (ev.target.open) state.openDetails.add(key);
+          else state.openDetails.delete(key);
+        },
+      },
+    },
+    el("summary", { class: "work-tool-summary" }, summaryChildren, el("span", { class: "work-tool-chev", attrs: { "aria-hidden": "true" } })),
+    el("div", { class: "work-tool-body" }, bodyNodes),
+  );
+}
+
+function buildToolRow(item) {
+  const stateKey = !item.done ? "running" : item.isError ? "error" : "ok";
+  const summaryChildren = [
+    el("span", { class: "work-tool-dot", attrs: { "aria-hidden": "true", "data-state": stateKey } }),
+    toolLineNode(describeTool(item)),
+    el("span", { class: "sr-only", text: " (" + toolStateText(item) + ")" }),
+    item.isError ? el("span", { class: "work-tool-failed", text: "Failed" }) : null,
+  ];
+  const body = toolKind(item.toolName) === "todo" && !item.isError ? [] : toolBodyNodes(item);
+  return buildDisclosure(item.key, summaryChildren, body, {
+    "data-tool-call-id": item.callId,
+    "data-tool-error": item.isError ? "true" : "false",
+    "data-tool-state": stateKey,
+    "data-tool-kind": toolKind(item.toolName),
+  });
+}
+
+function buildReadGroupRow(items) {
+  const key = "reads-" + items[0].callId;
+  const summaryChildren = [
+    el("span", { class: "work-tool-dot", attrs: { "aria-hidden": "true", "data-state": "ok" } }),
+    el("span", { class: "work-tool-line", text: "Read " + plural(items.length, "file", "files") }),
+  ];
+  const list = el("ul", { class: "work-read-list" });
+  for (const it of items) {
+    list.append(el("li", { class: "mono", text: toolPath(it.args) || humanToolName(it.toolName) }));
+  }
+  return buildDisclosure(key, summaryChildren, [list], {
+    "data-tool-call-id": items[0].callId,
+    "data-tool-error": "false",
+    "data-tool-state": "ok",
+    "data-tool-kind": "read-group",
+  });
+}
+
+function autoNoun(tool) {
+  const kind = toolKind(tool);
+  if (kind === "command" || kind === "script") return ["command", "commands"];
+  if (kind === "edit" || kind === "write") return ["file change", "file changes"];
+  if (kind === "commit") return ["commit", "commits"];
+  return ["step", "steps"];
+}
+
+function autoApprovalText(tools) {
+  const counts = new Map();
+  const order = [];
+  for (const t of tools) {
+    const [one, many] = autoNoun(t);
+    if (!counts.has(one)) {
+      counts.set(one, { n: 0, many });
+      order.push(one);
+    }
+    counts.get(one).n += 1;
+  }
+  const words = order.map((one) => {
+    const c = counts.get(one);
+    return plural(c.n, one, c.many);
+  });
+  return "Approved automatically: " + joinWords(words) + ".";
+}
+
+function buildActivity(block) {
+  const box = el("div", { class: "work-activity", attrs: { "data-work-activity": "true" } });
+  let readRun = [];
+  const flushReads = () => {
+    if (!readRun.length) return;
+    box.append(readRun.length === 1 ? buildToolRow(readRun[0]) : buildReadGroupRow(readRun));
+    readRun = [];
+  };
+  for (const item of block.items) {
+    if (toolKind(item.toolName) === "read" && item.done && !item.isError) {
+      readRun.push(item);
+      continue;
+    }
+    flushReads();
+    box.append(buildToolRow(item));
+  }
+  flushReads();
+  const nodes = [];
+  if (box.childNodes.length) nodes.push(box);
+  if (block.autos.length) {
+    nodes.push(el("p", { class: "work-auto-note", attrs: { "data-work-auto-approved": String(block.autos.length) }, text: autoApprovalText(block.autos) }));
+  }
+  return nodes;
+}
+
+// ---------------------------------------------------------------------------
+// Timeline: blocks from events
+// ---------------------------------------------------------------------------
+
+function buildTimelineBlocks(events, session) {
   const blocks = [];
   const toolByCallId = new Map();
+  const approvalInfo = new Map();
+  const questionInfo = new Map();
+  let activity = null;
+  let prevStatus = "";
+
+  const closeActivity = () => {
+    activity = null;
+  };
+  const ensureActivity = (seq) => {
+    if (!activity) {
+      activity = { type: "activity", key: "act-" + seq, items: [], autos: [] };
+      blocks.push(activity);
+    }
+    return activity;
+  };
+  const push = (block) => {
+    closeActivity();
+    blocks.push(block);
+  };
 
   for (const ev of events) {
     const kind = ev.kind || "";
     const p = ev.payload && typeof ev.payload === "object" ? ev.payload : {};
+    const seq = Number(ev.seq) || 0;
     const prev = blocks.length ? blocks[blocks.length - 1] : null;
 
     if (kind === "user_message") {
-      blocks.push({
-        type: "user",
-        seq: ev.seq,
-        mode: p.mode || "send",
-        message: p.message || "",
-        created_at: ev.created_at,
-      });
+      push({ type: "user", key: "user-" + seq, mode: p.mode || "send", message: p.message || "" });
+    } else if (kind === "thinking_text") {
+      const text = typeof p.text === "string" ? p.text : "";
+      if (text.trim()) push({ type: "thinking", key: "thinking-" + seq, text, live: false });
     } else if (kind === "thinking_delta") {
       const delta = typeof p.delta === "string" ? p.delta : "";
       if (!delta) continue;
-      if (prev && prev.type === "thinking" && (!p.message_id || prev.messageId === p.message_id)) {
+      if (prev && prev.type === "thinking" && prev.live && (!p.message_id || prev.messageId === p.message_id)) {
         prev.text += delta;
       } else {
-        blocks.push({
-          type: "thinking",
-          key: "thinking-" + ev.seq,
-          messageId: p.message_id || "",
-          text: delta,
-        });
+        push({ type: "thinking", key: "thinking-" + seq, messageId: p.message_id || "", text: delta, live: true });
       }
+    } else if (kind === "assistant_text") {
+      const text = typeof p.text === "string" ? p.text : "";
+      if (text.trim()) push({ type: "assistant", key: "assistant-" + seq, text, streaming: false });
     } else if (kind === "text_delta") {
       const delta = typeof p.delta === "string" ? p.delta : "";
       if (!delta) continue;
-      if (
-        prev &&
-        prev.type === "assistant" &&
-        !prev.closed &&
-        (!p.message_id || prev.messageId === p.message_id)
-      ) {
+      if (prev && prev.type === "assistant" && prev.streaming && (!p.message_id || prev.messageId === p.message_id)) {
         prev.text += delta;
       } else {
-        blocks.push({
-          type: "assistant",
-          key: "assistant-" + ev.seq,
-          messageId: p.message_id || "",
-          text: delta,
-        });
+        push({ type: "assistant", key: "assistant-" + seq, messageId: p.message_id || "", text: delta, streaming: true });
       }
     } else if (kind === "tool_start") {
-      const callId = String(p.tool_call_id || "seq-" + ev.seq);
-      const block = {
-        type: "tool",
+      const callId = String(p.tool_call_id || "seq-" + seq);
+      const item = {
         key: "tool-" + callId,
         callId,
         toolName: p.tool_name || "tool",
@@ -1887,18 +2286,17 @@ function buildTimelineBlocks(events) {
         isError: false,
         done: false,
       };
-      toolByCallId.set(callId, block);
-      blocks.push(block);
+      toolByCallId.set(callId, item);
+      ensureActivity(seq).items.push(item);
     } else if (kind === "tool_end") {
-      const callId = String(p.tool_call_id || "seq-" + ev.seq);
+      const callId = String(p.tool_call_id || "seq-" + seq);
       const existing = toolByCallId.get(callId);
       if (existing) {
         existing.result = p.result;
         existing.isError = Boolean(p.is_error);
         existing.done = true;
       } else {
-        const block = {
-          type: "tool",
+        const item = {
           key: "tool-" + callId,
           callId,
           toolName: p.tool_name || "tool",
@@ -1908,101 +2306,193 @@ function buildTimelineBlocks(events) {
           isError: Boolean(p.is_error),
           done: true,
         };
-        toolByCallId.set(callId, block);
-        blocks.push(block);
+        toolByCallId.set(callId, item);
+        ensureActivity(seq).items.push(item);
       }
-    } else if (kind === "proof") {
-      blocks.push({ type: "proof", seq: ev.seq, proof: { ...p, created_at: ev.created_at } });
-    } else if (kind === "error") {
-      blocks.push({ type: "error", seq: ev.seq, message: p.message || "An error occurred." });
-    } else if (kind === "turn_end") {
-      if (p.status === "aborted") {
-        blocks.push({ type: "milestone", seq: ev.seq, text: "Turn stopped." });
-      } else if (prev && prev.type === "assistant") {
-        prev.closed = true;
-      }
+    } else if (kind === "approval_request") {
+      approvalInfo.set(String(p.request_id || ""), p);
+    } else if (kind === "question") {
+      questionInfo.set(String(p.request_id || ""), p);
     } else if (kind === "status") {
       const st = String(p.state || "").toLowerCase();
-      if (
-        st === "approval_decided" ||
-        st === "question_answered" ||
-        st === "policy_auto_approved" ||
-        st === "interrupt_requested" ||
-        st === "ended"
-      ) {
-        blocks.push({ type: "milestone", seq: ev.seq, text: p.text || st });
+      if (st === "policy_auto_approved") {
+        ensureActivity(seq).autos.push(p.tool_name || "");
+      } else if (st === "approval_decided") {
+        const info = approvalInfo.get(String(p.request_id || "")) || {};
+        const what = info.summary || info.title || "a " + humanToolName(p.tool_name || info.tool_name) + " step";
+        const decision = String(p.decision || "").toLowerCase();
+        const text =
+          decision === "deny"
+            ? "You denied: " + what
+            : decision === "allow_session"
+              ? "You approved for this session: " + what
+              : "You approved: " + what;
+        push({ type: "milestone", key: "m-" + seq, text });
+      } else if (st === "question_answered") {
+        const q = questionInfo.get(String(p.request_id || "")) || {};
+        const raw = String(p.text || "");
+        const secret =
+          Boolean(q.secret) ||
+          (Array.isArray(q.fields) && q.fields.some((f) => f && f.kind === "password"));
+        let text = "You answered the question.";
+        if (/skipped|cancel/i.test(raw) || state.skippedQuestions.has(String(p.request_id || ""))) {
+          text = "You skipped the question.";
+        } else if (!secret && /^Answered: /.test(raw)) {
+          text = "You answered: " + raw.slice("Answered: ".length);
+        }
+        push({ type: "milestone", key: "m-" + seq, text });
+      } else if (st === "expired") {
+        push({ type: "milestone", key: "m-" + seq, text: p.text || "Pending requests expired when Eva restarted." });
+      } else if (st === "context_lost") {
+        push({
+          type: "milestone",
+          key: "m-" + seq,
+          note: st,
+          text: p.text || "The agent could not find its earlier conversation, so it starts fresh.",
+        });
+      } else if (st === "handled_without_turn") {
+        push({
+          type: "milestone",
+          key: "m-" + seq,
+          note: st,
+          text: p.text || "The agent handled this command without starting a turn.",
+        });
+      } else if (st === "command_output") {
+        const out = String(p.text || "").replace(/\s+$/, "");
+        if (out.trim()) push({ type: "output", key: "out-" + seq, text: out });
       }
+    } else if (kind === "session_status") {
+      const st = String(p.status || "").toLowerCase();
+      if (st === "interrupted") {
+        push({ type: "milestone", key: "m-" + seq, tone: "warn", text: "Eva restarted here, so the session stopped." });
+      } else if (st === "failed") {
+        push({ type: "milestone", key: "m-" + seq, tone: "danger", text: "The agent stopped unexpectedly." });
+      } else if (st === "ended") {
+        push({ type: "milestone", key: "m-" + seq, text: "Session ended." });
+      } else if (st === "starting" && (prevStatus === "interrupted" || prevStatus === "failed")) {
+        push({ type: "milestone", key: "m-" + seq, text: "Resumed." });
+      }
+      if (st) prevStatus = st;
+    } else if (kind === "proof") {
+      push({ type: "proof", key: "proof-" + seq, proof: { ...p, created_at: ev.created_at } });
+    } else if (kind === "error") {
+      push({ type: "error", key: "error-" + seq, message: p.message || "Something went wrong." });
+    } else if (kind === "turn_end") {
+      if (p.status === "aborted") {
+        push({ type: "milestone", key: "m-" + seq, text: "You stopped this turn." });
+      }
+      for (let i = blocks.length - 1; i >= 0; i -= 1) {
+        const b = blocks[i];
+        if (b.type === "user") break;
+        if ((b.type === "assistant" || b.type === "thinking") && (b.streaming || b.live)) {
+          b.streaming = false;
+          b.live = false;
+        }
+      }
+    }
+  }
+
+  // The newest unfinished text is the message being typed while the agent works.
+  const typing = Boolean(session && isLiveSession(session) && isSessionBusyStatus(session.status));
+  for (let i = blocks.length - 1; i >= 0; i -= 1) {
+    const b = blocks[i];
+    if (b.type === "user") break;
+    if (b.type === "assistant" && b.streaming) {
+      b.typing = typing;
+      break;
     }
   }
   return blocks;
 }
 
-function renderSessionHeader() {
+function buildUserBlock(block) {
+  const modeText = block.mode === "steer" ? "Changed course" : block.mode === "queue" ? "Queued" : "";
+  return el(
+    "article",
+    { class: "work-user-msg", attrs: { "data-event-kind": "user_message" } },
+    modeText ? el("div", { class: "work-msg-head", text: modeText }) : null,
+    el("div", { class: "work-user-text", text: block.message }),
+  );
+}
+
+function buildThinkingBlock(block) {
+  return el(
+    "details",
+    {
+      class: "work-thinking",
+      open: state.openDetails.has(block.key),
+      attrs: { "data-thinking-key": block.key },
+      on: {
+        toggle: (ev) => {
+          if (ev.target.open) state.openDetails.add(block.key);
+          else state.openDetails.delete(block.key);
+        },
+      },
+    },
+    el(
+      "summary",
+      { class: "work-thinking-summary" },
+      el("span", { text: block.live ? "Thinking…" : "Thinking" }),
+      el("span", { class: "work-tool-chev", attrs: { "aria-hidden": "true" } }),
+    ),
+    el("div", { class: "work-thinking-body", text: block.text }),
+  );
+}
+
+function buildAssistantBlock(block) {
+  const mdWrap = el("div", { class: "md-body" });
+  mdWrap.append(renderMarkdown(block.text));
+  const article = el(
+    "article",
+    {
+      class: "work-assistant-msg" + (block.typing ? " is-typing" : ""),
+      attrs: { "data-event-kind": "assistant", "data-typing": block.typing ? "true" : "false" },
+    },
+    mdWrap,
+  );
+  if (block.typing) {
+    article.append(
+      el("span", { class: "work-typing", attrs: { "aria-hidden": "true" } }, el("span"), el("span"), el("span")),
+      el("span", { class: "sr-only", text: "The agent is still writing." }),
+    );
+  }
+  return article;
+}
+
+function renderEarlierControl() {
   const slots = state.sessionSlots;
   if (!slots) return;
-  const s = state.session;
-
-  slots.titleEl.textContent = s ? s.title || s.id : state.sessionError ? "Session unavailable" : "Loading session…";
-
-  clear(slots.metaSlot);
-  if (s) {
-    const st = statusInfo(s.status);
-    if (s.project_id) {
-      slots.metaSlot.append(
-        el("a", {
-          class: "link",
-          href: "#/work/p/" + encodeURIComponent(s.project_id),
-          text: s.project_name || s.project_id,
-        }),
-      );
-    } else if (s.project_name) {
-      slots.metaSlot.append(el("span", { text: s.project_name }));
-    }
-    slots.metaSlot.append(el("span", { class: "work-meta-sep", text: "·", attrs: { "aria-hidden": "true" } }));
-    slots.metaSlot.append(el("span", { text: harnessLabel(s.harness) }));
-    if (s.preset) {
-      slots.metaSlot.append(el("span", { class: "work-meta-sep", text: "·", attrs: { "aria-hidden": "true" } }));
-      slots.metaSlot.append(el("span", { text: s.preset }));
-    }
-    slots.metaSlot.append(chip(trustLabel(s.trust_mode)));
-    slots.metaSlot.append(sandboxBadge(Boolean(s.sandbox_enabled)));
-    slots.metaSlot.append(chip(st.label, st.chipKind));
-    if (state.reconnecting) {
-      slots.metaSlot.append(chip("Reconnecting…", "warn"));
-    }
-  }
-
-  const ended = !s || s.status === "ended";
-  const busy = s ? isSessionBusyStatus(s.status) : false;
-  const canInterrupt = Boolean(
-    s && (!s.capabilities || s.capabilities.interrupt !== false) && busy,
+  clear(slots.earlierSlot);
+  if (!state.session || !state.hasMoreBefore) return;
+  slots.earlierSlot.append(
+    el("button", {
+      class: "btn sm work-earlier-btn",
+      type: "button",
+      disabled: state.loadingEarlier,
+      text: state.loadingEarlier ? "Loading…" : "Show earlier",
+      attrs: { "data-work-show-earlier": "true" },
+      on: { click: () => loadEarlier() },
+    }),
   );
-  slots.interruptBtn.disabled = !canInterrupt || state.headerActionBusy === "interrupt";
-  slots.interruptBtn.textContent = state.headerActionBusy === "interrupt" ? "Stopping…" : "Interrupt";
-  slots.endBtn.disabled = ended || state.headerActionBusy === "end";
-  slots.endBtn.textContent =
-    state.headerActionBusy === "end" ? "Ending…" : ended ? "Ended" : "End session";
-
-  clear(slots.headErrorSlot);
-  if (state.headerError) {
-    slots.headErrorSlot.append(notice("danger", state.headerError));
+  if (state.earlierError) {
+    slots.earlierSlot.append(el("p", { class: "work-earlier-error", attrs: { role: "alert" }, text: state.earlierError }));
   }
-  syncDrawerState();
 }
 
 function renderTimeline() {
   const slots = state.sessionSlots;
   if (!slots) return;
+  renderEarlierControl();
   clear(slots.timelineSlot);
 
   if (state.sessionLoading && !state.session) {
-    slots.timelineSlot.append(skeleton(4, "session stream"));
+    slots.timelineSlot.append(skeleton(4, "session"));
     return;
   }
   if (state.sessionError && !state.session) {
     slots.timelineSlot.append(
       notice("danger", state.sessionError, {
-        title: "Could not load session",
+        title: "Could not load this session",
         actions: [
           el("button", {
             class: "btn sm",
@@ -2016,122 +2506,200 @@ function renderTimeline() {
     return;
   }
 
-  const blocks = buildTimelineBlocks(sortedEvents());
-  if (!blocks.length) {
+  const blocks = buildTimelineBlocks(sortedEvents(), state.session);
+  const visible = blocks.filter((b) => b.type !== "activity" || b.items.length || b.autos.length);
+  if (!visible.length) {
     slots.timelineSlot.append(
-      empty("Session is ready.", { detail: "Type an instruction below to start working." }),
+      empty("The session is ready.", { detail: "Tell the agent what to do in the box below." }),
     );
     return;
   }
 
-  for (const block of blocks) {
+  for (const block of visible) {
     if (block.type === "user") {
-      const modeChip =
-        block.mode === "steer"
-          ? chip("Steer", "accent")
-          : block.mode === "queue"
-            ? chip("Queued")
-            : null;
-      slots.timelineSlot.append(
-        el(
-          "article",
-          { class: "work-user-msg", attrs: { "data-event-kind": "user_message" } },
-          el("div", { class: "work-msg-head" }, el("span", { text: "You" }), modeChip),
-          el("div", { class: "work-user-text", text: block.message }),
-        ),
-      );
+      slots.timelineSlot.append(buildUserBlock(block));
     } else if (block.type === "thinking") {
-      const details = el(
-        "details",
-        {
-          class: "work-thinking",
-          open: state.openDetails.has(block.key),
-          attrs: { "data-thinking-key": block.key },
-          on: {
-            toggle: (ev) => {
-              if (ev.target.open) state.openDetails.add(block.key);
-              else state.openDetails.delete(block.key);
-            },
-          },
-        },
-        el(
-          "summary",
-          { class: "work-thinking-summary" },
-          el("span", { text: "Thinking" }),
-          el("span", { class: "muted", text: "Toggle" }),
-        ),
-        el("div", { class: "work-thinking-body", text: block.text }),
-      );
-      slots.timelineSlot.append(details);
+      slots.timelineSlot.append(buildThinkingBlock(block));
     } else if (block.type === "assistant") {
-      const mdWrap = el("div", { class: "md-body" });
-      mdWrap.append(renderMarkdown(block.text));
-      slots.timelineSlot.append(
-        el("article", { class: "work-assistant-msg", attrs: { "data-event-kind": "assistant" } }, mdWrap),
-      );
-    } else if (block.type === "tool") {
-      const stateText = !block.done ? "Running" : block.isError ? "Error" : "Done";
-      const stateClass =
-        "work-tool-state" + (block.done ? (block.isError ? " is-error" : " is-ok") : "");
-      const intentText = summarizeToolArgs(block.toolName, block.args, block.intent);
-      const bodyChildren = [];
-      if (block.args !== null && block.args !== undefined) {
-        bodyChildren.push(
-          el(
-            "div",
-            null,
-            el("div", { class: "work-tool-label", text: "Input" }),
-            el("pre", { class: "work-code-pre", text: formatPreValue(block.args) }),
-          ),
-        );
-      }
-      if (block.done) {
-        bodyChildren.push(
-          el(
-            "div",
-            null,
-            el("div", { class: "work-tool-label", text: block.isError ? "Error output" : "Output" }),
-            el("pre", {
-              class: "work-code-pre",
-              text: formatPreValue(block.result) || "(no output)",
-            }),
-          ),
-        );
-      }
-      const details = el(
-        "details",
-        {
-          class: "work-tool",
-          open: state.openDetails.has(block.key),
-          attrs: {
-            "data-tool-call-id": block.callId,
-            "data-tool-error": block.isError ? "true" : "false",
-          },
-          on: {
-            toggle: (ev) => {
-              if (ev.target.open) state.openDetails.add(block.key);
-              else state.openDetails.delete(block.key);
-            },
-          },
-        },
-        el(
-          "summary",
-          { class: "work-tool-summary" },
-          el("span", { class: "work-tool-name", text: block.toolName }),
-          el("span", { class: "work-tool-intent", text: intentText || "Tool call" }),
-          el("span", { class: stateClass, text: stateText }),
-        ),
-        el("div", { class: "work-tool-body" }, bodyChildren),
-      );
-      slots.timelineSlot.append(details);
+      slots.timelineSlot.append(buildAssistantBlock(block));
+    } else if (block.type === "activity") {
+      slots.timelineSlot.append(...buildActivity(block));
     } else if (block.type === "proof") {
       slots.timelineSlot.append(buildProofCard(block.proof));
     } else if (block.type === "error") {
       slots.timelineSlot.append(notice("danger", block.message));
     } else if (block.type === "milestone") {
-      slots.timelineSlot.append(el("div", { class: "work-milestone", text: block.text }));
+      slots.timelineSlot.append(
+        el("p", {
+          class: "work-milestone",
+          attrs: { "data-tone": block.tone || "", "data-note": block.note || null },
+          text: block.text,
+        }),
+      );
+    } else if (block.type === "output") {
+      // What a command such as /model printed: a quiet note, kept as it was written.
+      slots.timelineSlot.append(el("pre", { class: "work-command-output", attrs: { "data-note": "command_output" }, text: block.text }));
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Header, banners, cards
+// ---------------------------------------------------------------------------
+
+function renderSessionHeader() {
+  const slots = state.sessionSlots;
+  if (!slots) return;
+  const s = state.session;
+
+  slots.titleEl.textContent = s
+    ? sessionTitle(s, sortedEvents())
+    : state.sessionError
+      ? "Session unavailable"
+      : "Loading session…";
+  if (s && s.title) slots.titleEl.title = s.title;
+
+  clear(slots.metaSlot);
+  if (s) {
+    const st = statusInfo(s.status);
+    slots.metaSlot.append(
+      el(
+        "span",
+        { class: "work-status-pill", attrs: { "data-tone": st.chipKind || "idle", "data-status": st.key } },
+        mark(st.markState),
+        el("span", { text: st.label }),
+      ),
+    );
+    const bits = [];
+    if (s.project_id) {
+      bits.push(
+        el("a", {
+          class: "link",
+          href: "#/work/p/" + encodeURIComponent(s.project_id),
+          text: s.project_name || s.project_id,
+        }),
+      );
+    } else if (s.project_name) {
+      bits.push(el("span", { text: s.project_name }));
+    }
+    bits.push(el("span", { text: harnessLabel(s.harness) }));
+    if (s.preset) bits.push(el("span", { text: s.preset }));
+    bits.push(el("span", { text: trustLabel(s.trust_mode) }));
+    bits.push(el("span", { text: s.sandbox_enabled ? "Sandboxed" : "Host" }));
+    bits.forEach((node, idx) => {
+      if (idx > 0) slots.metaSlot.append(el("span", { class: "work-meta-sep", text: "·", attrs: { "aria-hidden": "true" } }));
+      slots.metaSlot.append(node);
+    });
+    if (state.reconnecting) slots.metaSlot.append(chip("Reconnecting…", "warn"));
+  }
+
+  const live = isLiveSession(s);
+  const ended = !s || s.status === "ended";
+  const busy = Boolean(s && live && isSessionBusyStatus(s.status));
+  const canInterrupt = Boolean(s && (!s.capabilities || s.capabilities.interrupt !== false) && busy);
+  slots.interruptBtn.hidden = !canInterrupt && state.headerActionBusy !== "interrupt";
+  slots.interruptBtn.disabled = state.headerActionBusy === "interrupt";
+  slots.interruptBtn.textContent = state.headerActionBusy === "interrupt" ? "Stopping…" : "Interrupt";
+  slots.endBtn.hidden = ended;
+  slots.endBtn.disabled = state.headerActionBusy === "end";
+  slots.endBtn.textContent = state.headerActionBusy === "end" ? "Ending…" : "End session";
+
+  clear(slots.headErrorSlot);
+  if (state.headerError) slots.headErrorSlot.append(notice("danger", state.headerError));
+  renderSessionBanner();
+  syncDrawerState();
+}
+
+function renderSessionBanner() {
+  const slots = state.sessionSlots;
+  if (!slots) return;
+  clear(slots.bannerSlot);
+  const s = state.session;
+  if (!s) return;
+  const key = statusInfo(s.status).key;
+  if (key !== "interrupted" && key !== "failed") return;
+  const resumable = isResumable(s);
+  const actions = [];
+  if (resumable) {
+    actions.push(
+      el("button", {
+        class: "btn sm primary",
+        type: "button",
+        disabled: state.resumeBusy || state.composerBusy,
+        text: state.resumeBusy || (state.composerBusy && !isLiveSession(s)) ? "Resuming…" : "Resume",
+        attrs: { "data-session-resume": "true" },
+        on: { click: () => handleResumeSession() },
+      }),
+    );
+  }
+  let text;
+  let title = "";
+  if (key === "interrupted") {
+    text = resumable
+      ? "Eva restarted while this session was open. Resume to continue where it left off."
+      : "Eva restarted while this session was open. This agent cannot pick up where it left off, so start a new session to keep working.";
+  } else {
+    title = "The agent stopped";
+    const reason = String(s.last_error || "").trim() || "The agent stopped unexpectedly.";
+    text = resumable
+      ? reason + " Resume to try again from where it stopped."
+      : reason + " It cannot be resumed, so start a new session to keep working.";
+  }
+  const box = notice(key === "failed" ? "danger" : "warn", text, { title, actions });
+  box.setAttribute("data-banner-kind", key);
+  if (state.resumeError) box.append(el("p", { class: "work-banner-error", text: state.resumeError }));
+  slots.bannerSlot.append(box);
+}
+
+function approvalCommand(a) {
+  if (typeof a.command === "string" && a.command.trim()) return a.command;
+  if (a.path) return "";
+  const detail = String(a.detail || "");
+  if (/^Command:\s*\n?/i.test(detail)) return detail.replace(/^Command:\s*\n?/i, "");
+  return "";
+}
+
+function buildCommandBlock(reqId, command) {
+  const lines = command.replace(/\s+$/, "").split("\n");
+  const long = lines.length > COMMAND_PREVIEW_LINES + 1 || command.length > COMMAND_PREVIEW_CHARS;
+  const expanded = state.expandedCommands.has(reqId);
+  let shown = command;
+  if (long && !expanded) {
+    shown =
+      lines.length > COMMAND_PREVIEW_LINES + 1
+        ? lines.slice(0, COMMAND_PREVIEW_LINES).join("\n")
+        : command.slice(0, COMMAND_PREVIEW_CHARS - 40);
+    shown = shown.replace(/\s+$/, "") + "\n…";
+  }
+  const wrap = el(
+    "div",
+    { class: "work-approval-cmd-wrap" },
+    el("pre", {
+      class: "work-approval-cmd",
+      text: shown,
+      attrs: { "data-approval-command": reqId, "data-collapsed": long && !expanded ? "true" : "false" },
+    }),
+  );
+  if (long) {
+    wrap.append(
+      el("button", {
+        class: "btn link sm work-show-all",
+        type: "button",
+        text: expanded ? "Show less" : lines.length > 1 ? "Show all " + lines.length + " lines" : "Show all",
+        attrs: { "aria-expanded": expanded ? "true" : "false", "data-approval-show-all": reqId },
+        on: {
+          click: () => {
+            if (state.expandedCommands.has(reqId)) state.expandedCommands.delete(reqId);
+            else state.expandedCommands.add(reqId);
+            renderPendingCards({ force: true });
+            const again = state.sessionSlots && state.sessionSlots.pendingSlot.querySelector('[data-approval-show-all="' + cssEscape(reqId) + '"]');
+            if (again) again.focus({ preventScroll: true });
+          },
+        },
+      }),
+    );
+  }
+  return wrap;
 }
 
 function buildApprovalCard(approval, { isPrimaryAction = false } = {}) {
@@ -2140,12 +2708,15 @@ function buildApprovalCard(approval, { isPrimaryAction = false } = {}) {
   const errText = state.approvalError.get(reqId) || "";
   const irreversible = Boolean(approval.irreversible);
   const confirming = state.approvalConfirm.has(reqId);
+  const headline = approval.summary || approval.title || "The agent wants to continue";
+  const headId = "work-approval-" + safeId(reqId);
 
   const card = el("section", {
     class: "work-approval-card",
     tabIndex: -1,
     attrs: {
-      "aria-label": approval.title || "Approval needed",
+      "aria-labelledby": headId,
+      "aria-keyshortcuts": "Enter Escape",
       "data-approval-id": reqId,
       "data-irreversible": irreversible ? "true" : "false",
     },
@@ -2177,47 +2748,33 @@ function buildApprovalCard(approval, { isPrimaryAction = false } = {}) {
   });
 
   card.append(
-    el(
-      "div",
-      { class: "work-approval-head" },
-      el(
-        "div",
-        { class: "work-approval-head-left" },
-        el("span", { class: "work-approval-title", text: approval.title || "Approval needed" }),
-        approval.tool_name ? chip(approval.tool_name) : null,
-        irreversible ? chip("Irreversible", "danger") : chip("Approval", "warn"),
-      ),
-    ),
+    el("p", {
+      class: "work-card-eyebrow",
+      attrs: { "data-tone": irreversible ? "danger" : "warn" },
+      text: irreversible ? "Needs your OK · Cannot be undone" : "Needs your OK",
+    }),
+    el("h2", { class: "work-card-title", id: headId, text: headline }),
   );
 
-  if (approval.detail) {
-    card.append(el("pre", { class: "work-code-pre", text: approval.detail }));
+  const command = approvalCommand(approval);
+  if (command) {
+    card.append(buildCommandBlock(reqId, command));
+  } else if (approval.path) {
+    card.append(el("p", { class: "work-approval-path mono", text: approval.path }));
+  } else if (approval.detail && approval.detail !== headline) {
+    card.append(el("p", { class: "work-approval-detail", text: approval.detail }));
   }
   if (approval.reason) {
     card.append(el("p", { class: "work-approval-reason", text: approval.reason }));
   }
-
-  if (irreversible) {
-    card.append(
-      notice(
-        "danger",
-        "This action cannot be undone. Check the command above before allowing it.",
-      ),
-    );
-  }
-
-  if (errText) {
-    card.append(notice("danger", errText));
-  }
+  if (errText) card.append(notice("danger", errText));
 
   if (irreversible && confirming) {
     card.append(
       el(
         "div",
         { class: "work-approval-confirm", attrs: { "data-approval-confirm-step": reqId } },
-        el("span", {
-          text: "Confirm that you want to run this irreversible action once.",
-        }),
+        el("p", { text: "This cannot be undone. Approve it once?" }),
         el(
           "div",
           { class: "work-approval-actions" },
@@ -2225,7 +2782,7 @@ function buildApprovalCard(approval, { isPrimaryAction = false } = {}) {
             class: "btn sm danger",
             type: "button",
             disabled: busy,
-            text: busy ? "Sending…" : "Confirm irreversible action",
+            text: busy ? "Sending…" : "Yes, approve once",
             attrs: { "data-approval-action": "confirm-allow", "data-approval-id": reqId },
             on: { click: () => handleDecideApproval(reqId, "allow") },
           }),
@@ -2245,67 +2802,381 @@ function buildApprovalCard(approval, { isPrimaryAction = false } = {}) {
         ),
       ),
     );
-  } else {
-    const allowBtn = el(
-      "button",
-      {
-        class: "btn sm" + (isPrimaryAction && !irreversible ? " primary" : ""),
-        type: "button",
-        disabled: busy,
-        attrs: { "data-approval-action": "allow", "data-approval-id": reqId },
-        on: {
-          click: () => {
-            if (irreversible) {
-              state.approvalConfirm.add(reqId);
-              renderPendingCards({ force: true });
-            } else {
-              handleDecideApproval(reqId, "allow");
-            }
-          },
-        },
+    return card;
+  }
+
+  const allowBtn = el("button", {
+    class: "btn sm" + (isPrimaryAction && !irreversible ? " primary" : ""),
+    type: "button",
+    disabled: busy,
+    text: busy ? "Sending…" : irreversible ? "Approve…" : "Approve",
+    attrs: { "data-approval-action": "allow", "data-approval-id": reqId },
+    on: {
+      click: () => {
+        if (irreversible) {
+          state.approvalConfirm.add(reqId);
+          renderPendingCards({ force: true });
+        } else {
+          handleDecideApproval(reqId, "allow");
+        }
       },
-      irreversible ? "Allow…" : "Allow ",
-      !irreversible ? el("span", { class: "work-btn-key", text: "⏎" }) : null,
-    );
-    const denyBtn = el(
-      "button",
-      {
+    },
+  });
+  const allowSessionBtn = !irreversible
+    ? el("button", {
         class: "btn sm",
         type: "button",
         disabled: busy,
-        attrs: { "data-approval-action": "deny", "data-approval-id": reqId },
-        on: { click: () => handleDecideApproval(reqId, "deny") },
-      },
-      "Deny ",
-      el("span", { class: "work-btn-key", text: "Esc" }),
-    );
-    const allowSessionBtn = !irreversible
-      ? el("button", {
-          class: "btn sm",
-          type: "button",
-          disabled: busy,
-          text: "Allow in session",
-          attrs: { "data-approval-action": "allow_session", "data-approval-id": reqId },
-          on: { click: () => handleDecideApproval(reqId, "allow_session") },
-        })
-      : null;
+        text: "Approve for this session",
+        title: "Approves this kind of step for the rest of this session.",
+        attrs: { "data-approval-action": "allow_session", "data-approval-id": reqId },
+        on: { click: () => handleDecideApproval(reqId, "allow_session") },
+      })
+    : null;
+  const denyBtn = el("button", {
+    class: "btn sm quiet",
+    type: "button",
+    disabled: busy,
+    text: "Deny",
+    attrs: { "data-approval-action": "deny", "data-approval-id": reqId },
+    on: { click: () => handleDecideApproval(reqId, "deny") },
+  });
+  card.append(el("div", { class: "work-approval-actions" }, allowBtn, allowSessionBtn, denyBtn));
+  return card;
+}
 
-    card.append(el("div", { class: "work-approval-actions" }, allowBtn, denyBtn, allowSessionBtn));
+function questionText(q) {
+  const text = String(q.text || q.message || "").trim();
+  return text || "The agent has a question.";
+}
+
+function fieldDraft(reqId) {
+  if (!state.questionDrafts.has(reqId)) state.questionDrafts.set(reqId, {});
+  return state.questionDrafts.get(reqId);
+}
+
+function fieldInitial(reqId, field) {
+  const draft = state.questionDrafts.get(reqId);
+  if (draft && Object.prototype.hasOwnProperty.call(draft, field.name)) return draft[field.name];
+  return field.value === undefined ? null : field.value;
+}
+
+function fieldOptions(field) {
+  return (Array.isArray(field.options) ? field.options : [])
+    .map((o) => (o && typeof o === "object" ? { value: String(o.value ?? o.label ?? ""), label: String(o.label ?? o.value ?? "") } : { value: String(o), label: String(o) }))
+    .filter((o) => o.label || o.value);
+}
+
+function buildFormField(reqId, field, busy) {
+  const name = String(field.name || "");
+  const kind = String(field.kind || "text").toLowerCase();
+  const baseId = "wq-" + safeId(reqId) + "-" + safeId(name);
+  const required = Boolean(field.required);
+  const label = String(field.label || name || "Answer");
+  const initial = fieldInitial(reqId, field);
+  const setDraft = (val) => {
+    fieldDraft(reqId)[name] = val;
+  };
+  const labelChildren = [label, required ? el("span", { class: "work-q-required", text: " Required" }) : null];
+  const wrap = el("div", { class: "work-q-field", attrs: { "data-field-name": name, "data-field-kind": kind } });
+  const options = fieldOptions(field);
+
+  if (kind === "radio" || (kind === "checkbox" && options.length)) {
+    const isRadio = kind === "radio";
+    const current = isRadio ? String(initial ?? "") : Array.isArray(initial) ? initial.map(String) : [];
+    const fs = el("fieldset", { class: "work-q-choices", attrs: { "aria-required": required ? "true" : "false" } }, el("legend", { class: "work-q-label" }, labelChildren));
+    options.forEach((opt, idx) => {
+      const optId = baseId + "-" + idx;
+      fs.append(
+        el(
+          "label",
+          { class: "work-q-choice", htmlFor: optId },
+          el("input", {
+            type: isRadio ? "radio" : "checkbox",
+            id: optId,
+            name: baseId,
+            value: opt.value,
+            disabled: busy,
+            checked: isRadio ? current === opt.value : current.includes(opt.value),
+            on: {
+              change: () => {
+                if (isRadio) setDraft(opt.value);
+                else {
+                  const checked = Array.from(fs.querySelectorAll("input:checked")).map((n) => n.value);
+                  setDraft(checked);
+                }
+              },
+            },
+          }),
+          el("span", { text: opt.label || opt.value }),
+        ),
+      );
+    });
+    wrap.append(fs);
+    return wrap;
   }
 
+  if (kind === "checkbox") {
+    wrap.append(
+      el(
+        "label",
+        { class: "work-q-choice work-q-single-check", htmlFor: baseId },
+        el("input", {
+          type: "checkbox",
+          id: baseId,
+          disabled: busy,
+          checked: initial === true || initial === "true" || initial === "on",
+          on: { change: (ev) => setDraft(Boolean(ev.target.checked)) },
+        }),
+        el("span", null, labelChildren),
+      ),
+    );
+    return wrap;
+  }
+
+  wrap.append(el("label", { class: "work-q-label", htmlFor: baseId }, labelChildren));
+  let control;
+  if (kind === "select") {
+    const current = initial === null || initial === undefined ? "" : String(initial);
+    control = el("select", {
+      id: baseId,
+      disabled: busy,
+      required,
+      on: { change: (ev) => setDraft(ev.target.value) },
+    });
+    if (!options.some((o) => o.value === current)) {
+      control.append(el("option", { value: "", text: "Choose…", selected: true, disabled: required }));
+    }
+    for (const opt of options) {
+      control.append(el("option", { value: opt.value, text: opt.label || opt.value, selected: opt.value === current }));
+    }
+  } else if (kind === "textarea") {
+    control = el("textarea", {
+      id: baseId,
+      rows: 3,
+      disabled: busy,
+      required,
+      value: initial === null || initial === undefined ? "" : String(initial),
+      on: { input: (ev) => setDraft(ev.target.value) },
+    });
+  } else {
+    const type = ["url", "email", "number", "password"].includes(kind) ? kind : "text";
+    control = el("input", {
+      id: baseId,
+      type,
+      disabled: busy,
+      required,
+      value: initial === null || initial === undefined ? "" : String(initial),
+      attrs: {
+        autocomplete: type === "password" ? "new-password" : "off",
+        spellcheck: type === "text" ? null : "false",
+        inputmode: type === "url" ? "url" : null,
+      },
+      on: { input: (ev) => setDraft(ev.target.value) },
+    });
+  }
+  wrap.append(control);
+  return wrap;
+}
+
+function collectFormData(form, fields) {
+  const data = {};
+  let missing = null;
+  for (const field of fields) {
+    const name = String(field.name || "");
+    if (!name) continue;
+    const kind = String(field.kind || "text").toLowerCase();
+    const wrap = form.querySelector('[data-field-name="' + cssEscape(name) + '"]');
+    if (!wrap) continue;
+    let value;
+    if (kind === "radio") {
+      const picked = wrap.querySelector("input:checked");
+      value = picked ? picked.value : "";
+    } else if (kind === "checkbox") {
+      const boxes = Array.from(wrap.querySelectorAll('input[type="checkbox"]'));
+      value = fieldOptions(field).length ? boxes.filter((b) => b.checked).map((b) => b.value) : Boolean(boxes[0] && boxes[0].checked);
+    } else {
+      const control = wrap.querySelector("input, select, textarea");
+      value = control ? control.value : "";
+      if (kind !== "password" && typeof value === "string") value = value.trim();
+    }
+    data[name] = value;
+    const isEmpty = value === "" || value === false || (Array.isArray(value) && !value.length);
+    if (field.required && isEmpty && !missing) missing = { field, wrap };
+  }
+  return { data, missing };
+}
+
+function buildQuestionCard(q) {
+  const reqId = q.request_id;
+  const busy = Boolean(state.questionBusy.get(reqId));
+  const errText = state.questionError.get(reqId) || "";
+  const fields = Array.isArray(q.fields) ? q.fields.filter((f) => f && f.name) : [];
+  const method = String(q.method || "").toLowerCase();
+  const text = questionText(q);
+  const title = q.title && String(q.title).trim() && q.title !== text ? String(q.title).trim() : "";
+  const headId = "work-question-" + safeId(reqId);
+  const options = (Array.isArray(q.options) ? q.options : [])
+    .map((o) => (o && typeof o === "object" ? String(o.label || o.value || o.id || "") : String(o || "")))
+    .filter((s) => s.trim());
+
+  const card = el("section", {
+    class: "work-question-card",
+    attrs: {
+      "aria-labelledby": headId,
+      "data-question-id": reqId,
+      "data-question-method": fields.length ? "form" : method || "input",
+    },
+  });
+  card.append(el("p", { class: "work-card-eyebrow", attrs: { "data-tone": "accent" }, text: "Question" }));
+  if (title) {
+    card.append(el("h2", { class: "work-card-title", id: headId, text: title }), el("p", { class: "work-question-text", text }));
+  } else {
+    card.append(el("h2", { class: "work-card-title", id: headId, text }));
+  }
+
+  const errorNode = el("div", { class: "work-question-error", attrs: { role: "alert" } });
+  if (errText) errorNode.append(notice("danger", errText));
+  const skipBtn = el("button", {
+    class: "btn sm quiet",
+    type: "button",
+    disabled: busy,
+    text: "Skip",
+    attrs: { "data-question-skip": reqId },
+    on: { click: () => handleAnswerQuestion(reqId, { cancelled: true }) },
+  });
+
+  if (fields.length) {
+    const form = el("form", {
+      class: "work-question-form",
+      noValidate: true,
+      on: {
+        submit: (ev) => {
+          ev.preventDefault();
+          if (busy) return;
+          const { data, missing } = collectFormData(form, fields);
+          if (missing) {
+            const label = missing.field.label || missing.field.name;
+            state.questionError.set(reqId, "Fill in “" + label + "” first.");
+            clear(errorNode);
+            errorNode.append(notice("danger", "Fill in “" + label + "” first."));
+            const control = missing.wrap.querySelector("input, select, textarea");
+            if (control) {
+              control.setAttribute("aria-invalid", "true");
+              control.focus();
+            }
+            return;
+          }
+          handleAnswerQuestion(reqId, { data });
+        },
+      },
+    });
+    for (const field of fields) form.append(buildFormField(reqId, field, busy));
+    form.append(
+      errorNode,
+      el(
+        "div",
+        { class: "work-question-actions" },
+        el("button", {
+          class: "btn sm primary",
+          type: "submit",
+          disabled: busy,
+          text: busy ? "Sending…" : "Send answer",
+          attrs: { "data-question-submit": reqId },
+        }),
+        skipBtn,
+      ),
+    );
+    card.append(form);
+    return card;
+  }
+
+  if (method === "confirm" || method === "select" || options.length) {
+    const choices = method === "confirm" && !options.length ? [{ label: "Yes", answer: "yes" }, { label: "No", answer: "no" }] : options.map((o) => ({ label: o, answer: method === "confirm" ? o.toLowerCase() : o }));
+    const row = el("div", {
+      class: "work-question-options",
+      attrs: { role: "group", "aria-labelledby": headId, "aria-keyshortcuts": "1 2 3 4 5 6 7 8 9" },
+      on: {
+        keydown: (ev) => {
+          if (busy || ev.ctrlKey || ev.metaKey || ev.altKey || !/^[1-9]$/.test(ev.key)) return;
+          const btn = row.querySelectorAll("[data-question-option]")[Number(ev.key) - 1];
+          if (btn) {
+            ev.preventDefault();
+            btn.click();
+          }
+        },
+      },
+    });
+    choices.forEach((c, idx) => {
+      row.append(
+        el("button", {
+          class: "btn work-question-option" + (idx === 0 && method === "confirm" ? " primary" : ""),
+          type: "button",
+          disabled: busy,
+          text: c.label,
+          attrs: { "data-question-option": String(idx), "data-question-id": reqId },
+          on: { click: () => handleAnswerQuestion(reqId, { answer: c.answer }) },
+        }),
+      );
+    });
+    card.append(row, errorNode, el("div", { class: "work-question-actions" }, skipBtn));
+    return card;
+  }
+
+  // A plain question: one text box.
+  const draft = state.questionDrafts.get(reqId);
+  const box = el("textarea", {
+    class: "work-question-input",
+    rows: 2,
+    disabled: busy,
+    value: draft && typeof draft.__text === "string" ? draft.__text : "",
+    attrs: { "aria-labelledby": headId, "data-question-input": reqId },
+    on: { input: (ev) => { fieldDraft(reqId).__text = ev.target.value; } },
+  });
+  const form = el(
+    "form",
+    {
+      class: "work-question-form",
+      on: {
+        submit: (ev) => {
+          ev.preventDefault();
+          const answer = box.value.trim();
+          if (!answer) {
+            box.focus();
+            return;
+          }
+          handleAnswerQuestion(reqId, { answer });
+        },
+      },
+    },
+    box,
+    errorNode,
+    el(
+      "div",
+      { class: "work-question-actions" },
+      el("button", {
+        class: "btn sm primary",
+        type: "submit",
+        disabled: busy,
+        text: busy ? "Sending…" : "Send answer",
+        attrs: { "data-question-submit": reqId },
+      }),
+      skipBtn,
+    ),
+  );
+  box.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
+      ev.preventDefault();
+      if (typeof form.requestSubmit === "function") form.requestSubmit();
+    }
+  });
+  card.append(form);
   return card;
 }
 
 function pendingSignature() {
   const qPart = state.pendingQuestions
-    .map(
-      (q) =>
-        q.request_id +
-        ":" +
-        (state.questionBusy.get(q.request_id) ? "1" : "0") +
-        ":" +
-        (state.questionError.get(q.request_id) || ""),
-    )
+    .map((q) => q.request_id + ":" + (state.questionBusy.get(q.request_id) ? "1" : "0") + ":" + (state.questionError.get(q.request_id) || ""))
     .join("|");
   const aPart = state.pendingApprovals
     .map(
@@ -2316,6 +3187,8 @@ function pendingSignature() {
         ":" +
         (state.approvalConfirm.has(a.request_id) ? "1" : "0") +
         ":" +
+        (state.expandedCommands.has(a.request_id) ? "1" : "0") +
+        ":" +
         (state.approvalError.get(a.request_id) || ""),
     )
     .join("|");
@@ -2325,31 +3198,25 @@ function pendingSignature() {
 function maybeFocusNewPendingCard() {
   const slots = state.sessionSlots;
   if (!slots) return;
-  const composerHasText = Boolean(slots.composerInput.value.trim());
-  if (composerHasText) return;
+  if (slots.composerInput.value.trim()) return;
   const active = document.activeElement;
   if (active === slots.composerInput) return;
   if (active && slots.pendingSlot.contains(active)) return;
 
-  for (const q of state.pendingQuestions) {
-    if (!state.focusedCardIds.has(q.request_id)) {
-      state.focusedCardIds.add(q.request_id);
-      const card = slots.pendingSlot.querySelector(
-        '[data-question-batch-id="' + cssEscape(q.request_id) + '"]',
-      );
-      const target =
-        card && (card.querySelector("input.question-option-input") || card.querySelector("input, textarea"));
-      if (target) target.focus({ preventScroll: true });
-      return;
-    }
-  }
   for (const a of state.pendingApprovals) {
     if (!state.focusedCardIds.has(a.request_id)) {
       state.focusedCardIds.add(a.request_id);
-      const card = slots.pendingSlot.querySelector(
-        '[data-approval-id="' + cssEscape(a.request_id) + '"]',
-      );
+      const card = slots.pendingSlot.querySelector('[data-approval-id="' + cssEscape(a.request_id) + '"]');
       if (card) card.focus({ preventScroll: true });
+      return;
+    }
+  }
+  for (const q of state.pendingQuestions) {
+    if (!state.focusedCardIds.has(q.request_id)) {
+      state.focusedCardIds.add(q.request_id);
+      const card = slots.pendingSlot.querySelector('[data-question-id="' + cssEscape(q.request_id) + '"]');
+      const target = card && card.querySelector("input:not([disabled]), select, textarea, button[data-question-option]");
+      if (target) target.focus({ preventScroll: true });
       return;
     }
   }
@@ -2364,34 +3231,12 @@ function renderPendingCards({ force = false } = {}) {
 
   clear(slots.pendingSlot);
   const hasQuestions = state.pendingQuestions.length > 0;
-
-  for (const q of state.pendingQuestions) {
-    const rawOpts = Array.isArray(q.options) ? q.options : [];
-    const options =
-      !rawOpts.length && q.method === "confirm" ? ["Yes", "No"] : rawOpts;
-    const card = buildChoiceQuestionCard({
-      id: q.request_id,
-      title: q.title || "Question",
-      message: q.message || "",
-      options,
-      allowCustom: q.method !== "confirm",
-      busy: Boolean(state.questionBusy.get(q.request_id)),
-      error: state.questionError.get(q.request_id) || "",
-      draft: state.questionDrafts.get(q.request_id) || null,
-      onChangeDraft: (batchId, draft) => {
-        state.questionDrafts.set(batchId, draft);
-      },
-      onSubmit: (answerText) => handleAnswerQuestion(q.request_id, answerText, false),
-      onCancel: () => handleAnswerQuestion(q.request_id, "", true),
-    });
-    if (card) slots.pendingSlot.append(card);
-  }
-
   state.pendingApprovals.forEach((a, idx) => {
-    const isPrimaryAction = !hasQuestions && idx === 0;
-    slots.pendingSlot.append(buildApprovalCard(a, { isPrimaryAction }));
+    slots.pendingSlot.append(buildApprovalCard(a, { isPrimaryAction: !hasQuestions && idx === 0 }));
   });
-
+  for (const q of state.pendingQuestions) {
+    slots.pendingSlot.append(buildQuestionCard(q));
+  }
   syncComposerButtons();
   maybeFocusNewPendingCard();
 }
@@ -2406,7 +3251,7 @@ function renderQueueChips() {
   }
   slots.queueBar.hidden = false;
   state.queue.forEach((item, index) => {
-    const modeLabel = item.mode === "steer" ? "Steer" : "Queued";
+    const modeLabel = item.mode === "steer" ? "Next" : "Queued";
     slots.queueBar.append(
       el(
         "span",
@@ -2435,37 +3280,40 @@ function syncComposerButtons() {
   const slots = state.sessionSlots;
   if (!slots) return;
   const s = state.session;
+  const live = isLiveSession(s);
+  const resumable = isResumable(s);
   const ended = !s || s.status === "ended";
-  const busy = s ? isSessionBusyStatus(s.status) : false;
-  const canSteer = Boolean(s && s.capabilities && s.capabilities.steer);
+  const closed = ended || (!live && !resumable);
+  const busy = Boolean(s && live && isSessionBusyStatus(s.status));
+  const canSteer = Boolean(s && live && s.capabilities && s.capabilities.steer);
   const hasText = Boolean(slots.composerInput.value.trim());
   const pendingHoldsPrimary =
-    state.pendingQuestions.length > 0 ||
-    state.pendingApprovals.some((a) => !a.irreversible);
+    state.pendingQuestions.length > 0 || state.pendingApprovals.some((a) => !a.irreversible);
 
-  slots.composerInput.disabled = ended || state.composerBusy;
+  slots.composerInput.disabled = closed || state.composerBusy;
   slots.composerInput.placeholder = ended
     ? "This session has ended."
-    : busy
-      ? "Queue a follow-up… (Enter to queue, Alt+Enter to steer, Esc to stop)"
-      : "Message the session… (Enter to send, Shift+Enter for a new line)";
+    : closed
+      ? "This session stopped. Start a new one to keep working."
+      : resumable
+        ? "Message the agent to resume where it left off…"
+        : busy
+          ? "Queue a follow-up…"
+          : "Message the agent…";
 
-  slots.sendBtn.textContent = state.composerBusy
-    ? "Sending…"
-    : busy
-      ? "Queue"
-      : "Send";
+  slots.sendBtn.textContent = state.composerBusy ? (resumable ? "Resuming…" : "Sending…") : busy ? "Queue" : "Send";
   slots.sendBtn.className = "btn sm" + (pendingHoldsPrimary ? "" : " primary");
-  slots.sendBtn.disabled = ended || state.composerBusy || !hasText;
+  slots.sendBtn.disabled = closed || state.composerBusy || state.resumeBusy || !hasText;
 
-  slots.steerBtn.disabled = ended || state.composerBusy || !canSteer || !hasText;
+  slots.steerBtn.hidden = !busy;
+  slots.steerBtn.disabled = closed || state.composerBusy || !canSteer || !hasText;
   if (!canSteer && s) {
-    const reason = harnessLabel(s.harness) + " does not support steering mid-turn.";
+    const reason = harnessLabel(s.harness) + " cannot change course in the middle of a turn.";
     slots.steerBtn.title = reason;
     slots.steerBtn.setAttribute("aria-disabled", "true");
     slots.steerBtn.setAttribute("data-steer-disabled-reason", reason);
   } else {
-    slots.steerBtn.title = "Send new direction now (Alt+Enter)";
+    slots.steerBtn.title = "Send this now, in the middle of the turn (Alt+Enter)";
     slots.steerBtn.removeAttribute("aria-disabled");
     slots.steerBtn.removeAttribute("data-steer-disabled-reason");
   }
@@ -2474,16 +3322,17 @@ function syncComposerButtons() {
   slots.stopBtn.disabled = state.headerActionBusy === "interrupt";
 
   if (ended) {
-    slots.composerHint.textContent = "Session ended. Start a new session from Work to continue.";
-  } else if (!canSteer && s) {
-    slots.composerHint.textContent =
-      (busy ? "Enter queues · Esc stops · " : "Enter sends · Shift+Enter newline · ") +
-      harnessLabel(s.harness) +
-      " does not support steering mid-turn.";
+    slots.composerHint.textContent = "Start a new session from Work to keep going.";
+  } else if (closed) {
+    slots.composerHint.textContent = "";
+  } else if (resumable) {
+    slots.composerHint.textContent = "Sending a message resumes the session first.";
   } else if (busy) {
-    slots.composerHint.textContent = "Enter queues · Alt+Enter steers · Esc stops · Shift+Enter newline";
+    slots.composerHint.textContent = canSteer
+      ? "Enter queues · Alt+Enter steers · Esc stops"
+      : "Enter queues · Esc stops";
   } else {
-    slots.composerHint.textContent = "Enter sends · Shift+Enter newline";
+    slots.composerHint.textContent = "Enter sends · Shift+Enter for a new line";
   }
 
   if (state.composerError) {
@@ -2499,63 +3348,58 @@ function todoStatusLabel(raw) {
   const s = String(raw || "pending").toLowerCase();
   if (s === "completed" || s === "done") return { key: "completed", text: "Done" };
   if (s === "in_progress" || s === "active") return { key: "in_progress", text: "In progress" };
-  return { key: "pending", text: "Pending" };
+  return { key: "pending", text: "To do" };
+}
+
+function sideHead(title, count) {
+  return el(
+    "div",
+    { class: "work-side-head" },
+    el("h2", { class: "work-side-title", text: title }),
+    count !== undefined ? el("span", { class: "work-side-count", text: count }) : null,
+  );
 }
 
 function renderSidePane() {
   const slots = state.sessionSlots;
   if (!slots) return;
 
-  // 1. Tasks (todos)
+  // 1. Tasks. A phase name is shown only when the list really has more than one phase.
   clear(slots.tasksSlot);
   const doneCount = state.todos.filter((t) => todoStatusLabel(t.status).key === "completed").length;
-  slots.tasksSlot.append(
-    el(
-      "div",
-      { class: "work-side-head" },
-      el("h2", { class: "work-side-title", text: "Tasks" }),
-      el("span", {
-        class: "work-side-count",
-        text: state.todos.length ? doneCount + "/" + state.todos.length : "0",
-      }),
-    ),
-  );
+  slots.tasksSlot.append(sideHead("Tasks", state.todos.length ? doneCount + " of " + state.todos.length : undefined));
   if (!state.todos.length) {
-    slots.tasksSlot.append(el("p", { class: "work-side-empty", text: "No tasks reported yet." }));
+    slots.tasksSlot.append(el("p", { class: "work-side-empty", text: "No tasks yet." }));
   } else {
+    const phases = Array.from(new Set(state.todos.map((t) => String(t.phase || "").trim()).filter(Boolean)));
+    const showPhases = phases.length > 1;
     const ul = el("ul", { class: "work-todo-list" });
+    let lastPhase = "";
     for (const item of state.todos) {
+      const phase = String(item.phase || "").trim();
+      if (showPhases && phase && phase !== lastPhase) {
+        ul.append(el("li", { class: "work-todo-phase", attrs: { role: "presentation" }, text: phase }));
+        lastPhase = phase;
+      }
       const st = todoStatusLabel(item.status);
       ul.append(
         el(
           "li",
           { class: "work-todo-item", attrs: { "data-todo-status": st.key } },
-          el(
-            "div",
-            { class: "work-todo-top" },
-            el("span", { class: "work-todo-status", text: st.text }),
-            el("span", { class: "work-todo-title", text: item.title || item.id || "Task" }),
-          ),
-          item.phase ? el("span", { class: "work-todo-phase", text: item.phase }) : null,
+          el("span", { class: "work-todo-mark", attrs: { "aria-hidden": "true" } }),
+          el("span", { class: "work-todo-title", text: item.title || item.id || "Task" }),
+          el("span", { class: "sr-only", text: " (" + st.text + ")" }),
         ),
       );
     }
     slots.tasksSlot.append(ul);
   }
 
-  // 2. Queue
+  // 2. Queue (only when something waits)
   clear(slots.sideQueueSlot);
-  slots.sideQueueSlot.append(
-    el(
-      "div",
-      { class: "work-side-head" },
-      el("h2", { class: "work-side-title", text: "Queue" }),
-      el("span", { class: "work-side-count", text: String(state.queue.length) }),
-    ),
-  );
-  if (!state.queue.length) {
-    slots.sideQueueSlot.append(el("p", { class: "work-side-empty", text: "Queue is empty." }));
-  } else {
+  slots.sideQueueSlot.hidden = !state.queue.length;
+  if (state.queue.length) {
+    slots.sideQueueSlot.append(sideHead("Waiting to send", String(state.queue.length)));
     const ul = el("ul", { class: "work-side-queue-list" });
     state.queue.forEach((item, index) => {
       ul.append(
@@ -2565,20 +3409,14 @@ function renderSidePane() {
           el(
             "div",
             { class: "work-side-queue-copy" },
-            el("span", {
-              class: "work-side-queue-mode",
-              text: item.mode === "steer" ? "Steer" : "Queued",
-            }),
+            el("span", { class: "work-side-queue-mode", text: item.mode === "steer" ? "Next" : "Queued" }),
             el("span", { class: "work-side-queue-text", text: item.message || "" }),
           ),
           el("button", {
             class: "work-queue-chip-remove",
             type: "button",
             text: "×",
-            attrs: {
-              "aria-label": "Remove queued item " + (index + 1),
-              "data-side-queue-remove": String(index),
-            },
+            attrs: { "aria-label": "Remove queued message " + (index + 1), "data-side-queue-remove": String(index) },
             on: { click: () => handleRemoveQueueItem(index) },
           }),
         ),
@@ -2587,20 +3425,12 @@ function renderSidePane() {
     slots.sideQueueSlot.append(ul);
   }
 
-  // 3. Proofs
+  // 3. Proofs (only when recorded)
   clear(slots.proofsSlot);
   const proofs = collectProofs();
-  slots.proofsSlot.append(
-    el(
-      "div",
-      { class: "work-side-head" },
-      el("h2", { class: "work-side-title", text: "Proofs" }),
-      el("span", { class: "work-side-count", text: String(proofs.length) }),
-    ),
-  );
-  if (!proofs.length) {
-    slots.proofsSlot.append(el("p", { class: "work-side-empty", text: "No proofs recorded yet." }));
-  } else {
+  slots.proofsSlot.hidden = !proofs.length;
+  if (proofs.length) {
+    slots.proofsSlot.append(sideHead("Proofs", String(proofs.length)));
     const list = el("div", { class: "work-side-proofs" });
     for (const pr of proofs) {
       const status = normalizeProofStatus(pr.status);
@@ -2622,28 +3452,26 @@ function renderSidePane() {
     slots.proofsSlot.append(list);
   }
 
-  // 4. Project sandbox & preset info
+  // 4. Session info
   clear(slots.infoSlot);
-  slots.infoSlot.append(
-    el("div", { class: "work-side-head" }, el("h2", { class: "work-side-title", text: "Session info" })),
-  );
+  slots.infoSlot.append(sideHead("About this session"));
   const s = state.session;
   if (!s) {
-    slots.infoSlot.append(el("p", { class: "work-side-empty", text: "Loading session details…" }));
+    slots.infoSlot.append(el("p", { class: "work-side-empty", text: "Loading…" }));
   } else {
     const sandboxText = s.sandbox_enabled
-      ? "Sandboxed" + (s.sandbox_backend ? " (" + s.sandbox_backend + ")" : "")
-      : "Host (sandbox off)";
+      ? "On" + (s.sandbox_backend ? " (" + s.sandbox_backend + ")" : "")
+      : "Off";
     slots.infoSlot.append(
       kv([
         ["Project", s.project_name || "—"],
         ["Folder", el("span", { class: "mono", text: s.cwd || "—" })],
-        ["Harness", harnessLabel(s.harness)],
+        ["Agent", harnessLabel(s.harness)],
         ["Preset", s.preset || "Default"],
         ["Trust", trustLabel(s.trust_mode)],
         ["Sandbox", sandboxText],
         ["Advisor", s.advisor ? "On" : "Off"],
-        ["Worktree", s.worktree ? "Isolated worktree" : "Main checkout"],
+        ["Worktree", s.worktree ? "Separate worktree" : "Main checkout"],
       ]),
     );
   }
@@ -2659,11 +3487,69 @@ function renderSessionAll({ forcePending = false } = {}) {
   renderSidePane();
 }
 
+// Many live events can arrive at once; draw at most once per frame.
+function scheduleSessionRender(parts) {
+  for (const p of parts) state.dirty.add(p);
+  if (state.renderQueued) return;
+  state.renderQueued = true;
+  const flush = () => {
+    if (!state.renderQueued) return;
+    state.renderQueued = false;
+    flushSessionRender();
+  };
+  if (typeof requestAnimationFrame === "function") requestAnimationFrame(flush);
+  setTimeout(flush, 120);
+}
+
+function flushSessionRender() {
+  if (!state.sessionSlots) {
+    state.dirty.clear();
+    return;
+  }
+  const dirty = state.dirty;
+  state.dirty = new Set();
+  const pin = dirty.has("timeline") && isNearBottom();
+  if (dirty.has("header")) renderSessionHeader();
+  if (dirty.has("timeline")) renderTimeline();
+  if (dirty.has("pending")) renderPendingCards();
+  if (dirty.has("queue")) renderQueueChips();
+  if (dirty.has("header") || dirty.has("pending") || dirty.has("composer")) syncComposerButtons();
+  if (dirty.has("side")) renderSidePane();
+  if (pin) scrollToBottom();
+}
+
+// ---------------------------------------------------------------------------
+// Events and the live stream
+// ---------------------------------------------------------------------------
+
+// When a turn's whole text arrives, drop the typed pieces of that turn so the message shows once.
+// The turn starts after the last finished text, turn end or user message, so a stopped turn's
+// partial text stays (the server keeps it too).
+// Eva merges each run of consecutive deltas into one finished message that keeps the seq of the
+// first delta it replaced. When that message arrives, drop the rest of the run.
+function dropMergedRun(finalSeq, deltaKind) {
+  const later = Array.from(state.eventsBySeq.keys())
+    .filter((seq) => seq > finalSeq)
+    .sort((x, y) => x - y);
+  for (const seq of later) {
+    if (state.eventsBySeq.get(seq).kind !== deltaKind) break;
+    state.eventsBySeq.delete(seq);
+  }
+}
+
+function isMergeOf(next, existing) {
+  return (
+    (next.kind === "assistant_text" && existing.kind === "text_delta") ||
+    (next.kind === "thinking_text" && existing.kind === "thinking_delta")
+  );
+}
+
 function applyIncomingEvent(ev) {
   if (!ev || typeof ev !== "object") return;
   const seq = Number(ev.seq) || 0;
   if (seq > 0) {
-    if (state.eventsBySeq.has(seq)) return;
+    const existing = state.eventsBySeq.get(seq);
+    if (existing && !isMergeOf(ev, existing)) return;
     state.eventsBySeq.set(seq, ev);
     if (seq > state.lastSeq) state.lastSeq = seq;
   } else {
@@ -2674,175 +3560,104 @@ function applyIncomingEvent(ev) {
 
   const kind = ev.kind || "";
   const p = ev.payload && typeof ev.payload === "object" ? ev.payload : {};
-  let pendingChanged = false;
-  let queueChanged = false;
-  let sideChanged = false;
-  let headerChanged = false;
+  const parts = ["timeline"];
+  let needsYouChanged = false;
 
-  if (kind === "status" && state.session) {
-    const st = String(p.state || "").toLowerCase();
-    if (st === "starting" || st === "idle" || st === "running" || st === "needs_you" || st === "ended" || st === "error") {
-      state.session.status = st;
-      if (st === "ended") {
-        state.session.live = false;
+  if (kind === "session_status" && state.session) {
+    const next = String(p.status || "").toLowerCase();
+    if (next) {
+      const wasLive = isLiveSession(state.session);
+      state.session.status = next;
+      state.session.live = ["starting", "running", "needs_you", "idle"].includes(next);
+      if (Object.prototype.hasOwnProperty.call(p, "last_error")) state.session.last_error = p.last_error;
+      parts.push("header", "composer");
+      needsYouChanged = true;
+      if (!state.session.live) {
         state.pendingApprovals = [];
         state.pendingQuestions = [];
-        state.queue = [];
-        pendingChanged = true;
-        queueChanged = true;
-        sideChanged = true;
-        stopStreamOnly();
+        parts.push("pending");
+        if (wasLive) {
+          stopStreamOnly();
+          // Fetch the tail once more: the turn's text is merged now, and it says whether the
+          // session can be resumed.
+          refreshTailQuietly();
+        }
+      } else if (next === "idle") {
+        // The turn ended. Eva merged its deltas into finished messages that are not sent over
+        // the stream, so read the tail again instead of trusting the pieces held here.
+        refreshTailQuietly();
       }
-      headerChanged = true;
-    } else if (st === "question_answered" && p.request_id) {
+    }
+  } else if (kind === "status") {
+    const st = String(p.state || "").toLowerCase();
+    if (st === "question_answered" && p.request_id) {
       const before = state.pendingQuestions.length;
       state.pendingQuestions = state.pendingQuestions.filter((q) => q.request_id !== p.request_id);
-      if (state.pendingQuestions.length !== before) pendingChanged = true;
+      if (state.pendingQuestions.length !== before) {
+        parts.push("pending");
+        needsYouChanged = true;
+      }
     } else if (st === "approval_decided" && p.request_id) {
       const before = state.pendingApprovals.length;
       state.pendingApprovals = state.pendingApprovals.filter((a) => a.request_id !== p.request_id);
-      if (state.pendingApprovals.length !== before) pendingChanged = true;
+      if (state.pendingApprovals.length !== before) {
+        parts.push("pending");
+        needsYouChanged = true;
+      }
+    } else if (st === "expired") {
+      state.pendingApprovals = [];
+      state.pendingQuestions = [];
+      parts.push("pending");
+      needsYouChanged = true;
     }
+  } else if (kind === "assistant_text") {
+    dropMergedRun(seq, "text_delta");
+  } else if (kind === "thinking_text") {
+    dropMergedRun(seq, "thinking_delta");
   } else if (kind === "todo_update") {
     if (Array.isArray(p.items)) {
       state.todos = p.items;
-      sideChanged = true;
+      parts.push("side");
     }
   } else if (kind === "queue_update") {
     if (Array.isArray(p.items)) {
       state.queue = p.items;
-      queueChanged = true;
-      sideChanged = true;
+      parts.push("queue", "side");
     }
   } else if (kind === "question" && p.request_id) {
     if (!state.pendingQuestions.some((q) => q.request_id === p.request_id)) {
-      state.pendingQuestions = [
-        ...state.pendingQuestions,
-        {
-          request_id: p.request_id,
-          method: p.method || "select",
-          title: p.title || "Question",
-          message: p.message || "",
-          options: Array.isArray(p.options) ? p.options : [],
-          questions: p.questions || null,
-          created_at: ev.created_at || "",
-        },
-      ];
-      pendingChanged = true;
+      state.pendingQuestions = [...state.pendingQuestions, { ...p, created_at: ev.created_at || "" }];
+      parts.push("pending");
+      needsYouChanged = true;
     }
   } else if (kind === "approval_request" && p.request_id) {
     if (!state.pendingApprovals.some((a) => a.request_id === p.request_id)) {
-      state.pendingApprovals = [
-        ...state.pendingApprovals,
-        {
-          request_id: p.request_id,
-          tool_name: p.tool_name || "tool",
-          title: p.title || "Approval needed",
-          detail: p.detail || "",
-          options: Array.isArray(p.options) ? p.options : [],
-          irreversible: Boolean(p.irreversible),
-          reason: p.reason || "",
-          created_at: ev.created_at || "",
-        },
-      ];
-      pendingChanged = true;
+      state.pendingApprovals = [...state.pendingApprovals, { ...p, created_at: ev.created_at || "" }];
+      parts.push("pending");
+      needsYouChanged = true;
     }
   } else if (kind === "proof") {
-    sideChanged = true;
+    parts.push("side");
   } else if (kind === "error" && state.session) {
     state.session.last_error = p.message || "Error";
   }
 
-  renderTimeline();
-  if (headerChanged) {
-    renderSessionHeader();
-    syncComposerButtons();
-  }
-  if (pendingChanged) {
-    renderPendingCards();
-    refreshNeedsYouCountQuietly();
-  }
-  if (queueChanged) renderQueueChips();
-  if (sideChanged) renderSidePane();
+  scheduleSessionRender(parts);
+  if (needsYouChanged) refreshNeedsYouCountQuietly();
 }
 
-function startSessionStream(sessionId) {
-  stopStreamOnly();
-  if (state.mode !== "session" || state.sessionId !== sessionId) return;
-  if (state.session && state.session.status === "ended") return;
-
-  const controller = new AbortController();
-  state.streamAbort = controller;
-
-  const run = async () => {
-    while (!controller.signal.aborted && state.mode === "session" && state.sessionId === sessionId) {
-      if (state.session && state.session.status === "ended") break;
-      let cleanClose = false;
-      try {
-        await streamWorkSessionEvents(sessionId, {
-          after: state.lastSeq,
-          signal: controller.signal,
-          onOpen: () => {
-            state.reconnectAttempt = 0;
-            if (state.reconnecting) {
-              state.reconnecting = false;
-              renderSessionHeader();
-            }
-          },
-          onEvent: (ev) => {
-            if (controller.signal.aborted || state.sessionId !== sessionId) return;
-            applyIncomingEvent(ev);
-          },
-        });
-        cleanClose = true;
-      } catch (err) {
-        if (controller.signal.aborted || (err && err.name === "AbortError")) return;
-        if (err && (err.status === 401 || err.status === 404)) {
-          state.reconnecting = false;
-          renderSessionHeader();
-          return;
-        }
-      }
-
-      if (controller.signal.aborted || state.mode !== "session" || state.sessionId !== sessionId) return;
-      if (state.session && state.session.status === "ended") return;
-
-      const delayMs = cleanClose
-        ? 250
-        : Math.min(8000, 500 * Math.pow(2, state.reconnectAttempt));
-      if (!cleanClose) {
-        state.reconnectAttempt += 1;
-        state.reconnecting = true;
-        renderSessionHeader();
-      }
-      await new Promise((resolve) => {
-        state.reconnectTimer = setTimeout(() => {
-          state.reconnectTimer = null;
-          resolve();
-        }, delayMs);
-      });
-    }
-  };
-
-  run();
-}
-
-async function loadSessionData(sessionId) {
-  state.sessionLoading = true;
-  state.sessionError = "";
-  renderSessionAll();
-  try {
-    const detail = await fetchWorkSession(sessionId);
-    if (state.mode !== "session" || state.sessionId !== sessionId) return;
-    state.sessionLoading = false;
-    state.session = detail.session || null;
-    state.pendingApprovals = Array.isArray(detail.pending_approvals) ? detail.pending_approvals : [];
-    state.pendingQuestions = Array.isArray(detail.pending_questions) ? detail.pending_questions : [];
-    state.queue = Array.isArray(detail.queue) ? detail.queue : [];
-    state.todos = Array.isArray(detail.todos) ? detail.todos : [];
-    state.eventsBySeq.clear();
+function applyDetail(detail, { replaceEvents = false } = {}) {
+  if (!detail) return;
+  if (detail.session) state.session = detail.session;
+  if (Array.isArray(detail.pending_approvals)) state.pendingApprovals = detail.pending_approvals;
+  if (Array.isArray(detail.pending_questions)) state.pendingQuestions = detail.pending_questions;
+  if (Array.isArray(detail.queue)) state.queue = detail.queue;
+  if (Array.isArray(detail.todos)) state.todos = detail.todos;
+  const events = Array.isArray(detail.events) ? detail.events : [];
+  if (replaceEvents) {
+    state.eventsBySeq = new Map();
     state.lastSeq = 0;
-    const events = Array.isArray(detail.events) ? detail.events : [];
+    state.hasMoreBefore = Boolean(detail.events_has_more_before);
     for (const ev of events) {
       const seq = Number(ev.seq) || 0;
       if (seq > 0) {
@@ -2850,11 +3665,183 @@ async function loadSessionData(sessionId) {
         if (seq > state.lastSeq) state.lastSeq = seq;
       }
     }
-    renderSessionAll({ forcePending: true });
-    if (state.session && state.session.status !== "ended") {
-      startSessionStream(sessionId);
+    const last = Number(detail.events_last_seq) || 0;
+    if (last > state.lastSeq) state.lastSeq = last;
+  } else {
+    for (const ev of events) applyIncomingEvent(ev);
+  }
+}
+
+// Re-reads the latest events and puts them in place of what is held for the same seq range.
+// Older pages loaded with "Show earlier" and newer events that arrived meanwhile are kept.
+async function refreshTailQuietly() {
+  const id = state.sessionId;
+  if (!id) return;
+  if (state.tailRefreshing) {
+    state.tailRefreshAgain = true;
+    return;
+  }
+  state.tailRefreshing = true;
+  state.tailRefreshAgain = false;
+  try {
+    const detail = await fetchWorkSession(id, { tail: TAIL_SIZE });
+    if (state.mode !== "session" || state.sessionId !== id || !detail) return;
+    const events = Array.isArray(detail.events) ? detail.events : [];
+    const seqs = events.map((ev) => Number(ev.seq) || 0).filter((seq) => seq > 0);
+    const first = Number(detail.events_first_seq) || (seqs.length ? Math.min(...seqs) : 0);
+    const last = Number(detail.events_last_seq) || (seqs.length ? Math.max(...seqs) : 0);
+    const current = last >= state.lastSeq;
+    if (first > 0 && last >= first) {
+      for (const seq of Array.from(state.eventsBySeq.keys())) {
+        if (seq >= first && seq <= last) state.eventsBySeq.delete(seq);
+      }
+      for (const ev of events) {
+        const seq = Number(ev.seq) || 0;
+        if (seq > 0) state.eventsBySeq.set(seq, ev);
+      }
+      if (last > state.lastSeq) state.lastSeq = last;
     }
+    // The snapshot's session, cards and queue are only newer when nothing arrived after it.
+    if (current) applyDetail({ ...detail, events: [] });
+    scheduleSessionRender(["header", "timeline", "pending", "queue", "side", "composer"]);
+  } catch (_err) {
+    // The next event or user action shows any error.
+  } finally {
+    state.tailRefreshing = false;
+    if (state.tailRefreshAgain && state.mode === "session" && state.sessionId) {
+      state.tailRefreshAgain = false;
+      refreshTailQuietly();
+    }
+  }
+}
+
+function waitMs(ms) {
+  return new Promise((resolve) => {
+    state.reconnectTimer = setTimeout(() => {
+      state.reconnectTimer = null;
+      resolve();
+    }, ms);
+  });
+}
+
+// Opens the event stream only while the session is live. When the stream closes, it fetches the
+// session again and reconnects only if it is still live, waiting 1s, 2s, 5s, then 10s.
+function startSessionStream(sessionId) {
+  stopStreamOnly();
+  if (state.mode !== "session" || state.sessionId !== sessionId) return;
+  if (!isLiveSession(state.session)) return;
+
+  const controller = new AbortController();
+  state.streamAbort = controller;
+  const stale = () => controller.signal.aborted || state.mode !== "session" || state.sessionId !== sessionId;
+
+  const run = async () => {
+    let attempt = 0;
+    while (!stale()) {
+      if (!isLiveSession(state.session)) return;
+      let openedAt = 0;
+      let gotEvents = false;
+      let failed = false;
+      try {
+        await streamWorkSessionEvents(sessionId, {
+          after: state.lastSeq,
+          signal: controller.signal,
+          onOpen: () => {
+            openedAt = Date.now();
+            if (state.reconnecting) {
+              state.reconnecting = false;
+              scheduleSessionRender(["header"]);
+            }
+          },
+          onEvent: (ev) => {
+            if (stale()) return;
+            gotEvents = true;
+            applyIncomingEvent(ev);
+          },
+        });
+      } catch (err) {
+        if (stale() || (err && err.name === "AbortError")) return;
+        if (err && (err.status === 401 || err.status === 404)) {
+          state.reconnecting = false;
+          scheduleSessionRender(["header"]);
+          return;
+        }
+        failed = true;
+      }
+      if (stale()) return;
+      if (!isLiveSession(state.session)) return;
+
+      if (gotEvents || (openedAt && Date.now() - openedAt > HEALTHY_STREAM_MS)) attempt = 0;
+      const delay = RECONNECT_DELAYS_MS[Math.min(attempt, RECONNECT_DELAYS_MS.length - 1)];
+      attempt += 1;
+      if (failed && !state.reconnecting) {
+        state.reconnecting = true;
+        scheduleSessionRender(["header"]);
+      }
+      await waitMs(delay);
+      if (stale()) return;
+
+      // Re-fetch first: catch up on anything missed and learn whether it is still live.
+      try {
+        const detail = await fetchWorkSession(sessionId, { after: state.lastSeq });
+        if (stale()) return;
+        applyDetail(detail);
+        scheduleSessionRender(["header", "timeline", "pending", "queue", "side", "composer"]);
+      } catch (err) {
+        if (stale()) return;
+        if (err && (err.status === 401 || err.status === 404)) return;
+        if (!state.reconnecting) {
+          state.reconnecting = true;
+          scheduleSessionRender(["header"]);
+        }
+        continue;
+      }
+    }
+  };
+
+  run();
+}
+
+// The session header and details use the server's names for trust modes; fetch them once.
+function loadTrustNamesQuietly() {
+  if (state.presets || state.trustNamesLoading) return;
+  state.trustNamesLoading = true;
+  fetchLocalPresets()
+    .then((res) => {
+      state.trustNamesLoading = false;
+      if (!res || state.presets) return;
+      state.presets = res;
+      if (state.mode === "session" && state.sessionSlots) {
+        renderSessionHeader();
+        renderSidePane();
+      }
+    })
+    .catch(() => {
+      state.trustNamesLoading = false;
+    });
+}
+
+async function loadSessionData(sessionId, { quiet = false } = {}) {
+  if (!quiet) {
+    state.sessionLoading = true;
+    state.sessionError = "";
+    renderSessionAll();
+  }
+  try {
+    const detail = await fetchWorkSession(sessionId, { tail: TAIL_SIZE });
+    if (state.mode !== "session" || state.sessionId !== sessionId) return;
+    state.sessionLoading = false;
+    state.sessionError = "";
+    applyDetail(detail, { replaceEvents: true });
+    renderSessionAll({ forcePending: true });
+    if (!state.scrolledInitially) {
+      state.scrolledInitially = true;
+      scrollToBottom();
+    }
+    stopStreamOnly();
+    if (isLiveSession(state.session)) startSessionStream(sessionId);
     refreshNeedsYouCountQuietly();
+    loadTrustNamesQuietly();
   } catch (err) {
     if (state.mode !== "session" || state.sessionId !== sessionId) return;
     state.sessionLoading = false;
@@ -2863,23 +3850,65 @@ async function loadSessionData(sessionId) {
   }
 }
 
+async function loadEarlier() {
+  if (state.loadingEarlier || !state.hasMoreBefore || !state.session) return;
+  const id = state.sessionId;
+  const before = firstLoadedSeq();
+  if (!before) return;
+  state.loadingEarlier = true;
+  state.earlierError = "";
+  renderEarlierControl();
+  const host = scrollHost();
+  const prevHeight = host ? host.scrollHeight : 0;
+  const prevTop = host ? host.scrollTop : 0;
+  try {
+    const res = await fetchWorkSessionHistory(id, { before, limit: HISTORY_PAGE });
+    if (state.mode !== "session" || state.sessionId !== id) return;
+    const events = res && Array.isArray(res.events) ? res.events : [];
+    for (const ev of events) {
+      const seq = Number(ev.seq) || 0;
+      if (seq > 0 && !state.eventsBySeq.has(seq)) state.eventsBySeq.set(seq, ev);
+    }
+    state.hasMoreBefore = Boolean(res && res.has_more_before) && events.length > 0;
+    state.loadingEarlier = false;
+    renderTimeline();
+    renderSessionHeader();
+    // Keep the reader's place: the new messages appear above what they were reading.
+    if (host) host.scrollTop = prevTop + (host.scrollHeight - prevHeight);
+    announce(events.length ? "Showing earlier messages" : "This is the start of the session");
+    const btn = state.sessionSlots && state.sessionSlots.earlierSlot.querySelector("[data-work-show-earlier]");
+    if (btn) btn.focus({ preventScroll: true });
+  } catch (err) {
+    if (state.mode !== "session" || state.sessionId !== id) return;
+    state.loadingEarlier = false;
+    state.earlierError = (err && err.message) || "Could not load earlier messages.";
+    renderEarlierControl();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Actions
+// ---------------------------------------------------------------------------
+
 async function handleComposerSubmit(mode) {
   const slots = state.sessionSlots;
   if (!slots || state.composerBusy || !state.session) return;
   const text = slots.composerInput.value.trim();
   if (!text) return;
+  const s = state.session;
+  const resuming = isResumable(s);
+  if (!isLiveSession(s) && !resuming) return;
 
-  if (!state.pendingSubmissionId) {
-    state.pendingSubmissionId = freshSubmissionId();
-  }
+  if (!state.pendingSubmissionId) state.pendingSubmissionId = freshSubmissionId();
   const submissionId = state.pendingSubmissionId;
   state.composerBusy = true;
   state.composerError = "";
   syncComposerButtons();
+  if (resuming) renderSessionBanner();
 
   try {
     const res = await sendWorkSessionInput(state.sessionId, {
-      mode,
+      mode: resuming ? "send" : mode,
       message: text,
       submissionId,
     });
@@ -2888,17 +3917,51 @@ async function handleComposerSubmit(mode) {
     state.pendingSubmissionId = "";
     state.composerDraft = "";
     slots.composerInput.value = "";
-    if (res && res.session) state.session = res.session;
+    if (resuming) {
+      // The server resumed the session first; load it fresh and follow it live again.
+      announce("Session resumed");
+      await loadSessionData(state.sessionId, { quiet: true });
+      slots.composerInput.focus({ preventScroll: true });
+      return;
+    }
+    if (res && res.session) state.session = { ...state.session, ...res.session };
     if (res && Array.isArray(res.queue)) state.queue = res.queue;
     renderSessionHeader();
     renderQueueChips();
     syncComposerButtons();
     renderSidePane();
+    if (isLiveSession(state.session) && !state.streamAbort) startSessionStream(state.sessionId);
     slots.composerInput.focus({ preventScroll: true });
   } catch (err) {
     if (state.mode !== "session") return;
     state.composerBusy = false;
-    state.composerError = (err && err.message) || "Could not send message.";
+    state.composerError = (err && err.message) || "Could not send the message.";
+    syncComposerButtons();
+    if (resuming) renderSessionBanner();
+  }
+}
+
+async function handleResumeSession() {
+  if (!state.session || state.resumeBusy || !isResumable(state.session)) return;
+  state.resumeBusy = true;
+  state.resumeError = "";
+  renderSessionBanner();
+  syncComposerButtons();
+  try {
+    await resumeWorkSession(state.sessionId);
+    if (state.mode !== "session") return;
+    state.resumeBusy = false;
+    announce("Session resumed");
+    await loadSessionData(state.sessionId, { quiet: true });
+    if (state.sessionSlots) state.sessionSlots.composerInput.focus({ preventScroll: true });
+  } catch (err) {
+    if (state.mode !== "session") return;
+    state.resumeBusy = false;
+    state.resumeError = (err && err.message) || "Could not resume the session.";
+    if (err && (err.code === "not_resumable" || err.code === "session_ended")) {
+      await loadSessionData(state.sessionId, { quiet: true });
+    }
+    renderSessionBanner();
     syncComposerButtons();
   }
 }
@@ -2916,37 +3979,40 @@ async function handleRemoveQueueItem(index) {
     }
     renderQueueChips();
     renderSidePane();
-    announce("Removed queued message");
+    announce("Removed the queued message");
   } catch (err) {
-    state.composerError = (err && err.message) || "Could not remove queued message.";
+    state.composerError = (err && err.message) || "Could not remove the queued message.";
     syncComposerButtons();
   }
 }
 
-async function handleAnswerQuestion(requestId, answerText, cancelled) {
+// `answer` is one of { answer: "text" }, { data: { field: value } } or { cancelled: true }.
+async function handleAnswerQuestion(requestId, answer) {
   if (!state.session || state.questionBusy.get(requestId)) return;
   state.questionBusy.set(requestId, true);
   state.questionError.delete(requestId);
   renderPendingCards();
   try {
-    const payload = cancelled
-      ? { request_id: requestId, cancelled: true }
-      : { request_id: requestId, answer: answerText };
+    const payload = { request_id: requestId };
+    if (answer && answer.cancelled) payload.cancelled = true;
+    else if (answer && answer.data) payload.data = answer.data;
+    else payload.answer = answer && typeof answer.answer === "string" ? answer.answer : "";
     const res = await answerWorkSessionQuestion(state.sessionId, payload);
     if (state.mode !== "session") return;
     state.questionBusy.delete(requestId);
     state.questionDrafts.delete(requestId);
+    if (answer && answer.cancelled) state.skippedQuestions.add(String(requestId));
     state.pendingQuestions = state.pendingQuestions.filter((q) => q.request_id !== requestId);
-    if (res && res.session) state.session = res.session;
+    if (res && res.session) state.session = { ...state.session, ...res.session };
     renderSessionHeader();
     renderPendingCards();
     syncComposerButtons();
-    announce(cancelled ? "Question skipped" : "Answer sent");
+    announce(answer && answer.cancelled ? "Question skipped" : "Answer sent");
     refreshNeedsYouCountQuietly();
   } catch (err) {
     if (state.mode !== "session") return;
     state.questionBusy.delete(requestId);
-    state.questionError.set(requestId, (err && err.message) || "Could not send answer.");
+    state.questionError.set(requestId, (err && err.message) || "Could not send the answer.");
     renderPendingCards();
   }
 }
@@ -2961,17 +4027,18 @@ async function handleDecideApproval(requestId, decision) {
     if (state.mode !== "session") return;
     state.approvalBusy.delete(requestId);
     state.approvalConfirm.delete(requestId);
+    state.expandedCommands.delete(requestId);
     state.pendingApprovals = state.pendingApprovals.filter((a) => a.request_id !== requestId);
-    if (res && res.session) state.session = res.session;
+    if (res && res.session) state.session = { ...state.session, ...res.session };
     renderSessionHeader();
     renderPendingCards();
     syncComposerButtons();
-    announce(decision === "deny" ? "Action denied" : "Action allowed");
+    announce(decision === "deny" ? "Denied" : "Approved");
     refreshNeedsYouCountQuietly();
   } catch (err) {
     if (state.mode !== "session") return;
     state.approvalBusy.delete(requestId);
-    state.approvalError.set(requestId, (err && err.message) || "Could not record decision.");
+    state.approvalError.set(requestId, (err && err.message) || "Could not record your decision.");
     renderPendingCards();
   }
 }
@@ -2986,18 +4053,18 @@ async function handleInterruptSession() {
     const res = await interruptWorkSession(state.sessionId);
     if (state.mode !== "session") return;
     state.headerActionBusy = "";
-    if (res && res.session) state.session = res.session;
+    if (res && res.session) state.session = { ...state.session, ...res.session };
     state.pendingApprovals = [];
     state.pendingQuestions = [];
     renderSessionHeader();
     renderPendingCards();
     syncComposerButtons();
-    announce("Stopped current turn");
+    announce("Stopped the current turn");
     refreshNeedsYouCountQuietly();
   } catch (err) {
     if (state.mode !== "session") return;
     state.headerActionBusy = "";
-    state.headerError = (err && err.message) || "Could not interrupt session.";
+    state.headerError = (err && err.message) || "Could not stop the session.";
     renderSessionHeader();
     syncComposerButtons();
   }
@@ -3012,7 +4079,8 @@ async function handleEndSession() {
     const res = await endWorkSession(state.sessionId);
     if (state.mode !== "session") return;
     state.headerActionBusy = "";
-    if (res && res.session) state.session = res.session;
+    if (res && res.session) state.session = { ...state.session, ...res.session };
+    state.session.live = false;
     state.pendingApprovals = [];
     state.pendingQuestions = [];
     state.queue = [];
@@ -3020,10 +4088,11 @@ async function handleEndSession() {
     renderSessionAll({ forcePending: true });
     announce("Session ended");
     refreshNeedsYouCountQuietly();
+    refreshTailQuietly();
   } catch (err) {
     if (state.mode !== "session") return;
     state.headerActionBusy = "";
-    state.headerError = (err && err.message) || "Could not end session.";
+    state.headerError = (err && err.message) || "Could not end the session.";
     renderSessionHeader();
   }
 }
@@ -3041,25 +4110,14 @@ export function renderWork(host, ctx = {}) {
   const nextSessionId = params.session ? String(params.session) : "";
   const nextProjectId = !nextSessionId && params.project ? String(params.project) : "";
   const nextMode = nextSessionId ? "session" : "hub";
-  const nextRouteKey = nextSessionId
-    ? "session:" + nextSessionId
-    : nextProjectId
-      ? "project:" + nextProjectId
-      : "hub";
+  const nextRouteKey = nextSessionId ? "session:" + nextSessionId : nextProjectId ? "project:" + nextProjectId : "hub";
 
-  const alreadyMounted =
-    state.routeKey === nextRouteKey && Boolean(state.root) && host.contains(state.root);
+  const alreadyMounted = state.routeKey === nextRouteKey && Boolean(state.root) && host.contains(state.root);
 
   if (alreadyMounted) {
     if (nextMode === "hub") {
       loadHubData({ silent: true });
-    } else if (
-      nextMode === "session" &&
-      !state.streamAbort &&
-      !state.reconnectTimer &&
-      state.session &&
-      state.session.status !== "ended"
-    ) {
+    } else if (nextMode === "session" && !state.streamAbort && !state.reconnectTimer && isLiveSession(state.session)) {
       startSessionStream(nextSessionId);
     }
     return host;
@@ -3091,4 +4149,6 @@ export function stopWork() {
   state.mode = "";
   state.hubSlots = null;
   state.sessionSlots = null;
+  state.renderQueued = false;
+  state.dirty = new Set();
 }

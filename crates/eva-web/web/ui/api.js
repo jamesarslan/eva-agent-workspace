@@ -1244,9 +1244,33 @@ export function createWorkSession(payload = {}) {
   });
 }
 
-export function fetchWorkSession(id, { after = 0, signal } = {}) {
-  const qs = after > 0 ? "?after=" + encodeURIComponent(String(after)) : "";
+// Loads a session with its newest events: `tail` events (newest last), or the events after `after`.
+export function fetchWorkSession(id, { after = 0, tail = 0, signal } = {}) {
+  const qs =
+    after > 0
+      ? "?after=" + encodeURIComponent(String(after))
+      : tail > 0
+        ? "?tail=" + encodeURIComponent(String(tail))
+        : "";
   return request("/api/local/work-sessions/" + encodeURIComponent(id) + qs, { signal });
+}
+
+// Older events for "Show earlier": the `limit` events before `before`, oldest first.
+export function fetchWorkSessionHistory(id, { before, limit = 200, signal } = {}) {
+  const params = new URLSearchParams();
+  params.set("before", String(Math.max(0, Number(before) || 0)));
+  params.set("limit", String(limit));
+  return request(
+    "/api/local/work-sessions/" + encodeURIComponent(id) + "/history?" + params.toString(),
+    { signal },
+  );
+}
+
+export function resumeWorkSession(id) {
+  return request("/api/local/work-sessions/" + encodeURIComponent(id) + "/resume", {
+    method: "POST",
+    body: {},
+  });
 }
 
 export function sendWorkSessionInput(id, { mode = "send", message, submissionId = "" } = {}) {
