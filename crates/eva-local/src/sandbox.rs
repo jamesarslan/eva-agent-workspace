@@ -1,11 +1,16 @@
 //! OS-level sandboxing for coding harness commands (`bwrap` on Linux, `sandbox-exec` Seatbelt on macOS).
 //!
 //! When a project enables `sandbox_enabled`, Eva wraps the harness subprocess before launch so it
-//! can write only inside the project directory and private temporary space, while hiding sensitive
-//! home folders (`~/.ssh`, `~/.aws`, `~/.gnupg`) and keeping vendor sign-in directories read-only.
+//! can write only inside the project directory, private temporary space and the harness's own
+//! runtime folders, while hiding sensitive home folders (`~/.ssh`, `~/.aws`, `~/.gnupg`) and Eva's
+//! own private folders (its data folder with `secrets.env`, `eva.db` and the `eva.sock` control
+//! socket, the workbench's key store, the gates' private-names list). Everything else, including
+//! vendor sign-in files, stays read-only. The network stays reachable: models need it.
 //! Always fails closed when the OS backend is unavailable — never silently runs unsandboxed.
 
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -21,8 +26,26 @@ pub const LINUX_BWRAP_PATH: &str = "/usr/bin/bwrap";
 /// Default Seatbelt launcher path on macOS.
 pub const MACOS_SANDBOX_EXEC_PATH: &str = "/usr/bin/sandbox-exec";
 
-/// Sensitive home subdirectories hidden inside the sandbox when present.
+/// Sensitive home subdirectories hidden inside the sandbox when present. A project folder may
+/// never be one of them or lie inside one.
 const HIDDEN_HOME_DIRS: [&str; 3] = [".ssh", ".aws", ".gnupg"];
+
+/// Eva's own private folders under the home folder, hidden inside the sandbox when present:
+/// Eva's default data folder and its older name, the workbench's data folder (with its key store
+/// `secrets.json`), and the private-names list used by the release gates.
+const HIDDEN_EVA_HOME_DIRS: [&[&str]; 4] = [
+    &[".eva-runtime"],
+    &[".eva"],
+    &[".workbench-cli"],
+    &[".config", "eva-gates"],
+];
+
+/// Name of the pointer file Eva's daemon writes in `<EVA_HOME>/run/` when its control socket had
+/// to move to a shorter folder (see `eva-daemon`'s `local_socket.rs`).
+const SOCKET_POINTER_FILE: &str = "eva.sock.path";
+
+/// Prefix of the short folder the daemon moves its control socket to (`eva-<hash>`).
+const RELOCATED_SOCKET_DIR_PREFIX: &str = "eva-";
 
 /// Operating-system sandbox backend detected on this computer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,8 +131,9 @@ pub fn detect_sandbox_backend_for(
     }
 }
 
-/// Wrap `cmd` in the platform's OS sandbox so the child can write only inside `project_dir` and
-/// private temporary space.
+/// Wrap `cmd` in the platform's OS sandbox so the child can write only inside `project_dir`,
+/// private temporary space and its harness's runtime folders, and cannot see the credential
+/// folders or Eva's own private folders (data folder, control socket, key stores).
 ///
 /// Fails closed with a plain-English error if the platform has no supported sandbox backend or if
 /// the backend binary is missing. Call this BEFORE attaching `stdin`/`stdout`/`stderr` handles
@@ -120,6 +144,10 @@ pub fn wrap_command_in_sandbox(
     harness: &str,
 ) -> Result<(), String> {
     let home = crate::default_home_dir();
+    let eva_dirs = eva_private_dirs(home.as_deref());
+    // Seatbelt matches resolved paths only, so a project reached through a link is named by its
+    // real path; Bubblewrap accepts either.
+    let project_dir = fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
     let bwrap_path = resolve_linux_bwrap(|p| p.is_file());
     let seatbelt_path = Path::new(MACOS_SANDBOX_EXEC_PATH)
         .is_file()
@@ -127,30 +155,114 @@ pub fn wrap_command_in_sandbox(
     wrap_command_in_sandbox_for(
         cmd,
         std::env::consts::OS,
-        project_dir,
+        &project_dir,
         harness,
         home.as_deref(),
+        &eva_dirs,
         bwrap_path.as_deref(),
         seatbelt_path.as_deref(),
         &|p| p.exists(),
     )
 }
 
-/// Non-secret runtime subdirectories that a harness needs writable even while its config and
-/// vendor credentials stay mounted read-only (AGENTS.md rule 3).
+/// Eva's private folders on this computer that are not fixed names under the home folder:
+/// `$EVA_HOME` (the daemon's data folder when set), and the short folder the control socket was
+/// moved to when its usual path was too long. Each also in its link-resolved spelling when that
+/// differs, including the fixed folders under home, because Seatbelt matches resolved paths only.
+fn eva_private_dirs(home: Option<&Path>) -> Vec<PathBuf> {
+    let eva_home = std::env::var_os("EVA_HOME")
+        .filter(|v| !v.to_string_lossy().trim().is_empty())
+        .map(|raw| {
+            let dir = PathBuf::from(raw);
+            if dir.is_absolute() {
+                dir
+            } else {
+                std::env::current_dir().map(|cwd| cwd.join(&dir)).unwrap_or(dir)
+            }
+        });
+    let mut data_dirs: Vec<PathBuf> = eva_home.iter().cloned().collect();
+    let mut fixed: Vec<PathBuf> = Vec::new();
+    if let Some(home) = home {
+        data_dirs.extend(eva_home_dirs(home));
+        fixed.extend(credential_home_dirs(home));
+        fixed.extend(eva_home_dirs(home));
+    }
+    let mut out: Vec<PathBuf> = eva_home.into_iter().collect();
+    for dir in &data_dirs {
+        let pointer = dir.join("run").join(SOCKET_POINTER_FILE);
+        if let Some(socket_dir) = fs::read_to_string(&pointer)
+            .ok()
+            .and_then(|text| relocated_socket_dir(&text))
+        {
+            if !out.contains(&socket_dir) {
+                out.push(socket_dir);
+            }
+        }
+    }
+    let resolved: Vec<PathBuf> = out
+        .iter()
+        .chain(fixed.iter())
+        .filter_map(|p| fs::canonicalize(p).ok())
+        .collect();
+    for path in resolved {
+        if !out.contains(&path) && !fixed.contains(&path) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+fn credential_home_dirs(home: &Path) -> Vec<PathBuf> {
+    HIDDEN_HOME_DIRS.iter().map(|name| home.join(name)).collect()
+}
+
+fn eva_home_dirs(home: &Path) -> Vec<PathBuf> {
+    HIDDEN_EVA_HOME_DIRS
+        .iter()
+        .map(|parts| parts.iter().fold(home.to_path_buf(), |acc, part| acc.join(part)))
+        .collect()
+}
+
+/// The folder named by the daemon's socket pointer file (`<EVA_HOME>/run/eva.sock.path`), when it
+/// is one of the daemon's own short socket folders (`.../eva-<hash>/eva.sock`).
+fn relocated_socket_dir(pointer_text: &str) -> Option<PathBuf> {
+    let socket = Path::new(pointer_text.trim());
+    let dir = socket.parent()?;
+    let name = dir.file_name()?.to_str()?;
+    (name.starts_with(RELOCATED_SOCKET_DIR_PREFIX) && name.len() > RELOCATED_SOCKET_DIR_PREFIX.len())
+        .then(|| dir.to_path_buf())
+}
+
+/// Folders hidden inside the sandbox, in a fixed order and only when they exist: the credential
+/// folders under home, Eva's private folders under home, and `eva_dirs`, without duplicates.
+fn hidden_paths(
+    home: Option<&Path>,
+    eva_dirs: &[PathBuf],
+    path_exists: &dyn Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    let mut all: Vec<PathBuf> = Vec::new();
+    if let Some(home) = home {
+        all.extend(credential_home_dirs(home));
+        all.extend(eva_home_dirs(home));
+    }
+    all.extend(eva_dirs.iter().cloned());
+    let mut seen = HashSet::new();
+    all.retain(|p| !p.as_os_str().is_empty() && path_exists(p) && seen.insert(p.clone()));
+    all
+}
+
+/// Writable runtime folders a harness needs. Everything else under the harness's home folder,
+/// including vendor sign-in files, stays read-only (AGENTS.md rule 3).
 fn harness_writable_runtime_dirs(home: &Path, harness: &str) -> Vec<PathBuf> {
     match harness.trim().to_ascii_lowercase().as_str() {
+        // omp keeps its databases, sessions and settings in `~/.omp/agent`; it cannot start or
+        // resume a session without writing there.
         "omp" => vec![
             home.join(".omp").join("run"),
             home.join(".omp").join("logs"),
             home.join(".omp").join("debug"),
             home.join(".omp").join("cache"),
-            home.join(".omp").join("agent").join("sessions"),
-            home.join(".omp").join("agent").join("tmp"),
-            home.join(".omp").join("agent").join("blobs"),
-            home.join(".omp").join("agent").join("attachments"),
-            home.join(".omp").join("agent").join("cache"),
-            home.join(".omp").join("agent").join("terminal-sessions"),
+            home.join(".omp").join("agent"),
         ],
         "freehand" => vec![
             home.join(".freehand").join("sessions"),
@@ -186,13 +298,16 @@ fn resolve_linux_bwrap(is_file: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     None
 }
 
-fn validate_project_dir(project_dir: &Path, home: Option<&Path>) -> Result<(), String> {
+fn validate_project_dir(
+    project_dir: &Path,
+    home: Option<&Path>,
+    hidden: &[PathBuf],
+) -> Result<(), String> {
     if project_dir.as_os_str().is_empty() {
         return Err("Project folder is empty; refusing to launch sandboxed command.".to_string());
     }
     if let Some(home) = home {
-        for hidden in HIDDEN_HOME_DIRS {
-            let blocked = home.join(hidden);
+        for blocked in credential_home_dirs(home) {
             if project_dir == blocked || project_dir.starts_with(&blocked) {
                 return Err(format!(
                     "Refusing to sandbox sensitive folder '{}'.",
@@ -201,10 +316,32 @@ fn validate_project_dir(project_dir: &Path, home: Option<&Path>) -> Result<(), S
             }
         }
     }
+    // A project inside one of Eva's private folders is allowed (a work copy lives in
+    // `<EVA_HOME>/worktrees/<id>`), but never the private folder itself.
+    if hidden.iter().any(|h| project_dir == h) {
+        return Err(format!(
+            "Refusing to sandbox Eva's private folder '{}'.",
+            project_dir.display()
+        ));
+    }
     Ok(())
 }
 
+/// Hidden folders inside `project_dir`: a later writable bind of the project would show them
+/// again, so they are hidden once more after it.
+fn hidden_inside_project<'a>(
+    hidden: &'a [PathBuf],
+    project_dir: &'a Path,
+) -> impl Iterator<Item = &'a PathBuf> + 'a {
+    hidden
+        .iter()
+        .filter(move |h| h.as_path() != project_dir && h.starts_with(project_dir))
+}
+
 /// Pure sandbox argv builder used by [`wrap_command_in_sandbox`] and cross-platform unit tests.
+///
+/// `eva_dirs` are Eva's private folders that are not fixed names under `home` (`$EVA_HOME`, a
+/// moved control-socket folder, link-resolved spellings); they are hidden like `~/.ssh`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_sandbox_argv(
     os: &str,
@@ -213,11 +350,13 @@ pub fn build_sandbox_argv(
     project_dir: &Path,
     harness: &str,
     home: Option<&Path>,
+    eva_dirs: &[PathBuf],
     bwrap_bin: Option<&Path>,
     seatbelt_bin: Option<&Path>,
     path_exists: &dyn Fn(&Path) -> bool,
 ) -> Result<(OsString, Vec<OsString>), String> {
-    validate_project_dir(project_dir, home)?;
+    let hidden = hidden_paths(home, eva_dirs, path_exists);
+    validate_project_dir(project_dir, home, &hidden)?;
 
     match os {
         "linux" => {
@@ -232,6 +371,11 @@ pub fn build_sandbox_argv(
                 v.push(OsString::from(flag));
                 v.push(val.to_os_string());
             };
+            let push_bind = |v: &mut Vec<OsString>, dir: &Path| {
+                v.push(OsString::from("--bind"));
+                v.push(dir.as_os_str().to_os_string());
+                v.push(dir.as_os_str().to_os_string());
+            };
 
             // Root filesystem read-only, plus clean /dev, /proc, private /tmp.
             out.push(OsString::from("--ro-bind"));
@@ -242,30 +386,36 @@ pub fn build_sandbox_argv(
             push_pair(&mut out, "--proc", OsStr::new("/proc"));
             push_pair(&mut out, "--tmpfs", OsStr::new("/tmp"));
 
-            // Hide sensitive credential directories by mounting empty tmpfs over them when present.
+            // Project workspace writable.
+            push_bind(&mut out, project_dir);
+
+            // Bind only the harness's runtime folders writable, leaving vendor credentials and
+            // config files elsewhere read-only via `--ro-bind / /`.
             if let Some(home) = home {
-                for name in HIDDEN_HOME_DIRS {
-                    let hidden = home.join(name);
-                    if path_exists(&hidden) {
-                        push_pair(&mut out, "--tmpfs", hidden.as_os_str());
-                    }
-                }
-                // Bind only non-secret harness runtime subdirs (e.g. session history), leaving
-                // vendor credentials and config files read-only via `--ro-bind / /`.
                 for runtime_dir in harness_writable_runtime_dirs(home, harness) {
                     if path_exists(&runtime_dir) {
-                        out.push(OsString::from("--bind"));
-                        out.push(runtime_dir.as_os_str().to_os_string());
-                        out.push(runtime_dir.as_os_str().to_os_string());
+                        push_bind(&mut out, &runtime_dir);
                     }
                 }
             }
 
-            // Project workspace writable, and start inside it.
-            out.push(OsString::from("--bind"));
-            out.push(project_dir.as_os_str().to_os_string());
-            out.push(project_dir.as_os_str().to_os_string());
+            // Hide credential folders and Eva's private folders behind empty tmpfs mounts. This
+            // comes after the writable binds so a bind of a folder that contains one of them
+            // cannot show it again.
+            for dir in &hidden {
+                push_pair(&mut out, "--tmpfs", dir.as_os_str());
+            }
 
+            // A project inside a hidden folder (an Eva work copy in `<EVA_HOME>/worktrees/`) is
+            // bound again on top of the empty mount.
+            if hidden.iter().any(|h| project_dir.starts_with(h)) {
+                push_bind(&mut out, project_dir);
+                for dir in hidden_inside_project(&hidden, project_dir) {
+                    push_pair(&mut out, "--tmpfs", dir.as_os_str());
+                }
+            }
+
+            // Start inside the project. The network is not unshared: models need it.
             push_pair(&mut out, "--chdir", project_dir.as_os_str());
             out.push(OsString::from("--unshare-pid"));
             out.push(OsString::from("--die-with-parent"));
@@ -282,7 +432,7 @@ pub fn build_sandbox_argv(
                         .to_string(),
                 );
             };
-            let profile = build_seatbelt_profile(project_dir, harness, home, path_exists);
+            let profile = build_seatbelt_profile(project_dir, harness, home, eva_dirs, path_exists);
             let mut out: Vec<OsString> = Vec::with_capacity(args.len() + 3);
             out.push(OsString::from("-p"));
             out.push(OsString::from(profile));
@@ -312,14 +462,40 @@ fn escape_sbpl(path: &Path) -> String {
     out
 }
 
+/// Append `(deny file-read* file-write* …)` and `(deny network-outbound (remote unix-socket …))`
+/// for `dirs`: Seatbelt checks connecting to a Unix socket (Eva's `eva.sock`) as network access,
+/// not as reading or writing the socket file.
+fn push_seatbelt_hide(profile: &mut String, dirs: &[&PathBuf]) {
+    if dirs.is_empty() {
+        return;
+    }
+    let clauses: String = dirs
+        .iter()
+        .map(|d| format!("  (subpath \"{}\")\n", escape_sbpl(d)))
+        .collect();
+    profile.push_str("(deny file-read* file-write*\n");
+    profile.push_str(&clauses);
+    profile.push_str(")\n");
+    let sockets: String = dirs
+        .iter()
+        .map(|d| format!("  (remote unix-socket (subpath \"{}\"))\n", escape_sbpl(d)))
+        .collect();
+    profile.push_str("(deny network-outbound\n");
+    profile.push_str(&sockets);
+    profile.push_str(")\n");
+}
+
 /// Build an Apple Seatbelt (SBPL) profile allowing writes only to `project_dir`, private temp,
-/// and existing non-secret harness runtime subdirs while denying reads of SSH/AWS/GPG folders.
+/// and existing harness runtime folders, while denying reading, writing and socket connections
+/// inside the credential folders and Eva's private folders (later rules win in SBPL).
 pub fn build_seatbelt_profile(
     project_dir: &Path,
     harness: &str,
     home: Option<&Path>,
+    eva_dirs: &[PathBuf],
     path_exists: &dyn Fn(&Path) -> bool,
 ) -> String {
+    let hidden = hidden_paths(home, eva_dirs, path_exists);
     let mut profile = String::from(
         "(version 1)\n\
          (allow default)\n\
@@ -342,21 +518,35 @@ pub fn build_seatbelt_profile(
     }
     profile.push_str(")\n");
 
-    if let Some(home) = home {
-        let mut hidden_clauses = Vec::new();
-        for name in HIDDEN_HOME_DIRS {
-            let hidden = home.join(name);
-            if path_exists(&hidden) {
-                hidden_clauses.push(format!("  (subpath \"{}\")\n", escape_sbpl(&hidden)));
-            }
-        }
-        if !hidden_clauses.is_empty() {
-            profile.push_str("(deny file-read*\n");
-            for clause in hidden_clauses {
-                profile.push_str(&clause);
+    push_seatbelt_hide(&mut profile, &hidden.iter().collect::<Vec<_>>());
+
+    // A project inside a hidden folder (an Eva work copy in `<EVA_HOME>/worktrees/`) is opened up
+    // again, and anything hidden inside that project is closed again after it. The folders on
+    // the way down to it may be looked up (not listed or read): tools such as git resolve the
+    // project's real path one folder at a time.
+    if hidden.iter().any(|h| project_dir.starts_with(h)) {
+        let project = escape_sbpl(project_dir);
+        profile.push_str(&format!(
+            "(allow file-read* file-write*\n  (subpath \"{project}\")\n)\n"
+        ));
+        profile.push_str(&format!(
+            "(allow network-outbound\n  (remote unix-socket (subpath \"{project}\"))\n)\n"
+        ));
+        let mut ways_down: Vec<&Path> = project_dir
+            .ancestors()
+            .skip(1)
+            .filter(|a| hidden.iter().any(|h| a.starts_with(h)))
+            .collect();
+        ways_down.reverse();
+        if !ways_down.is_empty() {
+            profile.push_str("(allow file-read-metadata\n");
+            for dir in ways_down {
+                profile.push_str(&format!("  (literal \"{}\")\n", escape_sbpl(dir)));
             }
             profile.push_str(")\n");
         }
+        let nested: Vec<&PathBuf> = hidden_inside_project(&hidden, project_dir).collect();
+        push_seatbelt_hide(&mut profile, &nested);
     }
     profile
 }
@@ -369,6 +559,7 @@ pub fn wrap_command_in_sandbox_for(
     project_dir: &Path,
     harness: &str,
     home: Option<&Path>,
+    eva_dirs: &[PathBuf],
     bwrap_bin: Option<&Path>,
     seatbelt_bin: Option<&Path>,
     path_exists: &dyn Fn(&Path) -> bool,
@@ -382,6 +573,7 @@ pub fn wrap_command_in_sandbox_for(
         project_dir,
         harness,
         home,
+        eva_dirs,
         bwrap_bin,
         seatbelt_bin,
         path_exists,
@@ -415,6 +607,58 @@ mod tests {
         cmd.get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect()
+    }
+
+    fn s(path: &Path) -> String {
+        path.to_string_lossy().into_owned()
+    }
+
+    /// Index of the first `flag path` pair (or `--bind path path` triple) in `args`.
+    fn pos_of(args: &[String], flag: &str, path: &Path) -> Option<usize> {
+        let path = s(path);
+        args.windows(2)
+            .position(|w| w[0] == flag && w[1] == path)
+    }
+
+    /// Index of the last `flag path` pair in `args`.
+    fn last_pos_of(args: &[String], flag: &str, path: &Path) -> Option<usize> {
+        let path = s(path);
+        args.windows(2)
+            .rposition(|w| w[0] == flag && w[1] == path)
+    }
+
+    fn linux_args(
+        project: &Path,
+        harness: &str,
+        home: &Path,
+        eva_dirs: &[PathBuf],
+        existing: &HashSet<PathBuf>,
+    ) -> Vec<String> {
+        let (program, args) = build_sandbox_argv(
+            "linux",
+            OsStr::new("omp"),
+            &[OsString::from("--mode"), OsString::from("rpc-ui")],
+            project,
+            harness,
+            Some(home),
+            eva_dirs,
+            Some(Path::new(LINUX_BWRAP_PATH)),
+            None,
+            &|p| existing.contains(p),
+        )
+        .expect("bwrap argv");
+        assert_eq!(program.to_string_lossy(), LINUX_BWRAP_PATH);
+        args.iter().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    fn mac_profile(
+        project: &Path,
+        harness: &str,
+        home: &Path,
+        eva_dirs: &[PathBuf],
+        existing: &HashSet<PathBuf>,
+    ) -> String {
+        build_seatbelt_profile(project, harness, Some(home), eva_dirs, &|p| existing.contains(p))
     }
 
     #[test]
@@ -451,7 +695,7 @@ mod tests {
             home.join(".aws"),
             home.join(".omp").join("run"),
             home.join(".omp").join("logs"),
-            home.join(".omp").join("agent").join("sessions"),
+            home.join(".omp").join("agent"),
         ]
         .into_iter()
         .collect();
@@ -467,6 +711,7 @@ mod tests {
             &project,
             "omp",
             Some(&home),
+            &[],
             Some(Path::new(LINUX_BWRAP_PATH)),
             None,
             &|p| existing.contains(p),
@@ -489,17 +734,19 @@ mod tests {
         assert!(!args
             .iter()
             .any(|a| a.contains(".gnupg")));
-        // Non-secret runtime dirs bound writable, while ~/.omp/agent/config.yml & credentials stay read-only.
+        // omp's runtime folders, including its whole `~/.omp/agent` (databases, sessions), are
+        // bound writable; the rest of `~/.omp` stays read-only.
         for runtime in [
             home.join(".omp").join("run"),
             home.join(".omp").join("logs"),
-            home.join(".omp").join("agent").join("sessions"),
+            home.join(".omp").join("agent"),
         ] {
             let runtime_s = runtime.to_string_lossy().into_owned();
             assert!(args
                 .windows(3)
                 .any(|w| w == ["--bind", runtime_s.as_str(), runtime_s.as_str()]));
         }
+        assert!(!args.iter().any(|a| a == &s(&home.join(".omp"))));
         // Project dir bound writable.
         let proj_s = project.to_string_lossy().into_owned();
         assert!(args
@@ -507,6 +754,8 @@ mod tests {
             .any(|w| w == ["--bind", proj_s.as_str(), proj_s.as_str()]));
         assert!(args.contains(&"--unshare-pid".to_string()));
         assert!(args.contains(&"--die-with-parent".to_string()));
+        // The network stays reachable: models need it.
+        assert!(!args.iter().any(|a| a == "--unshare-net" || a == "--unshare-all"));
         let sep = args.iter().position(|a| a == "--").expect("separator --");
         assert_eq!(
             &args[sep + 1..],
@@ -520,6 +769,116 @@ mod tests {
     }
 
     #[test]
+    fn linux_bwrap_hides_eva_private_folders_after_the_writable_binds() {
+        let home = PathBuf::from("/home/user");
+        let project = PathBuf::from("/home/user/demo-repo");
+        let custom_eva_home = PathBuf::from("/srv/eva-data");
+        let socket_dir = PathBuf::from("/run/user/1000/eva-0123456789abcdef");
+        let existing: HashSet<PathBuf> = [
+            home.join(".ssh"),
+            home.join(".eva-runtime"),
+            home.join(".eva"),
+            home.join(".workbench-cli"),
+            home.join(".config").join("eva-gates"),
+            home.join(".omp").join("agent"),
+            custom_eva_home.clone(),
+            socket_dir.clone(),
+        ]
+        .into_iter()
+        .collect();
+        let eva_dirs = vec![custom_eva_home.clone(), socket_dir.clone()];
+
+        let args = linux_args(&project, "omp", &home, &eva_dirs, &existing);
+
+        let project_bind = pos_of(&args, "--bind", &project).expect("project bound");
+        let agent_bind = pos_of(&args, "--bind", &home.join(".omp").join("agent")).expect("agent");
+        for hidden in [
+            home.join(".ssh"),
+            home.join(".eva-runtime"),
+            home.join(".eva"),
+            home.join(".workbench-cli"),
+            home.join(".config").join("eva-gates"),
+            custom_eva_home.clone(),
+            socket_dir.clone(),
+        ] {
+            let at = pos_of(&args, "--tmpfs", &hidden)
+                .unwrap_or_else(|| panic!("{} must be hidden: {args:?}", hidden.display()));
+            assert!(at > project_bind && at > agent_bind, "{} hidden too early", hidden.display());
+            // Never bound writable or read-only anywhere.
+            assert!(pos_of(&args, "--bind", &hidden).is_none());
+            assert!(pos_of(&args, "--ro-bind", &hidden).is_none());
+        }
+        // The project is not inside a hidden folder, so it is bound only once.
+        assert_eq!(args.iter().filter(|a| **a == s(&project)).count(), 3);
+        assert_eq!(args.last().map(String::as_str), Some("rpc-ui"));
+    }
+
+    #[test]
+    fn linux_bwrap_binds_a_work_copy_inside_eva_home_again_and_keeps_nested_secrets_hidden() {
+        let home = PathBuf::from("/home/user");
+        let eva_home = home.join(".eva-runtime");
+        let work_copy = eva_home.join("worktrees").join("s-1");
+        let existing: HashSet<PathBuf> = [eva_home.clone(), work_copy.clone()].into_iter().collect();
+
+        // A work copy inside Eva's data folder: hidden first, then bound again on top.
+        let args = linux_args(&work_copy, "omp", &home, &[], &existing);
+        let hide = pos_of(&args, "--tmpfs", &eva_home).expect("eva home hidden");
+        let first_bind = pos_of(&args, "--bind", &work_copy).expect("work copy bound");
+        let last_bind = last_pos_of(&args, "--bind", &work_copy).expect("work copy bound again");
+        assert!(first_bind < hide && hide < last_bind, "{args:?}");
+        let chdir = pos_of(&args, "--chdir", &work_copy).expect("chdir");
+        assert!(chdir > last_bind);
+
+        // Eva's data folder inside a project: hidden after the project bind, and the project is
+        // not bound again (that would show the data folder).
+        let project = PathBuf::from("/home/user/demo-repo");
+        let nested_eva_home = project.join(".eva-test");
+        let existing: HashSet<PathBuf> = [nested_eva_home.clone()].into_iter().collect();
+        let args = linux_args(&project, "omp", &home, &[nested_eva_home.clone()], &existing);
+        let bind = pos_of(&args, "--bind", &project).expect("project bound");
+        let hide = pos_of(&args, "--tmpfs", &nested_eva_home).expect("nested data folder hidden");
+        assert!(bind < hide);
+        assert_eq!(last_pos_of(&args, "--bind", &project), Some(bind));
+    }
+
+    #[test]
+    fn refuses_eva_private_folder_itself_as_project_dir() {
+        let home = PathBuf::from("/home/user");
+        let eva_home = home.join(".eva-runtime");
+        let existing: HashSet<PathBuf> = [eva_home.clone()].into_iter().collect();
+        for os in ["linux", "macos"] {
+            let mut cmd = Command::new("omp");
+            let err = wrap_command_in_sandbox_for(
+                &mut cmd,
+                os,
+                &eva_home,
+                "omp",
+                Some(&home),
+                &[],
+                Some(Path::new(LINUX_BWRAP_PATH)),
+                Some(Path::new(MACOS_SANDBOX_EXEC_PATH)),
+                &|p| existing.contains(p),
+            )
+            .unwrap_err();
+            assert!(err.contains("Eva's private folder"), "{err}");
+            assert_eq!(cmd.get_program().to_string_lossy(), "omp");
+        }
+    }
+
+    #[test]
+    fn relocated_socket_dir_reads_only_the_daemons_own_short_folder() {
+        assert_eq!(
+            relocated_socket_dir("/run/user/1000/eva-0123456789abcdef/eva.sock\n"),
+            Some(PathBuf::from("/run/user/1000/eva-0123456789abcdef"))
+        );
+        assert_eq!(relocated_socket_dir(""), None);
+        assert_eq!(relocated_socket_dir("eva.sock"), None);
+        assert_eq!(relocated_socket_dir("/eva.sock"), None);
+        assert_eq!(relocated_socket_dir("/tmp/eva.sock"), None);
+        assert_eq!(relocated_socket_dir("/tmp/eva-/eva.sock"), None);
+    }
+
+    #[test]
     fn linux_fails_closed_when_bwrap_missing() {
         let mut cmd = Command::new("omp");
         let err = wrap_command_in_sandbox_for(
@@ -528,6 +887,7 @@ mod tests {
             Path::new("/home/user/demo-repo"),
             "omp",
             Some(Path::new("/home/user")),
+            &[],
             None,
             None,
             &|_| false,
@@ -559,6 +919,7 @@ mod tests {
             &project,
             "freehand",
             Some(&home),
+            &[],
             None,
             Some(Path::new(MACOS_SANDBOX_EXEC_PATH)),
             &|p| existing.contains(p),
@@ -585,12 +946,97 @@ mod tests {
             &project,
             "freehand",
             Some(&home),
+            &[],
             None,
             None,
             &|_| false,
         )
         .unwrap_err();
         assert!(err.contains("sandbox-exec"), "{err}");
+    }
+
+    #[test]
+    fn macos_seatbelt_profile_text_hides_eva_folders_and_their_socket() {
+        let home = PathBuf::from("/Users/user");
+        let project = PathBuf::from("/Users/user/demo-repo");
+        let socket_dir = PathBuf::from("/private/var/folders/ab/xyz/T/eva-0123456789abcdef");
+        let existing: HashSet<PathBuf> = [
+            home.join(".ssh"),
+            home.join(".eva-runtime"),
+            home.join(".config").join("eva-gates"),
+            home.join(".omp").join("run"),
+            home.join(".omp").join("agent"),
+            socket_dir.clone(),
+        ]
+        .into_iter()
+        .collect();
+
+        let profile = mac_profile(&project, "omp", &home, &[socket_dir.clone()], &existing);
+        let expected = format!(
+            "(version 1)\n\
+             (allow default)\n\
+             (deny file-write*)\n\
+             (allow file-write*\n  \
+               (subpath \"/Users/user/demo-repo\")\n  \
+               (subpath \"/tmp\")\n  \
+               (subpath \"/private/tmp\")\n  \
+               (subpath \"/var/folders\")\n  \
+               (subpath \"/private/var/folders\")\n  \
+               (literal \"/dev/null\")\n  \
+               (literal \"/dev/tty\")\n  \
+               (subpath \"/Users/user/.omp/run\")\n  \
+               (subpath \"/Users/user/.omp/agent\")\n\
+             )\n\
+             (deny file-read* file-write*\n  \
+               (subpath \"/Users/user/.ssh\")\n  \
+               (subpath \"/Users/user/.eva-runtime\")\n  \
+               (subpath \"/Users/user/.config/eva-gates\")\n  \
+               (subpath \"{sock}\")\n\
+             )\n\
+             (deny network-outbound\n  \
+               (remote unix-socket (subpath \"/Users/user/.ssh\"))\n  \
+               (remote unix-socket (subpath \"/Users/user/.eva-runtime\"))\n  \
+               (remote unix-socket (subpath \"/Users/user/.config/eva-gates\"))\n  \
+               (remote unix-socket (subpath \"{sock}\"))\n\
+             )\n",
+            sock = socket_dir.display()
+        );
+        assert_eq!(profile, expected);
+        // Only Unix sockets in hidden folders are refused; the network stays reachable.
+        assert_eq!(profile.matches("network-outbound").count(), 1);
+    }
+
+    #[test]
+    fn macos_seatbelt_opens_a_work_copy_inside_eva_home_last() {
+        let home = PathBuf::from("/Users/user");
+        let eva_home = home.join(".eva-runtime");
+        let work_copy = eva_home.join("worktrees").join("s-1");
+        let existing: HashSet<PathBuf> = [eva_home.clone()].into_iter().collect();
+
+        let profile = mac_profile(&work_copy, "omp", &home, &[], &existing);
+        let deny = profile
+            .find("(deny file-read* file-write*\n  (subpath \"/Users/user/.eva-runtime\")")
+            .expect("eva home denied");
+        let reopen = profile
+            .find("(allow file-read* file-write*\n  (subpath \"/Users/user/.eva-runtime/worktrees/s-1\")\n)")
+            .expect("work copy opened again");
+        assert!(deny < reopen, "{profile}");
+        // The folders on the way down may be looked up, not listed or read.
+        assert!(profile.ends_with(
+            "(allow network-outbound\n  (remote unix-socket (subpath \"/Users/user/.eva-runtime/worktrees/s-1\"))\n)\n\
+             (allow file-read-metadata\n  \
+               (literal \"/Users/user/.eva-runtime\")\n  \
+               (literal \"/Users/user/.eva-runtime/worktrees\")\n\
+             )\n"
+        ), "{profile}");
+
+        // Eva's data folder inside a project stays denied: the project is not opened again.
+        let project = PathBuf::from("/Users/user/demo-repo");
+        let nested = project.join(".eva-test");
+        let existing: HashSet<PathBuf> = [nested.clone()].into_iter().collect();
+        let profile = mac_profile(&project, "omp", &home, &[nested.clone()], &existing);
+        assert!(profile.contains("(deny file-read* file-write*\n  (subpath \"/Users/user/demo-repo/.eva-test\")"));
+        assert!(!profile.contains("(allow file-read* file-write*"), "{profile}");
     }
 
     #[test]
@@ -602,6 +1048,7 @@ mod tests {
             Path::new("C:/Users/user/demo-repo"),
             "omp",
             Some(Path::new("C:/Users/user")),
+            &[],
             None,
             None,
             &|_| false,
@@ -620,6 +1067,7 @@ mod tests {
             &home.join(".ssh"),
             "omp",
             Some(&home),
+            &[],
             Some(Path::new(LINUX_BWRAP_PATH)),
             None,
             &|_| true,
