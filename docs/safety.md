@@ -114,11 +114,33 @@ Projects keep OS sandboxing **off by default**. Enabling it for a project (`eva 
 
 ### Work Session Policy Engine
 
-Interactive Work Sessions (`#/work`, `eva work`) always run OMP with `--approval-mode always-ask` (never `--yolo`, `--approval-mode yolo`, `--dangerously-skip-permissions`, or `--dangerously-bypass-approvals-and-sandbox`). Structured tool approval dialogs are evaluated by Eva's own Policy Engine, capped by the computer's safety level:
+Interactive Work Sessions (`#/work`, `eva work`) always run OMP with `--approval-mode always-ask` (never `--yolo`, `--approval-mode yolo`, `--dangerously-skip-permissions`, or `--dangerously-bypass-approvals-and-sandbox`). Eva's own Policy Engine answers every approval dialog. It reads the bare command or the file path out of the dialog and judges the real command: every part joined with `;`, `&&`, `||`, `|`, `&` or a new line, every `$( )` and backtick part, and the string given to `sh -c` or `bash -c`. There are three trust modes, capped by the computer's safety level:
 
-- **Strict** (allowed at Safe+): read-only local tools run automatically; writes and commands ask you.
-- **Ask on writes** (needs Balanced+): read-only local tools and simple allow-listed read/test dev commands (`cargo test/check/clippy`, `npm test/lint/build`, `pytest`, `git status/diff/log` with no shell chaining) run automatically; edits and other commands ask you.
-- **Experienced Engineer** (needs Turbo): routine dev edits and commands inside the project run automatically, while **irreversible actions always pause for human approval** (`git push --force`, `rm -rf` outside the project folder, deployments, `kubectl delete`, destructive SQL, `cargo`/`npm publish`, outbound sends).
+- **Ask for everything** (`strict`, every level): read-only tools run on their own. Every change and command asks you.
+- **Ask for changes** (`ask`, needs Balanced): read-only tools and recognised tests, builds, linters and reads inside the project run on their own, for example `cargo test`, `npm test`, `pytest -q`, `go test ./...`, `python3 test_notes.py`, `git status`, `git diff`, `ls`, `cat` and `grep`. Edits and other commands ask you.
+- **Experienced engineer** (`experienced_engineer`, needs Balanced): works on its own inside the project. It asks before:
+  - any `git push`, `git reset --hard`, `git clean -f` and `git branch -D`, and git commands aimed at another folder;
+  - deleting a folder (`rm -r`), except build output and caches such as `target`, `node_modules`, `dist` and `__pycache__`, and deleting anything outside the project;
+  - `sudo`, `doas` and `su`;
+  - installing packages (`npm install <name>`, `pip install`, `cargo install`, `brew`, `apt`) and piping a download into a shell;
+  - network writes (`curl -X POST`, `curl -d`, uploads) to anything but this computer, and `ssh`;
+  - reading secrets: `.env` files, `*.pem`, `*.key`, `id_rsa*`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `secrets.*` and `credentials*`;
+  - `docker`, `kubectl`, `helm` and `terraform` changes (`apply`, `destroy`, `delete`, `push`), deploys and publishes;
+  - `kill -9`, `pkill` and `killall`;
+  - `chmod` and `chown` outside the project;
+  - any change outside the project: edits and writes, redirections such as `> /tmp/x`, `tee`, `cp`, `mv` and `ln`.
+
+  For edits and writes it judges only the file path, never the content.
+
+Eva also asks, in every mode, when it cannot be sure what will run: a command it cannot read, a command that may have been cut short (about 1,900 characters or more), a here-document or pipe that feeds a program it does not know, or a program name it cannot see (such as `$CMD`).
+
+New sessions start in **Experienced engineer** at Balanced and Turbo, and in **Ask for everything** at Safe. A project's saved profile wins. If the computer's level is lowered while a session runs, every later call falls back to **Ask for everything**.
+
+**Irreversible steps ask every time**, even after **Allow for this session**: force pushes (`--force`, `--force-with-lease`, `--mirror`, `--delete`, `+branch`), `git reset --hard`, `git clean -f`, deleting a folder outside the project or the whole project, dropping a database or table, `terraform destroy`, deploys, `kubectl delete`, `cargo publish` and `npm publish`, network writes and outbound sends.
+
+**Allow for this session** lets later calls of the same tool run without asking when nothing in them is risky. Risky steps still ask. Eva answers OMP's dialog with its one-time option, so OMP keeps sending every call to Eva.
+
+Limits: code given inline to an interpreter (`python3 -c`, `node -e`) and scripts the agent runs are judged as one command, not line by line. In **Experienced engineer** they run on their own when they sit inside the project.
 
 ## What the harness does on its own vs. what asks first
 

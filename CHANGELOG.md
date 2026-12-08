@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+
+- **Work Sessions judge the real command, and Experienced engineer is the default at Balanced.** Eva now reads the bare command or file path out of OMP's approval dialog and judges every part of a command (`;`, `&&`, `||`, pipes, `&`, new lines, `$( )`, backticks, `sh -c` / `bash -c`). **Experienced engineer** needs Balanced instead of Turbo and is the default for new sessions at Balanced and Turbo (strict at Safe; a project's saved profile wins). It works on its own inside the project and asks before pushing, deleting folders, admin rights, installs, network writes, reading secrets, infrastructure changes, deploys, stopping processes, and anything outside the project. **Ask for changes** now runs recognised tests, builds, linters and reads (such as `go test ./...` and `python3 test_notes.py`) on its own. Commands Eva cannot read in full, possibly cut short, or fed to an unknown program always ask. See [docs/safety.md](docs/safety.md#work-session-policy-engine).
+- **Approval requests carry `command`, `path` and `summary`, and presets carry `trust_modes`.** `approval_request` events and pending approvals add the bare command, the file, and one plain line such as ``Run `cargo test` ``. `GET /api/local/presets` adds `trust_modes` with labels, descriptions and whether this computer allows each one. See [docs/api-newer.md](docs/api-newer.md#trust-modes).
+
+### Fixed
+
+- **"Allow for this session" no longer lets OMP skip Eva.** Eva answered OMP with its own session grant, so OMP stopped asking and later risky steps (even force pushes) were not checked. Eva now always answers OMP with the one-time option and keeps the session allow itself, so risky and irreversible steps still ask.
+
 ## [0.15.0] - 2026-12-08
 
 ### Added

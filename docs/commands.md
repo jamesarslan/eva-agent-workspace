@@ -775,6 +775,8 @@ eva session deny <SESSION_ID> <REQUEST_ID>
 eva session end <SESSION_ID>
 ```
 
+`--trust` sets how often Eva asks: `strict` (Ask for everything), `ask` (Ask for changes) or `experienced_engineer` (works on its own inside the project and asks only for risky steps). `ask` and `experienced_engineer` need the Balanced level. Left out, a session uses the project's saved profile, else `experienced_engineer` at Balanced and Turbo and `strict` at Safe. See [docs/safety.md](safety.md#work-session-policy-engine).
+
 ### `eva sessions`
 
 List saved harness sessions (including sessions carried over from `eva import` or `eva history carry`).

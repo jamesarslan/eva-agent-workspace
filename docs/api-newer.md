@@ -1900,7 +1900,7 @@ Revokes one specific allowance (when `allow_key` is given) or clears all session
 
 Feature flags: `work_sessions`, `chat_stop`.
 
-- `GET /api/local/presets` — returns secret-free OMP `modelPresets` & capabilities, FreeHand connections & existence-only readiness, and live OS sandbox backend detection (`bubblewrap`, `seatbelt`, or `unavailable`).
+- `GET /api/local/presets` — returns secret-free OMP `modelPresets` & capabilities, FreeHand connections & existence-only readiness, live OS sandbox backend detection (`bubblewrap`, `seatbelt`, or `unavailable`), and `trust_modes` (see [Trust modes](#trust-modes)).
 - `GET /api/local/work-hub` — returns aggregated `needs_you` items, projects (with `sandbox_enabled`, git branch/dirty status, and saved profile), and active/recent sessions.
 - `GET /api/local/work-sessions` / `POST /api/local/work-sessions` — list or launch a persistent daemon-owned Work Session (`omp`, `freehand`, `claude`, `codex`, or `eva`). Enforces `eva-worklevel` ceilings (`403`) and per-project OS sandboxing fail-closed (`409 sandbox_unavailable`).
 - `GET /api/local/work-sessions/{id}` — returns session metadata, persisted events, pending approvals/questions, queued messages, and live todos.
@@ -1909,9 +1909,47 @@ Feature flags: `work_sessions`, `chat_stop`.
 - `DELETE /api/local/work-sessions/{id}/queue/{index}` — removes a queued message.
 - `POST /api/local/work-sessions/{id}/interrupt` — aborts the active turn without ending the session.
 - `POST /api/local/work-sessions/{id}/question/{request_id}` — answers a pending interactive question dialog.
-- `POST /api/local/work-sessions/{id}/approval/{request_id}` — decides a pending tool approval (`allow`, `allow_session`, or `deny`).
+- `POST /api/local/work-sessions/{id}/approval/{request_id}` — decides a pending tool approval (`allow`, `allow_session`, or `deny`). `allow_session` lets later calls of the same tool run without asking when nothing in them is risky; risky and irreversible steps still ask. Eva answers OMP with its one-time option either way, so OMP keeps sending every call to Eva.
 - `POST /api/local/work-sessions/{id}/end` — cleanly terminates the session.
 - `POST /api/dots/{dot_id}/stop` — cancels an active streamed Chat turn on the server (`chat_stop`).
+
+### Trust modes
+
+`GET /api/local/presets` lists the trust modes with whether this computer's safety level allows them. `reason` is present only when `allowed` is `false`. At the Safe level:
+
+```json
+"trust_modes": [
+  { "id": "strict", "label": "Ask for everything", "description": "Asks before every change and command.", "allowed": true },
+  { "id": "ask", "label": "Ask for changes", "description": "Runs tests and reads on its own. Asks before edits and other commands.", "allowed": false, "reason": "Needs the Balanced level. This computer is at the Safe level. Raise it at the computer with: eva level balanced" },
+  { "id": "experienced_engineer", "label": "Experienced engineer", "description": "Works on its own inside the project. Asks before pushing, deleting, installing, network writes, secrets, or anything outside the project.", "allowed": false, "reason": "Needs the Balanced level. This computer is at the Safe level. Raise it at the computer with: eva level balanced" }
+]
+```
+
+`ask` and `experienced_engineer` need Balanced; `strict` works at every level. A new session without `trust_mode` uses the project's saved profile, else `experienced_engineer` at Balanced and Turbo and `strict` at Safe. See [docs/safety.md](safety.md#work-session-policy-engine) for what each mode asks about.
+
+### Approval requests
+
+`approval_request` events and the `pending_approvals` of a session carry, next to `title` and `detail` (OMP's dialog text, unchanged):
+
+- `command` — the bare shell command for shell tools, without OMP's `Command:` prefix and notes; several lines are kept. `null` for other tools.
+- `path` — the file an edit or write touches. `null` when there is none.
+- `summary` — one plain line, such as ``Run `cargo test` ``, `Edit notes.py` or `Write src/lib.rs`.
+- `reason` — why Eva asks; `irreversible: true` when the step cannot be undone and asks every time.
+
+```json
+{
+  "request_id": "ui-7",
+  "tool_name": "bash",
+  "title": "Allow tool: bash\nCommand: git push origin main",
+  "detail": "Command: git push origin main",
+  "command": "git push origin main",
+  "path": null,
+  "summary": "Run `git push origin main`",
+  "options": ["Approve Once", "Approve bash for this session", "Deny"],
+  "irreversible": false,
+  "reason": "Pushing to a remote repository needs your approval."
+}
+```
 
 ---
 
