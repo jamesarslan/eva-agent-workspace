@@ -555,7 +555,7 @@
           <div class="note">
             <h3>Honest limits</h3>
             <ul class="plain-list">
-              <li><strong>Opt-in OS sandbox (Linux &amp; macOS only).</strong> Off by default; turn on per project to confine writes with Bubblewrap (<code>bwrap</code>) or Seatbelt (<code>sandbox-exec</code>) and hide <code>~/.ssh</code>, <code>~/.aws</code>, and <code>~/.gnupg</code> (fails closed if unavailable, including on native Windows).</li>
+              <li><strong>Opt-in OS sandbox (Linux &amp; macOS only).</strong> Off by default; turn on per project to confine a Work session's writes with Bubblewrap (<code>bwrap</code>) or Seatbelt (<code>sandbox-exec</code>) and hide <code>~/.ssh</code>, <code>~/.aws</code>, <code>~/.gnupg</code> and Eva's own data folder (fails closed if unavailable, including on native Windows).</li>
               <li><strong>The risky-step check reads what workers report.</strong> It cannot stop a step a worker does not report.</li>
               <li><strong>No "dangerously skip" flags.</strong> Eva never passes the agent tools' own, at any level.</li>
             </ul>

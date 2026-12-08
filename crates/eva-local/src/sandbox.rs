@@ -145,7 +145,7 @@ pub fn wrap_command_in_sandbox(
     harness: &str,
 ) -> Result<(), String> {
     let home = crate::default_home_dir();
-    let eva_dirs = eva_private_dirs(home.as_deref());
+    let eva_dirs = eva_private_dirs(std::env::var_os("EVA_HOME").as_deref(), home.as_deref());
     // Seatbelt matches resolved paths only, so a project reached through a link is named by its
     // real path; Bubblewrap accepts either.
     let project_dir = fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
@@ -167,11 +167,12 @@ pub fn wrap_command_in_sandbox(
 }
 
 /// Eva's private folders on this computer that are not fixed names under the home folder:
-/// `$EVA_HOME` (the daemon's data folder when set), and the short folder the control socket was
-/// moved to when its usual path was too long. Each also in its link-resolved spelling when that
-/// differs, including the fixed folders under home, because Seatbelt matches resolved paths only.
-fn eva_private_dirs(home: Option<&Path>) -> Vec<PathBuf> {
-    let eva_home = std::env::var_os("EVA_HOME")
+/// `eva_home` (the value of `EVA_HOME`, the daemon's data folder when set), and the short folder
+/// the control socket was moved to when its usual path was too long. Each also in its
+/// link-resolved spelling when that differs, including the fixed folders under home, because
+/// Seatbelt matches resolved paths only.
+fn eva_private_dirs(eva_home: Option<&OsStr>, home: Option<&Path>) -> Vec<PathBuf> {
+    let eva_home = eva_home
         .filter(|v| !v.to_string_lossy().trim().is_empty())
         .map(|raw| {
             let dir = PathBuf::from(raw);
@@ -184,7 +185,9 @@ fn eva_private_dirs(home: Option<&Path>) -> Vec<PathBuf> {
     let mut data_dirs: Vec<PathBuf> = eva_home.iter().cloned().collect();
     let mut fixed: Vec<PathBuf> = Vec::new();
     if let Some(home) = home {
-        data_dirs.extend(eva_home_dirs(home));
+        // Eva's default data folder and its older name, where the daemon's socket pointer lives.
+        data_dirs.push(home.join(".eva-runtime"));
+        data_dirs.push(home.join(".eva"));
         fixed.extend(credential_home_dirs(home));
         fixed.extend(eva_home_dirs(home));
     }
@@ -867,6 +870,58 @@ mod tests {
     }
 
     #[test]
+    fn eva_private_dirs_finds_eva_home_its_moved_socket_and_resolved_spellings() {
+        let base = std::env::temp_dir().join(format!(
+            "eva-sandbox-dirs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let home = base.join("home");
+        let eva_home = base.join("eva-data");
+        let socket_dir = base.join("run").join("eva-0123456789abcdef");
+        let default_socket_dir = base.join("run").join("eva-fedcba9876543210");
+        fs::create_dir_all(eva_home.join("run")).unwrap();
+        fs::create_dir_all(home.join(".eva-runtime").join("run")).unwrap();
+        fs::create_dir_all(&socket_dir).unwrap();
+        fs::create_dir_all(&default_socket_dir).unwrap();
+        fs::write(
+            eva_home.join("run").join(SOCKET_POINTER_FILE),
+            format!("{}\n", socket_dir.join("eva.sock").display()),
+        )
+        .unwrap();
+        fs::write(
+            home.join(".eva-runtime").join("run").join(SOCKET_POINTER_FILE),
+            default_socket_dir.join("eva.sock").display().to_string(),
+        )
+        .unwrap();
+
+        let dirs = eva_private_dirs(Some(eva_home.as_os_str()), Some(&home));
+        assert_eq!(dirs.first(), Some(&eva_home), "{dirs:?}");
+        assert!(dirs.contains(&socket_dir), "{dirs:?}");
+        assert!(dirs.contains(&default_socket_dir), "{dirs:?}");
+        // The fixed folders under home are added by the builders themselves, not here.
+        assert!(!dirs.contains(&home.join(".eva-runtime")), "{dirs:?}");
+        // Resolved spellings are added when a path goes through a link (as the temp folder does
+        // on macOS); a path that already is resolved is not listed twice.
+        for dir in [&eva_home, &socket_dir] {
+            let real = fs::canonicalize(dir).unwrap();
+            assert!(dirs.contains(&real), "{dirs:?}");
+            assert_eq!(dirs.iter().filter(|d| **d == real).count(), 1);
+        }
+
+        // Without EVA_HOME, only the moved socket of the default data folder is found.
+        let dirs = eva_private_dirs(None, Some(&home));
+        assert!(dirs.contains(&default_socket_dir), "{dirs:?}");
+        assert!(!dirs.contains(&eva_home), "{dirs:?}");
+        assert!(eva_private_dirs(Some(OsStr::new("  ")), None).is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn relocated_socket_dir_reads_only_the_daemons_own_short_folder() {
         assert_eq!(
             relocated_socket_dir("/run/user/1000/eva-0123456789abcdef/eva.sock\n"),
@@ -973,34 +1028,41 @@ mod tests {
         .collect();
 
         let profile = mac_profile(&project, "omp", &home, &[socket_dir.clone()], &existing);
+        let sb = |p: PathBuf| escape_sbpl(&p);
         let expected = format!(
             "(version 1)\n\
              (allow default)\n\
              (deny file-write*)\n\
              (allow file-write*\n  \
-               (subpath \"/Users/user/demo-repo\")\n  \
+               (subpath \"{project}\")\n  \
                (subpath \"/tmp\")\n  \
                (subpath \"/private/tmp\")\n  \
                (subpath \"/var/folders\")\n  \
                (subpath \"/private/var/folders\")\n  \
                (literal \"/dev/null\")\n  \
                (literal \"/dev/tty\")\n  \
-               (subpath \"/Users/user/.omp/run\")\n  \
-               (subpath \"/Users/user/.omp/agent\")\n\
+               (subpath \"{omp_run}\")\n  \
+               (subpath \"{omp_agent}\")\n\
              )\n\
              (deny file-read* file-write*\n  \
-               (subpath \"/Users/user/.ssh\")\n  \
-               (subpath \"/Users/user/.eva-runtime\")\n  \
-               (subpath \"/Users/user/.config/eva-gates\")\n  \
+               (subpath \"{ssh}\")\n  \
+               (subpath \"{eva}\")\n  \
+               (subpath \"{gates}\")\n  \
                (subpath \"{sock}\")\n\
              )\n\
              (deny network-outbound\n  \
-               (remote unix-socket (subpath \"/Users/user/.ssh\"))\n  \
-               (remote unix-socket (subpath \"/Users/user/.eva-runtime\"))\n  \
-               (remote unix-socket (subpath \"/Users/user/.config/eva-gates\"))\n  \
+               (remote unix-socket (subpath \"{ssh}\"))\n  \
+               (remote unix-socket (subpath \"{eva}\"))\n  \
+               (remote unix-socket (subpath \"{gates}\"))\n  \
                (remote unix-socket (subpath \"{sock}\"))\n\
              )\n",
-            sock = socket_dir.display()
+            project = sb(project.clone()),
+            omp_run = sb(home.join(".omp").join("run")),
+            omp_agent = sb(home.join(".omp").join("agent")),
+            ssh = sb(home.join(".ssh")),
+            eva = sb(home.join(".eva-runtime")),
+            gates = sb(home.join(".config").join("eva-gates")),
+            sock = sb(socket_dir.clone()),
         );
         assert_eq!(profile, expected);
         // Only Unix sockets in hidden folders are refused; the network stays reachable.
@@ -1015,28 +1077,39 @@ mod tests {
         let existing: HashSet<PathBuf> = [eva_home.clone()].into_iter().collect();
 
         let profile = mac_profile(&work_copy, "omp", &home, &[], &existing);
+        let sb = |p: &Path| escape_sbpl(p);
         let deny = profile
-            .find("(deny file-read* file-write*\n  (subpath \"/Users/user/.eva-runtime\")")
+            .find(&format!("(deny file-read* file-write*\n  (subpath \"{}\")", sb(&eva_home)))
             .expect("eva home denied");
         let reopen = profile
-            .find("(allow file-read* file-write*\n  (subpath \"/Users/user/.eva-runtime/worktrees/s-1\")\n)")
+            .find(&format!(
+                "(allow file-read* file-write*\n  (subpath \"{}\")\n)",
+                sb(&work_copy)
+            ))
             .expect("work copy opened again");
         assert!(deny < reopen, "{profile}");
         // The folders on the way down may be looked up, not listed or read.
-        assert!(profile.ends_with(
-            "(allow network-outbound\n  (remote unix-socket (subpath \"/Users/user/.eva-runtime/worktrees/s-1\"))\n)\n\
+        let tail = format!(
+            "(allow network-outbound\n  (remote unix-socket (subpath \"{wc}\"))\n)\n\
              (allow file-read-metadata\n  \
-               (literal \"/Users/user/.eva-runtime\")\n  \
-               (literal \"/Users/user/.eva-runtime/worktrees\")\n\
-             )\n"
-        ), "{profile}");
+               (literal \"{eva}\")\n  \
+               (literal \"{worktrees}\")\n\
+             )\n",
+            wc = sb(&work_copy),
+            eva = sb(&eva_home),
+            worktrees = sb(&eva_home.join("worktrees")),
+        );
+        assert!(profile.ends_with(&tail), "{profile}");
 
         // Eva's data folder inside a project stays denied: the project is not opened again.
         let project = PathBuf::from("/Users/user/demo-repo");
         let nested = project.join(".eva-test");
         let existing: HashSet<PathBuf> = [nested.clone()].into_iter().collect();
         let profile = mac_profile(&project, "omp", &home, &[nested.clone()], &existing);
-        assert!(profile.contains("(deny file-read* file-write*\n  (subpath \"/Users/user/demo-repo/.eva-test\")"));
+        assert!(profile.contains(&format!(
+            "(deny file-read* file-write*\n  (subpath \"{}\")",
+            sb(&nested)
+        )));
         assert!(!profile.contains("(allow file-read* file-write*"), "{profile}");
     }
 
