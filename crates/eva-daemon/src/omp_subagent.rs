@@ -296,6 +296,8 @@ fn invoke_omp_readonly_preset(
         }
     }
     let mut cmd = Command::new(omp_bin);
+    // Coding tools never get Eva's own sign-in token.
+    cmd.env_remove("EVA_API_BEARER_TOKEN");
     cmd.args(&args);
     run_omp_command_cancellable(cmd, prompt, limit, cancel)
 }

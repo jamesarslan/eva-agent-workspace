@@ -1439,6 +1439,8 @@ pub fn build_sandboxed_command(
     work_level: WorkLevel,
 ) -> Result<std::process::Command, String> {
     let mut cmd = std::process::Command::new(program);
+    // Coding tools never get Eva's own sign-in token.
+    cmd.env_remove("EVA_API_BEARER_TOKEN");
     cmd.args(args)
         .current_dir(cwd)
         .env(eva_worklevel::STARTED_BY_EVA_ENV, "1")

@@ -1877,6 +1877,8 @@ impl OmpRpcClient {
         opts: &OmpLaunchOptions,
     ) -> Result<(Self, mpsc::UnboundedReceiver<NormalizedEvent>), String> {
         let mut cmd = std::process::Command::new(omp_bin);
+        // Coding tools never get Eva's own sign-in token.
+        cmd.env_remove("EVA_API_BEARER_TOKEN");
         cmd.args(build_omp_rpc_args(opts)).current_dir(&opts.cwd);
         Self::spawn_command(cmd).await
     }

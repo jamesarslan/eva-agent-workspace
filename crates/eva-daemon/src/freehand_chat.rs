@@ -315,6 +315,8 @@ fn run_probe_command(
     timeout: Duration,
 ) -> Option<(bool, String)> {
     let mut cmd = Command::new(bin);
+    // Coding tools never get Eva's own sign-in token.
+    cmd.env_remove("EVA_API_BEARER_TOKEN");
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -2590,6 +2592,8 @@ fn run_acp_turn(
     cancel: &AtomicBool,
 ) -> Result<TransportOutcome, AcpAttemptError> {
     let mut cmd = Command::new(bin);
+    // Coding tools never get Eva's own sign-in token.
+    cmd.env_remove("EVA_API_BEARER_TOKEN");
     cmd.args(build_acp_cli_args(launch, existing_session_id));
 
     cmd.current_dir(ws_path)
@@ -3155,6 +3159,8 @@ fn run_ndjson_fallback_turn(
     cancel: &AtomicBool,
 ) -> Result<TransportOutcome, AttemptError> {
     let mut cmd = Command::new(bin);
+    // Coding tools never get Eva's own sign-in token.
+    cmd.env_remove("EVA_API_BEARER_TOKEN");
     cmd.args(build_ndjson_cli_args(launch, existing_session_id));
 
     cmd.current_dir(ws_path)

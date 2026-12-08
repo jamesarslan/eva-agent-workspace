@@ -1316,6 +1316,8 @@ fn invoke_cli_once(
 ) -> Result<CliInvocationOutcome, String> {
     let (argv, stdin_payload) = build_cli_command_args(engine, bin, mode, work_level, prompt);
     let mut cmd = Command::new(bin);
+    // Coding tools never get Eva's own sign-in token.
+    cmd.env_remove("EVA_API_BEARER_TOKEN");
     cmd.args(&argv)
         .current_dir(ws_path)
         .env(eva_worklevel::STARTED_BY_EVA_ENV, "1")
