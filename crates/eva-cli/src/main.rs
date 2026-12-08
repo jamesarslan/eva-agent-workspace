@@ -22,6 +22,7 @@ mod packs_cmd;
 mod phone_cmd;
 mod plugin_bridge;
 mod plugins_cmd;
+mod preset_cmd;
 mod program_lookup;
 mod project_cmd;
 mod route_cmd;
@@ -33,6 +34,7 @@ mod setup_cmd;
 mod shortcut_cmd;
 mod templates_cmd;
 mod update_cmd;
+mod work_cmd;
 
 use std::env;
 use std::fs;
@@ -110,6 +112,18 @@ const COMMAND_GROUPS: &[HelpCommandGroup] = &[
     HelpCommandGroup {
         heading: "More (work and automation):",
         commands: &[
+            HelpCommandEntry {
+                name: "work",
+                summary: "See active work sessions and start a new one in a project",
+            },
+            HelpCommandEntry {
+                name: "session",
+                summary: "Inspect, attach to, steer, or answer a live work session",
+            },
+            HelpCommandEntry {
+                name: "preset",
+                summary: "List ready model presets and coding tool setups",
+            },
             HelpCommandEntry {
                 name: "packs",
                 summary: "List, inspect, plan, set up, or remove use-case packs",
@@ -247,6 +261,9 @@ Chat (start here):
   templates   Browse starter templates for chat, work, and code factories
 
 More (work and automation):
+  work        See active work sessions and start a new one in a project
+  session     Inspect, attach to, steer, or answer a live work session
+  preset      List ready model presets and coding tool setups
   packs       List, inspect, plan, set up, or remove use-case packs
   plugins     List plugin services and manage saved accounts
   freehand    Set up or check Microsoft FreeHand skills, safety hooks, and Eva tools
@@ -516,6 +533,24 @@ enum Command {
         action: Option<routines_cmd::RoutinesAction>,
     },
 
+    /// See active work sessions and start a new one in a project.
+    Work {
+        #[command(subcommand)]
+        action: Option<work_cmd::WorkAction>,
+    },
+
+    /// Inspect, attach to, steer, or answer a live work session.
+    Session {
+        #[command(subcommand)]
+        action: Option<work_cmd::SessionAction>,
+    },
+
+    /// List ready model presets and coding tool setups.
+    Preset {
+        #[command(subcommand)]
+        action: Option<preset_cmd::PresetAction>,
+    },
+
     /// Add folders as projects that chats belong to; list, switch off, or remove them.
     Project {
         #[command(subcommand)]
@@ -620,7 +655,7 @@ enum MachinesAction {
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
-enum ToggleArg {
+pub(crate) enum ToggleArg {
     On,
     Off,
 }
@@ -984,6 +1019,9 @@ fn run_main() -> io::Result<ExitCode> {
         Command::Run { task, common } => harness_cmd::run_task(&task, &common, cli.json, &style),
         Command::Chat { common } => harness_cmd::run_chat(&common, cli.json, &style),
         Command::Routines { action } => routines_cmd::run_routines(action, cli.json, &style),
+        Command::Work { action } => work_cmd::run_work(action, cli.json, &style),
+        Command::Session { action } => work_cmd::run_session(action, cli.json, &style),
+        Command::Preset { action } => preset_cmd::run_preset(action, cli.json, &style),
         Command::Project { action } => project_cmd::run_project(action, cli.json, &style),
         Command::Sessions { action } => match action {
             None | Some(harness_cmd::SessionsAction::List) => {

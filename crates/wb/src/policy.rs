@@ -239,6 +239,11 @@ mod tests {
             require_check: false,
             no_lessons: false,
             skills: Vec::new(),
+            proof_verify: false,
+            proof_require_artifacts: false,
+            proof_urls: Vec::new(),
+            proof_fresh_verifier: false,
+            proof_protected: Vec::new(),
         }
     }
 

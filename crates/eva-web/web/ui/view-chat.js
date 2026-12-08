@@ -2732,9 +2732,9 @@ export function patchChatStreaming(streaming) {
 }
 
 function autoResizeTextarea(textarea) {
-  textarea.style.height = "auto";
-  const next = Math.min(180, Math.max(36, textarea.scrollHeight));
-  textarea.style.height = next + "px";
+  if (!textarea) return;
+  const lines = String(textarea.value || "").split("\n").length;
+  textarea.rows = Math.max(1, Math.min(8, lines));
 }
 
 function findReadyLane(lanesData) {
@@ -3042,6 +3042,7 @@ export function renderChat(
     onProjectActions,
     onFocusProject,
     onPickNewChatProject,
+    onPickThreadProject = null,
     onChatActions,
     // Chat mode, engine selector, multi-questions, live todo strip & quick run composer
     chatMode = "chat",
@@ -3128,9 +3129,9 @@ export function renderChat(
     ? newChatProjectId || ""
     : (activeThreadObj && activeThreadObj.project_id) || "";
 
-  if (Array.isArray(projects)) {
+  if (Array.isArray(projects) && !newDraft && activeThreadObj) {
     const bar = buildChatProjectBar({
-      newDraft,
+      newDraft: false,
       thread: activeThreadObj,
       projects,
       newChatProjectId,
@@ -3265,24 +3266,6 @@ export function renderChat(
           }),
         );
       } else {
-        const readinessStrip = buildReadinessStrip({
-          id: "chat-readiness-strip",
-          lanesData,
-          lanesUnavailable,
-          harnessSettings,
-          pluginsData,
-        });
-        const starterCards = buildStarterCards({
-          id: "chat-starter-cards",
-          onPickStarterFlow: (flow) => {
-            if (onPickStarterFlow) {
-              onPickStarterFlow(flow);
-            } else {
-              if (onChangeChatMode && flow.mode) onChangeChatMode(flow.mode);
-              if (onDraftChange) onDraftChange(flow.prompt);
-            }
-          },
-        });
         const prompts = el("div", { class: "chat-prompts" });
         for (const question of EXAMPLE_QUESTIONS) {
           prompts.append(
@@ -3300,17 +3283,14 @@ export function renderChat(
             { class: "chat-empty" },
             el("p", {
               class: "chat-empty-title",
-              text: "Ask " + agentName + " anything, or start with one of these",
+              text: "Ask " + agentName + " anything",
             }),
             el("p", {
               class: "chat-empty-lede",
               text:
                 dotDescription(activeDot) ||
-                agentName +
-                  " can check your runs, summarize what is waiting, or help you decide what to do next.",
+                "Quick questions, summaries, and workspace chat. Open Work for live coding sessions.",
             }),
-            readinessStrip,
-            starterCards,
             prompts,
           ),
         );
@@ -3443,10 +3423,135 @@ export function renderChat(
         text: "Send",
       });
 
+  // Lean composer: textarea + one compact footer row ([Project ▾] [Agent ▾] [Open in Work →] [Send/Stop]).
+  const rawEngine = String(
+    chatEngine ||
+      (harnessSettings && typeof harnessSettings.chat_engine === "string"
+        ? harnessSettings.chat_engine
+        : "harness"),
+  )
+    .trim()
+    .toLowerCase();
+  const agents = chatCapableAgents(harnessSettings, rawEngine);
+  const activeEngine = agents.some((a) => a.id === rawEngine) ? rawEngine : agents[0].id;
+  const selectedAgent = agents.find((a) => a.id === activeEngine) || agents[0];
+
+  const allProjects = Array.isArray(projects) ? projects : [];
+  const projectOptions = allProjects.filter(
+    (p) => p && p.id && (p.shown !== false || p.id === activeProjectId),
+  );
+  const projectSelect = el(
+    "select",
+    {
+      class: "chat-composer-select",
+      id: "chat-composer-project",
+      disabled: Boolean(streaming),
+      attrs: { "aria-label": "Project" },
+      on: {
+        change: (ev) => {
+          const nextId = ev.target.value || "";
+          if (newDraft || !activeThreadObj) {
+            if (onPickNewChatProject) onPickNewChatProject(nextId);
+          } else if (onPickThreadProject) {
+            onPickThreadProject(activeThreadObj, nextId);
+          }
+        },
+      },
+    },
+    el("option", { value: "", text: "No project", selected: !activeProjectId }),
+    projectOptions.map((p) =>
+      el("option", {
+        value: p.id,
+        text: p.name || p.folder || p.id,
+        selected: p.id === activeProjectId,
+      }),
+    ),
+  );
+
+  const engineSelect = el(
+    "select",
+    {
+      class: "chat-composer-select",
+      id: "chat-composer-engine",
+      disabled: Boolean(streaming),
+      attrs: { "aria-label": "Harness or model" },
+      on: {
+        change: (ev) => {
+          if (onChangeChatEngine) onChangeChatEngine(ev.target.value);
+        },
+      },
+    },
+    agents.map((eng) =>
+      el("option", {
+        value: eng.id,
+        text: eng.kind === "cli" && !eng.ready ? eng.label + " (sign-in)" : eng.label,
+        selected: eng.id === activeEngine,
+      }),
+    ),
+  );
+
+  const fh = harnessSettings && harnessSettings.freehand ? harnessSettings.freehand : null;
+  const freehandMissing = Boolean(activeEngine === "freehand" && fh && fh.available === false);
+  const selectedCliNeedsSignIn = Boolean(
+    selectedAgent &&
+      selectedAgent.kind === "cli" &&
+      !selectedAgent.ready &&
+      !freehandMissing &&
+      (harnessSettings !== null || activeEngine === "freehand"),
+  );
+  let signInNote = null;
+  if (freehandMissing) {
+    signInNote = el("a", {
+      class: "link chat-composer-signin",
+      id: "chat-agent-signin-link",
+      href: "#/settings",
+      text: "Set up FreeHand",
+    });
+  } else if (selectedCliNeedsSignIn) {
+    const fallbackPreset =
+      activeEngine === "freehand" && fh && fh.provider === "vertex"
+        ? "freehand-login-vertex"
+        : selectedAgent.login_preset;
+    const loginHref = fallbackPreset
+      ? "#/terminal?preset=" + encodeURIComponent(fallbackPreset)
+      : "#/terminal";
+    signInNote = el("a", {
+      class: "link chat-composer-signin",
+      id: "chat-agent-signin-link",
+      href: loginHref,
+      text: "Sign in to " + selectedAgent.label,
+    });
+  }
+
+  const openWorkHref = activeProjectId
+    ? "#/work/p/" + encodeURIComponent(activeProjectId)
+    : "#/work";
+  const openWorkLink = el("a", {
+    class: "btn sm quiet chat-open-work-link",
+    id: "chat-open-work",
+    href: openWorkHref,
+    text: "Open in Work →",
+    attrs: { title: "Start or inspect a live coding session in Work" },
+  });
+
+  const footer = el(
+    "div",
+    { class: "chat-composer-footer", id: "chat-composer-footer" },
+    el(
+      "div",
+      { class: "chat-composer-controls" },
+      projectSelect,
+      engineSelect,
+      signInNote,
+    ),
+    el("div", { class: "chat-composer-actions" }, openWorkLink, actionBtn),
+  );
+
   const form = el(
     "form",
     {
       class: "chat-composer",
+      id: "chat-composer-form",
       on: {
         submit: (ev) => {
           ev.preventDefault();
@@ -3457,44 +3562,17 @@ export function renderChat(
       },
     },
     input,
-    actionBtn,
+    footer,
   );
 
   const noModelBar = buildNoModelBar(lanesData, lanesUnavailable);
-  const quickRunPanel = buildQuickRunPanel({
-    quickRun,
-    harnessSettings,
-    runRoute,
-    projects,
-    activeProjectId,
-    onChangeQuickRun,
-    onSubmitQuickRun,
-    onCloseQuickRun,
-    onRetryQuickRun,
-  });
-  const quickRunNotice = buildQuickRunNotice(quickRun, onDismissQuickRunNotice);
-  const controlsBar = buildChatControlsBar({
-    chatMode,
-    chatEngine,
-    harnessSettings,
-    streaming: Boolean(streaming),
-    quickRunOpen: Boolean(quickRun && quickRun.open),
-    showQuickRunBtn: Boolean(quickRun),
-    onChangeChatMode,
-    onChangeChatEngine,
-    onToggleQuickRun,
-  });
 
   view.append(
     el(
       "div",
       { class: "chat-composer-wrap" },
       noModelBar,
-      quickRunPanel,
-      quickRunNotice,
-      controlsBar,
       form,
-      el("div", { class: "chat-composer-hint", text: "Enter to send · Shift+Enter for a new line" }),
     ),
   );
 

@@ -171,9 +171,32 @@ impl DaemonClient {
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    /// Open a streaming Server-Sent Events connection to `path` with no read timeout so
+    /// long-running turns and idle waits stay connected until the server closes or the caller drops
+    /// the reader.
+    pub(crate) fn open_sse(&self, path: &str) -> Result<Box<dyn std::io::Read + Send>, DaemonError> {
+        let url = self.url_for(path);
+        let sse_agent = ureq::AgentBuilder::new()
+            .timeout_connect(CONNECT_TIMEOUT)
+            .timeout_write(WRITE_TIMEOUT)
+            .build();
+        let req = sse_agent
+            .get(&url)
+            .set("Authorization", &self.token.as_bearer_header())
+            .set("Accept", "text/event-stream")
+            .set("Cache-Control", "no-cache");
+        match req.call() {
+            Ok(resp) => Ok(resp.into_reader()),
+            Err(err) => Err(map_ureq_error(
+                err,
+                &self.base_url,
+                &self.not_answering_message,
+            )),
+        }
     }
 
     pub(crate) fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, DaemonError> {
@@ -384,7 +407,11 @@ fn map_ureq_error(err: ureq::Error, base_url: &str, not_answering_message: &str)
                 .filter(|s| !s.is_empty());
 
             match status {
-                401 | 403 => DaemonError::Unauthorized,
+                401 => DaemonError::Unauthorized,
+                403 => match json_error {
+                    Some(message) => DaemonError::HttpStatus { status: 403, message },
+                    None => DaemonError::Unauthorized,
+                },
                 404 => DaemonError::NotFound {
                     message: json_error,
                 },

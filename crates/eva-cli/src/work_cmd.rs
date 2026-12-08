@@ -1,0 +1,2633 @@
+//! `eva work` and `eva session`: interactive daemon-owned coding work sessions.
+//!
+//! - `eva work [--json]`
+//! - `eva work start [PROJECT] [--harness ...] [--preset ...] [--trust ...] [--advisor] [--worktree] [--attach] [--json] [PROMPT...]`
+//! - `eva session ls|show|send|queue|steer|stop|answer|allow|deny|end|attach ...`
+
+use std::io::{self, BufRead, BufReader, Write};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use clap::{Args, Subcommand, ValueEnum};
+use serde_json::{json, Value};
+
+use crate::daemon_client::{DaemonClient, DaemonError};
+use crate::{emit_error, out_line, print_json, Style};
+
+static SUBMISSION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Subcommand, Debug, Clone)]
+pub(crate) enum WorkAction {
+    /// Start a new persistent work session in a project.
+    Start(WorkStartArgs),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum HarnessArg {
+    Omp,
+    Freehand,
+    Claude,
+    Codex,
+    Eva,
+}
+
+impl HarnessArg {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Omp => "omp",
+            Self::Freehand => "freehand",
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Eva => "eva",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum TrustArg {
+    Strict,
+    Ask,
+    #[value(name = "experienced_engineer", alias = "auto")]
+    ExperiencedEngineer,
+}
+
+impl TrustArg {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Ask => "ask",
+            Self::ExperiencedEngineer => "experienced_engineer",
+        }
+    }
+}
+
+#[derive(Args, Debug, Clone)]
+pub(crate) struct WorkStartArgs {
+    /// Project id or name (flags left out inherit the project's saved last profile).
+    pub(crate) project: Option<String>,
+
+    /// Coding tool to launch (omp, freehand, claude, codex, eva).
+    #[arg(long, value_enum)]
+    pub(crate) harness: Option<HarnessArg>,
+
+    /// Model preset or FreeHand connection name.
+    #[arg(long, value_name = "NAME")]
+    pub(crate) preset: Option<String>,
+
+    /// Approval mode (strict, ask, experienced_engineer; alias: auto).
+    #[arg(long, value_enum)]
+    pub(crate) trust: Option<TrustArg>,
+
+    /// Enable advisor mode (second-opinion review).
+    #[arg(long)]
+    pub(crate) advisor: bool,
+
+    /// Start in an isolated git worktree branch.
+    #[arg(long)]
+    pub(crate) worktree: bool,
+
+    /// Attach to the live session stream immediately after starting.
+    #[arg(long)]
+    pub(crate) attach: bool,
+
+    /// Optional initial prompt to send once started.
+    pub(crate) prompt: Vec<String>,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub(crate) enum SessionAction {
+    /// List active and recent work sessions.
+    #[command(alias = "list")]
+    Ls,
+
+    /// Show details, pending requests, and recent activity for one work session.
+    Show {
+        /// Work session id.
+        id: String,
+    },
+
+    /// Send a message to a work session.
+    Send {
+        /// Work session id.
+        id: String,
+        /// Message text.
+        #[arg(required = true)]
+        message: Vec<String>,
+    },
+
+    /// Queue a follow-up message for the end of the running turn.
+    Queue {
+        /// Work session id.
+        id: String,
+        /// Follow-up message text.
+        #[arg(required = true)]
+        message: Vec<String>,
+    },
+
+    /// Steer the running turn with a new instruction.
+    Steer {
+        /// Work session id.
+        id: String,
+        /// Steering instruction text.
+        #[arg(required = true)]
+        message: Vec<String>,
+    },
+
+    /// Interrupt the currently running turn in a work session.
+    Stop {
+        /// Work session id.
+        id: String,
+    },
+
+    /// Answer a pending question in a work session.
+    Answer {
+        /// Work session id.
+        id: String,
+        /// Pending question request id.
+        request_id: String,
+        /// Answer text.
+        #[arg(required = true)]
+        answer: Vec<String>,
+    },
+
+    /// Approve a pending tool request in a work session.
+    Allow {
+        /// Work session id.
+        id: String,
+        /// Pending approval request id.
+        request_id: String,
+        /// Allow similar requests for the rest of this session.
+        #[arg(long)]
+        session: bool,
+    },
+
+    /// Deny a pending tool request in a work session.
+    Deny {
+        /// Work session id.
+        id: String,
+        /// Pending approval request id.
+        request_id: String,
+    },
+
+    /// End a work session cleanly.
+    End {
+        /// Work session id.
+        id: String,
+    },
+
+    /// Attach to a live work session stream (detaches cleanly without ending the session).
+    Attach {
+        /// Work session id.
+        id: String,
+        /// Replay events after this sequence number (default: 0).
+        #[arg(long, default_value_t = 0)]
+        after: u64,
+    },
+}
+
+/// API seam for `eva work` and `eva session` so unit tests can mock HTTP and SSE cleanly.
+pub(crate) trait WorkApi: Send + Sync {
+    fn base_url(&self) -> String;
+    fn get_json(&self, path: &str) -> Result<Value, DaemonError>;
+    fn post_json(&self, path: &str, body: &Value) -> Result<Value, DaemonError>;
+    fn open_sse(&self, path: &str) -> Result<Box<dyn io::Read + Send>, DaemonError>;
+}
+
+struct RealWorkApi {
+    client: DaemonClient,
+}
+
+impl WorkApi for RealWorkApi {
+    fn base_url(&self) -> String {
+        self.client.base_url().to_string()
+    }
+
+    fn get_json(&self, path: &str) -> Result<Value, DaemonError> {
+        self.client.get_json(path)
+    }
+
+    fn post_json(&self, path: &str, body: &Value) -> Result<Value, DaemonError> {
+        self.client.post_json(path, body)
+    }
+
+    fn open_sse(&self, path: &str) -> Result<Box<dyn io::Read + Send>, DaemonError> {
+        self.client.open_sse(path)
+    }
+}
+
+fn connect_work_api() -> Result<Arc<dyn WorkApi>, DaemonError> {
+    let client = DaemonClient::connect_local()?;
+    Ok(Arc::new(RealWorkApi { client }))
+}
+
+pub(crate) fn run_work(
+    action: Option<WorkAction>,
+    json: bool,
+    style: &Style,
+) -> io::Result<ExitCode> {
+    let api = match connect_work_api() {
+        Ok(api) => api,
+        Err(err) => return emit_error(&err.user_message(), json, 1),
+    };
+    run_work_with(api, action, json, style)
+}
+
+pub(crate) fn run_session(
+    action: Option<SessionAction>,
+    json: bool,
+    style: &Style,
+) -> io::Result<ExitCode> {
+    let api = match connect_work_api() {
+        Ok(api) => api,
+        Err(err) => return emit_error(&err.user_message(), json, 1),
+    };
+    run_session_with(api, action.unwrap_or(SessionAction::Ls), json, style)
+}
+
+pub(crate) fn run_work_with(
+    api: Arc<dyn WorkApi>,
+    action: Option<WorkAction>,
+    json: bool,
+    style: &Style,
+) -> io::Result<ExitCode> {
+    match action {
+        None => cmd_work_hub(api.as_ref(), json, style),
+        Some(WorkAction::Start(args)) => cmd_work_start(api, args, json, style),
+    }
+}
+
+pub(crate) fn run_session_with(
+    api: Arc<dyn WorkApi>,
+    action: SessionAction,
+    json: bool,
+    style: &Style,
+) -> io::Result<ExitCode> {
+    match action {
+        SessionAction::Ls => cmd_session_ls(api.as_ref(), json, style),
+        SessionAction::Show { id } => cmd_session_show(api.as_ref(), &id, json, style),
+        SessionAction::Send { id, message } => {
+            cmd_session_input(api.as_ref(), &id, "send", &message.join(" "), json)
+        }
+        SessionAction::Queue { id, message } => {
+            cmd_session_input(api.as_ref(), &id, "queue", &message.join(" "), json)
+        }
+        SessionAction::Steer { id, message } => {
+            cmd_session_input(api.as_ref(), &id, "steer", &message.join(" "), json)
+        }
+        SessionAction::Stop { id } => cmd_session_stop(api.as_ref(), &id, json),
+        SessionAction::Answer {
+            id,
+            request_id,
+            answer,
+        } => cmd_session_answer(api.as_ref(), &id, &request_id, &answer.join(" "), json),
+        SessionAction::Allow {
+            id,
+            request_id,
+            session,
+        } => {
+            let decision = if session { "allow_session" } else { "allow" };
+            cmd_session_decide(api.as_ref(), &id, &request_id, decision, json)
+        }
+        SessionAction::Deny { id, request_id } => {
+            cmd_session_decide(api.as_ref(), &id, &request_id, "deny", json)
+        }
+        SessionAction::End { id } => cmd_session_end(api.as_ref(), &id, json),
+        SessionAction::Attach { id, after } => {
+            let stdin = Box::new(BufReader::new(io::stdin()));
+            let out: Arc<Mutex<dyn Write + Send>> = Arc::new(Mutex::new(io::stdout()));
+            cmd_session_attach_with(api, &id, after, json, style, stdin, out, true)
+        }
+    }
+}
+
+fn encode_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn next_submission_id() -> String {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let seq = SUBMISSION_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("cli-{}-{ms}-{seq}", std::process::id())
+}
+
+fn str_of<'a>(v: &'a Value, keys: &[&str]) -> &'a str {
+    keys.iter()
+        .find_map(|k| v.get(*k).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+}
+
+fn bool_of(v: &Value, keys: &[&str]) -> Option<bool> {
+    keys.iter().find_map(|k| v.get(*k).and_then(Value::as_bool))
+}
+
+fn u64_of(v: &Value, keys: &[&str]) -> Option<u64> {
+    keys.iter().find_map(|k| v.get(*k).and_then(Value::as_u64))
+}
+
+fn session_web_url(base_url: &str, id: &str) -> String {
+    format!(
+        "{}/app/#/work/s/{}",
+        base_url.trim_end_matches('/'),
+        encode_segment(id)
+    )
+}
+
+fn map_work_error(err: DaemonError) -> String {
+    match err {
+        DaemonError::NotFound { message: Some(m) } => m,
+        DaemonError::NotFound { message: None } => {
+            "That work session or route was not found on Eva's daemon.".to_string()
+        }
+        other => other.user_message(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `eva work` (Hub) and `eva work start`
+// ---------------------------------------------------------------------------
+
+fn render_work_hub(body: &Value, base_url: &str, style: &Style) -> Vec<String> {
+    let mut lines = Vec::new();
+
+    let work_level = match body.get("work_level") {
+        Some(Value::String(s)) => s.trim(),
+        Some(Value::Object(obj)) => obj
+            .get("level")
+            .or_else(|| obj.get("title"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or(""),
+        _ => str_of(body, &["level"]),
+    };
+    let sandbox_line = body.get("sandbox").and_then(Value::as_object).map(|sb| {
+        let avail = sb.get("available").and_then(Value::as_bool).unwrap_or(false);
+        let backend = sb
+            .get("backend")
+            .and_then(Value::as_str)
+            .unwrap_or("unavailable");
+        if avail {
+            format!("available ({backend})")
+        } else {
+            format!("unavailable ({backend})")
+        }
+    });
+
+    if !work_level.is_empty() || sandbox_line.is_some() {
+        let mut meta = Vec::new();
+        if !work_level.is_empty() {
+            meta.push(format!("Safety level: {work_level}"));
+        }
+        if let Some(sb) = sandbox_line {
+            meta.push(format!("OS sandbox: {sb}"));
+        }
+        lines.push(meta.join("  |  "));
+        lines.push(String::new());
+    }
+
+    let needs_you = body
+        .get("needs_you")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if needs_you.is_empty() {
+        lines.push("Needs you: nothing waiting.".to_string());
+    } else {
+        lines.push(format!(
+            "{} ({}):",
+            style.yellow("Needs you"),
+            needs_you.len()
+        ));
+        for item in &needs_you {
+            let kind = str_of(item, &["kind", "type"]);
+            let kind_label = if kind.is_empty() { "item" } else { kind };
+            let sid = str_of(item, &["session_id", "session"]);
+            let req_id = str_of(item, &["request_id", "id", "question_id", "approval_id"]);
+            let proj = str_of(item, &["project_name", "project", "project_id"]);
+            let title = str_of(item, &["summary", "prompt", "title", "command", "message"]);
+            let detail = str_of(item, &["detail"]);
+            let summary = if !detail.is_empty() && !title.is_empty() && !title.contains(detail) {
+                format!("{title} — {}", truncate_single_line(detail, 72))
+            } else if !title.is_empty() {
+                truncate_single_line(title, 96)
+            } else {
+                truncate_single_line(detail, 96)
+            };
+            let proj_part = if proj.is_empty() {
+                String::new()
+            } else {
+                format!("  [{proj}]")
+            };
+            lines.push(format!(
+                "  [{kind_label}] {sid}{proj_part}  {summary}  (req: {req_id})"
+            ));
+            if kind_label.contains("question") {
+                lines.push(format!(
+                    "    -> eva session answer {sid} {req_id} \"<answer>\""
+                ));
+            } else {
+                lines.push(format!(
+                    "    -> eva session allow {sid} {req_id}  |  eva session deny {sid} {req_id}"
+                ));
+            }
+        }
+    }
+
+    let projects = body
+        .get("projects")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    lines.push(String::new());
+    if projects.is_empty() {
+        lines.push("Projects: none yet. Add one with: eva project add <folder>".to_string());
+    } else {
+        lines.push("Projects:".to_string());
+        for p in &projects {
+            let name = str_of(p, &["name", "id"]);
+            let id = str_of(p, &["id"]);
+            let folder = str_of(p, &["folder", "path"]);
+            let active = u64_of(p, &["active_sessions", "active_count", "active"]).unwrap_or(0);
+            let sandbox_on = bool_of(p, &["sandbox_enabled"]).unwrap_or(false);
+            let branch = str_of(p, &["branch", "git_branch"]);
+            let dirty = u64_of(p, &["git_dirty", "dirty"]).unwrap_or(0);
+            let mut row = format!("  {name} ({id})");
+            if !branch.is_empty() {
+                if dirty > 0 {
+                    row.push_str(&format!("  [{branch} *{dirty}]"));
+                } else {
+                    row.push_str(&format!("  [{branch}]"));
+                }
+            }
+            if sandbox_on {
+                row.push_str("  [sandbox: on]");
+            }
+            row.push_str(&format!("  active: {active}"));
+            if !folder.is_empty() {
+                row.push_str(&format!("  {folder}"));
+            }
+            lines.push(row);
+        }
+    }
+
+    let sessions = body
+        .get("sessions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    lines.push(String::new());
+    if sessions.is_empty() {
+        lines.push("Sessions: none yet. Start one with: eva work start <project>".to_string());
+    } else {
+        lines.push("Sessions:".to_string());
+        for s in &sessions {
+            lines.push(format_session_row(s, base_url, style));
+        }
+    }
+
+    lines
+}
+
+fn format_session_row(s: &Value, base_url: &str, style: &Style) -> String {
+    let id = str_of(s, &["id", "session_id"]);
+    let status = str_of(s, &["status", "state"]);
+    let status_styled = match status {
+        "running" | "streaming" | "active" => style.green(status),
+        "waiting" | "needs_approval" | "needs_answer" | "needs_you" => style.yellow(status),
+        "error" | "failed" => style.red(status),
+        "ended" | "stopped" => style.dim(status),
+        other => other.to_string(),
+    };
+    let project = str_of(s, &["project_name", "project", "project_id"]);
+    let harness = str_of(s, &["harness"]);
+    let preset = str_of(s, &["preset"]);
+    let trust = str_of(s, &["trust_mode", "trust"]);
+    let sandbox_on = bool_of(s, &["sandbox_enabled", "sandboxed"]).unwrap_or(false);
+    let title = str_of(s, &["title", "summary", "prompt"]);
+
+    let mut parts = vec![format!("  {id}"), status_styled];
+    if !project.is_empty() {
+        parts.push(project.to_string());
+    }
+    if !harness.is_empty() {
+        if preset.is_empty() {
+            parts.push(harness.to_string());
+        } else {
+            parts.push(format!("{harness}/{preset}"));
+        }
+    }
+    if !trust.is_empty() {
+        parts.push(format!("trust:{trust}"));
+    }
+    if sandbox_on {
+        parts.push("[sandbox: on]".to_string());
+    }
+    if !title.is_empty() {
+        let short = truncate_single_line(title, 64);
+        parts.push(format!("\"{short}\""));
+    } else if !base_url.is_empty() && !id.is_empty() {
+        parts.push(session_web_url(base_url, id));
+    }
+    parts.join("  ")
+}
+
+fn truncate_single_line(text: &str, max_chars: usize) -> String {
+    let single = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let count = single.chars().count();
+    if count <= max_chars {
+        single
+    } else {
+        let head: String = single.chars().take(max_chars.saturating_sub(3)).collect();
+        format!("{head}...")
+    }
+}
+
+fn cmd_work_hub(api: &dyn WorkApi, json: bool, style: &Style) -> io::Result<ExitCode> {
+    let body = match api.get_json("/api/local/work-sessions") {
+        Ok(b) => b,
+        Err(err) => return emit_error(&map_work_error(err), json, 1),
+    };
+    if json {
+        return print_json(&body);
+    }
+    for line in render_work_hub(&body, &api.base_url(), style) {
+        out_line(&line)?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn build_start_payload(args: &WorkStartArgs) -> Value {
+    let mut payload = json!({});
+    if let Some(ref proj) = args.project {
+        let trimmed = proj.trim();
+        if !trimmed.is_empty() {
+            payload["project_id"] = json!(trimmed);
+            payload["project"] = json!(trimmed);
+        }
+    }
+    if let Some(h) = args.harness {
+        payload["harness"] = json!(h.as_str());
+    }
+    if let Some(ref preset) = args.preset {
+        let trimmed = preset.trim();
+        if !trimmed.is_empty() {
+            payload["preset"] = json!(trimmed);
+        }
+    }
+    if let Some(t) = args.trust {
+        payload["trust_mode"] = json!(t.as_str());
+    }
+    if args.advisor {
+        payload["advisor"] = json!(true);
+    }
+    if args.worktree {
+        payload["worktree"] = json!(true);
+    }
+    let prompt = args.prompt.join(" ").trim().to_string();
+    if !prompt.is_empty() {
+        payload["prompt"] = json!(prompt);
+    }
+    payload
+}
+
+fn extract_session_obj<'a>(res: &'a Value) -> &'a Value {
+    res.get("session").filter(|v| v.is_object()).unwrap_or(res)
+}
+
+fn cmd_work_start(
+    api: Arc<dyn WorkApi>,
+    args: WorkStartArgs,
+    json: bool,
+    style: &Style,
+) -> io::Result<ExitCode> {
+    let payload = build_start_payload(&args);
+    let res = match api.post_json("/api/local/work-sessions", &payload) {
+        Ok(r) => r,
+        Err(err) => return emit_error(&map_work_error(err), json, 1),
+    };
+
+    let sess = extract_session_obj(&res);
+    let id = str_of(sess, &["id", "session_id"]).to_string();
+    let web_url = if id.is_empty() {
+        String::new()
+    } else {
+        session_web_url(&api.base_url(), &id)
+    };
+
+    if json && !args.attach {
+        let mut out_val = res.clone();
+        if let Some(obj) = out_val.as_object_mut() {
+            if !web_url.is_empty() && !obj.contains_key("web_url") {
+                obj.insert("web_url".to_string(), json!(web_url));
+            }
+        }
+        return print_json(&out_val);
+    }
+
+    if !json {
+        let harness = str_of(sess, &["harness"]);
+        let preset = str_of(sess, &["preset"]);
+        let trust = str_of(sess, &["trust_mode", "trust"]);
+        let sandbox_on = bool_of(sess, &["sandbox_enabled", "sandboxed"]).unwrap_or(false);
+
+        let mut meta = Vec::new();
+        if !harness.is_empty() {
+            meta.push(harness.to_string());
+        }
+        if !preset.is_empty() {
+            meta.push(format!("preset: {preset}"));
+        }
+        if !trust.is_empty() {
+            meta.push(format!("trust: {trust}"));
+        }
+        if sandbox_on {
+            meta.push("sandbox: on".to_string());
+        }
+        let meta_suffix = if meta.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", meta.join(", "))
+        };
+
+        out_line(&format!("Started work session {id}{meta_suffix}"))?;
+        if !web_url.is_empty() {
+            out_line(&format!("Web: {web_url}"))?;
+        }
+    }
+
+    if args.attach {
+        if id.is_empty() {
+            return emit_error(
+                "Eva's daemon started the session but did not return a session id to attach to.",
+                json,
+                1,
+            );
+        }
+        let stdin = Box::new(BufReader::new(io::stdin()));
+        let out: Arc<Mutex<dyn Write + Send>> = Arc::new(Mutex::new(io::stdout()));
+        return cmd_session_attach_with(api, &id, 0, json, style, stdin, out, true);
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+// ---------------------------------------------------------------------------
+// `eva session` subcommands
+// ---------------------------------------------------------------------------
+
+fn cmd_session_ls(api: &dyn WorkApi, json: bool, style: &Style) -> io::Result<ExitCode> {
+    let body = match api.get_json("/api/local/work-sessions") {
+        Ok(b) => b,
+        Err(err) => return emit_error(&map_work_error(err), json, 1),
+    };
+    if json {
+        return print_json(&body);
+    }
+    let sessions = body
+        .get("sessions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if sessions.is_empty() {
+        out_line("No work sessions yet. Start one with: eva work start <project>")?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    out_line("Work sessions:")?;
+    let base = api.base_url();
+    for s in &sessions {
+        out_line(&format_session_row(s, &base, style))?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn render_session_show(body: &Value, base_url: &str, style: &Style) -> Vec<String> {
+    let sess = extract_session_obj(body);
+    let id = str_of(sess, &["id", "session_id"]);
+    let status = str_of(sess, &["status", "state"]);
+    let project = str_of(sess, &["project_name", "project", "project_id"]);
+    let folder = str_of(sess, &["folder", "cwd", "project_folder"]);
+    let harness = str_of(sess, &["harness"]);
+    let preset = str_of(sess, &["preset"]);
+    let trust = str_of(sess, &["trust_mode", "trust"]);
+    let sandbox_on = bool_of(sess, &["sandbox_enabled", "sandboxed"]).unwrap_or(false);
+    let advisor = bool_of(sess, &["advisor"]).unwrap_or(false);
+    let worktree = bool_of(sess, &["worktree"]).unwrap_or(false);
+
+    let mut lines = Vec::new();
+    lines.push(format!("Session:   {id}"));
+    if !status.is_empty() {
+        lines.push(format!("Status:    {status}"));
+    }
+    if !project.is_empty() {
+        lines.push(format!("Project:   {project}"));
+    }
+    if !folder.is_empty() {
+        lines.push(format!("Folder:    {folder}"));
+    }
+    if !harness.is_empty() {
+        lines.push(format!("Tool:      {harness}"));
+    }
+    if !preset.is_empty() {
+        lines.push(format!("Preset:    {preset}"));
+    }
+    if !trust.is_empty() {
+        lines.push(format!("Trust:     {trust}"));
+    }
+    lines.push(format!(
+        "Sandbox:   {}",
+        if sandbox_on { "on" } else { "off" }
+    ));
+    if advisor {
+        lines.push("Advisor:   on".to_string());
+    }
+    if worktree {
+        lines.push("Worktree:  on".to_string());
+    }
+    if !id.is_empty() && !base_url.is_empty() {
+        lines.push(format!("Web:       {}", session_web_url(base_url, id)));
+    }
+
+    if let Some(queue) = body
+        .get("queued_messages")
+        .or_else(|| sess.get("queued_messages"))
+        .or_else(|| body.get("queue"))
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+    {
+        lines.push(String::new());
+        lines.push(format!("Queued ({}):", queue.len()));
+        for (i, item) in queue.iter().enumerate() {
+            let mode = str_of(item, &["mode"]);
+            let text = item
+                .as_str()
+                .unwrap_or_else(|| str_of(item, &["message", "text", "content"]));
+            if mode.is_empty() {
+                lines.push(format!("  {}. {}", i + 1, truncate_single_line(text, 80)));
+            } else {
+                lines.push(format!(
+                    "  {}. [{mode}] {}",
+                    i + 1,
+                    truncate_single_line(text, 80)
+                ));
+            }
+        }
+    }
+
+    let mut waiting_lines = Vec::new();
+    if let Some(approvals) = body.get("pending_approvals").and_then(Value::as_array) {
+        for req in approvals {
+            let req_id = str_of(req, &["request_id", "id"]);
+            let detail = str_of(req, &["detail", "title", "tool_name"]);
+            waiting_lines.push(format!("  [approval] {req_id}: {}", truncate_single_line(detail, 90)));
+        }
+    }
+    if let Some(questions) = body.get("pending_questions").and_then(Value::as_array) {
+        for req in questions {
+            let req_id = str_of(req, &["request_id", "id"]);
+            let prompt = str_of(req, &["title", "message", "prompt"]);
+            waiting_lines.push(format!("  [question] {req_id}: {}", truncate_single_line(prompt, 90)));
+        }
+    }
+    if waiting_lines.is_empty() {
+        if let Some(pending) = body
+            .get("pending_requests")
+            .or_else(|| body.get("needs_you"))
+            .or_else(|| sess.get("pending_requests"))
+            .and_then(Value::as_array)
+        {
+            for req in pending {
+                let kind = str_of(req, &["kind", "type"]);
+                let req_id = str_of(req, &["request_id", "id"]);
+                let summary = str_of(req, &["summary", "prompt", "title", "detail", "command"]);
+                waiting_lines.push(format!("  [{kind}] {req_id}: {summary}"));
+            }
+        }
+    }
+    if !waiting_lines.is_empty() {
+        lines.push(String::new());
+        lines.push(format!(
+            "{} ({}):",
+            style.yellow("Waiting on you"),
+            waiting_lines.len()
+        ));
+        lines.extend(waiting_lines);
+    }
+
+    if let Some(todos) = body.get("todos").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+        lines.push(String::new());
+        lines.push(format!("Todos ({}):", todos.len()));
+        let mut todo_buf = Vec::new();
+        for item in todos {
+            let _ = write_todo_item(&mut todo_buf, item);
+        }
+        for line in String::from_utf8_lossy(&todo_buf).lines() {
+            lines.push(line.to_string());
+        }
+    }
+
+    if let Some(events) = body.get("events").and_then(Value::as_array) {
+        if !events.is_empty() {
+            lines.push(String::new());
+            lines.push(format!("Recent events ({}):", events.len()));
+            let mut renderer = EventRenderer::new(false);
+            let mut rendered = Vec::new();
+            for ev in events.iter().rev().take(20).rev() {
+                let _ = renderer.render_value(ev, None, &mut rendered, style);
+            }
+            let _ = renderer.finish_line(&mut rendered);
+            for line in String::from_utf8_lossy(&rendered).lines() {
+                lines.push(format!("  {line}"));
+            }
+        }
+    }
+
+    lines
+}
+
+fn cmd_session_show(
+    api: &dyn WorkApi,
+    id: &str,
+    json: bool,
+    style: &Style,
+) -> io::Result<ExitCode> {
+    let path = format!("/api/local/work-sessions/{}", encode_segment(id));
+    let body = match api.get_json(&path) {
+        Ok(b) => b,
+        Err(err) => return emit_error(&map_work_error(err), json, 1),
+    };
+    if json {
+        return print_json(&body);
+    }
+    for line in render_session_show(&body, &api.base_url(), style) {
+        out_line(&line)?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_session_input(
+    api: &dyn WorkApi,
+    id: &str,
+    mode: &str,
+    message: &str,
+    json: bool,
+) -> io::Result<ExitCode> {
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return emit_error("Message cannot be empty.", json, 2);
+    }
+    let path = format!("/api/local/work-sessions/{}/input", encode_segment(id));
+    let body = json!({
+        "mode": mode,
+        "message": trimmed,
+        "submission_id": next_submission_id(),
+    });
+    match api.post_json(&path, &body) {
+        Ok(res) => {
+            if json {
+                return print_json(&res);
+            }
+            let verb = match mode {
+                "queue" => "Queued message for",
+                "steer" => "Sent steer instruction to",
+                _ => "Sent message to",
+            };
+            out_line(&format!("{verb} session {id}."))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(err) => emit_error(&map_work_error(err), json, 1),
+    }
+}
+
+fn cmd_session_stop(api: &dyn WorkApi, id: &str, json: bool) -> io::Result<ExitCode> {
+    let path = format!("/api/local/work-sessions/{}/interrupt", encode_segment(id));
+    match api.post_json(&path, &json!({})) {
+        Ok(res) => {
+            if json {
+                return print_json(&res);
+            }
+            out_line(&format!("Interrupted running turn in session {id}."))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(err) => emit_error(&map_work_error(err), json, 1),
+    }
+}
+
+fn cmd_session_answer(
+    api: &dyn WorkApi,
+    id: &str,
+    request_id: &str,
+    answer: &str,
+    json: bool,
+) -> io::Result<ExitCode> {
+    let trimmed_req = request_id.trim();
+    let trimmed_ans = answer.trim();
+    if trimmed_req.is_empty() || trimmed_ans.is_empty() {
+        return emit_error("Provide both a request id and an answer.", json, 2);
+    }
+    let path = format!("/api/local/work-sessions/{}/answer", encode_segment(id));
+    let body = json!({
+        "request_id": trimmed_req,
+        "answer": trimmed_ans,
+    });
+    match api.post_json(&path, &body) {
+        Ok(res) => {
+            if json {
+                return print_json(&res);
+            }
+            out_line(&format!("Answered request {trimmed_req} in session {id}."))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(err) => emit_error(&map_work_error(err), json, 1),
+    }
+}
+
+fn cmd_session_decide(
+    api: &dyn WorkApi,
+    id: &str,
+    request_id: &str,
+    decision: &str,
+    json: bool,
+) -> io::Result<ExitCode> {
+    let trimmed_req = request_id.trim();
+    if trimmed_req.is_empty() {
+        return emit_error("Request id cannot be empty.", json, 2);
+    }
+    let path = format!("/api/local/work-sessions/{}/decide", encode_segment(id));
+    let body = json!({
+        "request_id": trimmed_req,
+        "decision": decision,
+    });
+    match api.post_json(&path, &body) {
+        Ok(res) => {
+            if json {
+                return print_json(&res);
+            }
+            let verb = match decision {
+                "allow_session" => "Allowed for this session",
+                "allow" => "Allowed",
+                _ => "Denied",
+            };
+            out_line(&format!("{verb}: request {trimmed_req} in session {id}."))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(err) => emit_error(&map_work_error(err), json, 1),
+    }
+}
+
+fn cmd_session_end(api: &dyn WorkApi, id: &str, json: bool) -> io::Result<ExitCode> {
+    let path = format!("/api/local/work-sessions/{}/end", encode_segment(id));
+    match api.post_json(&path, &json!({})) {
+        Ok(res) => {
+            if json {
+                return print_json(&res);
+            }
+            out_line(&format!("Ended work session {id}."))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(err) => emit_error(&map_work_error(err), json, 1),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `eva session attach` — live SSE renderer + stdin command loop
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SseFrame {
+    pub(crate) id: Option<String>,
+    pub(crate) event: Option<String>,
+    pub(crate) data: String,
+}
+
+#[derive(Default)]
+pub(crate) struct SseParser {
+    id: Option<String>,
+    event: Option<String>,
+    data_lines: Vec<String>,
+}
+
+impl SseParser {
+    pub(crate) fn feed_line(&mut self, raw_line: &str) -> Option<SseFrame> {
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        if line.is_empty() {
+            return self.flush();
+        }
+        if line.starts_with(':') {
+            return None;
+        }
+        let (field, rest) = match line.split_once(':') {
+            Some((k, v)) => (k, v.strip_prefix(' ').unwrap_or(v)),
+            None => (line, ""),
+        };
+        match field {
+            "data" => self.data_lines.push(rest.to_string()),
+            "event" => self.event = Some(rest.to_string()),
+            "id" => self.id = Some(rest.to_string()),
+            _ => {}
+        }
+        None
+    }
+
+    pub(crate) fn finish(&mut self) -> Option<SseFrame> {
+        self.flush()
+    }
+
+    fn flush(&mut self) -> Option<SseFrame> {
+        if self.data_lines.is_empty() {
+            self.event = None;
+            return None;
+        }
+        let frame = SseFrame {
+            id: self.id.take(),
+            event: self.event.take(),
+            data: self.data_lines.join("\n"),
+        };
+        self.data_lines.clear();
+        Some(frame)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AttachCommand {
+    Empty,
+    Help,
+    Detach,
+    Send(String),
+    SendOrQueue(String),
+    Queue(String),
+    Steer(String),
+    Stop,
+    Allow { request_id: String, session: bool },
+    Deny { request_id: String },
+    Answer { request_id: String, answer: String },
+    Invalid(String),
+}
+
+pub(crate) fn parse_attach_command(line: &str) -> AttachCommand {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return AttachCommand::Empty;
+    }
+    if !trimmed.starts_with('/') {
+        return AttachCommand::SendOrQueue(trimmed.to_string());
+    }
+
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let cmd = parts.next().unwrap_or("");
+    let rest = parts.next().unwrap_or("").trim();
+
+    match cmd {
+        "/detach" | "/quit" | "/exit" => AttachCommand::Detach,
+        "/help" | "/?" => AttachCommand::Help,
+        "/stop" | "/interrupt" => AttachCommand::Stop,
+        "/send" => {
+            if rest.is_empty() {
+                AttachCommand::Invalid("Usage: /send <message>".to_string())
+            } else {
+                AttachCommand::Send(rest.to_string())
+            }
+        }
+        "/queue" => {
+            if rest.is_empty() {
+                AttachCommand::Invalid("Usage: /queue <message>".to_string())
+            } else {
+                AttachCommand::Queue(rest.to_string())
+            }
+        }
+        "/steer" => {
+            if rest.is_empty() {
+                AttachCommand::Invalid("Usage: /steer <message>".to_string())
+            } else {
+                AttachCommand::Steer(rest.to_string())
+            }
+        }
+        "/allow" => {
+            let tokens: Vec<&str> = rest.split_whitespace().collect();
+            let mut session = false;
+            let mut req_id = None;
+            for tok in tokens {
+                if tok == "--session" {
+                    session = true;
+                } else if req_id.is_none() {
+                    req_id = Some(tok.to_string());
+                } else {
+                    return AttachCommand::Invalid(
+                        "Usage: /allow <request_id> [--session]".to_string(),
+                    );
+                }
+            }
+            match req_id {
+                Some(request_id) => AttachCommand::Allow {
+                    request_id,
+                    session,
+                },
+                None => AttachCommand::Invalid(
+                    "Usage: /allow <request_id> [--session]".to_string(),
+                ),
+            }
+        }
+        "/deny" => {
+            let mut tokens = rest.split_whitespace();
+            match (tokens.next(), tokens.next()) {
+                (Some(req_id), None) => AttachCommand::Deny {
+                    request_id: req_id.to_string(),
+                },
+                _ => AttachCommand::Invalid("Usage: /deny <request_id>".to_string()),
+            }
+        }
+        "/answer" => {
+            let mut sub = rest.splitn(2, char::is_whitespace);
+            let req = sub.next().unwrap_or("").trim();
+            let val = sub.next().unwrap_or("").trim();
+            if req.is_empty() || val.is_empty() {
+                AttachCommand::Invalid("Usage: /answer <request_id> <answer>".to_string())
+            } else {
+                AttachCommand::Answer {
+                    request_id: req.to_string(),
+                    answer: val.to_string(),
+                }
+            }
+        }
+        other => AttachCommand::Invalid(format!(
+            "Unknown command `{other}`. Try /queue, /steer, /stop, /allow, /deny, /answer, /detach, or /help."
+        )),
+    }
+}
+
+pub(crate) struct EventRenderer {
+    json_mode: bool,
+    mid_line: bool,
+    in_thinking: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RenderOutcome {
+    Continue,
+    Busy(bool),
+    SessionEnded,
+}
+
+impl EventRenderer {
+    pub(crate) fn new(json_mode: bool) -> Self {
+        Self {
+            json_mode,
+            mid_line: false,
+            in_thinking: false,
+        }
+    }
+
+    pub(crate) fn finish_line(&mut self, out: &mut dyn Write) -> io::Result<()> {
+        if self.mid_line {
+            writeln!(out)?;
+            self.mid_line = false;
+        }
+        out.flush()
+    }
+
+    fn break_line(&mut self, out: &mut dyn Write) -> io::Result<()> {
+        if self.mid_line {
+            writeln!(out)?;
+            self.mid_line = false;
+        }
+        self.in_thinking = false;
+        Ok(())
+    }
+
+    pub(crate) fn render_value(
+        &mut self,
+        event: &Value,
+        sse_event_name: Option<&str>,
+        out: &mut dyn Write,
+        style: &Style,
+    ) -> io::Result<RenderOutcome> {
+        if self.json_mode {
+            writeln!(out, "{event}")?;
+            out.flush()?;
+            let kind = str_of(event, &["kind", "type"]);
+            let payload = event
+                .get("payload")
+                .or_else(|| event.get("data"))
+                .unwrap_or(event);
+            if kind == "session_ended"
+                || (kind == "status" && str_of(payload, &["status", "state"]) == "ended")
+            {
+                return Ok(RenderOutcome::SessionEnded);
+            }
+            return Ok(RenderOutcome::Continue);
+        }
+
+        let kind = {
+            let k = str_of(event, &["kind", "type"]);
+            if !k.is_empty() {
+                k
+            } else {
+                sse_event_name.unwrap_or("")
+            }
+        };
+        let payload = event
+            .get("payload")
+            .or_else(|| event.get("data"))
+            .filter(|v| v.is_object())
+            .unwrap_or(event);
+
+        match kind {
+            "text_delta" | "text" => {
+                self.in_thinking = false;
+                let text = payload
+                    .get("text")
+                    .or_else(|| payload.get("delta"))
+                    .or_else(|| payload.get("content"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !text.is_empty() {
+                    write!(out, "{text}")?;
+                    out.flush()?;
+                    self.mid_line = !text.ends_with('\n');
+                }
+                Ok(RenderOutcome::Busy(true))
+            }
+            "thinking_delta" | "thinking" => {
+                if !self.in_thinking {
+                    self.break_line(out)?;
+                    writeln!(out, "{}", style.dim("[thinking...]"))?;
+                    out.flush()?;
+                    self.in_thinking = true;
+                }
+                Ok(RenderOutcome::Busy(true))
+            }
+            "tool_start" | "tool_call" => {
+                self.break_line(out)?;
+                let name = str_of(payload, &["tool_name", "tool", "name"]);
+                let summary_owned = {
+                    let direct = str_of(payload, &["intent", "summary", "command", "title"]);
+                    if !direct.is_empty() {
+                        direct.to_string()
+                    } else if let Some(args) = payload.get("args") {
+                        match args {
+                            Value::String(s) => s.trim().to_string(),
+                            Value::Object(map) => {
+                                let from_key = ["command", "cmd", "path", "file_path", "pattern", "query"]
+                                    .iter()
+                                    .find_map(|k| map.get(*k).and_then(Value::as_str))
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                from_key.map(str::to_string).unwrap_or_default()
+                            }
+                            _ => String::new(),
+                        }
+                    } else {
+                        String::new()
+                    }
+                };
+                if summary_owned.is_empty() {
+                    writeln!(out, "{} {name}", style.dim("[tool]"))?;
+                } else {
+                    writeln!(
+                        out,
+                        "{} {name}  {}",
+                        style.dim("[tool]"),
+                        truncate_single_line(&summary_owned, 96)
+                    )?;
+                }
+                out.flush()?;
+                Ok(RenderOutcome::Busy(true))
+            }
+            "tool_update" => {
+                let status = str_of(payload, &["status"]);
+                let summary = str_of(payload, &["summary", "message"]);
+                if !summary.is_empty() {
+                    self.break_line(out)?;
+                    let label = if status.is_empty() { "tool" } else { status };
+                    writeln!(
+                        out,
+                        "{} {}",
+                        style.dim(&format!("[{label}]")),
+                        truncate_single_line(summary, 96)
+                    )?;
+                    out.flush()?;
+                }
+                Ok(RenderOutcome::Busy(true))
+            }
+            "tool_end" | "tool_result" => {
+                self.break_line(out)?;
+                let name = str_of(payload, &["tool_name", "tool", "name"]);
+                let is_err = bool_of(payload, &["is_error"]).unwrap_or(false)
+                    || bool_of(payload, &["ok"]).map(|ok| !ok).unwrap_or(false)
+                    || str_of(payload, &["status"]).eq_ignore_ascii_case("failed");
+                let summary = str_of(payload, &["summary", "error", "output"]);
+                let tag = if is_err {
+                    style.red("[tool error]")
+                } else {
+                    style.green("[tool done]")
+                };
+                if summary.is_empty() {
+                    writeln!(out, "{tag} {name}")?;
+                } else {
+                    writeln!(
+                        out,
+                        "{tag} {name}  {}",
+                        truncate_single_line(summary, 96)
+                    )?;
+                }
+                out.flush()?;
+                Ok(RenderOutcome::Continue)
+            }
+            "todo_update" => {
+                self.break_line(out)?;
+                writeln!(out, "[todos]")?;
+                if let Some(items) = payload
+                    .get("items")
+                    .or_else(|| payload.get("todos"))
+                    .and_then(Value::as_array)
+                {
+                    for item in items {
+                        write_todo_item(out, item)?;
+                    }
+                } else if let Some(phases) = payload
+                    .get("phases")
+                    .or_else(|| payload.get("todoPhases"))
+                    .and_then(Value::as_array)
+                {
+                    for phase in phases {
+                        let pname = str_of(phase, &["name", "title"]);
+                        if !pname.is_empty() {
+                            writeln!(out, "  {pname}:")?;
+                        }
+                        if let Some(tasks) = phase.get("tasks").and_then(Value::as_array) {
+                            for task in tasks {
+                                write_todo_item(out, task)?;
+                            }
+                        }
+                    }
+                }
+                out.flush()?;
+                Ok(RenderOutcome::Continue)
+            }
+            "question" => {
+                self.break_line(out)?;
+                let req_id = str_of(payload, &["request_id", "id", "question_id"]);
+                let title = str_of(payload, &["title"]);
+                let prompt = str_of(payload, &["prompt", "question", "message"]);
+                let heading = if !title.is_empty() && !prompt.is_empty() && title != prompt {
+                    format!("{title}: {prompt}")
+                } else if !prompt.is_empty() {
+                    prompt.to_string()
+                } else {
+                    title.to_string()
+                };
+                writeln!(out, "{} {heading}", style.yellow(&format!("[question {req_id}]")))?;
+                if let Some(options) = payload.get("options").and_then(Value::as_array) {
+                    for (idx, opt) in options.iter().enumerate() {
+                        let label = opt
+                            .as_str()
+                            .unwrap_or_else(|| str_of(opt, &["label", "title", "value"]));
+                        if !label.is_empty() {
+                            writeln!(out, "  {}. {label}", idx + 1)?;
+                        }
+                    }
+                } else if let Some(questions) = payload.get("questions").and_then(Value::as_array) {
+                    for q in questions {
+                        let qtext = str_of(q, &["question", "prompt", "title"]);
+                        if !qtext.is_empty() {
+                            writeln!(out, "  - {qtext}")?;
+                        }
+                        if let Some(opts) = q.get("options").and_then(Value::as_array) {
+                            for (idx, opt) in opts.iter().enumerate() {
+                                let label = opt
+                                    .as_str()
+                                    .unwrap_or_else(|| str_of(opt, &["label", "title", "value"]));
+                                if !label.is_empty() {
+                                    writeln!(out, "      {}. {label}", idx + 1)?;
+                                }
+                            }
+                        }
+                    }
+                }
+                writeln!(out, "  Reply: /answer {req_id} <your answer>")?;
+                out.flush()?;
+                Ok(RenderOutcome::Busy(false))
+            }
+            "approval_request" => {
+                self.break_line(out)?;
+                let req_id = str_of(payload, &["request_id", "id", "approval_id"]);
+                let tool = str_of(payload, &["tool_name", "tool"]);
+                let summary = str_of(payload, &["summary", "command", "detail", "title", "message"]);
+                let irreversible = bool_of(payload, &["irreversible"]).unwrap_or(false);
+                let detail = if !summary.is_empty() {
+                    summary.to_string()
+                } else if !tool.is_empty() {
+                    format!("Allow tool {tool}")
+                } else {
+                    "Action requires approval".to_string()
+                };
+                writeln!(
+                    out,
+                    "{} {detail}",
+                    style.yellow(&format!("[approval {req_id}]"))
+                )?;
+                if irreversible {
+                    writeln!(out, "  {}", style.red("Warning: irreversible action."))?;
+                }
+                writeln!(
+                    out,
+                    "  Decide: /allow {req_id}  |  /allow {req_id} --session  |  /deny {req_id}"
+                )?;
+                out.flush()?;
+                Ok(RenderOutcome::Busy(false))
+            }
+            "proof" | "proof_card" => {
+                self.break_line(out)?;
+                let verdict = {
+                    let s = str_of(payload, &["status", "verdict"]);
+                    if !s.is_empty() {
+                        s
+                    } else if bool_of(payload, &["ok"]) == Some(true) {
+                        "verified"
+                    } else if bool_of(payload, &["ok"]) == Some(false) {
+                        "failed"
+                    } else {
+                        "unproven"
+                    }
+                };
+                let badge = match verdict {
+                    "verified" | "passed" | "ok" => style.green(&format!("[proof: {verdict}]")),
+                    "failed" | "error" => style.red(&format!("[proof: {verdict}]")),
+                    _ => style.yellow(&format!("[proof: {verdict}]")),
+                };
+                let stage = str_of(payload, &["stage", "kind"]);
+                let summary = str_of(payload, &["summary", "message"]);
+                let sha = str_of(payload, &["candidate_sha", "sha"]);
+                let short_sha: String = sha.chars().take(8).collect();
+                let mut line = badge;
+                if !stage.is_empty() {
+                    line.push_str(&format!(" {stage}"));
+                }
+                if !summary.is_empty() {
+                    line.push_str(&format!(" - {summary}"));
+                }
+                if !short_sha.is_empty() {
+                    line.push_str(&format!(" (commit {short_sha})"));
+                }
+                writeln!(out, "{line}")?;
+                if let Some(artifact) = payload.get("artifact").and_then(Value::as_str) {
+                    if !artifact.trim().is_empty() {
+                        writeln!(out, "  Artifact: {artifact}")?;
+                    }
+                }
+                out.flush()?;
+                Ok(RenderOutcome::Continue)
+            }
+            "queue_update" => {
+                self.break_line(out)?;
+                let count = payload
+                    .get("count")
+                    .and_then(Value::as_u64)
+                    .or_else(|| {
+                        payload
+                            .get("items")
+                            .or_else(|| payload.get("queued"))
+                            .and_then(Value::as_array)
+                            .map(|a| a.len() as u64)
+                    })
+                    .unwrap_or(0);
+                writeln!(out, "{} {count} message(s) queued", style.dim("[queue]"))?;
+                out.flush()?;
+                Ok(RenderOutcome::Continue)
+            }
+            "turn_end" => {
+                self.break_line(out)?;
+                let status = str_of(payload, &["status"]);
+                if status == "aborted" || status == "interrupted" {
+                    writeln!(out, "{}", style.yellow("[turn interrupted]"))?;
+                } else if status == "error" {
+                    let msg = str_of(payload, &["error", "message"]);
+                    writeln!(out, "{} {msg}", style.red("[turn error]"))?;
+                }
+                out.flush()?;
+                Ok(RenderOutcome::Busy(false))
+            }
+            "status" => {
+                let state = str_of(payload, &["status", "state"]);
+                let msg = str_of(payload, &["message", "detail"]);
+                if state == "ended" {
+                    self.break_line(out)?;
+                    writeln!(out, "{}", style.dim("[session ended]"))?;
+                    out.flush()?;
+                    return Ok(RenderOutcome::SessionEnded);
+                }
+                if !msg.is_empty() {
+                    self.break_line(out)?;
+                    writeln!(out, "{} {msg}", style.dim(&format!("[status: {state}]")))?;
+                    out.flush()?;
+                }
+                let busy = matches!(state, "running" | "streaming" | "working");
+                Ok(RenderOutcome::Busy(busy))
+            }
+            "session_ended" => {
+                self.break_line(out)?;
+                writeln!(out, "{}", style.dim("[session ended]"))?;
+                out.flush()?;
+                Ok(RenderOutcome::SessionEnded)
+            }
+            "error" => {
+                self.break_line(out)?;
+                let msg = str_of(payload, &["message", "error"]);
+                writeln!(out, "{} {msg}", style.red("[error]"))?;
+                out.flush()?;
+                Ok(RenderOutcome::Busy(false))
+            }
+            _ => Ok(RenderOutcome::Continue),
+        }
+    }
+}
+
+fn write_todo_item(out: &mut dyn Write, item: &Value) -> io::Result<()> {
+    let title = str_of(item, &["title", "content", "text"]);
+    if title.is_empty() {
+        return Ok(());
+    }
+    let status = str_of(item, &["status"]);
+    let mark = match status {
+        "completed" | "done" => "[x]",
+        "in_progress" | "running" => "[~]",
+        "cancelled" | "abandoned" => "[-]",
+        _ => "[ ]",
+    };
+    writeln!(out, "  {mark} {title}")
+}
+
+enum AttachSignal {
+    ExplicitDetach,
+    CtrlC,
+    StdinEof,
+    SseEnded,
+}
+
+const ATTACH_HELP_TEXT: &str = "\
+Commands while attached:
+  <text>                        Send a message (queues if a turn is running)
+  /queue <msg>                  Queue a follow-up message for after this turn
+  /steer <msg>                  Steer the currently running turn
+  /stop                         Interrupt the running turn
+  /allow <req_id> [--session]   Approve a pending request (optionally for this session)
+  /deny <req_id>                Deny a pending request
+  /answer <req_id> <answer>     Answer a pending question
+  /detach                       Detach cleanly (session keeps running on Eva's daemon)
+  /help                         Show this help";
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cmd_session_attach_with(
+    api: Arc<dyn WorkApi>,
+    id: &str,
+    after: u64,
+    json: bool,
+    style: &Style,
+    stdin: Box<dyn BufRead + Send>,
+    out: Arc<Mutex<dyn Write + Send>>,
+    install_ctrlc: bool,
+) -> io::Result<ExitCode> {
+    let sse_path = format!(
+        "/api/local/work-sessions/{}/events?after={after}",
+        encode_segment(id)
+    );
+    let stream = match api.open_sse(&sse_path) {
+        Ok(s) => s,
+        Err(err) => return emit_error(&map_work_error(err), json, 1),
+    };
+
+    if !json {
+        if let Ok(mut w) = out.lock() {
+            let _ = writeln!(
+                w,
+                "Attached to work session {id}. Type /help for commands or /detach to leave."
+            );
+            let _ = w.flush();
+        }
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let busy = Arc::new(AtomicBool::new(false));
+    let sse_events_seen = Arc::new(AtomicU64::new(0));
+    let (sig_tx, sig_rx) = mpsc::channel::<AttachSignal>();
+
+    if install_ctrlc {
+        let tx_ctrlc = sig_tx.clone();
+        let stop_ctrlc = Arc::clone(&stop);
+        let _ = ctrlc::set_handler(move || {
+            stop_ctrlc.store(true, Ordering::SeqCst);
+            let _ = tx_ctrlc.send(AttachSignal::CtrlC);
+        });
+    }
+
+    // Thread 1: read SSE stream and render live events.
+    let sse_tx = sig_tx.clone();
+    let sse_stop = Arc::clone(&stop);
+    let sse_busy = Arc::clone(&busy);
+    let sse_out = Arc::clone(&out);
+    let sse_counter = Arc::clone(&sse_events_seen);
+    let sse_style = *style;
+    let sse_handle = thread::spawn(move || {
+        let mut reader = BufReader::new(stream);
+        let mut parser = SseParser::default();
+        let mut renderer = EventRenderer::new(json);
+        let mut line = String::new();
+        loop {
+            if sse_stop.load(Ordering::SeqCst) {
+                break;
+            }
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => {
+                    if let Some(frame) = parser.finish() {
+                        if handle_sse_frame(
+                            &frame,
+                            &mut renderer,
+                            &sse_out,
+                            &sse_style,
+                            &sse_busy,
+                            &sse_counter,
+                        ) {
+                            break;
+                        }
+                    }
+                    break;
+                }
+                Ok(_) => {
+                    if sse_stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if let Some(frame) = parser.feed_line(&line) {
+                        if handle_sse_frame(
+                            &frame,
+                            &mut renderer,
+                            &sse_out,
+                            &sse_style,
+                            &sse_busy,
+                            &sse_counter,
+                        ) {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if let Ok(mut w) = sse_out.lock() {
+            let _ = renderer.finish_line(&mut *w);
+        }
+        let _ = sse_tx.send(AttachSignal::SseEnded);
+    });
+
+    // Thread 2: read stdin lines and send HTTP mutations to daemon.
+    let stdin_tx = sig_tx;
+    let stdin_stop = Arc::clone(&stop);
+    let stdin_busy = Arc::clone(&busy);
+    let stdin_out = Arc::clone(&out);
+    let stdin_api = Arc::clone(&api);
+    let session_id = id.to_string();
+    thread::spawn(move || {
+        let mut reader = stdin;
+        let mut line = String::new();
+        loop {
+            if stdin_stop.load(Ordering::SeqCst) {
+                break;
+            }
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => {
+                    let _ = stdin_tx.send(AttachSignal::StdinEof);
+                    break;
+                }
+                Ok(_) => {
+                    if stdin_stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    match parse_attach_command(&line) {
+                        AttachCommand::Empty => {}
+                        AttachCommand::Help => {
+                            if !json {
+                                write_attach_line(&stdin_out, ATTACH_HELP_TEXT);
+                            }
+                        }
+                        AttachCommand::Detach => {
+                            let _ = stdin_tx.send(AttachSignal::ExplicitDetach);
+                            break;
+                        }
+                        AttachCommand::Invalid(msg) => {
+                            write_attach_line(&stdin_out, &msg);
+                        }
+                        AttachCommand::Send(msg) => {
+                            dispatch_attach_input(
+                                stdin_api.as_ref(),
+                                &session_id,
+                                "send",
+                                &msg,
+                                &stdin_out,
+                            );
+                        }
+                        AttachCommand::SendOrQueue(msg) => {
+                            let mode = if stdin_busy.load(Ordering::SeqCst) {
+                                "queue"
+                            } else {
+                                "send"
+                            };
+                            dispatch_attach_input(
+                                stdin_api.as_ref(),
+                                &session_id,
+                                mode,
+                                &msg,
+                                &stdin_out,
+                            );
+                        }
+                        AttachCommand::Queue(msg) => {
+                            dispatch_attach_input(
+                                stdin_api.as_ref(),
+                                &session_id,
+                                "queue",
+                                &msg,
+                                &stdin_out,
+                            );
+                        }
+                        AttachCommand::Steer(msg) => {
+                            dispatch_attach_input(
+                                stdin_api.as_ref(),
+                                &session_id,
+                                "steer",
+                                &msg,
+                                &stdin_out,
+                            );
+                        }
+                        AttachCommand::Stop => {
+                            let path = format!(
+                                "/api/local/work-sessions/{}/interrupt",
+                                encode_segment(&session_id)
+                            );
+                            if let Err(err) = stdin_api.post_json(&path, &json!({})) {
+                                write_attach_line(
+                                    &stdin_out,
+                                    &format!("[error] {}", map_work_error(err)),
+                                );
+                            }
+                        }
+                        AttachCommand::Allow {
+                            request_id,
+                            session,
+                        } => {
+                            let path = format!(
+                                "/api/local/work-sessions/{}/decide",
+                                encode_segment(&session_id)
+                            );
+                            let decision = if session { "allow_session" } else { "allow" };
+                            if let Err(err) = stdin_api.post_json(
+                                &path,
+                                &json!({ "request_id": request_id, "decision": decision }),
+                            ) {
+                                write_attach_line(
+                                    &stdin_out,
+                                    &format!("[error] {}", map_work_error(err)),
+                                );
+                            }
+                        }
+                        AttachCommand::Deny { request_id } => {
+                            let path = format!(
+                                "/api/local/work-sessions/{}/decide",
+                                encode_segment(&session_id)
+                            );
+                            if let Err(err) = stdin_api.post_json(
+                                &path,
+                                &json!({ "request_id": request_id, "decision": "deny" }),
+                            ) {
+                                write_attach_line(
+                                    &stdin_out,
+                                    &format!("[error] {}", map_work_error(err)),
+                                );
+                            }
+                        }
+                        AttachCommand::Answer { request_id, answer } => {
+                            let path = format!(
+                                "/api/local/work-sessions/{}/answer",
+                                encode_segment(&session_id)
+                            );
+                            if let Err(err) = stdin_api.post_json(
+                                &path,
+                                &json!({ "request_id": request_id, "answer": answer }),
+                            ) {
+                                write_attach_line(
+                                    &stdin_out,
+                                    &format!("[error] {}", map_work_error(err)),
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    let _ = stdin_tx.send(AttachSignal::StdinEof);
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut detached_early = false;
+    loop {
+        match sig_rx.recv() {
+            Ok(AttachSignal::SseEnded) => {
+                stop.store(true, Ordering::SeqCst);
+                let _ = sse_handle.join();
+                break;
+            }
+            Ok(AttachSignal::ExplicitDetach | AttachSignal::CtrlC) => {
+                // Allow a brief window for any in-flight replay frame already in buffer to flush.
+                if sse_events_seen.load(Ordering::SeqCst) == 0 {
+                    let _ = sig_rx.recv_timeout(Duration::from_millis(60));
+                }
+                stop.store(true, Ordering::SeqCst);
+                detached_early = true;
+                break;
+            }
+            Ok(AttachSignal::StdinEof) => {
+                // On EOF (for example piped input), let any active replay burst finish before detaching.
+                let deadline = Instant::now() + Duration::from_millis(250);
+                let mut stream_closed = false;
+                loop {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    match sig_rx.recv_timeout(rem) {
+                        Ok(AttachSignal::SseEnded) => {
+                            stream_closed = true;
+                            break;
+                        }
+                        Ok(AttachSignal::ExplicitDetach | AttachSignal::CtrlC) => break,
+                        Ok(AttachSignal::StdinEof) => continue,
+                        Err(_) => break,
+                    }
+                }
+                stop.store(true, Ordering::SeqCst);
+                if stream_closed {
+                    let _ = sse_handle.join();
+                } else {
+                    detached_early = true;
+                }
+                break;
+            }
+            Err(_) => {
+                stop.store(true, Ordering::SeqCst);
+                break;
+            }
+        }
+    }
+
+    if detached_early && !json {
+        write_attach_line(
+            &out,
+            &format!("Detached from session {id} (session is still running on Eva's daemon)."),
+        );
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn handle_sse_frame(
+    frame: &SseFrame,
+    renderer: &mut EventRenderer,
+    out: &Arc<Mutex<dyn Write + Send>>,
+    style: &Style,
+    busy: &AtomicBool,
+    counter: &AtomicU64,
+) -> bool {
+    let trimmed = frame.data.trim();
+    if trimmed.is_empty() || trimmed == "[DONE]" {
+        return false;
+    }
+    let val: Value = match serde_json::from_str(trimmed) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    counter.fetch_add(1, Ordering::SeqCst);
+    let outcome = match out.lock() {
+        Ok(mut w) => renderer
+            .render_value(&val, frame.event.as_deref(), &mut *w, style)
+            .unwrap_or(RenderOutcome::Continue),
+        Err(_) => RenderOutcome::Continue,
+    };
+    match outcome {
+        RenderOutcome::Busy(b) => {
+            busy.store(b, Ordering::SeqCst);
+            false
+        }
+        RenderOutcome::SessionEnded => {
+            busy.store(false, Ordering::SeqCst);
+            true
+        }
+        RenderOutcome::Continue => false,
+    }
+}
+
+fn dispatch_attach_input(
+    api: &dyn WorkApi,
+    session_id: &str,
+    mode: &str,
+    message: &str,
+    out: &Arc<Mutex<dyn Write + Send>>,
+) {
+    let path = format!(
+        "/api/local/work-sessions/{}/input",
+        encode_segment(session_id)
+    );
+    let body = json!({
+        "mode": mode,
+        "message": message,
+        "submission_id": next_submission_id(),
+    });
+    if let Err(err) = api.post_json(&path, &body) {
+        write_attach_line(out, &format!("[error] {}", map_work_error(err)));
+    }
+}
+
+fn write_attach_line(out: &Arc<Mutex<dyn Write + Send>>, line: &str) {
+    if let Ok(mut w) = out.lock() {
+        let _ = writeln!(w, "{line}");
+        let _ = w.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    struct StreamingSseReader {
+        rx: mpsc::Receiver<Vec<u8>>,
+        buf: Vec<u8>,
+        pos: usize,
+    }
+
+    impl io::Read for StreamingSseReader {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            if self.pos < self.buf.len() {
+                let n = out.len().min(self.buf.len() - self.pos);
+                out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+                self.pos += n;
+                return Ok(n);
+            }
+            match self.rx.recv() {
+                Ok(chunk) if !chunk.is_empty() => {
+                    self.buf = chunk;
+                    self.pos = 0;
+                    self.read(out)
+                }
+                _ => Ok(0),
+            }
+        }
+    }
+
+    struct FakeWorkApi {
+        base: String,
+        calls: Mutex<Vec<(String, String, Option<Value>)>>,
+        get_answers: Mutex<Vec<Result<Value, DaemonError>>>,
+        post_answers: Mutex<Vec<Result<Value, DaemonError>>>,
+        sse_reader: Mutex<Option<Result<Box<dyn io::Read + Send>, DaemonError>>>,
+    }
+
+    impl FakeWorkApi {
+        fn new() -> Self {
+            Self {
+                base: "http://127.0.0.1:4310".to_string(),
+                calls: Mutex::new(Vec::new()),
+                get_answers: Mutex::new(Vec::new()),
+                post_answers: Mutex::new(Vec::new()),
+                sse_reader: Mutex::new(None),
+            }
+        }
+
+        fn set_sse_bytes(&self, res: Result<Vec<u8>, DaemonError>) {
+            *self.sse_reader.lock().unwrap() = Some(res.map(|b| Box::new(Cursor::new(b)) as Box<dyn io::Read + Send>));
+        }
+
+        fn set_sse_stream(&self, rx: mpsc::Receiver<Vec<u8>>) {
+            *self.sse_reader.lock().unwrap() = Some(Ok(Box::new(StreamingSseReader {
+                rx,
+                buf: Vec::new(),
+                pos: 0,
+            })));
+        }
+    }
+
+    impl WorkApi for FakeWorkApi {
+        fn base_url(&self) -> String {
+            self.base.clone()
+        }
+
+        fn get_json(&self, path: &str) -> Result<Value, DaemonError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(("GET".into(), path.to_string(), None));
+            let mut q = self.get_answers.lock().unwrap();
+            if q.is_empty() {
+                Ok(json!({}))
+            } else {
+                q.remove(0)
+            }
+        }
+
+        fn post_json(&self, path: &str, body: &Value) -> Result<Value, DaemonError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(("POST".into(), path.to_string(), Some(body.clone())));
+            let mut q = self.post_answers.lock().unwrap();
+            if q.is_empty() {
+                Ok(json!({ "ok": true }))
+            } else {
+                q.remove(0)
+            }
+        }
+
+        fn open_sse(&self, path: &str) -> Result<Box<dyn io::Read + Send>, DaemonError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(("SSE".into(), path.to_string(), None));
+            match self.sse_reader.lock().unwrap().take() {
+                Some(Ok(reader)) => Ok(reader),
+                Some(Err(e)) => Err(e),
+                None => Ok(Box::new(Cursor::new(Vec::new()))),
+            }
+        }
+    }
+
+    #[test]
+    fn parse_attach_commands_covers_all_verbs_and_errors() {
+        assert_eq!(parse_attach_command("   "), AttachCommand::Empty);
+        assert_eq!(parse_attach_command("/help"), AttachCommand::Help);
+        assert_eq!(parse_attach_command("/detach"), AttachCommand::Detach);
+        assert_eq!(parse_attach_command("/stop"), AttachCommand::Stop);
+        assert_eq!(
+            parse_attach_command("fix the bug"),
+            AttachCommand::SendOrQueue("fix the bug".into())
+        );
+        assert_eq!(
+            parse_attach_command("/queue run tests next"),
+            AttachCommand::Queue("run tests next".into())
+        );
+        assert_eq!(
+            parse_attach_command("/steer focus on parser.rs"),
+            AttachCommand::Steer("focus on parser.rs".into())
+        );
+        assert_eq!(
+            parse_attach_command("/allow req_1"),
+            AttachCommand::Allow {
+                request_id: "req_1".into(),
+                session: false
+            }
+        );
+        assert_eq!(
+            parse_attach_command("/allow req_2 --session"),
+            AttachCommand::Allow {
+                request_id: "req_2".into(),
+                session: true
+            }
+        );
+        assert_eq!(
+            parse_attach_command("/deny req_3"),
+            AttachCommand::Deny {
+                request_id: "req_3".into()
+            }
+        );
+        assert_eq!(
+            parse_attach_command("/answer q_1 use option two"),
+            AttachCommand::Answer {
+                request_id: "q_1".into(),
+                answer: "use option two".into()
+            }
+        );
+        assert!(matches!(
+            parse_attach_command("/queue"),
+            AttachCommand::Invalid(_)
+        ));
+        assert!(matches!(
+            parse_attach_command("/answer q_1"),
+            AttachCommand::Invalid(_)
+        ));
+        assert!(matches!(
+            parse_attach_command("/unknown"),
+            AttachCommand::Invalid(_)
+        ));
+    }
+
+    #[test]
+    fn sse_parser_handles_comments_multiline_data_and_events() {
+        let mut parser = SseParser::default();
+        assert!(parser.feed_line(": keep-alive\n").is_none());
+        assert!(parser.feed_line("id: 7\n").is_none());
+        assert!(parser.feed_line("event: text_delta\n").is_none());
+        assert!(parser.feed_line("data: {\"kind\":\"text_delta\",\n").is_none());
+        assert!(parser.feed_line("data: \"text\":\"hi\"}\n").is_none());
+        let frame = parser.feed_line("\n").expect("flushed frame");
+        assert_eq!(frame.id.as_deref(), Some("7"));
+        assert_eq!(frame.event.as_deref(), Some("text_delta"));
+        assert_eq!(frame.data, "{\"kind\":\"text_delta\",\n\"text\":\"hi\"}");
+    }
+
+    #[test]
+    fn event_renderer_formats_text_tools_todos_questions_approvals_and_proofs() {
+        let mut renderer = EventRenderer::new(false);
+        let mut buf = Vec::new();
+        let style = Style::plain();
+
+        let events = [
+            json!({ "kind": "text_delta", "payload": { "text": "Hello " } }),
+            json!({ "kind": "text_delta", "payload": { "text": "world!" } }),
+            json!({ "kind": "tool_start", "payload": { "tool_name": "bash", "summary": "cargo test" } }),
+            json!({ "kind": "tool_end", "payload": { "tool_name": "bash", "ok": true, "summary": "42 passed" } }),
+            json!({ "kind": "todo_update", "payload": { "items": [
+                { "title": "Write code", "status": "completed" },
+                { "title": "Run tests", "status": "in_progress" }
+            ]}}),
+            json!({ "kind": "question", "payload": { "request_id": "q_1", "prompt": "Pick target?", "options": ["Fast", "Thorough"] } }),
+            json!({ "kind": "approval_request", "payload": { "request_id": "a_1", "summary": "Run cargo publish", "irreversible": true } }),
+            json!({ "kind": "proof", "payload": { "status": "verified", "stage": "gates", "summary": "All tests pass", "candidate_sha": "abcdef1234567890" } }),
+            json!({ "kind": "turn_end", "payload": { "status": "completed" } }),
+        ];
+
+        for ev in &events {
+            renderer.render_value(ev, None, &mut buf, &style).unwrap();
+        }
+        renderer.finish_line(&mut buf).unwrap();
+
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.contains("Hello world!\n"), "{text}");
+        assert!(text.contains("[tool] bash  cargo test"), "{text}");
+        assert!(text.contains("[tool done] bash  42 passed"), "{text}");
+        assert!(text.contains("[x] Write code"), "{text}");
+        assert!(text.contains("[~] Run tests"), "{text}");
+        assert!(text.contains("[question q_1] Pick target?"), "{text}");
+        assert!(text.contains("/answer q_1 <your answer>"), "{text}");
+        assert!(text.contains("[approval a_1] Run cargo publish"), "{text}");
+        assert!(text.contains("Warning: irreversible action."), "{text}");
+        assert!(text.contains("[proof: verified] gates - All tests pass (commit abcdef12)"), "{text}");
+    }
+
+    #[test]
+    fn start_payload_includes_all_flags_and_omits_unset_defaults() {
+        let minimal = WorkStartArgs {
+            project: None,
+            harness: None,
+            preset: None,
+            trust: None,
+            advisor: false,
+            worktree: false,
+            attach: false,
+            prompt: vec![],
+        };
+        assert_eq!(build_start_payload(&minimal), json!({}));
+
+        let full = WorkStartArgs {
+            project: Some("demo-repo".into()),
+            harness: Some(HarnessArg::Omp),
+            preset: Some("vertex-fast".into()),
+            trust: Some(TrustArg::ExperiencedEngineer),
+            advisor: true,
+            worktree: true,
+            attach: false,
+            prompt: vec!["Fix".into(), "tests".into()],
+        };
+        let p = build_start_payload(&full);
+        assert_eq!(p["project_id"], "demo-repo");
+        assert_eq!(p["harness"], "omp");
+        assert_eq!(p["preset"], "vertex-fast");
+        assert_eq!(p["trust_mode"], "experienced_engineer");
+        assert_eq!(p["advisor"], true);
+        assert_eq!(p["worktree"], true);
+        assert_eq!(p["prompt"], "Fix tests");
+    }
+
+    #[test]
+    fn session_commands_hit_exact_endpoints_and_payloads() {
+        let api = Arc::new(FakeWorkApi::new());
+        let style = Style::plain();
+
+        assert_eq!(
+            run_session_with(
+                api.clone(),
+                SessionAction::Send {
+                    id: "ws_1".into(),
+                    message: vec!["hello".into(), "there".into()],
+                },
+                false,
+                &style,
+            )
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run_session_with(
+                api.clone(),
+                SessionAction::Queue {
+                    id: "ws_1".into(),
+                    message: vec!["next".into()],
+                },
+                false,
+                &style,
+            )
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run_session_with(
+                api.clone(),
+                SessionAction::Steer {
+                    id: "ws_1".into(),
+                    message: vec!["pivot".into()],
+                },
+                false,
+                &style,
+            )
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run_session_with(api.clone(), SessionAction::Stop { id: "ws_1".into() }, false, &style)
+                .unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run_session_with(
+                api.clone(),
+                SessionAction::Answer {
+                    id: "ws_1".into(),
+                    request_id: "q_1".into(),
+                    answer: vec!["yes".into()],
+                },
+                false,
+                &style,
+            )
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run_session_with(
+                api.clone(),
+                SessionAction::Allow {
+                    id: "ws_1".into(),
+                    request_id: "a_1".into(),
+                    session: false,
+                },
+                false,
+                &style,
+            )
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run_session_with(
+                api.clone(),
+                SessionAction::Allow {
+                    id: "ws_1".into(),
+                    request_id: "a_2".into(),
+                    session: true,
+                },
+                false,
+                &style,
+            )
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run_session_with(
+                api.clone(),
+                SessionAction::Deny {
+                    id: "ws_1".into(),
+                    request_id: "a_3".into(),
+                },
+                false,
+                &style,
+            )
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run_session_with(api.clone(), SessionAction::End { id: "ws_1".into() }, false, &style)
+                .unwrap(),
+            ExitCode::SUCCESS
+        );
+
+        let calls = api.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 9);
+        assert_eq!(calls[0].1, "/api/local/work-sessions/ws_1/input");
+        assert_eq!(calls[0].2.as_ref().unwrap()["mode"], "send");
+        assert_eq!(calls[0].2.as_ref().unwrap()["message"], "hello there");
+
+        assert_eq!(calls[1].1, "/api/local/work-sessions/ws_1/input");
+        assert_eq!(calls[1].2.as_ref().unwrap()["mode"], "queue");
+
+        assert_eq!(calls[2].1, "/api/local/work-sessions/ws_1/input");
+        assert_eq!(calls[2].2.as_ref().unwrap()["mode"], "steer");
+
+        assert_eq!(calls[3].1, "/api/local/work-sessions/ws_1/interrupt");
+
+        assert_eq!(calls[4].1, "/api/local/work-sessions/ws_1/answer");
+        assert_eq!(
+            calls[4].2,
+            Some(json!({ "request_id": "q_1", "answer": "yes" }))
+        );
+
+        assert_eq!(calls[5].1, "/api/local/work-sessions/ws_1/decide");
+        assert_eq!(
+            calls[5].2,
+            Some(json!({ "request_id": "a_1", "decision": "allow" }))
+        );
+
+        assert_eq!(calls[6].1, "/api/local/work-sessions/ws_1/decide");
+        assert_eq!(
+            calls[6].2,
+            Some(json!({ "request_id": "a_2", "decision": "allow_session" }))
+        );
+
+        assert_eq!(calls[7].1, "/api/local/work-sessions/ws_1/decide");
+        assert_eq!(
+            calls[7].2,
+            Some(json!({ "request_id": "a_3", "decision": "deny" }))
+        );
+
+        assert_eq!(calls[8].1, "/api/local/work-sessions/ws_1/end");
+    }
+
+    #[test]
+    fn attach_streams_sse_dispatches_stdin_commands_and_detaches_without_ending() {
+        let api = Arc::new(FakeWorkApi::new());
+        let (sse_tx, sse_rx) = mpsc::channel();
+        let sse = concat!(
+            "id: 1\n",
+            "event: text_delta\n",
+            "data: {\"seq\":1,\"kind\":\"text_delta\",\"payload\":{\"text\":\"Working on it.\"}}\n\n",
+            "id: 2\n",
+            "event: approval_request\n",
+            "data: {\"seq\":2,\"kind\":\"approval_request\",\"payload\":{\"request_id\":\"req_7\",\"summary\":\"Run cargo test\"}}\n\n",
+        );
+        sse_tx.send(sse.as_bytes().to_vec()).unwrap();
+        api.set_sse_stream(sse_rx);
+
+        let stdin_data = concat!(
+            "/allow req_7\n",
+            "/queue follow up\n",
+            "/steer stay focused\n",
+            "/answer q_2 yes\n",
+            "/deny req_8\n",
+            "/stop\n",
+            "/detach\n",
+        );
+        let stdin: Box<dyn BufRead + Send> = Box::new(Cursor::new(stdin_data.as_bytes().to_vec()));
+        let out_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let out_writer: Arc<Mutex<dyn Write + Send>> = out_buf.clone();
+
+        let code = cmd_session_attach_with(
+            api.clone(),
+            "ws_live",
+            0,
+            false,
+            &Style::plain(),
+            stdin,
+            out_writer,
+            false,
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        drop(sse_tx);
+
+        let calls = api.calls.lock().unwrap().clone();
+        assert!(calls
+            .iter()
+            .any(|(m, p, _)| m == "SSE" && p == "/api/local/work-sessions/ws_live/events?after=0"));
+        assert!(calls
+            .iter()
+            .any(|(_, p, b)| p == "/api/local/work-sessions/ws_live/decide"
+                && b.as_ref().is_some_and(|v| v["request_id"] == "req_7" && v["decision"] == "allow")));
+        assert!(calls
+            .iter()
+            .any(|(_, p, b)| p == "/api/local/work-sessions/ws_live/input"
+                && b.as_ref().is_some_and(|v| v["mode"] == "queue" && v["message"] == "follow up")));
+        assert!(calls
+            .iter()
+            .any(|(_, p, b)| p == "/api/local/work-sessions/ws_live/input"
+                && b.as_ref().is_some_and(|v| v["mode"] == "steer" && v["message"] == "stay focused")));
+        assert!(calls
+            .iter()
+            .any(|(_, p, b)| p == "/api/local/work-sessions/ws_live/answer"
+                && b.as_ref().is_some_and(|v| v["request_id"] == "q_2" && v["answer"] == "yes")));
+        assert!(calls
+            .iter()
+            .any(|(_, p, b)| p == "/api/local/work-sessions/ws_live/decide"
+                && b.as_ref().is_some_and(|v| v["request_id"] == "req_8" && v["decision"] == "deny")));
+        assert!(calls
+            .iter()
+            .any(|(_, p, _)| p == "/api/local/work-sessions/ws_live/interrupt"));
+        assert!(
+            !calls.iter().any(|(_, p, _)| p.ends_with("/end")),
+            "detach must NEVER call /end"
+        );
+
+        let rendered = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
+        assert!(rendered.contains("Working on it."), "{rendered}");
+        assert!(rendered.contains("[approval req_7] Run cargo test"), "{rendered}");
+        assert!(rendered.contains("Detached from session ws_live"), "{rendered}");
+    }
+
+    #[test]
+    fn attach_replays_finite_sse_and_exits_on_eof_without_ending() {
+        let api = Arc::new(FakeWorkApi::new());
+        let sse = "data: {\"seq\":1,\"kind\":\"proof\",\"payload\":{\"status\":\"verified\",\"stage\":\"gates\",\"summary\":\"All checks passed\",\"candidate_sha\":\"1234567890abcdef\"}}\n\n";
+        api.set_sse_bytes(Ok(sse.as_bytes().to_vec()));
+
+        let stdin: Box<dyn BufRead + Send> = Box::new(Cursor::new(Vec::new()));
+        let out_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let out_writer: Arc<Mutex<dyn Write + Send>> = out_buf.clone();
+
+        let code = cmd_session_attach_with(
+            api.clone(),
+            "ws_done",
+            0,
+            false,
+            &Style::plain(),
+            stdin,
+            out_writer,
+            false,
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        let rendered = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
+        assert!(
+            rendered.contains("[proof: verified] gates - All checks passed (commit 12345678)"),
+            "{rendered}"
+        );
+        let calls = api.calls.lock().unwrap();
+        assert!(!calls.iter().any(|(_, p, _)| p.ends_with("/end")));
+    }
+
+    #[test]
+    fn hub_render_includes_needs_you_projects_sandbox_and_sessions() {
+        let doc = json!({
+            "work_level": "balanced",
+            "sandbox": { "available": true, "backend": "bubblewrap", "reason": "ok" },
+            "needs_you": [
+                { "kind": "approval", "session_id": "ws_1", "project_name": "demo-repo", "request_id": "a_9", "summary": "Run cargo test" }
+            ],
+            "projects": [
+                { "id": "p_1", "name": "demo-repo", "folder": "/home/user/demo-repo", "sandbox_enabled": true, "active_sessions": 1, "branch": "main" }
+            ],
+            "sessions": [
+                { "id": "ws_1", "status": "waiting", "project_name": "demo-repo", "harness": "omp", "preset": "vertex", "trust_mode": "ask", "sandbox_enabled": true, "title": "Fix parser" }
+            ]
+        });
+        let rendered = render_work_hub(&doc, "http://127.0.0.1:4310", &Style::plain()).join("\n");
+        assert!(rendered.contains("Needs you (1):"), "{rendered}");
+        assert!(rendered.contains("eva session allow ws_1 a_9"), "{rendered}");
+        assert!(rendered.contains("demo-repo (p_1)"), "{rendered}");
+        assert!(rendered.contains("[sandbox: on]"), "{rendered}");
+        assert!(rendered.contains("active: 1"), "{rendered}");
+        assert!(rendered.contains("ws_1"), "{rendered}");
+        assert!(rendered.contains("omp/vertex"), "{rendered}");
+        assert!(rendered.contains("trust:ask"), "{rendered}");
+    }
+
+    #[test]
+    fn hub_and_show_render_daemon_object_work_level_and_split_pending_arrays() {
+        let hub_doc = json!({
+            "work_level": { "level": "balanced", "title": "Balanced", "tagline": "Asks on writes" },
+            "sandbox": { "available": true, "backend": "bubblewrap", "reason": "ok" },
+            "needs_you": [
+                {
+                    "kind": "approval",
+                    "session_id": "ws_5",
+                    "project_name": "demo-repo",
+                    "request_id": "req_1",
+                    "title": "Allow tool: bash",
+                    "detail": "cargo test -p eva-cli"
+                }
+            ],
+            "projects": [
+                {
+                    "id": "p_1",
+                    "name": "demo-repo",
+                    "folder": "/home/user/demo-repo",
+                    "sandbox_enabled": true,
+                    "active_sessions": 2,
+                    "git_branch": "main",
+                    "git_dirty": 3
+                }
+            ],
+            "sessions": []
+        });
+        let hub = render_work_hub(&hub_doc, "http://127.0.0.1:4310", &Style::plain()).join("\n");
+        assert!(hub.contains("Safety level: balanced"), "{hub}");
+        assert!(hub.contains("[main *3]"), "{hub}");
+        assert!(hub.contains("Allow tool: bash — cargo test -p eva-cli"), "{hub}");
+
+        let show_doc = json!({
+            "session": {
+                "id": "ws_5",
+                "status": "waiting",
+                "project_name": "demo-repo",
+                "cwd": "/home/user/demo-repo",
+                "harness": "omp",
+                "preset": "vertex",
+                "trust_mode": "ask",
+                "sandbox_enabled": true
+            },
+            "pending_approvals": [
+                { "request_id": "a_1", "tool_name": "bash", "title": "Allow tool: bash", "detail": "cargo build" }
+            ],
+            "pending_questions": [
+                { "request_id": "q_1", "method": "select", "title": "Pick mode" }
+            ],
+            "queue": [
+                { "id": "m_1", "mode": "steer", "message": "focus on tests" }
+            ],
+            "todos": [
+                { "title": "Align schemas", "status": "completed" }
+            ],
+            "events": [
+                { "seq": 1, "kind": "tool_start", "payload": { "tool_name": "bash", "args": { "command": "cargo check" } } }
+            ]
+        });
+        let show = render_session_show(&show_doc, "http://127.0.0.1:4310", &Style::plain()).join("\n");
+        assert!(show.contains("Waiting on you (2):"), "{show}");
+        assert!(show.contains("[approval] a_1: cargo build"), "{show}");
+        assert!(show.contains("[question] q_1: Pick mode"), "{show}");
+        assert!(show.contains("1. [steer] focus on tests"), "{show}");
+        assert!(show.contains("[x] Align schemas"), "{show}");
+        assert!(show.contains("[tool] bash  cargo check"), "{show}");
+    }
+
+    #[test]
+    fn clap_parses_all_new_work_session_preset_project_freehand_flags() {
+        use clap::Parser;
+
+        let cli = crate::Cli::try_parse_from([
+            "eva",
+            "work",
+            "start",
+            "demo-repo",
+            "--harness",
+            "omp",
+            "--preset",
+            "vertex-fast",
+            "--trust",
+            "auto",
+            "--advisor",
+            "--worktree",
+            "--attach",
+            "Fix",
+            "parser",
+            "--json",
+        ])
+        .expect("parse work start");
+        assert!(cli.json);
+        match cli.command {
+            crate::Command::Work {
+                action: Some(WorkAction::Start(args)),
+            } => {
+                assert_eq!(args.project.as_deref(), Some("demo-repo"));
+                assert_eq!(args.harness, Some(HarnessArg::Omp));
+                assert_eq!(args.preset.as_deref(), Some("vertex-fast"));
+                assert_eq!(args.trust, Some(TrustArg::ExperiencedEngineer));
+                assert!(args.advisor);
+                assert!(args.worktree);
+                assert!(args.attach);
+                assert_eq!(args.prompt, vec!["Fix", "parser"]);
+            }
+            _ => panic!("expected Work Start"),
+        }
+
+        for argv in [
+            vec!["eva", "project", "add", "/home/user/demo-repo", "--sandbox"],
+            vec!["eva", "project", "sandbox", "demo-repo", "on", "--json"],
+            vec!["eva", "preset", "ls", "--json"],
+            vec!["eva", "session", "list", "--json"],
+            vec!["eva", "session", "allow", "ws_1", "req_1", "--session"],
+            vec!["eva", "freehand", "switch", "chatgpt", "--model", "gpt-5.1", "--json"],
+            vec!["eva", "freehand", "callback", "http://127.0.0.1:1455/auth/callback?code=x"],
+        ] {
+            crate::Cli::try_parse_from(argv.clone())
+                .unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
+        }
+    }
+}

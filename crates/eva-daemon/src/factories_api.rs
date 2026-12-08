@@ -20,7 +20,8 @@ use eva_factory::{
     build_graph_at_level, build_wb_run_plan, default_protected_paths, import_factory_from_folder,
     parse_wb_capabilities, validate_factory_name, DeliverConfig, DeliverMode, ExtraStages,
     FactoryError, FactoryHost, FactoryLevel, FactoryRecipe, FactoryState, FactoryStore,
-    LimitsConfig, RealFactoryHost, WbCapabilities, WorkLevel, WorkLevelRefusal, AUTONOMOUS_MARK,
+    LimitsConfig, ProofConfig, RealFactoryHost, WbCapabilities, WorkLevel, WorkLevelRefusal,
+    AUTONOMOUS_MARK,
     RECIPE_VERSION,
 };
 use serde::{Deserialize, Serialize};
@@ -334,6 +335,8 @@ struct PrepareFactoryRequest {
     stages: Option<ExtraStages>,
     #[serde(default)]
     protected_paths: Option<Vec<String>>,
+    #[serde(default)]
+    proof: Option<ProofConfig>,
     #[serde(default)]
     notes: Option<String>,
     #[serde(default)]
@@ -732,6 +735,7 @@ async fn api_prepare_factory(
         kits: req.kits,
         stages: req.stages.unwrap_or_default(),
         protected_paths,
+        proof: req.proof.unwrap_or_default(),
         notes: req
             .notes
             .as_deref()
@@ -1552,6 +1556,7 @@ mod tests {
             kits: vec![],
             stages: ExtraStages::default(),
             protected_paths: default_protected_paths(&["echo ok".into()], None),
+            proof: ProofConfig::default(),
             notes: None,
         };
         let mut unproven = FactoryState {
@@ -1737,6 +1742,7 @@ mod tests {
             kits: vec![],
             stages: ExtraStages::default(),
             protected_paths: default_protected_paths(&["cargo test".into()], None),
+            proof: ProofConfig::default(),
             notes: None,
         };
         let mut state_rec = FactoryState::default();
@@ -1825,6 +1831,7 @@ mod tests {
             kits: vec![],
             stages: ExtraStages::default(),
             protected_paths: default_protected_paths(&["cargo test".into()], Some("AGENTS.md")),
+            proof: ProofConfig::default(),
             notes: Some("Demo factory".into()),
         };
         let mut fstate = FactoryState::default();
@@ -2130,6 +2137,7 @@ mod tests {
             kits: vec![],
             stages: ExtraStages::default(),
             protected_paths: default_protected_paths(&["echo ok".into()], None),
+            proof: ProofConfig::default(),
             notes: None,
         };
         let mut state = FactoryState {

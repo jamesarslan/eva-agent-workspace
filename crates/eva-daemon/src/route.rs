@@ -1577,7 +1577,7 @@ pub(crate) mod tests {
         }
         let mut wb = WorkbenchPluginConfig { scratch_repo: scratch.display().to_string(), project_folders: vec![project.clone()], ..wb_cfg(&repo) };
         wb.run_folders = vec![other.display().to_string()];
-        let on = crate::projects::RunProject { name: "web-app".into(), folder: project.clone(), switched_on: true };
+        let on = crate::projects::RunProject { name: "web-app".into(), folder: project.clone(), switched_on: true, sandbox_enabled: false };
         let all = Installed::with(&["omp"]);
         let ask = |action: Value, words: &str, p: Option<&crate::projects::RunProject>, wb: &WorkbenchPluginConfig| resolve_delegation_in(wb, None, &action, words, &all, p);
         let here = |p: &Path| p.display().to_string();

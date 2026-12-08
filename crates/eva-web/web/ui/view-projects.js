@@ -1,9 +1,10 @@
 // Projects in Chat: chat history grouped by project, the project line above a conversation,
 // the Add project dialog with its folder picker, and project and chat actions.
 
-import { addProject, fetchFolders, patchProject, patchThread, removeProject } from "./api.js";
+import { addProject, fetchLocalPresets, patchProject, patchThread, removeProject } from "./api.js";
 import { announce, clear, el } from "./dom.js";
 import { chip, icon, notice } from "./components.js";
+import { createFolderBrowser } from "./folder-picker.js";
 
 const FOLD_STORAGE_KEY = "eva.chat.folded";
 const NO_PROJECT_KEY = "__none__";
@@ -129,7 +130,7 @@ export function buildHistoryFilter({ value = "", onChange, getRoot }) {
   return input;
 }
 
-function groupHead({ key, idPrefix, title, meta, folder, metaTitle, folded, controlsId, actions = [], onToggle }) {
+function groupHead({ key, idPrefix, title, badge, meta, folder, metaTitle, folded, controlsId, actions = [], onToggle }) {
   const toggle = el(
     "button",
     {
@@ -142,7 +143,7 @@ function groupHead({ key, idPrefix, title, meta, folder, metaTitle, folded, cont
     el(
       "span",
       { class: "proj-head-text" },
-      el("span", { class: "proj-name", text: title }),
+      el("span", { class: "proj-name-row" }, el("span", { class: "proj-name", text: title }), badge || null),
       meta ? el("span", { class: "proj-meta", text: meta }) : null,
       folder ? el("span", { class: "proj-meta proj-meta-folder", text: folder, attrs: metaTitle ? { title: metaTitle } : {} }) : null,
     ),
@@ -167,6 +168,7 @@ function buildGroup({
   key,
   idPrefix,
   title,
+  badge,
   meta,
   folder,
   metaTitle,
@@ -200,6 +202,7 @@ function buildGroup({
       key,
       idPrefix,
       title,
+      badge,
       meta,
       folder,
       metaTitle,
@@ -283,10 +286,17 @@ export function buildProjectHistory({
         ),
       );
     }
+    const sandboxOn = Boolean(p.sandbox_enabled);
+    const sandboxBadge = el("span", {
+      class: "proj-sandbox-badge " + (sandboxOn ? "is-on" : "is-off"),
+      attrs: { "data-sandbox": sandboxOn ? "on" : "off", "data-project-sandbox": p.id },
+      text: sandboxOn ? "Sandboxed" : "Host",
+    });
     return buildGroup({
       key: p.id,
       idPrefix,
       title: p.name,
+      badge: sandboxBadge,
       meta: metaBits.join(" · "),
       folder: shortFolder(p.folder, 30),
       metaTitle: p.folder,
@@ -545,15 +555,19 @@ const WHY_TEXT = {
 
 const addState = {
   suggestions: [],
-  listing: null,
-  homePath: "",
-  loading: false,
   error: "",
   busy: "",
   paste: "",
   projectFolders: new Set(),
   onAdded: null,
 };
+
+const addBrowser = createFolderBrowser({
+  idPrefix: "proj",
+  onChange: () => renderAdd(),
+  onUnauthorized: () => closeProjectDialog(),
+  getContainer: () => document.getElementById(DIALOG_ID + "-body"),
+});
 
 /**
  * Open the Add project dialog: folders Eva already knows first (one tap each), then a folder
@@ -569,45 +583,7 @@ export function openAddProjectDialog({ suggestions = [], projects = [], openerId
   openProjectDialog("Add a project", openerId, fallbackId);
   renderAdd();
   focusFirst(document.getElementById(DIALOG_ID + "-body"), ".proj-suggest button, .proj-folder-item, button");
-  loadFolders(addState.listing && addState.listing.path ? addState.listing.path : "");
-}
-
-async function loadFolders(path, { focusList = false } = {}) {
-  addState.loading = true;
-  addState.error = "";
-  renderAdd();
-  try {
-    const listing = await fetchFolders(path);
-    addState.listing = listing;
-    if (listing && listing.parent === null) addState.homePath = listing.path;
-  } catch (err) {
-    if (err && err.unauthorized) {
-      closeProjectDialog();
-      return;
-    }
-    if (path) {
-      // The folder may be gone: go back to the home folder.
-      addState.error = errorText(err, "Could not open that folder.");
-      addState.listing = null;
-      addState.loading = false;
-      try {
-        const home = await fetchFolders("");
-        addState.listing = home;
-        addState.homePath = home.path;
-      } catch (_err) {
-        // Keep the error above.
-      }
-    } else {
-      addState.error = errorText(err, "Could not list your folders.");
-    }
-  } finally {
-    addState.loading = false;
-    renderAdd();
-    if (focusList) {
-      const body = document.getElementById(DIALOG_ID + "-body");
-      focusFirst(body, ".proj-folder-item, .proj-crumb[aria-current]");
-    }
-  }
+  addBrowser.load(addBrowser.state.listing && addBrowser.state.listing.path ? addBrowser.state.listing.path : "");
 }
 
 async function addFolder(folder, label) {
@@ -635,38 +611,6 @@ async function addFolder(folder, label) {
   }
 }
 
-function crumbsFor(path, homePath) {
-  if (!homePath || !path.startsWith(homePath)) return [{ label: "Home", path: homePath || path }];
-  const rest = path.slice(homePath.length).split(/[\\/]+/).filter(Boolean);
-  const crumbs = [{ label: "Home", path: homePath }];
-  let acc = homePath;
-  const sep = homePath.includes("\\") && !homePath.includes("/") ? "\\" : "/";
-  for (const part of rest) {
-    acc = acc.endsWith(sep) ? acc + part : acc + sep + part;
-    crumbs.push({ label: part, path: acc });
-  }
-  return crumbs;
-}
-
-function folderListKeys(ev) {
-  const items = Array.from(ev.currentTarget.querySelectorAll(".proj-folder-item"));
-  const idx = items.indexOf(document.activeElement);
-  let next = -1;
-  if (ev.key === "ArrowDown") next = Math.min(items.length - 1, idx + 1);
-  else if (ev.key === "ArrowUp") next = Math.max(0, idx - 1);
-  else if (ev.key === "Home") next = 0;
-  else if (ev.key === "End") next = items.length - 1;
-  else if ((ev.key === "ArrowLeft" || ev.key === "Backspace") && addState.listing && addState.listing.parent) {
-    ev.preventDefault();
-    loadFolders(addState.listing.parent, { focusList: true });
-    return;
-  }
-  if (next >= 0 && items[next]) {
-    ev.preventDefault();
-    items[next].focus();
-  }
-}
-
 function renderAdd() {
   const body = document.getElementById(DIALOG_ID + "-body");
   if (!body) return;
@@ -680,8 +624,9 @@ function renderAdd() {
     }),
   );
 
-  if (addState.error) {
-    const n = notice("danger", addState.error);
+  const errText = addState.error || addBrowser.state.error;
+  if (errText) {
+    const n = notice("danger", errText);
     n.classList.add("proj-add-error");
     body.append(n);
   }
@@ -716,75 +661,20 @@ function renderAdd() {
     body.append(el("h3", { class: "proj-section-title", text: "Folders Eva already knows" }), list);
   }
 
-  body.append(el("h3", { class: "proj-section-title", text: "Choose a folder" }));
-  const listing = addState.listing;
-  if (!listing) {
-    body.append(el("p", { class: "muted", text: addState.loading ? "Opening your home folder…" : "" }));
-  } else {
-    const crumbs = crumbsFor(listing.path, addState.homePath);
-    const nav = el("nav", { class: "proj-crumbs", attrs: { "aria-label": "Folder path" } });
-    crumbs.forEach((c, i) => {
-      const last = i === crumbs.length - 1;
-      if (i > 0) nav.append(el("span", { class: "proj-crumb-sep", attrs: { "aria-hidden": "true" }, text: "/" }));
-      nav.append(
-        el("button", {
-          class: "proj-crumb",
-          type: "button",
-          id: "proj-crumb-" + i,
-          text: c.label,
-          attrs: last ? { "aria-current": "location" } : {},
-          disabled: addState.loading,
-          on: { click: () => !last && loadFolders(c.path, { focusList: true }) },
-        }),
-      );
-    });
-    body.append(nav);
-
-    const folders = Array.isArray(listing.folders) ? listing.folders : [];
-    const list = el("div", {
-      class: "proj-folder-list",
-      attrs: { role: "list", "aria-label": "Folders in " + (crumbs[crumbs.length - 1] || {}).label, "aria-busy": String(addState.loading) },
-      on: { keydown: folderListKeys },
-    });
-    if (!folders.length) {
-      list.append(el("p", { class: "muted proj-folder-empty", text: addState.loading ? "Opening…" : "No folders here." }));
-    }
-    folders.forEach((f, i) => {
-      list.append(
-        el(
-          "div",
-          { attrs: { role: "listitem" } },
-          el(
-            "button",
-            {
-              class: "proj-folder-item",
-              type: "button",
-              id: "proj-folder-" + i,
-              disabled: addState.loading,
-              attrs: { "aria-label": f.name + (f.is_repo ? ", code" : "") + (f.is_project ? ", already a project" : "") + ". Open" },
-              on: { click: () => loadFolders(f.path, { focusList: true }) },
-            },
-            el("span", { class: "proj-folder-name", text: f.name }),
-            f.is_repo ? chip("code") : null,
-            f.is_project ? chip("project", "accent") : null,
-            el("span", { class: "proj-chevron", attrs: { "aria-hidden": "true" }, text: "▸" }),
-          ),
-        ),
-      );
-    });
-    body.append(list);
-    if (listing.truncated) {
-      body.append(el("p", { class: "hint", text: "Only the first 500 folders are listed. Paste a path below to reach others." }));
-    }
-
+  body.append(
+    el("h3", { class: "proj-section-title", text: "Choose a folder" }),
+    ...addBrowser.render({ disabled: Boolean(addState.busy) }),
+  );
+  const listing = addBrowser.state.listing;
+  if (listing) {
     const atHome = !listing.parent;
-    const here = (crumbs[crumbs.length - 1] || {}).label || "";
+    const here = addBrowser.currentLabel();
     const alreadyProject = addState.projectFolders.has(listing.path);
     const addHere = el("button", {
       class: "btn primary proj-add-here",
       type: "button",
       id: "proj-add-here",
-      disabled: atHome || addState.loading || Boolean(addState.busy) || alreadyProject,
+      disabled: atHome || addBrowser.state.loading || Boolean(addState.busy) || alreadyProject,
       text:
         addState.busy === listing.path
           ? "Adding…"
@@ -802,7 +692,7 @@ function renderAdd() {
     type: "text",
     id: "proj-paste",
     value: addState.paste,
-    placeholder: "/home/dev/web-app",
+    placeholder: "/home/user/dev/web-app",
     attrs: { autocomplete: "off", spellcheck: "false" },
     on: { input: (ev) => (addState.paste = ev.target.value) },
   });
@@ -836,13 +726,37 @@ function renderAdd() {
 }
 
 // ------------------------------------------------------------------------------------------------
-// Project options: rename, switch off or on, remove
+// Project options: rename, sandbox, switch off or on, remove
 // ------------------------------------------------------------------------------------------------
 
+const SANDBOX_EXPLANATION =
+  "When on, agents can write only inside this project folder and a private temp folder; SSH keys and other projects stay hidden. Off by default.";
+
+function sandboxBackendLabel(backend) {
+  const clean = String(backend || "").trim().toLowerCase();
+  if (clean === "bubblewrap") return "bubblewrap";
+  if (clean === "seatbelt") return "Seatbelt";
+  return "Unavailable";
+}
+
+let projectOptionsToken = 0;
+
 /** Open the options for one project. `onChanged` runs after a change was saved. */
-export function openProjectOptionsDialog({ project, chatCount = 0, openerId = "", fallbackId = "", onChanged }) {
+export function openProjectOptionsDialog({ project, chatCount = 0, sandboxInfo = null, openerId = "", fallbackId = "", onChanged }) {
   if (!project) return;
-  const view = { confirmRemove: false, busy: false, error: "", name: project.name };
+  projectOptionsToken += 1;
+  const token = projectOptionsToken;
+  const view = {
+    confirmRemove: false,
+    busy: false,
+    sandboxBusy: false,
+    error: "",
+    name: project.name,
+    sandboxEnabled: Boolean(project.sandbox_enabled),
+    sandboxInfo: sandboxInfo && typeof sandboxInfo === "object" ? sandboxInfo : null,
+    sandboxLoading: !sandboxInfo,
+    sandboxUnavailable: false,
+  };
   openProjectDialog("Project: " + project.name, openerId, fallbackId);
 
   const run = async (work, doneText) => {
@@ -865,9 +779,59 @@ export function openProjectOptionsDialog({ project, chatCount = 0, openerId = ""
     }
   };
 
+  const setSandbox = async (next) => {
+    if (view.busy || view.sandboxBusy || view.sandboxEnabled === next) return;
+    view.sandboxBusy = true;
+    view.error = "";
+    render();
+    try {
+      const res = await patchProject(project.id, { sandbox_enabled: next });
+      const saved = res && res.project ? Boolean(res.project.sandbox_enabled) : next;
+      project.sandbox_enabled = saved;
+      view.sandboxEnabled = saved;
+      view.sandboxBusy = false;
+      render();
+      const btn = document.getElementById(saved ? "proj-sandbox-on" : "proj-sandbox-off");
+      if (btn && typeof btn.focus === "function") btn.focus();
+      announce(saved ? "Turned sandbox on for " + project.name + "." : "Turned sandbox off for " + project.name + ".");
+      if (onChanged) onChanged();
+    } catch (err) {
+      view.sandboxBusy = false;
+      if (err && err.unauthorized) {
+        closeProjectDialog();
+        return;
+      }
+      view.error = errorText(err, "Could not update the sandbox setting.");
+      render();
+    }
+  };
+
+  if (!view.sandboxInfo) {
+    fetchLocalPresets()
+      .then((res) => {
+        if (token !== projectOptionsToken) return;
+        const dlg = document.getElementById(DIALOG_ID);
+        if (!dlg || !dlg.open) return;
+        view.sandboxInfo = res && res.sandbox && typeof res.sandbox === "object" ? res.sandbox : null;
+        view.sandboxLoading = false;
+        if (!view.sandboxInfo) view.sandboxUnavailable = true;
+        render();
+      })
+      .catch((err) => {
+        if (token !== projectOptionsToken) return;
+        const dlg = document.getElementById(DIALOG_ID);
+        if (!dlg || !dlg.open) return;
+        view.sandboxLoading = false;
+        view.sandboxUnavailable = Boolean(!err || err.status === 404);
+        render();
+      });
+  }
+
   const render = () => {
     const body = document.getElementById(DIALOG_ID + "-body");
     if (!body) return;
+    const focusWasInside = Boolean(document.activeElement && body.contains(document.activeElement));
+    const hadFocusId = focusWasInside ? document.activeElement.id : "";
     clear(body);
     body.append(
       el(
@@ -946,7 +910,71 @@ export function openProjectOptionsDialog({ project, chatCount = 0, openerId = ""
           },
         },
         el("label", { class: "field-label", attrs: { for: "proj-rename" }, text: "Name" }),
-        el("div", { class: "proj-inline" }, nameInput, el("button", { class: "btn", type: "submit", disabled: view.busy, text: "Save name" })),
+        el("div", { class: "proj-inline" }, nameInput, el("button", { class: "btn", type: "submit", disabled: view.busy || view.sandboxBusy, text: "Save name" })),
+      ),
+    );
+
+    const sandboxBackendNode = (() => {
+      if (view.sandboxInfo) {
+        const label = sandboxBackendLabel(view.sandboxInfo.backend);
+        if (view.sandboxInfo.available) {
+          return el(
+            "div",
+            { class: "proj-sandbox-backend", id: "proj-sandbox-backend" },
+            chip("Available", "ok"),
+            el("span", { text: "Backend: " + label }),
+          );
+        }
+        const reason = String(view.sandboxInfo.reason || "").trim();
+        return el(
+          "div",
+          { class: "proj-sandbox-backend", id: "proj-sandbox-backend" },
+          chip("Unavailable", "warn"),
+          el("span", { text: reason || "Sandbox is unavailable on this computer." }),
+        );
+      }
+      if (view.sandboxLoading) {
+        return el("p", { class: "hint proj-sandbox-backend", id: "proj-sandbox-backend", text: "Checking sandbox backend on this computer…" });
+      }
+      if (view.sandboxUnavailable) {
+        return el("p", { class: "hint proj-sandbox-backend", id: "proj-sandbox-backend", text: "This Eva server does not report sandbox backend details yet." });
+      }
+      return null;
+    })();
+
+    body.append(
+      el(
+        "div",
+        { class: "proj-option proj-sandbox-option", id: "proj-sandbox-section" },
+        el(
+          "div",
+          { class: "proj-sandbox-head" },
+          el("span", { class: "field-label", id: "proj-sandbox-label", text: "Sandbox" }),
+          el(
+            "div",
+            { class: "segmented", attrs: { role: "group", "aria-labelledby": "proj-sandbox-label" } },
+            el("button", {
+              class: "seg-btn",
+              type: "button",
+              id: "proj-sandbox-off",
+              disabled: view.busy || view.sandboxBusy,
+              text: "Off",
+              attrs: { "aria-pressed": String(!view.sandboxEnabled), "data-sandbox-choice": "off" },
+              on: { click: () => setSandbox(false) },
+            }),
+            el("button", {
+              class: "seg-btn",
+              type: "button",
+              id: "proj-sandbox-on",
+              disabled: view.busy || view.sandboxBusy,
+              text: "On",
+              attrs: { "aria-pressed": String(view.sandboxEnabled), "data-sandbox-choice": "on" },
+              on: { click: () => setSandbox(true) },
+            }),
+          ),
+        ),
+        el("p", { class: "hint", text: SANDBOX_EXPLANATION }),
+        sandboxBackendNode,
       ),
     );
 
@@ -959,7 +987,7 @@ export function openProjectOptionsDialog({ project, chatCount = 0, openerId = ""
           class: "btn",
           type: "button",
           id: "proj-switch",
-          disabled: view.busy,
+          disabled: view.busy || view.sandboxBusy,
           text: on ? "Switch off" : "Switch on",
           on: {
             click: () =>
@@ -983,7 +1011,7 @@ export function openProjectOptionsDialog({ project, chatCount = 0, openerId = ""
           class: "btn quiet danger-text",
           type: "button",
           id: "proj-remove",
-          disabled: view.busy,
+          disabled: view.busy || view.sandboxBusy,
           text: "Remove project…",
           on: {
             click: () => {
@@ -995,6 +1023,9 @@ export function openProjectOptionsDialog({ project, chatCount = 0, openerId = ""
         el("p", { class: "hint", text: "Removing never touches the folder, and the chats are kept." }),
       ),
     );
+
+    const again = hadFocusId ? document.getElementById(hadFocusId) : null;
+    if (again && !again.disabled) again.focus();
   };
 
   render();

@@ -241,6 +241,60 @@ impl ExtraStages {
     }
 }
 
+/// Proof-checking stage configuration for a factory recipe.
+///
+/// Enforces `principle-prove-it-works`: binds command outputs, diff scope & test integrity,
+/// optional runtime/browser artifacts, and independent fresh-context verification to the
+/// candidate commit. Missing required evidence stays `unproven` (never faking green).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ProofConfig {
+    /// Enable the proof-checking stage (`--proof-verify`).
+    /// Defaults to `false` when omitted from legacy recipes for backwards compatibility;
+    /// use [`ProofConfig::standard()`] for new proof-checked presets (`enabled: true`).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Require captured runtime/artifact proof; if configured URLs are unreachable or none are
+    /// configured, mark the proof status `unproven` (amber) rather than `verified`.
+    #[serde(default)]
+    pub require_artifacts: bool,
+    /// Local loopback URLs to capture headless Chromium screenshot/console proof when CDP is reachable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub browser_urls: Vec<String>,
+    /// Invoke independent fresh-context read-only proof verification (never the author session).
+    #[serde(default)]
+    pub fresh_verifier: bool,
+    /// Additional paths that must not be modified without human approval (e.g. `.env`, `Cargo.lock`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protected_paths: Vec<String>,
+}
+
+impl ProofConfig {
+    /// Standard proof-checked preset (`enabled: true`, `fresh_verifier: true`).
+    pub fn standard() -> Self {
+        Self {
+            enabled: true,
+            require_artifacts: false,
+            browser_urls: Vec::new(),
+            fresh_verifier: true,
+            protected_paths: Vec::new(),
+        }
+    }
+
+    /// True when any proof-checking capability is configured on this recipe.
+    pub fn is_active(&self) -> bool {
+        self.enabled
+            || self.require_artifacts
+            || self.fresh_verifier
+            || !self.browser_urls.is_empty()
+            || !self.protected_paths.is_empty()
+    }
+
+    /// Helper for `skip_serializing_if` so legacy recipes without `[proof]` serialize identically.
+    pub fn is_empty_default(&self) -> bool {
+        !self.is_active()
+    }
+}
+
 /// Complete code factory recipe stored in `<EVA_HOME>/factories/<name>/factory.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FactoryRecipe {
@@ -269,6 +323,8 @@ pub struct FactoryRecipe {
     pub stages: ExtraStages,
     #[serde(default)]
     pub protected_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "ProofConfig::is_empty_default")]
+    pub proof: ProofConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
 }
@@ -323,6 +379,19 @@ impl FactoryRecipe {
                 "Autonomous factories require minutes_per_run, runs_at_once, and runs_per_day limits.",
             ));
         }
+        for url in &self.proof.browser_urls {
+            validate_loopback_proof_url(url)?;
+        }
+        if self
+            .proof
+            .protected_paths
+            .iter()
+            .any(|p| p.trim().is_empty())
+        {
+            return Err(FactoryError::new(
+                "A factory recipe cannot contain an empty proof protected path.",
+            ));
+        }
         Ok(())
     }
 
@@ -353,6 +422,344 @@ impl FactoryRecipe {
         self.validate()?;
         toml::to_string_pretty(self)
             .map_err(|err| FactoryError::new(format!("Could not serialize factory recipe: {err}.")))
+    }
+
+    /// Serialize to YAML after validating (pure Rust, preserves all recipe fields including `proof`).
+    pub fn to_yaml_string(&self) -> Result<String, FactoryError> {
+        self.validate()?;
+        let mut out = String::new();
+        out.push_str(&format!("version: {}\n", self.version));
+        out.push_str(&format!("name: {}\n", yaml_quote(&self.name)));
+        out.push_str(&format!("folder: {}\n", yaml_quote(&self.folder)));
+        if let Some(rules) = &self.rules_file {
+            out.push_str(&format!("rules_file: {}\n", yaml_quote(rules)));
+        }
+        write_yaml_str_list(&mut out, 0, "checks", &self.checks);
+        out.push_str(&format!("worker: {}\n", yaml_quote(&self.worker)));
+        out.push_str(&format!("level: {}\n", self.level.as_str()));
+        out.push_str(&format!("repair_passes: {}\n", self.repair_passes));
+
+        out.push_str("deliver:\n");
+        let deliver_mode = match self.deliver.mode {
+            DeliverMode::Branch => "branch",
+            DeliverMode::Merge => "merge",
+        };
+        out.push_str(&format!("  mode: {deliver_mode}\n"));
+        if let Some(target) = &self.deliver.target_branch {
+            out.push_str(&format!("  target_branch: {}\n", yaml_quote(target)));
+        }
+        out.push_str(&format!("  merge_to_main: {}\n", self.deliver.merge_to_main));
+
+        if self.limits.has_any() {
+            out.push_str("limits:\n");
+            if let Some(v) = self.limits.minutes_per_run {
+                out.push_str(&format!("  minutes_per_run: {v}\n"));
+            }
+            if let Some(v) = self.limits.runs_at_once {
+                out.push_str(&format!("  runs_at_once: {v}\n"));
+            }
+            if let Some(v) = self.limits.runs_per_day {
+                out.push_str(&format!("  runs_per_day: {v}\n"));
+            }
+        }
+
+        if !self.plugins.is_empty() {
+            write_yaml_str_list(&mut out, 0, "plugins", &self.plugins);
+        }
+        if !self.kits.is_empty() {
+            write_yaml_str_list(&mut out, 0, "kits", &self.kits);
+        }
+
+        if self.stages.any_enabled() {
+            out.push_str("stages:\n");
+            out.push_str(&format!("  critic: {}\n", self.stages.critic));
+            out.push_str(&format!("  reviewers: {}\n", self.stages.reviewers));
+            out.push_str(&format!("  negative_test: {}\n", self.stages.negative_test));
+        }
+
+        if !self.protected_paths.is_empty() {
+            write_yaml_str_list(&mut out, 0, "protected_paths", &self.protected_paths);
+        }
+
+        if !self.proof.is_empty_default() {
+            out.push_str("proof:\n");
+            out.push_str(&format!("  enabled: {}\n", self.proof.enabled));
+            out.push_str(&format!(
+                "  require_artifacts: {}\n",
+                self.proof.require_artifacts
+            ));
+            if !self.proof.browser_urls.is_empty() {
+                write_yaml_str_list(&mut out, 2, "browser_urls", &self.proof.browser_urls);
+            }
+            out.push_str(&format!(
+                "  fresh_verifier: {}\n",
+                self.proof.fresh_verifier
+            ));
+            if !self.proof.protected_paths.is_empty() {
+                write_yaml_str_list(&mut out, 2, "protected_paths", &self.proof.protected_paths);
+            }
+        }
+
+        if let Some(notes) = &self.notes {
+            out.push_str(&format!("notes: {}\n", yaml_quote(notes)));
+        }
+
+        Ok(out)
+    }
+
+    /// Parse a YAML factory recipe (backwards-compatible: omitted `proof` defaults to disabled).
+    pub fn from_yaml_str(raw: &str) -> Result<Self, FactoryError> {
+        let mut version = RECIPE_VERSION;
+        let mut name = String::new();
+        let mut folder = String::new();
+        let mut rules_file: Option<String> = None;
+        let mut checks: Vec<String> = Vec::new();
+        let mut worker = default_worker();
+        let mut level = FactoryLevel::default();
+        let mut repair_passes = default_repair_passes();
+        let mut deliver = DeliverConfig::default();
+        let mut limits = LimitsConfig::default();
+        let mut plugins: Vec<String> = Vec::new();
+        let mut kits: Vec<String> = Vec::new();
+        let mut stages = ExtraStages::default();
+        let mut protected_paths: Vec<String> = Vec::new();
+        let mut proof = ProofConfig::default();
+        let mut notes: Option<String> = None;
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Section {
+            Root,
+            Deliver,
+            Limits,
+            Stages,
+            Proof,
+        }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ListTarget {
+            Checks,
+            Plugins,
+            Kits,
+            ProtectedPaths,
+            ProofBrowserUrls,
+            ProofProtectedPaths,
+        }
+
+        let mut section = Section::Root;
+        let mut list_target: Option<(ListTarget, usize)> = None;
+
+        for raw_line in raw.lines() {
+            let line = raw_line.trim_end_matches('\r');
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let indent = line.len() - line.trim_start().len();
+
+            if let Some((target, parent_indent)) = list_target {
+                if (indent > parent_indent || (indent == parent_indent && trimmed.starts_with('-')))
+                    && (trimmed.starts_with("- ") || trimmed == "-")
+                {
+                    let item = parse_yaml_scalar(trimmed.strip_prefix('-').unwrap_or(""));
+                    match target {
+                        ListTarget::Checks => checks.push(item),
+                        ListTarget::Plugins => plugins.push(item),
+                        ListTarget::Kits => kits.push(item),
+                        ListTarget::ProtectedPaths => protected_paths.push(item),
+                        ListTarget::ProofBrowserUrls => proof.browser_urls.push(item),
+                        ListTarget::ProofProtectedPaths => proof.protected_paths.push(item),
+                    }
+                    continue;
+                }
+                list_target = None;
+            }
+
+            if indent == 0 {
+                section = Section::Root;
+            }
+
+            let Some((k_raw, v_raw)) = trimmed.split_once(':') else {
+                return Err(FactoryError::new(format!(
+                    "Could not parse factory.yaml line: {trimmed}."
+                )));
+            };
+            let key = k_raw.trim();
+            let val = v_raw.trim();
+
+            match section {
+                Section::Root => match key {
+                    "version" => {
+                        let parsed = parse_yaml_scalar(val).parse::<u32>().map_err(|_| {
+                            FactoryError::new(format!("Invalid version '{val}' in factory.yaml."))
+                        })?;
+                        if parsed > RECIPE_VERSION {
+                            return Err(FactoryError::new(format!(
+                                "This factory recipe uses version {parsed}, which is newer than this program supports (version {RECIPE_VERSION})."
+                            )));
+                        }
+                        version = parsed;
+                    }
+                    "name" => name = parse_yaml_scalar(val),
+                    "folder" => folder = parse_yaml_scalar(val),
+                    "rules_file" => {
+                        let s = parse_yaml_scalar(val);
+                        if !s.is_empty() && s != "null" && s != "~" {
+                            rules_file = Some(s);
+                        }
+                    }
+                    "checks" => {
+                        if val.is_empty() || val.starts_with('#') {
+                            list_target = Some((ListTarget::Checks, indent));
+                        } else if val.starts_with('[') && val.ends_with(']') {
+                            checks.extend(parse_yaml_inline_list(val));
+                        } else {
+                            checks.push(parse_yaml_scalar(val));
+                        }
+                    }
+                    "worker" => {
+                        let s = parse_yaml_scalar(val);
+                        if !s.is_empty() {
+                            worker = s;
+                        }
+                    }
+                    "level" => level = FactoryLevel::parse(&parse_yaml_scalar(val))?,
+                    "repair_passes" => {
+                        repair_passes = parse_yaml_scalar(val).parse::<u32>().map_err(|_| {
+                            FactoryError::new(format!(
+                                "Invalid repair_passes '{val}' in factory.yaml."
+                            ))
+                        })?;
+                    }
+                    "deliver" if val.is_empty() || val.starts_with('#') => {
+                        section = Section::Deliver;
+                    }
+                    "limits" if val.is_empty() || val.starts_with('#') => {
+                        section = Section::Limits;
+                    }
+                    "stages" if val.is_empty() || val.starts_with('#') => {
+                        section = Section::Stages;
+                    }
+                    "proof" if val.is_empty() || val.starts_with('#') => {
+                        section = Section::Proof;
+                    }
+                    "plugins" => {
+                        if val.is_empty() || val.starts_with('#') {
+                            list_target = Some((ListTarget::Plugins, indent));
+                        } else if val.starts_with('[') && val.ends_with(']') {
+                            plugins.extend(parse_yaml_inline_list(val));
+                        }
+                    }
+                    "kits" => {
+                        if val.is_empty() || val.starts_with('#') {
+                            list_target = Some((ListTarget::Kits, indent));
+                        } else if val.starts_with('[') && val.ends_with(']') {
+                            kits.extend(parse_yaml_inline_list(val));
+                        }
+                    }
+                    "protected_paths" => {
+                        if val.is_empty() || val.starts_with('#') {
+                            list_target = Some((ListTarget::ProtectedPaths, indent));
+                        } else if val.starts_with('[') && val.ends_with(']') {
+                            protected_paths.extend(parse_yaml_inline_list(val));
+                        }
+                    }
+                    "notes" => {
+                        let s = parse_yaml_scalar(val);
+                        if !s.is_empty() && s != "null" && s != "~" {
+                            notes = Some(s);
+                        }
+                    }
+                    _ => {}
+                },
+                Section::Deliver => match key {
+                    "mode" => {
+                        deliver.mode = match parse_yaml_scalar(val).to_ascii_lowercase().as_str() {
+                            "branch" => DeliverMode::Branch,
+                            "merge" => DeliverMode::Merge,
+                            other => {
+                                return Err(FactoryError::new(format!(
+                                    "Unknown deliver.mode '{other}' in factory.yaml."
+                                )))
+                            }
+                        };
+                    }
+                    "target_branch" => {
+                        let s = parse_yaml_scalar(val);
+                        if !s.is_empty() && s != "null" && s != "~" {
+                            deliver.target_branch = Some(s);
+                        }
+                    }
+                    "merge_to_main" => deliver.merge_to_main = parse_yaml_bool(val, key)?,
+                    _ => {}
+                },
+                Section::Limits => match key {
+                    "minutes_per_run" => {
+                        limits.minutes_per_run = Some(parse_yaml_u32(val, key)?);
+                    }
+                    "runs_at_once" => {
+                        limits.runs_at_once = Some(parse_yaml_u32(val, key)?);
+                    }
+                    "runs_per_day" => {
+                        limits.runs_per_day = Some(parse_yaml_u32(val, key)?);
+                    }
+                    _ => {}
+                },
+                Section::Stages => match key {
+                    "critic" => stages.critic = parse_yaml_bool(val, key)?,
+                    "reviewers" => stages.reviewers = parse_yaml_bool(val, key)?,
+                    "negative_test" => stages.negative_test = parse_yaml_bool(val, key)?,
+                    _ => {}
+                },
+                Section::Proof => match key {
+                    "enabled" => proof.enabled = parse_yaml_bool(val, key)?,
+                    "require_artifacts" => proof.require_artifacts = parse_yaml_bool(val, key)?,
+                    "fresh_verifier" => proof.fresh_verifier = parse_yaml_bool(val, key)?,
+                    "browser_urls" => {
+                        if val.is_empty() || val.starts_with('#') {
+                            list_target = Some((ListTarget::ProofBrowserUrls, indent));
+                        } else if val.starts_with('[') && val.ends_with(']') {
+                            proof.browser_urls.extend(parse_yaml_inline_list(val));
+                        } else {
+                            proof.browser_urls.push(parse_yaml_scalar(val));
+                        }
+                    }
+                    "protected_paths" => {
+                        if val.is_empty() || val.starts_with('#') {
+                            list_target = Some((ListTarget::ProofProtectedPaths, indent));
+                        } else if val.starts_with('[') && val.ends_with(']') {
+                            proof.protected_paths.extend(parse_yaml_inline_list(val));
+                        } else {
+                            proof.protected_paths.push(parse_yaml_scalar(val));
+                        }
+                    }
+                    _ => {}
+                },
+            }
+        }
+
+        if protected_paths.is_empty() {
+            protected_paths = default_protected_paths(&checks, rules_file.as_deref());
+        }
+
+        let recipe = Self {
+            version,
+            name,
+            folder,
+            rules_file,
+            checks,
+            worker,
+            level,
+            repair_passes,
+            deliver,
+            limits,
+            plugins,
+            kits,
+            stages,
+            protected_paths,
+            proof,
+            notes,
+        };
+        recipe.validate()?;
+        Ok(recipe)
     }
 
     /// Extract the team-shareable subset written to `<folder>/.eva/factory.toml`.
@@ -530,6 +937,163 @@ pub fn default_protected_paths(checks: &[String], rules_file: Option<&str>) -> V
     }
 
     paths.into_iter().collect()
+}
+
+fn validate_loopback_proof_url(raw: &str) -> Result<(), FactoryError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(FactoryError::new(
+            "A factory recipe cannot contain an empty proof browser URL.",
+        ));
+    }
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .ok_or_else(|| {
+            FactoryError::new(format!(
+                "Proof browser URL '{trimmed}' must start with http:// or https://."
+            ))
+        })?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if !matches!(host, "127.0.0.1" | "localhost" | "::1") {
+        return Err(FactoryError::new(format!(
+            "Proof browser URL '{trimmed}' must target a local loopback address (127.0.0.1, localhost, or [::1])."
+        )));
+    }
+    Ok(())
+}
+
+fn yaml_quote(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn write_yaml_str_list(out: &mut String, indent: usize, key: &str, items: &[String]) {
+    let pad = " ".repeat(indent);
+    if items.is_empty() {
+        out.push_str(&format!("{pad}{key}: []\n"));
+        return;
+    }
+    out.push_str(&format!("{pad}{key}:\n"));
+    for item in items {
+        out.push_str(&format!("{pad}  - {}\n", yaml_quote(item)));
+    }
+}
+
+fn parse_yaml_scalar(raw: &str) -> String {
+    let s = raw.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
+        let inner = &s[1..s.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return out;
+    }
+    if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
+        return s[1..s.len() - 1].replace("''", "'");
+    }
+    let without_comment = match s.find(" #") {
+        Some(idx) => &s[..idx],
+        None => s,
+    };
+    without_comment.trim().to_string()
+}
+
+fn parse_yaml_inline_list(raw: &str) -> Vec<String> {
+    let inner = raw.trim().trim_start_matches('[').trim_end_matches(']').trim();
+    if inner.is_empty() {
+        return Vec::new();
+    }
+    let mut items = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            cur.push(ch);
+            if q == '"' && ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                cur.push(ch);
+            }
+            ',' => {
+                items.push(parse_yaml_scalar(&cur));
+                cur.clear();
+            }
+            other => cur.push(other),
+        }
+    }
+    if !cur.trim().is_empty() {
+        items.push(parse_yaml_scalar(&cur));
+    }
+    items
+}
+
+fn parse_yaml_bool(raw: &str, key: &str) -> Result<bool, FactoryError> {
+    match parse_yaml_scalar(raw).to_ascii_lowercase().as_str() {
+        "true" | "yes" => Ok(true),
+        "false" | "no" => Ok(false),
+        other => Err(FactoryError::new(format!(
+            "Invalid boolean '{other}' for '{key}' in factory.yaml."
+        ))),
+    }
+}
+
+fn parse_yaml_u32(raw: &str, key: &str) -> Result<u32, FactoryError> {
+    parse_yaml_scalar(raw).parse::<u32>().map_err(|_| {
+        FactoryError::new(format!(
+            "Invalid integer '{raw}' for '{key}' in factory.yaml."
+        ))
+    })
 }
 
 fn normalize_rel_path(raw: &str) -> String {

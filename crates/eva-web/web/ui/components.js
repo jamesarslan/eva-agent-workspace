@@ -104,8 +104,7 @@ async function copyText(text) {
     const ta = document.createElement("textarea");
     ta.value = text;
     ta.setAttribute("readonly", "");
-    ta.style.position = "fixed";
-    ta.style.opacity = "0";
+    ta.className = "sr-only";
     document.body.append(ta);
     ta.select();
     const ok = document.execCommand("copy");
@@ -592,6 +591,23 @@ export function buildQuestionBatchCard(
     form.append(notice("danger", error));
   }
 
+  wireQuestionKeys(form, { submitting });
+  form.append(
+    el(
+      "p",
+      { class: "question-keys-hint", attrs: { "aria-hidden": "true" } },
+      el("kbd", { class: "kbd", text: "↑" }),
+      el("kbd", { class: "kbd", text: "↓" }),
+      " choose · ",
+      el("kbd", { class: "kbd", text: "1–9" }),
+      " pick · ",
+      el("kbd", { class: "kbd", text: "Enter" }),
+      " send · ",
+      el("kbd", { class: "kbd", text: "o" }),
+      " own answer",
+    ),
+  );
+
   form.append(
     el(
       "div",
@@ -623,5 +639,136 @@ export function buildQuestionBatchCard(
   );
 
   card.append(form);
+  return card;
+}
+
+// Keyboard answering for question cards, the same keys in Chat and Work:
+// Up/Down move between choices (a single choice is picked as you move), 1-9 pick a choice,
+// Enter sends, "o" jumps to the write-your-own box, Esc in that box goes back to the choices.
+function wireQuestionKeys(form, { submitting = false } = {}) {
+  form.setAttribute("aria-keyshortcuts", "ArrowUp ArrowDown 1 2 3 4 5 6 7 8 9 Enter O");
+  const currentFieldset = (target) => {
+    const fs = target && target.closest ? target.closest("fieldset.question-item") : null;
+    return fs || form.querySelector("fieldset.question-item");
+  };
+  const choiceInputs = (fs) =>
+    fs ? Array.from(fs.querySelectorAll("input.question-option-input")).filter((n) => !n.disabled) : [];
+  const pick = (input, { toggle = false } = {}) => {
+    if (!input) return;
+    if (input.type === "checkbox") {
+      if (toggle) input.checked = !input.checked;
+    } else {
+      input.checked = true;
+    }
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+    input.focus({ preventScroll: false });
+  };
+  form.addEventListener("keydown", (ev) => {
+    if (submitting || ev.defaultPrevented || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    const target = ev.target;
+    const typing =
+      target &&
+      (target.tagName === "TEXTAREA" || (target.tagName === "INPUT" && target.type === "text"));
+    const fs = currentFieldset(target);
+    if (typing) {
+      if (ev.key === "Escape" && target.classList.contains("question-other-input")) {
+        const inputs = choiceInputs(fs);
+        if (inputs.length) {
+          ev.preventDefault();
+          inputs[0].focus({ preventScroll: true });
+        }
+      }
+      return;
+    }
+    const inputs = choiceInputs(fs);
+    if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+      if (!inputs.length) return;
+      ev.preventDefault();
+      const idx = inputs.indexOf(target);
+      const step = ev.key === "ArrowDown" ? 1 : -1;
+      const next = idx === -1 ? (step > 0 ? 0 : inputs.length - 1) : (idx + step + inputs.length) % inputs.length;
+      const nextInput = inputs[next];
+      if (nextInput.type === "radio" && nextInput.value !== "__other__") pick(nextInput);
+      else nextInput.focus({ preventScroll: false });
+      return;
+    }
+    if (/^[1-9]$/.test(ev.key)) {
+      const real = inputs.filter((n) => n.value !== "__other__");
+      const choice = real[Number(ev.key) - 1];
+      if (!choice) return;
+      ev.preventDefault();
+      pick(choice, { toggle: true });
+      return;
+    }
+    if (ev.key === "o" || ev.key === "O") {
+      const other = fs ? fs.querySelector(".question-other-input, .question-text-input") : null;
+      if (!other || other.disabled) return;
+      ev.preventDefault();
+      other.focus({ preventScroll: false });
+      return;
+    }
+    if (ev.key === "Enter" && target && target.tagName === "INPUT") {
+      ev.preventDefault();
+      if (typeof form.requestSubmit === "function") form.requestSubmit();
+      else form.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
+    }
+  });
+}
+
+// One question with plain choices (Work sessions and harness dialogs). It reuses the batch card,
+// so the keys and look are the same as in Chat. `onSubmit` gets the answer as text.
+export function buildChoiceQuestionCard({
+  id = "question",
+  title = "",
+  message = "",
+  options = [],
+  allowCustom = true,
+  busy = false,
+  error = "",
+  submitLabel = "Send answer",
+  cancelLabel = "Skip",
+  hideCancel = false,
+  draft = null,
+  onChangeDraft = null,
+  onSubmit = null,
+  onCancel = null,
+} = {}) {
+  const opts = (Array.isArray(options) ? options : [])
+    .map((o) => (o && typeof o === "object" ? String(o.label || o.id || "") : String(o || "")))
+    .filter((s) => s.trim());
+  const batch = {
+    id: String(id),
+    title: title || "Question",
+    status: "pending",
+    questions: [
+      {
+        id: "answer",
+        prompt: message || title || "",
+        options: opts.map((label) => ({ id: label, label })),
+        allow_other: allowCustom !== false,
+      },
+    ],
+  };
+  const card = buildQuestionBatchCard(batch, {
+    draft,
+    submitting: Boolean(busy),
+    error,
+    inline: true,
+    submitLabel,
+    cancelLabel,
+    hideCancel: hideCancel || !onCancel,
+    onChangeDraft,
+    onSubmit: (_batchId, payload) => {
+      if (payload && payload.cancelled) {
+        if (onCancel) onCancel();
+        return;
+      }
+      const ans = payload && Array.isArray(payload.answers) ? payload.answers[0] : null;
+      const custom = ans && typeof ans.custom_text === "string" ? ans.custom_text.trim() : "";
+      const picked = ans && Array.isArray(ans.selected) ? ans.selected.join(", ") : "";
+      if (onSubmit) onSubmit(custom || picked);
+    },
+  });
+  if (card) card.classList.add("is-choice");
   return card;
 }

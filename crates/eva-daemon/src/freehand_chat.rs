@@ -67,6 +67,8 @@ pub struct FreehandSessionRecord {
     pub provider: String,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub active_connection: Option<String>,
 }
 
 /// Token usage & error details extracted from `<freehand_home>/sessions/<sid>/.state/meta.json`.
@@ -98,6 +100,51 @@ pub struct LocalLaneInfo {
     pub reachable: bool,
 }
 
+/// Non-secret summary of one FreeHand connection discovered in `~/.freehand/config.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FreehandConnectionInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub auth: Option<String>,
+    #[serde(default)]
+    pub active: bool,
+}
+
+/// Top-level connection-scoped keys in `~/.freehand/config.json` that must be synced out of an
+/// outgoing connection and cleared before applying an incoming connection so settings like Vertex
+/// `api_base`/`auth: "google"` never bleed into ChatGPT or other providers.
+pub const FREEHAND_CONNECTION_SETTINGS: &[&str] = &[
+    "provider",
+    "gateway",
+    "reasoning_effort",
+    "model",
+    "api_base",
+    "auth",
+    "api_key_env",
+    "request_extra",
+    "context_window",
+    "max_output_tokens",
+    "model_options",
+    "service_tier",
+];
+
+/// Result of atomically switching the active connection in `$FREEHAND_HOME/config.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwitchFreehandConnectionResult {
+    pub active_connection: String,
+    pub provider: String,
+    pub model: Option<String>,
+    pub auth: Option<String>,
+    pub chatgpt_signed_in: bool,
+    pub invalidated_sessions: usize,
+    pub connections: Vec<FreehandConnectionInfo>,
+}
+
 /// FreeHand capability & configuration status surfaced in `GET /api/settings/harness`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FreehandStatusInfo {
@@ -107,6 +154,12 @@ pub struct FreehandStatusInfo {
     pub logged_in: bool,
     #[serde(default)]
     pub vertex_configured: bool,
+    #[serde(default)]
+    pub chatgpt_signed_in: bool,
+    #[serde(default)]
+    pub active_connection: Option<String>,
+    #[serde(default)]
+    pub connections: Vec<FreehandConnectionInfo>,
     pub status_line: String,
     pub install_hint: String,
     pub provider: String,
@@ -226,14 +279,21 @@ pub fn are_batteries_installed(freehand_home: &Path) -> bool {
         && freehand_home.join("commands").join("plan.md").is_file()
 }
 
-fn run_probe_command(bin: &Path, args: &[&str], timeout: Duration) -> Option<(bool, String)> {
-    let mut child = Command::new(bin)
-        .args(args)
+fn run_probe_command(
+    bin: &Path,
+    args: &[&str],
+    freehand_home: Option<&Path>,
+    timeout: Duration,
+) -> Option<(bool, String)> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::piped());
+    if let Some(home) = freehand_home {
+        cmd.env("FREEHAND_HOME", home);
+    }
+    let mut child = cmd.spawn().ok()?;
     let (tx, rx) = mpsc::channel();
     for pipe in [
         child.stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
@@ -329,11 +389,59 @@ fn normalize_effort(raw: Option<&str>) -> String {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FreehandUserConfigProbe {
     pub auth_is_google: bool,
+    pub has_vertex_connection: bool,
+    pub active_auth: Option<String>,
     pub model: Option<String>,
     pub provider: Option<String>,
+    pub active_connection: Option<String>,
+    pub connections: Vec<FreehandConnectionInfo>,
+}
+
+fn non_empty_json_str(v: Option<&Value>) -> Option<String> {
+    v.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Extract ONLY a non-secret auth kind identifier (e.g. `"google"`, `"chatgpt"`, `"none"`).
+/// Rejects strings that look like credentials, tokens, or URLs.
+fn safe_auth_kind(v: Option<&Value>) -> Option<String> {
+    let s = non_empty_json_str(v)?;
+    let lower = s.to_ascii_lowercase();
+    if s.len() > 40
+        || s.chars().any(char::is_whitespace)
+        || lower.starts_with("sk-")
+        || lower.starts_with("bearer")
+        || lower.contains("://")
+    {
+        return None;
+    }
+    Some(s)
+}
+
+/// Existence-only (`.is_file()`) check for `$FREEHAND_HOME/auth.json`.
+///
+/// Rule 3: NEVER opens, reads, copies, proxies, or stores vendor token bytes.
+pub fn chatgpt_auth_file_exists(freehand_home: &Path) -> bool {
+    freehand_home.join("auth.json").is_file()
+}
+
+fn env_var_non_empty(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
 }
 
 fn user_freehand_home_with_env(bin_env: &BinEnv) -> PathBuf {
+    let process_home = std::env::var_os("HOME").map(PathBuf::from);
+    let test_home_override = bin_env
+        .home
+        .as_ref()
+        .filter(|h| process_home.as_ref() != Some(*h));
+    if let Some(home) = test_home_override {
+        return home.join(".freehand");
+    }
     if let Ok(raw) = std::env::var("FREEHAND_HOME") {
         let t = raw.trim();
         if !t.is_empty() {
@@ -346,8 +454,9 @@ fn user_freehand_home_with_env(bin_env: &BinEnv) -> PathBuf {
     home_dir().join(".freehand")
 }
 
-/// Inspect ONLY non-secret `~/.freehand/config.json` (NEVER `auth.json`!) to detect
-/// Google Vertex AI (`"auth": "google"`) configuration and default model.
+/// Inspect ONLY non-secret `~/.freehand/config.json` (NEVER `auth.json`!) to discover
+/// connections (`connections[cid].config`), `active_connection`, Google Vertex AI configuration,
+/// and default provider/model.
 pub(crate) fn inspect_freehand_user_config(freehand_home: &Path) -> FreehandUserConfigProbe {
     let cfg_path = freehand_home.join("config.json");
     let Ok(raw) = fs::read_to_string(&cfg_path) else {
@@ -356,98 +465,130 @@ pub(crate) fn inspect_freehand_user_config(freehand_home: &Path) -> FreehandUser
     let Ok(val) = serde_json::from_str::<Value>(&raw) else {
         return FreehandUserConfigProbe::default();
     };
-    let mut probe = FreehandUserConfigProbe {
-        auth_is_google: false,
-        model: val
-            .get("model")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
-        provider: val
-            .get("provider")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
-    };
-    if val
-        .get("auth")
-        .and_then(Value::as_str)
-        .is_some_and(|a| a.trim().eq_ignore_ascii_case("google"))
-    {
-        probe.auth_is_google = true;
-        return probe;
-    }
 
-    if let Some(conns) = val.get("connections") {
-        let active_name = val
-            .get("active_connection")
+    let top_model = non_empty_json_str(val.get("model"));
+    let top_provider = non_empty_json_str(val.get("provider"));
+    let top_auth = safe_auth_kind(val.get("auth"));
+    let active_connection = non_empty_json_str(
+        val.get("active_connection")
             .or_else(|| val.get("default_connection"))
-            .or_else(|| val.get("connection"))
-            .and_then(Value::as_str)
-            .map(str::trim);
+            .or_else(|| val.get("connection")),
+    );
+
+    let mut connections = Vec::new();
+    if let Some(conns) = val.get("connections") {
         if let Some(map) = conns.as_object() {
-            if let Some(name) = active_name {
-                if let Some(entry) = map.get(name) {
-                    if entry
-                        .get("auth")
-                        .and_then(Value::as_str)
-                        .is_some_and(|a| a.trim().eq_ignore_ascii_case("google"))
-                    {
-                        probe.auth_is_google = true;
-                        if probe.model.is_none() {
-                            probe.model = entry
-                                .get("model")
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_string);
-                        }
-                        return probe;
-                    }
-                }
-            }
-            for entry in map.values() {
-                if entry
-                    .get("auth")
-                    .and_then(Value::as_str)
-                    .is_some_and(|a| a.trim().eq_ignore_ascii_case("google"))
-                {
-                    probe.auth_is_google = true;
-                    if probe.model.is_none() {
-                        probe.model = entry
-                            .get("model")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-                    }
-                    return probe;
-                }
+            for (cid, entry) in map {
+                let cfg = entry
+                    .get("config")
+                    .filter(|v| v.is_object())
+                    .unwrap_or(entry);
+                let name = non_empty_json_str(entry.get("name"))
+                    .or_else(|| non_empty_json_str(entry.get("label")))
+                    .unwrap_or_else(|| cid.clone());
+                let provider = non_empty_json_str(cfg.get("provider"))
+                    .or_else(|| non_empty_json_str(entry.get("provider")));
+                let model = non_empty_json_str(cfg.get("model"))
+                    .or_else(|| non_empty_json_str(entry.get("model")));
+                let auth = safe_auth_kind(cfg.get("auth"))
+                    .or_else(|| safe_auth_kind(entry.get("auth")));
+                let active = active_connection.as_deref() == Some(cid.as_str());
+                connections.push(FreehandConnectionInfo {
+                    id: cid.clone(),
+                    name,
+                    provider,
+                    model,
+                    auth,
+                    active,
+                });
             }
         } else if let Some(arr) = conns.as_array() {
-            for entry in arr {
-                if entry
-                    .get("auth")
-                    .and_then(Value::as_str)
-                    .is_some_and(|a| a.trim().eq_ignore_ascii_case("google"))
-                {
-                    probe.auth_is_google = true;
-                    if probe.model.is_none() {
-                        probe.model = entry
-                            .get("model")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-                    }
-                    return probe;
-                }
+            for (idx, entry) in arr.iter().enumerate() {
+                let cfg = entry
+                    .get("config")
+                    .filter(|v| v.is_object())
+                    .unwrap_or(entry);
+                let cid = non_empty_json_str(entry.get("id"))
+                    .or_else(|| non_empty_json_str(entry.get("name")))
+                    .unwrap_or_else(|| format!("conn-{idx}"));
+                let name = non_empty_json_str(entry.get("name"))
+                    .or_else(|| non_empty_json_str(entry.get("label")))
+                    .unwrap_or_else(|| cid.clone());
+                let provider = non_empty_json_str(cfg.get("provider"))
+                    .or_else(|| non_empty_json_str(entry.get("provider")));
+                let model = non_empty_json_str(cfg.get("model"))
+                    .or_else(|| non_empty_json_str(entry.get("model")));
+                let auth = safe_auth_kind(cfg.get("auth"))
+                    .or_else(|| safe_auth_kind(entry.get("auth")));
+                let active = active_connection.as_deref() == Some(cid.as_str());
+                connections.push(FreehandConnectionInfo {
+                    id: cid,
+                    name,
+                    provider,
+                    model,
+                    auth,
+                    active,
+                });
             }
         }
     }
-    probe
+
+    // Deterministic order: active connection first, then case-insensitive name, then id.
+    connections.sort_by(|a, b| {
+        b.active
+            .cmp(&a.active)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let active_conn = connections.iter().find(|c| c.active);
+    let active_auth = top_auth
+        .clone()
+        .or_else(|| active_conn.and_then(|c| c.auth.clone()));
+    let provider = top_provider
+        .clone()
+        .or_else(|| active_conn.and_then(|c| c.provider.clone()));
+    let mut model = top_model
+        .clone()
+        .or_else(|| active_conn.and_then(|c| c.model.clone()));
+
+    let has_google_conn = connections.iter().any(|c| {
+        c.auth
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case("google"))
+    });
+    let has_vertex_connection = top_auth
+        .as_deref()
+        .is_some_and(|a| a.eq_ignore_ascii_case("google"))
+        || has_google_conn;
+
+    let auth_is_google = if let Some(ref auth) = active_auth {
+        auth.eq_ignore_ascii_case("google")
+    } else if active_conn.is_some() {
+        false
+    } else {
+        if has_google_conn && model.is_none() {
+            model = connections
+                .iter()
+                .find(|c| {
+                    c.auth
+                        .as_deref()
+                        .is_some_and(|a| a.eq_ignore_ascii_case("google"))
+                })
+                .and_then(|c| c.model.clone());
+        }
+        has_vertex_connection
+    };
+
+    FreehandUserConfigProbe {
+        auth_is_google,
+        has_vertex_connection,
+        active_auth,
+        model,
+        provider,
+        active_connection,
+        connections,
+    }
 }
 
 /// Existence-only (`.is_file()`) check for gcloud Application Default Credentials.
@@ -562,15 +703,49 @@ pub fn probe_freehand_status(cfg: &EvaConfig) -> FreehandStatusInfo {
     probe_freehand_status_with_env(cfg, &BinEnv::from_process())
 }
 
+/// Probe FreeHand status against an explicit `freehand_home` directory (useful for API switch
+/// handlers and hermetic tests without mutating process environment variables).
+pub(crate) fn probe_freehand_status_with_home(
+    cfg: &EvaConfig,
+    freehand_home: &Path,
+) -> FreehandStatusInfo {
+    probe_freehand_status_core(
+        cfg,
+        &BinEnv::from_process(),
+        freehand_home,
+        env_var_non_empty("OPENAI_API_KEY"),
+        env_var_non_empty("ANTHROPIC_API_KEY"),
+    )
+}
+
 fn probe_freehand_status_with_env(cfg: &EvaConfig, bin_env: &BinEnv) -> FreehandStatusInfo {
+    let user_home = user_freehand_home_with_env(bin_env);
+    probe_freehand_status_core(
+        cfg,
+        bin_env,
+        &user_home,
+        env_var_non_empty("OPENAI_API_KEY"),
+        env_var_non_empty("ANTHROPIC_API_KEY"),
+    )
+}
+
+pub(crate) fn probe_freehand_status_core(
+    cfg: &EvaConfig,
+    bin_env: &BinEnv,
+    user_home: &Path,
+    openai_api_key_present: bool,
+    anthropic_api_key_present: bool,
+) -> FreehandStatusInfo {
     let fh = cfg.effective_freehand();
     let provider = effective_provider(&fh);
     let effort = normalize_effort(fh.effort.as_deref());
-    let user_home = user_freehand_home_with_env(bin_env);
-    let batteries_installed = are_batteries_installed(&user_home);
-    let user_cfg = inspect_freehand_user_config(&user_home);
+    let batteries_installed = are_batteries_installed(user_home);
+    let user_cfg = inspect_freehand_user_config(user_home);
     let adc_exists = gcloud_adc_file_exists(bin_env);
-    let vertex_configured = user_cfg.auth_is_google && adc_exists;
+    // Rule 3: existence-only `.is_file()` check — NEVER reads `$FREEHAND_HOME/auth.json` bytes!
+    let chatgpt_signed_in = chatgpt_auth_file_exists(user_home);
+    let vertex_configured = user_cfg.has_vertex_connection && adc_exists;
+    let vertex_active_configured = user_cfg.auth_is_google && adc_exists;
 
     let Some(bin) = resolve_freehand_bin_with_env(&fh, bin_env) else {
         return FreehandStatusInfo {
@@ -579,6 +754,9 @@ fn probe_freehand_status_with_env(cfg: &EvaConfig, bin_env: &BinEnv) -> Freehand
             version: None,
             logged_in: false,
             vertex_configured,
+            chatgpt_signed_in,
+            active_connection: user_cfg.active_connection,
+            connections: user_cfg.connections,
             status_line: format!(
                 "FreeHand is not installed. Install with: {FREEHAND_INSTALL_HINT}"
             ),
@@ -593,26 +771,31 @@ fn probe_freehand_status_with_env(cfg: &EvaConfig, bin_env: &BinEnv) -> Freehand
         };
     };
 
-    let version = run_probe_command(&bin, &["--version"], PROBE_TIMEOUT)
+    let version = run_probe_command(&bin, &["--version"], Some(user_home), PROBE_TIMEOUT)
         .filter(|(ok, _)| *ok)
         .and_then(|(_, out)| parse_freehand_version(&out));
-    let has_acp = run_probe_command(&bin, &["acp", "--help"], PROBE_TIMEOUT)
+    let has_acp = run_probe_command(&bin, &["acp", "--help"], Some(user_home), PROBE_TIMEOUT)
         .is_some_and(|(ok, _)| ok);
-    let cli_logged_in = run_probe_command(&bin, &["status"], PROBE_TIMEOUT)
-        .is_some_and(|(ok, out)| ok && !out.to_ascii_lowercase().contains("not signed in"));
-    let logged_in = cli_logged_in || vertex_configured;
-    let models = run_probe_command(&bin, &["models"], PROBE_TIMEOUT)
+    let cli_logged_in =
+        run_probe_command(&bin, &["status"], Some(user_home), PROBE_TIMEOUT).is_some_and(
+            |(ok, out)| {
+                if !ok {
+                    return false;
+                }
+                let lower = out.to_ascii_lowercase();
+                !lower.contains("not signed in")
+                    && !lower.contains("not logged in")
+                    && !lower.contains("not authenticated")
+                    && !lower.contains("authentication required")
+                    && !lower.contains("signed out")
+            },
+        );
+    let models = run_probe_command(&bin, &["models"], Some(user_home), PROBE_TIMEOUT)
         .filter(|(ok, _)| *ok)
         .map(|(_, out)| parse_freehand_models_output(&out))
         .unwrap_or_default();
 
     let ver_str = version.as_deref().unwrap_or("installed");
-    let vertex_model = fh
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or(user_cfg.model.as_deref());
     let has_local_target = fh
         .local_lane
         .as_deref()
@@ -623,6 +806,76 @@ fn probe_freehand_status_with_env(cfg: &EvaConfig, bin_env: &BinEnv) -> Freehand
             .as_deref()
             .map(str::trim)
             .is_some_and(|s| !s.is_empty());
+
+    // Provider-aware readiness: NEVER report ChatGPT (`openai-responses`) ready just because
+    // Vertex ADC is configured!
+    let openai_ready = cli_logged_in || chatgpt_signed_in || openai_api_key_present;
+    let active_is_chatgpt = user_cfg
+        .active_auth
+        .as_deref()
+        .is_some_and(|a| a.eq_ignore_ascii_case("chatgpt"))
+        || matches!(
+            user_cfg.provider.as_deref(),
+            Some("openai-responses" | "openai")
+        );
+
+    let logged_in = match provider.as_str() {
+        "openai-responses" | "openai" => openai_ready,
+        "vertex" => vertex_configured,
+        "anthropic" => cli_logged_in || anthropic_api_key_present,
+        "copilot" => cli_logged_in,
+        "openai-chat" => {
+            if has_local_target {
+                true
+            } else if user_cfg.auth_is_google {
+                vertex_active_configured
+            } else {
+                openai_ready
+            }
+        }
+        // "default": follow what `~/.freehand/config.json`'s active connection actually uses.
+        _ => {
+            if user_cfg.auth_is_google {
+                vertex_active_configured
+            } else if active_is_chatgpt {
+                openai_ready
+            } else if user_cfg.provider.as_deref() == Some("anthropic") {
+                cli_logged_in || anthropic_api_key_present
+            } else {
+                cli_logged_in || chatgpt_signed_in || vertex_active_configured
+            }
+        }
+    };
+
+    let vertex_model = fh
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            user_cfg
+                .connections
+                .iter()
+                .find(|c| {
+                    c.auth
+                        .as_deref()
+                        .is_some_and(|a| a.eq_ignore_ascii_case("google"))
+                })
+                .and_then(|c| c.model.as_deref())
+        })
+        .or(user_cfg.model.as_deref());
+    let chatgpt_model = fh
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            if active_is_chatgpt {
+                user_cfg.model.as_deref()
+            } else {
+                None
+            }
+        });
 
     let status_line = if !has_acp {
         format!(
@@ -638,7 +891,22 @@ fn probe_freehand_status_with_env(cfg: &EvaConfig, bin_env: &BinEnv) -> Freehand
             "Google Vertex AI not configured yet. Sign in via Web Terminal (`freehand login vertex --default`, preset: freehand-login-vertex)."
                 .to_string()
         }
-    } else if vertex_configured && (provider == "default" || (provider == "openai-chat" && !has_local_target)) {
+    } else if matches!(provider.as_str(), "openai-responses" | "openai")
+        || (provider == "default" && active_is_chatgpt && !user_cfg.auth_is_google)
+    {
+        if openai_ready {
+            match chatgpt_model {
+                Some(m) => format!("FreeHand ({ver_str}) ChatGPT / OpenAI ready · {m} (ACP enabled)."),
+                None => format!("FreeHand ({ver_str}) ChatGPT / OpenAI signed in and ready (ACP enabled)."),
+            }
+        } else {
+            format!(
+                "FreeHand ({ver_str}) needs ChatGPT sign-in. Run `freehand login --no-browser` in Web Terminal and relay the callback URL, or set OPENAI_API_KEY."
+            )
+        }
+    } else if vertex_active_configured
+        && (provider == "default" || (provider == "openai-chat" && !has_local_target))
+    {
         match vertex_model {
             Some(m) => format!("Google Vertex AI (gcloud ADC) · {m}"),
             None => "Google Vertex AI (gcloud ADC) · ready".to_string(),
@@ -657,6 +925,9 @@ fn probe_freehand_status_with_env(cfg: &EvaConfig, bin_env: &BinEnv) -> Freehand
         version,
         logged_in,
         vertex_configured,
+        chatgpt_signed_in,
+        active_connection: user_cfg.active_connection,
+        connections: user_cfg.connections,
         status_line,
         install_hint: FREEHAND_INSTALL_HINT.to_string(),
         provider,
@@ -691,14 +962,22 @@ pub fn probe_available_agents(
 ) -> Vec<AvailableAgentInfo> {
     let native_ready = has_ready_rest_lane(cfg);
     let fh_ready = fh_status.available
-        && if fh_status.provider == "vertex" {
-            fh_status.vertex_configured
-        } else {
-            fh_status.logged_in
-                || fh_status.vertex_configured
-                || fh_status.provider == "openai-chat"
+        && match fh_status.provider.as_str() {
+            "vertex" => fh_status.vertex_configured,
+            "openai-responses" | "openai" => fh_status.logged_in,
+            "openai-chat" => true,
+            "anthropic" | "copilot" => fh_status.logged_in,
+            _ => fh_status.logged_in,
         };
-    let fh_login_preset = if fh_status.provider == "vertex" {
+    let active_is_google = fh_status.connections.iter().any(|c| {
+        c.active
+            && c.auth
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case("google"))
+    });
+    let fh_login_preset = if fh_status.provider == "vertex"
+        || (fh_status.provider == "default" && active_is_google)
+    {
         "freehand-login-vertex"
     } else {
         "freehand-login-chatgpt"
@@ -1017,6 +1296,541 @@ pub fn save_freehand_session(
     })
 }
 
+/// Remove all persisted `freehand-*.json` session records inside `<data_dir>/harness-sessions`
+/// so `freehand acp` creates fresh sessions after a connection or provider switch instead of
+/// reusing an older pinned session `config.json`.
+pub fn invalidate_freehand_sessions(data_dir: &Path) -> usize {
+    let dir = data_dir.join("harness-sessions");
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with("freehand-") && name.ends_with(".json") && path.is_file() {
+            if fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+fn normalize_provider_key(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "openai" => "openai-responses".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Check whether a saved [`FreehandSessionRecord`] is still valid for the upcoming launch.
+/// Returns `false` if the home, provider, active connection, or explicit model changed so
+/// `freehand acp` starts a fresh session rather than loading a stale pinned session `config.json`.
+pub(crate) fn session_record_matches_launch(
+    rec: &FreehandSessionRecord,
+    launch: &PreparedLaunch,
+    current_active_connection: Option<&str>,
+) -> bool {
+    if rec.freehand_home != launch.freehand_home.to_string_lossy() {
+        return false;
+    }
+    if normalize_provider_key(&rec.provider) != normalize_provider_key(&launch.provider) {
+        return false;
+    }
+    if rec.active_connection.as_deref() != current_active_connection {
+        return false;
+    }
+    if launch.model.is_some() && rec.model != launch.model {
+        return false;
+    }
+    true
+}
+
+/// Atomically switch the active FreeHand connection in `<freehand_home>/config.json` under an
+/// exclusive file lock (`config.lock`), syncing outgoing settings back into `connections[old]`,
+/// clearing all stale top-level `FREEHAND_CONNECTION_SETTINGS` keys so Vertex settings never bleed
+/// into ChatGPT, and invalidating saved ACP session records in `<eva_data_dir>/harness-sessions`.
+///
+/// Rule 3: NEVER opens, reads, copies, or modifies `auth.json` — only checks `.is_file()`.
+pub fn switch_freehand_connection(
+    freehand_home: &Path,
+    connection_or_provider: &str,
+    model: Option<&str>,
+    eva_data_dir: Option<&Path>,
+) -> Result<SwitchFreehandConnectionResult, String> {
+    let target = connection_or_provider.trim();
+    if target.is_empty() {
+        return Err("Provide a FreeHand connection id, name, or provider.".to_string());
+    }
+    let model_override = model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    fs::create_dir_all(freehand_home).map_err(|e| {
+        format!(
+            "Failed creating FreeHand home directory {}: {e}",
+            freehand_home.display()
+        )
+    })?;
+
+    // Acquire exclusive lock on `$FREEHAND_HOME/config.lock` (safe std::fs::File::lock).
+    let lock_path = freehand_home.join("config.lock");
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| {
+            format!(
+                "Failed opening FreeHand config lock {}: {e}",
+                lock_path.display()
+            )
+        })?;
+    lock_file
+        .lock()
+        .map_err(|e| format!("Failed acquiring FreeHand config lock: {e}"))?;
+
+    let cfg_path = freehand_home.join("config.json");
+    let mut root: serde_json::Map<String, Value> = match fs::read_to_string(&cfg_path) {
+        Ok(raw) if raw.trim().is_empty() => serde_json::Map::new(),
+        Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+            Ok(Value::Object(map)) => map,
+            Ok(_) => {
+                return Err(format!(
+                    "FreeHand config {} is not a JSON object.",
+                    cfg_path.display()
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Failed parsing FreeHand config {}: {e}",
+                    cfg_path.display()
+                ));
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
+        Err(e) => {
+            return Err(format!(
+                "Failed reading FreeHand config {}: {e}",
+                cfg_path.display()
+            ));
+        }
+    };
+
+    let mut connections: serde_json::Map<String, Value> = match root.remove("connections") {
+        Some(Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+
+    // Collect currently active top-level connection settings before clearing them.
+    let mut outgoing_top = serde_json::Map::new();
+    for key in FREEHAND_CONNECTION_SETTINGS {
+        if let Some(val) = root.get(*key) {
+            if !val.is_null() {
+                outgoing_top.insert((*key).to_string(), val.clone());
+            }
+        }
+    }
+
+    // 1. Sync outgoing active_connection back into `connections[old].config`.
+    let old_active = non_empty_json_str(
+        root.get("active_connection")
+            .or_else(|| root.get("default_connection"))
+            .or_else(|| root.get("connection")),
+    );
+    if let Some(old_cid) = old_active {
+        if !outgoing_top.is_empty() {
+            let entry = connections
+                .entry(old_cid.clone())
+                .or_insert_with(|| json!({ "name": old_cid, "config": {} }));
+            if !entry.is_object() {
+                *entry = json!({ "name": old_cid, "config": {} });
+            }
+            if let Some(entry_obj) = entry.as_object_mut() {
+                let mut merged_cfg = entry_obj
+                    .get("config")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                for (k, v) in &outgoing_top {
+                    merged_cfg.insert(k.clone(), v.clone());
+                }
+                entry_obj.insert("config".to_string(), Value::Object(merged_cfg));
+            }
+        }
+    } else if !outgoing_top.is_empty() {
+        // Legacy flat `config.json` with no `active_connection`: preserve it as a named connection
+        // so switching away (e.g. Vertex -> ChatGPT) and back never loses `api_base`/`auth`.
+        let (synth_id, synth_name) = if outgoing_top
+            .get("auth")
+            .and_then(Value::as_str)
+            .is_some_and(|a| a.eq_ignore_ascii_case("google"))
+        {
+            ("vertex", "Google Vertex AI")
+        } else if outgoing_top
+            .get("auth")
+            .and_then(Value::as_str)
+            .is_some_and(|a| a.eq_ignore_ascii_case("chatgpt"))
+        {
+            ("chatgpt", "ChatGPT")
+        } else {
+            ("default", "Default")
+        };
+        if !connections.contains_key(synth_id) {
+            connections.insert(
+                synth_id.to_string(),
+                json!({
+                    "name": synth_name,
+                    "config": Value::Object(outgoing_top),
+                }),
+            );
+        }
+    }
+
+    // 2. Delete ALL stale top-level CONNECTION_SETTINGS so outgoing Vertex/local fields NEVER bleed.
+    for key in FREEHAND_CONNECTION_SETTINGS {
+        root.remove(*key);
+    }
+
+    // Helper to extract the config sub-object of a connection entry.
+    let conn_cfg = |entry: &Value| -> serde_json::Map<String, Value> {
+        if let Some(obj) = entry.get("config").and_then(Value::as_object) {
+            obj.clone()
+        } else if let Some(obj) = entry.as_object() {
+            let mut m = serde_json::Map::new();
+            for key in FREEHAND_CONNECTION_SETTINGS {
+                if let Some(v) = obj.get(*key) {
+                    m.insert((*key).to_string(), v.clone());
+                }
+            }
+            m
+        } else {
+            serde_json::Map::new()
+        }
+    };
+
+    // 3. Match existing connection by id or case-insensitive name, OR select/create a clean profile.
+    let target_lower = target.to_ascii_lowercase();
+    let matched_id: Option<String> = connections
+        .keys()
+        .find(|cid| cid.as_str() == target)
+        .cloned()
+        .or_else(|| {
+            connections
+                .keys()
+                .find(|cid| cid.eq_ignore_ascii_case(target))
+                .cloned()
+        })
+        .or_else(|| {
+            connections.iter().find_map(|(cid, entry)| {
+                let name = non_empty_json_str(entry.get("name"))
+                    .or_else(|| non_empty_json_str(entry.get("label")))?;
+                if name.eq_ignore_ascii_case(target) {
+                    Some(cid.clone())
+                } else {
+                    None
+                }
+            })
+        });
+
+    let chosen_id: String = if let Some(cid) = matched_id {
+        cid
+    } else {
+        match target_lower.as_str() {
+            "chatgpt" | "openai-responses" | "openai" => {
+                // Reuse an existing ChatGPT connection if one exists, otherwise create `"chatgpt"`.
+                let existing = connections.iter().find_map(|(cid, entry)| {
+                    let cfg = conn_cfg(entry);
+                    let is_chatgpt_auth = cfg
+                        .get("auth")
+                        .and_then(Value::as_str)
+                        .is_some_and(|a| a.eq_ignore_ascii_case("chatgpt"));
+                    let is_resp = cfg
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("openai-responses"));
+                    let no_custom_base = cfg
+                        .get("api_base")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .is_none_or(str::is_empty);
+                    if (is_chatgpt_auth || is_resp) && no_custom_base {
+                        Some(cid.clone())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(cid) = existing {
+                    cid
+                } else {
+                    let chosen_model = model_override
+                        .clone()
+                        .unwrap_or_else(|| "gpt-5.1".to_string());
+                    connections.insert(
+                        "chatgpt".to_string(),
+                        json!({
+                            "name": "ChatGPT",
+                            "config": {
+                                "provider": "openai-responses",
+                                "auth": "chatgpt",
+                                "model": chosen_model,
+                            }
+                        }),
+                    );
+                    "chatgpt".to_string()
+                }
+            }
+            "vertex" | "google" | "google-vertex" => {
+                let existing = connections.iter().find_map(|(cid, entry)| {
+                    let cfg = conn_cfg(entry);
+                    let is_google = cfg
+                        .get("auth")
+                        .and_then(Value::as_str)
+                        .is_some_and(|a| a.eq_ignore_ascii_case("google"));
+                    let is_aiplatform = cfg
+                        .get("api_base")
+                        .and_then(Value::as_str)
+                        .is_some_and(|u| u.to_ascii_lowercase().contains("aiplatform.googleapis.com"));
+                    if is_google || is_aiplatform {
+                        Some(cid.clone())
+                    } else {
+                        None
+                    }
+                });
+                match existing {
+                    Some(cid) => cid,
+                    None => {
+                        return Err(
+                            "No Google Vertex AI connection is configured in FreeHand yet. Run `freehand login vertex --default` in Web Terminal first."
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            "anthropic" | "claude" => {
+                let existing = connections.iter().find_map(|(cid, entry)| {
+                    let cfg = conn_cfg(entry);
+                    if cfg
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("anthropic"))
+                    {
+                        Some(cid.clone())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(cid) = existing {
+                    cid
+                } else {
+                    let mut cfg_obj = serde_json::Map::new();
+                    cfg_obj.insert("provider".to_string(), json!("anthropic"));
+                    if let Some(ref m) = model_override {
+                        cfg_obj.insert("model".to_string(), json!(m));
+                    }
+                    connections.insert(
+                        "anthropic".to_string(),
+                        json!({
+                            "name": "Anthropic",
+                            "config": Value::Object(cfg_obj),
+                        }),
+                    );
+                    "anthropic".to_string()
+                }
+            }
+            "local" | "openai-chat" => {
+                let existing = connections.iter().find_map(|(cid, entry)| {
+                    let cfg = conn_cfg(entry);
+                    let is_chat = cfg
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("openai-chat"));
+                    let is_google = cfg
+                        .get("auth")
+                        .and_then(Value::as_str)
+                        .is_some_and(|a| a.eq_ignore_ascii_case("google"));
+                    if is_chat && !is_google {
+                        Some(cid.clone())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(cid) = existing {
+                    cid
+                } else {
+                    let mut cfg_obj = serde_json::Map::new();
+                    cfg_obj.insert("provider".to_string(), json!("openai-chat"));
+                    cfg_obj.insert("auth".to_string(), json!("none"));
+                    if let Some(ref m) = model_override {
+                        cfg_obj.insert("model".to_string(), json!(m));
+                    }
+                    connections.insert(
+                        "local".to_string(),
+                        json!({
+                            "name": "Local Model",
+                            "config": Value::Object(cfg_obj),
+                        }),
+                    );
+                    "local".to_string()
+                }
+            }
+            "copilot" => {
+                let existing = connections.iter().find_map(|(cid, entry)| {
+                    let cfg = conn_cfg(entry);
+                    if cfg
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("copilot"))
+                    {
+                        Some(cid.clone())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(cid) = existing {
+                    cid
+                } else {
+                    let mut cfg_obj = serde_json::Map::new();
+                    cfg_obj.insert("provider".to_string(), json!("copilot"));
+                    if let Some(ref m) = model_override {
+                        cfg_obj.insert("model".to_string(), json!(m));
+                    }
+                    connections.insert(
+                        "copilot".to_string(),
+                        json!({
+                            "name": "Copilot",
+                            "config": Value::Object(cfg_obj),
+                        }),
+                    );
+                    "copilot".to_string()
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "Unknown FreeHand connection or provider '{target}'. Choose an existing connection or one of: chatgpt, openai-responses, vertex, anthropic, local, copilot."
+                ));
+            }
+        }
+    };
+
+    // Normalize the incoming connection config (apply model override, enforce clean ChatGPT profile).
+    let mut incoming_cfg = connections
+        .get(&chosen_id)
+        .map(conn_cfg)
+        .unwrap_or_default();
+
+    let is_chatgpt_target = matches!(target_lower.as_str(), "chatgpt" | "openai-responses" | "openai")
+        || incoming_cfg
+            .get("auth")
+            .and_then(Value::as_str)
+            .is_some_and(|a| a.eq_ignore_ascii_case("chatgpt"));
+    if is_chatgpt_target {
+        incoming_cfg.insert("provider".to_string(), json!("openai-responses"));
+        incoming_cfg.insert("auth".to_string(), json!("chatgpt"));
+        // Explicitly omit `api_key_env`, `api_base`, and `gateway` on ChatGPT connections so
+        // FreeHand uses its default OpenAI responses endpoint with ChatGPT OAuth.
+        incoming_cfg.remove("api_key_env");
+        incoming_cfg.remove("api_base");
+        incoming_cfg.remove("gateway");
+        if let Some(ref m) = model_override {
+            incoming_cfg.insert("model".to_string(), json!(m));
+        } else if incoming_cfg
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            incoming_cfg.insert("model".to_string(), json!("gpt-5.1"));
+        }
+    } else if let Some(ref m) = model_override {
+        incoming_cfg.insert("model".to_string(), json!(m));
+    }
+
+    // Store normalized incoming config back inside `connections[chosen_id].config`.
+    let entry = connections
+        .entry(chosen_id.clone())
+        .or_insert_with(|| json!({ "name": chosen_id, "config": {} }));
+    if !entry.is_object() {
+        *entry = json!({ "name": chosen_id, "config": {} });
+    }
+    if let Some(entry_obj) = entry.as_object_mut() {
+        if !entry_obj.contains_key("name") {
+            entry_obj.insert("name".to_string(), json!(chosen_id));
+        }
+        entry_obj.insert("config".to_string(), Value::Object(incoming_cfg.clone()));
+    }
+
+    // 4. Copy incoming connection's config onto top-level keys and set `active_connection`.
+    for key in FREEHAND_CONNECTION_SETTINGS {
+        if let Some(val) = incoming_cfg.get(*key) {
+            if !val.is_null() {
+                root.insert((*key).to_string(), val.clone());
+            }
+        }
+    }
+    root.insert(
+        "active_connection".to_string(),
+        Value::String(chosen_id.clone()),
+    );
+    root.insert("connections".to_string(), Value::Object(connections));
+
+    // 5. Atomically write `config.json` (temp file + sync_all + rename) while holding lock.
+    let bytes = serde_json::to_vec_pretty(&Value::Object(root))
+        .map_err(|e| format!("Failed serializing FreeHand config.json: {e}"))?;
+    let tmp_path = freehand_home.join(format!(
+        "config.json.tmp.{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    {
+        let mut f = fs::File::create(&tmp_path).map_err(|e| {
+            format!(
+                "Failed creating temp FreeHand config {}: {e}",
+                tmp_path.display()
+            )
+        })?;
+        f.write_all(&bytes)
+            .and_then(|()| f.sync_all())
+            .map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                format!("Failed writing temp FreeHand config: {e}")
+            })?;
+    }
+    fs::rename(&tmp_path, &cfg_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!(
+            "Failed committing FreeHand config {}: {e}",
+            cfg_path.display()
+        )
+    })?;
+    let _ = lock_file.unlock();
+    drop(lock_file);
+
+    // 6. Invalidate saved ACP session records so FreeHand starts fresh with the new connection.
+    let invalidated_sessions = eva_data_dir.map(invalidate_freehand_sessions).unwrap_or(0);
+
+    let probed = inspect_freehand_user_config(freehand_home);
+    let chatgpt_signed_in = chatgpt_auth_file_exists(freehand_home);
+    let resolved_auth = safe_auth_kind(incoming_cfg.get("auth"));
+    let resolved_provider = non_empty_json_str(incoming_cfg.get("provider"))
+        .unwrap_or_else(|| "default".to_string());
+    let resolved_model = non_empty_json_str(incoming_cfg.get("model"));
+
+    Ok(SwitchFreehandConnectionResult {
+        active_connection: chosen_id,
+        provider: resolved_provider,
+        model: resolved_model,
+        auth: resolved_auth,
+        chatgpt_signed_in,
+        invalidated_sessions,
+        connections: probed.connections,
+    })
+}
+
 /// Read `<freehand_home>/sessions/<sid>/.state/meta.json` for token usage and unredacted
 /// `finish_summary` on ACP errors.
 pub fn read_session_meta(freehand_home: &Path, session_id: &str) -> Option<FreehandSessionMeta> {
@@ -1164,16 +1978,21 @@ pub(crate) struct PreparedLaunch {
 
 /// Determine whether `--provider <val>` should be passed to the `freehand` CLI.
 ///
-/// `freehand --provider` ONLY accepts `{openai-responses, openai-chat, anthropic, copilot}` —
-/// passing `--provider vertex` or `--provider default` fails. Omit `--provider` for `vertex`,
-/// `default`, `openai-responses`, and isolated local homes so FreeHand reads `~/.freehand/config.json`.
-pub(crate) fn cli_provider_flag(launch: &PreparedLaunch) -> Option<&str> {
+/// `freehand --provider` accepts `{openai-responses, openai-chat, anthropic, copilot}` —
+/// passing `--provider vertex`, `--provider default`, or `--provider openai` fails.
+/// Emit `Some("openai-responses")` when provider is `"openai-responses"` or `"openai"` so
+/// switching away from Vertex overrides `~/.freehand/config.json`; omit `--provider` for
+/// `vertex`, `default`, and isolated local homes.
+pub(crate) fn cli_provider_flag(launch: &PreparedLaunch) -> Option<&'static str> {
     if launch.use_isolated_home {
         return None;
     }
     match launch.provider.trim().to_ascii_lowercase().as_str() {
-        "" | "default" | "vertex" | "openai-responses" => None,
-        "openai-chat" | "openai" | "anthropic" | "copilot" => Some(launch.provider.as_str()),
+        "" | "default" | "vertex" => None,
+        "openai-responses" | "openai" => Some("openai-responses"),
+        "openai-chat" => Some("openai-chat"),
+        "anthropic" => Some("anthropic"),
+        "copilot" => Some("copilot"),
         _ => None,
     }
 }
@@ -2247,10 +3066,25 @@ pub fn run_freehand_turn(
     let pre_turn_images = crate::artifacts_api::snapshot_artifact_images(&data_dir);
 
     let launch = prepare_freehand_launch(cfg, &data_dir, &ws_path)?;
-    let prev = load_freehand_session(&data_dir, dot_id, thread_id).filter(|rec| {
-        rec.freehand_home == launch.freehand_home.to_string_lossy()
-            && rec.provider == launch.provider
-    });
+    let current_active_connection = if launch.use_isolated_home {
+        None
+    } else {
+        inspect_freehand_user_config(&launch.freehand_home).active_connection
+    };
+    let prev = match load_freehand_session(&data_dir, dot_id, thread_id) {
+        Some(rec)
+            if session_record_matches_launch(&rec, &launch, current_active_connection.as_deref()) =>
+        {
+            Some(rec)
+        }
+        Some(_) => {
+            // Connection, provider, home, or model changed — drop stale pinned session record so
+            // `freehand acp` does not reuse the old session's pinned `config.json`.
+            let _ = fs::remove_file(session_record_path(&data_dir, dot_id, thread_id));
+            None
+        }
+        None => None,
+    };
     let prev_sid = prev.as_ref().map(|r| r.session_id.as_str());
 
     let mcp_servers = build_acp_mcp_servers(
@@ -2325,6 +3159,7 @@ pub fn run_freehand_turn(
                 freehand_home: launch.freehand_home.to_string_lossy().into_owned(),
                 provider: launch.provider.clone(),
                 model: launch.model.clone(),
+                active_connection: current_active_connection.clone(),
             },
         );
     }
@@ -2478,7 +3313,8 @@ async fn api_put_harness_settings(
         next_mode = parsed.to_string();
     }
 
-    let mut next_fh = st.cfg.effective_freehand();
+    let prev_fh = st.cfg.effective_freehand();
+    let mut next_fh = prev_fh.clone();
     if next_engine == ChatEngine::Freehand {
         next_fh.enabled = true;
     }
@@ -2608,6 +3444,13 @@ async fn api_put_harness_settings(
     }
 
     let data_dir = st.db.data_dir();
+    if prev_fh.provider != next_fh.provider
+        || prev_fh.model != next_fh.model
+        || prev_fh.local_lane != next_fh.local_lane
+        || prev_fh.api_base != next_fh.api_base
+    {
+        let _ = invalidate_freehand_sessions(&data_dir);
+    }
     if let Err(err) = persist_harness_settings_to_toml(&data_dir, next_engine, &next_mode, &next_fh)
     {
         return (
@@ -3293,6 +4136,403 @@ mod tests {
         })
         .await
         .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_provider_flag_emits_openai_responses_and_maps_openai_alias() {
+        let mk = |provider: &str, isolated: bool| PreparedLaunch {
+            provider: provider.to_string(),
+            model: Some("gpt-5.1".to_string()),
+            effort: "medium".to_string(),
+            freehand_home: PathBuf::from("/tmp/fh"),
+            use_isolated_home: isolated,
+        };
+
+        let resp = mk("openai-responses", false);
+        assert_eq!(cli_provider_flag(&resp), Some("openai-responses"));
+        let acp_args = build_acp_cli_args(&resp, None);
+        assert_eq!(
+            acp_args,
+            vec!["--model", "gpt-5.1", "--effort", "medium", "--provider", "openai-responses", "acp"]
+        );
+        let ndjson_args = build_ndjson_cli_args(&resp, None);
+        assert!(ndjson_args.windows(2).any(|w| w == ["--provider", "openai-responses"]));
+
+        // "openai" alias maps cleanly to valid FreeHand CLI value "openai-responses"
+        let alias = mk("openai", false);
+        assert_eq!(cli_provider_flag(&alias), Some("openai-responses"));
+
+        assert_eq!(cli_provider_flag(&mk("openai-chat", false)), Some("openai-chat"));
+        assert_eq!(cli_provider_flag(&mk("anthropic", false)), Some("anthropic"));
+        assert_eq!(cli_provider_flag(&mk("copilot", false)), Some("copilot"));
+        assert_eq!(cli_provider_flag(&mk("vertex", false)), None);
+        assert_eq!(cli_provider_flag(&mk("default", false)), None);
+        assert_eq!(cli_provider_flag(&mk("", false)), None);
+        assert_eq!(cli_provider_flag(&mk("openai-responses", true)), None);
+    }
+
+    #[test]
+    fn inspect_user_config_parses_nested_connections_and_status_is_backwards_compatible() {
+        let dir = std::env::temp_dir().join(format!(
+            "eva-fh-inspect-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let fh_home = dir.join(".freehand");
+        fs::create_dir_all(&fh_home).unwrap();
+
+        fs::write(
+            fh_home.join("config.json"),
+            r#"{
+              "active_connection": "215c65c08f06",
+              "connections": {
+                "215c65c08f06": {
+                  "name": "Google Vertex AI",
+                  "config": {
+                    "provider": "openai-chat",
+                    "auth": "google",
+                    "model": "google/gemini-4-neon",
+                    "api_base": "https://aiplatform.googleapis.com/v1/projects/demo-proj/locations/global/endpoints/openapi"
+                  }
+                },
+                "chatgpt": {
+                  "name": "ChatGPT",
+                  "config": {
+                    "provider": "openai-responses",
+                    "auth": "chatgpt",
+                    "model": "gpt-5.1"
+                  }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let probe = inspect_freehand_user_config(&fh_home);
+        assert!(probe.auth_is_google);
+        assert!(probe.has_vertex_connection);
+        assert_eq!(probe.active_connection.as_deref(), Some("215c65c08f06"));
+        assert_eq!(probe.model.as_deref(), Some("google/gemini-4-neon"));
+        assert_eq!(probe.provider.as_deref(), Some("openai-chat"));
+        assert_eq!(probe.connections.len(), 2);
+        assert_eq!(probe.connections[0].id, "215c65c08f06");
+        assert!(probe.connections[0].active);
+        assert_eq!(probe.connections[0].auth.as_deref(), Some("google"));
+        assert_eq!(probe.connections[1].id, "chatgpt");
+        assert!(!probe.connections[1].active);
+        assert_eq!(probe.connections[1].auth.as_deref(), Some("chatgpt"));
+
+        // Existence-only check on auth.json (corrupt/non-JSON content proves we NEVER parse it).
+        assert!(!chatgpt_auth_file_exists(&fh_home));
+        fs::write(fh_home.join("auth.json"), b"\x00\xffNOT_JSON_CANARY").unwrap();
+        assert!(chatgpt_auth_file_exists(&fh_home));
+
+        // Legacy FreehandStatusInfo JSON without new fields still deserializes cleanly.
+        let legacy: FreehandStatusInfo = serde_json::from_value(json!({
+            "available": true,
+            "has_acp": true,
+            "version": "0.1.3",
+            "logged_in": false,
+            "status_line": "ok",
+            "install_hint": "hint",
+            "provider": "default",
+            "model": null,
+            "effort": "medium",
+            "local_lane": null,
+            "enable_thinking": true,
+            "batteries_installed": false,
+            "models": []
+        }))
+        .expect("legacy FreehandStatusInfo must deserialize via serde(default)");
+        assert!(!legacy.chatgpt_signed_in);
+        assert!(legacy.active_connection.is_none());
+        assert!(legacy.connections.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn openai_responses_readiness_never_falsely_ready_from_vertex_adc() {
+        let dir = std::env::temp_dir().join(format!(
+            "eva-fh-ready-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let home = dir.join("home");
+        let fh_home = home.join(".freehand");
+        let gcloud_dir = home.join(".config").join("gcloud");
+        fs::create_dir_all(&fh_home).unwrap();
+        fs::create_dir_all(&gcloud_dir).unwrap();
+
+        fs::write(
+            fh_home.join("config.json"),
+            r#"{
+              "active_connection": "vtx-01",
+              "connections": {
+                "vtx-01": {
+                  "name": "Google Vertex AI",
+                  "config": {
+                    "provider": "openai-chat",
+                    "auth": "google",
+                    "model": "google/gemini-4-neon"
+                  }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        fs::write(gcloud_dir.join("application_default_credentials.json"), "").unwrap();
+
+        let make_fake_fh = |name: &str, status_msg: &str| -> PathBuf {
+            if cfg!(windows) {
+                let p = dir.join(format!("{name}.cmd"));
+                fs::write(
+                    &p,
+                    format!(
+                        "@echo off\r\nif \"%1\"==\"--version\" (echo freehand 0.1.3 & exit /b 0)\r\nif \"%1\"==\"acp\" (echo usage & exit /b 0)\r\nif \"%1\"==\"status\" (echo {status_msg} & exit /b 0)\r\nif \"%1\"==\"models\" (echo gpt-5.1 & exit /b 0)\r\nexit /b 0\r\n"
+                    ),
+                )
+                .unwrap();
+                p
+            } else {
+                let p = dir.join(name);
+                fs::write(
+                    &p,
+                    format!(
+                        "#!/bin/sh\ncase \"$1\" in\n--version) echo 'freehand 0.1.3';;\nacp) echo 'usage';;\nstatus) echo '{status_msg}';;\nmodels) echo 'gpt-5.1';;\nesac\n"
+                    ),
+                )
+                .unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o755));
+                }
+                p
+            }
+        };
+
+        let fake_signed_out = make_fake_fh("fh-out", "Not signed in with ChatGPT");
+        let mut cfg = EvaConfig::default();
+        cfg.freehand.bin = Some(fake_signed_out.display().to_string());
+        cfg.freehand.provider = Some("openai-responses".to_string());
+        cfg.models.tier2_windows_gpu.enabled = false;
+        cfg.models.tier4_fedora_local.enabled = false;
+        let bin_env = BinEnv {
+            path: None,
+            home: Some(home.clone()),
+            overrides: HashMap::new(),
+        };
+
+        // 1. Vertex ADC is configured, but ChatGPT has NO auth.json, NO CLI login, NO OPENAI_API_KEY:
+        //    MUST report logged_in = false and agent ready = false!
+        let st_unauthed = probe_freehand_status_core(&cfg, &bin_env, &fh_home, false, false);
+        assert!(st_unauthed.vertex_configured);
+        assert!(!st_unauthed.chatgpt_signed_in);
+        assert!(!st_unauthed.logged_in, "Vertex ADC must NEVER mark openai-responses logged_in");
+        assert!(
+            st_unauthed.status_line.contains("needs ChatGPT sign-in"),
+            "{}",
+            st_unauthed.status_line
+        );
+        let agents_unauthed = probe_available_agents(&cfg, &bin_env, &st_unauthed);
+        let fh_unauthed = agents_unauthed.iter().find(|a| a.id == "freehand").unwrap();
+        assert!(!fh_unauthed.ready, "Vertex ADC must NEVER mark ChatGPT FreeHand ready");
+
+        // 2. OPENAI_API_KEY present -> ready!
+        let st_env_key = probe_freehand_status_core(&cfg, &bin_env, &fh_home, true, false);
+        assert!(st_env_key.logged_in);
+        let agents_key = probe_available_agents(&cfg, &bin_env, &st_env_key);
+        assert!(agents_key.iter().find(|a| a.id == "freehand").unwrap().ready);
+
+        // 3. auth.json file exists (existence-only check, non-JSON bytes) -> chatgpt_signed_in + ready!
+        fs::write(fh_home.join("auth.json"), b"UNREADABLE_CANARY_BYTES").unwrap();
+        let st_auth_file = probe_freehand_status_core(&cfg, &bin_env, &fh_home, false, false);
+        assert!(st_auth_file.chatgpt_signed_in);
+        assert!(st_auth_file.logged_in);
+        let agents_auth = probe_available_agents(&cfg, &bin_env, &st_auth_file);
+        assert!(agents_auth.iter().find(|a| a.id == "freehand").unwrap().ready);
+        fs::remove_file(fh_home.join("auth.json")).unwrap();
+
+        // 4. `freehand status` reports signed in -> ready!
+        let fake_signed_in = make_fake_fh("fh-in", "Signed in as user@example.com");
+        cfg.freehand.bin = Some(fake_signed_in.display().to_string());
+        let st_cli = probe_freehand_status_core(&cfg, &bin_env, &fh_home, false, false);
+        assert!(st_cli.logged_in);
+        let agents_cli = probe_available_agents(&cfg, &bin_env, &st_cli);
+        assert!(agents_cli.iter().find(|a| a.id == "freehand").unwrap().ready);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switch_freehand_connection_wipes_vertex_settings_preserves_profiles_and_invalidates_sessions() {
+        let dir = std::env::temp_dir().join(format!(
+            "eva-fh-switch-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let fh_home = dir.join(".freehand");
+        let data_dir = dir.join("eva-data");
+        let sess_dir = data_dir.join("harness-sessions");
+        fs::create_dir_all(&fh_home).unwrap();
+        fs::create_dir_all(&sess_dir).unwrap();
+
+        // Seed config.json with ALL 12 CONNECTION_SETTINGS keys + non-connection keys.
+        fs::write(
+            fh_home.join("config.json"),
+            r#"{
+              "active_connection": "vtx-01",
+              "provider": "openai-chat",
+              "gateway": "vertex-gw",
+              "reasoning_effort": "high",
+              "model": "google/gemini-4-neon",
+              "api_base": "https://aiplatform.googleapis.com/v1/projects/demo-proj/locations/global/endpoints/openapi",
+              "auth": "google",
+              "api_key_env": "FREEHAND_CONNECTION_VTX_API_KEY",
+              "request_extra": { "foo": "bar" },
+              "context_window": 200000,
+              "max_output_tokens": 8192,
+              "model_options": { "temp": 0.2 },
+              "service_tier": "priority",
+              "mcp_servers": { "eva-core": { "type": "stdio" } },
+              "hooks": { "pre_bash": "eva hook freehand-pre-bash" },
+              "connections": {
+                "vtx-01": {
+                  "name": "Google Vertex AI",
+                  "config": {
+                    "provider": "openai-chat",
+                    "auth": "google",
+                    "api_base": "https://aiplatform.googleapis.com/v1/projects/demo-proj/locations/global/endpoints/openapi",
+                    "model": "google/gemini-4-neon"
+                  }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        // Create two FreeHand session records and one unrelated OMP record.
+        let fh_rec_1 = sess_dir.join("freehand-aaa.json");
+        let fh_rec_2 = sess_dir.join("freehand-bbb.json");
+        let omp_rec = sess_dir.join("omp-keep.json");
+        fs::write(&fh_rec_1, r#"{"session_id":"s1","freehand_home":"/tmp","provider":"vertex"}"#).unwrap();
+        fs::write(&fh_rec_2, r#"{"session_id":"s2","freehand_home":"/tmp","provider":"vertex"}"#).unwrap();
+        fs::write(&omp_rec, r#"{"session_id":"o1"}"#).unwrap();
+
+        // 1. Switch to ChatGPT (no model override -> defaults to gpt-5.1, omits api_base & api_key_env)
+        let res = switch_freehand_connection(&fh_home, "chatgpt", None, Some(&data_dir))
+            .expect("switch to chatgpt");
+        assert_eq!(res.active_connection, "chatgpt");
+        assert_eq!(res.provider, "openai-responses");
+        assert_eq!(res.model.as_deref(), Some("gpt-5.1"));
+        assert_eq!(res.auth.as_deref(), Some("chatgpt"));
+        assert!(!res.chatgpt_signed_in);
+        assert_eq!(res.invalidated_sessions, 2);
+        assert!(fh_home.join("config.lock").is_file());
+        assert!(!fh_rec_1.exists());
+        assert!(!fh_rec_2.exists());
+        assert!(omp_rec.exists(), "non-freehand sessions must remain untouched");
+
+        let cfg_after_chatgpt: Value =
+            serde_json::from_str(&fs::read_to_string(fh_home.join("config.json")).unwrap())
+                .unwrap();
+        assert_eq!(cfg_after_chatgpt["active_connection"], "chatgpt");
+        assert_eq!(cfg_after_chatgpt["provider"], "openai-responses");
+        assert_eq!(cfg_after_chatgpt["auth"], "chatgpt");
+        assert_eq!(cfg_after_chatgpt["model"], "gpt-5.1");
+        // Verify ALL stale Vertex top-level keys were wiped!
+        for stale in [
+            "gateway",
+            "reasoning_effort",
+            "api_base",
+            "api_key_env",
+            "request_extra",
+            "context_window",
+            "max_output_tokens",
+            "model_options",
+            "service_tier",
+        ] {
+            assert!(
+                cfg_after_chatgpt.get(stale).is_none(),
+                "stale top-level key `{stale}` bled into ChatGPT config: {cfg_after_chatgpt}"
+            );
+        }
+        // Non-connection keys preserved!
+        assert_eq!(cfg_after_chatgpt["hooks"]["pre_bash"], "eva hook freehand-pre-bash");
+        assert!(cfg_after_chatgpt["mcp_servers"]["eva-core"].is_object());
+        // Outgoing Vertex settings synced back into connections["vtx-01"].config!
+        assert_eq!(
+            cfg_after_chatgpt["connections"]["vtx-01"]["config"]["service_tier"],
+            "priority"
+        );
+        assert_eq!(
+            cfg_after_chatgpt["connections"]["vtx-01"]["config"]["auth"],
+            "google"
+        );
+
+        // 2. Switch back to Vertex -> restores Vertex connection & top-level api_base/auth!
+        let back_vtx = switch_freehand_connection(&fh_home, "vertex", None, None)
+            .expect("switch back to vertex");
+        assert_eq!(back_vtx.active_connection, "vtx-01");
+        assert_eq!(back_vtx.auth.as_deref(), Some("google"));
+        let cfg_after_vtx: Value =
+            serde_json::from_str(&fs::read_to_string(fh_home.join("config.json")).unwrap())
+                .unwrap();
+        assert_eq!(cfg_after_vtx["auth"], "google");
+        assert!(cfg_after_vtx["api_base"]
+            .as_str()
+            .unwrap()
+            .contains("aiplatform.googleapis.com"));
+
+        // 3. Match by case-insensitive connection name + model override
+        let by_name = switch_freehand_connection(
+            &fh_home,
+            "google vertex ai",
+            Some("google/gemini-5-preview"),
+            None,
+        )
+        .expect("match by case-insensitive name");
+        assert_eq!(by_name.active_connection, "vtx-01");
+        assert_eq!(by_name.model.as_deref(), Some("google/gemini-5-preview"));
+
+        // 4. Switch to Anthropic and Local without confusing Vertex's openai-chat for Local
+        let anth = switch_freehand_connection(&fh_home, "anthropic", Some("claude-sonnet-4"), None)
+            .expect("switch to anthropic");
+        assert_eq!(anth.active_connection, "anthropic");
+        assert_eq!(anth.provider, "anthropic");
+        assert_eq!(anth.model.as_deref(), Some("claude-sonnet-4"));
+
+        let loc = switch_freehand_connection(&fh_home, "local", Some("qwen-local"), None)
+            .expect("switch to local");
+        assert_eq!(loc.active_connection, "local");
+        assert_eq!(loc.provider, "openai-chat");
+        assert_eq!(loc.auth.as_deref(), Some("none"));
+
+        // 5. Session record invalidation check when connection/provider changes
+        let launch_chatgpt = PreparedLaunch {
+            provider: "openai-responses".to_string(),
+            model: Some("gpt-5.1".to_string()),
+            effort: "medium".to_string(),
+            freehand_home: fh_home.clone(),
+            use_isolated_home: false,
+        };
+        let rec_vtx = FreehandSessionRecord {
+            session_id: "sid-1".to_string(),
+            freehand_home: fh_home.to_string_lossy().into_owned(),
+            provider: "vertex".to_string(),
+            model: Some("google/gemini-4-neon".to_string()),
+            active_connection: Some("vtx-01".to_string()),
+        };
+        assert!(!session_record_matches_launch(&rec_vtx, &launch_chatgpt, Some("chatgpt")));
+        let rec_match = FreehandSessionRecord {
+            session_id: "sid-2".to_string(),
+            freehand_home: fh_home.to_string_lossy().into_owned(),
+            provider: "openai".to_string(),
+            model: Some("gpt-5.1".to_string()),
+            active_connection: Some("chatgpt".to_string()),
+        };
+        assert!(session_record_matches_launch(&rec_match, &launch_chatgpt, Some("chatgpt")));
+        assert!(!session_record_matches_launch(&rec_match, &launch_chatgpt, Some("vtx-01")));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -225,6 +225,17 @@ async fn api_add_project(State(st): State<ProjectsState>, headers: HeaderMap, bo
     };
     let raw_folder = obj.get("folder").and_then(Value::as_str).unwrap_or("");
     let name = obj.get("name").and_then(Value::as_str);
+    let sandbox_enabled = match obj.get("sandbox_enabled") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "sandbox_enabled must be true or false.",
+            )
+        }
+    };
     let home = st.home();
     let resolved = if st.on_computer {
         projects::resolve_anywhere(raw_folder, &home)
@@ -238,9 +249,13 @@ async fn api_add_project(State(st): State<ProjectsState>, headers: HeaderMap, bo
     if let Err(e) = projects::check_project_folder(&folder, &home, &st.db.data_dir()) {
         return folder_err(&e);
     }
-    match projects::add_project(&st.db, &folder, name) {
+    match projects::add_project_with_sandbox(&st.db, &folder, name, sandbox_enabled) {
         Ok(AddOutcome::Added(p)) => {
-            st.db.append_audit(&actor, "project_add", &format!("project={} folder={}", p.id, p.folder));
+            st.db.append_audit(
+                &actor,
+                "project_add",
+                &format!("project={} folder={} sandbox={}", p.id, p.folder, p.sandbox_enabled),
+            );
             (StatusCode::CREATED, Json(json!({ "project": p }))).into_response()
         }
         Ok(AddOutcome::AlreadyAdded(p)) => (
@@ -283,15 +298,42 @@ async fn api_patch_project(
         Some(Value::Bool(b)) => Some(*b),
         Some(_) => return err(StatusCode::BAD_REQUEST, "bad_request", "shown must be true or false."),
     };
-    if name.is_none() && shown.is_none() {
-        return err(StatusCode::BAD_REQUEST, "bad_request", "Send a new name, or shown true or false.");
+    let sandbox_enabled = match obj.get("sandbox_enabled") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "sandbox_enabled must be true or false.",
+            )
+        }
+    };
+    if name.is_none() && shown.is_none() && sandbox_enabled.is_none() {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "Send a new name, shown true or false, or sandbox_enabled true or false.",
+        );
     }
-    match projects::update_project(&st.db, &id, name.as_deref(), shown) {
+    match projects::update_project_with_sandbox(
+        &st.db,
+        &id,
+        name.as_deref(),
+        shown,
+        sandbox_enabled,
+    ) {
         Ok(Some(p)) => {
             st.db.append_audit(
                 &actor,
                 "project_update",
-                &format!("project={} name_changed={} shown={:?}", p.id, name.is_some(), shown),
+                &format!(
+                    "project={} name_changed={} shown={:?} sandbox={:?}",
+                    p.id,
+                    name.is_some(),
+                    shown,
+                    sandbox_enabled
+                ),
             );
             Json(json!({ "project": p })).into_response()
         }
@@ -705,5 +747,39 @@ mod tests {
         assert_eq!((code, body["code"].as_str()), (404, Some("no_such_thread")));
         let (code, body) = call("PATCH", format!("{base}/api/dots/eva/threads/nope"), Some(json!({ "title": "x" }))).await;
         assert_eq!((code, body["code"].as_str()), (404, Some("no_such_thread")));
+    }
+
+    #[tokio::test]
+    async fn project_sandbox_enabled_add_and_patch_round_trip() {
+        let f = fixture("sandbox-api");
+        let base = spawn(state(&f, false), false).await;
+        let web = f.home.join("dev").join("web-app");
+
+        let (code, body) = call(
+            "POST",
+            format!("{base}/api/local/projects"),
+            Some(json!({ "folder": web, "sandbox_enabled": true })),
+        )
+        .await;
+        assert_eq!(code, 201, "{body}");
+        assert_eq!(body["project"]["sandbox_enabled"], true);
+        let id = body["project"]["id"].as_str().unwrap().to_string();
+
+        let (code, body) = call(
+            "PATCH",
+            format!("{base}/api/local/projects/{id}"),
+            Some(json!({ "sandbox_enabled": false })),
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        assert_eq!(body["project"]["sandbox_enabled"], false);
+
+        let (code, body) = call(
+            "PATCH",
+            format!("{base}/api/local/projects/{id}"),
+            Some(json!({ "sandbox_enabled": "yes" })),
+        )
+        .await;
+        assert_eq!((code, body["code"].as_str()), (400, Some("bad_request")));
     }
 }

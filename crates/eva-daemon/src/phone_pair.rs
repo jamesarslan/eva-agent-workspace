@@ -688,6 +688,7 @@ mod tests {
             terminal: Arc::new(eva_terminal::TerminalManager::new(
                 eva_terminal::TerminalConfig::default(),
             )),
+            work_sessions: None,
         };
         (st, Scratch(dir))
     }

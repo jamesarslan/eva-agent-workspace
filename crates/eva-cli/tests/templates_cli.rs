@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use common::{run_eva_cmd, wait_child_with_timeout, DEFAULT_CMD_TIMEOUT};
 use eva_factory::{
     default_protected_paths, DeliverConfig, DeliverMode, ExtraStages, FactoryLevel, FactoryRecipe,
-    FactoryState, FactoryStore, LimitsConfig, RECIPE_VERSION,
+    FactoryState, FactoryStore, LimitsConfig, ProofConfig, RECIPE_VERSION,
 };
 use eva_packs::{save_registry, InstalledPackRecord, PacksRegistry, PACKS_SCHEMA_VERSION};
 use serde_json::Value;
@@ -400,6 +400,7 @@ fn needs_transition_from_unmet_to_met() {
         protected_paths: default_protected_paths(&checks, None),
         limits: LimitsConfig::default(),
         stages: ExtraStages::default(),
+        proof: ProofConfig::default(),
         notes: None,
     };
     store

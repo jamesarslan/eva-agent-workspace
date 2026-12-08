@@ -12,8 +12,8 @@ use eva_factory::{
     build_graph_at_level, build_wb_run_plan, default_protected_paths,
     engine::run_baseline_checks, import_factory_from_folder, parse_wb_capabilities, render_tree,
     DeliverConfig, DeliverMode, ExtraStages, FactoryHost, FactoryLevel, FactoryRecipe,
-    FactoryState, FactoryStore, FolderDiff, FolderSyncStatus, LimitsConfig, RealFactoryHost,
-    WbCapabilities, WorkLevel, WorkLevelRefusal, AUTONOMOUS_MARK, RECIPE_VERSION,
+    FactoryState, FactoryStore, FolderDiff, FolderSyncStatus, LimitsConfig, ProofConfig,
+    RealFactoryHost, WbCapabilities, WorkLevel, WorkLevelRefusal, AUTONOMOUS_MARK, RECIPE_VERSION,
 };
 use eva_machines::{MachineSummary, Machines, SystemHost, PQ_KEX_OPTION};
 use serde::Serialize;
@@ -1021,6 +1021,7 @@ fn run_new(
             negative_test: args.negative_test,
         },
         protected_paths,
+        proof: ProofConfig::default(),
         notes: args.notes,
     };
 

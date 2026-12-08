@@ -9,6 +9,8 @@ mod lessons;
 mod live;
 mod notify;
 mod policy;
+#[forbid(unsafe_code)]
+mod proof_stage;
 mod prove;
 mod registry_db;
 mod safety;
@@ -271,6 +273,21 @@ enum Commands {
         /// Inject a curated coding skill into the run prompt (repeatable; see `wb skills list`)
         #[arg(long = "skill")]
         skills: Vec<String>,
+        /// Run the proof-checking stage after checks (binds command outputs, diff scope, runtime artifacts, and independent verdict to candidate_sha)
+        #[arg(long = "proof-verify")]
+        proof_verify: bool,
+        /// Require runtime/browser proof artifacts; marks status `unproven` (amber) instead of `verified` when missing or unreachable
+        #[arg(long = "proof-require-artifacts")]
+        proof_require_artifacts: bool,
+        /// Local loopback URL to capture headless Chromium screenshot/console proof when CDP is reachable (repeatable)
+        #[arg(long = "proof-url")]
+        proof_urls: Vec<String>,
+        /// Invoke Eva's independent fresh-context verifier (`/api/evidence/check`) over `<EVA_HOME>/run/eva.sock` (never sends author transcript)
+        #[arg(long = "proof-fresh-verifier")]
+        proof_fresh_verifier: bool,
+        /// Path pattern that must not be modified without human approval during proof verification (repeatable)
+        #[arg(long = "proof-protected")]
+        proof_protected: Vec<String>,
         /// Print everything this run would load (rules, policy, checks, lessons, RAM guard) and exit without running
         #[arg(long)]
         preview: bool,
@@ -1901,6 +1918,11 @@ fn run_interactive_wizard(initial_repo: Option<PathBuf>) -> Result<(), String> {
         require_check: false,
         no_lessons: false,
         skills: Vec::new(),
+        proof_verify: false,
+        proof_require_artifacts: false,
+        proof_urls: Vec::new(),
+        proof_fresh_verifier: false,
+        proof_protected: Vec::new(),
     })?;
 
     if summary.status == "awaiting_approval" {
@@ -2656,6 +2678,11 @@ fn print_run_preview(p: &RunPreview) {
             require_check,
             no_lessons,
             skills,
+            proof_verify,
+            proof_require_artifacts,
+            proof_urls,
+            proof_fresh_verifier,
+            proof_protected,
             preview,
             bg,
             json: as_json,
@@ -2767,6 +2794,11 @@ fn print_run_preview(p: &RunPreview) {
                     no_lessons,
                     skills,
                     safety,
+                    proof_verify,
+                    proof_require_artifacts,
+                    proof_urls,
+                    proof_fresh_verifier,
+                    proof_protected,
                 };
                 match build_run_preview(&preview_cfg) {
                     Ok(p) => {
@@ -2903,6 +2935,23 @@ fn print_run_preview(p: &RunPreview) {
                     fwd.push("--skill".into());
                     fwd.push(sk.clone());
                 }
+                if proof_verify {
+                    fwd.push("--proof-verify".into());
+                }
+                if proof_require_artifacts {
+                    fwd.push("--proof-require-artifacts".into());
+                }
+                for url in &proof_urls {
+                    fwd.push("--proof-url".into());
+                    fwd.push(url.clone());
+                }
+                if proof_fresh_verifier {
+                    fwd.push("--proof-fresh-verifier".into());
+                }
+                for pat in &proof_protected {
+                    fwd.push("--proof-protected".into());
+                    fwd.push(pat.clone());
+                }
                 match spawn_detached_self(&fwd) {
                     Ok(pid) => {
                         if as_json {
@@ -2970,6 +3019,11 @@ fn print_run_preview(p: &RunPreview) {
                 no_lessons,
                 skills,
                 safety,
+                proof_verify,
+                proof_require_artifacts,
+                proof_urls,
+                proof_fresh_verifier,
+                proof_protected,
             };
             match run_factory(cfg) {
                 Ok(summary) => {
@@ -2988,6 +3042,14 @@ fn print_run_preview(p: &RunPreview) {
                         println!("  {}", summary.summary);
                         if let Some(c) = &summary.critic_report {
                             println!("  Plan risk: {} (critic: {})", c.risk, c.verdict);
+                        }
+                        if let Some(p) = &summary.proof_report {
+                            println!(
+                                "  Proof: {} (sha={}, artifact={})",
+                                p.status.display_tag(),
+                                p.candidate_sha.chars().take(8).collect::<String>(),
+                                p.proof_json_path
+                            );
                         }
                         if summary.status == "awaiting_approval" {
                             println!("\n--- Plan Preview ---\n{}\n", summary.plan_preview);
@@ -3155,6 +3217,14 @@ fn print_run_preview(p: &RunPreview) {
                         if let Some(c) = &summary.critic_report {
                             println!("  Plan risk: {} (critic: {})", c.risk, c.verdict);
                         }
+                        if let Some(p) = &summary.proof_report {
+                            println!(
+                                "  Proof: {} (sha={}, artifact={})",
+                                p.status.display_tag(),
+                                p.candidate_sha.chars().take(8).collect::<String>(),
+                                p.proof_json_path
+                            );
+                        }
                         if summary.status == "awaiting_approval" && !summary.plan_preview.is_empty() {
                             println!("\n--- Revised Plan Preview ---\n{}", summary.plan_preview);
                         }
@@ -3290,6 +3360,11 @@ fn print_run_preview(p: &RunPreview) {
                 no_lessons: false,
                 skills: Vec::new(),
                 safety,
+                proof_verify: false,
+                proof_require_artifacts: false,
+                proof_urls: Vec::new(),
+                proof_fresh_verifier: false,
+                proof_protected: Vec::new(),
             };
             let results = run_batch(items, base_cfg, workers);
             let mut ok_list = Vec::new();
@@ -3719,6 +3794,11 @@ fn print_run_preview(p: &RunPreview) {
                     no_lessons: cp.as_ref().map(|c| c.config.no_lessons).unwrap_or(false),
                     skills: cp.as_ref().map(|c| c.config.skills.clone()).unwrap_or_default(),
                     safety: cp.as_ref().map(|c| c.config.safety).unwrap_or_default(),
+                    proof_verify: cp.as_ref().map(|c| c.config.proof_verify).unwrap_or(false),
+                    proof_require_artifacts: cp.as_ref().map(|c| c.config.proof_require_artifacts).unwrap_or(false),
+                    proof_urls: cp.as_ref().map(|c| c.config.proof_urls.clone()).unwrap_or_default(),
+                    proof_fresh_verifier: cp.as_ref().map(|c| c.config.proof_fresh_verifier).unwrap_or(false),
+                    proof_protected: cp.as_ref().map(|c| c.config.proof_protected.clone()).unwrap_or_default(),
                 }) {
                     Ok(s) => println!("[{}] {} — {}", s.status.to_uppercase(), s.run_id, s.summary),
                     Err(e) => {
@@ -4750,6 +4830,11 @@ mod tests {
             require_check: false,
             no_lessons: false,
             skills: Vec::new(),
+            proof_verify: false,
+            proof_require_artifacts: false,
+            proof_urls: Vec::new(),
+            proof_fresh_verifier: false,
+            proof_protected: Vec::new(),
         })
         .unwrap();
         assert_eq!(sum.status, "awaiting_approval");

@@ -6092,6 +6092,7 @@ fn preview_endpoints_for_view(view: &str) -> Option<&'static [&'static str]> {
             "/api/dots/eva/messages?thread_id=th-morning",
             "/api/approvals?status=pending",
         ]),
+        "work" => Some(&["/api/local/work-sessions", "/api/local/presets"]),
         "templates" => Some(&["/api/local/templates"]),
         "runs" => Some(&["/api/runs"]),
         "sessions" => Some(&["/api/local/sessions"]),
@@ -6121,6 +6122,11 @@ fn preview_json_is_non_empty(path: &str, v: &Value) -> bool {
         "/api/runs" => v["runs"].as_array().is_some_and(|a| !a.is_empty()),
         "/api/routines/custom" => v["routines"].as_array().is_some_and(|a| !a.is_empty()),
         "/api/local/factories" => v["factories"].as_array().is_some_and(|a| !a.is_empty()),
+        "/api/local/work-sessions" => {
+            v["projects"].as_array().is_some_and(|a| !a.is_empty())
+                && v["sessions"].as_array().is_some_and(|a| !a.is_empty())
+        }
+        "/api/local/presets" => v["presets"].as_array().is_some_and(|a| !a.is_empty()),
         "/api/local/templates" => v["templates"].as_array().is_some_and(|a| !a.is_empty()),
         "/api/local/hardware" => v.as_object().is_some_and(|o| !o.is_empty()),
         "/api/local/doctor" => v["rows"].as_array().is_some_and(|a| !a.is_empty()),
@@ -6899,11 +6905,12 @@ fn three_levels_chat_work_build_in_headless_browser() {
       issues.push("NothingSetUp should not persist implicit level");
     }
     const chatRoutes = visibleRoutes("#rail-nav a[data-route]");
-    if (chatRoutes.join(",") !== "first-steps,chat,templates,models,settings") {
-      issues.push("NothingSetUp sidebar routes expected first-steps,chat,templates,models,settings, got " + chatRoutes.join(","));
+    if (chatRoutes.join(",") !== "chat,work,factories,first-steps,templates,models,settings") {
+      issues.push("NothingSetUp sidebar routes expected chat,work,factories,first-steps,templates,models,settings, got " + chatRoutes.join(","));
     }
-    if (visibleHeadings().length !== 0) {
-      issues.push("Chat level should have no sidebar headings, got " + visibleHeadings().join(","));
+    const headingsAtChat = visibleHeadings();
+    if (headingsAtChat.join(",") !== "Tools & System") {
+      issues.push("Essentials level should show Tools & System heading, got " + headingsAtChat.join(","));
     }
     const showMore = document.getElementById("rail-show-more");
     if (!showMore || showMore.hidden) {
@@ -6949,15 +6956,15 @@ fn three_levels_chat_work_build_in_headless_browser() {
     const routes = Array.from(document.querySelectorAll("#rail-nav a[data-route]"))
       .filter((el) => !el.hidden)
       .map((el) => el.dataset.route);
-    const expected = "chat,templates,models,settings,runs,sessions,routines,factories,packs,plugins,machines,computer,terminal";
+    const expected = "chat,work,factories,runs,sessions,routines,templates,packs,plugins,models,machines,computer,terminal,settings";
     if (routes.join(",") !== expected) {
       issues.push("AllDone sidebar routes expected " + expected + ", got " + routes.join(","));
     }
-    const headings = Array.from(document.querySelectorAll("#rail-nav [data-level-heading]"))
+    const headings = Array.from(document.querySelectorAll("#rail-nav .nav-group-label"))
       .filter((el) => !el.hidden)
       .map((el) => el.textContent.trim());
-    if (headings.join(",") !== "Chat,Work") {
-      issues.push("AllDone headings expected Chat,Work, got " + headings.join(","));
+    if (headings.join(",") !== "Spaces,Tools & System") {
+      issues.push("AllDone headings expected Spaces,Tools & System, got " + headings.join(","));
     }
 "##;
 
@@ -7023,7 +7030,7 @@ fn three_levels_chat_work_build_in_headless_browser() {
         "Routines opened with hidden-view banner",
       );
       const bannerText = document.getElementById("level-hidden-banner").textContent || "";
-      if (!bannerText.includes("This is part of Work. Show it in the side bar?")) {
+      if (!bannerText.includes("This tool is not in your side bar yet. Show it under Tools & System?")) {
         issues.push("Unexpected hidden-view banner text: " + bannerText);
       }
       if (localStorage.getItem("eva.level") !== "chat") {
@@ -7197,18 +7204,18 @@ fn factories_wizard_node_view_and_levels_in_headless_browser() {
 
     await waitForState(() => document.getElementById("settings-level-panel"), "Settings loaded");
 
-    // 1. Factories nav item hidden at Chat level, visible at Work and Build levels.
+    // 1. Build (Factories) is one of the 3 always-visible primary spaces at every tool level.
     document.querySelector('button[data-level-choice="chat"]').click();
     await waitForState(() => document.documentElement.dataset.level === "chat", "switched to chat");
     const navFactories = document.getElementById("nav-factories");
-    if (!navFactories || !navFactories.hidden) {
-      issues.push("Factories nav item must be hidden at Chat level");
+    if (!navFactories || navFactories.hidden) {
+      issues.push("Build (Factories) primary space nav item must always be visible");
     }
 
     document.querySelector('button[data-level-choice="work"]').click();
     await waitForState(() => document.documentElement.dataset.level === "work", "switched to work");
     if (navFactories.hidden) {
-      issues.push("Factories nav item must be visible at Work level");
+      issues.push("Build (Factories) nav item must remain visible at All tools level");
     }
 
     window.location.hash = "#/factories";
@@ -8173,10 +8180,14 @@ fn ux_upgrade_elements_present_and_safe() {
         .expect("utf-8 index.html");
     for needle in [
         "id=\"signin-remember\"",
-        "id=\"rail-mode-switcher\"",
-        "data-rail-level=\"chat\"",
-        "data-rail-level=\"work\"",
-        "data-rail-level=\"build\"",
+        "id=\"nav-chat\"",
+        "id=\"nav-work\"",
+        "id=\"nav-factories\"",
+        "data-space=\"chat\"",
+        "data-space=\"work\"",
+        "data-space=\"build\"",
+        "id=\"nav-work-badge\"",
+        "id=\"bar-work-badge\"",
         "id=\"cmd-palette\"",
         "id=\"cmd-palette-btn\"",
         "eva setup token --copy",
@@ -8247,35 +8258,38 @@ fn ux_upgrade_mode_switcher_command_palette_and_maintenance_in_headless_browser(
       }
     }
 
-    // 1. Rail mode switcher (tested on desktop & tablet widths where rail is visible)
-    const switcher = document.getElementById("rail-mode-switcher");
-    if (!switcher) {
-      issues.push("missing #rail-mode-switcher");
-    } else if (window.innerWidth >= 720) {
-      const chatBtn = switcher.querySelector('[data-rail-level="chat"]');
-      const workBtn = switcher.querySelector('[data-rail-level="work"]');
-      const buildBtn = switcher.querySelector('[data-rail-level="build"]');
+    // 1. Primary 3 spaces (Chat, Work, Build) are always visible in the rail on desktop & tablet
+    if (window.innerWidth >= 720) {
+      for (const spaceId of ["nav-chat", "nav-work", "nav-factories"]) {
+        const node = document.getElementById(spaceId);
+        if (!node || node.hidden) {
+          issues.push("primary space nav item missing or hidden: " + spaceId);
+        }
+      }
+      const chatChoice = document.querySelector('button[data-level-choice="chat"]');
+      const workChoice = document.querySelector('button[data-level-choice="work"]');
+      const buildChoice = document.querySelector('button[data-level-choice="build"]');
       const showMore = document.getElementById("rail-show-more");
-      chatBtn.click();
+      chatChoice?.click();
       await waitForState(
-        () => chatBtn.getAttribute("aria-pressed") === "true" && showMore && !showMore.hidden,
-        "Chat mode active and Show more visible",
+        () => document.documentElement.dataset.level === "chat" && showMore && !showMore.hidden,
+        "Essentials tool level active and Show more tools visible",
       );
-      workBtn.click();
+      workChoice?.click();
       await waitForState(
-        () => workBtn.getAttribute("aria-pressed") === "true" && !document.getElementById("nav-runs").hidden,
-        "Work mode active and Runs nav visible",
+        () => document.documentElement.dataset.level === "work" && !document.getElementById("nav-runs").hidden,
+        "All tools level active and Runs nav visible",
       );
-      buildBtn.click();
+      buildChoice?.click();
       await waitForState(
-        () => buildBtn.getAttribute("aria-pressed") === "true" && showMore && showMore.hidden,
-        "Build mode active and Show more hidden",
+        () => document.documentElement.dataset.level === "build" && showMore && showMore.hidden,
+        "Everything level active and Show more tools hidden",
       );
-      chatBtn.click();
-      await waitForState(() => chatBtn.getAttribute("aria-pressed") === "true", "Reset to Chat mode");
+      chatChoice?.click();
+      await waitForState(() => document.documentElement.dataset.level === "chat", "Reset to Essentials level");
     }
 
-    // 2. Command palette: open via button, filter, keyboard nav, auto-promote to Work view
+    // 2. Command palette: open via button, filter, keyboard nav, auto-promote hidden tool route
     const palette = document.getElementById("cmd-palette");
     const paletteBtn = document.getElementById("cmd-palette-btn");
     const paletteInput = document.getElementById("cmd-palette-input");
@@ -8285,19 +8299,19 @@ fn ux_upgrade_mode_switcher_command_palette_and_maintenance_in_headless_browser(
       paletteBtn.click();
       await waitForState(() => palette.open, "Command palette opened via header button");
 
-      paletteInput.value = "factories";
+      paletteInput.value = "routines";
       paletteInput.dispatchEvent(new Event("input", { bubbles: true }));
       await waitForState(
         () => document.querySelectorAll('#cmd-palette-list [role="option"]').length === 1,
-        "Command palette filtered to Factories",
+        "Command palette filtered to Routines",
       );
       paletteInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
       await waitForState(
-        () => !palette.open && window.location.hash === "#/factories",
-        "Command palette jumped to #/factories",
+        () => !palette.open && window.location.hash === "#/routines",
+        "Command palette jumped to #/routines",
       );
       if (document.documentElement.dataset.level !== "work" && document.documentElement.dataset.level !== "build") {
-        issues.push("Jumping to Work view from Chat did not promote level: " + document.documentElement.dataset.level);
+        issues.push("Jumping to hidden tool view from Essentials did not promote level: " + document.documentElement.dataset.level);
       }
 
       // Open via Ctrl+K, navigate with ArrowDown, close with Escape
@@ -8312,7 +8326,7 @@ fn ux_upgrade_mode_switcher_command_palette_and_maintenance_in_headless_browser(
       await waitForState(() => !palette.open, "Command palette closed via Escape");
     }
 
-    // 3. Responsive overflow check across 1280px, 1024px, and 390px
+    // 3. Responsive overflow check across 1280px, 1024px, 390px, and 375px
     if (document.documentElement.scrollWidth > window.innerWidth + 1) {
       issues.push("Horizontal overflow at " + window.innerWidth + "px: scrollWidth=" + document.documentElement.scrollWidth);
     }
@@ -8324,7 +8338,7 @@ fn ux_upgrade_mode_switcher_command_palette_and_maintenance_in_headless_browser(
         "/ux-upgrade-driver.js",
         driver_js,
         "ux-upgrade-result",
-        &[("1280,800", false), ("1024,768", false), ("390,844", true)],
+        &[("1280,800", false), ("1024,768", false), ("390,844", true), ("375,667", false)],
         15000,
     );
 }
@@ -10092,6 +10106,8 @@ fn new_run_form_and_reply_box_in_headless_browser() {
     );
 }
 
+
+
 #[test]
 fn run_approval_card_offers_folder_and_agent_with_labels_and_plain_words() {
     let view = web_text("ui/view-chat.js");
@@ -10321,6 +10337,8 @@ fn run_approval_card_folder_and_agent_in_headless_browser() {
         20000,
     );
 }
+
+
 
 #[test]
 fn terminal_and_new_ui_assets_are_embedded_safe_and_valid_js() {
@@ -10728,31 +10746,27 @@ fn chat_composer_control_strip_agents_and_quick_run_contract() {
     let chat_css = std::str::from_utf8(eva_web::asset("css/chat.css").unwrap().bytes)
         .expect("utf-8 chat.css");
 
-    // 1. #chat-controls-bar is mounted inside .chat-composer-wrap right above the composer form
+    // 1. Lean composer: single compact footer row inside .chat-composer-wrap (no 6-layer stack)
     let wrap_pos = chat_js
         .find(r#"{ class: "chat-composer-wrap" }"#)
         .expect("view-chat.js must render .chat-composer-wrap");
-    let wrap_tail = &chat_js[wrap_pos..wrap_pos + 320];
+    let wrap_tail = &chat_js[wrap_pos..wrap_pos + 160];
     assert!(
-        wrap_tail.contains("controlsBar") && wrap_tail.contains("form"),
-        "controlsBar must be mounted inside .chat-composer-wrap right above form:\n{wrap_tail}"
+        wrap_tail.contains("noModelBar") && wrap_tail.contains("form") && !wrap_tail.contains("controlsBar") && !wrap_tail.contains("quickRunPanel"),
+        "lean composer must mount only noModelBar + form inside .chat-composer-wrap:\n{wrap_tail}"
     );
     for id in [
-        "chat-controls-bar",
-        "chat-mode-pills",
-        "chat-engine-pills",
-        "chat-quick-run-btn",
-        "chat-quick-run-panel",
-        "chat-quick-run-task",
-        "chat-quick-run-profile",
-        "chat-quick-run-folder",
-        "chat-quick-run-submit",
-        "chat-quick-run-notice",
+        "chat-composer-footer",
+        "chat-composer-project",
+        "chat-composer-engine",
+        "chat-open-work",
+        "chat-send-btn",
+        "chat-stop-btn",
     ] {
         assert!(chat_js.contains(id), "view-chat.js missing #{id}");
     }
 
-    // 2. app.js eagerly loads harness settings on Chat route entry and handles all chat engines
+    // 2. app.js eagerly loads harness settings on Chat route entry, handles all chat engines, and wires stopChat
     let chat_route_pos = app_js
         .find(r#"} else if (state.route.name === "chat") {"#)
         .expect("chat route branch in app.js");
@@ -10761,6 +10775,7 @@ fn chat_composer_control_strip_agents_and_quick_run_contract() {
         chat_route_slice.contains("loadHarnessSettings({ silent: true })"),
         "Chat route must eagerly call loadHarnessSettings({{ silent: true }}):\n{chat_route_slice}"
     );
+    assert!(app_js.contains("stopChat("), "app.js must call stopChat() on stop");
     for eng in ["harness", "freehand", "omp", "claude", "codex", "agy", "classic"] {
         assert!(app_js.contains(&format!("\"{eng}\"")), "app.js missing chat engine {eng}");
     }
@@ -10769,9 +10784,9 @@ fn chat_composer_control_strip_agents_and_quick_run_contract() {
     assert!(settings_js.contains("id: \"settings-connected-agents\""));
     assert!(settings_js.contains("harnessChatEngineChoices"));
 
-    // 4. Responsive wrapping CSS prevents overflow at 390px phone width
-    assert!(chat_css.contains(".chat-controls-bar") && chat_css.contains("max-width: 100%"));
-    assert!(chat_css.contains(".chat-quick-run-card") && chat_css.contains("minmax(min(100%, 210px), 1fr)"));
+    // 4. Lean responsive composer CSS without gradients
+    assert!(chat_css.contains(".chat-composer-footer") && chat_css.contains(".chat-composer-select"));
+    assert!(!chat_css.contains("gradient("), "chat.css must not use gradients");
 
     // 5. Node.js ESM unit tests for dynamic agent filtering, fallback, quick run choices, and settings choices
     let has_node = Command::new("node")
@@ -10956,9 +10971,9 @@ globalThis.document = {{
 
 const root = new MiniNode("DIV");
 let switchedTo = "";
-let submittedQuickRun = false;
+let pickedProject = "";
 
-// First paint (harnessSettings === null): bar still mounts inside .chat-composer-wrap with fallback agents
+// First paint (harnessSettings === null): lean footer mounts inside .chat-composer with fallback agents
 chat.renderChat(root, {{
   loading: false,
   dots: [{{ id: "eva", name: "Eva", role: "Assistant", enabled: true }}],
@@ -10979,12 +10994,14 @@ chat.renderChat(root, {{
 }});
 const firstWrap = root.find((n) => n.className.split(" ").includes("chat-composer-wrap"));
 assert.ok(firstWrap, "first paint must render .chat-composer-wrap");
-const firstBar = firstWrap.find((n) => n.id === "chat-controls-bar");
-assert.ok(firstBar, "#chat-controls-bar must be mounted inside .chat-composer-wrap on first paint");
-const firstEngineIds = firstBar.findAll((n) => n.getAttribute("data-chat-engine")).map((n) => n.getAttribute("data-chat-engine"));
+assert.equal(firstWrap.find((n) => n.id === "chat-controls-bar"), null, "lean composer must not mount #chat-controls-bar");
+const firstEngineSel = firstWrap.find((n) => n.id === "chat-composer-engine");
+assert.ok(firstEngineSel, "#chat-composer-engine must mount inside lean composer on first paint");
+const firstEngineIds = firstEngineSel.findAll((n) => n.tagName === "OPTION").map((o) => o.value);
 assert.deepEqual(firstEngineIds, ["harness", "freehand"]);
+assert.equal(firstWrap.find((n) => n.id === "chat-open-work").getAttribute("href"), "#/work");
 
-// Loaded state with connected agents + open Quick Run panel
+// Loaded state with connected agents + active project
 chat.renderChat(root, {{
   loading: false,
   dots: [{{ id: "eva", name: "Eva", role: "Assistant", enabled: true }}],
@@ -10995,15 +11012,11 @@ chat.renderChat(root, {{
   messages: [],
   approvals: [],
   runRoute: sampleRoute,
-  chatMode: "plan",
+  chatMode: "chat",
   chatEngine: "freehand",
   harnessSettings: sampleHarness,
   onChangeChatEngine: (eng) => {{ switchedTo = eng; }},
-  quickRun: {{ open: true, task: "Audit retry tests", profile: "auto", workflow: "explain-loop", folder: "" }},
-  onToggleQuickRun: () => {{}},
-  onChangeQuickRun: () => {{}},
-  onSubmitQuickRun: () => {{ submittedQuickRun = true; }},
-  onCloseQuickRun: () => {{}},
+  onPickThreadProject: (_th, pid) => {{ pickedProject = pid; }},
   onSelectDot: () => {{}},
   onSelectThread: () => {{}},
   onNewThread: () => {{}},
@@ -11013,45 +11026,18 @@ chat.renderChat(root, {{
   onRetry: () => {{}},
 }});
 const wrap = root.find((n) => n.className.split(" ").includes("chat-composer-wrap"));
-const barIdx = wrap.children.findIndex((c) => c.id === "chat-controls-bar");
-const formIdx = wrap.children.findIndex((c) => c.className.split(" ").includes("chat-composer"));
-assert.ok(barIdx >= 0 && formIdx > barIdx, "#chat-controls-bar must sit directly above .chat-composer inside .chat-composer-wrap");
-const engineBtns = wrap.findAll((n) => n.getAttribute("data-chat-engine"));
-assert.deepEqual(engineBtns.map((b) => b.getAttribute("data-chat-engine")), ["harness", "freehand", "omp", "claude", "agy"]);
-const ompBtn = engineBtns.find((b) => b.getAttribute("data-chat-engine") === "omp");
-assert.ok(ompBtn.find((n) => n.className.includes("is-ready")), "ready agent pill must have green dot");
-ompBtn.click();
+const engineSel = wrap.find((n) => n.id === "chat-composer-engine");
+const engineOpts = engineSel.findAll((n) => n.tagName === "OPTION").map((o) => o.value);
+assert.deepEqual(engineOpts, ["harness", "freehand", "omp", "claude", "agy"]);
+for (const fn of engineSel.listeners.get("change") || []) fn({{ target: {{ value: "omp" }} }});
 assert.equal(switchedTo, "omp");
+const projSel = wrap.find((n) => n.id === "chat-composer-project");
+assert.ok(projSel, "#chat-composer-project must render when projects are available");
+for (const fn of projSel.listeners.get("change") || []) fn({{ target: {{ value: "" }} }});
+assert.equal(pickedProject, "");
+assert.equal(wrap.find((n) => n.id === "chat-open-work").getAttribute("href"), "#/work/p/p_web");
 const signinLink = wrap.find((n) => n.id === "chat-agent-signin-link");
 assert.ok(signinLink && String(signinLink.getAttribute("href") || "").includes("#/terminal?preset=freehand-login-chatgpt"), "freehand needs sign-in link");
-const qrPanel = wrap.find((n) => n.id === "chat-quick-run-panel");
-assert.ok(qrPanel, "quick run panel must render inside composer wrap when open");
-assert.equal(qrPanel.find((n) => n.id === "chat-quick-run-task").value, "Audit retry tests");
-const qrForm = qrPanel.find((n) => n.id === "chat-quick-run-form");
-for (const fn of qrForm.listeners.get("submit") || []) fn({{ preventDefault() {{}} }});
-assert.equal(submittedQuickRun, true);
-
-// Launched quick run notice shows link to live run card
-chat.renderChat(root, {{
-  loading: false,
-  dots: [{{ id: "eva", name: "Eva", role: "Assistant", enabled: true }}],
-  activeDotId: "eva",
-  threads: [],
-  messages: [],
-  approvals: [],
-  harnessSettings: sampleHarness,
-  quickRun: {{ open: false, launched: {{ runId: "run-20261203-170100-new1", folderName: "web-app", message: "Started a run in web-app." }} }},
-  onToggleQuickRun: () => {{}},
-  onSelectDot: () => {{}},
-  onSelectThread: () => {{}},
-  onNewThread: () => {{}},
-  onDraftChange: () => {{}},
-  onSend: () => {{}},
-  onStop: () => {{}},
-  onRetry: () => {{}},
-}});
-const launchedLink = root.find((n) => n.id === "chat-quick-run-link");
-assert.ok(launchedLink && launchedLink.getAttribute("href") === "#/runs/run-20261203-170100-new1", "launched notice must link to live run");
 
 // Settings renders all available_agents including run-only Pi CLI
 const settingsRoot = new MiniNode("DIV");
@@ -11100,42 +11086,46 @@ fn chat_composer_strip_and_quick_run_in_headless_browser() {
       }
     };
 
-    // 1. Wait for eager GET /api/settings/harness to populate connected agents inside .chat-composer-wrap
+    // 1. Wait for eager GET /api/settings/harness to populate lean composer footer selects
     await waitForState(
-      () => Boolean(document.querySelector('.chat-composer-wrap #chat-controls-bar #chat-engine-pills button[data-chat-engine="omp"]')),
-      "connected daemon agents mounted in composer bar"
+      () => Boolean(document.querySelector('#chat-composer-engine option[value="omp"]')),
+      "connected daemon agents mounted in lean composer footer"
     );
 
     const wrap = document.querySelector(".chat-composer-wrap");
-    const bar = byId("chat-controls-bar");
-    const form = document.querySelector(".chat-composer");
-    if (!wrap || !bar || !wrap.contains(bar)) {
-      issues.push("#chat-controls-bar must render inside .chat-composer-wrap");
+    const footer = byId("chat-composer-footer");
+    if (!wrap || !footer || !wrap.contains(footer)) {
+      issues.push("#chat-composer-footer must render inside .chat-composer-wrap");
     }
-    if (bar && form && !(bar.compareDocumentPosition(form) & Node.DOCUMENT_POSITION_FOLLOWING)) {
-      issues.push("#chat-controls-bar must appear directly above .chat-composer");
+    if (byId("chat-controls-bar") || byId("chat-mode-pills") || byId("chat-quick-run-panel")) {
+      issues.push("lean chat must not render old multi-layer controls bar or quick-run panel");
     }
 
-    const renderedEngines = Array.from(document.querySelectorAll("#chat-engine-pills button[data-chat-engine]"))
-      .map((b) => b.getAttribute("data-chat-engine"));
+    const renderedEngines = Array.from(document.querySelectorAll("#chat-composer-engine option"))
+      .map((o) => o.value);
     for (const id of ["harness", "freehand", "omp", "claude", "codex", "agy"]) {
-      if (!renderedEngines.includes(id)) issues.push("missing connected agent pill: " + id + " (got " + renderedEngines.join(",") + ")");
+      if (!renderedEngines.includes(id)) issues.push("missing connected agent option: " + id + " (got " + renderedEngines.join(",") + ")");
     }
     if (renderedEngines.includes("pi")) {
       issues.push("run-only pi agent must not show in chat agent selector");
     }
-    if (!document.querySelector('button[data-chat-engine="omp"] .chat-agent-dot.is-ready')) {
-      issues.push("ready agent must render green ready dot");
+    if (!byId("chat-composer-project")) {
+      issues.push("missing #chat-composer-project select in lean footer");
+    }
+    if (!byId("chat-open-work") || !(byId("chat-open-work").getAttribute("href") || "").startsWith("#/work")) {
+      issues.push("missing #chat-open-work link to #/work");
     }
     noOverflow("chat initial");
 
-    // 2. One-click switch to OMP and FreeHand (showing sign-in terminal link)
-    document.querySelector('#chat-engine-pills button[data-chat-engine="omp"]')?.click();
-    await waitForState(
-      () => document.querySelector('#chat-engine-pills button[data-chat-engine="omp"]')?.getAttribute("aria-pressed") === "true",
-      "omp selected"
-    );
-    document.querySelector('#chat-engine-pills button[data-chat-engine="freehand"]')?.click();
+    // 2. Switch to OMP and FreeHand via compact select (showing sign-in terminal link for FreeHand)
+    const engSel = byId("chat-composer-engine");
+    engSel.value = "omp";
+    engSel.dispatchEvent(new Event("change", { bubbles: true }));
+    await waitForState(() => byId("chat-composer-engine")?.value === "omp", "omp selected");
+
+    const engSel2 = byId("chat-composer-engine");
+    engSel2.value = "freehand";
+    engSel2.dispatchEvent(new Event("change", { bubbles: true }));
     await waitForState(
       () => Boolean(byId("chat-agent-signin-link")),
       "freehand sign-in terminal link shown"
@@ -11146,33 +11136,7 @@ fn chat_composer_strip_and_quick_run_in_headless_browser() {
     }
     noOverflow("chat after agent switch");
 
-    // 3. Quick Run composer pre-fills current draft and launches via POST /api/wb/launch
-    const chatInput = byId("chat-input");
-    chatInput.value = "Audit retry backoff tests";
-    chatInput.dispatchEvent(new Event("input", { bubbles: true }));
-
-    byId("chat-quick-run-btn")?.click();
-    await waitForState(() => Boolean(byId("chat-quick-run-panel") && byId("chat-quick-run-folder")?.options.length > 0), "quick run panel loaded");
-    if (byId("chat-quick-run-task")?.value !== "Audit retry backoff tests") {
-      issues.push("quick run task not pre-filled from composer draft: " + byId("chat-quick-run-task")?.value);
-    }
-    if (byId("chat-quick-run-profile")?.value !== "auto") {
-      issues.push("quick run profile should default to auto, got " + byId("chat-quick-run-profile")?.value);
-    }
-    if (!byId("chat-quick-run-wf-explain-loop")?.checked) {
-      issues.push("explain-loop should be default recommended workflow");
-    }
-    noOverflow("quick run open");
-
-    byId("chat-quick-run-submit")?.click();
-    await waitForState(() => Boolean(byId("chat-quick-run-notice") && !byId("chat-quick-run-panel")), "quick run launched");
-    const runHref = byId("chat-quick-run-link")?.getAttribute("href") || "";
-    if (!runHref.startsWith("#/runs")) {
-      issues.push("launched notice missing runs link: " + runHref);
-    }
-    noOverflow("quick run launched");
-
-    // 4. Settings displays all connected daemon agents including Pi CLI
+    // 3. Settings displays all connected daemon agents including Pi CLI
     window.location.hash = "#/settings";
     await waitForState(() => Boolean(byId("settings-connected-agents")), "settings connected agents rendered");
     const settingsAgents = Array.from(document.querySelectorAll('#settings-connected-agents [data-available-agent]'))
@@ -11190,7 +11154,7 @@ fn chat_composer_strip_and_quick_run_in_headless_browser() {
         "/chat-composer-flow.js",
         driver,
         "chat-composer-flow-result",
-        &[("1280,800", false), ("390,844", true)],
+        &[("1280,800", false), ("375,667", true)],
         20000,
     );
 }
@@ -11506,10 +11470,9 @@ assert.ok(lbImg && lbImg.src.startsWith("data:image/png;base64,"));
 lightbox.find((n) => n.id === "chat-lightbox-close").click();
 assert.equal(lightbox.open, false);
 
-// 4. Chat 4-mode pills (including Freeform) + Empty Chat readiness chips & 4 starter cards
+// 4. Lean empty Chat: no readiness wall or 4-card starter stack; clean footer with Open in Work link
 const chatRoot = new MiniNode("DIV");
 bodyNode.append(chatRoot);
-let pickedStarter = null;
 const sampleHarness = {{
   chat_engine: "freehand",
   chat_mode: "freeform",
@@ -11532,7 +11495,6 @@ chat.renderChat(chatRoot, {{
   chatMode: "freeform",
   chatEngine: "freehand",
   harnessSettings: sampleHarness,
-  onPickStarterFlow: (f) => {{ pickedStarter = f; }},
   onSelectDot: () => {{}},
   onSelectThread: () => {{}},
   onNewThread: () => {{}},
@@ -11541,19 +11503,10 @@ chat.renderChat(chatRoot, {{
   onStop: () => {{}},
   onRetry: () => {{}},
 }});
-const modeIds = chatRoot.findAll((n) => n.getAttribute("data-chat-mode")).map((n) => n.getAttribute("data-chat-mode"));
-assert.deepEqual(modeIds, ["chat", "freeform", "plan", "build"]);
-assert.equal(chatRoot.find((n) => n.getAttribute("data-chat-mode") === "freeform").getAttribute("aria-pressed"), "true");
-assert.ok(chatRoot.find((n) => n.id === "chat-readiness-strip"), "empty chat must render live readiness strip");
-const starterBtns = chatRoot.findAll((n) => n.getAttribute("data-starter-id"));
-assert.deepEqual(starterBtns.map((b) => b.getAttribute("data-starter-id")), [
-  "render-3d-scene",
-  "plan-with-choices",
-  "run-freeform-task",
-  "inspect-plugins",
-]);
-starterBtns[0].click();
-assert.equal(pickedStarter && pickedStarter.mode, "freeform");
+assert.equal(chatRoot.find((n) => n.id === "chat-readiness-strip"), null, "lean empty chat must not render readiness strip");
+assert.equal(chatRoot.find((n) => n.id === "chat-starter-cards"), null, "lean empty chat must not render 4-card starter wall");
+assert.ok(chatRoot.find((n) => n.id === "chat-composer-footer"), "lean chat must render #chat-composer-footer");
+assert.ok(chatRoot.find((n) => n.id === "chat-open-work"), "lean chat must render #chat-open-work link");
 
 // 5. Settings Vertex provider + Freeform default mode + Vertex terminal sign-in link
 const settingsRoot = new MiniNode("DIV");
@@ -11622,14 +11575,9 @@ fn phase4_artifacts_lightbox_freeform_vertex_in_headless_browser() {
       }
     };
 
-    // 1. Freeform mode pill present and selectable above composer
-    await waitForState(() => Boolean(document.querySelector('#chat-mode-pills button[data-chat-mode="freeform"]')), "freeform pill mounted");
-    document.querySelector('#chat-mode-pills button[data-chat-mode="freeform"]')?.click();
-    await waitForState(
-      () => document.querySelector('#chat-mode-pills button[data-chat-mode="freeform"]')?.getAttribute("aria-pressed") === "true",
-      "freeform selected"
-    );
-    noOverflow("freeform selected");
+    // 1. Lean composer footer mounted
+    await waitForState(() => Boolean(byId("chat-composer-footer") && byId("chat-input")), "lean composer mounted");
+    noOverflow("lean composer ready");
 
     // 2. Send a 3D render prompt -> verify CSP-safe data:image/png hydration & naturalWidth > 0 + lightbox
     const input = byId("chat-input");
@@ -11687,6 +11635,8 @@ fn phase4_artifacts_lightbox_freeform_vertex_in_headless_browser() {
         20000,
     );
 }
+
+
 
 #[test]
 fn preview_serves_session_allow_approval_and_endpoints() {
@@ -12242,3 +12192,197 @@ fn session_allow_approval_flow_in_headless_browser() {
         20000,
     );
 }
+
+#[test]
+fn csp_and_anti_slop_craft_rules() {
+    for path in eva_web::asset_paths() {
+        if path.starts_with("ui/") && path.ends_with(".js") {
+            let src = std::str::from_utf8(eva_web::asset(path).expect(path).bytes)
+                .expect("utf-8 js");
+            for forbidden in [
+                ".style.",
+                "cssText",
+                "style=",
+                "innerHTML",
+                "outerHTML",
+                "insertAdjacentHTML",
+                "document.write",
+            ] {
+                assert!(
+                    !src.contains(forbidden),
+                    "strict CSP violation in {path}: must not contain `{forbidden}`"
+                );
+            }
+        }
+    }
+
+    let html = std::str::from_utf8(eva_web::asset("index.html").expect("index.html").bytes)
+        .expect("utf-8 index.html");
+    assert!(
+        !html.contains("style="),
+        "index.html must not contain inline style= attributes"
+    );
+
+    for css_path in [
+        "css/rail.css",
+        "css/shell.css",
+        "css/chat.css",
+        "css/work.css",
+        "css/factories.css",
+        "css/projects.css",
+    ] {
+        let css = std::str::from_utf8(eva_web::asset(css_path).expect(css_path).bytes)
+            .expect("utf-8 css");
+        assert!(
+            !css.contains("gradient("),
+            "anti-AI-slop rule: {css_path} must not use CSS gradients"
+        );
+        for (idx, line) in css.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("/*") || trimmed.starts_with('*') {
+                continue;
+            }
+            // No hex colors outside css/tokens.css
+            let bytes = trimmed.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'#' {
+                    let prev_ok = i == 0 || matches!(bytes[i - 1], b' ' | b':' | b',' | b'(');
+                    let hex_len = bytes[i + 1..]
+                        .iter()
+                        .take_while(|b| b.is_ascii_hexdigit())
+                        .count();
+                    if prev_ok && matches!(hex_len, 3 | 4 | 6 | 8) {
+                        let after_ok = i + 1 + hex_len >= bytes.len()
+                            || !bytes[i + 1 + hex_len].is_ascii_alphanumeric();
+                        assert!(
+                            !after_ok,
+                            "{css_path}:{} uses raw hex color outside tokens.css: {trimmed}",
+                            idx + 1
+                        );
+                    }
+                }
+                i += 1;
+            }
+            // No raw pixel font-size declarations (must use --text-* tokens)
+            if let Some(rest) = trimmed.strip_prefix("font-size:") {
+                let val = rest.trim().trim_end_matches(';').trim();
+                assert!(
+                    !val.ends_with("px"),
+                    "{css_path}:{} uses raw px font-size ({val}); use a --text-* token",
+                    idx + 1
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn keyboard_question_nav_and_chat_stop_in_headless_browser() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!(
+            "Skipping keyboard_question_nav_and_chat_stop_in_headless_browser: no headless browser installed"
+        );
+        return;
+    };
+
+    // 1. Verify POST /api/dots/eva/stop in preview returns ok: true
+    let handle = spawn_preview_ready(PreviewScenario::Default);
+    let addr = handle.addr();
+    let (status, _, body) = http_post(addr, "/api/dots/eva/stop", r#"{"thread_id":"th-morning"}"#);
+    assert!(status.contains("200"), "POST /api/dots/eva/stop returned {status}: {body}");
+    let stop_json: Value = serde_json::from_str(&body).expect("valid stop JSON");
+    assert_eq!(stop_json["ok"], true);
+    assert_eq!(stop_json["dot_id"], "eva");
+    assert_eq!(stop_json["thread_id"], "th-morning");
+    handle.stop();
+
+    // 2. Verify keyboard question navigation (ArrowDown, 1-9, o, Enter) + Chat Stop POST /api/dots/eva/stop
+    let driver = r##"
+    const stopCalls = [];
+    const origFetch = window.fetch.bind(window);
+    window.fetch = (input, init) => {
+      const url = typeof input === "string" ? input : (input && input.url) || "";
+      const method = (init && init.method ? init.method : "GET").toUpperCase();
+      if (method === "POST" && url.includes("/api/dots/") && url.endsWith("/stop")) {
+        stopCalls.push(url);
+      }
+      return origFetch(input, init);
+    };
+
+    // Mount buildChoiceQuestionCard directly and exercise ArrowDown, 1-9, o, and Enter keys
+    const { buildChoiceQuestionCard } = await import("/ui/components.js");
+    let submitted = null;
+    const card = buildChoiceQuestionCard({
+      id: "kb-test",
+      title: "Choose build target",
+      message: "Which target should run?",
+      options: ["Unit tests", "Integration tests", "Full workspace"],
+      allowCustom: true,
+      onSubmit: (ans) => { submitted = ans; },
+    });
+    document.body.append(card);
+    const radios = Array.from(card.querySelectorAll("input.question-option-input"));
+    if (radios.length < 3) {
+      issues.push("expected at least 3 choice inputs, got " + radios.length);
+    } else {
+      radios[0].focus();
+      radios[0].dispatchEvent(new KeyboardEvent("keydown", { key: "2", bubbles: true, cancelable: true }));
+      if (!radios[1].checked) issues.push("pressing 2 did not select option 2");
+      radios[1].dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+      if (!radios[2].checked) issues.push("pressing ArrowDown did not advance to option 3");
+      radios[2].dispatchEvent(new KeyboardEvent("keydown", { key: "o", bubbles: true, cancelable: true }));
+      const otherInput = card.querySelector(".question-other-input");
+      if (!otherInput || document.activeElement !== otherInput) {
+        issues.push("pressing o did not focus custom text input");
+      }
+      radios[2].focus();
+      radios[2].dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+      if (submitted !== "Full workspace") {
+        issues.push("pressing Enter submitted unexpected answer: " + JSON.stringify(submitted));
+      }
+    }
+    card.remove();
+
+    // Send a waiting prompt in Chat, click Stop, and confirm POST /api/dots/eva/stop was called
+    await waitForState(() => document.getElementById("chat-input"), "chat input ready");
+    const input = document.getElementById("chat-input");
+    input.value = "Run check that needs approval and wait";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    document.getElementById("chat-send-btn")?.click();
+    const stopBtn = await waitForState(() => document.getElementById("chat-stop-btn"), "stop button visible");
+    stopBtn?.click();
+    await waitForState(() => Boolean(document.getElementById("chat-send-btn")), "chat returned to idle after stop");
+    if (!stopCalls.length) {
+      issues.push("clicking Stop did not invoke POST /api/dots/{id}/stop");
+    }
+
+    // Check g w / g b / g c space keyboard shortcuts
+    document.body.focus();
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "g", bubbles: true }));
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "w", bubbles: true }));
+    await waitForState(() => window.location.hash === "#/work", "g w jumped to Work");
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "g", bubbles: true }));
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "b", bubbles: true }));
+    await waitForState(() => window.location.hash === "#/factories", "g b jumped to Build");
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "g", bubbles: true }));
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "c", bubbles: true }));
+    await waitForState(() => window.location.hash === "#/", "g c jumped to Chat");
+
+    if (document.documentElement.scrollWidth > window.innerWidth + 1) {
+      issues.push("horizontal overflow at " + window.innerWidth + ": " + document.documentElement.scrollWidth);
+    }
+"##;
+
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::Default,
+        "#/",
+        "/kb-question-stop.js",
+        driver,
+        "kb-question-stop-result",
+        &[("1280,800", false), ("375,667", false), ("320,640", true)],
+        20000,
+    );
+}
+

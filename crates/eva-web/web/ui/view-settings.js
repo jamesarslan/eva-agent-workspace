@@ -1728,6 +1728,353 @@ const FREEHAND_EFFORTS = [
   { id: "max", label: "Max" },
 ];
 
+const FREEHAND_CALLBACK_PREFIX = "http" + "://127.0.0.1:";
+const FREEHAND_CALLBACK_HINT = FREEHAND_CALLBACK_PREFIX + "<port>/auth/callback?...";
+const FREEHAND_CALLBACK_PLACEHOLDER = FREEHAND_CALLBACK_PREFIX + "1455/auth/callback?code=...&state=...";
+
+/** True when `hostname` refers to this computer (loopback). */
+export function isLoopbackHost(hostname) {
+  const host = String(hostname || "").trim().toLowerCase();
+  if (!host) return true;
+  if (host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]") {
+    return true;
+  }
+  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
+}
+
+/** Human-readable provider label for a FreeHand connection row. */
+export function freehandConnectionProviderLabel(conn) {
+  if (!conn || typeof conn !== "object") return "FreeHand";
+  const provider = String(conn.provider || "").trim().toLowerCase();
+  const authKind = String(conn.auth_kind || conn.auth || "").trim().toLowerCase();
+  const id = String(conn.id || "").trim().toLowerCase();
+  if (provider === "vertex" || authKind === "google" || id === "vertex") return "Vertex AI";
+  if (provider === "openai-responses") {
+    return authKind === "api_key" ? "OpenAI" : "ChatGPT";
+  }
+  if (provider === "openai") return "OpenAI";
+  if (provider === "anthropic" || id === "anthropic") return "Anthropic";
+  if (provider === "openai-chat" || id === "local") return "Local";
+  return String(conn.name || conn.provider || conn.id || "FreeHand");
+}
+
+/**
+ * Validate a pasted FreeHand remote sign-in callback URL client-side.
+ * Never echoes or logs the URL or its query string in the returned error.
+ */
+export function validateFreehandCallbackUrl(raw) {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) {
+    return {
+      ok: false,
+      error: "Paste the full " + FREEHAND_CALLBACK_HINT + " address from your browser.",
+    };
+  }
+  if (trimmed.includes("#") || /\s/.test(trimmed)) {
+    return {
+      ok: false,
+      error: "Callback address must be a plain " + FREEHAND_CALLBACK_HINT + " URL without spaces or fragments.",
+    };
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch (_err) {
+    return {
+      ok: false,
+      error: "Callback address must start with " + FREEHAND_CALLBACK_HINT + ".",
+    };
+  }
+  if (parsed.protocol !== "http:" || parsed.hostname !== "127.0.0.1") {
+    return {
+      ok: false,
+      error: "Only local loopback addresses starting with " + FREEHAND_CALLBACK_PREFIX + "<port>/auth/callback are accepted.",
+    };
+  }
+  if (parsed.username || parsed.password) {
+    return {
+      ok: false,
+      error: "Callback address must not include credentials.",
+    };
+  }
+  const portNum = Number(parsed.port);
+  if (!parsed.port || !/^\d+$/.test(parsed.port) || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    return {
+      ok: false,
+      error: "Callback address must include a port number on 127.0.0.1.",
+    };
+  }
+  if (parsed.pathname !== "/auth/callback") {
+    return {
+      ok: false,
+      error: "Callback path must be /auth/callback.",
+    };
+  }
+  const code = parsed.searchParams.get("code");
+  const stateParam = parsed.searchParams.get("state");
+  if (!code || !stateParam) {
+    return {
+      ok: false,
+      error: "Callback address is missing the sign-in query parameters (code and state).",
+    };
+  }
+  return { ok: true, error: "" };
+}
+
+function safeConnectionDomId(raw) {
+  return String(raw || "").replace(/[^A-Za-z0-9_-]/g, "_");
+}
+
+function buildFreehandConnectionsBlock({
+  connections,
+  activeConnection,
+  activeProvider,
+  chatgptSignedIn,
+  switchingId,
+  switchMessage,
+  switchError,
+  switchUnavailable,
+  callbackBusy,
+  callbackMessage,
+  callbackError,
+  isRemoteHost,
+  onSwitchConnection,
+  onRelayCallback,
+}) {
+  const list = Array.isArray(connections) ? connections.filter((c) => c && typeof c === "object") : [];
+  const activeConn =
+    list.find((c) => c.active) ||
+    (activeConnection ? list.find((c) => c.id === activeConnection) : null) ||
+    null;
+  const effectiveProvider = String(
+    activeProvider || (activeConn && activeConn.provider) || "",
+  ).toLowerCase();
+  const effectiveSignedIn =
+    typeof chatgptSignedIn === "boolean"
+      ? chatgptSignedIn
+      : Boolean(
+          list.find((c) => String(c.provider || "").toLowerCase() === "openai-responses")?.ready,
+        );
+  const remote =
+    typeof isRemoteHost === "boolean"
+      ? isRemoteHost
+      : typeof window !== "undefined" && window.location
+        ? !isLoopbackHost(window.location.hostname)
+        : false;
+  const showRemoteChatgpt =
+    effectiveProvider === "openai-responses" && !effectiveSignedIn && remote;
+
+  if (!list.length && !switchUnavailable && !switchError && !switchMessage && !showRemoteChatgpt) {
+    return null;
+  }
+
+  const block = el(
+    "div",
+    { class: "fh-conn-block", id: "settings-freehand-connections" },
+    el(
+      "div",
+      { class: "fh-conn-head" },
+      el("h3", { class: "fh-conn-title", text: "FreeHand connections" }),
+      el("p", {
+        class: "hint",
+        text: "Switch which provider FreeHand uses without editing config files.",
+      }),
+    ),
+  );
+
+  if (list.length) {
+    const rows = el("div", {
+      class: "fh-conn-list",
+      attrs: { role: "list", "aria-label": "FreeHand connections" },
+    });
+    for (const conn of list) {
+      const connId = String(conn.id || conn.name || "").trim();
+      const isActive = Boolean(conn.active || (activeConnection && connId === activeConnection));
+      const providerLabel = freehandConnectionProviderLabel(conn);
+      const displayName = String(conn.name || providerLabel).trim() || providerLabel;
+      const showProviderTag = providerLabel && providerLabel.toLowerCase() !== displayName.toLowerCase();
+      const readinessLabel = conn.ready
+        ? "Ready"
+        : String(conn.auth_kind || conn.auth || "").toLowerCase() === "api_key"
+          ? "Not ready"
+          : "Sign-in needed";
+      const metaBits = [
+        conn.model ? "Model: " + conn.model : "",
+        conn.detail ? String(conn.detail).trim() : "",
+      ].filter(Boolean);
+      const isSwitching = Boolean(switchingId && switchingId === connId);
+
+      rows.append(
+        el(
+          "div",
+          {
+            class: "fh-conn-row" + (isActive ? " is-active" : ""),
+            attrs: {
+              role: "listitem",
+              "data-freehand-connection": connId,
+              "data-freehand-provider": String(conn.provider || ""),
+              "data-active": String(isActive),
+            },
+          },
+          el(
+            "div",
+            { class: "fh-conn-main" },
+            el(
+              "div",
+              { class: "fh-conn-title-row" },
+              el("span", { class: "fh-conn-name", text: displayName }),
+              showProviderTag ? el("span", { class: "fh-conn-provider", text: providerLabel }) : null,
+              isActive ? chip("Active", "accent") : null,
+              chip(readinessLabel, conn.ready ? "ok" : "warn"),
+            ),
+            metaBits.length ? el("span", { class: "fh-conn-meta", text: metaBits.join(" · ") }) : null,
+          ),
+          el(
+            "div",
+            { class: "fh-conn-end" },
+            isActive
+              ? el("span", {
+                  class: "fh-conn-provider",
+                  attrs: { "data-freehand-active": connId },
+                  text: "Active connection",
+                })
+              : el("button", {
+                  class: "btn sm",
+                  type: "button",
+                  id: "settings-fh-switch-" + safeConnectionDomId(connId),
+                  disabled: Boolean(switchingId),
+                  text: isSwitching ? "Switching…" : "Switch connection",
+                  attrs: {
+                    "data-freehand-switch": connId,
+                    "aria-label": "Switch FreeHand connection to " + displayName,
+                  },
+                  on: { click: () => onSwitchConnection && onSwitchConnection(connId) },
+                }),
+          ),
+        ),
+      );
+    }
+    block.append(rows);
+  }
+
+  if (switchUnavailable) {
+    block.append(
+      el("p", {
+        class: "fh-conn-note",
+        id: "settings-freehand-switch-unavailable",
+        text: "This Eva cannot switch connections from the browser yet; use `eva freehand switch <name>`.",
+      }),
+    );
+  } else if (switchError) {
+    block.append(notice("danger", switchError));
+  } else if (switchMessage) {
+    block.append(notice("ok", switchMessage));
+  }
+
+  if (showRemoteChatgpt) {
+    const validationMsg = el("p", {
+      class: "fh-conn-note",
+      id: "settings-fh-callback-validation",
+      hidden: true,
+      attrs: { role: "alert" },
+    });
+    const callbackInput = el("input", {
+      type: "text",
+      id: "settings-fh-callback-url",
+      disabled: Boolean(callbackBusy),
+      placeholder: FREEHAND_CALLBACK_PLACEHOLDER,
+      attrs: { autocomplete: "off", spellcheck: "false" },
+      on: {
+        input: () => {
+          validationMsg.hidden = true;
+          validationMsg.textContent = "";
+        },
+      },
+    });
+    const callbackForm = el(
+      "form",
+      {
+        class: "fh-remote-form",
+        id: "settings-fh-callback-form",
+        on: {
+          submit: (ev) => {
+            ev.preventDefault();
+            if (callbackBusy) return;
+            const raw = callbackInput.value;
+            const check = validateFreehandCallbackUrl(raw);
+            if (!check.ok) {
+              validationMsg.textContent = check.error;
+              validationMsg.hidden = false;
+              return;
+            }
+            validationMsg.hidden = true;
+            validationMsg.textContent = "";
+            const cleanUrl = raw.trim();
+            callbackInput.value = "";
+            if (onRelayCallback) onRelayCallback(cleanUrl);
+          },
+        },
+      },
+      el("label", { class: "sr-only", attrs: { for: "settings-fh-callback-url" }, text: "Callback address" }),
+      callbackInput,
+      el("button", {
+        class: "btn sm",
+        type: "submit",
+        id: "settings-fh-callback-submit",
+        disabled: Boolean(callbackBusy),
+        text: callbackBusy ? "Relaying…" : "Complete sign-in",
+      }),
+    );
+
+    block.append(
+      el(
+        "section",
+        {
+          class: "fh-remote-helper",
+          id: "settings-freehand-remote-chatgpt",
+          attrs: { "aria-labelledby": "settings-fh-remote-title" },
+        },
+        el("h4", { class: "fh-remote-title", id: "settings-fh-remote-title", text: "Remote ChatGPT sign-in" }),
+        el("p", {
+          class: "fh-conn-note",
+          text: "You opened Eva from another computer, so your browser cannot reach the local sign-in callback on this server directly.",
+        }),
+        el(
+          "ol",
+          { class: "fh-remote-steps" },
+          el(
+            "li",
+            { class: "fh-remote-step" },
+            el("span", { text: "Start ChatGPT sign-in in Web Terminal and follow the sign-in link in your browser." }),
+            el("div", null, el("a", {
+              class: "btn sm",
+              id: "settings-fh-remote-terminal-link",
+              href: "#/terminal?preset=freehand-login-chatgpt",
+              text: "Open ChatGPT sign-in in Terminal",
+            })),
+          ),
+          el(
+            "li",
+            { class: "fh-remote-step" },
+            el("span", {
+              text:
+                "When your browser redirects to " +
+                FREEHAND_CALLBACK_HINT +
+                " and cannot load it, copy that full address and paste it here:",
+            }),
+            callbackForm,
+            validationMsg,
+            callbackError ? notice("danger", callbackError) : null,
+            callbackMessage ? notice("ok", callbackMessage) : null,
+          ),
+        ),
+      ),
+    );
+  }
+
+  return block;
+}
+
 function buildHarnessPanel(props) {
   const {
     loading = false,
@@ -1741,9 +2088,23 @@ function buildHarnessPanel(props) {
     installingBatteries = false,
     batteriesResult = null,
     batteriesError = "",
+    freehandConnections = null,
+    freehandActiveConnection = "",
+    freehandActiveProvider = "",
+    freehandChatgptSignedIn = null,
+    freehandSwitchingId = "",
+    freehandSwitchMessage = "",
+    freehandSwitchError = "",
+    freehandSwitchUnavailable = false,
+    freehandCallbackBusy = false,
+    freehandCallbackMessage = "",
+    freehandCallbackError = "",
+    isRemoteHost = undefined,
     onChangeDraft,
     onSave,
     onInstallBatteries,
+    onSwitchFreehandConnection,
+    onRelayFreehandCallback,
     onRetry,
   } = props || {};
   if (unavailable) return null;
@@ -1878,6 +2239,37 @@ function buildHarnessPanel(props) {
 
   if (fh.status_line) {
     p.body.append(el("p", { class: "hint", text: fh.status_line }));
+  }
+
+  const effectiveConnections =
+    Array.isArray(freehandConnections) && freehandConnections.length
+      ? freehandConnections
+      : Array.isArray(fh.connections)
+        ? fh.connections
+        : [];
+  const connectionsBlock = buildFreehandConnectionsBlock({
+    connections: effectiveConnections,
+    activeConnection: freehandActiveConnection || fh.active_connection || "",
+    activeProvider: freehandActiveProvider || fh.provider || "",
+    chatgptSignedIn:
+      typeof freehandChatgptSignedIn === "boolean"
+        ? freehandChatgptSignedIn
+        : typeof fh.chatgpt_signed_in === "boolean"
+          ? fh.chatgpt_signed_in
+          : null,
+    switchingId: freehandSwitchingId,
+    switchMessage: freehandSwitchMessage,
+    switchError: freehandSwitchError,
+    switchUnavailable: freehandSwitchUnavailable,
+    callbackBusy: freehandCallbackBusy,
+    callbackMessage: freehandCallbackMessage,
+    callbackError: freehandCallbackError,
+    isRemoteHost,
+    onSwitchConnection: onSwitchFreehandConnection,
+    onRelayCallback: onRelayFreehandCallback,
+  });
+  if (connectionsBlock) {
+    p.body.append(connectionsBlock);
   }
 
   if ((!fh.available || !fh.has_acp) && typeof fh.install_hint === "string" && fh.install_hint.trim()) {

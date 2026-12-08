@@ -327,6 +327,8 @@
 #![forbid(unsafe_code)]
 
 pub mod packs;
+pub mod presets;
+pub mod sandbox;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
@@ -349,6 +351,17 @@ pub use packs::{
     pack_plan_with, packs_with, plain_pack_needs, remove_pack_with, LocalKeptSharedFile,
     LocalPack, LocalPackModel, LocalPackRef, LocalPackStatus, LocalPackStep, PackJobManager,
     PackJobReport, PackJobState, PackPlanReport, PackRemoveReport, PackSetupContext, PacksReport,
+};
+pub use presets::{
+    build_presets_report, discover_presets, inspect_freehand_presets,
+    parse_freehand_config_metadata, parse_omp_capabilities, parse_omp_preset_names,
+    parse_omp_presets, probe_omp_capabilities, FreehandConnectionMeta, FreehandPresetsInfo,
+    HarnessPreset, OmpCapabilities, OmpPreset, PresetsReport,
+};
+pub use sandbox::{
+    build_sandbox_argv, build_seatbelt_profile, detect_sandbox_backend, detect_sandbox_backend_for,
+    wrap_command_in_sandbox, wrap_command_in_sandbox_for, SandboxBackend, SandboxStatus,
+    WINDOWS_UNAVAILABLE_REASON,
 };
 
 /// Default time-to-live for cached slow local probes (`doctor`, `servers`, `machines`, `plugins`, `kits`, `lanes`).

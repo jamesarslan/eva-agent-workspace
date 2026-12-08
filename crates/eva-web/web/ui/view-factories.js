@@ -1,7 +1,97 @@
 // Code Factories view: list, guided creation wizard, and interactive SVG pipeline node view.
 
-import { clear, el } from "./dom.js";
+import { clear, el, formatDateTime } from "./dom.js";
 import { chip, commandBox, errorWithCommand, factoryLevelBlock, notice, panel, skeleton } from "./components.js";
+import { openFolderPickerDialog } from "./folder-picker.js";
+
+const LOOPBACK_EXAMPLE_URL = "http" + "://127.0.0.1:4173/";
+
+/** Parse and validate newline-separated loopback-only browser URLs for factory proof checking. */
+export function parseLoopbackBrowserUrls(raw) {
+  const lines = String(raw || "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const urls = [];
+  for (const line of lines) {
+    let parsed;
+    try {
+      parsed = new URL(line);
+    } catch (_err) {
+      return {
+        ok: false,
+        urls: [],
+        error: "Browser URLs must be valid local loopback addresses (for example, " + LOOPBACK_EXAMPLE_URL + ").",
+      };
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return {
+        ok: false,
+        urls: [],
+        error: "Browser URLs must use HTTP or HTTPS on a loopback address.",
+      };
+    }
+    if (parsed.username || parsed.password) {
+      return {
+        ok: false,
+        urls: [],
+        error: "Browser URLs must not include embedded credentials.",
+      };
+    }
+    const host = parsed.hostname.toLowerCase();
+    const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+    if (!isLoopback) {
+      return {
+        ok: false,
+        urls: [],
+        error: "Browser URLs must point to a local loopback address (127.0.0.1, localhost, or [::1]).",
+      };
+    }
+    urls.push(line);
+  }
+  return { ok: true, urls, error: "" };
+}
+
+/** Parse newline- or comma-separated protected path globs for factory proof checking. */
+export function parseProtectedPaths(raw) {
+  return String(raw || "")
+    .split(/[\r\n,]+/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
+
+/** Normalize proof status to one of verified, unproven, or failed. */
+export function normalizeProofStatus(raw) {
+  const clean = String(raw || "").trim().toLowerCase();
+  if (clean === "verified") return "verified";
+  if (clean === "failed") return "failed";
+  return "unproven";
+}
+
+function buildProjectQuickPickChips(projects, idPrefix, onPick) {
+  const shown = (Array.isArray(projects) ? projects : []).filter((p) => p && p.folder && p.shown !== false);
+  if (!shown.length) return null;
+  return el(
+    "div",
+    { class: "factory-project-chips", id: idPrefix + "-project-chips" },
+    el("span", { class: "factory-project-chips-label", text: "Your projects:" }),
+    ...shown.map((p, idx) =>
+      el("button", {
+        class: "factory-project-chip",
+        type: "button",
+        id: idPrefix + "-project-chip-" + idx,
+        text: p.name || p.folder,
+        title: p.folder,
+        attrs: {
+          "data-project-folder": p.folder,
+          "data-project-id": p.id || "",
+          "aria-label": "Use project folder " + (p.name || p.folder),
+        },
+        on: { click: () => onPick && onPick(p.folder) },
+      }),
+    ),
+  );
+}
 
 function levelLabel(raw) {
   const key = String(raw || "guarded").toLowerCase();
@@ -191,8 +281,28 @@ function buildWizard(props) {
         input: (ev) => props.onWizardField("folder", ev.target.value),
       },
     });
+    const pickWizardFolder = (path) => {
+      if (props.onPickWizardFolder) props.onPickWizardFolder(path);
+      else props.onWizardField("folder", path);
+    };
+    const browseBtn = el("button", {
+      class: "btn",
+      type: "button",
+      id: "factory-wizard-browse",
+      text: "Browse folders…",
+      on: {
+        click: () =>
+          openFolderPickerDialog({
+            title: "Choose a factory folder",
+            startPath: wizard.folder || "",
+            confirmLabel: "Use this folder",
+            projects: props.projects || [],
+            onPick: pickWizardFolder,
+          }),
+      },
+    });
     const lookBtn = el("button", {
-      class: "btn primary",
+      class: wizard.lookResult ? "btn" : "btn primary",
       type: "submit",
       id: "factory-wizard-look-btn",
       text: wizard.lookLoading ? "Looking…" : "Look at folder",
@@ -207,11 +317,13 @@ function buildWizard(props) {
           "div",
           { class: "factory-inline-row" },
           folderInput,
+          browseBtn,
           lookBtn,
         ),
+        buildProjectQuickPickChips(props.projects, "factory-wizard", pickWizardFolder),
         el("p", {
           class: "field-hint",
-          text: "Read-only check. Eva inspects languages, Git status, rules files, and proposed checks without running anything.",
+          text: "Read-only check. Pick a folder, choose a registered project, or paste a path. Eva inspects languages, Git status, rules files, and proposed checks without running anything.",
         }),
       ),
     );
@@ -327,6 +439,89 @@ function buildWizard(props) {
         prepForm.append(el("div", { class: "factory-level-blocked-list" }, wizardBlockedHints));
       }
 
+      const requireArtifactsCheck = el("input", {
+        id: "factory-proof-require-artifacts",
+        type: "checkbox",
+        checked: Boolean(wizard.proofRequireArtifacts),
+        on: { change: (ev) => props.onWizardField("proofRequireArtifacts", Boolean(ev.target.checked)) },
+      });
+      const freshVerifierCheck = el("input", {
+        id: "factory-proof-fresh-verifier",
+        type: "checkbox",
+        checked: Boolean(wizard.proofFreshVerifier),
+        on: { change: (ev) => props.onWizardField("proofFreshVerifier", Boolean(ev.target.checked)) },
+      });
+      const browserUrlsInput = el("textarea", {
+        id: "factory-proof-browser-urls",
+        class: "factory-proof-textarea",
+        rows: 2,
+        value: wizard.proofBrowserUrls || "",
+        attrs: {
+          placeholder: LOOPBACK_EXAMPLE_URL,
+          autocomplete: "off",
+          spellcheck: "false",
+        },
+        on: { input: (ev) => props.onWizardField("proofBrowserUrls", ev.target.value) },
+      });
+      const protectedPathsInput = el("textarea", {
+        id: "factory-proof-protected-paths",
+        class: "factory-proof-textarea",
+        rows: 2,
+        value: wizard.proofProtectedPaths || "",
+        attrs: {
+          placeholder: "tests/**\nCargo.lock",
+          autocomplete: "off",
+          spellcheck: "false",
+        },
+        on: { input: (ev) => props.onWizardField("proofProtectedPaths", ev.target.value) },
+      });
+
+      prepForm.append(
+        el(
+          "fieldset",
+          { class: "factory-proof-fieldset", id: "factory-wizard-proof-options" },
+          el("legend", { class: "factory-proof-legend", text: "Proof checking" }),
+          el("p", {
+            class: "field-hint",
+            text: "Bind command logs, diff checks, and optional runtime artifacts to each commit. Missing required evidence stays unproven, never verified.",
+          }),
+          el(
+            "div",
+            { class: "factory-proof-checks" },
+            el(
+              "label",
+              { class: "factory-checkbox-label", attrs: { for: "factory-proof-require-artifacts" } },
+              requireArtifactsCheck,
+              el("span", { text: "Require proof artifacts" }),
+            ),
+            el(
+              "label",
+              { class: "factory-checkbox-label", attrs: { for: "factory-proof-fresh-verifier" } },
+              freshVerifierCheck,
+              el("span", { text: "Fresh-context verifier" }),
+            ),
+          ),
+          el(
+            "div",
+            { class: "factory-form-grid" },
+            el(
+              "div",
+              { class: "field" },
+              el("label", { attrs: { for: "factory-proof-browser-urls" }, text: "Browser URLs (loopback only, one per line)" }),
+              browserUrlsInput,
+              el("p", { class: "field-hint", text: "Optional. Only local loopback addresses (127.0.0.1, localhost, or [::1]) are accepted." }),
+            ),
+            el(
+              "div",
+              { class: "field" },
+              el("label", { attrs: { for: "factory-proof-protected-paths" }, text: "Protected paths (one per line)" }),
+              protectedPathsInput,
+              el("p", { class: "field-hint", text: "Optional files or globs that cannot be changed without failing the proof check." }),
+            ),
+          ),
+        ),
+      );
+
       if (wizard.prepareError) {
         prepForm.append(errorWithCommand(wizard.prepareError, wizard.prepareErrorCommand));
       }
@@ -390,6 +585,32 @@ function buildWizard(props) {
         el("div", { class: "factory-look-value", text: levelLabel(recipe.level || wizard.level) }),
       ),
     );
+    const proofCfg = recipe.proof && typeof recipe.proof === "object" ? recipe.proof : null;
+    const proofBits = [];
+    if (proofCfg && proofCfg.require_artifacts) proofBits.push("Require proof artifacts");
+    else if (!proofCfg && wizard.proofRequireArtifacts) proofBits.push("Require proof artifacts");
+    if (proofCfg && proofCfg.fresh_verifier) proofBits.push("Fresh-context verifier");
+    else if (!proofCfg && wizard.proofFreshVerifier) proofBits.push("Fresh-context verifier");
+    const reviewUrls = proofCfg && Array.isArray(proofCfg.browser_urls)
+      ? proofCfg.browser_urls
+      : parseLoopbackBrowserUrls(wizard.proofBrowserUrls).urls;
+    if (reviewUrls.length) proofBits.push(reviewUrls.length + " browser URL" + (reviewUrls.length === 1 ? "" : "s"));
+    const reviewProtected = proofCfg && Array.isArray(proofCfg.protected_paths)
+      ? proofCfg.protected_paths
+      : parseProtectedPaths(wizard.proofProtectedPaths);
+    if (reviewProtected.length) {
+      proofBits.push(reviewProtected.length + " protected path" + (reviewProtected.length === 1 ? "" : "s"));
+    }
+    if (proofBits.length) {
+      reviewGrid.append(
+        el(
+          "div",
+          { class: "factory-look-card" },
+          el("div", { class: "factory-look-label", text: "Proof checking" }),
+          el("div", { class: "factory-look-value", text: proofBits.join(" · ") }),
+        ),
+      );
+    }
 
     const trustCheckbox = el("input", {
       id: "factory-wizard-trust",
@@ -1620,8 +1841,257 @@ function buildMachineSwitcher(machines, selected, onChange) {
   return seg;
 }
 
+function proofStatusInfo(raw) {
+  const status = normalizeProofStatus(raw);
+  if (status === "verified") return { status, label: "Verified", chipKind: "ok" };
+  if (status === "failed") return { status, label: "Failed", chipKind: "danger" };
+  return { status: "unproven", label: "Unproven", chipKind: "warn" };
+}
+
+function commandOutcomeInfo(raw) {
+  const clean = String(raw || "").trim().toLowerCase();
+  if (clean === "pass") return { label: "Pass", chipKind: "ok" };
+  if (clean === "fail") return { label: "Fail", chipKind: "danger" };
+  if (clean === "blocked") return { label: "Blocked", chipKind: "warn" };
+  return { label: "Not run", chipKind: "" };
+}
+
+function artifactStatusInfo(raw) {
+  const clean = String(raw || "").trim().toLowerCase();
+  if (clean === "captured") return { label: "Captured", chipKind: "ok" };
+  if (clean === "error") return { label: "Error", chipKind: "danger" };
+  return { label: "Unavailable", chipKind: "warn" };
+}
+
+function fileBasename(rawPath) {
+  const text = String(rawPath || "").trim();
+  if (!text) return "";
+  const parts = text.split(/[\\/]/).filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : text;
+}
+
+function buildProofCard(entry) {
+  const nested = entry && entry.proof && typeof entry.proof === "object" ? entry.proof : {};
+  const info = proofStatusInfo(entry.status || nested.status);
+  const runId = String(entry.run_id || nested.run_id || entry.id || "run").trim();
+  const factoryName = String(entry.factory || nested.factory || "").trim();
+  const fullSha = String(entry.candidate_sha || nested.candidate_sha || "").trim();
+  const shortSha = fullSha ? fullSha.slice(0, 8) : "";
+  const createdAt = entry.created_at || nested.created_at || "";
+  const summary = String(entry.summary || nested.summary || "").trim();
+  const reasons = Array.isArray(entry.reasons) && entry.reasons.length
+    ? entry.reasons
+    : Array.isArray(nested.reasons)
+      ? nested.reasons
+      : [];
+  const commandChecks = Array.isArray(entry.command_checks) && entry.command_checks.length
+    ? entry.command_checks
+    : Array.isArray(nested.command_checks)
+      ? nested.command_checks
+      : [];
+  const runtimeArtifacts = Array.isArray(entry.runtime_artifacts) && entry.runtime_artifacts.length
+    ? entry.runtime_artifacts
+    : Array.isArray(nested.runtime_artifacts)
+      ? nested.runtime_artifacts
+      : [];
+  const artifactPaths = Array.isArray(entry.artifact_paths) ? entry.artifact_paths.filter(Boolean) : [];
+  const freshVerifier =
+    (entry.fresh_verifier && typeof entry.fresh_verifier === "object" && entry.fresh_verifier) ||
+    (nested.fresh_verifier && typeof nested.fresh_verifier === "object" && nested.fresh_verifier) ||
+    null;
+
+  const badge = chip(info.label, info.chipKind);
+  badge.dataset.proofStatusBadge = info.status;
+
+  const head = el(
+    "div",
+    { class: "proof-card-head" },
+    el(
+      "div",
+      { class: "proof-card-title-row" },
+      badge,
+      factoryName ? el("span", { class: "proof-card-factory", text: factoryName }) : null,
+      el("span", { class: "proof-card-run", text: runId }),
+    ),
+    el(
+      "div",
+      { class: "proof-card-meta" },
+      shortSha ? el("code", { class: "proof-sha", text: shortSha, attrs: { title: fullSha } }) : null,
+      createdAt ? el("span", { class: "proof-time", text: formatDateTime(createdAt) || String(createdAt) }) : null,
+    ),
+  );
+
+  const card = el(
+    "article",
+    {
+      class: "proof-card is-" + info.status,
+      attrs: { "data-proof-status": info.status, "data-run-id": runId },
+    },
+    head,
+    summary ? el("p", { class: "proof-summary", text: summary }) : null,
+  );
+
+  if (reasons.length) {
+    card.append(
+      el(
+        "ul",
+        { class: "proof-reasons" },
+        reasons.map((r) => el("li", { text: String(r) })),
+      ),
+    );
+  }
+
+  if (commandChecks.length) {
+    const checkList = el("ul", { class: "proof-checks-list" });
+    for (const chk of commandChecks) {
+      if (!chk || typeof chk !== "object") continue;
+      const out = commandOutcomeInfo(chk.outcome);
+      const exitText = typeof chk.exit_code === "number" ? "exit " + chk.exit_code : "";
+      const excerpt = String(chk.output_excerpt || "").trim();
+      checkList.append(
+        el(
+          "li",
+          { class: "proof-check-item" },
+          el(
+            "div",
+            { class: "proof-check-head" },
+            chip(out.label, out.chipKind),
+            el("code", { class: "proof-cmd", text: String(chk.command || "") }),
+            exitText ? el("span", { class: "proof-exit", text: exitText }) : null,
+          ),
+          excerpt ? el("pre", { class: "proof-excerpt", text: excerpt }) : null,
+        ),
+      );
+    }
+    card.append(
+      el(
+        "div",
+        { class: "proof-section" },
+        el("h3", { class: "proof-section-title", text: "Command checks" }),
+        checkList,
+      ),
+    );
+  }
+
+  if (runtimeArtifacts.length || artifactPaths.length) {
+    const artList = el("ul", { class: "proof-artifacts-list" });
+    for (const art of runtimeArtifacts) {
+      if (!art || typeof art !== "object") continue;
+      const artStatus = artifactStatusInfo(art.status);
+      const shot = String(art.screenshot_path || "").trim();
+      const detail = String(art.detail || "").trim();
+      artList.append(
+        el(
+          "li",
+          { class: "proof-artifact-item" },
+          chip(artStatus.label, artStatus.chipKind),
+          art.url ? el("code", { class: "proof-artifact-url", text: String(art.url) }) : null,
+          shot ? el("code", { class: "proof-artifact-file", text: fileBasename(shot), attrs: { title: shot } }) : null,
+          detail ? el("span", { class: "proof-artifact-detail", text: detail }) : null,
+        ),
+      );
+    }
+    if (!runtimeArtifacts.length) {
+      for (const pathItem of artifactPaths) {
+        artList.append(
+          el(
+            "li",
+            { class: "proof-artifact-item" },
+            el("code", { class: "proof-artifact-file", text: fileBasename(pathItem), attrs: { title: String(pathItem) } }),
+          ),
+        );
+      }
+    }
+    card.append(
+      el(
+        "div",
+        { class: "proof-section" },
+        el("h3", { class: "proof-section-title", text: "Runtime artifacts" }),
+        artList,
+      ),
+    );
+  }
+
+  if (freshVerifier) {
+    const vInfo = proofStatusInfo(freshVerifier.status);
+    const vSummary = String(freshVerifier.summary || "").trim();
+    card.append(
+      el(
+        "div",
+        { class: "proof-section proof-verifier" },
+        el("h3", { class: "proof-section-title", text: "Fresh-context verifier" }),
+        el(
+          "div",
+          { class: "proof-verifier-row" },
+          chip(vInfo.label, vInfo.chipKind),
+          vSummary ? el("span", { class: "proof-verifier-summary", text: vSummary }) : null,
+        ),
+      ),
+    );
+  }
+
+  return card;
+}
+
+function buildProofLedgerPanel(props) {
+  const proofs = props.proofsData && Array.isArray(props.proofsData.proofs) ? props.proofsData.proofs : [];
+  const p = panel("Proof ledger", {
+    id: "factory-proof-ledger",
+    count: props.proofsUnavailable ? undefined : proofs.length,
+  });
+
+  if (props.proofsLoading && !props.proofsData && !props.proofsUnavailable) {
+    p.body.append(skeleton(2, "proof records"));
+    return p.el;
+  }
+
+  if (props.proofsUnavailable) {
+    p.body.append(
+      el("p", {
+        class: "muted proof-ledger-note",
+        id: "proof-ledger-unavailable",
+        text: "Proof records are not available on this Eva server yet.",
+      }),
+    );
+    return p.el;
+  }
+
+  if (props.proofsError) {
+    p.body.append(
+      notice("warn", props.proofsError, {
+        actions: props.onRetryProofs
+          ? [el("button", { class: "btn sm", type: "button", text: "Try again", on: { click: () => props.onRetryProofs() } })]
+          : [],
+      }),
+    );
+    return p.el;
+  }
+
+  if (!proofs.length) {
+    p.body.append(
+      el("p", {
+        class: "muted proof-ledger-note",
+        id: "proof-ledger-empty",
+        text: "No proof records yet. Run a code factory with proof checking enabled to record verified evidence here.",
+      }),
+    );
+    return p.el;
+  }
+
+  const list = el("div", { class: "proof-ledger-list", id: "proof-ledger-list" });
+  for (const item of proofs) {
+    list.append(buildProofCard(item));
+  }
+  p.body.append(list);
+  return p.el;
+}
+
 function buildImportDrawer(props) {
   const drawer = props.importDrawer || {};
+  const pickImportFolder = (path) => {
+    if (props.onPickImportFolder) props.onPickImportFolder(path);
+    else if (props.onImportField) props.onImportField("folder", path);
+  };
   const p = panel("Import existing folder", {
     id: "factory-import-drawer",
     actions: [
@@ -1647,13 +2117,34 @@ function buildImportDrawer(props) {
       "div",
       { class: "field" },
       el("label", { attrs: { for: "factory-import-folder" }, text: "Folder path on this computer" }),
-      el("input", {
-        id: "factory-import-folder",
-        type: "text",
-        value: drawer.folder || "",
-        attrs: { placeholder: "/home/user/demo-repo", autocomplete: "off" },
-        on: { input: (ev) => props.onImportField && props.onImportField("folder", ev.target.value) },
-      }),
+      el(
+        "div",
+        { class: "factory-inline-row" },
+        el("input", {
+          id: "factory-import-folder",
+          type: "text",
+          value: drawer.folder || "",
+          attrs: { placeholder: "/home/user/demo-repo", autocomplete: "off" },
+          on: { input: (ev) => props.onImportField && props.onImportField("folder", ev.target.value) },
+        }),
+        el("button", {
+          class: "btn",
+          type: "button",
+          id: "factory-import-browse",
+          text: "Browse folders…",
+          on: {
+            click: () =>
+              openFolderPickerDialog({
+                title: "Choose a folder to import",
+                startPath: drawer.folder || "",
+                confirmLabel: "Use this folder",
+                projects: props.projects || [],
+                onPick: pickImportFolder,
+              }),
+          },
+        }),
+      ),
+      buildProjectQuickPickChips(props.projects, "factory-import", pickImportFolder),
     ),
     el(
       "div",
@@ -1713,7 +2204,7 @@ export function renderFactories(host, props) {
         on: { click: () => props.onToggleImport && props.onToggleImport() },
       }),
       el("button", {
-        class: "btn primary",
+        class: props.wizard.open || importOpen ? "btn" : "btn primary",
         type: "button",
         id: "factory-create-open",
         text: props.wizard.open ? "Hide wizard" : "Create a code factory",
@@ -1783,7 +2274,7 @@ export function renderFactories(host, props) {
           "div",
           { class: "actions" },
           el("button", {
-            class: "btn primary",
+            class: "btn",
             type: "button",
             id: "factory-empty-create",
             text: "Create a code factory",
@@ -1804,6 +2295,8 @@ export function renderFactories(host, props) {
     }
     root.append(list);
   }
+
+  root.append(buildProofLedgerPanel(props));
 
   if (!props.makersUnavailable) {
     root.append(buildMakersPanel(props));

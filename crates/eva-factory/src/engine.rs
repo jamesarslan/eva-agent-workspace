@@ -182,6 +182,9 @@ pub struct WbCapabilities {
     /// `wb run --safety safe|balanced|turbo` (the computer's safety level reaches the workers).
     #[serde(default)]
     pub safety: bool,
+    /// `wb run --proof-verify` (proof-checking stage binding command outputs, diff scope, artifacts, and verifier).
+    #[serde(default)]
+    pub proof_verify: bool,
 }
 
 impl WbCapabilities {
@@ -216,6 +219,7 @@ pub fn parse_wb_capabilities(help_text: &str) -> WbCapabilities {
         reviewers: has_flag(help_text, "--reviewers"),
         negative_test: has_flag(help_text, "--negative-test"),
         safety: has_flag(help_text, "--safety"),
+        proof_verify: has_flag(help_text, "--proof-verify"),
     }
 }
 
@@ -374,6 +378,31 @@ pub fn build_wb_run_plan(
                     "This wb does not have the {label} stage yet; starting without {flag}."
                 ));
             }
+        }
+    }
+
+    if recipe.proof.is_active() {
+        if caps.proof_verify {
+            args.push("--proof-verify".to_string());
+            if recipe.proof.require_artifacts {
+                args.push("--proof-require-artifacts".to_string());
+            }
+            for url in &recipe.proof.browser_urls {
+                args.push("--proof-url".to_string());
+                args.push(url.clone());
+            }
+            if recipe.proof.fresh_verifier {
+                args.push("--proof-fresh-verifier".to_string());
+            }
+            for path in &recipe.proof.protected_paths {
+                args.push("--proof-protected".to_string());
+                args.push(path.clone());
+            }
+        } else {
+            notices.push(
+                "This wb does not have the proof-verify stage yet; starting without --proof-verify."
+                    .to_string(),
+            );
         }
     }
 

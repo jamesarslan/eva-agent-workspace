@@ -314,6 +314,30 @@ impl RegistryDb {
         kind: &str,
         visibility: &str,
     ) -> Result<(), String> {
+        self.append_event_with_envelope_and_artifacts(
+            instance_id,
+            1,
+            style,
+            message,
+            stage,
+            kind,
+            visibility,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_event_with_envelope_and_artifacts(
+        &self,
+        instance_id: &str,
+        attempt: u32,
+        style: &str,
+        message: &str,
+        stage: &str,
+        kind: &str,
+        visibility: &str,
+        artifact_refs: &[String],
+    ) -> Result<(), String> {
         if std::env::var("WB_DISABLE_GLOBAL_REGISTRY").as_deref() == Ok("1") {
             return Ok(());
         }
@@ -327,7 +351,16 @@ impl RegistryDb {
             "DELETE FROM instance_events WHERE id NOT IN (SELECT id FROM instance_events ORDER BY id DESC LIMIT 300)",
             [],
         );
-        let _ = self.insert_envelope_with_conn(&conn, instance_id, 1, stage, kind, message, visibility, &[]);
+        let _ = self.insert_envelope_with_conn(
+            &conn,
+            instance_id,
+            attempt.max(1),
+            stage,
+            kind,
+            message,
+            visibility,
+            artifact_refs,
+        );
         Ok(())
     }
 
@@ -989,6 +1022,16 @@ fn infer_envelope_fields(msg: &str) -> (&'static str, &'static str, &'static str
             ("negative_test", "negative_test_failed", "operator")
         } else {
             ("negative_test", "info", "operator")
+        }
+    } else if up.starts_with("[PROOF]") {
+        if up.contains("VERIFIED") {
+            ("proof_verify", "proof_verified", "operator")
+        } else if up.contains("UNPROVEN") {
+            ("proof_verify", "proof_unproven", "operator")
+        } else if up.contains("FAILED") {
+            ("proof_verify", "proof_failed", "operator")
+        } else {
+            ("proof_verify", "info", "operator")
         }
     } else if up.starts_with("[REVIEW]") {
         if up.contains("PASSED") {

@@ -37,6 +37,7 @@ pub struct Project {
     pub name: String,
     pub folder: String,
     pub shown: bool,
+    pub sandbox_enabled: bool,
     pub folder_exists: bool,
     pub chats: u64,
     pub last_chat_at: Option<String>,
@@ -135,10 +136,18 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
             name TEXT NOT NULL,
             folder TEXT NOT NULL UNIQUE,
             shown INTEGER NOT NULL DEFAULT 1,
+            sandbox_enabled INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL
         );",
     )
     .map_err(|e| format!("SQLite projects schema failed: {e}"))?;
+    if conn.prepare("SELECT sandbox_enabled FROM projects LIMIT 0").is_err() {
+        conn.execute(
+            "ALTER TABLE projects ADD COLUMN sandbox_enabled INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|e| format!("SQLite projects sandbox migration failed: {e}"))?;
+    }
     if conn.prepare("SELECT project_id FROM threads LIMIT 0").is_err() {
         conn.execute("ALTER TABLE threads ADD COLUMN project_id TEXT", [])
             .map_err(|e| format!("SQLite threads migration failed: {e}"))?;
@@ -150,7 +159,8 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
 
 const PROJECT_SELECT: &str = "SELECT p.id, p.name, p.folder, p.shown, p.created_at,
         (SELECT COUNT(*) FROM threads t WHERE t.project_id = p.id),
-        (SELECT MAX(t.updated_at) FROM threads t WHERE t.project_id = p.id)
+        (SELECT MAX(t.updated_at) FROM threads t WHERE t.project_id = p.id),
+        COALESCE(p.sandbox_enabled, 0)
      FROM projects p";
 
 fn row_to_project(r: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
@@ -162,6 +172,7 @@ fn row_to_project(r: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
         folder_exists: Path::new(&folder).is_dir(),
         folder,
         shown: r.get::<_, i64>(3)? != 0,
+        sandbox_enabled: r.get::<_, i64>(7)? != 0,
         created_at: r.get(4)?,
         chats: chats.max(0) as u64,
         last_chat_at: r.get(6)?,
@@ -240,6 +251,7 @@ pub struct RunProject {
     pub name: String,
     pub folder: PathBuf,
     pub switched_on: bool,
+    pub sandbox_enabled: bool,
 }
 
 /// The project `thread_id` belongs to, for a run started from that chat: its folder is where the
@@ -250,7 +262,12 @@ pub fn project_for_runs(db: &EvaDb, thread_id: &str) -> Option<RunProject> {
     }
     let project_id = db.get_thread(thread_id).ok()??.project_id?;
     let project = get_project(db, &project_id).ok()??;
-    Some(RunProject { name: project.name, folder: PathBuf::from(project.folder), switched_on: project.shown })
+    Some(RunProject {
+        name: project.name,
+        folder: PathBuf::from(project.folder),
+        switched_on: project.shown,
+        sandbox_enabled: project.sandbox_enabled,
+    })
 }
 
 /// Clean a project name: trimmed, one line, at most 80 characters. `None` when nothing is left.
@@ -283,8 +300,19 @@ pub enum AddOutcome {
     AlreadyAdded(Project),
 }
 
-/// Add an already checked, canonical folder as a project.
+/// Add an already checked, canonical folder as a project (sandbox off by default).
+#[allow(dead_code)]
 pub fn add_project(db: &EvaDb, folder: &Path, name: Option<&str>) -> Result<AddOutcome, String> {
+    add_project_with_sandbox(db, folder, name, false)
+}
+
+/// Add an already checked, canonical folder as a project with an explicit OS sandbox setting.
+pub fn add_project_with_sandbox(
+    db: &EvaDb,
+    folder: &Path,
+    name: Option<&str>,
+    sandbox_enabled: bool,
+) -> Result<AddOutcome, String> {
     let folder_s = folder.to_string_lossy().into_owned();
     if let Some(existing) = project_by_folder(db, &folder_s)? {
         return Ok(AddOutcome::AlreadyAdded(existing));
@@ -303,8 +331,8 @@ pub fn add_project(db: &EvaDb, folder: &Path, name: Option<&str>) -> Result<AddO
         id = new_project_id();
     }
     conn.execute(
-        "INSERT INTO projects (id, name, folder, shown, created_at) VALUES (?1, ?2, ?3, 1, ?4)",
-        params![id, name, folder_s, now_iso()],
+        "INSERT INTO projects (id, name, folder, shown, sandbox_enabled, created_at) VALUES (?1, ?2, ?3, 1, ?4, ?5)",
+        params![id, name, folder_s, i64::from(sandbox_enabled), now_iso()],
     )
     .map_err(|e| e.to_string())?;
     get_project(db, &id)?
@@ -318,11 +346,23 @@ fn new_project_id() -> String {
 }
 
 /// Rename and/or switch a project on or off. `Ok(None)` when there is no such project.
+#[allow(dead_code)]
 pub fn update_project(
     db: &EvaDb,
     id: &str,
     name: Option<&str>,
     shown: Option<bool>,
+) -> Result<Option<Project>, String> {
+    update_project_with_sandbox(db, id, name, shown, None)
+}
+
+/// Rename, switch on/off, and/or toggle the per-project OS sandbox. `Ok(None)` when there is no such project.
+pub fn update_project_with_sandbox(
+    db: &EvaDb,
+    id: &str,
+    name: Option<&str>,
+    shown: Option<bool>,
+    sandbox_enabled: Option<bool>,
 ) -> Result<Option<Project>, String> {
     if get_project(db, id)?.is_none() {
         return Ok(None);
@@ -335,6 +375,13 @@ pub fn update_project(
     if let Some(s) = shown {
         conn.execute("UPDATE projects SET shown = ?1 WHERE id = ?2", params![i64::from(s), id])
             .map_err(|e| e.to_string())?;
+    }
+    if let Some(sb) = sandbox_enabled {
+        conn.execute(
+            "UPDATE projects SET sandbox_enabled = ?1 WHERE id = ?2",
+            params![i64::from(sb), id],
+        )
+        .map_err(|e| e.to_string())?;
     }
     get_project(db, id)
 }
@@ -644,6 +691,7 @@ pub struct TurnProject {
     pub id: String,
     pub name: String,
     pub folder: PathBuf,
+    pub sandbox_enabled: bool,
 }
 
 /// Plain message for a chat whose project folder is gone.
@@ -692,6 +740,7 @@ pub fn project_for_turn_with_home(
         id: project.id,
         name: project.name,
         folder: canonical,
+        sandbox_enabled: project.sandbox_enabled,
     }))
 }
 
@@ -944,5 +993,61 @@ mod tests {
             assert!(!s.starts_with(r"\\?\"), "unexpected verbatim prefix: {s}");
         }
         assert_eq!(in_home, anywhere);
+    }
+
+    #[test]
+    fn sandbox_enabled_migrates_idempotently_and_plumbs_through_project_types() {
+        let tmp = TempDir::new("sandbox-mig");
+        let home = Home::new(tmp.0.join("home"));
+        let folder = tmp.0.join("home/demo-repo");
+        fs::create_dir_all(&folder).unwrap();
+
+        // Simulate a legacy DB without the sandbox_enabled column and run init_schema twice.
+        let db_path = tmp.0.join("eva-data").join("eva.db");
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE projects (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    folder TEXT NOT NULL UNIQUE,
+                    shown INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE threads (
+                    id TEXT PRIMARY KEY,
+                    dot_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+            init_schema(&conn).unwrap();
+            init_schema(&conn).unwrap();
+        }
+
+        let db = EvaDb::open(db_path).unwrap();
+        let AddOutcome::Added(p) =
+            add_project_with_sandbox(&db, &folder, Some("demo-repo"), true).unwrap()
+        else {
+            panic!("expected added");
+        };
+        assert!(p.sandbox_enabled);
+
+        let t = db
+            .create_thread_in_project("eva", "check sandbox", Some(&p.id))
+            .unwrap();
+        let rp = project_for_runs(&db, &t.id).unwrap();
+        assert!(rp.sandbox_enabled);
+        let tp = project_for_turn_with_home(&db, &t.id, &home).unwrap().unwrap();
+        assert!(tp.sandbox_enabled);
+
+        let updated = update_project_with_sandbox(&db, &p.id, None, None, Some(false))
+            .unwrap()
+            .unwrap();
+        assert!(!updated.sandbox_enabled);
+        assert!(!project_for_runs(&db, &t.id).unwrap().sandbox_enabled);
     }
 }

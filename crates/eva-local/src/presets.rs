@@ -1,0 +1,1015 @@
+//! Secret-free discovery of coding harness presets, capabilities, and readiness.
+//!
+//! Security contract (AGENTS.md Rule 3):
+//! - NEVER reads, opens, copies, proxies, or stores vendor tokens (`auth.json`, `models.yml`,
+//!   `application_default_credentials.json`, API keys, or headers).
+//! - For FreeHand ChatGPT / Google ADC readiness, checks ONLY whether the credential file path
+//!   exists (`.is_file()`).
+//! - For OMP `~/.omp/agent/config.yml`, parses ONLY preset names, non-secret `modelRoles`, and
+//!   `defaultThinkingLevel`.
+
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::sandbox::{detect_sandbox_backend, SandboxStatus};
+
+/// One OMP preset discovered from `~/.omp/agent/config.yml` (strictly non-secret fields).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OmpPreset {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_roles: BTreeMap<String, String>,
+}
+
+/// Capabilities probed from the local `omp` binary plus presets discovered from its config.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OmpCapabilities {
+    pub installed: bool,
+    pub version: String,
+    pub supports_preset: bool,
+    pub supports_advisor: bool,
+    pub supports_rpc_ui: bool,
+    pub supports_rpc: bool,
+    pub supports_approval_mode: bool,
+    pub supports_session_id: bool,
+    pub config_found: bool,
+    #[serde(default)]
+    pub presets: Vec<OmpPreset>,
+}
+
+/// One FreeHand connection discovered from `~/.freehand/config.json` (metadata only; zero secrets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FreehandConnectionMeta {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_kind: Option<String>,
+    pub active: bool,
+    pub ready: bool,
+    pub detail: String,
+}
+
+/// Summary of discovered FreeHand connections and existence-only auth readiness.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FreehandPresetsInfo {
+    pub installed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_connection: Option<String>,
+    pub auth_file_present: bool,
+    pub google_adc_present: bool,
+    #[serde(default)]
+    pub connections: Vec<FreehandConnectionMeta>,
+}
+
+/// One unified harness preset entry for Work hub / CLI selection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessPreset {
+    pub id: String,
+    pub name: String,
+    pub label: String,
+    pub harness: String,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_kind: Option<String>,
+    pub ready: bool,
+    pub active: bool,
+    pub detail: String,
+}
+
+/// Canonical JSON answer for `GET /api/local/presets`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresetsReport {
+    pub checked_at: String,
+    pub sandbox: SandboxStatus,
+    pub omp: OmpCapabilities,
+    pub freehand: FreehandPresetsInfo,
+    pub presets: Vec<HarnessPreset>,
+}
+
+fn is_sensitive_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    for needle in [
+        "key", "token", "secret", "pass", "auth", "cookie", "header", "bearer", "url", "base",
+        "cred",
+    ] {
+        if lower.contains(needle) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_safe_model_value(val: &str) -> bool {
+    let trimmed = val.trim();
+    if trimmed.is_empty() || trimmed.len() > 160 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("sk-")
+        || lower.starts_with("bearer ")
+        || lower.contains("://")
+    {
+        return false;
+    }
+    true
+}
+
+fn strip_yaml_scalar(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+        || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
+    {
+        return trimmed[1..trimmed.len() - 1].trim().to_string();
+    }
+    // Strip unquoted trailing comment ` # ...`.
+    let without_comment = match trimmed.find(" #") {
+        Some(idx) => &trimmed[..idx],
+        None => trimmed,
+    };
+    without_comment.trim().to_string()
+}
+
+/// Secret-free parser for `modelPresets:` (or `presets:`) in an OMP `config.yml`.
+///
+/// Extracts only preset names, non-secret `modelRoles` entries, default model role, and
+/// `defaultThinkingLevel`. Never parses API keys, URLs, credentials, or `models.yml`.
+pub fn parse_omp_presets(yaml_text: &str) -> Vec<OmpPreset> {
+    let mut presets: Vec<OmpPreset> = Vec::new();
+    let mut in_presets = false;
+    let mut preset_indent: Option<usize> = None;
+    let mut current: Option<OmpPreset> = None;
+    let mut in_model_roles = false;
+    let mut roles_header_indent: usize = 0;
+
+    let finish_current = |cur: &mut Option<OmpPreset>, out: &mut Vec<OmpPreset>| {
+        if let Some(mut p) = cur.take() {
+            if p.default_model.is_none() {
+                p.default_model = p
+                    .model_roles
+                    .get("default")
+                    .cloned()
+                    .or_else(|| p.model_roles.values().next().cloned());
+            }
+            if !p.name.is_empty() && !out.iter().any(|existing| existing.name == p.name) {
+                out.push(p);
+            }
+        }
+    };
+
+    for raw in yaml_text.lines() {
+        let line = raw.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start_matches(' ').len();
+
+        if !in_presets {
+            if indent == 0
+                && (trimmed == "modelPresets:"
+                    || trimmed.starts_with("modelPresets:")
+                    || trimmed == "presets:"
+                    || trimmed.starts_with("presets:"))
+            {
+                in_presets = true;
+                preset_indent = None;
+            }
+            continue;
+        }
+
+        if indent == 0 {
+            finish_current(&mut current, &mut presets);
+            break;
+        }
+
+        let target_preset_indent = match preset_indent {
+            Some(pi) => pi,
+            None => {
+                preset_indent = Some(indent);
+                indent
+            }
+        };
+
+        if indent < target_preset_indent {
+            finish_current(&mut current, &mut presets);
+            break;
+        }
+
+        if indent == target_preset_indent {
+            finish_current(&mut current, &mut presets);
+            in_model_roles = false;
+            if let Some((key, rest)) = trimmed.split_once(':') {
+                let name = strip_yaml_scalar(key);
+                let rest_val = strip_yaml_scalar(rest);
+                // Skip tombstoned null entries (`foo: null`).
+                if !name.is_empty() && !rest_val.eq_ignore_ascii_case("null") && rest_val != "~" {
+                    current = Some(OmpPreset {
+                        name,
+                        default_model: None,
+                        thinking_level: None,
+                        model_roles: BTreeMap::new(),
+                    });
+                }
+            }
+            continue;
+        }
+
+        let Some(ref mut cur) = current else {
+            continue;
+        };
+
+        if in_model_roles && indent <= roles_header_indent {
+            in_model_roles = false;
+        }
+
+        let Some((raw_key, raw_val)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = strip_yaml_scalar(raw_key);
+        let val = strip_yaml_scalar(raw_val);
+
+        if in_model_roles && indent > roles_header_indent {
+            if !key.is_empty() && !is_sensitive_key(&key) && is_safe_model_value(&val) {
+                if key == "default" {
+                    cur.default_model = Some(val.clone());
+                }
+                cur.model_roles.insert(key, val);
+            }
+            continue;
+        }
+
+        match key.as_str() {
+            "modelRoles" | "roles" => {
+                in_model_roles = true;
+                roles_header_indent = indent;
+            }
+            "defaultThinkingLevel" | "thinkingLevel" | "thinking" => {
+                if !val.is_empty() && !val.eq_ignore_ascii_case("null") && val.len() <= 32 {
+                    cur.thinking_level = Some(val);
+                }
+            }
+            "default" | "model" => {
+                if is_safe_model_value(&val) {
+                    cur.default_model = Some(val.clone());
+                    cur.model_roles.entry("default".to_string()).or_insert(val);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    finish_current(&mut current, &mut presets);
+    presets
+}
+
+/// Convenience helper returning only the discovered OMP preset names.
+pub fn parse_omp_preset_names(yaml_text: &str) -> Vec<String> {
+    parse_omp_presets(yaml_text)
+        .into_iter()
+        .map(|p| p.name)
+        .collect()
+}
+
+/// Parse OMP CLI capabilities from `--version` output, `--help` output, and optional `config.yml` text.
+pub fn parse_omp_capabilities(
+    installed: bool,
+    version_out: &str,
+    help_out: &str,
+    config_text: Option<&str>,
+) -> OmpCapabilities {
+    let version = if installed {
+        version_out
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .map(|l| l.trim().to_string())
+            .unwrap_or_else(|| "unknown".to_string())
+    } else {
+        String::new()
+    };
+    let supports_preset = help_out.contains("--preset");
+    let supports_advisor = help_out.contains("--advisor");
+    let supports_rpc_ui = help_out.contains("rpc-ui");
+    let supports_rpc = supports_rpc_ui
+        || (help_out.contains("--mode") && help_out.contains("rpc"));
+    let supports_approval_mode = help_out.contains("--approval-mode");
+    let supports_session_id = help_out.contains("--session-id");
+    let (config_found, presets) = match config_text {
+        Some(text) => (true, parse_omp_presets(text)),
+        None => (false, Vec::new()),
+    };
+    OmpCapabilities {
+        installed,
+        version,
+        supports_preset,
+        supports_advisor,
+        supports_rpc_ui,
+        supports_rpc,
+        supports_approval_mode,
+        supports_session_id,
+        config_found,
+        presets,
+    }
+}
+
+/// Default path to `~/.omp/agent/config.yml` (honouring `WB_OMP_CONFIG` when set).
+pub fn default_omp_config_path() -> Option<PathBuf> {
+    if let Ok(custom) = env::var("WB_OMP_CONFIG") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    crate::default_home_dir().map(|h| h.join(".omp").join("agent").join("config.yml"))
+}
+
+/// Default path to `~/.freehand` (honouring `FREEHAND_HOME` when set).
+pub fn default_freehand_home() -> Option<PathBuf> {
+    if let Ok(custom) = env::var("FREEHAND_HOME") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    crate::default_home_dir().map(|h| h.join(".freehand"))
+}
+
+fn non_empty_str(v: Option<&Value>) -> Option<String> {
+    v.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn freehand_connection_readiness(
+    installed: bool,
+    auth_kind: Option<&str>,
+    auth_file_present: bool,
+    google_adc_present: bool,
+) -> (bool, String) {
+    if !installed {
+        return (false, "FreeHand CLI is not installed.".to_string());
+    }
+    match auth_kind.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("chatgpt") => {
+            if auth_file_present {
+                (true, "Ready (ChatGPT sign-in present).".to_string())
+            } else {
+                (false, "Sign in to ChatGPT with FreeHand first.".to_string())
+            }
+        }
+        Some("google") => {
+            if google_adc_present {
+                (true, "Ready (Google ADC present).".to_string())
+            } else {
+                (false, "Google ADC credentials not found.".to_string())
+            }
+        }
+        Some(other) if !other.is_empty() => (true, format!("Configured ({other}).")),
+        _ => (true, "Configured.".to_string()),
+    }
+}
+
+/// Parse ONLY non-secret metadata from `~/.freehand/config.json`.
+///
+/// NEVER reads `auth.json` — readiness uses the caller-supplied `auth_file_present` and
+/// `google_adc_present` booleans (obtained via path existence checks only).
+pub fn parse_freehand_config_metadata(
+    config_json: Option<&str>,
+    installed: bool,
+    auth_file_present: bool,
+    google_adc_present: bool,
+) -> FreehandPresetsInfo {
+    let mut info = FreehandPresetsInfo {
+        installed,
+        active_connection: None,
+        auth_file_present,
+        google_adc_present,
+        connections: Vec::new(),
+    };
+    let Some(raw) = config_json else {
+        return info;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return info;
+    };
+    let active_id = non_empty_str(
+        val.get("active_connection")
+            .or_else(|| val.get("default_connection"))
+            .or_else(|| val.get("connection")),
+    );
+    info.active_connection = active_id.clone();
+
+    if let Some(conns) = val.get("connections") {
+        if let Some(map) = conns.as_object() {
+            for (cid, entry) in map {
+                let cfg = entry.get("config").unwrap_or(entry);
+                let name = non_empty_str(entry.get("name"))
+                    .or_else(|| non_empty_str(entry.get("label")))
+                    .unwrap_or_else(|| cid.clone());
+                let provider = non_empty_str(cfg.get("provider"))
+                    .or_else(|| non_empty_str(entry.get("provider")));
+                let model = non_empty_str(cfg.get("model"))
+                    .or_else(|| non_empty_str(entry.get("model")));
+                let auth_kind = non_empty_str(cfg.get("auth"))
+                    .or_else(|| non_empty_str(entry.get("auth")));
+                let active = active_id.as_deref() == Some(cid.as_str());
+                let (ready, detail) = freehand_connection_readiness(
+                    installed,
+                    auth_kind.as_deref(),
+                    auth_file_present,
+                    google_adc_present,
+                );
+                info.connections.push(FreehandConnectionMeta {
+                    id: cid.clone(),
+                    name,
+                    provider,
+                    model,
+                    auth_kind,
+                    active,
+                    ready,
+                    detail,
+                });
+            }
+        } else if let Some(arr) = conns.as_array() {
+            for (idx, entry) in arr.iter().enumerate() {
+                let cfg = entry.get("config").unwrap_or(entry);
+                let cid = non_empty_str(entry.get("id"))
+                    .or_else(|| non_empty_str(entry.get("name")))
+                    .unwrap_or_else(|| format!("conn-{idx}"));
+                let name = non_empty_str(entry.get("name"))
+                    .or_else(|| non_empty_str(entry.get("label")))
+                    .unwrap_or_else(|| cid.clone());
+                let provider = non_empty_str(cfg.get("provider"))
+                    .or_else(|| non_empty_str(entry.get("provider")));
+                let model = non_empty_str(cfg.get("model"))
+                    .or_else(|| non_empty_str(entry.get("model")));
+                let auth_kind = non_empty_str(cfg.get("auth"))
+                    .or_else(|| non_empty_str(entry.get("auth")));
+                let active = active_id.as_deref() == Some(cid.as_str());
+                let (ready, detail) = freehand_connection_readiness(
+                    installed,
+                    auth_kind.as_deref(),
+                    auth_file_present,
+                    google_adc_present,
+                );
+                info.connections.push(FreehandConnectionMeta {
+                    id: cid,
+                    name,
+                    provider,
+                    model,
+                    auth_kind,
+                    active,
+                    ready,
+                    detail,
+                });
+            }
+        }
+    }
+
+    // Fallback when `config.json` has flat top-level provider/model/auth without a `connections` map.
+    if info.connections.is_empty() {
+        let provider = non_empty_str(val.get("provider"));
+        let model = non_empty_str(val.get("model"));
+        let auth_kind = non_empty_str(val.get("auth"));
+        if provider.is_some() || model.is_some() || auth_kind.is_some() {
+            let (ready, detail) = freehand_connection_readiness(
+                installed,
+                auth_kind.as_deref(),
+                auth_file_present,
+                google_adc_present,
+            );
+            info.connections.push(FreehandConnectionMeta {
+                id: "default".to_string(),
+                name: "Default".to_string(),
+                provider,
+                model,
+                auth_kind,
+                active: true,
+                ready,
+                detail,
+            });
+            if info.active_connection.is_none() {
+                info.active_connection = Some("default".to_string());
+            }
+        }
+    }
+
+    // Deterministic order: active connection first, then by name/id.
+    info.connections.sort_by(|a, b| {
+        b.active
+            .cmp(&a.active)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    info
+}
+
+/// Inspect FreeHand connections from `freehand_home` without ever opening `auth.json` or ADC files.
+pub fn inspect_freehand_presets(
+    freehand_home: &Path,
+    installed: bool,
+    google_adc_present: bool,
+) -> FreehandPresetsInfo {
+    let config_raw = fs::read_to_string(freehand_home.join("config.json")).ok();
+    // Existence-only check — NEVER opens or reads `auth.json`!
+    let auth_file_present = freehand_home.join("auth.json").is_file();
+    parse_freehand_config_metadata(
+        config_raw.as_deref(),
+        installed,
+        auth_file_present,
+        google_adc_present,
+    )
+}
+
+/// Existence-only check for Google Application Default Credentials (never opens or reads the file).
+fn gcloud_adc_exists(home: Option<&Path>) -> bool {
+    if let Ok(explicit) = env::var("GOOGLE_APPLICATION_CREDENTIALS") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() && Path::new(trimmed).is_file() {
+            return true;
+        }
+    }
+    if let Some(home) = home {
+        let unix_adc = home
+            .join(".config")
+            .join("gcloud")
+            .join("application_default_credentials.json");
+        if unix_adc.is_file() {
+            return true;
+        }
+        if let Ok(appdata) = env::var("APPDATA") {
+            let win_adc = PathBuf::from(appdata)
+                .join("gcloud")
+                .join("application_default_credentials.json");
+            if win_adc.is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Find a CLI binary in PATH or standard user bin directories (`~/.local/bin`, `~/.cargo/bin`, `~/.bun/bin`).
+pub fn resolve_binary(name: &str, home: Option<&Path>) -> Option<PathBuf> {
+    let candidates: Vec<String> = if cfg!(windows) {
+        vec![
+            name.to_string(),
+            format!("{name}.exe"),
+            format!("{name}.cmd"),
+            format!("{name}.bat"),
+        ]
+    } else {
+        vec![name.to_string()]
+    };
+
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            for cand in &candidates {
+                let p = dir.join(cand);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    if let Some(home) = home {
+        let extra_dirs = [
+            home.join(".local").join("bin"),
+            home.join(".cargo").join("bin"),
+            home.join(".bun").join("bin"),
+        ];
+        for dir in extra_dirs {
+            for cand in &candidates {
+                let p = dir.join(cand);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn run_cli_capture(bin: &Path, args: &[&str]) -> String {
+    Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .map(|o| {
+            let mut combined = String::from_utf8_lossy(&o.stdout).into_owned();
+            if !o.stderr.is_empty() {
+                if !combined.is_empty() {
+                    combined.push('\n');
+                }
+                combined.push_str(&String::from_utf8_lossy(&o.stderr));
+            }
+            combined
+        })
+        .unwrap_or_default()
+}
+
+/// Probe the installed `omp` binary (if present) and read its non-secret preset definitions.
+pub fn probe_omp_capabilities(
+    omp_bin: Option<&Path>,
+    config_path: Option<&Path>,
+) -> OmpCapabilities {
+    let config_text = config_path.and_then(|p| fs::read_to_string(p).ok());
+    let Some(bin) = omp_bin else {
+        return parse_omp_capabilities(false, "", "", config_text.as_deref());
+    };
+    let ver = run_cli_capture(bin, &["--version"]);
+    let help = run_cli_capture(bin, &["--help"]);
+    parse_omp_capabilities(true, &ver, &help, config_text.as_deref())
+}
+
+/// Build the unified [`PresetsReport`] from pre-probed components (pure and fully testable).
+pub fn build_presets_report(
+    checked_at: String,
+    sandbox: SandboxStatus,
+    omp: OmpCapabilities,
+    freehand: FreehandPresetsInfo,
+    claude_installed: bool,
+    codex_installed: bool,
+) -> PresetsReport {
+    let mut presets: Vec<HarnessPreset> = Vec::new();
+
+    // 1. OMP presets discovered from `~/.omp/agent/config.yml`.
+    let omp_detail = if !omp.installed {
+        "OMP CLI is not installed.".to_string()
+    } else if omp.supports_preset {
+        format!("Ready (omp {})", omp.version)
+    } else {
+        format!("omp {} does not advertise --preset.", omp.version)
+    };
+    for p in &omp.presets {
+        presets.push(HarnessPreset {
+            id: format!("omp:{}", p.name),
+            name: p.name.clone(),
+            label: p.name.clone(),
+            harness: "omp".to_string(),
+            source: "omp_config".to_string(),
+            provider: p
+                .default_model
+                .as_deref()
+                .and_then(|m| m.split_once('/').map(|(prov, _)| prov.to_string())),
+            model: p.default_model.clone(),
+            thinking_level: p.thinking_level.clone(),
+            auth_kind: None,
+            ready: omp.installed && omp.supports_preset,
+            active: false,
+            detail: omp_detail.clone(),
+        });
+    }
+    // Always include a default OMP entry when OMP is installed and no presets were configured.
+    if omp.presets.is_empty() {
+        presets.push(HarnessPreset {
+            id: "omp:default".to_string(),
+            name: "default".to_string(),
+            label: "OMP Default".to_string(),
+            harness: "omp".to_string(),
+            source: "builtin".to_string(),
+            provider: None,
+            model: None,
+            thinking_level: None,
+            auth_kind: None,
+            ready: omp.installed,
+            active: false,
+            detail: if omp.installed {
+                format!("Ready (omp {})", omp.version)
+            } else {
+                "OMP CLI is not installed.".to_string()
+            },
+        });
+    }
+
+    // 2. FreeHand connections discovered from `~/.freehand/config.json`.
+    for c in &freehand.connections {
+        presets.push(HarnessPreset {
+            id: format!("freehand:{}", c.id),
+            name: c.id.clone(),
+            label: c.name.clone(),
+            harness: "freehand".to_string(),
+            source: "freehand_config".to_string(),
+            provider: c.provider.clone(),
+            model: c.model.clone(),
+            thinking_level: None,
+            auth_kind: c.auth_kind.clone(),
+            ready: c.ready,
+            active: c.active,
+            detail: c.detail.clone(),
+        });
+    }
+    if freehand.connections.is_empty() {
+        presets.push(HarnessPreset {
+            id: "freehand:default".to_string(),
+            name: "default".to_string(),
+            label: "FreeHand Default".to_string(),
+            harness: "freehand".to_string(),
+            source: "builtin".to_string(),
+            provider: None,
+            model: None,
+            thinking_level: None,
+            auth_kind: None,
+            ready: freehand.installed && (freehand.auth_file_present || freehand.google_adc_present),
+            active: false,
+            detail: if !freehand.installed {
+                "FreeHand CLI is not installed.".to_string()
+            } else if freehand.auth_file_present || freehand.google_adc_present {
+                "Ready".to_string()
+            } else {
+                "Sign in to FreeHand first.".to_string()
+            },
+        });
+    }
+
+    // 3. Built-in Claude Code, Codex CLI, and Eva Local presets.
+    presets.push(HarnessPreset {
+        id: "claude:default".to_string(),
+        name: "default".to_string(),
+        label: "Claude Code".to_string(),
+        harness: "claude".to_string(),
+        source: "builtin".to_string(),
+        provider: Some("anthropic".to_string()),
+        model: None,
+        thinking_level: None,
+        auth_kind: Some("vendor_cli".to_string()),
+        ready: claude_installed,
+        active: false,
+        detail: if claude_installed {
+            "Ready (uses local Claude sign-in).".to_string()
+        } else {
+            "Claude CLI is not installed.".to_string()
+        },
+    });
+    presets.push(HarnessPreset {
+        id: "codex:default".to_string(),
+        name: "default".to_string(),
+        label: "Codex CLI".to_string(),
+        harness: "codex".to_string(),
+        source: "builtin".to_string(),
+        provider: Some("openai".to_string()),
+        model: None,
+        thinking_level: None,
+        auth_kind: Some("vendor_cli".to_string()),
+        ready: codex_installed,
+        active: false,
+        detail: if codex_installed {
+            "Ready (uses local Codex sign-in).".to_string()
+        } else {
+            "Codex CLI is not installed.".to_string()
+        },
+    });
+    presets.push(HarnessPreset {
+        id: "eva:local".to_string(),
+        name: "local".to_string(),
+        label: "Eva Built-in".to_string(),
+        harness: "eva".to_string(),
+        source: "builtin".to_string(),
+        provider: Some("eva".to_string()),
+        model: None,
+        thinking_level: None,
+        auth_kind: Some("local".to_string()),
+        ready: true,
+        active: false,
+        detail: "Always available using Eva's configured model lanes.".to_string(),
+    });
+
+    PresetsReport {
+        checked_at,
+        sandbox,
+        omp,
+        freehand,
+        presets,
+    }
+}
+
+/// Discover all coding harness presets, capabilities, and OS sandbox status on this computer.
+pub fn discover_presets() -> PresetsReport {
+    let home = crate::default_home_dir();
+    let omp_bin = resolve_binary("omp", home.as_deref());
+    let omp_cfg = default_omp_config_path();
+    let omp = probe_omp_capabilities(omp_bin.as_deref(), omp_cfg.as_deref());
+
+    let fh_installed = resolve_binary("freehand", home.as_deref()).is_some();
+    let adc = gcloud_adc_exists(home.as_deref());
+    let freehand = match default_freehand_home() {
+        Some(fh_home) => inspect_freehand_presets(&fh_home, fh_installed, adc),
+        None => FreehandPresetsInfo {
+            installed: fh_installed,
+            active_connection: None,
+            auth_file_present: false,
+            google_adc_present: adc,
+            connections: Vec::new(),
+        },
+    };
+
+    let claude_installed = resolve_binary("claude", home.as_deref()).is_some();
+    let codex_installed = resolve_binary("codex", home.as_deref()).is_some();
+    let sandbox = detect_sandbox_backend();
+
+    build_presets_report(
+        crate::checked_at_now(),
+        sandbox,
+        omp,
+        freehand,
+        claude_installed,
+        codex_installed,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sandbox::detect_sandbox_backend_for;
+
+    #[test]
+    fn parse_omp_presets_extracts_names_roles_and_thinking_without_secrets() {
+        let yaml = r#"
+# Top level settings
+providers:
+  apiKey: sk-must-never-appear
+modelPresets:
+  codex-sol:
+    defaultThinkingLevel: high
+    modelRoles:
+      default: openai-codex/gpt-5.3-codex
+      smol: openai-codex/gpt-5.1-codex-mini
+      advisor: anthropic/claude-opus-4-6
+      apiKey: sk-secret-in-role
+      apiBase: https://secret.example.com/v1
+  gemini-vertex:
+    defaultThinkingLevel: "medium"
+    modelRoles:
+      default: google-vertex/gemini-2.5-pro # inline comment
+      slow: google-vertex/gemini-2.5-pro
+  tombstoned: null
+otherSection:
+  ignored: true
+"#;
+        let presets = parse_omp_presets(yaml);
+        assert_eq!(presets.len(), 2);
+        assert_eq!(presets[0].name, "codex-sol");
+        assert_eq!(
+            presets[0].default_model.as_deref(),
+            Some("openai-codex/gpt-5.3-codex")
+        );
+        assert_eq!(presets[0].thinking_level.as_deref(), Some("high"));
+        assert_eq!(
+            presets[0].model_roles.get("advisor").map(String::as_str),
+            Some("anthropic/claude-opus-4-6")
+        );
+        assert!(!presets[0].model_roles.contains_key("apiKey"));
+        assert!(!presets[0].model_roles.contains_key("apiBase"));
+
+        assert_eq!(presets[1].name, "gemini-vertex");
+        assert_eq!(
+            presets[1].default_model.as_deref(),
+            Some("google-vertex/gemini-2.5-pro")
+        );
+        assert_eq!(presets[1].thinking_level.as_deref(), Some("medium"));
+
+        let json = serde_json::to_string(&presets).unwrap();
+        assert!(!json.contains("sk-must-never-appear"));
+        assert!(!json.contains("sk-secret-in-role"));
+        assert!(!json.contains("secret.example.com"));
+    }
+
+    #[test]
+    fn parse_omp_capabilities_probes_advisor_rpc_ui_and_preset() {
+        let help = "Usage: omp [options]\n  --preset <name>\n  --advisor\n  --mode <text|json|rpc|rpc-ui>\n  --approval-mode <mode>\n  --session-id <uuid>\n";
+        let caps = parse_omp_capabilities(true, "19.4.9\n", help, Some("modelPresets:\n  demo:\n    defaultThinkingLevel: low\n"));
+        assert!(caps.installed);
+        assert_eq!(caps.version, "19.4.9");
+        assert!(caps.supports_preset);
+        assert!(caps.supports_advisor);
+        assert!(caps.supports_rpc_ui);
+        assert!(caps.supports_rpc);
+        assert!(caps.supports_approval_mode);
+        assert!(caps.supports_session_id);
+        assert!(caps.config_found);
+        assert_eq!(caps.presets.len(), 1);
+    }
+
+    #[test]
+    fn freehand_connections_metadata_never_reads_auth_json_contents() {
+        let dir = std::env::temp_dir().join(format!(
+            "eva-local-presets-fh-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let cfg = r#"{
+            "active_connection": "conn-vertex",
+            "connections": {
+                "conn-vertex": {
+                    "name": "Vertex Demo",
+                    "config": {
+                        "provider": "openai-chat",
+                        "model": "google/gemini-pro",
+                        "auth": "google"
+                    }
+                },
+                "conn-chatgpt": {
+                    "name": "ChatGPT Demo",
+                    "config": {
+                        "provider": "openai-responses",
+                        "model": "gpt-5.3",
+                        "auth": "chatgpt"
+                    }
+                }
+            }
+        }"#;
+        fs::write(dir.join("config.json"), cfg).unwrap();
+        // Put a fake secret inside auth.json — inspector must NEVER read or emit its contents!
+        fs::write(
+            dir.join("auth.json"),
+            r#"{"access_token":"DO_NOT_LEAK_TOKEN_999","refresh_token":"DO_NOT_LEAK_REFRESH"}"#,
+        )
+        .unwrap();
+
+        let info = inspect_freehand_presets(&dir, true, true);
+        assert!(info.auth_file_present);
+        assert_eq!(info.active_connection.as_deref(), Some("conn-vertex"));
+        assert_eq!(info.connections.len(), 2);
+        // Active connection sorted first.
+        assert_eq!(info.connections[0].id, "conn-vertex");
+        assert!(info.connections[0].active);
+        assert!(info.connections[0].ready);
+        assert_eq!(info.connections[1].id, "conn-chatgpt");
+        assert!(!info.connections[1].active);
+        assert!(info.connections[1].ready);
+
+        let serialized = serde_json::to_string(&info).unwrap();
+        assert!(!serialized.contains("DO_NOT_LEAK_TOKEN_999"));
+        assert!(!serialized.contains("DO_NOT_LEAK_REFRESH"));
+
+        // Removing auth.json marks ChatGPT connection not ready while Vertex stays ready.
+        fs::remove_file(dir.join("auth.json")).unwrap();
+        let info2 = inspect_freehand_presets(&dir, true, true);
+        assert!(!info2.auth_file_present);
+        let chatgpt = info2
+            .connections
+            .iter()
+            .find(|c| c.id == "conn-chatgpt")
+            .unwrap();
+        assert!(!chatgpt.ready);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_presets_report_includes_omp_freehand_claude_codex_and_eva() {
+        let omp = parse_omp_capabilities(
+            true,
+            "19.4.9",
+            "--preset --advisor --mode rpc-ui --approval-mode",
+            Some("modelPresets:\n  demo-preset:\n    defaultThinkingLevel: high\n    modelRoles:\n      default: anthropic/claude-sonnet-4-6\n"),
+        );
+        let fh = parse_freehand_config_metadata(
+            Some(r#"{"active_connection":"c1","connections":{"c1":{"name":"Demo","config":{"provider":"openai-responses","model":"gpt-5","auth":"chatgpt"}}}}"#),
+            true,
+            false,
+            false,
+        );
+        let report = build_presets_report(
+            "2026-12-08T00:00:00Z".into(),
+            detect_sandbox_backend_for("linux", true, false),
+            omp,
+            fh,
+            true,
+            false,
+        );
+        assert!(report.sandbox.available);
+        assert!(report.presets.iter().any(|p| p.id == "omp:demo-preset" && p.ready));
+        assert!(report.presets.iter().any(|p| p.id == "freehand:c1" && !p.ready));
+        assert!(report.presets.iter().any(|p| p.id == "claude:default" && p.ready));
+        assert!(report.presets.iter().any(|p| p.id == "codex:default" && !p.ready));
+        assert!(report.presets.iter().any(|p| p.id == "eva:local" && p.ready));
+    }
+}

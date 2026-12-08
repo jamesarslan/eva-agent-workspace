@@ -21,6 +21,7 @@ mod custom_routines;
 mod db;
 mod evidence_gate;
 mod factories_api;
+mod freehand_auth_relay;
 mod freehand_chat;
 mod harness_chat;
 mod job_files;
@@ -35,11 +36,13 @@ mod notes;
 mod notes_ai;
 mod notes_launch;
 mod notes_pipeline;
+mod omp_rpc;
 mod omp_subagent;
 mod phone_pair;
 mod policy;
 mod projects;
 mod projects_api;
+mod proof_api;
 mod questions_api;
 mod remote_machines;
 mod route;
@@ -55,6 +58,8 @@ mod terminal_api;
 mod tg_format;
 mod wb_plugin;
 mod work_level_api;
+mod work_sessions;
+mod work_sessions_api;
 
 /// Daemon version sourced once from Cargo.toml.
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -107,6 +112,8 @@ struct AppState {
     questions: Arc<questions_api::QuestionBroker>,
     /// Interactive PTY session manager for the Web Terminal.
     terminal: Arc<eva_terminal::TerminalManager>,
+    /// Persistent interactive Work Session manager (survives browser close).
+    work_sessions: Option<Arc<work_sessions::WorkSessionManager>>,
 }
 
 /// Constant-time comparison: run time depends only on `expected`'s length, never on where bytes differ.
@@ -372,6 +379,11 @@ fn health_features(local_socket: bool, cfg: &EvaConfig) -> Vec<&'static str> {
     f.push("mcp_server");
     f.push("plugin_crud");
     f.push("session_tool_allows");
+    f.push("work_sessions");
+    f.push("chat_stop");
+    f.push("freehand_connection_switch");
+    f.push("freehand_callback_relay");
+    f.push("proofs");
     f
 }
 
@@ -1025,6 +1037,47 @@ async fn api_thread_activity(
     }
 }
 
+/// Stop any active chat turn running for `(dot_id, thread_id)` via `activity::cancel_thread`.
+async fn api_stop_dot_turn(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(dot_id): Path<String>,
+    Query(tq): Query<ThreadQuery>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let actor = match check_cf_access(&st.cfg, &headers) {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
+    let body_tid = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|v| v.get("thread_id").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_default();
+    let thread_id = if !body_tid.trim().is_empty() {
+        body_tid.trim().to_string()
+    } else {
+        tq.thread_id.trim().to_string()
+    };
+    let stopped = activity::cancel_thread(&dot_id, &thread_id);
+    st.db.append_audit(
+        &actor,
+        "chat_turn_stop",
+        &format!(
+            "dot={dot_id} thread={} stopped={}",
+            if thread_id.is_empty() { "-" } else { &thread_id },
+            stopped.len()
+        ),
+    );
+    Json(json!({
+        "ok": true,
+        "dot_id": dot_id,
+        "thread_id": thread_id,
+        "stopped": stopped,
+        "stopped_count": stopped.len(),
+    }))
+    .into_response()
+}
+
 #[derive(Deserialize)]
 struct SessionAllowsQuery {
     #[serde(default)]
@@ -1662,6 +1715,11 @@ async fn main() {
         Ok(n) => db.append_audit("eva-d", "turns_interrupted", &format!("{n} turn(s) were running when eva-d stopped; marked interrupted")),
         Err(e) => eprintln!("activity: boot recovery failed: {e}"),
     }
+    match work_sessions::recover_interrupted(&db) {
+        Ok(0) => {}
+        Ok(n) => db.append_audit("eva-d", "work_sessions_interrupted", &format!("{n} work session(s) were active when eva-d stopped; marked idle")),
+        Err(e) => eprintln!("work_sessions: boot recovery failed: {e}"),
+    }
     // v0.9.1: a decision command cut off by the stop "may have run"; one claimed but never started did not.
     match approvals_exec::recover(&db) {
         Ok((0, 0)) => {}
@@ -1764,6 +1822,10 @@ async fn main() {
         .map(Arc::from);
     let questions = Arc::new(questions_api::QuestionBroker::new());
     let terminal = terminal_api::build_terminal_manager(&cfg, db.clone());
+    let work_sessions = Arc::new(work_sessions::WorkSessionManager::new(
+        Arc::clone(&cfg),
+        db.clone(),
+    ));
     {
         let reaper = Arc::clone(&terminal);
         tokio::spawn(async move {
@@ -1785,6 +1847,7 @@ async fn main() {
         phone: Default::default(),
         questions,
         terminal,
+        work_sessions: Some(work_sessions),
     };
     let bearer_enforced = state.api_bearer.is_some();
     if let Some(ul) = unix_listener {
@@ -1878,6 +1941,12 @@ fn model_order_hook(cfg: Arc<EvaConfig>, cache: Arc<RwLock<CachedSystemHealth>>)
 }
 
 fn build_router(state: AppState) -> Router {
+    let ws_manager = state.work_sessions.clone().unwrap_or_else(|| {
+        Arc::new(work_sessions::WorkSessionManager::new(
+            Arc::clone(&state.cfg),
+            state.db.clone(),
+        ))
+    });
     Router::new()
         .route("/api/overview", get(api_overview))
         .route("/api/wb/doctor", get(api_wb_doctor))
@@ -1895,6 +1964,7 @@ fn build_router(state: AppState) -> Router {
         .route("/api/dots/{id}/chat", post(api_chat_dot))
         .route("/api/dots/{id}/chat/stream", post(api_chat_dot_stream))
         .route("/api/dots/{id}/activity", get(api_thread_activity))
+        .route("/api/dots/{id}/stop", post(api_stop_dot_turn))
         .route(
             "/api/dots/{id}/session-allows",
             get(api_list_session_allows).delete(api_clear_session_allows),
@@ -1921,6 +1991,8 @@ fn build_router(state: AppState) -> Router {
         .merge(local::routes_with_data_dir(Arc::clone(&state.cfg), state.db.data_dir()))
         .merge(artifacts_api::routes(Arc::clone(&state.cfg), state.db.clone()))
         .merge(freehand_chat::routes(Arc::clone(&state.cfg), state.db.clone()))
+        .merge(freehand_auth_relay::routes(Arc::clone(&state.cfg), state.db.clone()))
+        .merge(proof_api::routes(Arc::clone(&state.cfg), state.db.clone()))
         .merge(questions_api::routes(Arc::clone(&state.cfg), Arc::clone(&state.questions)))
         .merge(mcp_server_api::routes(
             Arc::clone(&state.cfg),
@@ -1934,6 +2006,7 @@ fn build_router(state: AppState) -> Router {
         .merge(makers_api::routes(Arc::clone(&state.cfg), state.db.data_dir()))
         .merge(projects_api::routes(Arc::clone(&state.cfg), state.db.clone()))
         .merge(work_level_api::routes(Arc::clone(&state.cfg), state.db.data_dir()))
+        .merge(work_sessions_api::routes(Arc::clone(&state.cfg), ws_manager))
         .route(
             "/api/local/phone/pair",
             get(phone_pair::api_status)
@@ -2144,6 +2217,7 @@ mod tests {
             terminal: Arc::new(eva_terminal::TerminalManager::new(
                 eva_terminal::TerminalConfig::default(),
             )),
+            work_sessions: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -2204,6 +2278,7 @@ mod tests {
             terminal: Arc::new(eva_terminal::TerminalManager::new(
                 eva_terminal::TerminalConfig::default(),
             )),
+            work_sessions: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -2280,6 +2355,7 @@ mod tests {
             terminal: Arc::new(eva_terminal::TerminalManager::new(
                 eva_terminal::TerminalConfig::default(),
             )),
+            work_sessions: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -2352,7 +2428,8 @@ mod tests {
         activity::recover_interrupted(&db).unwrap();
         let cfg = Arc::new(cfg);
         let terminal = terminal_api::build_terminal_manager(&cfg, db.clone());
-        AppState { cfg, db, health_cache: Arc::new(RwLock::new(CachedSystemHealth::default())), api_bearer: test_bearer(), local_socket: false, auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()), phone: Default::default(), questions: Arc::new(questions_api::QuestionBroker::new()), terminal }
+        let work_sessions = Some(Arc::new(work_sessions::WorkSessionManager::new(Arc::clone(&cfg), db.clone())));
+        AppState { cfg, db, health_cache: Arc::new(RwLock::new(CachedSystemHealth::default())), api_bearer: test_bearer(), local_socket: false, auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()), phone: Default::default(), questions: Arc::new(questions_api::QuestionBroker::new()), terminal, work_sessions }
     }
 
     /// (event, data) frames of an SSE body, `: ping` comments dropped.
@@ -2468,6 +2545,7 @@ mod tests {
             terminal: Arc::new(eva_terminal::TerminalManager::new(
                 eva_terminal::TerminalConfig::default(),
             )),
+            work_sessions: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -3494,6 +3572,7 @@ mod tests {
             terminal: Arc::new(eva_terminal::TerminalManager::new(
                 eva_terminal::TerminalConfig::default(),
             )),
+            work_sessions: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -3592,6 +3671,7 @@ mod tests {
             terminal: Arc::new(eva_terminal::TerminalManager::new(
                 eva_terminal::TerminalConfig::default(),
             )),
+            work_sessions: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -3650,6 +3730,7 @@ mod tests {
             terminal: Arc::new(eva_terminal::TerminalManager::new(
                 eva_terminal::TerminalConfig::default(),
             )),
+            work_sessions: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -3738,6 +3819,7 @@ mod tests {
             terminal: Arc::new(eva_terminal::TerminalManager::new(
                 eva_terminal::TerminalConfig::default(),
             )),
+            work_sessions: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -3801,6 +3883,7 @@ mod tests {
             terminal: Arc::new(eva_terminal::TerminalManager::new(
                 eva_terminal::TerminalConfig::default(),
             )),
+            work_sessions: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -3880,6 +3963,7 @@ mod tests {
             terminal: Arc::new(eva_terminal::TerminalManager::new(
                 eva_terminal::TerminalConfig::default(),
             )),
+            work_sessions: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -3949,6 +4033,7 @@ mod tests {
             terminal: Arc::new(eva_terminal::TerminalManager::new(
                 eva_terminal::TerminalConfig::default(),
             )),
+            work_sessions: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -4060,6 +4145,7 @@ mod tests {
             terminal: Arc::new(eva_terminal::TerminalManager::new(
                 eva_terminal::TerminalConfig::default(),
             )),
+            work_sessions: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -4164,6 +4250,7 @@ mod tests {
             terminal: Arc::new(eva_terminal::TerminalManager::new(
                 eva_terminal::TerminalConfig::default(),
             )),
+            work_sessions: None,
         };
         let l_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_a = format!("http://{}", l_a.local_addr().unwrap());
@@ -4255,6 +4342,7 @@ mod tests {
             terminal: Arc::new(eva_terminal::TerminalManager::new(
                 eva_terminal::TerminalConfig::default(),
             )),
+            work_sessions: None,
         };
         let l_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_b = format!("http://{}", l_b.local_addr().unwrap());
@@ -4333,6 +4421,7 @@ mod tests {
             terminal: Arc::new(eva_terminal::TerminalManager::new(
                 eva_terminal::TerminalConfig::default(),
             )),
+            work_sessions: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -4438,6 +4527,7 @@ mod tests {
             terminal: Arc::new(eva_terminal::TerminalManager::new(
                 eva_terminal::TerminalConfig::default(),
             )),
+            work_sessions: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -4524,6 +4614,7 @@ mod tests {
             terminal: Arc::new(eva_terminal::TerminalManager::new(
                 eva_terminal::TerminalConfig::default(),
             )),
+            work_sessions: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -4614,6 +4705,7 @@ mod tests {
             terminal: Arc::new(eva_terminal::TerminalManager::new(
                 eva_terminal::TerminalConfig::default(),
             )),
+            work_sessions: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -4840,6 +4932,7 @@ for raw in sys.stdin:
             terminal: Arc::new(eva_terminal::TerminalManager::new(
                 eva_terminal::TerminalConfig::default(),
             )),
+            work_sessions: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -5173,6 +5266,7 @@ for raw in sys.stdin:
             terminal: Arc::new(eva_terminal::TerminalManager::new(
                 eva_terminal::TerminalConfig::default(),
             )),
+            work_sessions: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -5811,6 +5905,7 @@ for raw in sys.stdin:
             terminal: Arc::new(eva_terminal::TerminalManager::new(
                 eva_terminal::TerminalConfig::default(),
             )),
+            work_sessions: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -6004,6 +6099,7 @@ for raw in sys.stdin:
             terminal: Arc::new(eva_terminal::TerminalManager::new(
                 eva_terminal::TerminalConfig::default(),
             )),
+            work_sessions: None,
         };
         let listener_short = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_short = format!("http://{}", listener_short.local_addr().unwrap());
@@ -6205,6 +6301,7 @@ for raw in sys.stdin:
             terminal: Arc::new(eva_terminal::TerminalManager::new(
                 eva_terminal::TerminalConfig::default(),
             )),
+            work_sessions: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -6457,6 +6554,7 @@ for raw in sys.stdin:
             terminal: Arc::new(eva_terminal::TerminalManager::new(
                 eva_terminal::TerminalConfig::default(),
             )),
+            work_sessions: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -6665,6 +6763,7 @@ for raw in sys.stdin:
             terminal: Arc::new(eva_terminal::TerminalManager::new(
                 eva_terminal::TerminalConfig::default(),
             )),
+            work_sessions: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -7220,6 +7319,7 @@ for raw in sys.stdin:
             terminal: Arc::new(eva_terminal::TerminalManager::new(
                 eva_terminal::TerminalConfig::default(),
             )),
+            work_sessions: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -7531,6 +7631,7 @@ for raw in sys.stdin:
             terminal: Arc::new(eva_terminal::TerminalManager::new(
                 eva_terminal::TerminalConfig::default(),
             )),
+            work_sessions: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -7649,6 +7750,7 @@ for raw in sys.stdin:
             terminal: Arc::new(eva_terminal::TerminalManager::new(
                 eva_terminal::TerminalConfig::default(),
             )),
+            work_sessions: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -7736,6 +7838,7 @@ for raw in sys.stdin:
             terminal: Arc::new(eva_terminal::TerminalManager::new(
                 eva_terminal::TerminalConfig::default(),
             )),
+            work_sessions: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -7848,6 +7951,7 @@ for raw in sys.stdin:
             terminal: Arc::new(eva_terminal::TerminalManager::new(
                 eva_terminal::TerminalConfig::default(),
             )),
+            work_sessions: None,
         };
         let listener_h = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_h = format!("http://{}", listener_h.local_addr().unwrap());
@@ -7922,6 +8026,7 @@ for raw in sys.stdin:
             terminal: Arc::new(eva_terminal::TerminalManager::new(
                 eva_terminal::TerminalConfig::default(),
             )),
+            work_sessions: None,
         };
         let listener_c = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_c = format!("http://{}", listener_c.local_addr().unwrap());
@@ -8038,6 +8143,7 @@ for raw in sys.stdin:
             terminal: Arc::new(eva_terminal::TerminalManager::new(
                 eva_terminal::TerminalConfig::default(),
             )),
+            work_sessions: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -9928,6 +10034,7 @@ for raw in sys.stdin:
             terminal: Arc::new(eva_terminal::TerminalManager::new(
                 eva_terminal::TerminalConfig::default(),
             )),
+            work_sessions: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -10432,6 +10539,7 @@ for raw in sys.stdin:
             terminal: Arc::new(eva_terminal::TerminalManager::new(
                 eva_terminal::TerminalConfig::default(),
             )),
+            work_sessions: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -10709,6 +10817,176 @@ for raw in sys.stdin:
                 .unwrap();
             assert_eq!(th2["allows"].as_array().unwrap().len(), 1);
             assert_eq!(th2["allows"][0]["allow_key"], "tool:write_file");
+        })
+        .await
+        .unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn work_sessions_presets_and_dot_stop_require_bearer_and_cancel_active_turn() {
+        let dir = std::env::temp_dir()
+            .join(format!("eva-ws-router-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = offline_state(&dir);
+        let db = state.db.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, build_router(state)).await.unwrap();
+        });
+
+        // Register a live TurnRecorder so POST /api/dots/eva/stop can cancel it.
+        let rec = activity::TurnRecorder::start(&db, "eva", "th-stop-1", Box::new(|_| {}));
+        let cancel_flag = rec.cancel_flag();
+        let turn_id = rec.id().to_string();
+        assert!(!cancel_flag.load(std::sync::atomic::Ordering::Relaxed));
+
+        let b = base.clone();
+        let tid = turn_id.clone();
+        tokio::task::spawn_blocking(move || {
+            // Unauthenticated calls get 401.
+            for (method, path) in [
+                ("GET", "/api/local/presets"),
+                ("GET", "/api/local/work-sessions"),
+                ("POST", "/api/dots/eva/stop"),
+            ] {
+                let code = match ureq::request(method, &format!("{b}{path}")).call() {
+                    Ok(r) => r.status(),
+                    Err(ureq::Error::Status(c, _)) => c,
+                    Err(e) => panic!("{method} {path}: {e}"),
+                };
+                assert_eq!(code, 401, "{method} {path} must require bearer auth");
+            }
+
+            // /api/health advertises work_sessions and chat_stop.
+            let health: Value = ureq::get(&format!("{b}/api/health"))
+                .call()
+                .unwrap()
+                .into_json()
+                .unwrap();
+            let feats = health["features"].as_array().unwrap();
+            assert!(feats.iter().any(|f| f == "work_sessions"));
+            assert!(feats.iter().any(|f| f == "chat_stop"));
+
+            // Authenticated presets + work-sessions hub return 200.
+            let presets: Value = authed_get(&format!("{b}/api/local/presets"))
+                .call()
+                .unwrap()
+                .into_json()
+                .unwrap();
+            assert!(presets["presets"].is_array());
+            let hub: Value = authed_get(&format!("{b}/api/local/work-sessions"))
+                .call()
+                .unwrap()
+                .into_json()
+                .unwrap();
+            assert!(hub["sessions"].is_array());
+            assert!(hub["needs_you"].is_array());
+
+            // POST /api/dots/eva/stop cancels the running turn.
+            let stop_resp: Value = authed_post(&format!("{b}/api/dots/eva/stop"))
+                .send_json(json!({ "thread_id": "th-stop-1" }))
+                .unwrap()
+                .into_json()
+                .unwrap();
+            assert_eq!(stop_resp["ok"], true);
+            assert_eq!(stop_resp["stopped_count"], 1);
+            assert_eq!(stop_resp["stopped"][0], tid);
+        })
+        .await
+        .unwrap();
+
+        assert!(cancel_flag.load(std::sync::atomic::Ordering::Relaxed));
+        rec.finish_stopped();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn freehand_relay_switch_and_proofs_require_bearer_and_advertise_health_features() {
+        let dir = std::env::temp_dir().join(format!(
+            "eva-fh-proof-router-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = offline_state(&dir);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, build_router(state)).await.unwrap();
+        });
+
+        let b = base.clone();
+        tokio::task::spawn_blocking(move || {
+            // 1. /api/health advertises all 3 new feature flags.
+            let health: Value = ureq::get(&format!("{b}/api/health"))
+                .call()
+                .unwrap()
+                .into_json()
+                .unwrap();
+            let feats = health["features"].as_array().unwrap();
+            for expected in [
+                "freehand_connection_switch",
+                "freehand_callback_relay",
+                "proofs",
+            ] {
+                assert!(
+                    feats.iter().any(|f| f == expected),
+                    "missing health feature {expected}: {feats:?}"
+                );
+            }
+
+            // 2. All 4 new routes refuse unauthenticated callers with 401.
+            for (method, path, body) in [
+                ("POST", "/api/local/freehand/connection", Some(json!({"connection": "chatgpt"}))),
+                ("POST", "/api/local/freehand/callback-relay", Some(json!({"url": "http://127.0.0.1:1455/auth/callback?code=a&state=b"}))),
+                ("GET", "/api/local/proofs", None),
+                ("POST", "/api/local/proofs", Some(json!({"status": "verified", "candidate_sha": "abc123"}))),
+            ] {
+                let req = ureq::request(method, &format!("{b}{path}"));
+                let res = match body {
+                    Some(v) => req.send_json(v),
+                    None => req.call(),
+                };
+                let code = match res {
+                    Ok(r) => r.status(),
+                    Err(ureq::Error::Status(c, _)) => c,
+                    Err(e) => panic!("{method} {path}: {e}"),
+                };
+                assert_eq!(code, 401, "{method} {path} must require bearer auth");
+            }
+
+            // 3. Authenticated callback-relay enforces SSRF validation (400 on non-127.0.0.1).
+            let ssrf = authed_post(&format!("{b}/api/local/freehand/callback-relay"))
+                .send_json(json!({"url": "http://example.com:1455/auth/callback?code=a&state=b"}));
+            assert!(matches!(ssrf, Err(ureq::Error::Status(400, _))));
+
+            // 4. Authenticated POST + GET /api/local/proofs persists and filters cleanly.
+            let created: Value = authed_post(&format!("{b}/api/local/proofs"))
+                .send_json(json!({
+                    "run_id": "run-router-001",
+                    "session_id": "sess-router-001",
+                    "status": "verified",
+                    "candidate_sha": "deadbeef01",
+                    "summary": "Router proof round-trip passed."
+                }))
+                .unwrap()
+                .into_json()
+                .unwrap();
+            assert_eq!(created["ok"], true);
+            assert_eq!(created["proof"]["candidate_sha"], "deadbeef01");
+
+            let fetched: Value =
+                authed_get(&format!("{b}/api/local/proofs?session_id=sess-router-001"))
+                    .call()
+                    .unwrap()
+                    .into_json()
+                    .unwrap();
+            let list = fetched["proofs"].as_array().unwrap();
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0]["run_id"], "run-router-001");
+            assert_eq!(list[0]["status"], "verified");
         })
         .await
         .unwrap();

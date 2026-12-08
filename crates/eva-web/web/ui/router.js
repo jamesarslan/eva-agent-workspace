@@ -1,32 +1,67 @@
-// Hash router, three-level visibility rules, aria-current sync, heading focus management, and announcements.
+// Hash router, the three spaces (Chat, Work, Build), how many tools the side bar shows,
+// aria-current sync, heading focus management, and announcements.
 
 import { $, announce } from "./dom.js";
 
+// The three spaces are always shown. Each has one plain sentence that says what it is for.
+export const SPACES = [
+  {
+    id: "chat",
+    label: "Chat",
+    route: "chat",
+    href: "#/",
+    description: "Ask and talk, with or without a project.",
+  },
+  {
+    id: "work",
+    label: "Work",
+    route: "work",
+    href: "#/work",
+    description: "Live coding sessions in your projects. They keep running when you close the page.",
+  },
+  {
+    id: "build",
+    label: "Build",
+    route: "factories",
+    href: "#/factories",
+    description: "Repeatable software factories whose results are checked with proof.",
+  },
+];
+
+export function spaceForRoute(routeName) {
+  if (routeName === "chat") return "chat";
+  if (routeName === "work") return "work";
+  if (routeName === "factories") return "build";
+  return "";
+}
+
+// How many tools the side bar shows (Settings, "How much to show"). The ids are kept for saved
+// choices; the names no longer reuse the space names, so nobody mixes them up.
 export const LEVELS = ["chat", "work", "build"];
 
 export const LEVEL_META = {
   chat: {
     id: "chat",
-    label: "Chat",
-    description: "Talk with a model. Nothing else in the way.",
+    label: "Essentials",
+    description: "The three spaces plus Templates, Models, and Settings.",
     next: "work",
-    nextTitle: "Show Work views?",
+    nextTitle: "Show more tools?",
     nextExplanation:
-      "This adds Runs, Routines, Factories, Packs, Plugins, Machines, and This computer to the side bar, plus the full list of available models, the order Eva tries her models in, and who does the work for new runs.",
+      "This adds Runs, Session history, Routines, Packs, Plugins, Machines, This computer, and Terminal to Tools & System, plus the full list of available models, the order Eva tries her models in, and who does the work for new runs.",
   },
   work: {
     id: "work",
-    label: "Work",
-    description: "Let Eva do things: routines, runs on code, plugins, packs, other computers, and the order of her models.",
+    label: "All tools",
+    description: "Every tool: runs, routines, plugins, packs, other computers, and the order of her models.",
     next: "build",
-    nextTitle: "Show Build settings?",
+    nextTitle: "Show folder details?",
     nextExplanation:
       "This adds raw paths and folder details in Models.",
   },
   build: {
     id: "build",
-    label: "Build",
-    description: "Everything, including raw paths and folder details.",
+    label: "Everything",
+    description: "All tools, including raw paths and folder details.",
     next: "",
     nextTitle: "",
     nextExplanation: "",
@@ -36,6 +71,8 @@ export const LEVEL_META = {
 export const ROUTE_MIN_LEVEL = {
   "first-steps": "chat",
   chat: "chat",
+  work: "chat",
+  factories: "chat",
   templates: "chat",
   models: "chat",
   settings: "chat",
@@ -43,7 +80,6 @@ export const ROUTE_MIN_LEVEL = {
   "run-detail": "work",
   sessions: "work",
   routines: "work",
-  factories: "work",
   packs: "work",
   plugins: "work",
   machines: "work",
@@ -95,6 +131,15 @@ export function parseHash(rawHash) {
   }
   const parts = pathPart.split("/").filter(Boolean);
   if (!parts.length) return { name: "chat", params: queryParams };
+  if (parts[0] === "work") {
+    if (parts[1] === "s" && parts[2]) {
+      return { name: "work", params: { ...queryParams, session: decodeURIComponent(parts[2]) } };
+    }
+    if (parts[1] === "p" && parts[2]) {
+      return { name: "work", params: { ...queryParams, project: decodeURIComponent(parts[2]) } };
+    }
+    return { name: "work", params: queryParams };
+  }
   if (parts[0] === "runs") {
     if (parts[1]) {
       return { name: "run-detail", params: { ...queryParams, id: decodeURIComponent(parts[1]) } };

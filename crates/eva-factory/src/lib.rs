@@ -54,7 +54,7 @@ pub use makers::{
 };
 pub use recipe::{
     default_protected_paths, validate_factory_name, DeliverConfig, DeliverMode, ExtraStages,
-    FactoryLevel, FactoryRecipe, LimitsConfig, SharedFolderRecipe, RECIPE_VERSION,
+    FactoryLevel, FactoryRecipe, LimitsConfig, ProofConfig, SharedFolderRecipe, RECIPE_VERSION,
 };
 pub use store::{
     FactoryState, FactoryStore, FolderDiff, FolderSyncStatus, RunLedger, RunRecord, RunStatus,

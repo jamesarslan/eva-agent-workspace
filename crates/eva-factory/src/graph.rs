@@ -198,17 +198,6 @@ pub fn build_graph_with_capabilities(
             removable: true,
         });
     }
-    if recipe.stages.reviewers {
-        nodes.push(GraphNode {
-            id: "reviewers".into(),
-            kind: "stage".into(),
-            label: "Reviewers".into(),
-            summary: "Run independent reviewer checks (--reviewers) over the proposed change.".into(),
-            why: "Adds a second perspective on correctness and maintainability.".into(),
-            risk: "If the installed wb lacks --reviewers, this stage is skipped with a notice.".into(),
-            removable: true,
-        });
-    }
     if recipe.stages.negative_test {
         nodes.push(GraphNode {
             id: "negative_test".into(),
@@ -217,6 +206,44 @@ pub fn build_graph_with_capabilities(
             summary: "Run negative tests (--negative-test) to verify failure paths and boundaries.".into(),
             why: "Ensures invalid inputs and error conditions fail safely instead of silently.".into(),
             risk: "If the installed wb lacks --negative-test, this stage is skipped with a notice.".into(),
+            removable: true,
+        });
+    }
+    if recipe.proof.is_active() {
+        let mut proof_parts = vec!["diff scope and test integrity".to_string()];
+        if !recipe.proof.browser_urls.is_empty() || recipe.proof.require_artifacts {
+            proof_parts.push("runtime/browser artifacts".to_string());
+        }
+        if recipe.proof.fresh_verifier {
+            proof_parts.push("independent fresh-context verification".to_string());
+        }
+        if !recipe.proof.protected_paths.is_empty() {
+            proof_parts.push(format!(
+                "extra protected paths ({})",
+                recipe.proof.protected_paths.join(", ")
+            ));
+        }
+        nodes.push(GraphNode {
+            id: "proof_verify".into(),
+            kind: "proof".into(),
+            label: "Proof Verify".into(),
+            summary: "Prove it works: bind command outputs, diff scope, runtime artifacts, and independent verdict to this commit".into(),
+            why: format!(
+                "Replaces self-reports with real evidence bound to this commit: {}.",
+                proof_parts.join(", ")
+            ),
+            risk: "Missing required artifacts or an unreachable verifier mark the run unproven (amber) instead of green; protected-path violations or deleted tests fail the run.".into(),
+            removable: false,
+        });
+    }
+    if recipe.stages.reviewers {
+        nodes.push(GraphNode {
+            id: "reviewers".into(),
+            kind: "stage".into(),
+            label: "Reviewers".into(),
+            summary: "Run independent reviewer checks (--reviewers) over the proposed change.".into(),
+            why: "Adds a second perspective on correctness and maintainability.".into(),
+            risk: "If the installed wb lacks --reviewers, this stage is skipped with a notice.".into(),
             removable: true,
         });
     }

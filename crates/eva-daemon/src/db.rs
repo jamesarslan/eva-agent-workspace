@@ -301,6 +301,10 @@ impl EvaDb {
         crate::custom_routines::init_schema(&conn)?;
         // v0.10: projects (folders that chats belong to) and `threads.project_id`.
         crate::projects::init_schema(&conn)?;
+        // Work Sessions (persistent interactive sessions, events, per-project profiles).
+        crate::work_sessions::init_schema(&conn)?;
+        // Proof Ledger (verification proof bundles bound to candidate_sha).
+        crate::proof_api::init_schema(&conn)?;
         Ok(())
     }
 

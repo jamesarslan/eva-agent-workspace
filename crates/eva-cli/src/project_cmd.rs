@@ -1,6 +1,6 @@
-//! `eva project`: folders that chats belong to.
+//! `eva project`: folders that chats and work sessions belong to.
 //!
-//! `eva project list | add <folder> [--name N] | show <id|name> | hide <id|name> | remove <id|name>`
+//! `eva project list | add <folder> [--name N] [--sandbox] | sandbox <id|name> <on|off> | show <id|name> | hide <id|name> | remove <id|name>`
 //!
 //! On this computer the commands talk to the daemon over its owner-only local socket when it is
 //! there (no token needed, and `add` may name any folder on the computer). Otherwise they use the
@@ -30,6 +30,20 @@ pub(crate) enum ProjectAction {
         /// Name to show instead of the folder's last part.
         #[arg(long)]
         name: Option<String>,
+
+        /// Turn the per-project OS sandbox on (default: off).
+        #[arg(long, default_value_t = false)]
+        sandbox: bool,
+    },
+
+    /// Turn the per-project OS sandbox on or off.
+    Sandbox {
+        /// Project id or name.
+        target: String,
+
+        /// Whether the sandbox should be on or off.
+        #[arg(value_enum)]
+        state: crate::ToggleArg,
     },
 
     /// Switch a project on again, so it and its chats are shown.
@@ -95,7 +109,14 @@ pub(crate) fn run_project_with(
 ) -> io::Result<ExitCode> {
     match action {
         ProjectAction::List => cmd_list(api, json),
-        ProjectAction::Add { folder, name } => cmd_add(api, &folder, name.as_deref(), cwd, json),
+        ProjectAction::Add {
+            folder,
+            name,
+            sandbox,
+        } => cmd_add(api, &folder, name.as_deref(), sandbox, cwd, json),
+        ProjectAction::Sandbox { target, state } => {
+            cmd_sandbox(api, &target, matches!(state, crate::ToggleArg::On), json)
+        }
         ProjectAction::Show { target } => cmd_switch(api, &target, true, json),
         ProjectAction::Hide { target } => cmd_switch(api, &target, false, json),
         ProjectAction::Remove { target } => cmd_remove(api, &target, json),
@@ -123,6 +144,9 @@ fn project_line(p: &Value) -> String {
         chats_text(chats),
         str_of(p, "folder")
     );
+    if p.get("sandbox_enabled").and_then(Value::as_bool) == Some(true) {
+        line.push_str("  [sandbox: on]");
+    }
     if p.get("folder_exists").and_then(Value::as_bool) == Some(false) {
         line.push_str("  [folder is missing]");
     }
@@ -185,9 +209,19 @@ fn absolute(folder: &Path, cwd: &Path) -> PathBuf {
     }
 }
 
-fn cmd_add(api: &dyn ProjectsApi, folder: &Path, name: Option<&str>, cwd: &Path, json: bool) -> io::Result<ExitCode> {
+fn cmd_add(
+    api: &dyn ProjectsApi,
+    folder: &Path,
+    name: Option<&str>,
+    sandbox: bool,
+    cwd: &Path,
+    json: bool,
+) -> io::Result<ExitCode> {
     let full = absolute(folder, cwd);
-    let mut body = json!({ "folder": full.to_string_lossy() });
+    let mut body = json!({
+        "folder": full.to_string_lossy(),
+        "sandbox_enabled": sandbox,
+    });
     if let Some(n) = name {
         body["name"] = json!(n);
     }
@@ -197,13 +231,62 @@ fn cmd_add(api: &dyn ProjectsApi, folder: &Path, name: Option<&str>, cwd: &Path,
                 return print_json(&res);
             }
             let p = res.get("project").cloned().unwrap_or(Value::Null);
+            let sandbox_on = p
+                .get("sandbox_enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(sandbox);
+            let badge = if sandbox_on { "  [sandbox: on]" } else { "" };
             out_line(&format!(
-                "Added the project {} ({}): {}",
+                "Added the project {} ({}): {}{badge}",
                 str_of(&p, "name"),
                 str_of(&p, "id"),
                 str_of(&p, "folder")
             ))?;
-            out_line("New chats can now start in it, in the web interface or the phone app.")?;
+            if sandbox_on {
+                out_line("Sandbox is on: coding tools can write only inside this project folder and a private temp folder.")?;
+            }
+            out_line("New chats and work sessions can now start in it.")?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(e) => emit_error(&e.user_message(), json, 1),
+    }
+}
+
+fn cmd_sandbox(
+    api: &dyn ProjectsApi,
+    target: &str,
+    enabled: bool,
+    json: bool,
+) -> io::Result<ExitCode> {
+    let project = match resolve_target(api, target) {
+        Ok(p) => p,
+        Err(msg) => return emit_error(&msg, json, 1),
+    };
+    let id = str_of(&project, "id").to_string();
+    let fallback_name = str_of(&project, "name").to_string();
+    let path = format!("/api/local/projects/{id}");
+    match api.call("PATCH", &path, Some(&json!({ "sandbox_enabled": enabled }))) {
+        Ok(res) => {
+            if json {
+                return print_json(&res);
+            }
+            let name = res
+                .get("project")
+                .and_then(|p| p.get("name"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&fallback_name);
+            let actual = res
+                .get("project")
+                .and_then(|p| p.get("sandbox_enabled"))
+                .and_then(Value::as_bool)
+                .unwrap_or(enabled);
+            if actual {
+                out_line(&format!("Sandbox for {name} ({id}): on."))?;
+                out_line("Coding tools can write only inside this project folder and a private temp folder.")?;
+            } else {
+                out_line(&format!("Sandbox for {name} ({id}): off."))?;
+            }
             Ok(ExitCode::SUCCESS)
         }
         Err(e) => emit_error(&e.user_message(), json, 1),
@@ -304,7 +387,14 @@ pub(crate) fn decode(status: u16, text: &str) -> Result<Value, DaemonError> {
             message: if message.is_empty() { "Invalid request.".into() } else { message },
             field: None,
         },
-        401 | 403 => DaemonError::Unauthorized,
+        401 => DaemonError::Unauthorized,
+        403 => {
+            if message.is_empty() {
+                DaemonError::Unauthorized
+            } else {
+                DaemonError::HttpStatus { status: 403, message }
+            }
+        }
         404 => DaemonError::NotFound {
             message: if message.is_empty() {
                 Some("Eva's daemon is too old for projects. Update Eva and start it again.".into())
@@ -366,6 +456,7 @@ pub(crate) fn socket_request(_path: &Path, _method: &str, _target: &str, _body: 
 }
 
 /// (status, body) of a raw HTTP/1.1 answer, plain or chunked.
+#[cfg(any(unix, test))]
 fn parse_http(raw: &[u8]) -> Option<(u16, String)> {
     let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
     let head = String::from_utf8_lossy(&raw[..split]).to_string();
@@ -434,10 +525,10 @@ mod tests {
     fn listing() -> Value {
         json!({
             "projects": [
-                { "id": "p_aaaaaa", "name": "web-app", "folder": "/home/dev/web-app", "shown": true, "folder_exists": true, "chats": 3, "last_chat_at": null, "created_at": "" },
-                { "id": "p_bbbbbb", "name": "old-site", "folder": "/home/dev/old-site", "shown": false, "folder_exists": false, "chats": 1, "last_chat_at": null, "created_at": "" }
+                { "id": "p_aaaaaa", "name": "web-app", "folder": "/home/user/web-app", "shown": true, "folder_exists": true, "sandbox_enabled": true, "chats": 3, "last_chat_at": null, "created_at": "" },
+                { "id": "p_bbbbbb", "name": "old-site", "folder": "/home/user/old-site", "shown": false, "folder_exists": false, "sandbox_enabled": false, "chats": 1, "last_chat_at": null, "created_at": "" }
             ],
-            "suggestions": [ { "folder": "/home/dev/api-service", "name": "api-service", "why": "factory" } ]
+            "suggestions": [ { "folder": "/home/user/api-service", "name": "api-service", "why": "factory" } ]
         })
     }
 
@@ -447,11 +538,15 @@ mod tests {
 
     #[test]
     fn add_sends_an_absolute_folder_and_the_name() {
-        let api = FakeApi::with(vec![Ok(json!({ "project": { "id": "p_cccccc", "name": "Shop", "folder": "/home/dev/shop" } }))]);
+        let api = FakeApi::with(vec![Ok(json!({ "project": { "id": "p_cccccc", "name": "Shop", "folder": "/home/user/shop", "sandbox_enabled": false } }))]);
         let code = run_project_with(
             &api,
-            ProjectAction::Add { folder: PathBuf::from("shop"), name: Some("Shop".into()) },
-            Path::new("/home/dev"),
+            ProjectAction::Add {
+                folder: PathBuf::from("shop"),
+                name: Some("Shop".into()),
+                sandbox: false,
+            },
+            Path::new("/home/user"),
             false,
             &style(),
         )
@@ -461,8 +556,88 @@ mod tests {
         assert_eq!(calls[0].0, "POST");
         assert_eq!(calls[0].1, "/api/local/projects");
         // Joined the way this system joins paths (a backslash on Windows).
-        let folder = Path::new("/home/dev").join("shop").display().to_string();
-        assert_eq!(calls[0].2, Some(json!({ "folder": folder, "name": "Shop" })));
+        let folder = Path::new("/home/user").join("shop").display().to_string();
+        assert_eq!(
+            calls[0].2,
+            Some(json!({ "folder": folder, "name": "Shop", "sandbox_enabled": false }))
+        );
+    }
+
+    #[test]
+    fn add_with_sandbox_flag_sends_sandbox_enabled_true() {
+        let api = FakeApi::with(vec![Ok(json!({ "project": { "id": "p_dddddd", "name": "demo-repo", "folder": "/home/user/demo-repo", "sandbox_enabled": true } }))]);
+        let code = run_project_with(
+            &api,
+            ProjectAction::Add {
+                folder: PathBuf::from("demo-repo"),
+                name: None,
+                sandbox: true,
+            },
+            Path::new("/home/user"),
+            false,
+            &style(),
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        let calls = api.calls.borrow();
+        let folder = Path::new("/home/user").join("demo-repo").display().to_string();
+        assert_eq!(
+            calls[0].2,
+            Some(json!({ "folder": folder, "sandbox_enabled": true }))
+        );
+    }
+
+    #[test]
+    fn sandbox_toggle_resolves_target_and_patches_sandbox_enabled() {
+        let api = FakeApi::with(vec![
+            Ok(listing()),
+            Ok(json!({ "project": { "id": "p_bbbbbb", "name": "old-site", "sandbox_enabled": true } })),
+        ]);
+        let code = run_project_with(
+            &api,
+            ProjectAction::Sandbox {
+                target: "old-site".into(),
+                state: crate::ToggleArg::On,
+            },
+            Path::new("/"),
+            false,
+            &style(),
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(
+            api.calls.borrow()[1],
+            (
+                "PATCH".to_string(),
+                "/api/local/projects/p_bbbbbb".to_string(),
+                Some(json!({ "sandbox_enabled": true }))
+            )
+        );
+
+        let api_off = FakeApi::with(vec![
+            Ok(listing()),
+            Ok(json!({ "project": { "id": "p_aaaaaa", "name": "web-app", "sandbox_enabled": false } })),
+        ]);
+        let code_off = run_project_with(
+            &api_off,
+            ProjectAction::Sandbox {
+                target: "p_aaaaaa".into(),
+                state: crate::ToggleArg::Off,
+            },
+            Path::new("/"),
+            true,
+            &style(),
+        )
+        .unwrap();
+        assert_eq!(code_off, ExitCode::SUCCESS);
+        assert_eq!(
+            api_off.calls.borrow()[1],
+            (
+                "PATCH".to_string(),
+                "/api/local/projects/p_aaaaaa".to_string(),
+                Some(json!({ "sandbox_enabled": false }))
+            )
+        );
     }
 
     #[test]
@@ -490,8 +665,11 @@ mod tests {
     fn list_and_errors_are_plain() {
         let api = FakeApi::with(vec![Ok(listing())]);
         assert_eq!(run_project_with(&api, ProjectAction::List, Path::new("/"), false, &style()).unwrap(), ExitCode::SUCCESS);
+        let line_sandboxed = project_line(&listing()["projects"][0]);
+        assert!(line_sandboxed.contains("[sandbox: on]"), "{line_sandboxed}");
         let line = project_line(&listing()["projects"][1]);
         assert!(line.contains("old-site") && line.contains("1 chat") && line.contains("folder is missing"), "{line}");
+        assert!(!line.contains("[sandbox: on]"), "{line}");
         assert_eq!(why_text("sessions"), "has coding sessions");
 
         let err = decode(400, r#"{"error":"That folder does not exist.","code":"folder_missing"}"#).unwrap_err();

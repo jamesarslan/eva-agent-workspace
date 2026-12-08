@@ -5,7 +5,8 @@ use std::path::Path;
 
 use crate::{
     default_protected_paths, validate_factory_name, DeliverConfig, ExtraStages, FactoryError,
-    FactoryLevel, FactoryRecipe, FactoryState, FactoryStore, LimitsConfig, RECIPE_VERSION,
+    FactoryLevel, FactoryRecipe, FactoryState, FactoryStore, LimitsConfig, ProofConfig,
+    RECIPE_VERSION,
 };
 
 #[derive(Debug, Default)]
@@ -120,6 +121,7 @@ pub fn import_factory_from_folder(
         kits: Vec::new(),
         stages: ExtraStages::default(),
         protected_paths,
+        proof: ProofConfig::default(),
         notes: extracted.notes,
     };
 

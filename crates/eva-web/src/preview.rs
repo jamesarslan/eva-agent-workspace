@@ -11,6 +11,10 @@ use serde_json::{json, Value};
 
 use crate::{asset, CSP};
 
+mod build;
+mod projects;
+mod work;
+
 const FIXTURE_JSON: &str = include_str!("../testdata/runs.json");
 
 /// Minimal valid 1x1 RGB PNG for preview `/api/files/artifact` image responses.
@@ -898,6 +902,9 @@ struct ServerContext {
     fixture: FixtureData,
     scenario: PreviewScenario,
     state: Mutex<PreviewState>,
+    projects: Mutex<projects::ProjectsPreview>,
+    work: Mutex<work::WorkPreview>,
+    build: Mutex<build::BuildPreview>,
 }
 
 impl ServerContext {
@@ -906,6 +913,9 @@ impl ServerContext {
             fixture: FixtureData::load(),
             scenario,
             state: Mutex::new(PreviewState::initial(scenario)),
+            projects: Mutex::new(projects::ProjectsPreview::new(scenario)),
+            work: Mutex::new(work::WorkPreview::new(scenario)),
+            build: Mutex::new(build::BuildPreview::new(scenario)),
         }
     }
 }
@@ -1056,6 +1066,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         && method != "POST"
         && method != "PUT"
         && method != "DELETE"
+        && method != "PATCH"
     {
         return write_json(
             &mut stream,
@@ -1072,6 +1083,17 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
 
     let head_only = method == "HEAD";
     let is_get = method == "GET" || method == "HEAD";
+
+    // --- Projects, folder picker, Work sessions, Build proofs, FreeHand connections ---
+    if projects::handle(&mut stream, method, path, query, &req_body, &ctx.projects)? {
+        return Ok(());
+    }
+    if work::handle(&mut stream, method, path, query, &req_body, &ctx.work, &ctx.projects)? {
+        return Ok(());
+    }
+    if build::handle(&mut stream, method, path, query, &req_body, &ctx.build)? {
+        return Ok(());
+    }
 
     // --- Health ---
     if path == "/api/health" && is_get {
@@ -1114,6 +1136,12 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         features.push("mcp_server");
         features.push("plugin_crud");
         features.push("session_tool_allows");
+        features.push("projects");
+        features.push("work_sessions");
+        features.push("chat_stop");
+        features.push("freehand_connection_switch");
+        features.push("freehand_callback_relay");
+        features.push("proofs");
         return write_json(
             &mut stream,
             "200 OK",
@@ -1570,6 +1598,30 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                         &user_text,
                         separate_notices,
                         &chat_mode,
+                    );
+                }
+                ("POST", "stop") => {
+                    let input: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+                    let thread_id = input["thread_id"]
+                        .as_str()
+                        .or_else(|| query_param(query, "thread_id").as_deref().map(|_| ""))
+                        .unwrap_or("");
+                    let thread_id = if thread_id.is_empty() {
+                        query_param(query, "thread_id").unwrap_or_default()
+                    } else {
+                        thread_id.to_string()
+                    };
+                    return write_json(
+                        &mut stream,
+                        "200 OK",
+                        &json!({
+                            "ok": true,
+                            "dot_id": dot_id,
+                            "thread_id": thread_id,
+                            "stopped": ["turn-preview-1"],
+                            "stopped_count": 1,
+                        }),
+                        false,
                     );
                 }
                 _ => {}

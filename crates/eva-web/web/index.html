@@ -24,6 +24,7 @@
     <link rel="stylesheet" href="/css/sessions.css" />
     <link rel="stylesheet" href="/css/projects.css" />
     <link rel="stylesheet" href="/css/terminal.css" />
+    <link rel="stylesheet" href="/css/work.css" />
   </head>
   <body>
     <a class="btn skip-link" id="skip-link" href="#main-content">Skip to main content</a>
@@ -160,6 +161,11 @@
         <polyline points="7 9 10 12 7 15" />
         <line x1="12" y1="15" x2="17" y2="15" />
       </symbol>
+      <symbol id="i-work" viewBox="0 0 24 24">
+        <polyline points="8 7 3 12 8 17" />
+        <polyline points="16 7 21 12 16 17" />
+        <line x1="13.5" y1="5" x2="10.5" y2="19" />
+      </symbol>
     </svg>
 
     <template id="icon-tpl">
@@ -186,36 +192,36 @@
         <span class="brand-name">Eva</span>
       </div>
 
-      <div class="rail-mode-switcher" id="rail-mode-switcher" role="group" aria-label="Workspace mode">
-        <button class="rail-mode-btn" type="button" data-rail-level="chat" aria-pressed="true">Chat</button>
-        <button class="rail-mode-btn" type="button" data-rail-level="work" aria-pressed="false">Work</button>
-        <button class="rail-mode-btn" type="button" data-rail-level="build" aria-pressed="false">Build</button>
-      </div>
-
       <nav id="rail-nav" aria-label="Sections">
-        <div class="nav-group-label" data-level-heading="chat" hidden>Chat</div>
+        <div class="nav-group-label nav-spaces-label" id="rail-spaces-label">Spaces</div>
+        <a class="nav nav-space" id="nav-chat" href="#/" data-route="chat" data-space="chat" aria-keyshortcuts="g c" aria-describedby="nav-chat-desc">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-chat"></use></svg>
+          <span class="nav-space-text">
+            <span class="nav-label">Chat</span>
+            <span class="nav-space-desc" id="nav-chat-desc">Ask and talk, with or without a project</span>
+          </span>
+          <span class="nav-count" id="nav-chat-badge" hidden></span>
+        </a>
+        <a class="nav nav-space" id="nav-work" href="#/work" data-route="work" data-space="work" aria-keyshortcuts="g w" aria-describedby="nav-work-desc">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-work"></use></svg>
+          <span class="nav-space-text">
+            <span class="nav-label">Work</span>
+            <span class="nav-space-desc" id="nav-work-desc">Live coding sessions in your projects</span>
+          </span>
+          <span class="nav-count nav-count-attention" id="nav-work-badge" hidden></span>
+        </a>
+        <a class="nav nav-space" id="nav-factories" href="#/factories" data-route="factories" data-space="build" aria-keyshortcuts="g b" aria-describedby="nav-factories-desc">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-factories"></use></svg>
+          <span class="nav-space-text">
+            <span class="nav-label">Build</span>
+            <span class="nav-space-desc" id="nav-factories-desc">Repeatable, proof-checked software factories</span>
+          </span>
+        </a>
+        <div class="nav-group-label" id="rail-tools-label" data-level-heading="tools">Tools &amp; System</div>
         <a class="nav" id="nav-first-steps" href="#/first-steps" data-route="first-steps" data-level="chat">
           <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-first-steps"></use></svg>
           <span class="nav-label">First steps</span>
         </a>
-        <a class="nav" id="nav-chat" href="#/" data-route="chat" data-level="chat">
-          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-chat"></use></svg>
-          <span class="nav-label">Chat</span>
-          <span class="nav-count" id="nav-chat-badge" hidden></span>
-        </a>
-        <a class="nav" id="nav-templates" href="#/templates" data-route="templates" data-level="chat">
-          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-templates"></use></svg>
-          <span class="nav-label">Templates</span>
-        </a>
-        <a class="nav" id="nav-models" href="#/models" data-route="models" data-level="chat">
-          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-models"></use></svg>
-          <span class="nav-label">Models</span>
-        </a>
-        <a class="nav" id="nav-settings" href="#/settings" data-route="settings" data-level="chat">
-          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-settings"></use></svg>
-          <span class="nav-label">Settings</span>
-        </a>
-        <div class="nav-group-label" data-level-heading="work" hidden>Work</div>
         <a class="nav" id="nav-runs" href="#/runs" data-route="runs" data-level="work">
           <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-runs"></use></svg>
           <span class="nav-label">Runs</span>
@@ -223,15 +229,15 @@
         </a>
         <a class="nav" id="nav-sessions" href="#/sessions" data-route="sessions" data-level="work">
           <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-sessions"></use></svg>
-          <span class="nav-label">Sessions</span>
+          <span class="nav-label">Session history</span>
         </a>
         <a class="nav" id="nav-routines" href="#/routines" data-route="routines" data-level="work">
           <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-routines"></use></svg>
           <span class="nav-label">Routines</span>
         </a>
-        <a class="nav" id="nav-factories" href="#/factories" data-route="factories" data-level="work">
-          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-factories"></use></svg>
-          <span class="nav-label">Factories</span>
+        <a class="nav" id="nav-templates" href="#/templates" data-route="templates" data-level="chat">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-templates"></use></svg>
+          <span class="nav-label">Templates</span>
         </a>
         <a class="nav" id="nav-packs" href="#/packs" data-route="packs" data-level="work">
           <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-packs"></use></svg>
@@ -240,6 +246,10 @@
         <a class="nav" id="nav-plugins" href="#/plugins" data-route="plugins" data-level="work">
           <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-plugins"></use></svg>
           <span class="nav-label">Plugins</span>
+        </a>
+        <a class="nav" id="nav-models" href="#/models" data-route="models" data-level="chat">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-models"></use></svg>
+          <span class="nav-label">Models</span>
         </a>
         <a class="nav" id="nav-machines" href="#/machines" data-route="machines" data-level="work">
           <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-machines"></use></svg>
@@ -253,7 +263,10 @@
           <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-terminal"></use></svg>
           <span class="nav-label">Terminal</span>
         </a>
-        <div class="nav-group-label" data-level-heading="build" hidden>Build</div>
+        <a class="nav" id="nav-settings" href="#/settings" data-route="settings" data-level="chat">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-settings"></use></svg>
+          <span class="nav-label">Settings</span>
+        </a>
         <button
           class="nav nav-show-more"
           id="rail-show-more"
@@ -262,7 +275,7 @@
           aria-controls="show-more-dialog"
         >
           <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-more"></use></svg>
-          <span class="nav-label">Show more</span>
+          <span class="nav-label">Show more tools</span>
         </button>
       </nav>
 
@@ -411,29 +424,18 @@
         <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-first-steps"></use></svg>
         <span>First steps</span>
       </a>
-      <a class="bar-item" id="bar-chat" href="#/" data-route="chat" data-level="chat">
+      <a class="bar-item" id="bar-chat" href="#/" data-route="chat" data-space="chat">
         <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-chat"></use></svg>
         <span>Chat</span>
       </a>
-      <a class="bar-item" id="bar-templates" href="#/templates" data-route="templates" data-level="chat">
-        <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-templates"></use></svg>
-        <span>Templates</span>
+      <a class="bar-item" id="bar-work" href="#/work" data-route="work" data-space="work">
+        <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-work"></use></svg>
+        <span>Work</span>
+        <span class="bar-count" id="bar-work-badge" hidden></span>
       </a>
-      <a class="bar-item" id="bar-runs" href="#/runs" data-route="runs" data-level="work">
-        <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-runs"></use></svg>
-        <span>Runs</span>
-      </a>
-      <a class="bar-item" id="bar-computer" href="#/computer" data-route="computer" data-level="work">
-        <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-computer"></use></svg>
-        <span>Computer</span>
-      </a>
-      <a class="bar-item" id="bar-models" href="#/models" data-route="models" data-level="chat">
-        <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-models"></use></svg>
-        <span>Models</span>
-      </a>
-      <a class="bar-item" id="bar-settings" href="#/settings" data-route="settings" data-level="chat" hidden>
-        <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-settings"></use></svg>
-        <span>Settings</span>
+      <a class="bar-item" id="bar-build" href="#/factories" data-route="factories" data-space="build">
+        <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-factories"></use></svg>
+        <span>Build</span>
       </a>
       <button class="bar-item" id="bar-more" type="button" aria-haspopup="dialog" aria-controls="more-sheet">
         <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-more"></use></svg>
@@ -443,8 +445,8 @@
 
     <dialog class="dialog sheet" id="more-sheet" aria-labelledby="more-sheet-title">
       <div class="dialog-head">
-        <h2 class="dialog-title" id="more-sheet-title">More</h2>
-        <button class="btn icon sm quiet" type="button" id="more-close" aria-label="Close More menu">
+        <h2 class="dialog-title" id="more-sheet-title">Tools &amp; System</h2>
+        <button class="btn icon sm quiet" type="button" id="more-close" aria-label="Close Tools and System">
           <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg>
         </button>
       </div>
@@ -454,33 +456,37 @@
             <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-first-steps"></use></svg>
             <span class="nav-label">First steps</span>
           </a>
-          <a class="nav" id="more-templates" href="#/templates" data-route="templates" data-level="chat">
-            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-templates"></use></svg>
-            <span class="nav-label">Templates</span>
+          <a class="nav" id="more-runs" href="#/runs" data-route="runs" data-level="work">
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-runs"></use></svg>
+            <span class="nav-label">Runs</span>
           </a>
           <a class="nav" id="more-sessions" href="#/sessions" data-route="sessions" data-level="work">
             <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-sessions"></use></svg>
-            <span class="nav-label">Sessions</span>
+            <span class="nav-label">Session history</span>
           </a>
           <a class="nav" id="more-routines" href="#/routines" data-route="routines" data-level="work">
             <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-routines"></use></svg>
             <span class="nav-label">Routines</span>
           </a>
-          <a class="nav" id="more-factories" href="#/factories" data-route="factories" data-level="work">
-            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-factories"></use></svg>
-            <span class="nav-label">Factories</span>
+          <a class="nav" id="more-templates" href="#/templates" data-route="templates" data-level="chat">
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-templates"></use></svg>
+            <span class="nav-label">Templates</span>
           </a>
           <a class="nav" id="more-packs" href="#/packs" data-route="packs" data-level="work">
             <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-packs"></use></svg>
             <span class="nav-label">Packs</span>
           </a>
-          <a class="nav" id="more-machines" href="#/machines" data-route="machines" data-level="work">
-            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-machines"></use></svg>
-            <span class="nav-label">Machines</span>
-          </a>
           <a class="nav" id="more-plugins" href="#/plugins" data-route="plugins" data-level="work">
             <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-plugins"></use></svg>
             <span class="nav-label">Plugins</span>
+          </a>
+          <a class="nav" id="more-models" href="#/models" data-route="models" data-level="chat">
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-models"></use></svg>
+            <span class="nav-label">Models</span>
+          </a>
+          <a class="nav" id="more-machines" href="#/machines" data-route="machines" data-level="work">
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-machines"></use></svg>
+            <span class="nav-label">Machines</span>
           </a>
           <a class="nav" id="more-computer" href="#/computer" data-route="computer" data-level="work">
             <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-computer"></use></svg>
@@ -505,7 +511,7 @@
             aria-controls="show-more-dialog"
           >
             <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-more"></use></svg>
-            <span class="nav-label">Show more</span>
+            <span class="nav-label">Show more tools</span>
           </button>
           <button class="nav" id="more-theme-toggle" type="button">
             <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-theme"></use></svg>

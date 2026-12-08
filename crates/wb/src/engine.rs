@@ -92,9 +92,31 @@ pub struct RunConfig {
     /// The computer's safety level for this run (`--safety`). Older checkpoints read as Balanced.
     #[serde(default)]
     pub safety: crate::safety::Safety,
+    /// Enable the proof-checking stage (`--proof-verify`).
+    #[serde(default)]
+    pub proof_verify: bool,
+    /// Require runtime/browser artifacts (`--proof-require-artifacts`).
+    #[serde(default)]
+    pub proof_require_artifacts: bool,
+    /// Local loopback URLs for headless Chromium CDP proof (`--proof-url`).
+    #[serde(default)]
+    pub proof_urls: Vec<String>,
+    /// Run independent fresh-context verification via Eva's `/api/evidence/check` (`--proof-fresh-verifier`).
+    #[serde(default)]
+    pub proof_fresh_verifier: bool,
+    /// Additional protected path patterns enforced by the proof stage (`--proof-protected`).
+    #[serde(default)]
+    pub proof_protected: Vec<String>,
 }
 
 impl RunConfig {
+    pub fn proof_enabled(&self) -> bool {
+        self.proof_verify
+            || self.proof_require_artifacts
+            || !self.proof_urls.is_empty()
+            || self.proof_fresh_verifier
+            || !self.proof_protected.is_empty()
+    }
     pub fn effective_plan_profile(&self) -> &str {
         self.plan_profile
             .as_deref()
@@ -280,6 +302,8 @@ pub struct CheckpointData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub negative_test_report: Option<NegativeTestReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_report: Option<crate::proof_stage::ProofBundle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_temp_worktree: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub guard_findings: Vec<GuardFinding>,
@@ -323,6 +347,8 @@ pub struct RunSummary {
     pub reviewer_reports: Vec<ReviewerFindingReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub negative_test_report: Option<NegativeTestReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_report: Option<crate::proof_stage::ProofBundle>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub guard_findings: Vec<GuardFinding>,
 }
@@ -930,6 +956,7 @@ pub fn run_factory(mut cfg: RunConfig) -> Result<RunSummary, String> {
         critic_report: None,
         reviewer_reports: Vec::new(),
         negative_test_report: None,
+        proof_report: None,
         active_temp_worktree: None,
         guard_findings: Vec::new(),
         awaiting_guard_approval: false,
@@ -1207,6 +1234,7 @@ pub fn run_factory(mut cfg: RunConfig) -> Result<RunSummary, String> {
                 critic_report: Some(report.clone()),
                 reviewer_reports: Vec::new(),
                 negative_test_report: None,
+                proof_report: None,
                 active_temp_worktree: None,
                 guard_findings: Vec::new(),
                 awaiting_guard_approval: false,
@@ -1247,6 +1275,7 @@ pub fn run_factory(mut cfg: RunConfig) -> Result<RunSummary, String> {
                 critic_report: Some(report),
                 reviewer_reports: Vec::new(),
                 negative_test_report: None,
+                proof_report: None,
                 guard_findings: Vec::new(),
             });
         }
@@ -1276,6 +1305,7 @@ pub fn run_factory(mut cfg: RunConfig) -> Result<RunSummary, String> {
             critic_report: critic_report.clone(),
             reviewer_reports: Vec::new(),
             negative_test_report: None,
+            proof_report: None,
             active_temp_worktree: None,
             guard_findings: plan_guard_findings.clone(),
             awaiting_guard_approval: false,
@@ -1350,6 +1380,7 @@ pub fn run_factory(mut cfg: RunConfig) -> Result<RunSummary, String> {
             critic_report,
             reviewer_reports: Vec::new(),
             negative_test_report: None,
+            proof_report: None,
             guard_findings: plan_guard_findings,
         });
     }
@@ -1501,6 +1532,7 @@ pub fn resume_run_with_opts(
             critic_report: cp.critic_report,
             reviewer_reports: cp.reviewer_reports,
             negative_test_report: cp.negative_test_report,
+            proof_report: cp.proof_report,
             guard_findings: cp.guard_findings,
         });
     }
@@ -1553,6 +1585,7 @@ pub fn resume_run_with_opts(
                 critic_report: cp.critic_report,
                 reviewer_reports: Vec::new(),
                 negative_test_report: None,
+                proof_report: cp.proof_report,
                 guard_findings: cp.guard_findings,
             });
         }
@@ -1722,6 +1755,7 @@ pub fn resume_run_with_opts(
                 critic_report: cp.critic_report,
                 reviewer_reports: Vec::new(),
                 negative_test_report: None,
+                proof_report: cp.proof_report,
                 guard_findings: cp.guard_findings,
             });
         }
@@ -3841,6 +3875,7 @@ fn stop_with_blocked_guard_findings(
         critic_report: critic_report.clone(),
         reviewer_reports: Vec::new(),
         negative_test_report: None,
+        proof_report: None,
         active_temp_worktree: None,
         guard_findings: findings.clone(),
         awaiting_guard_approval: false,
@@ -3893,6 +3928,7 @@ fn stop_with_blocked_guard_findings(
         critic_report,
         reviewer_reports: Vec::new(),
         negative_test_report: None,
+        proof_report: None,
         guard_findings: findings,
     })
 }
@@ -4096,6 +4132,7 @@ fn finish_execution_phase(
     let mut failed_passes: u32 = 0;
     let mut last_failed_gate: Option<(String, String)> = None;
     let mut last_negative_test: Option<NegativeTestReport> = None;
+    let mut last_proof_report: Option<crate::proof_stage::ProofBundle> = None;
     let mut last_reviewer_reports: Vec<ReviewerFindingReport> = Vec::new();
     let mut terminal_check_failure: Option<String> = None;
     let mut all_observed_commands: Vec<String> = Vec::new();
@@ -4160,6 +4197,7 @@ fn finish_execution_phase(
                         critic_report: critic_report.clone(),
                         reviewer_reports: last_reviewer_reports.clone(),
                         negative_test_report: last_negative_test.clone(),
+                        proof_report: last_proof_report.clone(),
                         active_temp_worktree: None,
                         guard_findings: recorded_guard_findings.clone(),
                         awaiting_guard_approval: false,
@@ -4353,6 +4391,7 @@ fn finish_execution_phase(
                         critic_report: critic_report.clone(),
                         reviewer_reports: last_reviewer_reports.clone(),
                         negative_test_report: last_negative_test.clone(),
+                        proof_report: last_proof_report.clone(),
                         active_temp_worktree: None,
                         guard_findings: post_build_findings.clone(),
                         awaiting_guard_approval: true,
@@ -4405,6 +4444,7 @@ fn finish_execution_phase(
                         critic_report,
                         reviewer_reports: last_reviewer_reports,
                         negative_test_report: last_negative_test,
+                        proof_report: last_proof_report,
                         guard_findings: post_build_findings,
                     });
                 }
@@ -4537,6 +4577,108 @@ fn finish_execution_phase(
             }
         }
 
+        // Optional Stage: PROOF-CHECKING (`--proof-verify` / `--proof-*`)
+        if cfg.proof_enabled() {
+            rec.stage_id = "proof_verify".into();
+            rec.stage_label = "PROOF".into();
+            rec.progress_pct = 78;
+            rec.bubble = format!(
+                "Running proof-checking stage (pass {attempt}/{max_loops})..."
+            );
+            let _ = db.upsert(&rec);
+
+            let mut cmd_proofs = vec![
+                crate::proof_stage::CommandCheckProof::from_verification_report(&last_verify),
+            ];
+            if let Some(ref neg) = last_negative_test {
+                if neg.status != "skipped" {
+                    cmd_proofs.push(crate::proof_stage::CommandCheckProof {
+                        command: "negative-test".into(),
+                        outcome: if neg.status == "passed" {
+                            "pass".into()
+                        } else {
+                            "fail".into()
+                        },
+                        exit_code: if neg.status == "passed" { Some(0) } else { Some(1) },
+                        timed_out: false,
+                        output_excerpt: neg.summary.clone(),
+                    });
+                }
+            }
+
+            let mut combined_protected = cfg.protect_patterns.clone();
+            for pat in &cfg.proof_protected {
+                if !combined_protected.contains(pat) {
+                    combined_protected.push(pat.clone());
+                }
+            }
+
+            let proof_opts = crate::proof_stage::ProofStageOptions {
+                run_id: run_id.clone(),
+                attempt,
+                task: cfg.task.clone(),
+                exec_dir: exec_dir.clone(),
+                base_commit: base_commit.clone(),
+                protected_paths: combined_protected,
+                test_file_patterns: cfg.test_file_patterns.clone(),
+                command_checks: cmd_proofs,
+                require_artifacts: cfg.proof_require_artifacts,
+                browser_urls: cfg.proof_urls.clone(),
+                fresh_verifier: cfg.proof_fresh_verifier,
+                artifact_dir: crate::proof_stage::default_artifact_dir(&run_id),
+                cdp_url: None,
+                eva_socket_path: None,
+                evidence_endpoint: None,
+                verifier_timeout_secs: cfg.timeout_secs.clamp(5, 60),
+            };
+
+            match crate::proof_stage::run_proof_stage(&proof_opts) {
+                Ok(bundle) => {
+                    let _ = crate::proof_stage::emit_proof_event(db, &bundle);
+                    let failed = bundle.status == crate::proof_stage::ProofStatus::Failed;
+                    let fail_summary = bundle.summary.clone();
+                    let repair_fb = crate::proof_stage::format_proof_repair_feedback(&bundle);
+                    last_proof_report = Some(bundle);
+                    if failed {
+                        if attempt < max_loops {
+                            failed_passes += 1;
+                            let _ = db.append_event_with_envelope(
+                                &run_id,
+                                "yellow",
+                                &format!("[LOOP] Proof stage failed on pass {attempt}/{max_loops} — feeding findings back into builder"),
+                                "build",
+                                "info",
+                                "internal",
+                            );
+                            current_prompt = format!(
+                                "TASK:\n{}\n\nPREVIOUS BUILD ATTEMPT ({attempt}/{max_loops}) FAILED PROOF VERIFICATION.\n\
+                                 Fix the proof integrity violations below directly in the workspace and re-verify:\n\n\
+                                 --- PROOF FAILURE FINDINGS ---\n{}",
+                                cfg.task, repair_fb
+                            );
+                            continue;
+                        } else {
+                            terminal_check_failure = Some(fail_summary);
+                            break;
+                        }
+                    }
+                }
+                Err(err) => {
+                    let msg = format!("Proof stage execution failed: {err}");
+                    let _ = db.append_event_with_envelope(
+                        &run_id,
+                        "red",
+                        &format!("[PROOF] FAILED — {msg}"),
+                        "proof_verify",
+                        "proof_failed",
+                        "operator",
+                    );
+                    terminal_check_failure = Some(msg);
+                    break;
+                }
+            }
+        }
+
         // Optional Stage: INDEPENDENT REVIEWERS (`--reviewers`)
         if cfg.reviewers {
             let (reports, blocking) = run_reviewers(
@@ -4617,6 +4759,7 @@ fn finish_execution_phase(
             critic_report: critic_report.clone(),
             reviewer_reports: last_reviewer_reports.clone(),
             negative_test_report: last_negative_test.clone(),
+            proof_report: last_proof_report.clone(),
             active_temp_worktree: None,
             guard_findings: recorded_guard_findings.clone(),
             awaiting_guard_approval: false,
@@ -4662,6 +4805,7 @@ fn finish_execution_phase(
             critic_report,
             reviewer_reports: last_reviewer_reports,
             negative_test_report: last_negative_test,
+            proof_report: last_proof_report,
             guard_findings: recorded_guard_findings,
         });
     }
@@ -4763,6 +4907,7 @@ fn finish_execution_phase(
             critic_report: critic_report.clone(),
             reviewer_reports: last_reviewer_reports.clone(),
             negative_test_report: last_negative_test.clone(),
+            proof_report: last_proof_report.clone(),
             active_temp_worktree: None,
             guard_findings: recorded_guard_findings.clone(),
             awaiting_guard_approval: false,
@@ -4806,7 +4951,17 @@ fn finish_execution_phase(
         None
     };
 
-    let effective_merge = cfg.merge_on_approve && guard.main_ref_status != MainRefStatus::MovedByOther;
+    let proof_unproven = last_proof_report
+        .as_ref()
+        .is_some_and(|p| p.status == crate::proof_stage::ProofStatus::Unproven);
+    let requested_merge = cfg.merge_on_approve || cfg.merge_into.is_some();
+    let effective_merge =
+        cfg.merge_on_approve && guard.main_ref_status != MainRefStatus::MovedByOther && !proof_unproven;
+    let effective_merge_into = if proof_unproven {
+        None
+    } else {
+        cfg.merge_into.as_deref()
+    };
     let mut delivery = finalize_git_delivery_with_opts(
         &repo,
         &exec_dir,
@@ -4818,10 +4973,24 @@ fn finish_execution_phase(
         patch.has_changes,
         last_verify.outcome,
         effective_merge,
-        cfg.merge_into.as_deref(),
+        effective_merge_into,
         cfg.allow_main,
         cfg.require_check,
     );
+    if proof_unproven {
+        if matches!(delivery.delivery_state.as_str(), "committed" | "verified" | "implemented") {
+            delivery.delivery_state = "unproven".into();
+        }
+        if requested_merge {
+            delivery.preserve_worktree = true;
+            let hold = "Auto-merge held because proof status is unproven.";
+            if delivery.detail.is_empty() {
+                delivery.detail = hold.into();
+            } else {
+                delivery.detail = format!("{} {hold}", delivery.detail);
+            }
+        }
+    }
     if let Some(note) = main_moved_note {
         if delivery.detail.is_empty() {
             delivery.detail = note.to_string();
@@ -4868,11 +5037,15 @@ fn finish_execution_phase(
     if !no_verdict_lenses.is_empty() {
         summary_text = format!("{summary_text} [reviewers no verdict: {}]", no_verdict_lenses.join(", "));
     }
+    if let Some(ref p) = last_proof_report {
+        summary_text = format!("{summary_text} [proof={}]", p.status.as_str());
+    }
     rec.status = delivery.status.clone();
     rec.stage_id = "distil".into();
     rec.stage_label = match delivery.delivery_state.as_str() {
         "merged" => "MERGED".into(),
         "committed" | "verified" => "VERIFIED".into(),
+        "unproven" => "UNPROVEN".into(),
         "implemented" | "unverified" => "UNVERIFIED".into(),
         "blocked" => "BLOCKED".into(),
         _ => "FAILED".into(),
@@ -4906,6 +5079,7 @@ fn finish_execution_phase(
         critic_report: critic_report.clone(),
         reviewer_reports: last_reviewer_reports.clone(),
         negative_test_report: last_negative_test.clone(),
+        proof_report: last_proof_report.clone(),
         active_temp_worktree: None,
         guard_findings: recorded_guard_findings.clone(),
         awaiting_guard_approval: false,
@@ -4916,7 +5090,13 @@ fn finish_execution_phase(
     rec.checkpoint_json = serde_json::to_string(&final_cp).unwrap_or_default();
     let _ = db.upsert(&rec);
     let distil_color = match delivery.status.as_str() {
-        "merged" | "completed" => if last_verify.outcome == CheckOutcome::Pass { "green" } else { "yellow" },
+        "merged" | "completed" => {
+            if last_verify.outcome == CheckOutcome::Pass && !proof_unproven {
+                "green"
+            } else {
+                "yellow"
+            }
+        }
         _ => "red",
     };
     let distil_kind = match delivery.status.as_str() {
@@ -4976,6 +5156,7 @@ fn finish_execution_phase(
         critic_report,
         reviewer_reports: last_reviewer_reports,
         negative_test_report: last_negative_test,
+        proof_report: last_proof_report,
         guard_findings: recorded_guard_findings,
     })
 }
@@ -6574,6 +6755,11 @@ mod tests {
                 require_check: false,
                 no_lessons: false,
                 skills: Vec::new(),
+                proof_verify: false,
+                proof_require_artifacts: false,
+                proof_urls: Vec::new(),
+                proof_fresh_verifier: false,
+                proof_protected: Vec::new(),
             },
             base_commit: "abc1234567890".into(),
             main_ref: "refs/heads/main".into(),
@@ -6588,6 +6774,7 @@ mod tests {
             critic_report: None,
             reviewer_reports: Vec::new(),
             negative_test_report: None,
+            proof_report: None,
             active_temp_worktree: None,
             guard_findings: Vec::new(),
             awaiting_guard_approval: false,
@@ -6645,6 +6832,11 @@ mod tests {
             require_check: false,
             no_lessons: false,
             skills: Vec::new(),
+            proof_verify: false,
+            proof_require_artifacts: false,
+            proof_urls: Vec::new(),
+            proof_fresh_verifier: false,
+            proof_protected: Vec::new(),
         }
     }
 

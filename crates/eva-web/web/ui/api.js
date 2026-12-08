@@ -149,7 +149,7 @@ export class ApiError extends Error {
   }
 }
 
-function buildHeaders({ skipAuth = false, accept = "application/json", extra = null, hasBody = false } = {}) {
+export function buildHeaders({ skipAuth = false, accept = "application/json", extra = null, hasBody = false } = {}) {
   const headers = { Accept: accept };
   if (hasBody) {
     headers["Content-Type"] = "application/json";
@@ -542,6 +542,14 @@ export async function streamChat(
   }
 
   return terminalReply;
+}
+
+export function stopChat(dotId = "eva", threadId = "") {
+  const body = threadId ? { thread_id: threadId } : {};
+  return request("/api/dots/" + encodeURIComponent(dotId) + "/stop", {
+    method: "POST",
+    body,
+  });
 }
 
 // --- Approvals ---
@@ -1217,4 +1225,213 @@ export async function triggerArtifactDownload(artifactUrl, filename = "download"
   } finally {
     a.remove();
   }
+}
+
+// --- Work sessions ---
+
+export function fetchLocalPresets({ signal } = {}) {
+  return request("/api/local/presets", { signal });
+}
+
+export function fetchWorkSessions({ signal } = {}) {
+  return request("/api/local/work-sessions", { signal });
+}
+
+export function createWorkSession(payload = {}) {
+  return request("/api/local/work-sessions", {
+    method: "POST",
+    body: payload,
+  });
+}
+
+export function fetchWorkSession(id, { after = 0, signal } = {}) {
+  const qs = after > 0 ? "?after=" + encodeURIComponent(String(after)) : "";
+  return request("/api/local/work-sessions/" + encodeURIComponent(id) + qs, { signal });
+}
+
+export function sendWorkSessionInput(id, { mode = "send", message, submissionId = "" } = {}) {
+  return request("/api/local/work-sessions/" + encodeURIComponent(id) + "/input", {
+    method: "POST",
+    body: {
+      mode,
+      message,
+      submission_id: submissionId || newIdempotencyKey(),
+    },
+  });
+}
+
+export function removeWorkSessionQueueItem(id, index) {
+  return request(
+    "/api/local/work-sessions/" + encodeURIComponent(id) + "/queue/" + encodeURIComponent(String(index)),
+    { method: "DELETE" },
+  );
+}
+
+export function interruptWorkSession(id) {
+  return request("/api/local/work-sessions/" + encodeURIComponent(id) + "/interrupt", {
+    method: "POST",
+    body: {},
+  });
+}
+
+export function answerWorkSessionQuestion(id, payload = {}) {
+  return request("/api/local/work-sessions/" + encodeURIComponent(id) + "/answer", {
+    method: "POST",
+    body: payload,
+  });
+}
+
+export function decideWorkSessionApproval(id, { requestId, decision } = {}) {
+  return request("/api/local/work-sessions/" + encodeURIComponent(id) + "/decide", {
+    method: "POST",
+    body: { request_id: requestId, decision },
+  });
+}
+
+export function endWorkSession(id) {
+  return request("/api/local/work-sessions/" + encodeURIComponent(id) + "/end", {
+    method: "POST",
+    body: {},
+  });
+}
+
+function parseWorkSseBlock(block) {
+  let eventName = "message";
+  let eventId = "";
+  const dataLines = [];
+  for (const rawLine of block.split("\n")) {
+    if (!rawLine || rawLine.startsWith(":")) continue;
+    if (rawLine.startsWith("id:")) {
+      eventId = rawLine.slice(3).trim();
+    } else if (rawLine.startsWith("event:")) {
+      eventName = rawLine.slice(6).trim();
+    } else if (rawLine.startsWith("data:")) {
+      dataLines.push(rawLine.slice(5).trimStart());
+    }
+  }
+  if (!dataLines.length) return null;
+  try {
+    const data = JSON.parse(dataLines.join("\n"));
+    return { eventName, eventId, data };
+  } catch (_err) {
+    return null;
+  }
+}
+
+export async function streamWorkSessionEvents(
+  id,
+  { after = 0, signal, onEvent, onOpen } = {},
+) {
+  const qs = "?after=" + encodeURIComponent(String(Math.max(0, Number(after) || 0)));
+  const url = "/api/local/work-sessions/" + encodeURIComponent(id) + "/events" + qs;
+  const headers = buildHeaders({
+    accept: "text/event-stream",
+    extra: after > 0 ? { "Last-Event-ID": String(after) } : null,
+  });
+
+  let response;
+  try {
+    response = await fetch(url, {
+      method: "GET",
+      headers,
+      signal,
+      credentials: "same-origin",
+      cache: "no-store",
+    });
+  } catch (err) {
+    if (err && err.name === "AbortError") throw err;
+    reportConnection("down", "Disconnected");
+    throw new ApiError("Could not reach Eva. Check that the service is running.");
+  }
+
+  if (response.status === 401) {
+    reportConnection("warn", "Sign in needed");
+    if (unauthorizedHandler) unauthorizedHandler();
+    throw new ApiError(plainErrorMessage(401, null), { status: 401, unauthorized: true });
+  }
+
+  if (!response.ok) {
+    let errBody = null;
+    try {
+      errBody = await response.json();
+    } catch (_err) {
+      errBody = null;
+    }
+    if (response.status >= 500) {
+      reportConnection("warn", "Problem connecting");
+    }
+    throw new ApiError(plainErrorMessage(response.status, errBody), {
+      status: response.status,
+      code: errBody && typeof errBody.code === "string" ? errBody.code : "",
+    });
+  }
+
+  reportConnection("ok", "Connected");
+  if (onOpen) onOpen();
+
+  const reader = response.body && response.body.getReader ? response.body.getReader() : null;
+  if (!reader) {
+    throw new ApiError("Your browser could not read the live session stream.");
+  }
+
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true }).replace(/\r/g, "");
+      let sepIdx = buffer.indexOf("\n\n");
+      while (sepIdx !== -1) {
+        const block = buffer.slice(0, sepIdx);
+        buffer = buffer.slice(sepIdx + 2);
+        const parsed = parseWorkSseBlock(block);
+        if (parsed && onEvent) {
+          onEvent(parsed.data, parsed);
+        }
+        sepIdx = buffer.indexOf("\n\n");
+      }
+    }
+    if (buffer.trim()) {
+      const parsed = parseWorkSseBlock(buffer);
+      if (parsed && onEvent) {
+        onEvent(parsed.data, parsed);
+      }
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch (_err) {
+      // Ignore release errors.
+    }
+  }
+}
+
+// --- Build & FreeHand ---
+
+export function fetchLocalProofs(filters = {}) {
+  const params = new URLSearchParams();
+  if (filters.run_id) params.set("run_id", String(filters.run_id));
+  if (filters.session_id) params.set("session_id", String(filters.session_id));
+  if (filters.factory) params.set("factory", String(filters.factory));
+  if (filters.limit) params.set("limit", String(filters.limit));
+  const qs = params.toString();
+  return request("/api/local/proofs" + (qs ? "?" + qs : ""));
+}
+
+export function switchFreehandConnection({ connection, model = "" } = {}) {
+  const body = { connection: String(connection || "").trim() };
+  const cleanModel = String(model || "").trim();
+  if (cleanModel) body.model = cleanModel;
+  return request("/api/local/freehand/connection", {
+    method: "POST",
+    body,
+  });
+}
+
+export function relayFreehandCallback(url) {
+  return request("/api/local/freehand/callback-relay", {
+    method: "POST",
+    body: { url: String(url || "").trim() },
+  });
 }

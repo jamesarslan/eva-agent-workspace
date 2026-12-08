@@ -2289,6 +2289,7 @@ mod tests {
             terminal: Arc::new(eva_terminal::TerminalManager::new(
                 eva_terminal::TerminalConfig::default(),
             )),
+            work_sessions: None,
         };
         routes_with_provider(cfg, provider).route_layer(axum::middleware::from_fn_with_state(
             app_state,

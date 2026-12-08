@@ -1,6 +1,8 @@
-//! Microsoft FreeHand setup, status diagnostics, and fast safety hooks:
+//! Microsoft FreeHand setup, status diagnostics, connection switching, callback relay, and safety hooks:
 //! - `eva freehand setup ...`
 //! - `eva freehand status [--home <dir>]`
+//! - `eva freehand switch <connection_or_provider> [--model <model>] [--json]`
+//! - `eva freehand callback <url> [--json]`
 //! - `eva hook freehand-pre-bash`
 
 use std::env;
@@ -15,8 +17,9 @@ use eva_kits::{
     FreehandInstallOpts, FreehandMcpTransport, InstallReport,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 
+use crate::daemon_client::{DaemonClient, DaemonError};
 use crate::program_lookup;
 use crate::{emit_error, eva_data_dir, out_line, print_json, Style};
 
@@ -38,6 +41,28 @@ pub(crate) enum FreehandAction {
 
     /// Inspect the FreeHand binary, ACP support, sign-in status, installed batteries, and MCP config.
     Status(FreehandStatusArgs),
+
+    /// Switch the active FreeHand connection or provider via Eva's daemon.
+    Switch(FreehandSwitchArgs),
+
+    /// Relay a localhost ChatGPT sign-in callback URL to FreeHand via Eva's daemon.
+    Callback(FreehandCallbackArgs),
+}
+
+#[derive(Args, Debug, Clone)]
+pub(crate) struct FreehandSwitchArgs {
+    /// Connection id, connection name, or provider (for example: chatgpt, vertex, openai-responses).
+    pub(crate) connection: String,
+
+    /// Optional model identifier to apply to this connection.
+    #[arg(long, value_name = "MODEL")]
+    pub(crate) model: Option<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub(crate) struct FreehandCallbackArgs {
+    /// Redirect URL from your browser: http://127.0.0.1:<port>/auth/callback?...
+    pub(crate) url: String,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -144,6 +169,14 @@ pub(crate) fn run_freehand(
     match action {
         FreehandAction::Setup(args) => run_freehand_setup(args, json, style),
         FreehandAction::Status(args) => run_freehand_status(args, json, style),
+        FreehandAction::Switch(args) => {
+            let api = RealFreehandDaemonApi;
+            run_freehand_switch_with(&api, args, json, style)
+        }
+        FreehandAction::Callback(args) => {
+            let api = RealFreehandDaemonApi;
+            run_freehand_callback_with(&api, args, json, style)
+        }
     }
 }
 
@@ -650,6 +683,253 @@ fn run_freehand_status(
         }
     ))?;
 
+    Ok(ExitCode::SUCCESS)
+}
+
+// ---------------------------------------------------------------------------
+// `eva freehand switch` & `eva freehand callback` — Daemon HTTP API commands
+// ---------------------------------------------------------------------------
+
+pub(crate) trait FreehandDaemonApi {
+    fn post_json(&self, path: &str, body: &Value) -> Result<Value, DaemonError>;
+}
+
+struct RealFreehandDaemonApi;
+
+impl FreehandDaemonApi for RealFreehandDaemonApi {
+    fn post_json(&self, path: &str, body: &Value) -> Result<Value, DaemonError> {
+        let client = DaemonClient::connect_local()?;
+        client.post_json(path, body)
+    }
+}
+
+/// Validated FreeHand loopback sign-in callback URL.
+///
+/// The full URL (containing OAuth query parameters) is intentionally never formatted in `Debug`
+/// or `Display` so query parameters cannot leak into logs, stdout, or error messages.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ValidatedCallbackUrl {
+    pub(crate) port: u16,
+    pub(crate) safe_target: String,
+    full_url: String,
+}
+
+impl std::fmt::Debug for ValidatedCallbackUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ValidatedCallbackUrl")
+            .field("port", &self.port)
+            .field("safe_target", &self.safe_target)
+            .field("query", &"[redacted]")
+            .finish()
+    }
+}
+
+impl ValidatedCallbackUrl {
+    pub(crate) fn as_relay_url(&self) -> &str {
+        &self.full_url
+    }
+}
+
+const INVALID_CALLBACK_URL_MSG: &str =
+    "Invalid FreeHand callback URL. Expected http://127.0.0.1:<port>/auth/callback?... from your browser.";
+
+/// Validate a FreeHand loopback sign-in callback URL locally before relaying it to the daemon.
+/// Never echoes the raw URL or its query parameters in error messages.
+pub(crate) fn validate_freehand_callback_url(raw: &str) -> Result<ValidatedCallbackUrl, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || trimmed.contains('#')
+    {
+        return Err(INVALID_CALLBACK_URL_MSG.to_string());
+    }
+
+    let Some(after_prefix) = trimmed.strip_prefix("http://127.0.0.1:") else {
+        return Err(INVALID_CALLBACK_URL_MSG.to_string());
+    };
+
+    let Some((port_str, after_slash)) = after_prefix.split_once('/') else {
+        return Err(INVALID_CALLBACK_URL_MSG.to_string());
+    };
+    if port_str.is_empty()
+        || port_str.len() > 5
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(INVALID_CALLBACK_URL_MSG.to_string());
+    }
+    let port: u16 = port_str
+        .parse()
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| INVALID_CALLBACK_URL_MSG.to_string())?;
+
+    let Some((path_part, query)) = after_slash.split_once('?') else {
+        return Err(INVALID_CALLBACK_URL_MSG.to_string());
+    };
+    if path_part != "auth/callback" || query.is_empty() {
+        return Err(INVALID_CALLBACK_URL_MSG.to_string());
+    }
+    let has_param = query
+        .split('&')
+        .any(|pair| pair.split_once('=').is_some_and(|(k, _)| !k.is_empty()));
+    if !has_param {
+        return Err(INVALID_CALLBACK_URL_MSG.to_string());
+    }
+
+    Ok(ValidatedCallbackUrl {
+        port,
+        safe_target: format!("http://127.0.0.1:{port}/auth/callback"),
+        full_url: trimmed.to_string(),
+    })
+}
+
+/// Strip any `/auth/callback?...` query string from a daemon error message before displaying it.
+fn redact_callback_query(text: &str) -> String {
+    let needle = "/auth/callback?";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find(needle) {
+        out.push_str(&rest[..idx + needle.len() - 1]);
+        out.push_str("?[redacted]");
+        let after = &rest[idx + needle.len()..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']'))
+            .unwrap_or(after.len());
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+pub(crate) fn run_freehand_switch_with(
+    api: &dyn FreehandDaemonApi,
+    args: FreehandSwitchArgs,
+    json: bool,
+    style: &Style,
+) -> io::Result<ExitCode> {
+    let target = args.connection.trim();
+    if target.is_empty() {
+        return emit_error("Provide a FreeHand connection or provider name.", json, 2);
+    }
+
+    let mut payload = json!({
+        "connection": target,
+    });
+    if let Some(model) = args
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        payload["model"] = json!(model);
+    }
+
+    let res = match api.post_json("/api/local/freehand/connection", &payload) {
+        Ok(v) => v,
+        Err(DaemonError::NotFound { .. }) => {
+            return emit_error(
+                "Eva's daemon does not support FreeHand connection switching yet. Update Eva and restart the daemon.",
+                json,
+                1,
+            );
+        }
+        Err(err) => return emit_error(&err.user_message(), json, 1),
+    };
+
+    if json {
+        return print_json(&res);
+    }
+
+    let active = res
+        .get("active_connection")
+        .or_else(|| res.get("connection"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(target);
+    let provider = res
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let model = res
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| args.model.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+
+    let mut details = Vec::new();
+    if let Some(p) = provider {
+        details.push(format!("provider: {p}"));
+    }
+    if let Some(m) = model {
+        details.push(format!("model: {m}"));
+    }
+    let suffix = if details.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", details.join(", "))
+    };
+
+    out_line(&style.green(&format!(
+        "Switched FreeHand connection to {active}{suffix}."
+    )))?;
+    if let Some(msg) = res
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out_line(msg)?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+pub(crate) fn run_freehand_callback_with(
+    api: &dyn FreehandDaemonApi,
+    args: FreehandCallbackArgs,
+    json: bool,
+    style: &Style,
+) -> io::Result<ExitCode> {
+    let validated = match validate_freehand_callback_url(&args.url) {
+        Ok(v) => v,
+        Err(msg) => return emit_error(&msg, json, 2),
+    };
+
+    let payload = json!({
+        "url": validated.as_relay_url(),
+    });
+    let res = match api.post_json("/api/local/freehand/callback-relay", &payload) {
+        Ok(v) => v,
+        Err(DaemonError::NotFound { .. }) => {
+            return emit_error(
+                "Eva's daemon does not support FreeHand sign-in callback relay yet. Update Eva and restart the daemon.",
+                json,
+                1,
+            );
+        }
+        Err(err) => {
+            let safe_msg = redact_callback_query(&err.user_message());
+            return emit_error(&safe_msg, json, 1);
+        }
+    };
+
+    if json {
+        return print_json(&res);
+    }
+
+    out_line(&style.green(&format!(
+        "Relayed FreeHand sign-in callback to {}.",
+        validated.safe_target
+    )))?;
+    if let Some(msg) = res
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out_line(&redact_callback_query(msg))?;
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1696,5 +1976,137 @@ mod tests {
         assert!(!hook);
         assert!(vertex_auth);
         assert_eq!(vertex_model.as_deref(), Some("google/gemini-example"));
+    }
+
+    #[test]
+    fn validate_callback_url_accepts_loopback_auth_callback_and_redacts_debug() {
+        let secret_url = "http://127.0.0.1:1455/auth/callback?code=CANARY-CODE-123&state=CANARY-STATE-456";
+        let ok = validate_freehand_callback_url(secret_url).expect("valid callback URL");
+        assert_eq!(ok.port, 1455);
+        assert_eq!(ok.safe_target, "http://127.0.0.1:1455/auth/callback");
+        assert_eq!(ok.as_relay_url(), secret_url);
+
+        let dbg = format!("{ok:?}");
+        assert!(!dbg.contains("CANARY-CODE-123"), "debug leaked code: {dbg}");
+        assert!(!dbg.contains("CANARY-STATE-456"), "debug leaked state: {dbg}");
+        assert!(dbg.contains("[redacted]"), "{dbg}");
+    }
+
+    #[test]
+    fn validate_callback_url_rejects_bad_urls_without_leaking_query_params() {
+        let bad_cases = [
+            "https://127.0.0.1:1455/auth/callback?code=CANARY-SECRET",
+            "http://example.com:1455/auth/callback?code=CANARY-SECRET",
+            "http://127.0.0.1.example.com:1455/auth/callback?code=CANARY-SECRET",
+            "http://127.0.0.1:0/auth/callback?code=CANARY-SECRET",
+            "http://127.0.0.1:99999/auth/callback?code=CANARY-SECRET",
+            "http://127.0.0.1:1455/other?code=CANARY-SECRET",
+            "http://127.0.0.1:1455/auth/callback/extra?code=CANARY-SECRET",
+            "http://127.0.0.1:1455/auth/callback",
+            "http://127.0.0.1:1455/auth/callback?",
+            "http://127.0.0.1:1455/auth/callback?code=CANARY-SECRET#frag",
+            "http://127.0.0.1:1455/auth/callback?code=CANARY SECRET",
+            "not-a-url?code=CANARY-SECRET",
+        ];
+        for raw in bad_cases {
+            let err = validate_freehand_callback_url(raw)
+                .expect_err(&format!("expected rejection for {raw}"));
+            assert!(
+                !err.contains("CANARY"),
+                "validation error must never echo query params: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn redact_callback_query_strips_secret_params_from_error_strings() {
+        let raw = "Relay failed for http://127.0.0.1:1455/auth/callback?code=CANARY-999&state=XYZ (connection refused)";
+        let safe = redact_callback_query(raw);
+        assert!(!safe.contains("CANARY-999"), "{safe}");
+        assert!(!safe.contains("state=XYZ"), "{safe}");
+        assert!(safe.contains("http://127.0.0.1:1455/auth/callback?[redacted]"), "{safe}");
+        assert!(safe.contains("(connection refused)"), "{safe}");
+    }
+
+    #[test]
+    fn freehand_switch_and_callback_hit_exact_endpoints() {
+        use std::cell::RefCell;
+
+        struct FakeFhApi {
+            calls: RefCell<Vec<(String, Value)>>,
+            answer: Result<Value, DaemonError>,
+        }
+        impl FreehandDaemonApi for FakeFhApi {
+            fn post_json(&self, path: &str, body: &Value) -> Result<Value, DaemonError> {
+                self.calls.borrow_mut().push((path.to_string(), body.clone()));
+                self.answer.clone()
+            }
+        }
+
+        let api = FakeFhApi {
+            calls: RefCell::new(Vec::new()),
+            answer: Ok(json!({
+                "active_connection": "chatgpt",
+                "provider": "openai-responses",
+                "model": "gpt-5.1"
+            })),
+        };
+        let code = run_freehand_switch_with(
+            &api,
+            FreehandSwitchArgs {
+                connection: "chatgpt".into(),
+                model: Some("gpt-5.1".into()),
+            },
+            false,
+            &Style::plain(),
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(
+            api.calls.borrow()[0],
+            (
+                "/api/local/freehand/connection".to_string(),
+                json!({ "connection": "chatgpt", "model": "gpt-5.1" })
+            )
+        );
+
+        let cb_api = FakeFhApi {
+            calls: RefCell::new(Vec::new()),
+            answer: Ok(json!({ "ok": true, "message": "Sign-in completed." })),
+        };
+        let code = run_freehand_callback_with(
+            &cb_api,
+            FreehandCallbackArgs {
+                url: "http://127.0.0.1:1455/auth/callback?code=abc&state=xyz".into(),
+            },
+            false,
+            &Style::plain(),
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(
+            cb_api.calls.borrow()[0],
+            (
+                "/api/local/freehand/callback-relay".to_string(),
+                json!({ "url": "http://127.0.0.1:1455/auth/callback?code=abc&state=xyz" })
+            )
+        );
+
+        // Invalid URL never reaches the daemon at all.
+        let bad_api = FakeFhApi {
+            calls: RefCell::new(Vec::new()),
+            answer: Ok(json!({})),
+        };
+        let bad_code = run_freehand_callback_with(
+            &bad_api,
+            FreehandCallbackArgs {
+                url: "https://example.com/auth/callback?code=CANARY".into(),
+            },
+            false,
+            &Style::plain(),
+        )
+        .unwrap();
+        assert_eq!(bad_code, ExitCode::from(2));
+        assert!(bad_api.calls.borrow().is_empty());
     }
 }

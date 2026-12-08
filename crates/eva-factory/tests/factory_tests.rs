@@ -9,8 +9,8 @@ use eva_factory::{
     build_graph, build_graph_with_capabilities, build_wb_run_plan, default_protected_paths,
     parse_wb_capabilities, render_tree, CommandOutput, DeliverConfig, DeliverMode, ExtraStages,
     FactoryError, FactoryHost, FactoryLevel, FactoryRecipe, FactoryState, FactoryStore,
-    FolderSyncStatus, LimitsConfig, RunLedger, SharedFolderRecipe, TrustStore, WbCapabilities,
-    WorkLevel, AUTONOMOUS_MARK, RECIPE_VERSION,
+    FolderSyncStatus, LimitsConfig, ProofConfig, RunLedger, SharedFolderRecipe, TrustStore,
+    WbCapabilities, WorkLevel, AUTONOMOUS_MARK, RECIPE_VERSION,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -63,6 +63,7 @@ fn sample_recipe(folder: &Path) -> FactoryRecipe {
         kits: vec!["rust".to_string()],
         stages: ExtraStages::default(),
         protected_paths,
+        proof: ProofConfig::default(),
         notes: Some("Demo factory".to_string()),
     }
 }
@@ -472,4 +473,213 @@ fn graph_guard_and_notice_reflect_protection_capability_and_limits() {
     let notice_with_limits = g_new.nodes.iter().find(|n| n.id == "notice").unwrap();
     assert!(notice_with_limits.summary.contains("30 min/run"));
     assert!(notice_with_limits.why.contains("enforces"));
+}
+
+#[test]
+fn proof_config_yaml_and_toml_roundtrip_and_legacy_defaults() {
+    let tmp = TempDir::new("proof-yaml");
+    let repo = tmp.path().join("demo-repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    // 1. Legacy YAML omitting `proof:` defaults cleanly to disabled (full backwards compatibility).
+    let legacy_yaml = format!(
+        "version: 1\nname: legacy-demo\nfolder: \"{}\"\nchecks:\n  - \"cargo test --locked\"\nlevel: guarded\n",
+        repo.display().to_string().replace('\\', "\\\\")
+    );
+    let legacy = FactoryRecipe::from_yaml_str(&legacy_yaml).expect("legacy yaml parses");
+    assert_eq!(legacy.proof, ProofConfig::default());
+    assert!(!legacy.proof.enabled);
+    assert!(!legacy.proof.is_active());
+
+    // 2. Legacy TOML omitting `[proof]` also defaults cleanly to disabled.
+    let legacy_toml = legacy.to_toml_string().expect("legacy toml");
+    assert!(!legacy_toml.contains("[proof]"));
+    let legacy_from_toml = FactoryRecipe::from_toml_str(&legacy_toml).expect("legacy toml parses");
+    assert_eq!(legacy_from_toml, legacy);
+
+    // 3. New proof-checked preset has `enabled: true` and `fresh_verifier: true`.
+    let standard = ProofConfig::standard();
+    assert!(standard.enabled);
+    assert!(standard.fresh_verifier);
+    assert!(standard.is_active());
+
+    // 4. Full ProofConfig round-trips identically through YAML and TOML.
+    let mut recipe = sample_recipe(&repo);
+    recipe.stages.negative_test = true;
+    recipe.stages.reviewers = true;
+    recipe.proof = ProofConfig {
+        enabled: true,
+        require_artifacts: true,
+        browser_urls: vec![
+            "http://127.0.0.1:4310/".to_string(),
+            "http://localhost:3000/health".to_string(),
+        ],
+        fresh_verifier: true,
+        protected_paths: vec![".env".to_string(), "Cargo.lock".to_string()],
+    };
+
+    let yaml = recipe.to_yaml_string().expect("serialize yaml");
+    assert!(yaml.contains("proof:\n"));
+    assert!(yaml.contains("require_artifacts: true"));
+    assert!(yaml.contains("fresh_verifier: true"));
+    let roundtrip_yaml = FactoryRecipe::from_yaml_str(&yaml).expect("parse yaml");
+    assert_eq!(roundtrip_yaml, recipe);
+
+    let toml_text = recipe.to_toml_string().expect("serialize toml");
+    assert!(toml_text.contains("[proof]"));
+    let roundtrip_toml = FactoryRecipe::from_toml_str(&toml_text).expect("parse toml");
+    assert_eq!(roundtrip_toml, recipe);
+
+    // 5. Non-loopback browser URL is rejected by validation.
+    let mut bad = recipe;
+    bad.proof.browser_urls = vec!["https://example.com/dashboard".to_string()];
+    let err = bad.validate().unwrap_err();
+    assert!(err.0.contains("loopback"), "unexpected error: {}", err.0);
+}
+
+#[test]
+fn graph_inserts_proof_verify_node_between_checks_and_review_or_deliver() {
+    let tmp = TempDir::new("proof-graph");
+    let repo = tmp.path().join("demo-repo");
+    fs::create_dir_all(&repo).unwrap();
+    let state = FactoryState::default();
+
+    // Omitted proof config -> no proof_verify node.
+    let base_recipe = sample_recipe(&repo);
+    let base_graph = build_graph(&base_recipe, &state);
+    assert!(!base_graph.nodes.iter().any(|n| n.id == "proof_verify"));
+
+    // Enabled proof config with negative_test + reviewers -> strictly between them.
+    let mut recipe = sample_recipe(&repo);
+    recipe.stages.negative_test = true;
+    recipe.stages.reviewers = true;
+    recipe.proof = ProofConfig {
+        enabled: true,
+        require_artifacts: true,
+        browser_urls: vec!["http://127.0.0.1:3000/".to_string()],
+        fresh_verifier: true,
+        protected_paths: vec![".env".to_string()],
+    };
+    let graph = build_graph(&recipe, &state);
+    let ids: Vec<&str> = graph.nodes.iter().map(|n| n.id.as_str()).collect();
+    let check_pos = ids.iter().position(|&id| id == "check").unwrap();
+    let neg_pos = ids.iter().position(|&id| id == "negative_test").unwrap();
+    let proof_pos = ids.iter().position(|&id| id == "proof_verify").unwrap();
+    let rev_pos = ids.iter().position(|&id| id == "reviewers").unwrap();
+    let guard_pos = ids.iter().position(|&id| id == "guard").unwrap();
+    let deliver_pos = ids.iter().position(|&id| id == "deliver").unwrap();
+
+    assert!(check_pos < neg_pos && neg_pos < proof_pos);
+    assert!(proof_pos < rev_pos && rev_pos < guard_pos && guard_pos < deliver_pos);
+
+    let proof_node = &graph.nodes[proof_pos];
+    assert_eq!(proof_node.kind, "proof");
+    assert!(!proof_node.removable);
+    assert_eq!(
+        proof_node.summary,
+        "Prove it works: bind command outputs, diff scope, runtime artifacts, and independent verdict to this commit"
+    );
+    assert!(graph
+        .links
+        .iter()
+        .any(|l| l.from == "negative_test" && l.to == "proof_verify"));
+    assert!(graph
+        .links
+        .iter()
+        .any(|l| l.from == "proof_verify" && l.to == "reviewers"));
+
+    // Also activates when `enabled` is false but `fresh_verifier`, `require_artifacts`, or `browser_urls` is set.
+    let mut partial = sample_recipe(&repo);
+    partial.proof.require_artifacts = true;
+    assert!(build_graph(&partial, &state)
+        .nodes
+        .iter()
+        .any(|n| n.id == "proof_verify"));
+
+    let mut partial2 = sample_recipe(&repo);
+    partial2.proof.fresh_verifier = true;
+    assert!(build_graph(&partial2, &state)
+        .nodes
+        .iter()
+        .any(|n| n.id == "proof_verify"));
+
+    let mut partial3 = sample_recipe(&repo);
+    partial3.proof.browser_urls = vec!["http://localhost:8080/".to_string()];
+    assert!(build_graph(&partial3, &state)
+        .nodes
+        .iter()
+        .any(|n| n.id == "proof_verify"));
+}
+
+#[test]
+fn wb_run_plan_forwards_proof_flags_and_notices_old_wb() {
+    let tmp = TempDir::new("proof-plan");
+    let repo = tmp.path().join("demo-repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    let caps_with_proof = parse_wb_capabilities(
+        "wb run --merge-into <B> --protect <P> --safety <L> --proof-verify --proof-require-artifacts --proof-url <U> --proof-fresh-verifier --proof-protected <P>",
+    );
+    assert!(caps_with_proof.proof_verify);
+
+    let caps_without_proof = parse_wb_capabilities("wb run --merge-into <B> --protect <P> --safety <L>");
+    assert!(!caps_without_proof.proof_verify);
+
+    let mut recipe = sample_recipe(&repo);
+    recipe.proof = ProofConfig {
+        enabled: true,
+        require_artifacts: true,
+        browser_urls: vec![
+            "http://127.0.0.1:4310/".to_string(),
+            "http://localhost:3000/status".to_string(),
+        ],
+        fresh_verifier: true,
+        protected_paths: vec![".env".to_string(), "Cargo.lock".to_string()],
+    };
+
+    let plan = build_wb_run_plan(
+        Path::new("wb"),
+        &recipe,
+        "Add proof checks",
+        &caps_with_proof,
+        Some("main"),
+        WorkLevel::Balanced,
+    )
+    .expect("plan builds");
+    assert!(plan.args.iter().any(|a| a == "--proof-verify"));
+    assert!(plan.args.iter().any(|a| a == "--proof-require-artifacts"));
+    assert!(plan.args.iter().any(|a| a == "--proof-fresh-verifier"));
+    assert!(plan
+        .args
+        .windows(2)
+        .any(|w| w == ["--proof-url", "http://127.0.0.1:4310/"]));
+    assert!(plan
+        .args
+        .windows(2)
+        .any(|w| w == ["--proof-url", "http://localhost:3000/status"]));
+    assert!(plan
+        .args
+        .windows(2)
+        .any(|w| w == ["--proof-protected", ".env"]));
+    assert!(plan
+        .args
+        .windows(2)
+        .any(|w| w == ["--proof-protected", "Cargo.lock"]));
+    assert!(plan.notices.is_empty(), "unexpected notices: {:?}", plan.notices);
+
+    // Old wb without --proof-verify omits proof flags and emits a plain notice.
+    let old_plan = build_wb_run_plan(
+        Path::new("wb"),
+        &recipe,
+        "Add proof checks",
+        &caps_without_proof,
+        Some("main"),
+        WorkLevel::Balanced,
+    )
+    .expect("old plan builds");
+    assert!(!old_plan.args.iter().any(|a| a.starts_with("--proof")));
+    assert!(old_plan
+        .notices
+        .iter()
+        .any(|n| n.contains("--proof-verify")));
 }

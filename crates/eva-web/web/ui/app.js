@@ -6,6 +6,7 @@ import {
   claimPairCode,
   clearArtifactCache,
   clearSessionAllows,
+  request,
   clearToken,
   createCustomRoutine,
   createThread,
@@ -48,11 +49,13 @@ import {
   onConnectionChange,
   onUnauthorized,
   pairCodeFromText,
+  patchThread,
   removeLocalPack,
   runCustomRoutine,
   saveLocalPluginTools,
   setToken,
   startLocalPackSetup,
+  stopChat,
   stopCustomRoutine,
   stopLocalPackJob,
   streamChat,
@@ -102,6 +105,10 @@ import {
   fetchTerminalSessions,
   createTerminalSession,
   closeTerminalSession,
+  fetchLocalPresets,
+  fetchLocalProofs,
+  switchFreehandConnection,
+  relayFreehandCallback,
 } from "./api.js";
 import { $, announce, clear, el, needsAttention, prefersReducedMotion, shortRunTitle } from "./dom.js";
 import { commandBox, notice, setMark, workLevelTitle } from "./components.js";
@@ -135,7 +142,11 @@ import {
   openChatOptionsDialog,
   openProjectOptionsDialog,
 } from "./view-projects.js";
-import { renderFactories } from "./view-factories.js";
+import {
+  parseLoopbackBrowserUrls,
+  parseProtectedPaths,
+  renderFactories,
+} from "./view-factories.js";
 import { evaluateFirstSteps, hasAnsweringLane, renderFirstSteps } from "./view-first-steps.js";
 import { renderMachines } from "./view-machines.js";
 import { renderModels } from "./view-models.js";
@@ -154,6 +165,7 @@ import {
 import { phoneCountdownText, renderSettings } from "./view-settings.js";
 import { renderTemplates } from "./view-templates.js";
 import { renderSessions } from "./view-sessions.js";
+import { renderWork, stopWork } from "./view-work.js";
 import {
   AnsiScreenBuffer,
   detachTerminalObservers,
@@ -323,6 +335,10 @@ const state = {
   factoriesMachine: "local",
   factoriesImport: { open: false, folder: "", name: "", busy: false, error: "" },
   factoriesActionErrorsByName: {},
+  proofsLoading: false,
+  proofsUnavailable: false,
+  proofsError: "",
+  proofsData: null,
   // Makers (Skill Maker & MCP Maker)
   makersLoading: false,
   makersError: "",
@@ -358,6 +374,10 @@ const state = {
     rulesFile: "",
     worker: "auto",
     level: "guarded",
+    proofRequireArtifacts: false,
+    proofFreshVerifier: false,
+    proofBrowserUrls: "",
+    proofProtectedPaths: "",
     prepareLoading: false,
     prepareError: "",
     prepareErrorCommand: "",
@@ -441,6 +461,19 @@ const state = {
   freehandInstallingBatteries: false,
   freehandBatteriesResult: null,
   freehandBatteriesError: "",
+  presetsSandbox: null,
+  freehandConnections: [],
+  freehandActiveConnection: "",
+  freehandActiveProvider: "",
+  freehandChatgptSignedIn: null,
+  freehandSwitchedInSession: false,
+  freehandSwitchingId: "",
+  freehandSwitchMessage: "",
+  freehandSwitchError: "",
+  freehandSwitchUnavailable: false,
+  freehandCallbackBusy: false,
+  freehandCallbackMessage: "",
+  freehandCallbackError: "",
   // Web Terminal
   terminalLoading: false,
   terminalEnabled: true,
@@ -644,6 +677,8 @@ const state = {
   needsSignIn: false,
   authEnforced: false,
   pollTimer: null,
+  workNeedsYou: 0,
+  workSessionsCache: [],
 };
 
 function applyTheme(choice) {
@@ -681,30 +716,16 @@ function cycleTheme() {
 
 function syncNavigationForLevel() {
   const current = state.level;
-  const modeSwitcher = $("rail-mode-switcher");
-  if (modeSwitcher) {
-    for (const btn of modeSwitcher.querySelectorAll("button[data-rail-level]")) {
-      const active = btn.dataset.railLevel === current;
-      btn.setAttribute("aria-pressed", String(active));
-    }
-  }
   const railNav = $("rail-nav");
   if (railNav) {
+    // The three spaces carry no data-level: they are always shown. Only tools follow the setting.
     for (const link of railNav.querySelectorAll("a[data-route][data-level]")) {
       const levelOk = isLevelVisible(link.dataset.level, current);
       const firstStepsHidden = link.dataset.route === "first-steps" && state.firstStepsAllDone;
       link.hidden = !levelOk || firstStepsHidden;
     }
     for (const heading of railNav.querySelectorAll("[data-level-heading]")) {
-      if (current === "chat") {
-        heading.hidden = true;
-      } else {
-        const group = heading.dataset.levelHeading;
-        const hasVisible = Boolean(
-          railNav.querySelector('a[data-route][data-level="' + group + '"]:not([hidden])'),
-        );
-        heading.hidden = !hasVisible;
-      }
+      heading.hidden = !railNav.querySelector("a[data-route][data-level]:not([hidden])");
     }
     const railShowMore = $("rail-show-more");
     if (railShowMore) {
@@ -716,20 +737,7 @@ function syncNavigationForLevel() {
   const barVisibleRoutes = new Set();
   if (bottomBar) {
     const barFirstSteps = $("bar-first-steps");
-    const barChat = $("bar-chat");
-    const barTemplates = $("bar-templates");
-    const barRuns = $("bar-runs");
-    const barComputer = $("bar-computer");
-    const barModels = $("bar-models");
-    const barSettings = $("bar-settings");
-    const isChatOnly = current === "chat";
-    if (barFirstSteps) barFirstSteps.hidden = !isChatOnly || state.firstStepsAllDone;
-    if (barChat) barChat.hidden = false;
-    if (barTemplates) barTemplates.hidden = false;
-    if (barRuns) barRuns.hidden = isChatOnly;
-    if (barComputer) barComputer.hidden = true;
-    if (barModels) barModels.hidden = false;
-    if (barSettings) barSettings.hidden = !isChatOnly || !state.firstStepsAllDone;
+    if (barFirstSteps) barFirstSteps.hidden = current !== "chat" || state.firstStepsAllDone;
     for (const link of bottomBar.querySelectorAll("a[data-route]")) {
       if (!link.hidden) barVisibleRoutes.add(link.dataset.route);
     }
@@ -752,6 +760,42 @@ function syncNavigationForLevel() {
   }
 }
 
+// "Needs you" count of Work sessions (questions and approvals waiting), on the Work tab and
+// in the mobile bar. Asked only from daemons that offer Work sessions.
+function setWorkNeedsYouCount(count) {
+  const n = Math.max(0, Number(count) || 0);
+  state.workNeedsYou = n;
+  const label = n === 1 ? "1 Work session needs you" : n + " Work sessions need you";
+  for (const id of ["nav-work-badge", "bar-work-badge"]) {
+    const badge = $(id);
+    if (!badge) continue;
+    badge.hidden = n === 0;
+    badge.textContent = n > 0 ? String(n) : "";
+    if (n > 0) {
+      badge.setAttribute("aria-label", label);
+      badge.setAttribute("title", label);
+    } else {
+      badge.removeAttribute("aria-label");
+      badge.removeAttribute("title");
+    }
+  }
+}
+
+async function refreshWorkNeedsYou() {
+  if (state.needsSignIn || !healthHasFeature("work_sessions")) return;
+  if (state.route.name === "work") return; // The Work view reports its own count.
+  try {
+    const data = await request("/api/local/work-sessions");
+    const items = data && Array.isArray(data.needs_you) ? data.needs_you : [];
+    if (data && Array.isArray(data.sessions)) {
+      state.workSessionsCache = data.sessions;
+    }
+    setWorkNeedsYouCount(items.length);
+  } catch (_err) {
+    // Keep the last count; the Work view shows errors.
+  }
+}
+
 function setLevel(nextLevel, { persist = true, rerender = true } = {}) {
   const valid = normalizeLevel(nextLevel);
   const changed = state.level !== valid;
@@ -769,7 +813,7 @@ function setLevel(nextLevel, { persist = true, rerender = true } = {}) {
   }
   if (persist && changed) {
     const meta = LEVEL_META[valid];
-    if (meta) announce("Showing " + meta.label + " level.");
+    if (meta) announce("Side bar now shows: " + meta.label + ".");
   }
 }
 
@@ -800,7 +844,7 @@ function openShowMoreDialog(opener = null) {
   const confirmBtn = $("show-more-confirm");
   if (titleNode) titleNode.textContent = (curMeta && curMeta.nextTitle) || "Show more";
   if (descNode) descNode.textContent = (curMeta && curMeta.nextExplanation) || "";
-  if (confirmBtn) confirmBtn.textContent = "Show " + ((nextMeta && nextMeta.label) || "more");
+  if (confirmBtn) confirmBtn.textContent = "Show " + ((nextMeta && nextMeta.label) || "more").toLowerCase();
   openDialogWithReturn(dialog, opener);
 }
 
@@ -819,13 +863,13 @@ function buildHiddenViewBanner(minLevel) {
     },
     el("span", {
       class: "level-hidden-banner-text",
-      text: "This is part of " + meta.label + ". Show it in the side bar?",
+      text: "This tool is not in your side bar yet. Show it under Tools & System?",
     }),
     el("button", {
       class: "btn sm primary",
       id: "level-banner-promote",
       type: "button",
-      text: "Show " + meta.label,
+      text: "Show " + meta.label.toLowerCase(),
       on: { click: () => setLevel(meta.id, { persist: true }) },
     }),
   );
@@ -1165,6 +1209,8 @@ function refreshCurrentView() {
   } else if (state.route.name === "chat") {
     loadHarnessSettings({ silent: true });
     loadChatData({ refreshOverview: true });
+  } else if (state.route.name === "work") {
+    renderCurrentRoute({ moveFocus: false });
   } else if (state.route.name === "templates") {
     loadTemplates();
     if (state.templateSelectedId) openTemplateDetail(state.templateSelectedId);
@@ -1190,38 +1236,103 @@ function refreshCurrentView() {
 }
 
 const PALETTE_ITEMS = [
-  { id: "view-first-steps", group: "View", label: "First steps", hint: "Setup guide", href: "#/first-steps", minLevel: "chat", keywords: "onboarding start setup" },
-  { id: "view-chat", group: "View", label: "Chat", hint: "Ask Eva", href: "#/", minLevel: "chat", keywords: "messages conversation" },
-  { id: "view-templates", group: "View", label: "Templates", hint: "Starter prompts", href: "#/templates", minLevel: "chat", keywords: "prompts gallery" },
-  { id: "view-models", group: "View", label: "Models", hint: "Local and cloud models", href: "#/models", minLevel: "chat", keywords: "ai llm providers" },
-  { id: "view-settings", group: "View", label: "Settings", hint: "Preferences & updates", href: "#/settings", minLevel: "chat", keywords: "theme maintenance version backup" },
-  { id: "view-runs", group: "View", label: "Runs", hint: "Work mode", href: "#/runs", minLevel: "work", keywords: "jobs tasks history" },
-  { id: "view-sessions", group: "View", label: "Sessions", hint: "Work mode", href: "#/sessions", minLevel: "work", keywords: "coding terminal history" },
-  { id: "view-routines", group: "View", label: "Routines", hint: "Work mode", href: "#/routines", minLevel: "work", keywords: "schedules automation cron" },
-  { id: "view-factories", group: "View", label: "Factories", hint: "Work mode", href: "#/factories", minLevel: "work", keywords: "code pipelines makers" },
-  { id: "view-packs", group: "View", label: "Packs", hint: "Work mode", href: "#/packs", minLevel: "work", keywords: "bundles install" },
-  { id: "view-plugins", group: "View", label: "Plugins", hint: "Work mode", href: "#/plugins", minLevel: "work", keywords: "tools mcp extensions kits" },
-  { id: "view-machines", group: "View", label: "Machines", hint: "Work mode", href: "#/machines", minLevel: "work", keywords: "computers remote nodes" },
-  { id: "view-computer", group: "View", label: "This computer", hint: "Work mode", href: "#/computer", minLevel: "work", keywords: "hardware doctor servers local" },
-  { id: "view-terminal", group: "View", label: "Terminal", hint: "Work mode", href: "#/terminal", minLevel: "work", keywords: "shell bash pty login freehand cli" },
+  { id: "view-chat", group: "Space", label: "Chat", hint: "Ask and talk", href: "#/", minLevel: "chat", keywords: "messages conversation g c" },
+  { id: "view-work", group: "Space", label: "Work", hint: "Live coding sessions", href: "#/work", minLevel: "chat", keywords: "sessions projects agents coding needs you g w" },
+  { id: "view-factories", group: "Space", label: "Build", hint: "Software factories", href: "#/factories", minLevel: "chat", keywords: "factories code pipelines makers proof g b" },
+  { id: "view-first-steps", group: "Tool", label: "First steps", hint: "Setup guide", href: "#/first-steps", minLevel: "chat", keywords: "onboarding start setup" },
+  { id: "view-templates", group: "Tool", label: "Templates", hint: "Starter prompts", href: "#/templates", minLevel: "chat", keywords: "prompts gallery" },
+  { id: "view-models", group: "Tool", label: "Models", hint: "Local and cloud models", href: "#/models", minLevel: "chat", keywords: "ai llm providers" },
+  { id: "view-settings", group: "Tool", label: "Settings", hint: "Preferences & updates", href: "#/settings", minLevel: "chat", keywords: "theme maintenance version backup" },
+  { id: "view-runs", group: "Tool", label: "Runs", hint: "Tools & System", href: "#/runs", minLevel: "work", keywords: "jobs tasks history" },
+  { id: "view-sessions", group: "Tool", label: "Session history", hint: "Tools & System", href: "#/sessions", minLevel: "work", keywords: "coding terminal history sessions" },
+  { id: "view-routines", group: "Tool", label: "Routines", hint: "Tools & System", href: "#/routines", minLevel: "work", keywords: "schedules automation cron" },
+  { id: "view-packs", group: "Tool", label: "Packs", hint: "Tools & System", href: "#/packs", minLevel: "work", keywords: "bundles install" },
+  { id: "view-plugins", group: "Tool", label: "Plugins", hint: "Tools & System", href: "#/plugins", minLevel: "work", keywords: "tools mcp extensions kits" },
+  { id: "view-machines", group: "Tool", label: "Machines", hint: "Tools & System", href: "#/machines", minLevel: "work", keywords: "computers remote nodes" },
+  { id: "view-computer", group: "Tool", label: "This computer", hint: "Tools & System", href: "#/computer", minLevel: "work", keywords: "hardware doctor servers local" },
+  { id: "view-terminal", group: "Tool", label: "Terminal", hint: "Tools & System", href: "#/terminal", minLevel: "work", keywords: "shell bash pty login freehand cli" },
   { id: "action-new-chat", group: "Action", label: "New chat", hint: "Start a fresh thread", action: "new-chat", keywords: "compose thread clear" },
   { id: "action-refresh", group: "Action", label: "Refresh", hint: "Reload current view", action: "refresh", keywords: "reload sync" },
   { id: "action-theme-light", group: "Theme", label: "Switch theme: Light", hint: "Appearance", action: "theme-light", keywords: "bright day" },
   { id: "action-theme-dark", group: "Theme", label: "Switch theme: Dark", hint: "Appearance", action: "theme-dark", keywords: "night" },
   { id: "action-theme-system", group: "Theme", label: "Switch theme: System", hint: "Appearance", action: "theme-system", keywords: "auto os default" },
-  { id: "action-mode-chat", group: "Mode", label: "Switch mode: Chat", hint: "Everyday chat", action: "mode-chat", keywords: "level simple" },
-  { id: "action-mode-work", group: "Mode", label: "Switch mode: Work", hint: "Runs, routines, tools", action: "mode-work", keywords: "level projects" },
-  { id: "action-mode-build", group: "Mode", label: "Switch mode: Build", hint: "All settings", action: "mode-build", keywords: "level advanced" },
+  { id: "action-mode-chat", group: "Side bar", label: "Show tools: Essentials", hint: "Fewest tools", action: "mode-chat", keywords: "level simple show less" },
+  { id: "action-mode-work", group: "Side bar", label: "Show tools: All tools", hint: "Full tools & system", action: "mode-work", keywords: "level show more" },
+  { id: "action-mode-build", group: "Side bar", label: "Show tools: Everything", hint: "Plus folder details", action: "mode-build", keywords: "level advanced raw paths" },
 ];
 
 let paletteFiltered = PALETTE_ITEMS.slice();
 let paletteActiveIndex = 0;
 
+function dynamicPaletteItems() {
+  const dynamic = [];
+  if (Array.isArray(state.projects)) {
+    for (const p of state.projects) {
+      if (!p || !p.id) continue;
+      dynamic.push({
+        id: "proj-" + p.id,
+        group: "Project",
+        label: p.name || p.folder || p.id,
+        hint: p.sandbox_enabled ? "Sandboxed" : "Work project",
+        href: "#/work/p/" + encodeURIComponent(p.id),
+        minLevel: "chat",
+        keywords: "project work folder " + (p.folder || ""),
+      });
+    }
+  }
+  if (Array.isArray(state.workSessionsCache)) {
+    for (const s of state.workSessionsCache.slice(0, 12)) {
+      if (!s || !s.id) continue;
+      dynamic.push({
+        id: "ws-" + s.id,
+        group: "Session",
+        label: s.title || s.project_name || s.id,
+        hint: [s.harness, s.status].filter(Boolean).join(" · "),
+        href: "#/work/s/" + encodeURIComponent(s.id),
+        minLevel: "chat",
+        keywords: "work session " + (s.project_name || "") + " " + (s.harness || "") + " " + (s.preset || ""),
+      });
+    }
+  }
+  const factories =
+    state.factoriesData && Array.isArray(state.factoriesData.factories)
+      ? state.factoriesData.factories
+      : [];
+  for (const f of factories.slice(0, 12)) {
+    if (!f || !f.name) continue;
+    dynamic.push({
+      id: "fac-" + f.name,
+      group: "Factory",
+      label: f.name,
+      hint: f.folder || "Build factory",
+      href: "#/factories/" + encodeURIComponent(f.name),
+      minLevel: "chat",
+      keywords: "factory build pipeline " + (f.folder || ""),
+    });
+  }
+  if (Array.isArray(state.chatThreads)) {
+    for (const t of state.chatThreads.slice(0, 12)) {
+      if (!t || !t.id) continue;
+      dynamic.push({
+        id: "th-" + t.id,
+        group: "Chat",
+        label: t.title || "Untitled chat",
+        hint: "Thread",
+        action: "open-thread",
+        threadId: t.id,
+        keywords: "chat thread conversation " + (t.title || ""),
+      });
+    }
+  }
+  return PALETTE_ITEMS.concat(dynamic);
+}
+
 function filterPaletteItems(query) {
+  const all = dynamicPaletteItems();
   const q = String(query || "").trim().toLowerCase();
-  if (!q) return PALETTE_ITEMS.slice();
+  if (!q) return all;
   const terms = q.split(/\s+/);
-  return PALETTE_ITEMS.filter((item) => {
+  return all.filter((item) => {
     const haystack = (item.label + " " + item.group + " " + item.hint + " " + item.keywords).toLowerCase();
     return terms.every((t) => haystack.includes(t));
   });
@@ -1230,6 +1341,13 @@ function filterPaletteItems(query) {
 function runPaletteItem(item) {
   if (!item) return;
   closeCommandPalette({ restoreFocus: false });
+  if (item.action === "open-thread" && item.threadId) {
+    if (window.location.hash !== "#/") {
+      window.location.hash = "#/";
+    }
+    selectChatThread(item.threadId);
+    return;
+  }
   if (item.href) {
     if (item.minLevel && !isLevelVisible(item.minLevel, state.level)) {
       setLevel(item.minLevel, { persist: true, rerender: false });
@@ -1339,7 +1457,7 @@ function openCommandPalette(opener = null) {
   const dialog = $("cmd-palette");
   const input = $("cmd-palette-input");
   if (!dialog) return;
-  paletteFiltered = PALETTE_ITEMS.slice();
+  paletteFiltered = filterPaletteItems("");
   paletteActiveIndex = 0;
   if (input) input.value = "";
   renderCommandPaletteList();
@@ -1755,7 +1873,6 @@ function updateKeyboardOffset() {
   const vv = window.visualViewport;
   if (!vv) return;
   const offset = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
-  document.documentElement.style.setProperty("--kb-offset", offset + "px");
   document.body.classList.toggle("keyboard-open", offset > 120);
 }
 
@@ -1963,6 +2080,7 @@ function openProjectOptions(project, openerId, fromSheet) {
   openProjectOptionsDialog({
     project,
     chatCount,
+    sandboxInfo: state.presetsSandbox,
     openerId: fromSheet ? "chat-threads-btn" : openerId,
     fallbackId: "side-add-project",
     onChanged: () => refreshProjectsAndThreads(),
@@ -2024,6 +2142,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
 
   const { name, params } = state.route;
   if (name !== "terminal") detachTerminalObservers();
+  if (name !== "work") stopWork();
   const keptSettingsFocus = name === "settings" ? settingsFocusKey(host) : null;
 
   syncNavCurrent(name);
@@ -2132,8 +2251,20 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       onPickNewChatProject: (id) => {
         state.chatNewProjectId = id || "";
         renderCurrentRoute();
-        const picker = $("chat-new-project");
+        const picker = $("chat-composer-project") || $("chat-new-project");
         if (picker) picker.focus();
+      },
+      onPickThreadProject: async (thread, projectId) => {
+        if (!thread || !thread.id) return;
+        const nextId = projectId || null;
+        try {
+          await patchThread(state.chatDotId, thread.id, { project_id: nextId });
+          state.projectFocusId = projectId || "";
+          refreshProjectsAndThreads();
+        } catch (err) {
+          state.chatError = err && err.message ? err.message : "Could not move chat to that project.";
+          renderCurrentRoute();
+        }
       },
       onChatActions: (thread, openerId) => openChatOptions(thread, openerId),
       chatMode: state.chatMode,
@@ -2172,6 +2303,15 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
     });
     const sheet = $("chat-threads-sheet");
     if (sheet && sheet.open) renderChatThreadsSheetBody();
+  } else if (name === "work") {
+    updatePageChrome("Work", "Work");
+    renderWork(host, {
+      route: { name, params: params || {} },
+      onNeedsYouCount: (count) => setWorkNeedsYouCount(count),
+      navigate: (hash) => {
+        if (window.location.hash !== hash) window.location.hash = hash;
+      },
+    });
   } else if (name === "runs") {
     updatePageChrome("Runs", "Runs");
     renderRunsList(host, {
@@ -2391,6 +2531,11 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       loading: state.factoriesLoading,
       error: state.factoriesError,
       data: state.factoriesData,
+      projects: state.projects || [],
+      proofsLoading: state.proofsLoading,
+      proofsUnavailable: state.proofsUnavailable,
+      proofsError: state.proofsError,
+      proofsData: state.proofsData,
       machine: state.factoriesMachine,
       importDrawer: state.factoriesImport,
       actionErrorsByName: state.factoriesActionErrorsByName,
@@ -2421,7 +2566,13 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
         state.factoriesImport[field] = value;
         state.factoriesImport.error = "";
       },
+      onPickImportFolder: (folder) => {
+        state.factoriesImport.folder = folder;
+        state.factoriesImport.error = "";
+        renderCurrentRoute();
+      },
       onSubmitImport: () => submitFactoryImport(),
+      onRetryProofs: () => loadProofs(),
       onToggleWizard: () => {
         state.factoriesWizard.open = !state.factoriesWizard.open;
         if (state.factoriesWizard.open && state.factoriesWizard.step === 3) {
@@ -2439,9 +2590,19 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       },
       onWizardField: (field, value) => {
         state.factoriesWizard[field] = value;
-        if (field === "trustConfirmed" || field === "level") {
+        if (
+          field === "trustConfirmed" ||
+          field === "level" ||
+          field === "proofRequireArtifacts" ||
+          field === "proofFreshVerifier"
+        ) {
           renderCurrentRoute();
         }
+      },
+      onPickWizardFolder: (folder) => {
+        state.factoriesWizard.folder = folder;
+        state.factoriesWizard.lookError = "";
+        renderCurrentRoute();
       },
       onWizardBack: () => {
         state.factoriesWizard.step = 1;
@@ -3669,6 +3830,11 @@ async function loadChatData({ silent = false, refreshOverview = false } = {}) {
 }
 
 function stopChatStream() {
+  const dotId = state.chatDotId || "eva";
+  const threadId = state.chatThreadId || "";
+  if (state.chatStreaming && healthHasFeature("chat_stop")) {
+    stopChat(dotId, threadId).catch(() => {});
+  }
   if (state.chatAbort) {
     state.chatAbort.abort();
     state.chatAbort = null;
@@ -4833,8 +4999,7 @@ async function handleCopyTemplatePrompt(renderedText) {
       const ta = document.createElement("textarea");
       ta.value = text;
       ta.setAttribute("readonly", "");
-      ta.style.position = "fixed";
-      ta.style.opacity = "0";
+      ta.className = "sr-only";
       document.body.append(ta);
       ta.select();
       copied = Boolean(document.execCommand("copy"));
@@ -4868,6 +5033,10 @@ function resetFactoryWizard(open = false) {
     rulesFile: "",
     worker: "auto",
     level: "guarded",
+    proofRequireArtifacts: false,
+    proofFreshVerifier: false,
+    proofBrowserUrls: "",
+    proofProtectedPaths: "",
     prepareLoading: false,
     prepareError: "",
     prepareErrorCommand: "",
@@ -4889,7 +5058,41 @@ function defaultFactoryNameFromFolder(folder) {
   return seg.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "my-factory";
 }
 
+async function loadProofs({ silent = false } = {}) {
+  if (state.needsSignIn) return;
+  if (!silent) {
+    state.proofsLoading = true;
+    state.proofsError = "";
+    if (state.route.name === "factories") renderCurrentRoute();
+  }
+  try {
+    const data = await fetchLocalProofs();
+    state.proofsUnavailable = false;
+    state.proofsData = data || { proofs: [] };
+    state.proofsError = "";
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    if (err && err.status === 404) {
+      state.proofsUnavailable = true;
+      state.proofsData = null;
+      state.proofsError = "";
+    } else {
+      state.proofsError = (err && err.message) || "Could not load proof records.";
+    }
+  } finally {
+    state.proofsLoading = false;
+    if (!state.needsSignIn && state.route.name === "factories") renderCurrentRoute();
+  }
+}
+
 async function loadFactories({ silent = false } = {}) {
+  loadProofs({ silent: Boolean(state.proofsData) });
+  if (!state.projects || !state.projects.length) {
+    fetchProjectsSettled().then((settled) => {
+      applyProjectsResult(settled);
+      if (!state.needsSignIn && state.route.name === "factories") renderCurrentRoute();
+    });
+  }
   if (!silent) {
     state.factoriesLoading = true;
     state.factoriesError = "";
@@ -5083,6 +5286,19 @@ async function handleFactoryPrepare() {
     renderCurrentRoute();
     return;
   }
+  const urlCheck = parseLoopbackBrowserUrls(w.proofBrowserUrls);
+  if (!urlCheck.ok) {
+    w.prepareError = urlCheck.error;
+    w.prepareErrorCommand = "";
+    renderCurrentRoute();
+    return;
+  }
+  const proofProtectedPaths = parseProtectedPaths(w.proofProtectedPaths);
+  const requireArtifacts = Boolean(w.proofRequireArtifacts);
+  const freshVerifier = Boolean(w.proofFreshVerifier);
+  const proofEnabled = Boolean(
+    requireArtifacts || freshVerifier || urlCheck.urls.length > 0 || proofProtectedPaths.length > 0,
+  );
   w.prepareLoading = true;
   w.prepareError = "";
   w.prepareErrorCommand = "";
@@ -5094,6 +5310,13 @@ async function handleFactoryPrepare() {
       checks: checkCmd ? [checkCmd] : [],
       worker: String(w.worker || "auto").trim() || "auto",
       level: w.level || "guarded",
+      proof: {
+        enabled: proofEnabled,
+        require_artifacts: requireArtifacts,
+        fresh_verifier: freshVerifier,
+        browser_urls: urlCheck.urls,
+        protected_paths: proofProtectedPaths,
+      },
     };
     if (String(w.rulesFile || "").trim()) {
       payload.rules_file = String(w.rulesFile).trim();
@@ -5973,6 +6196,30 @@ function applyHarnessSettingsResponse(data) {
   };
 }
 
+function applyPresetsForHarness(presets) {
+  if (!presets || typeof presets !== "object") return;
+  if (presets.sandbox && typeof presets.sandbox === "object") {
+    state.presetsSandbox = presets.sandbox;
+  }
+  const fh = presets.freehand && typeof presets.freehand === "object" ? presets.freehand : null;
+  if (!fh) return;
+  if (!state.freehandSwitchedInSession && Array.isArray(fh.connections) && fh.connections.length) {
+    state.freehandConnections = fh.connections;
+    const active = fh.connections.find((c) => c && c.active);
+    state.freehandActiveConnection =
+      (typeof fh.active_connection === "string" && fh.active_connection) ||
+      (active && active.id) ||
+      "";
+    if (active && active.provider) state.freehandActiveProvider = String(active.provider);
+    const chatgpt = fh.connections.find(
+      (c) => c && String(c.provider || "").toLowerCase() === "openai-responses",
+    );
+    if (chatgpt) {
+      state.freehandChatgptSignedIn = Boolean(chatgpt.ready);
+    }
+  }
+}
+
 async function loadHarnessSettings({ silent = false } = {}) {
   if (state.needsSignIn || state.harnessLoading) return;
   state.harnessLoading = true;
@@ -5981,8 +6228,33 @@ async function loadHarnessSettings({ silent = false } = {}) {
     if (state.route.name === "settings") renderCurrentRoute();
   }
   try {
-    const data = await fetchHarnessSettings();
-    applyHarnessSettingsResponse(data);
+    const [harnessRes, presetsRes] = await Promise.allSettled([
+      fetchHarnessSettings(),
+      fetchLocalPresets(),
+    ]);
+    if (presetsRes.status === "fulfilled" && presetsRes.value) {
+      applyPresetsForHarness(presetsRes.value);
+    }
+    if (harnessRes.status === "fulfilled") {
+      applyHarnessSettingsResponse(harnessRes.value);
+      const fh =
+        harnessRes.value && harnessRes.value.freehand && typeof harnessRes.value.freehand === "object"
+          ? harnessRes.value.freehand
+          : null;
+      if (fh && !state.freehandSwitchedInSession) {
+        if (!state.freehandConnections.length && Array.isArray(fh.connections) && fh.connections.length) {
+          state.freehandConnections = fh.connections;
+        }
+        if (!state.freehandActiveConnection && typeof fh.active_connection === "string") {
+          state.freehandActiveConnection = fh.active_connection;
+        }
+        if (typeof fh.chatgpt_signed_in === "boolean") {
+          state.freehandChatgptSignedIn = fh.chatgpt_signed_in;
+        }
+      }
+    } else {
+      throw harnessRes.reason;
+    }
   } catch (err) {
     if (err && err.unauthorized) return;
     if (err && err.status === 404) {
@@ -6061,6 +6333,98 @@ async function handleInstallFreehandBatteries() {
   }
 }
 
+async function handleSwitchFreehandConnection(connectionId) {
+  const id = String(connectionId || "").trim();
+  if (!id || state.freehandSwitchingId || state.needsSignIn) return;
+  state.freehandSwitchingId = id;
+  state.freehandSwitchMessage = "";
+  state.freehandSwitchError = "";
+  state.freehandSwitchUnavailable = false;
+  state.freehandCallbackMessage = "";
+  state.freehandCallbackError = "";
+  if (state.route.name === "settings") renderCurrentRoute();
+  try {
+    const res = await switchFreehandConnection({ connection: id });
+    state.freehandSwitchedInSession = true;
+    const activeId = (res && res.active_connection) || id;
+    state.freehandActiveConnection = activeId;
+    if (res && typeof res.provider === "string" && res.provider) {
+      state.freehandActiveProvider = res.provider;
+      if (state.harnessDraft) state.harnessDraft.provider = res.provider;
+    }
+    if (res && typeof res.model === "string" && state.harnessDraft) {
+      state.harnessDraft.model = res.model;
+    }
+    if (res && typeof res.chatgpt_signed_in === "boolean") {
+      state.freehandChatgptSignedIn = res.chatgpt_signed_in;
+    }
+    if (res && Array.isArray(res.connections) && res.connections.length) {
+      state.freehandConnections = res.connections;
+    } else if (state.freehandConnections.length) {
+      state.freehandConnections = state.freehandConnections.map((c) => ({
+        ...c,
+        active: c.id === activeId,
+      }));
+    }
+    state.freehandSwitchMessage =
+      (res && (res.message || res.status_line)) || "Switched FreeHand connection.";
+    announce(state.freehandSwitchMessage);
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    if (err && err.status === 404) {
+      state.freehandSwitchUnavailable = true;
+      state.freehandSwitchError = "";
+    } else {
+      state.freehandSwitchError = (err && err.message) || "Could not switch FreeHand connection.";
+    }
+  } finally {
+    state.freehandSwitchingId = "";
+    if (!state.needsSignIn && state.route.name === "settings") {
+      renderCurrentRoute();
+    }
+  }
+}
+
+async function handleRelayFreehandCallback(url) {
+  if (!url || state.freehandCallbackBusy || state.needsSignIn) return;
+  state.freehandCallbackBusy = true;
+  state.freehandCallbackMessage = "";
+  state.freehandCallbackError = "";
+  if (state.route.name === "settings") renderCurrentRoute();
+  try {
+    const res = await relayFreehandCallback(url);
+    state.freehandSwitchedInSession = true;
+    if (res && typeof res.chatgpt_signed_in === "boolean") {
+      state.freehandChatgptSignedIn = res.chatgpt_signed_in;
+    }
+    if (res && Array.isArray(res.connections) && res.connections.length) {
+      state.freehandConnections = res.connections;
+    } else if (res && res.chatgpt_signed_in && state.freehandConnections.length) {
+      state.freehandConnections = state.freehandConnections.map((c) =>
+        String(c.provider || "").toLowerCase() === "openai-responses"
+          ? { ...c, ready: true, detail: "Signed in with ChatGPT." }
+          : c,
+      );
+    }
+    state.freehandCallbackMessage =
+      (res && res.message) || "Delivered callback to local FreeHand sign-in listener.";
+    announce(state.freehandCallbackMessage);
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    if (err && err.status === 404) {
+      state.freehandSwitchUnavailable = true;
+      state.freehandCallbackError = "";
+    } else {
+      state.freehandCallbackError = (err && err.message) || "Could not relay the sign-in callback.";
+    }
+  } finally {
+    state.freehandCallbackBusy = false;
+    if (!state.needsSignIn && state.route.name === "settings") {
+      renderCurrentRoute();
+    }
+  }
+}
+
 function harnessSettingsViewProps() {
   if (state.harnessUnavailable) return null;
   return {
@@ -6075,6 +6439,17 @@ function harnessSettingsViewProps() {
     installingBatteries: state.freehandInstallingBatteries,
     batteriesResult: state.freehandBatteriesResult,
     batteriesError: state.freehandBatteriesError,
+    freehandConnections: state.freehandConnections,
+    freehandActiveConnection: state.freehandActiveConnection,
+    freehandActiveProvider: state.freehandActiveProvider,
+    freehandChatgptSignedIn: state.freehandChatgptSignedIn,
+    freehandSwitchingId: state.freehandSwitchingId,
+    freehandSwitchMessage: state.freehandSwitchMessage,
+    freehandSwitchError: state.freehandSwitchError,
+    freehandSwitchUnavailable: state.freehandSwitchUnavailable,
+    freehandCallbackBusy: state.freehandCallbackBusy,
+    freehandCallbackMessage: state.freehandCallbackMessage,
+    freehandCallbackError: state.freehandCallbackError,
     onChangeDraft: (field, value) => {
       const base = state.harnessDraft || {};
       state.harnessDraft = { ...base, [field]: value };
@@ -6091,6 +6466,8 @@ function harnessSettingsViewProps() {
     },
     onSave: () => handleSaveHarnessSettings(),
     onInstallBatteries: () => handleInstallFreehandBatteries(),
+    onSwitchFreehandConnection: (id) => handleSwitchFreehandConnection(id),
+    onRelayFreehandCallback: (url) => handleRelayFreehandCallback(url),
     onRetry: () => loadHarnessSettings(),
   };
 }
@@ -7652,6 +8029,7 @@ function handleRouteChange({ moveFocus = true } = {}) {
       loadHarnessSettings({ silent: true });
     }
     loadChatData({ silent: state.chatLoaded });
+    refreshWorkNeedsYou();
   } else if (state.route.name === "templates") {
     loadTemplates({ silent: Boolean(state.templatesData) });
     if (state.route.params && state.route.params.id) {
@@ -7823,15 +8201,6 @@ function wireShellControls() {
     });
   }
 
-  const modeSwitcher = $("rail-mode-switcher");
-  if (modeSwitcher) {
-    for (const btn of modeSwitcher.querySelectorAll("button[data-rail-level]")) {
-      btn.addEventListener("click", () => {
-        setLevel(btn.dataset.railLevel, { persist: true });
-      });
-    }
-  }
-
   const cmdPalette = $("cmd-palette");
   const cmdPaletteBtn = $("cmd-palette-btn");
   const cmdPaletteInput = $("cmd-palette-input");
@@ -7887,6 +8256,34 @@ function wireShellControls() {
         openCommandPalette(document.activeElement);
       }
     }
+  });
+  // "g" then "c", "w" or "b" jumps to Chat, Work or Build, unless you are typing.
+  let spaceChordAt = 0;
+  document.addEventListener("keydown", (event) => {
+    if (state.needsSignIn || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return;
+    const t = event.target;
+    const typing =
+      t &&
+      (t.isContentEditable ||
+        t.tagName === "TEXTAREA" ||
+        t.tagName === "SELECT" ||
+        (t.tagName === "INPUT" && !["checkbox", "radio", "button", "submit"].includes(t.type)));
+    if (typing || document.querySelector("dialog[open]")) {
+      spaceChordAt = 0;
+      return;
+    }
+    const key = String(event.key || "").toLowerCase();
+    const now = Date.now();
+    if (spaceChordAt && now - spaceChordAt < 1200) {
+      const target = { c: "#/", w: "#/work", b: "#/factories" }[key];
+      spaceChordAt = 0;
+      if (target) {
+        event.preventDefault();
+        if (window.location.hash !== target) window.location.hash = target;
+      }
+      return;
+    }
+    spaceChordAt = key === "g" ? now : 0;
   });
 
   const versionReloadBtn = $("version-reload-btn");
@@ -8019,6 +8416,9 @@ function openPairLink() {
 
 function performSignOut() {
   stopChatStream();
+  stopWork();
+  setWorkNeedsYouCount(0);
+  state.workSessionsCache = [];
   closeAllTerminalSessions();
   clearArtifactCache();
   clearToken();
@@ -8212,6 +8612,7 @@ function startPolling() {
     } else {
       refreshApprovalsBadge();
     }
+    refreshWorkNeedsYou();
   }, 10000);
 }
 
