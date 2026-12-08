@@ -27,6 +27,7 @@ This index lists every documentation page in `docs/`. For an overview of the rep
 - [Connect the iPhone app](phone.md) — the app is not available yet (it is coming to TestFlight as a public beta); `eva phone` and a code to scan, the ways a phone can reach the computer (same Wi-Fi, VPN, public https, SSH tunnel), a headless server over SSH, and troubleshooting.
 - [Checking Eva on Windows](windows-validation.md) — what CI proves there, what to check by hand, and one known gap.
 - [Projects](projects.md) — folders that chats belong to: adding them, which folders are allowed, what a chat in a project does, switching off and removing.
+- [Work sessions](work.md) — a coding tool working live in a project: Work versus Chat and Build, starting a session, presets, trust modes and the safety level, approvals and questions, send, queue, steer and interrupt, what happens when Eva restarts, the project sandbox, and limits.
 - [Routines](routines.md) — scheduled read-only tasks, draft sentence forms, unattended safety rules, outcomes, settings, and limits.
 - [Web reading](web-reading.md) — how Eva reads web pages, why private addresses are refused, and how to connect a page-reading service.
 - [Plugins](plugins.md) — the plugin catalogue, adding and testing accounts in CLI or Web UI, enabling per harness, allowing tools, and using plugins in chat.

@@ -1160,6 +1160,20 @@ fn detected_local_page_reader(rows: &[DoctorRow]) -> Option<&'static str> {
     })
 }
 
+/// The page-reading service answering at [`LOCAL_PAGE_READER_URL`] on this computer, from the
+/// doctor's port rows when they were checked, otherwise from a fresh port check.
+fn local_page_reader_on_this_computer(rows: &[DoctorRow]) -> Option<&'static str> {
+    detected_local_page_reader(rows).or_else(|| {
+        if rows.iter().any(|r| r.id == "port-firecrawl") {
+            None
+        } else {
+            eva_doctor::run_local(Some(&["ports"]), false)
+                .ok()
+                .and_then(|port_rows| detected_local_page_reader(&port_rows))
+        }
+    })
+}
+
 /// How a page-reading service answered the doctor's one request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ReaderProbe {
@@ -1862,15 +1876,13 @@ fn run_doctor(ids: &[String], active: bool, json: bool, style: &Style) -> io::Re
         }
     }
     if want_page_reading {
-        let local_reader = detected_local_page_reader(&rows).or_else(|| {
-            if rows.iter().any(|r| r.id == "port-firecrawl") {
-                None
-            } else {
-                eva_doctor::run_local(Some(&["ports"]), false)
-                    .ok()
-                    .and_then(|port_rows| detected_local_page_reader(&port_rows))
-            }
-        });
+        // Tests set `EVA_NO_FIXED_PATHS=1`: a page reader that happens to run on the test computer
+        // (at the fixed address `LOCAL_PAGE_READER_URL`) must not change what the row says.
+        let local_reader = if program_lookup::fixed_paths_disabled() {
+            None
+        } else {
+            local_page_reader_on_this_computer(&rows)
+        };
         let daemon_config = settings_cmd::daemon_config_path();
         let daemon_reader = settings_cmd::read_web_reader_from_config(&daemon_config);
         rows.push(check_page_reading(

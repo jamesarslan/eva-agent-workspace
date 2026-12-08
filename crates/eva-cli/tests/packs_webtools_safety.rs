@@ -292,7 +292,8 @@ fn setup_offers_packs_and_applies_pack_flag() {
 fn doctor_shows_page_reading_row_for_builtin_and_configured_service() {
     let scratch = ScratchDir::new("doctor-page-reading");
 
-    // Default: built-in reader
+    // Default: built-in reader. `EVA_NO_FIXED_PATHS=1` keeps a page reader that happens to run on
+    // the test computer (127.0.0.1:3002) out of this row.
     let out = run_eva(&["doctor", "page-reading", "--json"], &scratch);
     assert!(out.status.success());
     let doc: Value = serde_json::from_slice(&out.stdout).expect("valid json");

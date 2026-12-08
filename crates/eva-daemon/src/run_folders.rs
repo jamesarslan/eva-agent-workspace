@@ -189,6 +189,7 @@ pub fn ensure_git_scratch_dir(dir: &Path) -> Result<PathBuf, String> {
 
     let run_git = |args: &[&str]| -> Result<(), String> {
         let out = std::process::Command::new("git")
+            .args(["-c", "core.fsmonitor=false"])
             .args(args)
             .current_dir(&real)
             .stdin(std::process::Stdio::null())
@@ -211,6 +212,7 @@ pub fn ensure_git_scratch_dir(dir: &Path) -> Result<PathBuf, String> {
         run_git(&["commit", "--allow-empty", "-m", "Initial workspace commit"])?;
     } else {
         let has_head = std::process::Command::new("git")
+            .args(["-c", "core.fsmonitor=false"])
             .args(["rev-parse", "--verify", "HEAD"])
             .current_dir(&real)
             .stdin(std::process::Stdio::null())
