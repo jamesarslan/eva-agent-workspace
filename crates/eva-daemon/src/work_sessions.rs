@@ -74,26 +74,27 @@ impl TrustMode {
         }
     }
 
+    /// Trust mode for a new session when neither the request nor the project's saved profile
+    /// names one: Experienced engineer at Balanced and Turbo, strict at Safe.
     pub fn default_for_level(level: WorkLevel) -> Self {
         match level {
             WorkLevel::Safe => Self::Strict,
-            WorkLevel::Balanced | WorkLevel::Turbo => Self::Ask,
+            WorkLevel::Balanced | WorkLevel::Turbo => Self::ExperiencedEngineer,
         }
     }
 
     pub fn required_work_level(self) -> WorkLevel {
         match self {
             Self::Strict => WorkLevel::Safe,
-            Self::Ask => WorkLevel::Balanced,
-            Self::ExperiencedEngineer => WorkLevel::Turbo,
+            Self::Ask | Self::ExperiencedEngineer => WorkLevel::Balanced,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Strict => "Strict trust mode",
-            Self::Ask => "Ask-on-writes trust mode",
-            Self::ExperiencedEngineer => "Experienced Engineer trust mode",
+            Self::Strict => "The Ask for everything trust mode",
+            Self::Ask => "The Ask for changes trust mode",
+            Self::ExperiencedEngineer => "The Experienced engineer trust mode",
         }
     }
 
@@ -102,11 +103,7 @@ impl TrustMode {
         if self.required_work_level() <= work_level {
             self
         } else {
-            match work_level {
-                WorkLevel::Safe => Self::Strict,
-                WorkLevel::Balanced => Self::Ask,
-                WorkLevel::Turbo => self,
-            }
+            Self::Strict
         }
     }
 }
@@ -264,6 +261,15 @@ pub struct PendingApproval {
     pub tool_name: String,
     pub title: String,
     pub detail: String,
+    /// The bare shell command, for shell tools.
+    #[serde(default)]
+    pub command: Option<String>,
+    /// The file an edit or write touches.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// One plain line for people, such as "Run `cargo test`" or "Edit notes.py".
+    #[serde(default)]
+    pub summary: String,
     pub options: Vec<String>,
     pub irreversible: bool,
     pub reason: String,
@@ -405,232 +411,11 @@ pub fn check_trust_ceiling(
     eva_worklevel::check_ceiling(work_level, trust.required_work_level(), trust.label())
 }
 
-fn is_readonly_local_tool(tool_name: &str) -> bool {
-    matches!(
-        tool_name.trim().to_ascii_lowercase().as_str(),
-        "read"
-            | "read_file"
-            | "grep"
-            | "find"
-            | "glob"
-            | "ls"
-            | "list_dir"
-            | "list_files"
-            | "view"
-            | "todo"
-            | "todowrite"
-            | "todo_write"
-            | "eva_todo_update"
-    )
-}
-
-fn is_exec_tool(tool_name: &str) -> bool {
-    matches!(
-        tool_name.trim().to_ascii_lowercase().as_str(),
-        "bash" | "shell" | "exec" | "run_command" | "command" | "terminal" | "sh"
-    )
-}
-
-/// True when `cmd` is a single simple allow-listed safe dev command with NO shell chaining,
-/// redirection, or command substitution.
-pub fn is_safe_dev_command(raw_cmd: &str) -> bool {
-    let trimmed = raw_cmd.trim();
-    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
-        return false;
-    }
-    // Reject any shell chaining, pipes, redirects, or subshell expansion.
-    for forbidden in [";", "&&", "||", "|", "`", "$(", ">", "<", "\0"] {
-        if trimmed.contains(forbidden) {
-            return false;
-        }
-    }
-    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-    if tokens.is_empty() {
-        return false;
-    }
-    match tokens.as_slice() {
-        ["cargo", sub, ..] => matches!(*sub, "test" | "check" | "clippy"),
-        ["npm", sub, ..] => matches!(*sub, "test" | "lint" | "build")
-            || (tokens.len() >= 3 && *sub == "run" && matches!(tokens[2], "test" | "lint" | "build")),
-        ["pytest", ..] => true,
-        ["python" | "python3", "-m", "pytest", ..] => true,
-        ["uv", "run", "pytest", ..] => true,
-        ["git", sub, ..] => matches!(*sub, "status" | "diff" | "log"),
-        _ => false,
-    }
-}
-
-fn contains_token_pair(tokens: &[&str], a: &str, b: &str) -> bool {
-    tokens.windows(2).any(|w| w[0] == a && w[1] == b)
-}
-
-fn is_rm_rf_outside_project(lower: &str, project_dir: &Path) -> bool {
-    let tokens: Vec<&str> = lower.split_whitespace().collect();
-    let Some(rm_idx) = tokens.iter().position(|t| *t == "rm" || t.ends_with("/rm")) else {
-        return false;
-    };
-    let rest = &tokens[rm_idx + 1..];
-    let mut has_r = false;
-    let mut has_f = false;
-    let mut targets: Vec<&str> = Vec::new();
-    let mut after_double_dash = false;
-    for &tok in rest {
-        if !after_double_dash && tok == "--" {
-            after_double_dash = true;
-            continue;
-        }
-        if !after_double_dash && tok.starts_with("--") {
-            if tok == "--recursive" {
-                has_r = true;
-            } else if tok == "--force" {
-                has_f = true;
-            }
-            continue;
-        }
-        if !after_double_dash && tok.starts_with('-') && tok.len() > 1 {
-            if tok.contains('r') || tok.contains('R') {
-                has_r = true;
-            }
-            if tok.contains('f') {
-                has_f = true;
-            }
-            continue;
-        }
-        // Stop at shell separator if chained.
-        if matches!(tok, ";" | "&&" | "||" | "|") {
-            break;
-        }
-        targets.push(tok.trim_matches('"').trim_matches('\''));
-    }
-    if !(has_r && has_f) {
-        return false;
-    }
-    if targets.is_empty() {
-        return true;
-    }
-    let proj_norm = project_dir
-        .to_string_lossy()
-        .replace('\\', "/")
-        .to_ascii_lowercase();
-    for target in targets {
-        let t = target.replace('\\', "/");
-        if t.is_empty()
-            || t == "/"
-            || t == "/*"
-            || t == "~"
-            || t.starts_with("~/")
-            || t.starts_with("$home")
-            || t.starts_with("${home}")
-            || t == ".."
-            || t.starts_with("../")
-            || t.contains("/../")
-            || t.ends_with("/..")
-        {
-            return true;
-        }
-        if t.starts_with('/') || (t.len() >= 2 && t.as_bytes()[1] == b':') {
-            let inside = !proj_norm.is_empty()
-                && (t == proj_norm || t.starts_with(&format!("{proj_norm}/")));
-            if !inside {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Detect irreversible / high-blast-radius actions that MUST ALWAYS pause for human approval,
-/// even under `experienced_engineer` (`Turbo`) or session-scoped allows.
-pub fn detect_irreversible_reason(
-    tool_name: &str,
-    detail: &str,
-    project_dir: &Path,
-) -> Option<&'static str> {
-    let tool_l = tool_name.trim().to_ascii_lowercase();
-    let detail_l = detail.trim().to_ascii_lowercase();
-
-    // External send tools.
-    for send_tool in [
-        "send_email",
-        "gmail_send",
-        "email_send",
-        "slack_post",
-        "slack_send",
-        "send_message",
-        "telegram_send",
-        "post_message",
-        "publish",
-    ] {
-        if tool_l.contains(send_tool) {
-            return Some("Irreversible external send action requires human approval.");
-        }
-    }
-
-    let tokens: Vec<&str> = detail_l.split_whitespace().collect();
-
-    // Force push.
-    if contains_token_pair(&tokens, "git", "push")
-        && tokens
-            .iter()
-            .any(|t| *t == "--force" || *t == "-f" || *t == "--force-with-lease")
-    {
-        return Some("Force-pushing git history requires human approval.");
-    }
-
-    // `rm -rf` targeting outside the project folder.
-    if is_rm_rf_outside_project(&detail_l, project_dir) {
-        return Some("Recursive force delete (rm -rf) outside the project folder requires human approval.");
-    }
-
-    // Kubernetes deletion.
-    if contains_token_pair(&tokens, "kubectl", "delete") {
-        return Some("Kubernetes resource deletion (kubectl delete) requires human approval.");
-    }
-
-    // SQL destructive statements.
-    if detail_l.contains("drop table")
-        || detail_l.contains("drop database")
-        || detail_l.contains("truncate table")
-    {
-        return Some("Destructive database statement (DROP/TRUNCATE) requires human approval.");
-    }
-
-    // Deployments & public publishes.
-    if tokens.contains(&"deploy")
-        || contains_token_pair(&tokens, "terraform", "apply")
-        || contains_token_pair(&tokens, "helm", "upgrade")
-        || (tokens.contains(&"vercel") && tokens.contains(&"--prod"))
-    {
-        return Some("Deployment command requires human approval.");
-    }
-
-    if contains_token_pair(&tokens, "cargo", "publish")
-        || contains_token_pair(&tokens, "npm", "publish")
-        || contains_token_pair(&tokens, "gh", "pr") && tokens.contains(&"merge")
-    {
-        return Some("External publish/merge command requires human approval.");
-    }
-
-    // External HTTP POST/PUT/DELETE via curl/wget to non-loopback hosts.
-    if tokens.first().is_some_and(|t| *t == "curl" || t.ends_with("/curl")) {
-        let mutating = tokens.iter().any(|t| {
-            matches!(
-                *t,
-                "-d" | "--data" | "--data-raw" | "--data-binary" | "-f" | "--form" | "post" | "put" | "delete"
-            )
-        });
-        let loopback = detail_l.contains("127.0.0.1")
-            || detail_l.contains("localhost")
-            || detail_l.contains("[::1]");
-        if mutating && !loopback {
-            return Some("External outbound HTTP send via curl requires human approval.");
-        }
-    }
-
-    None
-}
-
 /// Evaluate Eva's Policy Engine for a structured tool approval request.
+///
+/// `detail` is the text omp shows under the approval title (for shell tools it starts with
+/// "Command:"). The rules live in [`crate::work_policy`]: risky and irreversible steps always ask,
+/// read-only tools never ask, and the (level-clamped) trust mode decides the rest.
 pub fn evaluate_policy(
     trust: TrustMode,
     work_level: WorkLevel,
@@ -639,56 +424,7 @@ pub fn evaluate_policy(
     tool_name: &str,
     detail: &str,
 ) -> PolicyDecision {
-    // 1. Irreversible commands ALWAYS require human approval regardless of trust mode or session allows.
-    if let Some(reason) = detect_irreversible_reason(tool_name, detail, project_dir) {
-        return PolicyDecision::AskHuman {
-            reason: reason.to_string(),
-            irreversible: true,
-        };
-    }
-
-    // 2. Clamp trust to current computer work level ceiling.
-    let effective = trust.clamped_to(work_level);
-
-    // 3. Pure read-only local tools are safe at all levels.
-    if is_readonly_local_tool(tool_name) {
-        return PolicyDecision::AutoAllow {
-            reason: format!("Read-only tool '{tool_name}' allowed automatically."),
-        };
-    }
-
-    // 4. Explicit human "Allow for session" grant (for non-irreversible calls).
-    let tool_key = tool_name.trim().to_ascii_lowercase();
-    if session_allows.contains(&tool_key) {
-        return PolicyDecision::AutoAllow {
-            reason: format!("Tool '{tool_name}' was allowed for this session."),
-        };
-    }
-
-    // 5. Trust mode rules.
-    match effective {
-        TrustMode::Strict => PolicyDecision::AskHuman {
-            reason: format!("Strict trust mode asks before running '{tool_name}'."),
-            irreversible: false,
-        },
-        TrustMode::Ask => {
-            if is_exec_tool(tool_name) && is_safe_dev_command(detail) {
-                PolicyDecision::AutoAllow {
-                    reason: "Safe allow-listed dev command allowed under Ask mode.".to_string(),
-                }
-            } else {
-                PolicyDecision::AskHuman {
-                    reason: format!("Ask mode requires confirmation for '{tool_name}'."),
-                    irreversible: false,
-                }
-            }
-        }
-        TrustMode::ExperiencedEngineer => PolicyDecision::AutoAllow {
-            reason: format!(
-                "Normal dev tool '{tool_name}' auto-approved under Experienced Engineer policy."
-            ),
-        },
-    }
+    crate::work_policy::evaluate(trust, work_level, session_allows, project_dir, tool_name, detail)
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1794,6 +1530,26 @@ impl WorkSessionManager {
                                     .collect()
                             })
                             .unwrap_or_default();
+                        // The omp reader already pulls the bare command, the file and a plain
+                        // summary out of the dialog text; read the dialog again only if it did not.
+                        let subject = crate::work_policy::parse_approval_detail(&tool_name, &detail);
+                        let command = match ev.payload.get("command") {
+                            Some(Value::String(c)) => Some(c.clone()),
+                            Some(Value::Null) => None,
+                            _ => subject.command.clone(),
+                        };
+                        let path = match ev.payload.get("path") {
+                            Some(Value::String(p)) => Some(p.clone()),
+                            Some(Value::Null) => None,
+                            _ => subject.path.clone(),
+                        };
+                        let summary = ev
+                            .payload
+                            .get("summary")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| subject.summary.clone());
 
                         let allows = live
                             .inner
@@ -1850,6 +1606,9 @@ impl WorkSessionManager {
                                     tool_name: tool_name.clone(),
                                     title: title.clone(),
                                     detail: detail.clone(),
+                                    command: command.clone(),
+                                    path: path.clone(),
+                                    summary: summary.clone(),
                                     options: options.clone(),
                                     irreversible,
                                     reason: reason.clone(),
@@ -1866,6 +1625,9 @@ impl WorkSessionManager {
                                         "tool_name": tool_name,
                                         "title": title,
                                         "detail": detail,
+                                        "command": command,
+                                        "path": path,
+                                        "summary": summary,
                                         "options": options,
                                         "irreversible": irreversible,
                                         "reason": reason,
@@ -2987,6 +2749,9 @@ impl WorkSessionManager {
                     "tool_name": pa.tool_name,
                     "title": pa.title,
                     "detail": pa.detail,
+                    "command": pa.command,
+                    "path": pa.path,
+                    "summary": pa.summary,
                     "options": pa.options,
                     "irreversible": pa.irreversible,
                     "reason": pa.reason,
@@ -3342,8 +3107,21 @@ mod tests {
         assert!(check_trust_ceiling(TrustMode::Strict, WorkLevel::Safe).is_ok());
         assert!(check_trust_ceiling(TrustMode::Ask, WorkLevel::Safe).is_err());
         assert!(check_trust_ceiling(TrustMode::Ask, WorkLevel::Balanced).is_ok());
-        assert!(check_trust_ceiling(TrustMode::ExperiencedEngineer, WorkLevel::Balanced).is_err());
+        assert!(check_trust_ceiling(TrustMode::ExperiencedEngineer, WorkLevel::Safe).is_err());
+        assert!(check_trust_ceiling(TrustMode::ExperiencedEngineer, WorkLevel::Balanced).is_ok());
         assert!(check_trust_ceiling(TrustMode::ExperiencedEngineer, WorkLevel::Turbo).is_ok());
+        let refusal = check_trust_ceiling(TrustMode::ExperiencedEngineer, WorkLevel::Safe).unwrap_err();
+        assert_eq!(refusal.needs, WorkLevel::Balanced);
+        assert_eq!(refusal.command(), "eva level balanced");
+
+        // New sessions: Experienced engineer at Balanced and Turbo, strict at Safe.
+        assert_eq!(TrustMode::default_for_level(WorkLevel::Safe), TrustMode::Strict);
+        assert_eq!(TrustMode::default_for_level(WorkLevel::Balanced), TrustMode::ExperiencedEngineer);
+        assert_eq!(TrustMode::default_for_level(WorkLevel::Turbo), TrustMode::ExperiencedEngineer);
+        // A mode the level no longer allows falls back to strict for every call.
+        assert_eq!(TrustMode::ExperiencedEngineer.clamped_to(WorkLevel::Safe), TrustMode::Strict);
+        assert_eq!(TrustMode::Ask.clamped_to(WorkLevel::Safe), TrustMode::Strict);
+        assert_eq!(TrustMode::ExperiencedEngineer.clamped_to(WorkLevel::Balanced), TrustMode::ExperiencedEngineer);
 
         // Strict: reads auto-allowed, writes and safe dev commands ask.
         assert!(matches!(
@@ -3392,7 +3170,7 @@ mod tests {
             PolicyDecision::AskHuman { irreversible: false, .. }
         ));
 
-        // Experienced Engineer (Turbo): normal writes/exec auto-approved; irreversible ALWAYS pauses!
+        // Experienced Engineer: normal writes/exec auto-approved; irreversible ALWAYS pauses!
         assert!(matches!(
             evaluate_policy(
                 TrustMode::ExperiencedEngineer,

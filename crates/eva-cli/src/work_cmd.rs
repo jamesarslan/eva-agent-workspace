@@ -77,7 +77,9 @@ pub(crate) struct WorkStartArgs {
     #[arg(long, value_name = "NAME")]
     pub(crate) preset: Option<String>,
 
-    /// Approval mode (strict, ask, experienced_engineer; alias: auto).
+    /// Approval mode: strict asks for everything, ask asks for changes, experienced_engineer
+    /// (alias: auto) works on its own inside the project and asks only for risky steps. Left out:
+    /// the project's saved mode, else experienced_engineer at Balanced and Turbo, strict at Safe.
     #[arg(long, value_enum)]
     pub(crate) trust: Option<TrustArg>,
 

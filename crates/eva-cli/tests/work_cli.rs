@@ -870,7 +870,7 @@ fn work_hub_start_and_policy_refusal_plain_and_json() {
     daemon.state.lock().unwrap().force_start_error = Some((
         403,
         json!({
-            "error": "Experienced engineer mode requires Turbo level. Raise it on this computer with: eva level turbo"
+            "error": "The Experienced engineer trust mode needs the Balanced level, but this computer is at the Safe level. A higher level can only be switched on at the computer Eva runs on: eva level balanced"
         }),
     ));
     let refused = run_eva(
@@ -886,7 +886,7 @@ fn work_hub_start_and_policy_refusal_plain_and_json() {
     assert!(!refused.status.success());
     let err_text = String::from_utf8_lossy(&refused.stderr);
     assert!(
-        err_text.contains("eva level turbo"),
+        err_text.contains("eva level balanced"),
         "expected policy refusal message, got: {err_text}"
     );
     assert!(

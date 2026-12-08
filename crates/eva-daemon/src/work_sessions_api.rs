@@ -140,12 +140,24 @@ fn map_err(err: WorkSessionError) -> Response {
 }
 
 /// `GET /api/local/presets`
+///
+/// The harness report plus `trust_modes`: each trust mode with its label, a one-line
+/// description and whether this computer's work level allows it.
 async fn api_presets(State(st): State<WorkSessionsApiState>, headers: HeaderMap) -> Response {
     if let Err(r) = check_owner(&st.cfg, &headers) {
         return r;
     }
     match tokio::task::spawn_blocking(eva_local::presets::discover_presets).await {
-        Ok(report) => Json(report).into_response(),
+        Ok(report) => {
+            let mut body = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert(
+                    "trust_modes".to_string(),
+                    json!(crate::work_policy::trust_mode_options(st.manager.current_work_level())),
+                );
+            }
+            Json(body).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": format!("Preset discovery failed: {e}"), "code": "internal" })),
@@ -652,8 +664,8 @@ mod tests {
         .await;
         assert_eq!(code, 403, "{body}");
         assert_eq!(body["code"], "above_work_level");
-        assert_eq!(body["needs"], "turbo");
-        assert_eq!(body["command"], "eva level turbo");
+        assert_eq!(body["needs"], "balanced");
+        assert_eq!(body["command"], "eva level balanced");
 
         // 2. Creating an `eva` session at strict trust mode succeeds and persists profile + events.
         let (code, body) = req_json(
@@ -723,6 +735,9 @@ mod tests {
                 tool_name: "bash".into(),
                 title: "Allow tool: bash\ngit push --force origin main".into(),
                 detail: "git push --force origin main".into(),
+                command: Some("git push --force origin main".into()),
+                path: None,
+                summary: "Run `git push --force origin main`".into(),
                 options: vec!["Approve Once".into(), "Deny".into()],
                 irreversible: true,
                 reason: "Force-pushing git history requires human approval.".into(),
@@ -803,6 +818,15 @@ mod tests {
         assert_eq!(code, 200, "{presets_body}");
         assert!(presets_body["presets"].is_array());
         assert!(presets_body["sandbox"]["backend"].is_string());
+        // Trust modes come with the presets; at Safe only "Ask for everything" is allowed.
+        let modes = presets_body["trust_modes"].as_array().expect("trust_modes array");
+        let ids: Vec<&str> = modes.iter().filter_map(|m| m["id"].as_str()).collect();
+        assert_eq!(ids, ["strict", "ask", "experienced_engineer"]);
+        assert_eq!(modes[0]["label"], "Ask for everything");
+        assert_eq!(modes[0]["allowed"], true);
+        assert!(modes[0].get("reason").is_none(), "{presets_body}");
+        assert_eq!(modes[2]["allowed"], false);
+        assert!(modes[2]["reason"].as_str().unwrap_or("").contains("eva level balanced"));
     }
 
     #[tokio::test]

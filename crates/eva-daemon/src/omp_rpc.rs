@@ -500,6 +500,11 @@ pub fn parse_allow_tool_title(title: &str) -> Option<(String, String)> {
 }
 
 /// Pick the exact OMP approval select option matching Eva's decision (`allow`, `allow_session`, `deny`).
+///
+/// `allow` and `allow_session` both answer omp with its one-time option ("Approve Once", or
+/// "Approve" when omp offers no grants). Eva keeps "allow for this session" in its own list, so
+/// every later call still reaches Eva's policy and risky steps keep asking. omp's own session,
+/// "always", directory and file grants would let omp stop asking, so Eva never picks them.
 pub fn pick_approval_option(options: &[String], decision: &str) -> Option<String> {
     let lower_matches = |pred: &dyn Fn(&str) -> bool| -> Option<String> {
         options
@@ -507,14 +512,19 @@ pub fn pick_approval_option(options: &[String], decision: &str) -> Option<String
             .find(|opt| pred(&opt.trim().to_ascii_lowercase()))
             .cloned()
     };
+    let is_deny = |s: &str| s == "deny" || s.starts_with("deny") || s == "reject";
+    let is_grant = |s: &str| {
+        s.contains("session")
+            || s.contains("always")
+            || s.starts_with("approve directory")
+            || s.starts_with("approve file")
+    };
     match decision {
-        "allow" => lower_matches(&|s| s == "approve once" || s == "approve")
-            .or_else(|| lower_matches(&|s| s.starts_with("approve") && !s.contains("session")))
-            .or_else(|| lower_matches(&|s| s != "deny" && !s.starts_with("deny"))),
-        "allow_session" => lower_matches(&|s| s.contains("for this session") || s.contains("session"))
-            .or_else(|| lower_matches(&|s| s == "approve once" || s == "approve"))
-            .or_else(|| lower_matches(&|s| s.starts_with("approve"))),
-        "deny" => lower_matches(&|s| s == "deny" || s.starts_with("deny") || s == "reject"),
+        "allow" | "allow_session" => lower_matches(&|s| s == "approve once")
+            .or_else(|| lower_matches(&|s| s == "approve"))
+            .or_else(|| lower_matches(&|s| s.starts_with("approve") && !is_grant(s)))
+            .or_else(|| lower_matches(&|s| !is_deny(s) && !is_grant(s))),
+        "deny" => lower_matches(&|s| is_deny(s)),
         _ => None,
     }
 }
@@ -741,6 +751,9 @@ pub fn translate_omp_frame(frame: &Value) -> Vec<NormalizedEvent> {
                         .unwrap_or_default();
 
                     if let Some((tool_name, detail)) = parse_allow_tool_title(title) {
+                        // omp sends only the dialog text, so the bare command, the file and a
+                        // plain summary are read from it.
+                        let subject = crate::work_policy::parse_approval_detail(&tool_name, &detail);
                         out.push(NormalizedEvent::new(
                             "approval_request",
                             json!({
@@ -748,6 +761,9 @@ pub fn translate_omp_frame(frame: &Value) -> Vec<NormalizedEvent> {
                                 "tool_name": tool_name,
                                 "title": title,
                                 "detail": detail,
+                                "command": subject.command,
+                                "path": subject.path,
+                                "summary": subject.summary,
                                 "options": options,
                                 "raw_method": "select",
                             }),
@@ -1400,6 +1416,9 @@ mod tests {
         assert_eq!(appr[0].payload["request_id"], "ui-7");
         assert_eq!(appr[0].payload["tool_name"], "bash");
         assert_eq!(appr[0].payload["detail"], "cargo test --workspace");
+        assert_eq!(appr[0].payload["command"], "cargo test --workspace");
+        assert_eq!(appr[0].payload["path"], Value::Null);
+        assert_eq!(appr[0].payload["summary"], "Run `cargo test --workspace`");
 
         let opts: Vec<String> = vec![
             "Approve Once".into(),
@@ -1407,11 +1426,29 @@ mod tests {
             "Deny".into(),
         ];
         assert_eq!(pick_approval_option(&opts, "allow").as_deref(), Some("Approve Once"));
-        assert_eq!(
-            pick_approval_option(&opts, "allow_session").as_deref(),
-            Some("Approve bash for this session")
-        );
+        // Eva remembers "this session" itself and answers omp once, so omp keeps asking Eva.
+        assert_eq!(pick_approval_option(&opts, "allow_session").as_deref(), Some("Approve Once"));
         assert_eq!(pick_approval_option(&opts, "deny").as_deref(), Some("Deny"));
+
+        // omp 19.4.9 lists its grants first; Eva still answers with the one-time option.
+        let grants: Vec<String> = vec![
+            "Approve Directory: /home/user/notes-app/src".into(),
+            "Approve File".into(),
+            "Always approve edit".into(),
+            "Approve Once".into(),
+            "Approve edit for this session".into(),
+            "Deny".into(),
+        ];
+        assert_eq!(pick_approval_option(&grants, "allow").as_deref(), Some("Approve Once"));
+        assert_eq!(pick_approval_option(&grants, "allow_session").as_deref(), Some("Approve Once"));
+        assert_eq!(pick_approval_option(&grants, "deny").as_deref(), Some("Deny"));
+        // Without grants omp calls its one-time option "Approve".
+        let plain: Vec<String> =
+            vec!["Approve".into(), "Approve bash for this session".into(), "Deny".into()];
+        assert_eq!(pick_approval_option(&plain, "allow_session").as_deref(), Some("Approve"));
+        // Only grant options: Eva picks none rather than a lasting grant.
+        let only_grants: Vec<String> = vec!["Approve bash for this session".into(), "Deny".into()];
+        assert_eq!(pick_approval_option(&only_grants, "allow"), None);
 
         // Non-approval select becomes a question.
         let q = translate_omp_frame(&json!({

@@ -58,6 +58,7 @@ mod terminal_api;
 mod tg_format;
 mod wb_plugin;
 mod work_level_api;
+mod work_policy;
 mod work_sessions;
 mod work_sessions_api;
 
