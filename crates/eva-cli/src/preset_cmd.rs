@@ -403,7 +403,7 @@ mod tests {
                     "label": "ChatGPT",
                     "source": "freehand",
                     "provider": "openai-responses",
-                    "model": "gpt-5.1",
+                    "model": "gpt-6.1-sol",
                     "auth_kind": "chatgpt",
                     "harness_compat": ["freehand"],
                     "ready": true,
@@ -526,7 +526,7 @@ mod tests {
                 "auth_file_present": true,
                 "google_adc_present": false,
                 "connections": [
-                    { "id": "chatgpt", "name": "ChatGPT", "provider": "openai-responses", "model": "gpt-5.1", "auth_kind": "chatgpt", "active": true, "ready": true, "detail": "Ready (ChatGPT sign-in present)." }
+                    { "id": "chatgpt", "name": "ChatGPT", "provider": "openai-responses", "model": "gpt-6.1-sol", "auth_kind": "chatgpt", "active": true, "ready": true, "detail": "Ready (ChatGPT sign-in present)." }
                 ]
             },
             "presets": [
@@ -550,7 +550,7 @@ mod tests {
                     "harness": "freehand",
                     "source": "freehand_config",
                     "provider": "openai-responses",
-                    "model": "gpt-5.1",
+                    "model": "gpt-6.1-sol",
                     "auth_kind": "chatgpt",
                     "ready": true,
                     "active": true,

@@ -406,6 +406,11 @@ fn freehand_setup_is_idempotent_preserves_auth_json_and_writes_local_config() {
     assert_eq!(st["batteries_total"], 10);
     assert_eq!(st["pre_bash_hook_configured"], true);
     assert_eq!(st["mcp_servers"], json!(["eva"]));
+    // The automatic switch to the ChatGPT plan is on unless turned off in eva.toml, and the
+    // sign-in is found by its file alone.
+    assert_eq!(st["switch_on_limit"], true);
+    assert_eq!(st["chatgpt_signed_in"], true);
+    assert!(st["active_is_chatgpt"].is_boolean());
     assert_eq!(
         fs::read_to_string(fh_home.join("auth.json")).unwrap(),
         auth_sentinel

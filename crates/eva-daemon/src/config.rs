@@ -95,6 +95,11 @@ pub struct FreehandConfig {
     /// Optional context window override for local `openai-chat` models.
     #[serde(default)]
     pub context_window: Option<u64>,
+    /// When a FreeHand chat turn fails because the active connection (for example Google Vertex
+    /// AI) reached a quota or rate limit, switch FreeHand to the ChatGPT plan and try the turn
+    /// once more (default true). Needs a ChatGPT sign-in in FreeHand. Never switches back by itself.
+    #[serde(default = "default_true")]
+    pub switch_on_limit: bool,
 }
 
 impl Default for FreehandConfig {
@@ -109,6 +114,7 @@ impl Default for FreehandConfig {
             local_lane: None,
             enable_thinking: true,
             context_window: None,
+            switch_on_limit: true,
         }
     }
 }
@@ -1828,6 +1834,10 @@ pub fn persist_harness_settings_to_toml(
         "enable_thinking".to_string(),
         toml::Value::Boolean(freehand.enable_thinking),
     );
+    fh_table.insert(
+        "switch_on_limit".to_string(),
+        toml::Value::Boolean(freehand.switch_on_limit),
+    );
     set_opt_toml_string(&mut fh_table, "bin", freehand.bin.as_deref());
     set_opt_toml_string(&mut fh_table, "provider", freehand.provider.as_deref());
     set_opt_toml_string(&mut fh_table, "model", freehand.model.as_deref());
@@ -2051,6 +2061,7 @@ const FREEHAND_KEYS: &[&str] = &[
     "local_lane",
     "enable_thinking",
     "context_window",
+    "switch_on_limit",
 ];
 const TERMINAL_KEYS: &[&str] = &[
     "enabled",

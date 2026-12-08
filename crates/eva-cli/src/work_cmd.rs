@@ -2623,7 +2623,7 @@ mod tests {
             vec!["eva", "preset", "ls", "--json"],
             vec!["eva", "session", "list", "--json"],
             vec!["eva", "session", "allow", "ws_1", "req_1", "--session"],
-            vec!["eva", "freehand", "switch", "chatgpt", "--model", "gpt-5.1", "--json"],
+            vec!["eva", "freehand", "switch", "chatgpt", "--model", "gpt-6-luna", "--json"],
             vec!["eva", "freehand", "callback", "http://127.0.0.1:1455/auth/callback?code=x"],
         ] {
             crate::Cli::try_parse_from(argv.clone())

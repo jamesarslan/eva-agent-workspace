@@ -1762,6 +1762,10 @@ Persists changes to `<EVA_HOME>/eva.toml` and applies them immediately without r
 
 Valid `freehand.provider` values: `default`, `vertex`, `openai-responses`, `anthropic`, `copilot`, `openai-chat`. Valid `freehand.effort` values: `low`, `medium`, `high`, `xhigh`, `max`.
 
+`freehand.switch_on_limit` (`true` or `false`, default `true`) turns the automatic switch to the ChatGPT plan on or off when Gemini reaches its limit. See [When Gemini reaches its limit](models-and-lanes.md#when-gemini-reaches-its-limit).
+
+The `freehand` status in `GET /api/settings/harness` also reports `active_connection` and `active_connection_name` (the FreeHand connection in use), `active_is_chatgpt` (`true` when that connection is the ChatGPT plan), `switch_on_limit`, and `chatgpt_plan` on each entry in `connections`.
+
 ### `POST /api/local/freehand/install-batteries`
 
 Installs Eva's 5 embedded FreeHand skills, 5 slash commands, `pre_bash` safety hook, and Streamable HTTP Eva MCP server config into `$FREEHAND_HOME` without touching `auth.json`. Writes audit line `freehand_batteries_installed`. Returns `{ "ok": true, "installed_files": [...], "mcp_configured": true, "hooks_configured": true }`.
@@ -1919,7 +1923,7 @@ Feature flags: `work_sessions`, `chat_stop`.
 
 Feature flags: `freehand_connection_switch`, `freehand_callback_relay`.
 
-- `POST /api/local/freehand/connection` — atomically switches `$FREEHAND_HOME/config.json` under `config.lock`, clears all 12 stale provider-specific keys, and invalidates stale saved ACP sessions. Accepts `{ "connection": "<id-or-name-or-provider>", "model": "<optional>" }`.
+- `POST /api/local/freehand/connection` — atomically switches `$FREEHAND_HOME/config.json` under `config.lock`, clears all 12 stale provider-specific keys, and invalidates stale saved ACP sessions. Accepts `{ "connection": "<id-or-name-or-provider>", "model": "<optional>" }`. `chatgpt`, `openai` and `openai-responses` select FreeHand's own ChatGPT plan connection, and a new one is made only when none exists. A model is written only when `model` is given. The response adds `active_connection_name`, `active_is_chatgpt` and `switch_on_limit`.
 - `POST /api/local/freehand/callback-relay` — SSRF-proof loopback relay accepting `{ "callback_url": "http://127.0.0.1:<port>/auth/callback?..." }`. Validates scheme (`http`), host (`127.0.0.1` only), port (`1024..=65535`), exact path `/auth/callback`, and absence of credentials or redirects; forwards the GET locally and returns `{ "ok": true, "status": <http_status> }` without logging or echoing query parameters.
 
 ---

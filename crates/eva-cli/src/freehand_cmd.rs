@@ -150,6 +150,18 @@ struct FreehandStatusOutput {
     vertex_configured: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     vertex_model: Option<String>,
+    /// Id of the active FreeHand connection in `config.json`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_connection: Option<String>,
+    /// Display name of the active FreeHand connection (for example "Google Vertex AI").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_connection_name: Option<String>,
+    /// True when FreeHand currently uses the ChatGPT plan.
+    active_is_chatgpt: bool,
+    /// Whether a ChatGPT sign-in exists (checks that `auth.json` exists; never reads it).
+    chatgpt_signed_in: bool,
+    /// `[freehand] switch_on_limit` in Eva's settings (default true).
+    switch_on_limit: bool,
     batteries_installed: usize,
     batteries_total: usize,
     skills_installed: usize,
@@ -491,6 +503,128 @@ fn inspect_config_json(freehand_home: &Path) -> (Vec<String>, bool, bool, Option
     (mcp_servers, pre_bash_configured, vertex_auth, vertex_model)
 }
 
+/// The active FreeHand connection, read from non-secret `config.json` only.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ActiveConnection {
+    id: Option<String>,
+    name: Option<String>,
+    chatgpt_plan: bool,
+}
+
+/// Connection keys FreeHand keeps at the top level of `config.json` for the active connection.
+const FREEHAND_CONNECTION_KEYS: &[&str] = &[
+    "provider",
+    "gateway",
+    "reasoning_effort",
+    "model",
+    "api_base",
+    "auth",
+    "api_key_env",
+    "request_extra",
+    "context_window",
+    "max_output_tokens",
+    "model_options",
+    "service_tier",
+];
+
+/// Whether FreeHand's live settings are its ChatGPT plan: the `openai-responses` provider (its
+/// default) at OpenAI's own address, signed in with ChatGPT rather than an API key or gateway.
+fn settings_are_chatgpt_plan(val: &Value) -> bool {
+    let text = |key: &str| {
+        val.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+    };
+    let provider_ok = text("provider").is_none_or(|p| p == "openai-responses" || p == "openai");
+    let auth = text("auth");
+    let auth_ok = matches!(auth.as_deref(), None | Some("auto") | Some("chatgpt"));
+    let base_ok = text("api_base")
+        .is_none_or(|b| b.trim_end_matches('/') == "https://api.openai.com/v1");
+    let gateway_ok = match val.get("gateway") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s.trim().is_empty(),
+        Some(Value::Object(m)) => m.is_empty(),
+        Some(_) => false,
+    };
+    let key_ok = auth.as_deref() == Some("chatgpt")
+        || text("api_key_env").is_none_or(|k| k == "openai_api_key");
+    provider_ok && auth_ok && base_ok && gateway_ok && key_ok
+}
+
+fn inspect_active_connection(freehand_home: &Path) -> ActiveConnection {
+    let Ok(raw) = fs::read_to_string(freehand_home.join("config.json")) else {
+        return ActiveConnection::default();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return ActiveConnection::default();
+    };
+    let id = val
+        .get("active_connection")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let name = id.as_deref().map(|cid| {
+        val.get("connections")
+            .and_then(|c| c.get(cid))
+            .and_then(|c| c.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(cid)
+            .to_string()
+    });
+    let has_settings = FREEHAND_CONNECTION_KEYS
+        .iter()
+        .any(|k| val.get(*k).is_some_and(|v| !v.is_null()));
+    // The flat top-level settings are the live ones; with none, the active connection's saved
+    // config is what FreeHand will use.
+    let saved = id
+        .as_deref()
+        .and_then(|cid| val.get("connections")?.get(cid))
+        .map(|entry| entry.get("config").filter(|c| c.is_object()).unwrap_or(entry));
+    let live = if has_settings {
+        &val
+    } else {
+        saved.unwrap_or(&val)
+    };
+    let chatgpt_plan = (id.is_some() || has_settings) && settings_are_chatgpt_plan(live);
+    ActiveConnection {
+        id,
+        name,
+        chatgpt_plan,
+    }
+}
+
+/// `[freehand] switch_on_limit` from Eva's `eva.toml` (default true when unset or unreadable).
+fn read_switch_on_limit(eva_toml: &Path) -> bool {
+    fs::read_to_string(eva_toml)
+        .ok()
+        .and_then(|raw| toml::from_str::<toml::Value>(&raw).ok())
+        .and_then(|v| v.get("freehand")?.get("switch_on_limit")?.as_bool())
+        .unwrap_or(true)
+}
+
+/// Plain lines for `eva freehand status` about the active connection and the automatic switch.
+fn connection_status_lines(output: &FreehandStatusOutput) -> Vec<String> {
+    let active = match (&output.active_connection_name, output.active_is_chatgpt) {
+        (Some(name), true) => format!("Active connection: {name} (your ChatGPT plan)"),
+        (Some(name), false) => format!("Active connection: {name}"),
+        (None, true) => "Active connection: your ChatGPT plan".to_string(),
+        (None, false) => "Active connection: not set".to_string(),
+    };
+    let switch = if !output.switch_on_limit {
+        "Switch to your ChatGPT plan when a limit is reached: off".to_string()
+    } else if output.chatgpt_signed_in {
+        "Switch to your ChatGPT plan when a limit is reached: on".to_string()
+    } else {
+        "Switch to your ChatGPT plan when a limit is reached: on, but FreeHand has no ChatGPT sign-in yet".to_string()
+    };
+    vec![active, switch]
+}
+
 fn count_installed_batteries(freehand_home: &Path) -> (usize, usize, usize, usize) {
     let mut skills_installed = 0usize;
     let mut skills_total = 0usize;
@@ -595,6 +729,10 @@ fn run_freehand_status(
     let (mcp_servers, pre_bash_hook_configured, vertex_auth_in_cfg, vertex_model) =
         inspect_config_json(&freehand_home);
     let vertex_configured = vertex_auth_in_cfg && has_gcloud_adc_file();
+    let active = inspect_active_connection(&freehand_home);
+    // Existence-only check: never opens `auth.json`.
+    let chatgpt_signed_in = freehand_home.join("auth.json").is_file();
+    let switch_on_limit = read_switch_on_limit(&eva_data_dir().join("eva.toml"));
 
     let output = FreehandStatusOutput {
         freehand_home: freehand_home.display().to_string(),
@@ -606,6 +744,11 @@ fn run_freehand_status(
         status_output,
         vertex_configured,
         vertex_model,
+        active_connection: active.id,
+        active_connection_name: active.name,
+        active_is_chatgpt: active.chatgpt_plan,
+        chatgpt_signed_in,
+        switch_on_limit,
         batteries_installed,
         batteries_total,
         skills_installed,
@@ -657,6 +800,9 @@ fn run_freehand_status(
     }
 
     out_line(&format!("FreeHand home: {}", output.freehand_home))?;
+    for line in connection_status_lines(&output) {
+        out_line(&line)?;
+    }
     out_line(&format!(
         "Eva batteries: {}/{} installed ({}/{} skills, {}/{} commands)",
         output.batteries_installed,
@@ -840,11 +986,15 @@ pub(crate) fn run_freehand_switch_with(
         return print_json(&res);
     }
 
-    let active = res
-        .get("active_connection")
-        .or_else(|| res.get("connection"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
+    // The connection's name ("OpenAI", "Google Vertex AI") reads better than its id.
+    let named = |key: &str| {
+        res.get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+    };
+    let active = named("active_connection_name")
+        .or_else(|| named("active_connection"))
+        .or_else(|| named("connection"))
         .unwrap_or(target);
     let provider = res
         .get("provider")
@@ -2048,14 +2198,14 @@ mod tests {
             answer: Ok(json!({
                 "active_connection": "chatgpt",
                 "provider": "openai-responses",
-                "model": "gpt-5.1"
+                "model": "gpt-6-luna"
             })),
         };
         let code = run_freehand_switch_with(
             &api,
             FreehandSwitchArgs {
                 connection: "chatgpt".into(),
-                model: Some("gpt-5.1".into()),
+                model: Some("gpt-6-luna".into()),
             },
             false,
             &Style::plain(),
@@ -2066,7 +2216,7 @@ mod tests {
             api.calls.borrow()[0],
             (
                 "/api/local/freehand/connection".to_string(),
-                json!({ "connection": "chatgpt", "model": "gpt-5.1" })
+                json!({ "connection": "chatgpt", "model": "gpt-6-luna" })
             )
         );
 
@@ -2108,5 +2258,134 @@ mod tests {
         .unwrap();
         assert_eq!(bad_code, ExitCode::from(2));
         assert!(bad_api.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn freehand_status_names_the_active_connection_and_the_limit_switch() {
+        let dir = env::temp_dir().join(format!(
+            "eva-cli-fh-active-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let fh_home = dir.join(".freehand");
+        fs::create_dir_all(&fh_home).unwrap();
+
+        // Google Vertex AI active, FreeHand's own ChatGPT connection saved next to it.
+        fs::write(
+            fh_home.join("config.json"),
+            r#"{
+              "active_connection": "215c65c08f06",
+              "provider": "openai-chat",
+              "auth": "google",
+              "model": "google/gemini-4-neon",
+              "api_base": "https://aiplatform.googleapis.com/v1/projects/example-project/locations/global/endpoints/openapi",
+              "connections": {
+                "215c65c08f06": { "name": "Google Vertex AI", "config": {} },
+                "current": { "name": "OpenAI", "config": {} }
+              }
+            }"#,
+        )
+        .unwrap();
+        let vertex = inspect_active_connection(&fh_home);
+        assert_eq!(vertex.id.as_deref(), Some("215c65c08f06"));
+        assert_eq!(vertex.name.as_deref(), Some("Google Vertex AI"));
+        assert!(!vertex.chatgpt_plan);
+
+        // No flat settings yet: the active connection's saved config decides.
+        fs::write(
+            fh_home.join("config.json"),
+            r#"{
+              "active_connection": "215c65c08f06",
+              "connections": {
+                "215c65c08f06": {
+                  "name": "Google Vertex AI",
+                  "config": { "provider": "openai-chat", "auth": "google", "model": "google/gemini-4-neon" }
+                },
+                "current": { "name": "OpenAI", "config": {} }
+              }
+            }"#,
+        )
+        .unwrap();
+        let saved_vertex = inspect_active_connection(&fh_home);
+        assert_eq!(saved_vertex.name.as_deref(), Some("Google Vertex AI"));
+        assert!(!saved_vertex.chatgpt_plan);
+
+        // After `eva freehand switch chatgpt`: FreeHand's own connection, default provider only.
+        fs::write(
+            fh_home.join("config.json"),
+            r#"{
+              "active_connection": "current",
+              "provider": "openai-responses",
+              "connections": { "current": { "name": "OpenAI", "config": {} } }
+            }"#,
+        )
+        .unwrap();
+        let chatgpt = inspect_active_connection(&fh_home);
+        assert_eq!(chatgpt.name.as_deref(), Some("OpenAI"));
+        assert!(chatgpt.chatgpt_plan);
+
+        // An API-key OpenAI connection is not the ChatGPT plan.
+        assert!(!settings_are_chatgpt_plan(&json!({
+            "provider": "openai-responses", "auth": "api_key", "api_key_env": "OPENAI_API_KEY"
+        })));
+
+        // `[freehand] switch_on_limit` defaults to on.
+        let toml_path = dir.join("eva.toml");
+        assert!(read_switch_on_limit(&toml_path));
+        fs::write(&toml_path, "[freehand]\nenabled = true\n").unwrap();
+        assert!(read_switch_on_limit(&toml_path));
+        fs::write(&toml_path, "[freehand]\nswitch_on_limit = false\n").unwrap();
+        assert!(!read_switch_on_limit(&toml_path));
+
+        let mut output = FreehandStatusOutput {
+            freehand_home: fh_home.display().to_string(),
+            installed: true,
+            binary: None,
+            version: None,
+            acp_supported: true,
+            acp_warning: None,
+            status_output: None,
+            vertex_configured: true,
+            vertex_model: None,
+            active_connection: Some("215c65c08f06".into()),
+            active_connection_name: Some("Google Vertex AI".into()),
+            active_is_chatgpt: false,
+            chatgpt_signed_in: true,
+            switch_on_limit: true,
+            batteries_installed: 0,
+            batteries_total: 0,
+            skills_installed: 0,
+            skills_total: 0,
+            commands_installed: 0,
+            commands_total: 0,
+            mcp_servers: Vec::new(),
+            pre_bash_hook_configured: false,
+            install_command: FREEHAND_INSTALL_CMD,
+        };
+        assert_eq!(
+            connection_status_lines(&output),
+            vec![
+                "Active connection: Google Vertex AI".to_string(),
+                "Switch to your ChatGPT plan when a limit is reached: on".to_string(),
+            ]
+        );
+        output.active_connection_name = Some("OpenAI".into());
+        output.active_is_chatgpt = true;
+        output.switch_on_limit = false;
+        assert_eq!(
+            connection_status_lines(&output),
+            vec![
+                "Active connection: OpenAI (your ChatGPT plan)".to_string(),
+                "Switch to your ChatGPT plan when a limit is reached: off".to_string(),
+            ]
+        );
+        output.switch_on_limit = true;
+        output.chatgpt_signed_in = false;
+        assert!(connection_status_lines(&output)[1].contains("no ChatGPT sign-in yet"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

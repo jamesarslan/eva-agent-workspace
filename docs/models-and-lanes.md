@@ -45,7 +45,7 @@ Supported FreeHand providers (configured under `[freehand]` in `eva.toml` or in 
 
 - **`default`**: uses whatever connection is active in `~/.freehand/config.json`.
 - **`vertex`**: **Google Vertex AI (gcloud ADC)**, set up natively via `freehand login vertex --default` (or the `freehand-login-vertex` preset in the Web Terminal). Eva checks readiness from non-secret `~/.freehand/config.json` and whether the `gcloud` ADC file exists — never reading credential file contents or `~/.freehand/auth.json`.
-- **`openai-responses`**: ChatGPT / OpenAI sign-in (`freehand login --no-browser` or `freehand login openai`).
+- **`openai-responses`**: ChatGPT / OpenAI sign-in (`freehand login --no-browser` or `freehand login openai`). Eva sends no model to the ChatGPT plan unless you choose one, so FreeHand uses its own ChatGPT default.
 - **`anthropic`**: Anthropic API key (`freehand login anthropic`).
 - **`copilot`**: GitHub Copilot (`freehand login copilot`).
 - **`openai-chat`**: isolated local OpenAI-compatible model server (for example `llama-server` or an Eva local lane). Runs under `<EVA_HOME>/freehand-local` with `auth = "none"`, thinking extras enabled by default (`enable_thinking = true`), and zero interference with `~/.freehand/auth.json`.
@@ -58,7 +58,23 @@ enabled = true
 provider = "vertex"        # default | vertex | openai-responses | anthropic | copilot | openai-chat
 effort = "medium"          # low | medium | high | xhigh | max
 enable_thinking = true
+switch_on_limit = true     # move to your ChatGPT plan when Gemini reaches its limit
 ```
+
+#### Switching connections
+
+`eva freehand switch chatgpt` (also `openai` or `openai-responses`) moves FreeHand to your ChatGPT plan. It reuses FreeHand's own ChatGPT connection (in a fresh FreeHand setup that is the connection called "OpenAI") instead of adding a second one, and writes no model unless you pass `--model`, so FreeHand uses its own ChatGPT default. Settings left from Google Vertex AI (model, address, sign-in mode) are cleared from the active settings and kept with the Vertex connection, so `eva freehand switch vertex` brings Vertex back exactly as it was. The same switch is in **Settings → FreeHand connections**.
+
+#### When Gemini reaches its limit
+
+With `switch_on_limit = true` (the default), if a FreeHand chat turn fails because the active connection reached a quota or rate limit (for example HTTP 429 or `RESOURCE_EXHAUSTED` from Vertex AI), Eva switches FreeHand to your ChatGPT plan and tries the turn once more. The reply then says: "Gemini reached its limit, so FreeHand switched to your ChatGPT plan. Switch back in Settings or with `eva freehand switch vertex`."
+
+- It only happens when FreeHand has a ChatGPT sign-in (Eva checks that the sign-in file exists and never reads it) and the turn did not already use ChatGPT.
+- FreeHand stays on ChatGPT afterwards. Eva never switches back by itself, and a limit on ChatGPT never moves FreeHand to Vertex.
+- If ChatGPT has reached its limit too, Eva shows the original error.
+- A retried turn starts a fresh FreeHand session, and work the first try already did (such as commands it ran) is not undone.
+
+Turn it off with `switch_on_limit = false`, or with `PUT /api/settings/harness` and `{"freehand": {"switch_on_limit": false}}`. `eva freehand status` and `GET /api/settings/harness` (`freehand.active_connection`, `freehand.active_connection_name`, `freehand.active_is_chatgpt`, `freehand.switch_on_limit`) show which connection is active and whether the switch is on.
 
 ## How lanes work
 
