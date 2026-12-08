@@ -99,10 +99,26 @@ Two changes apply at every level, because the old flags no longer did what they 
 
 ### What the level cannot promise
 
-- **There is no operating-system jail.** A worker runs as your user account. The isolation is a git worktree plus each worker's own permission system, started with the flags above.
+- **With per-project sandbox off (default), there is no operating-system jail.** Workers run as your user account, isolated by a git worktree plus each worker's own permission system. Turn on the opt-in **Per-project OS sandbox** (`eva project sandbox <project> on`, or **Work -> Options**) on Linux (`bwrap`) or macOS (Seatbelt `sandbox-exec`) to restrict writes to the project folder and hide `~/.ssh`, `~/.aws`, and `~/.gnupg` (fails closed when unavailable, including on native Windows).
 - **The risky-command check reads what a worker reports, after the fact.** It stops or pauses the run before anything is committed or merged, but it cannot undo a command. Claude Code, Codex, Antigravity's `json` output and HTTP profiles do not report their commands, so for them only their own permission flags apply.
 - **Claude Code at Safe ignores its user, project and local settings files** (`--restricted`), so a repository cannot widen its own permissions. Sign-in methods that live only in those settings files are not used at Safe.
 - **Turbo is for a computer you can afford to lose.** Use a spare machine, a virtual machine or a container.
+
+### Per-project OS sandbox
+
+Projects keep OS sandboxing **off by default**. Enabling it for a project (`eva project sandbox <name> on`, or toggling **Sandbox** in **Work -> Options**) wraps interactive Work Session harness commands in Linux Bubblewrap (`/usr/bin/bwrap`) or macOS Seatbelt (`/usr/bin/sandbox-exec`) before launch:
+
+- Only the project folder, private temporary storage, and existing non-secret harness runtime subdirectories (such as `~/.omp/run`, `~/.omp/logs`, `~/.omp/agent/sessions`, `~/.freehand/sessions`, `~/.claude/projects`, `~/.codex/sessions`) are writable.
+- `~/.ssh`, `~/.aws`, and `~/.gnupg` are hidden behind empty mounts (Linux) or denied (macOS); vendor sign-in files remain read-only and are never read or copied by Eva.
+- **Fail-closed:** if Sandbox is enabled and no supported OS backend is available (for example, `bwrap` is not installed on Linux, or on native Windows), Eva refuses to launch (`409 sandbox_unavailable`) with a plain explanation instead of silently running unsandboxed.
+
+### Work Session Policy Engine
+
+Interactive Work Sessions (`#/work`, `eva work`) always run OMP with `--approval-mode always-ask` (never `--yolo`, `--approval-mode yolo`, `--dangerously-skip-permissions`, or `--dangerously-bypass-approvals-and-sandbox`). Structured tool approval dialogs are evaluated by Eva's own Policy Engine, capped by the computer's safety level:
+
+- **Strict** (allowed at Safe+): read-only local tools run automatically; writes and commands ask you.
+- **Ask on writes** (needs Balanced+): read-only local tools and simple allow-listed read/test dev commands (`cargo test/check/clippy`, `npm test/lint/build`, `pytest`, `git status/diff/log` with no shell chaining) run automatically; edits and other commands ask you.
+- **Experienced Engineer** (needs Turbo): routine dev edits and commands inside the project run automatically, while **irreversible actions always pause for human approval** (`git push --force`, `rm -rf` outside the project folder, deployments, `kubectl delete`, destructive SQL, `cargo`/`npm publish`, outbound sends).
 
 ## What the harness does on its own vs. what asks first
 

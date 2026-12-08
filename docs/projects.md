@@ -50,6 +50,22 @@ While a project is switched on, Eva may start Workbench runs in its folder and i
 
 A switched-off or removed project's folder is not a run folder (unless it is also your main project or listed under `[workbench] run_folders`). A chat in a switched-off project that asks for a run without naming a folder gets a short note saying the project is switched off, and nothing starts.
 
+## Per-project OS sandbox
+
+Each project has an opt-in **Sandbox** switch (off by default). When turned on:
+
+- **Linux (`bwrap`):** harness commands in that project's Work Sessions run inside Bubblewrap with `/` read-only, a private `/tmp`, only the project folder and existing non-secret harness runtime subdirs (such as session logs/locks) mounted writable, and `~/.ssh`, `~/.aws`, and `~/.gnupg` hidden behind empty `tmpfs` mounts. Vendor configs and credentials remain read-only.
+- **macOS (`sandbox-exec`):** runs under a tight Seatbelt profile restricting writes to the project folder, temp dirs, and existing non-secret harness runtime subdirs while denying reads of `~/.ssh`, `~/.aws`, and `~/.gnupg`.
+- **Fail-closed:** if Sandbox is on and the computer has no supported backend (including native Windows, where neither `bwrap` nor `sandbox-exec` exists), Eva refuses to launch the session (`409 sandbox_unavailable`) rather than silently running unsandboxed.
+
+Toggle it in **Work -> Options**, **Projects**, or from the command line:
+
+```sh
+eva project add ~/code/web-app --sandbox
+eva project sandbox web-app on
+eva project sandbox web-app off
+```
+
 ## Switching off and removing
 
 - **Switch off** keeps the project and its chats but folds them away under **Switched off (n)** at the bottom of the history. The web interface does not offer it for new chats, but a chat can still be moved into it. **Switch on** brings it back. While it is switched off, runs do not start in its folder.

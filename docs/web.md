@@ -23,6 +23,14 @@ Opening a link from `eva connect` shows the same page with one button, **Connect
 
 ![Sign-in page](images/signin.png)
 
+## Three spaces: Chat, Work, and Build
+
+The left sidebar always shows three primary spaces (and on phones, the bottom bar shows `Chat`, `Work`, `Build`, and `More`):
+
+- **Chat (`#/chat`)**: lean everyday conversation with or without a project, using a single-row composer (`[Project ▾] [Agent ▾] [Open in Work →] [Send/Stop]`) and server-side turn cancellation (`POST /api/dots/{id}/stop`).
+- **Work (`#/work`)**: persistent daemon-owned interactive coding sessions across your projects, with a live **Needs you** badge and queue/steer/interrupt controls.
+- **Build (`#/factories`)**: repeatable, proof-checked software factories with an interactive server folder picker and a **Proof Ledger**.
+
 ## Chat
 
 The Chat view has a left sidebar for picking a specialist agent (**Eva**, **Forge**, **Dispatch**, **Scout**, or **Sentinel** — each given a tailored role prompt dynamically without overwriting your saved custom instructions), starting a **New chat**, switching between **Earlier chats**, and opening **Bring a chat along**. An empty chat shows the live readiness strip (**Models**, **Connected Agents**, **Plugins**, **Web Terminal**) and four clickable starter flows (*Render a 3D scene*, *Plan with choices*, *Run a Freeform task*, and *Inspect connected plugins*).
@@ -54,6 +62,14 @@ On narrow screens and phones (shown below at 390 by 844), the left navigation ra
 
 ![Chat view at phone width (390 by 844)](images/chat-phone.png)
 
+## Work
+
+The **Work** view (`#/work`, health feature `work_sessions`) replaces manual tmux tabs with persistent daemon-owned interactive coding sessions across your projects:
+
+- **Needs you strip**: pending tool approvals and interactive question cards from any active session surface right at the top of Work and increment the sidebar/bottom-bar **Work** badge.
+- **Project rows**: each registered project displays its Git branch and clean/dirty state, a **Host** or **Sandboxed** badge, an **Options** button (to toggle per-project OS sandboxing on Linux `bwrap` or macOS Seatbelt, off by default), and a **Start ▾** split button that launches with the project's last-used profile or opens the full session launcher (choosing harness, OMP `modelPresets` or FreeHand connection, trust mode, optional `--advisor`, and optional Git worktree).
+- **Live session screen (`#/work/s/<id>`)**: streams live events over Bearer-authenticated SSE (`GET /api/local/work-sessions/{id}/events?after=seq`), survives browser reloads, collapses model thinking by default, shows one-line expandable tool calls, renders **Proof cards** (strictly amber for `unproven`, never green), offers keyboard-navigable **Question cards** (`↑/↓`, `1–9`, `Enter`, `o` for custom text) and lean **Approval cards** (with explicit confirmation on irreversible commands), and lets you **Queue** (`Enter`), **Steer** (`Alt+Enter`), or **Interrupt** (`Esc`) mid-turn while viewing live Tasks, Queue, Proofs, and Session info in the side pane.
+
 ## Runs
 
 The Runs view lists background Workbench runs grouped by All, Active, Needs attention, and Finished. When remote computers are paired over SSH, a **machine switcher** lets you view runs on this computer, a specific paired machine, or all machines together, with a machine badge on remote runs. Selecting a run shows its stage timeline, live progress steps, and why a run is waiting for approval or held back.
@@ -84,9 +100,10 @@ Only a run that is waiting takes a reply; for any other run the server refuses. 
 
 The Factories view (`#/factories`) sets up and runs structured code jobs against Git folders without leaving the browser:
 
-- **Guided wizard**: walks through picking a folder (read-only inspection of languages, Git status, rules files, and proposed checks), naming the factory and choosing a worker/autonomy level (`Guarded` by default, with explicit confirmation before creating), and verifying checks.
+- **Guided wizard & Server Folder Picker**: walks through picking a folder via **Browse folders…** (showing registered project chips and live home-folder browsing on the server), read-only inspection of languages, Git status, rules files, and proposed checks, configuring **Proof checking** (require proof artifacts, loopback browser URLs, protected path globs, fresh-context verifier), and choosing a worker/autonomy level (`Guarded` by default).
+- **Proof Ledger**: lists immutable proof bundles (`GET /api/local/proofs`, health feature `proofs`) bound to `candidate_sha`, showing deterministic command checks, runtime artifacts, fresh-context verifier verdicts, and strictly distinguishing **Verified**, **Unproven** (amber), and **Failed**.
 - **SVG pipeline view**: shows each factory's stages as an interactive node graph so you can inspect inputs, checks, and delivery mode (such as its own branch).
-- **Import existing folder**: an inline drawer auto-detects existing project folders and pre-fills rules files and test commands.
+- **Import existing folder**: an inline drawer with **Browse folders…** auto-detects existing project folders and pre-fills rules files and test commands.
 - **Multi-machine switcher**: when SSH machines are paired, switch between this computer, a named remote machine, or **All machines**, with remote factories clearly marked by a machine badge.
 
 ## Templates
@@ -165,7 +182,7 @@ The Settings view lets you switch between System, Light, and Dark appearance, in
 
 - **Quick Jump (`Ctrl+K` / `Cmd+K`)**: jump directly to any view or settings section from the keyboard without hunting through menus.
 - **Mode Switcher (`Chat` / `Work` / `Build`)**: choose how much of the interface Eva shows — **Chat** for everyday conversation and templates, **Work** to add packs, plugins, routines, factories, machines, the model order and who does the work, or **Build** to add raw paths and folder details.
-- **Chat harness and connected agents**: choose the default chat agent (`Eva Native`, `FreeHand`, `OMP`, `Claude Code`, `Codex CLI`, `Antigravity`, or `classic`) and default chat mode (`Chat`, `Freeform`, `Plan`, `Build`). For **FreeHand**, choose the provider (`Default`, `Google Vertex AI (gcloud ADC)`, `ChatGPT / OpenAI`, `Anthropic`, `Local OpenAI-compatible`, or `GitHub Copilot`), reasoning effort, local model lane, thinking toggle, one-click **Install FreeHand batteries**, and Web Terminal sign-in shortcuts. Below it, **Connected agents** lists every detected agent (including run-only **Pi**) with installed/ready chips and sign-in links.
+- **Chat harness, FreeHand connections, and connected agents**: choose the default chat agent (`Eva Native`, `FreeHand`, `OMP`, `Claude Code`, `Codex CLI`, `Antigravity`, or `classic`) and default chat mode (`Chat`, `Freeform`, `Plan`, `Build`). Under **FreeHand connections**, switch atomically between configured connections (such as **Google Vertex AI** and **OpenAI / ChatGPT**) without editing config files — stale provider fields are cleared automatically so Vertex settings never bleed into ChatGPT. When using ChatGPT on a remote server where `~/.freehand/auth.json` is absent, Settings offers a **Remote ChatGPT sign-in** helper to open the Web Terminal preset and paste the `http://127.0.0.1:<port>/auth/callback?...` URL back to `POST /api/local/freehand/callback-relay` without exposing tokens. Below it, **Connected agents** lists every detected agent (including run-only **Pi**) with installed/ready chips and sign-in links.
 - **Models Eva uses, in order** (Work and Build): every model Eva can answer with, in the order she tries them, with the one that **Answers first** at the top and whether each is ready. When the server lists `model_order`, each model has **Use first**, **Move up**, **Move down**, **Leave out** and **Bring back**; a change applies from the next message without a restart, and a reply that is already being written keeps the models it started with. After a change the panel says it came from an app and offers **Back to the order in the file**. A model switched off in Eva's settings file cannot be used first from here; its row shows the `eva lanes on <id>` command to run at the computer, followed by a restart. Eva refuses to leave every model out. Older servers show the same list read-only, with a line saying the order is changed with `eva lanes move` at the computer and a restart.
 - **Who does the work for new runs** (Work and Build): **Eva chooses** or **Antigravity only**, then the agents installed on the server (with the Antigravity version when it is installed). When the server lists `run_route_first_pick`, you can choose **Eva's first pick** among the installed agents, and go back to the settings file's pick with **Use the settings file's first pick**. Under **Antigravity only** the first pick is kept but not used. When the server refuses a change, the panel shows the server's own sentence under **Not changed**.
 - **Phone**: right after the connection panel. **Show a code** makes a one-time code for the iPhone app and shows it with the addresses the phone will try, a countdown, notes on reaching this computer, **Cancel**, and the last phone that connected (or the last browser, when a browser connected last with a code from `eva connect`). Shown when the daemon lists `phone_pairing`. See [Connect the iPhone app](phone.md).

@@ -21,7 +21,7 @@ Response (`200 OK`):
 ```json
 {
   "service": "eva-d",
-  "version": "0.14.0",
+  "version": "0.15.0",
   "status": "ok",
   "features": [
     "chat_stream",
@@ -1893,3 +1893,40 @@ Lists active session allowances for that chat thread: `{ "allows": [{ "allow_key
 ### `DELETE /api/dots/{dot_id}/session-allows?thread_id=<tid>[&allow_key=<key>]`
 
 Revokes one specific allowance (when `allow_key` is given) or clears all session allowances for that chat thread.
+
+---
+
+## Persistent Work Sessions, Presets, and Chat Stop
+
+Feature flags: `work_sessions`, `chat_stop`.
+
+- `GET /api/local/presets` — returns secret-free OMP `modelPresets` & capabilities, FreeHand connections & existence-only readiness, and live OS sandbox backend detection (`bubblewrap`, `seatbelt`, or `unavailable`).
+- `GET /api/local/work-hub` — returns aggregated `needs_you` items, projects (with `sandbox_enabled`, git branch/dirty status, and saved profile), and active/recent sessions.
+- `GET /api/local/work-sessions` / `POST /api/local/work-sessions` — list or launch a persistent daemon-owned Work Session (`omp`, `freehand`, `claude`, `codex`, or `eva`). Enforces `eva-worklevel` ceilings (`403`) and per-project OS sandboxing fail-closed (`409 sandbox_unavailable`).
+- `GET /api/local/work-sessions/{id}` — returns session metadata, persisted events, pending approvals/questions, queued messages, and live todos.
+- `GET /api/local/work-sessions/{id}/events?after=<seq>` — Bearer-authenticated SSE stream replaying persisted events after `seq` and streaming live updates (`text_delta`, `thinking_delta`, `tool_start`, `tool_update`, `tool_end`, `todo_update`, `queue_update`, `question`, `approval_request`, `proof`, `status`, `turn_end`, `error`).
+- `POST /api/local/work-sessions/{id}/input` — submits `send`, `queue`, or `steer` input with optional idempotent `submission_id`.
+- `DELETE /api/local/work-sessions/{id}/queue/{index}` — removes a queued message.
+- `POST /api/local/work-sessions/{id}/interrupt` — aborts the active turn without ending the session.
+- `POST /api/local/work-sessions/{id}/question/{request_id}` — answers a pending interactive question dialog.
+- `POST /api/local/work-sessions/{id}/approval/{request_id}` — decides a pending tool approval (`allow`, `allow_session`, or `deny`).
+- `POST /api/local/work-sessions/{id}/end` — cleanly terminates the session.
+- `POST /api/dots/{dot_id}/stop` — cancels an active streamed Chat turn on the server (`chat_stop`).
+
+---
+
+## FreeHand Connection Switcher and Remote Callback Relay
+
+Feature flags: `freehand_connection_switch`, `freehand_callback_relay`.
+
+- `POST /api/local/freehand/connection` — atomically switches `$FREEHAND_HOME/config.json` under `config.lock`, clears all 12 stale provider-specific keys, and invalidates stale saved ACP sessions. Accepts `{ "connection": "<id-or-name-or-provider>", "model": "<optional>" }`.
+- `POST /api/local/freehand/callback-relay` — SSRF-proof loopback relay accepting `{ "callback_url": "http://127.0.0.1:<port>/auth/callback?..." }`. Validates scheme (`http`), host (`127.0.0.1` only), port (`1024..=65535`), exact path `/auth/callback`, and absence of credentials or redirects; forwards the GET locally and returns `{ "ok": true, "status": <http_status> }` without logging or echoing query parameters.
+
+---
+
+## Proof Ledger
+
+Feature flag: `proofs`.
+
+- `GET /api/local/proofs` — returns merged proof records from SQLite and `proof.json` bundles produced by `wb run --proof-verify`, bound to `candidate_sha`, with `status` strictly one of `verified`, `unproven`, or `failed`.
+- `POST /api/local/proofs` — records a structured proof bundle into SQLite (`proofs` table) and optionally links it to a Work Session or factory run.

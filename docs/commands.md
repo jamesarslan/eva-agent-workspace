@@ -728,7 +728,8 @@ Add folders as projects that chats belong to, list them, switch them off or on, 
 ```sh
 eva project                       # same as: eva project list
 eva project list
-eva project add <FOLDER> [--name <NAME>]
+eva project add <FOLDER> [--name <NAME>] [--sandbox]
+eva project sandbox <NAME-OR-ID> <on|off>
 eva project hide <NAME-OR-ID>     # switch off: kept, folded away
 eva project show <NAME-OR-ID>     # switch on again
 eva project remove <NAME-OR-ID>   # the folder and the chats are kept
@@ -749,6 +750,29 @@ Folders Eva already knows (add with: eva project add <folder>):
 
 ```text
 Removed the project API server. The folder /home/dev/code/api-server was not touched. Its 1 chat is kept, now without a project.
+```
+
+### `eva work`, `eva session`, and `eva preset`
+
+Start and control persistent daemon-owned interactive Work Sessions from your terminal (the CLI twin of **Work** in the web interface, replacing manual tmux tabs):
+
+```sh
+eva preset list                                     # list OMP presets, FreeHand connections, and OS sandbox status
+eva work [PROJECT]                                  # show the Work hub (Needs you, projects, active sessions)
+eva work start [PROJECT] [--harness omp|freehand|claude|codex|eva] \
+  [--preset <NAME>] [--trust strict|ask|experienced_engineer] \
+  [--advisor] [--worktree] [--prompt <TEXT>]
+eva session ls [--project <PROJECT>]
+eva session show <SESSION_ID>
+eva session attach <SESSION_ID>                     # stream live SSE events and type send/queue/steer/answer/allow/deny
+eva session send <SESSION_ID> <TEXT>
+eva session queue <SESSION_ID> <TEXT>
+eva session steer <SESSION_ID> <TEXT>
+eva session stop <SESSION_ID>                       # interrupt current turn
+eva session answer <SESSION_ID> <REQUEST_ID> <ANSWER>
+eva session allow <SESSION_ID> <REQUEST_ID> [--session]
+eva session deny <SESSION_ID> <REQUEST_ID>
+eva session end <SESSION_ID>
 ```
 
 ### `eva sessions`
@@ -871,10 +895,14 @@ eva freehand setup [--home <DIR>] [--stdio | --eva-url <URL>] [--with-hooks | --
   [--local-base-url <URL>] [--local-model <MODEL>] [--context-window <TOKENS>] [--no-thinking] \
   [--trust <PATH>]...
 eva freehand status [--home <DIR>]
+eva freehand switch <CONNECTION_OR_PROVIDER> [--model <MODEL>]
+eva freehand callback <LOOPBACK_CALLBACK_URL>
 ```
 
 - `setup`: writes Eva's 5 skills (`eva-workspace`, `eva-plan-and-ask`, `eva-verify-and-ship`, `eva-context-hygiene`, `eva-plugins`), 5 slash commands (`/plan`, `/verify`, `/eva-runs`, `/eva-sync`, `/eva-plugins`), merges `hooks.pre_bash` (`eva hook freehand-pre-bash`, unless `--no-hooks`) and `mcp_servers.eva` (`eva mcp serve` over stdio by default, or Streamable HTTP with `--eva-url <URL>` referencing `Bearer ${EVA_TOKEN}`), and optionally writes an isolated local OpenAI-compatible config to `<EVA_HOME>/freehand-local/config.json` when `--local-base-url` and `--local-model` are given.
 - `status`: reports whether `freehand` is installed, its version and ACP support, sign-in and Google Vertex AI (gcloud ADC) readiness (by checking `config.json` and ADC file presence, never reading credentials), how many batteries are installed, configured MCP servers, and whether the `pre_bash` hook is active.
+- `switch`: atomically switches the active FreeHand connection (e.g. `vertex`, `chatgpt`, `anthropic`, or a saved connection name) under `$FREEHAND_HOME/config.lock`, clears stale provider-specific keys so outgoing settings never bleed into the new provider, and invalidates stale saved ACP sessions.
+- `callback`: relays a strictly validated local loopback OAuth callback URL (`http://127.0.0.1:<port>/auth/callback?...`) to the running `freehand login --no-browser` listener on the server without logging or storing query parameters.
 
 ### `eva mcp`
 
@@ -907,5 +935,5 @@ eva version
 Example output:
 
 ```text
-eva 0.14.0
+eva 0.15.0
 ```
