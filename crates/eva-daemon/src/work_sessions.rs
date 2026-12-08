@@ -5054,6 +5054,9 @@ done
                 irreversible: false,
                 reason: "Pushing needs your approval.".into(),
                 created_at: now_iso(),
+                command: Some("git push".into()),
+                path: None,
+                summary: "Run `git push`".into(),
             },
         );
         mgr.inject_test_pending_question(
