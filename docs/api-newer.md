@@ -1906,6 +1906,7 @@ Feature flags: `work_sessions`, `chat_stop`.
 
 - `GET /api/local/presets` — returns secret-free OMP `modelPresets` & capabilities, FreeHand connections & existence-only readiness, live OS sandbox backend detection (`bubblewrap`, `seatbelt`, or `unavailable`), and `trust_modes` (see [Trust modes](#trust-modes)).
 - `GET /api/local/work-hub` — returns aggregated `needs_you` items, projects (with `sandbox_enabled`, git branch/dirty status, and saved profile), and active/recent sessions.
+  Each `needs_you` item carries `kind` (`approval` or `question`), `request_id`, `summary` (one plain line), and for approvals `command`, `path` and `reason`; for questions `method`, `fields`, `placeholder` and `secret`, so a list can act without opening the session.
 - `GET /api/local/work-sessions` / `POST /api/local/work-sessions` — list or launch a persistent daemon-owned Work Session (`omp`, `freehand`, `claude`, `codex`, or `eva`). Enforces `eva-worklevel` ceilings (`403`) and per-project OS sandboxing fail-closed (`409 sandbox_unavailable`).
 - `GET /api/local/work-sessions/{id}` — returns session metadata, persisted events, pending approvals/questions, queued messages, and live todos.
 - `GET /api/local/work-sessions/{id}/events?after=<seq>` — Bearer-authenticated SSE stream replaying persisted events after `seq` and streaming live updates (`text_delta`, `thinking_delta`, `tool_start`, `tool_update`, `tool_end`, `todo_update`, `queue_update`, `question`, `approval_request`, `proof`, `status`, `turn_end`, `error`).

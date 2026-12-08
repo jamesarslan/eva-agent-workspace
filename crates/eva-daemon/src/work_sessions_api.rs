@@ -905,6 +905,14 @@ mod tests {
         let (code, hub) = req_json("GET", format!("{base}/api/local/work-sessions"), None).await;
         assert_eq!(code, 200, "{hub}");
         assert_eq!(hub["needs_you"].as_array().unwrap().len(), 2);
+        let items = hub["needs_you"].as_array().unwrap();
+        let appr = items.iter().find(|i| i["kind"] == "approval").unwrap();
+        assert_eq!(appr["summary"], "Run `git push --force origin main`");
+        assert_eq!(appr["command"], "git push --force origin main");
+        assert_eq!(appr["reason"], "Force-pushing git history requires human approval.");
+        let q = items.iter().find(|i| i["kind"] == "question").unwrap();
+        assert_eq!(q["summary"], "Choose environment");
+        assert_eq!(q["method"], "select");
         assert_eq!(hub["projects"].as_array().unwrap().len(), 1);
         assert_eq!(hub["projects"][0]["last_profile"]["harness"], "eva");
         assert_eq!(hub["work_level"]["level"], "safe");

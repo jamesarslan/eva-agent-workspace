@@ -363,6 +363,28 @@ pub struct NeedsYouItem {
     pub options: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub questions: Option<Value>,
+    /// One plain line for lists, e.g. "Run `cargo test`" or the question's text.
+    #[serde(default)]
+    pub summary: String,
+    /// Approvals: the bare shell command, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Approvals: the file the tool would change, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Approvals: why Eva asks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Questions: select, confirm, input, editor, ask or form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    /// Questions: the form fields, so a list can answer without opening the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<FormField>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    #[serde(default)]
+    pub secret: bool,
     pub created_at: String,
 }
 
@@ -1806,6 +1828,14 @@ impl WorkSessionManager {
                     irreversible: a.irreversible,
                     options: a.options.clone(),
                     questions: None,
+                    summary: a.summary.clone(),
+                    command: a.command.clone(),
+                    path: a.path.clone(),
+                    reason: Some(a.reason.clone()).filter(|r| !r.trim().is_empty()),
+                    method: None,
+                    fields: None,
+                    placeholder: None,
+                    secret: false,
                     created_at: a.created_at.clone(),
                 });
             }
@@ -1826,6 +1856,18 @@ impl WorkSessionManager {
                     irreversible: false,
                     options: q.options.clone().unwrap_or_default(),
                     questions: q.questions.clone(),
+                    summary: if q.text.trim().is_empty() {
+                        q.title.clone().unwrap_or_else(|| "The agent has a question.".to_string())
+                    } else {
+                        q.text.lines().next().unwrap_or("").trim().to_string()
+                    },
+                    command: None,
+                    path: None,
+                    reason: None,
+                    method: Some(q.method.clone()),
+                    fields: q.fields.clone(),
+                    placeholder: q.placeholder.clone(),
+                    secret: q.secret,
                     created_at: q.created_at.clone(),
                 });
             }
