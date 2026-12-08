@@ -23,12 +23,19 @@ use crate::config::EvaConfig;
 use crate::db::now_iso;
 use crate::projects;
 use crate::work_sessions::{
-    db_list_profiles, inspect_git_status, CreateWorkSessionRequest, WorkSessionError,
-    WorkSessionEvent, WorkSessionManager,
+    db_list_profiles, inspect_git_status, status_is_live, CreateWorkSessionRequest,
+    WorkSessionError, WorkSessionEvent, WorkSessionManager,
 };
 
 const DEFAULT_SESSIONS_LIMIT: usize = 50;
 const DEFAULT_EVENTS_LIMIT: usize = 500;
+/// Events returned by a tail load (`?tail=N`, or no paging parameters at all).
+const DEFAULT_TAIL_EVENTS: usize = 300;
+const MAX_EVENTS_PAGE: usize = 2000;
+/// SSE replay reads the log in pages of this size; there is no overall cap.
+const SSE_REPLAY_PAGE: usize = 500;
+/// Events buffered per SSE client before the sender waits for the client.
+const SSE_CHANNEL_CAPACITY: usize = 256;
 const SSE_PING_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
@@ -57,8 +64,16 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
         )
         .route("/api/local/work-sessions/{id}", get(api_get_work_session))
         .route(
+            "/api/local/work-sessions/{id}/history",
+            get(api_work_session_history),
+        )
+        .route(
             "/api/local/work-sessions/{id}/events",
             get(api_work_session_events),
+        )
+        .route(
+            "/api/local/work-sessions/{id}/resume",
+            post(api_work_session_resume),
         )
         .route(
             "/api/local/work-sessions/{id}/input",
@@ -244,15 +259,18 @@ async fn api_create_work_session(
     };
     match st.manager.create_session(&actor, body).await {
         Ok(session) => {
-            let events = st
+            let (events, has_more_before) = st
                 .manager
-                .list_events(&session.id, 0, DEFAULT_EVENTS_LIMIT)
+                .list_events_before(&session.id, None, DEFAULT_TAIL_EVENTS)
                 .unwrap_or_default();
             let web_url = format!("/app/#/work/s/{}", session.id);
             (
                 StatusCode::CREATED,
                 Json(json!({
                     "session": session,
+                    "events_has_more_before": has_more_before,
+                    "events_first_seq": events.first().map(|e| e.seq).unwrap_or(0),
+                    "events_last_seq": events.last().map(|e| e.seq).unwrap_or(0),
                     "events": events,
                     "web_url": web_url,
                 })),
@@ -265,8 +283,20 @@ async fn api_create_work_session(
 
 #[derive(Debug, Default, Deserialize)]
 struct EventsQuery {
+    /// Events after this seq, oldest first (the pre-0.15.1 paging).
     #[serde(default)]
-    after: i64,
+    after: Option<i64>,
+    /// The newest N events (default when no paging parameter is given).
+    #[serde(default)]
+    tail: Option<usize>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct HistoryQuery {
+    #[serde(default)]
+    before: Option<i64>,
     #[serde(default)]
     limit: Option<usize>,
 }
@@ -285,11 +315,29 @@ async fn api_get_work_session(
         Ok(s) => s,
         Err(e) => return map_err(e),
     };
-    let limit = q.limit.unwrap_or(DEFAULT_EVENTS_LIMIT).clamp(1, 2000);
-    let events = st
-        .manager
-        .list_events(&id, q.after, limit)
-        .unwrap_or_default();
+    let (events, has_more_before, floor) = match q.after {
+        Some(after) => {
+            let limit = q.limit.unwrap_or(DEFAULT_EVENTS_LIMIT).clamp(1, MAX_EVENTS_PAGE);
+            let events = match st.manager.list_events(&id, after, limit) {
+                Ok(ev) => ev,
+                Err(e) => return map_err(e),
+            };
+            let probe = events.first().map(|e| e.seq).unwrap_or(after + 1);
+            let more = st.manager.has_events_before(&id, probe);
+            (events, more, after.max(0))
+        }
+        None => {
+            let n = q
+                .tail
+                .or(q.limit)
+                .unwrap_or(DEFAULT_TAIL_EVENTS)
+                .clamp(1, MAX_EVENTS_PAGE);
+            match st.manager.list_events_before(&id, None, n) {
+                Ok((events, more)) => (events, more, 0),
+                Err(e) => return map_err(e),
+            }
+        }
+    };
     let (pending_approvals, pending_questions, queue, todos) = st
         .manager
         .get_live(&id)
@@ -298,6 +346,9 @@ async fn api_get_work_session(
 
     Json(json!({
         "session": session,
+        "events_has_more_before": has_more_before,
+        "events_first_seq": events.first().map(|e| e.seq).unwrap_or(0),
+        "events_last_seq": events.last().map(|e| e.seq).unwrap_or(floor),
         "events": events,
         "pending_approvals": pending_approvals,
         "pending_questions": pending_questions,
@@ -315,10 +366,83 @@ fn to_sse_event(ev: &WorkSessionEvent) -> Event {
         .data(data)
 }
 
+/// `GET /api/local/work-sessions/{id}/history?before=<seq>&limit=N`
+///
+/// The `limit` events just before `before` (the newest ones without it), oldest first, for
+/// "Show earlier".
+async fn api_work_session_history(
+    State(st): State<WorkSessionsApiState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<HistoryQuery>,
+) -> Response {
+    if let Err(r) = check_owner(&st.cfg, &headers) {
+        return r;
+    }
+    let limit = q.limit.unwrap_or(DEFAULT_TAIL_EVENTS).clamp(1, MAX_EVENTS_PAGE);
+    match st.manager.list_events_before(&id, q.before, limit) {
+        Ok((events, has_more_before)) => Json(json!({
+            "events": events,
+            "has_more_before": has_more_before,
+        }))
+        .into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
+/// True for an event that moves the session out of the live statuses (or the legacy
+/// `status: ended` note), after which the SSE stream closes.
+fn closes_stream(ev: &WorkSessionEvent) -> bool {
+    match ev.kind.as_str() {
+        "session_status" => ev
+            .payload
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !status_is_live(s)),
+        "status" => ev.payload.get("state").and_then(Value::as_str) == Some("ended"),
+        _ => false,
+    }
+}
+
+/// Send every persisted event after `*last_seq`, page by page. Returns false when the client
+/// went away, or when a replayed event already moved the session out of the live statuses
+/// (`*closed` is set then).
+async fn replay_from_db(
+    manager: &WorkSessionManager,
+    id: &str,
+    last_seq: &mut i64,
+    tx: &mpsc::Sender<Event>,
+    closed: &mut bool,
+) -> bool {
+    loop {
+        let page = manager
+            .list_events(id, *last_seq, SSE_REPLAY_PAGE)
+            .unwrap_or_default();
+        let n = page.len();
+        for ev in page {
+            if ev.seq <= *last_seq {
+                continue;
+            }
+            *last_seq = ev.seq;
+            if tx.send(to_sse_event(&ev)).await.is_err() {
+                return false;
+            }
+            if closes_stream(&ev) {
+                *closed = true;
+            }
+        }
+        if n < SSE_REPLAY_PAGE {
+            return true;
+        }
+    }
+}
+
 /// `GET /api/local/work-sessions/{id}/events?after=<seq>`
 ///
-/// Replays persisted events with `seq > after` and then streams live broadcast events with
-/// monotonic `seq` deduplication. Sends `: ping` keepalives every 10s.
+/// Replays every persisted event with `seq > after` (no cap), then streams live events with
+/// monotonic `seq` deduplication. For a session that is not live it closes after the replay;
+/// a live stream closes once the session leaves the live statuses. A client that falls behind
+/// the live channel is caught up from the database. Sends `: ping` keepalives every 10s.
 async fn api_work_session_events(
     State(st): State<WorkSessionsApiState>,
     headers: HeaderMap,
@@ -328,64 +452,64 @@ async fn api_work_session_events(
     if let Err(r) = check_owner(&st.cfg, &headers) {
         return r;
     }
-    let session = match st.manager.get_session(&id) {
-        Ok(s) => s,
-        Err(e) => return map_err(e),
-    };
+    if let Err(e) = st.manager.get_session(&id) {
+        return map_err(e);
+    }
 
-    // Respect Last-Event-ID header if `after` query param was 0.
-    let after = if q.after > 0 {
-        q.after
-    } else {
-        headers
+    // Respect Last-Event-ID header if `after` query param was absent or 0.
+    let after = match q.after.filter(|a| *a > 0) {
+        Some(a) => a,
+        None => headers
             .get("last-event-id")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<i64>().ok())
-            .unwrap_or(0)
+            .unwrap_or(0),
     };
 
-    // Subscribe BEFORE querying SQLite so no live event is missed between replay and stream.
-    let live_rx = st.manager.get_live(&id).map(|l| l.subscribe());
-    let replayed = st
-        .manager
-        .list_events(&id, after, 2000)
-        .unwrap_or_default();
-
-    let (tx, rx) = mpsc::unbounded_channel::<Event>();
-    let ended_already = session.status == "ended";
+    // Subscribe BEFORE reading SQLite so no live event is missed between replay and stream.
+    let live = st.manager.get_live(&id);
+    let live_rx = live.as_ref().map(|l| l.subscribe());
+    drop(live);
+    let manager = Arc::clone(&st.manager);
+    let (tx, rx) = mpsc::channel::<Event>(SSE_CHANNEL_CAPACITY);
 
     tokio::spawn(async move {
         let mut last_seq = after;
-        for ev in replayed {
-            if ev.seq > last_seq {
-                last_seq = ev.seq;
-                if tx.send(to_sse_event(&ev)).is_err() {
-                    return;
-                }
-            }
-        }
-        if ended_already {
+        let mut closed = false;
+        if !replay_from_db(&manager, &id, &mut last_seq, &tx, &mut closed).await || closed {
             return;
         }
         let Some(mut brx) = live_rx else {
-            return;
+            return; // Not live: replay only.
         };
+        // The session may have stopped while the replay ran.
+        if !manager.get_live(&id).is_some_and(|l| l.is_live()) {
+            let _ = replay_from_db(&manager, &id, &mut last_seq, &tx, &mut closed).await;
+            return;
+        }
         loop {
             match brx.recv().await {
                 Ok(ev) => {
-                    if ev.seq > last_seq {
-                        last_seq = ev.seq;
-                        let is_end = ev.kind == "status"
-                            && ev.payload.get("state").and_then(Value::as_str) == Some("ended");
-                        if tx.send(to_sse_event(&ev)).is_err() {
-                            break;
-                        }
-                        if is_end {
-                            break;
-                        }
+                    if ev.seq <= last_seq {
+                        continue;
+                    }
+                    last_seq = ev.seq;
+                    if tx.send(to_sse_event(&ev)).await.is_err() {
+                        break;
+                    }
+                    if closes_stream(&ev) {
+                        break;
                     }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    // Catch up from the log; later broadcast events at or below `last_seq`
+                    // are skipped above.
+                    if !replay_from_db(&manager, &id, &mut last_seq, &tx, &mut closed).await
+                        || closed
+                    {
+                        break;
+                    }
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
@@ -401,6 +525,22 @@ async fn api_work_session_events(
         Sse::new(stream).keep_alive(KeepAlive::new().interval(SSE_PING_INTERVAL).text("ping")),
     )
         .into_response()
+}
+
+/// `POST /api/local/work-sessions/{id}/resume`
+async fn api_work_session_resume(
+    State(st): State<WorkSessionsApiState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let actor = match check_owner(&st.cfg, &headers) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match st.manager.resume_session(&actor, &id).await {
+        Ok(session) => Json(json!({ "ok": true, "session": session })).into_response(),
+        Err(e) => map_err(e),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -742,6 +882,8 @@ mod tests {
                 placeholder: None,
                 secret: false,
                 created_at: now_iso(),
+                text: "Choose environment".into(),
+                fields: None,
             },
         );
 
@@ -838,5 +980,318 @@ mod tests {
             assert_eq!(code, 201, "{body}");
             assert_eq!(body["session"]["sandbox_enabled"], true);
         }
+    }
+
+    async fn setup_eva_session(tag: &str) -> (TempDir, EvaDb, Arc<WorkSessionManager>, String, String) {
+        let tmp = TempDir::new(tag);
+        let proj_dir = tmp.0.join("example-project");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let db = EvaDb::open(tmp.0.join("eva-data").join("eva.db")).unwrap();
+        let cfg = Arc::new(EvaConfig::default());
+        let mgr = Arc::new(WorkSessionManager::new(Arc::clone(&cfg), db.clone()));
+        let base = spawn_api(cfg, Arc::clone(&mgr)).await;
+        let projects::AddOutcome::Added(proj) =
+            projects::add_project_with_sandbox(&db, &proj_dir, Some("example-project"), false).unwrap()
+        else {
+            panic!("project not added");
+        };
+        let (code, body) = req_json(
+            "POST",
+            format!("{base}/api/local/work-sessions"),
+            Some(json!({ "project_id": proj.id, "harness": "eva", "trust_mode": "strict" })),
+        )
+        .await;
+        assert_eq!(code, 201, "{body}");
+        let sid = body["session"]["id"].as_str().unwrap().to_string();
+        (tmp, db, mgr, base, sid)
+    }
+
+    fn insert_events(db: &EvaDb, sid: &str, n: i64) -> i64 {
+        let mut conn = db.open_conn().unwrap();
+        let tx = conn.transaction().unwrap();
+        let start: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM work_session_events WHERE session_id = ?1",
+                [sid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        for i in 1..=n {
+            tx.execute(
+                "INSERT INTO work_session_events (session_id, seq, kind, payload_json, created_at)
+                 VALUES (?1, ?2, 'tool_update', ?3, ?4)",
+                rusqlite::params![sid, start + i, format!("{{\"i\":{i}}}"), now_iso()],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        start + n
+    }
+
+    fn seqs(events: &Value) -> Vec<i64> {
+        events
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["seq"].as_i64().unwrap())
+            .collect()
+    }
+
+    async fn sse_body(url: String) -> String {
+        tokio::task::spawn_blocking(move || {
+            let r = ureq::get(&url)
+                .timeout(Duration::from_secs(30))
+                .call()
+                .unwrap();
+            assert_eq!(r.status(), 200);
+            r.into_string().unwrap()
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn long_sessions_load_by_tail_and_history_and_sse_replays_everything() {
+        let (_tmp, db, _mgr, base, sid) = setup_eva_session("long").await;
+        let (code, _) = req_json(
+            "POST",
+            format!("{base}/api/local/work-sessions/{sid}/end"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let last = insert_events(&db, &sid, 2600);
+
+        // Default load: the newest 300, oldest first, with paging hints.
+        let (code, body) = req_json("GET", format!("{base}/api/local/work-sessions/{sid}"), None).await;
+        assert_eq!(code, 200, "{body}");
+        let tail = seqs(&body["events"]);
+        assert_eq!(tail.len(), 300);
+        assert_eq!(*tail.last().unwrap(), last);
+        assert!(tail.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(body["events_has_more_before"], true);
+        assert_eq!(body["events_first_seq"], tail[0]);
+        assert_eq!(body["events_last_seq"], last);
+
+        let (_, body) = req_json("GET", format!("{base}/api/local/work-sessions/{sid}?tail=10"), None).await;
+        assert_eq!(seqs(&body["events"]), ((last - 9)..=last).collect::<Vec<_>>());
+        let (_, body) = req_json("GET", format!("{base}/api/local/work-sessions/{sid}?tail=9000"), None).await;
+        assert_eq!(seqs(&body["events"]).len(), 2000, "a tail is capped at 2000");
+
+        // `after` keeps its old meaning.
+        let (_, body) = req_json(
+            "GET",
+            format!("{base}/api/local/work-sessions/{sid}?after=0&limit=5"),
+            None,
+        )
+        .await;
+        assert_eq!(seqs(&body["events"]), vec![1, 2, 3, 4, 5]);
+        assert_eq!(body["events_has_more_before"], false);
+        assert_eq!(body["events_last_seq"], 5);
+        let (_, body) = req_json(
+            "GET",
+            format!("{base}/api/local/work-sessions/{sid}?after={last}"),
+            None,
+        )
+        .await;
+        assert!(body["events"].as_array().unwrap().is_empty());
+        assert_eq!(body["events_last_seq"], last, "nothing new: last_seq stays at `after`");
+
+        // "Show earlier" pages back to the start.
+        let mut before = tail[0];
+        let mut loaded = tail.len();
+        loop {
+            let (code, page) = req_json(
+                "GET",
+                format!("{base}/api/local/work-sessions/{sid}/history?before={before}&limit=700"),
+                None,
+            )
+            .await;
+            assert_eq!(code, 200, "{page}");
+            let got = seqs(&page["events"]);
+            assert!(!got.is_empty());
+            assert_eq!(*got.last().unwrap(), before - 1);
+            loaded += got.len();
+            before = got[0];
+            if page["has_more_before"] == false {
+                assert_eq!(got[0], 1);
+                break;
+            }
+        }
+        assert_eq!(loaded as i64, last);
+        let (code, missing) = req_json("GET", format!("{base}/api/local/work-sessions/ws_none/history"), None).await;
+        assert_eq!(code, 404, "{missing}");
+
+        // SSE on a stopped session replays everything after `after` (no 2000 cap) and closes.
+        let all = sse_body(format!("{base}/api/local/work-sessions/{sid}/events?after=0")).await;
+        let ids = |body: &str| body.lines().filter(|l| l.starts_with("id: ")).count();
+        assert_eq!(ids(&all), last as usize);
+        assert!(all.contains(&format!("id: {last}\n")));
+        let some = sse_body(format!("{base}/api/local/work-sessions/{sid}/events?after={}", last - 3)).await;
+        assert_eq!(ids(&some), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_sse_streams_until_the_session_stops() {
+        let (_tmp, _db, _mgr, base, sid) = setup_eva_session("live-sse").await;
+        let (_, detail) = req_json("GET", format!("{base}/api/local/work-sessions/{sid}"), None).await;
+        let last_seq = detail["events_last_seq"].as_i64().unwrap();
+        assert_eq!(detail["session"]["live"], true);
+
+        let url = format!("{base}/api/local/work-sessions/{sid}/events?after={last_seq}");
+        let (line_tx, line_rx) = std::sync::mpsc::channel::<String>();
+        let reader = tokio::task::spawn_blocking(move || {
+            use std::io::BufRead;
+            let r = ureq::get(&url).timeout(Duration::from_secs(30)).call().unwrap();
+            let _ = line_tx.send("open".to_string());
+            for line in std::io::BufReader::new(r.into_reader()).lines() {
+                let Ok(line) = line else { break };
+                let _ = line_tx.send(line);
+            }
+            let _ = line_tx.send("closed".to_string());
+        });
+        // Wait until the stream is open, then send a message and end the session.
+        let first = tokio::task::spawn_blocking({
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            move || {
+                let mut seen = Vec::new();
+                while std::time::Instant::now() < deadline {
+                    if let Ok(l) = line_rx.recv_timeout(Duration::from_millis(100)) {
+                        let open = l == "open";
+                        seen.push(l);
+                        if open {
+                            return (seen, line_rx);
+                        }
+                    }
+                }
+                panic!("the stream did not open");
+            }
+        })
+        .await
+        .unwrap();
+        let (_, line_rx) = first;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let (code, _) = req_json(
+            "POST",
+            format!("{base}/api/local/work-sessions/{sid}/input"),
+            Some(json!({ "message": "hello" })),
+        )
+        .await;
+        assert_eq!(code, 200);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let (code, _) = req_json(
+            "POST",
+            format!("{base}/api/local/work-sessions/{sid}/end"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(code, 200);
+        tokio::time::timeout(Duration::from_secs(10), reader)
+            .await
+            .expect("the stream closes once the session ended")
+            .unwrap();
+        let lines: Vec<String> = line_rx.try_iter().collect();
+        assert_eq!(lines.last().map(String::as_str), Some("closed"));
+        let text = lines.join("\n");
+        assert!(text.contains("event: user_message"), "{text}");
+        assert!(text.contains("event: session_status"), "{text}");
+        assert!(text.contains("\"status\":\"ended\""), "{text}");
+        // Nothing at or before `after` was replayed.
+        assert!(!text.contains(&format!("id: {last_seq}\n")));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resume_endpoint_relaunches_stopped_sessions_and_refuses_the_rest() {
+        let (_tmp, db, mgr, base, sid) = setup_eva_session("resume").await;
+        // Live: a no-op.
+        let (code, body) = req_json(
+            "POST",
+            format!("{base}/api/local/work-sessions/{sid}/resume"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        assert_eq!(body["session"]["live"], true);
+
+        // eva-d restarts: the session is interrupted and resumable.
+        mgr.simulate_daemon_stop().await;
+        crate::work_sessions::recover_interrupted(&db).unwrap();
+        let (_, body) = req_json("GET", format!("{base}/api/local/work-sessions/{sid}"), None).await;
+        assert_eq!(body["session"]["status"], "interrupted");
+        assert_eq!(body["session"]["live"], false);
+        assert_eq!(body["session"]["resumable"], true);
+        let (_, list) = req_json("GET", format!("{base}/api/local/work-sessions"), None).await;
+        assert_eq!(list["sessions"][0]["status"], "interrupted");
+
+        let (code, body) = req_json(
+            "POST",
+            format!("{base}/api/local/work-sessions/{sid}/resume"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["session"]["status"], "idle");
+        assert_eq!(body["session"]["live"], true);
+        let (_, detail) = req_json("GET", format!("{base}/api/local/work-sessions/{sid}?tail=4"), None).await;
+        let kinds: Vec<String> = detail["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "session_status")
+            .map(|e| e["payload"]["status"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(kinds, vec!["interrupted", "starting", "idle"]);
+
+        // Ended: refused.
+        let (code, _) = req_json(
+            "POST",
+            format!("{base}/api/local/work-sessions/{sid}/end"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let (code, body) = req_json(
+            "POST",
+            format!("{base}/api/local/work-sessions/{sid}/resume"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(code, 409, "{body}");
+        assert_eq!(body["code"], "session_ended");
+
+        // A harness Eva cannot reopen: refused with a reason.
+        db.open_conn()
+            .unwrap()
+            .execute(
+                "INSERT INTO work_sessions (id, project_id, project_name, cwd, harness, preset, trust_mode, advisor, worktree, sandbox_enabled, sandbox_backend, status, title, created_at, updated_at)
+                 VALUES ('ws_codex1', NULL, 'example-project', '/tmp', 'codex', '', 'strict', 0, 0, 0, '', 'interrupted', 'Old', '2026-12-08T00:00:00Z', '2026-12-08T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        let (code, body) = req_json(
+            "POST",
+            format!("{base}/api/local/work-sessions/ws_codex1/resume"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(code, 409, "{body}");
+        assert_eq!(body["code"], "not_resumable");
+        assert!(!body["error"].as_str().unwrap().is_empty());
+        let (code, body) = req_json(
+            "POST",
+            format!("{base}/api/local/work-sessions/ws_codex1/input"),
+            Some(json!({ "message": "hi" })),
+        )
+        .await;
+        assert_eq!(code, 409, "{body}");
+        assert_eq!(body["code"], "not_resumable");
+        let (code, _) = req_json(
+            "POST",
+            format!("{base}/api/local/work-sessions/ws_missing/resume"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(code, 404);
     }
 }

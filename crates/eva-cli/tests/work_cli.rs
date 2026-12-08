@@ -565,7 +565,11 @@ fn handle_connection(
             write_json_response(&mut stream, 201, "Created", &json!({ "session": sess }));
         }
         ("GET", p) if p.starts_with("/api/local/work-sessions/") => {
-            let id = p.trim_start_matches("/api/local/work-sessions/");
+            let id = p
+                .trim_start_matches("/api/local/work-sessions/")
+                .split('?')
+                .next()
+                .unwrap_or_default();
             write_json_response(
                 &mut stream,
                 200,
@@ -590,7 +594,10 @@ fn handle_connection(
                     ],
                     "events": [
                         { "seq": 1, "kind": "text_delta", "payload": { "text": "Checking workspace." } }
-                    ]
+                    ],
+                    "events_has_more_before": false,
+                    "events_first_seq": 1,
+                    "events_last_seq": 1
                 }),
             );
         }
@@ -993,6 +1000,10 @@ fn session_all_subcommands_plain_and_json() {
             && r.body.as_ref().is_some_and(|b| b["mode"] == "steer" && b["message"] == "stay focused")
     }));
     assert!(reqs.iter().any(|r| r.path == "/api/local/work-sessions/ws_101/interrupt"));
+    // `answer` reads the session first to find the question and its fields.
+    assert!(reqs
+        .iter()
+        .any(|r| r.method == "GET" && r.path == "/api/local/work-sessions/ws_101?tail=1"));
     assert!(reqs.iter().any(|r| {
         r.path == "/api/local/work-sessions/ws_101/answer"
             && r.body.as_ref().is_some_and(|b| b["request_id"] == "req_q1" && b["answer"] == "Yes, please")
@@ -1038,6 +1049,8 @@ fn session_attach_streams_sse_dispatches_stdin_and_detaches_cleanly() {
     );
 
     let stdout = String::from_utf8_lossy(&out.stdout);
+    // The tail loads first, then the stream picks up after its last seq.
+    assert!(stdout.contains("Checking workspace."), "{stdout}");
     assert!(stdout.contains("Inspecting files..."), "{stdout}");
     assert!(stdout.contains("[tool] bash  cargo test"), "{stdout}");
     assert!(stdout.contains("[tool done] bash  10 passed"), "{stdout}");
@@ -1054,7 +1067,10 @@ fn session_attach_streams_sse_dispatches_stdin_and_detaches_cleanly() {
     let reqs = daemon.requests();
     assert!(reqs
         .iter()
-        .any(|r| r.method == "GET" && r.path == "/api/local/work-sessions/ws_101/events?after=0"));
+        .any(|r| r.method == "GET" && r.path == "/api/local/work-sessions/ws_101?tail=300"));
+    assert!(reqs
+        .iter()
+        .any(|r| r.method == "GET" && r.path == "/api/local/work-sessions/ws_101/events?after=1"));
     assert!(reqs.iter().any(|r| {
         r.path == "/api/local/work-sessions/ws_101/input"
             && r.body.as_ref().is_some_and(|b| b["message"] == "check the diff")
@@ -1126,7 +1142,10 @@ fn work_start_with_attach_flag_streams_and_detaches_on_eof() {
         .any(|r| r.method == "POST" && r.path == "/api/local/work-sessions"));
     assert!(reqs
         .iter()
-        .any(|r| r.method == "GET" && r.path == "/api/local/work-sessions/ws_202/events?after=0"));
+        .any(|r| r.method == "GET" && r.path == "/api/local/work-sessions/ws_202?tail=300"));
+    assert!(reqs
+        .iter()
+        .any(|r| r.method == "GET" && r.path == "/api/local/work-sessions/ws_202/events?after=1"));
     assert!(!reqs.iter().any(|r| r.path.ends_with("/end")));
 }
 

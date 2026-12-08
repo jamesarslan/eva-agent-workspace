@@ -13,9 +13,9 @@
 //! - Enforces per-project `sandbox_enabled` fail-closed via `eva_local::sandbox::wrap_command_in_sandbox`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -34,12 +34,39 @@ use crate::db::{now_iso, EvaDb};
 use crate::freehand_chat::resolve_cli_bin;
 use crate::omp_rpc::{
     build_omp_rpc_args, pick_approval_option, todo_event_from_state, AskAnswer,
-    ExtensionUiResponse, NormalizedEvent, OmpLaunchOptions, OmpRpcClient,
+    ExtensionUiResponse, FormField, NormalizedEvent, OmpLaunchOptions, OmpRpcClient,
 };
 use crate::projects::{self, Project};
 use crate::route::BinEnv;
 
 const BROADCAST_CAPACITY: usize = 512;
+/// Lines of a harness's stderr kept for `last_error` and the failure event.
+const STDERR_TAIL_LINES: usize = 40;
+
+/// Session statuses where a harness process (or Eva's own lane) is attached and accepts input.
+pub const LIVE_STATUSES: [&str; 4] = ["starting", "running", "needs_you", "idle"];
+
+/// True when `status` is one of [`LIVE_STATUSES`].
+pub fn status_is_live(status: &str) -> bool {
+    LIVE_STATUSES.contains(&status)
+}
+
+/// Plain-language default note for a `session_status` event.
+fn default_status_text(status: &str, last_error: Option<&str>) -> String {
+    match status {
+        "starting" => "Starting".to_string(),
+        "running" => "Working".to_string(),
+        "needs_you" => "Waiting for you".to_string(),
+        "idle" => "Turn finished".to_string(),
+        "interrupted" => "Eva restarted while this session was open.".to_string(),
+        "failed" => match last_error.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(e) => format!("The agent stopped: {e}"),
+            None => "The agent stopped.".to_string(),
+        },
+        "ended" => "Session ended".to_string(),
+        other => other.to_string(),
+    }
+}
 
 // ------------------------------------------------------------------------------------------------
 // Core domain types
@@ -230,6 +257,10 @@ pub struct WorkSession {
     pub ended_at: Option<String>,
     pub capabilities: HarnessCapabilities,
     pub live: bool,
+    /// True when the session is `interrupted` or `failed`, its harness supports resume, and Eva
+    /// knows the harness's own session id (`POST /work-sessions/{id}/resume`).
+    #[serde(default)]
+    pub resumable: bool,
     pub pending_approvals_count: usize,
     pub pending_questions_count: usize,
     pub queue_len: usize,
@@ -289,6 +320,12 @@ pub struct PendingQuestion {
     pub placeholder: Option<String>,
     #[serde(default)]
     pub secret: bool,
+    /// Plain-text question (from `message`, or the form html with tags removed).
+    #[serde(default)]
+    pub text: String,
+    /// Fields of a `form` (parsed from its html) or an `ask` with `questions`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<FormField>>,
     pub created_at: String,
 }
 
@@ -745,13 +782,17 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
-/// Recover any sessions that were mid-turn when the daemon last stopped.
+/// Recover sessions that were open (live) when the daemon last stopped.
+///
+/// Their harness processes are gone, so each becomes `interrupted` (resumable with
+/// `POST /work-sessions/{id}/resume`). Approvals and questions that were waiting are reported
+/// as expired, and any streamed text of the cut-off turn is compacted into whole messages.
 pub fn recover_interrupted(db: &EvaDb) -> Result<usize, String> {
     let conn = db.open_conn()?;
     let open_ids: Vec<String> = {
         let mut stmt = conn
             .prepare(
-                "SELECT id FROM work_sessions WHERE status IN ('starting', 'running', 'needs_you')",
+                "SELECT id FROM work_sessions WHERE status IN ('starting', 'running', 'needs_you', 'idle')",
             )
             .map_err(|e| e.to_string())?;
         let ids: Vec<String> = stmt
@@ -761,31 +802,267 @@ pub fn recover_interrupted(db: &EvaDb) -> Result<usize, String> {
             .collect();
         ids
     };
-    let now = now_iso();
     for sid in &open_ids {
-        let next_seq: i64 = conn
-            .query_row(
-                "SELECT COALESCE(MAX(seq), 0) + 1 FROM work_session_events WHERE session_id = ?1",
-                params![sid],
-                |r| r.get(0),
-            )
-            .unwrap_or(1);
-        let payload = json!({
-            "state": "interrupted",
-            "text": "Interrupted — the Eva daemon restarted. Send a message to resume.",
-        })
-        .to_string();
+        if let Err(e) = compact_text_deltas(&conn, sid) {
+            eprintln!("work_sessions: could not compact streamed text of {sid}: {e}");
+        }
+        let (approvals, questions) = unresolved_requests(&conn, sid).unwrap_or_default();
+        if !approvals.is_empty() || !questions.is_empty() {
+            let request_ids: Vec<&String> = approvals.iter().chain(questions.iter()).collect();
+            let payload = json!({
+                "state": "expired",
+                "text": expired_requests_text(approvals.len(), questions.len(), "when Eva restarted"),
+                "approvals": approvals.len(),
+                "questions": questions.len(),
+                "request_ids": request_ids,
+            });
+            if let Err(e) = db_append_event(&conn, sid, "status", &payload) {
+                eprintln!("work_sessions: could not record expired requests of {sid}: {e}");
+            }
+        }
+        let now = now_iso();
         let _ = conn.execute(
-            "INSERT OR IGNORE INTO work_session_events (session_id, seq, kind, payload_json, created_at)
-             VALUES (?1, ?2, 'status', ?3, ?4)",
-            params![sid, next_seq, payload, now],
-        );
-        let _ = conn.execute(
-            "UPDATE work_sessions SET status = 'idle', updated_at = ?1 WHERE id = ?2",
+            "UPDATE work_sessions SET status = 'interrupted', updated_at = ?1 WHERE id = ?2",
             params![now, sid],
         );
+        let payload = json!({
+            "status": "interrupted",
+            "text": default_status_text("interrupted", None),
+            "last_error": Value::Null,
+        });
+        if let Err(e) = db_append_event(&conn, sid, "session_status", &payload) {
+            eprintln!("work_sessions: could not record the interruption of {sid}: {e}");
+        }
     }
     Ok(open_ids.len())
+}
+
+/// "2 pending approvals and 1 pending question expired when Eva restarted."
+fn expired_requests_text(approvals: usize, questions: usize, when: &str) -> String {
+    let part = |n: usize, one: &str, many: &str| -> Option<String> {
+        match n {
+            0 => None,
+            1 => Some(format!("1 pending {one}")),
+            n => Some(format!("{n} pending {many}")),
+        }
+    };
+    let parts: Vec<String> = [
+        part(approvals, "approval", "approvals"),
+        part(questions, "question", "questions"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    format!("{} expired {when}.", parts.join(" and "))
+}
+
+/// Request ids of approvals and questions that were asked but never decided, answered, cancelled
+/// or expired, read from the session's event log (pending dialogs live only in memory).
+fn unresolved_requests(
+    conn: &Connection,
+    session_id: &str,
+) -> rusqlite::Result<(Vec<String>, Vec<String>)> {
+    let mut stmt = conn.prepare(
+        "SELECT kind, payload_json FROM work_session_events
+         WHERE session_id = ?1
+           AND (kind IN ('approval_request', 'question')
+                OR (kind = 'status' AND (payload_json LIKE '%\"request_id\"%'
+                                         OR payload_json LIKE '%\"target_id\"%'
+                                         OR payload_json LIKE '%\"request_ids\"%')))
+         ORDER BY seq ASC",
+    )?;
+    let rows = stmt.query_map(params![session_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    let mut approvals: Vec<String> = Vec::new();
+    let mut questions: Vec<String> = Vec::new();
+    for (kind, raw) in rows.flatten() {
+        let payload: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        match kind.as_str() {
+            "approval_request" => {
+                if let Some(id) = payload.get("request_id").and_then(Value::as_str) {
+                    approvals.push(id.to_string());
+                }
+            }
+            "question" => {
+                if let Some(id) = payload.get("request_id").and_then(Value::as_str) {
+                    questions.push(id.to_string());
+                }
+            }
+            _ => {
+                let state = payload.get("state").and_then(Value::as_str).unwrap_or("");
+                let mut resolved: Vec<String> = Vec::new();
+                match state {
+                    "approval_decided" | "question_answered" => {
+                        if let Some(id) = payload.get("request_id").and_then(Value::as_str) {
+                            resolved.push(id.to_string());
+                        }
+                    }
+                    "ui_cancelled" => {
+                        if let Some(id) = payload.get("target_id").and_then(Value::as_str) {
+                            resolved.push(id.to_string());
+                        }
+                    }
+                    "expired" => {
+                        if let Some(ids) = payload.get("request_ids").and_then(Value::as_array) {
+                            resolved.extend(ids.iter().filter_map(Value::as_str).map(str::to_string));
+                        }
+                    }
+                    _ => {}
+                }
+                approvals.retain(|a| !resolved.contains(a));
+                questions.retain(|q| !resolved.contains(q));
+            }
+        }
+    }
+    Ok((approvals, questions))
+}
+
+/// Append one event to a session that has no live writer (boot recovery, ending a stopped
+/// session). Returns the new seq.
+fn db_append_event(
+    conn: &Connection,
+    session_id: &str,
+    kind: &str,
+    payload: &Value,
+) -> rusqlite::Result<i64> {
+    let next_seq: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(seq), 0) + 1 FROM work_session_events WHERE session_id = ?1",
+        params![session_id],
+        |r| r.get(0),
+    )?;
+    let now = now_iso();
+    let raw = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_string());
+    conn.execute(
+        "INSERT INTO work_session_events (session_id, seq, kind, payload_json, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![session_id, next_seq, kind, raw, now],
+    )?;
+    Ok(next_seq)
+}
+
+fn is_delta_kind(kind: &str) -> bool {
+    matches!(kind, "text_delta" | "thinking_delta")
+}
+
+/// Compact a session's remaining `text_delta` / `thinking_delta` rows into whole
+/// `assistant_text` / `thinking_text` events, in one transaction.
+///
+/// Every consecutive run of deltas of one kind (same `message_id`, not broken by a tool or other
+/// event) becomes one event. It keeps the seq of the run's first delta so history stays in true
+/// order; the other rows of the run are deleted. Delta rows only ever exist for the turn that is
+/// still streaming, because every turn end (and every move to a stopped status) compacts them.
+pub(crate) fn compact_text_deltas(conn: &Connection, session_id: &str) -> rusqlite::Result<usize> {
+    let tx = conn.unchecked_transaction()?;
+    let first: Option<i64> = tx.query_row(
+        "SELECT MIN(seq) FROM work_session_events
+         WHERE session_id = ?1 AND kind IN ('text_delta', 'thinking_delta')",
+        params![session_id],
+        |r| r.get(0),
+    )?;
+    let Some(first) = first else {
+        return Ok(0);
+    };
+
+    struct Run {
+        kind: &'static str,
+        first_seq: i64,
+        message_id: Option<String>,
+        base: Map<String, Value>,
+        text: String,
+        rest: Vec<i64>,
+    }
+    fn close(slot: &mut Option<Run>, done: &mut Vec<Run>) {
+        if let Some(run) = slot.take() {
+            done.push(run);
+        }
+    }
+
+    let mut done: Vec<Run> = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT seq, kind,
+                    CASE WHEN kind IN ('text_delta', 'thinking_delta') THEN payload_json ELSE NULL END
+             FROM work_session_events
+             WHERE session_id = ?1 AND seq >= ?2
+             ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id, first], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        let mut text_run: Option<Run> = None;
+        let mut thinking_run: Option<Run> = None;
+        for (seq, kind, raw) in rows.flatten() {
+            if !is_delta_kind(&kind) {
+                close(&mut text_run, &mut done);
+                close(&mut thinking_run, &mut done);
+                continue;
+            }
+            let payload: Value = raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or(Value::Null);
+            let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
+            let message_id = payload
+                .get("message_id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let (slot, out_kind) = if kind == "text_delta" {
+                (&mut text_run, "assistant_text")
+            } else {
+                (&mut thinking_run, "thinking_text")
+            };
+            if slot.as_ref().is_some_and(|r| r.message_id != message_id) {
+                close(slot, &mut done);
+            }
+            match slot {
+                Some(run) => {
+                    run.text.push_str(delta);
+                    run.rest.push(seq);
+                }
+                None => {
+                    let mut base = payload.as_object().cloned().unwrap_or_default();
+                    base.remove("delta");
+                    *slot = Some(Run {
+                        kind: out_kind,
+                        first_seq: seq,
+                        message_id,
+                        base,
+                        text: delta.to_string(),
+                        rest: Vec::new(),
+                    });
+                }
+            }
+        }
+        close(&mut text_run, &mut done);
+        close(&mut thinking_run, &mut done);
+    }
+
+    let count = done.len();
+    {
+        let mut update = tx.prepare(
+            "UPDATE work_session_events SET kind = ?3, payload_json = ?4
+             WHERE session_id = ?1 AND seq = ?2",
+        )?;
+        let mut delete =
+            tx.prepare("DELETE FROM work_session_events WHERE session_id = ?1 AND seq = ?2")?;
+        for run in done {
+            let mut payload = run.base;
+            payload.insert("text".to_string(), Value::String(run.text));
+            let raw = serde_json::to_string(&Value::Object(payload))
+                .unwrap_or_else(|_| "{}".to_string());
+            update.execute(params![session_id, run.first_seq, run.kind, raw])?;
+            for seq in run.rest {
+                delete.execute(params![session_id, seq])?;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(count)
 }
 
 fn row_to_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkSession> {
@@ -814,10 +1091,47 @@ fn row_to_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkSession> {
         ended_at: r.get(17)?,
         capabilities: caps,
         live: false,
+        resumable: false,
         pending_approvals_count: 0,
         pending_questions_count: 0,
         queue_len: 0,
     })
+}
+
+/// Contract §1: resumable when stopped (`interrupted`/`failed`), the harness can resume, and Eva
+/// knows the harness's own session id. Eva's built-in lane is its own harness and keeps no
+/// separate session, so its Work Session id is enough.
+fn compute_resumable(s: &WorkSession) -> bool {
+    if s.live || !matches!(s.status.as_str(), "interrupted" | "failed") {
+        return false;
+    }
+    let kind = HarnessKind::parse(&s.harness).unwrap_or(HarnessKind::Eva);
+    if !kind.capabilities().resume {
+        return false;
+    }
+    kind == HarnessKind::Eva
+        || s
+            .harness_session_id
+            .as_deref()
+            .is_some_and(|h| !h.trim().is_empty())
+}
+
+/// Plain reason a stopped session cannot be resumed.
+fn not_resumable_reason(s: &WorkSession) -> String {
+    let kind = HarnessKind::parse(&s.harness).unwrap_or(HarnessKind::Eva);
+    if s.status == "ended" {
+        "This work session has already ended.".to_string()
+    } else if s.live {
+        "This work session is already running.".to_string()
+    } else if !kind.capabilities().resume {
+        format!(
+            "{} sessions cannot be resumed. Start a new session instead.",
+            kind.as_str()
+        )
+    } else {
+        "Eva does not know this harness's own session, so it cannot be resumed. Start a new session instead."
+            .to_string()
+    }
 }
 
 const SESSION_SELECT: &str = "SELECT id, project_id, project_name, cwd, harness, preset, trust_mode,
@@ -829,7 +1143,7 @@ pub fn db_list_sessions(db: &EvaDb, limit: usize) -> Result<Vec<WorkSession>, St
     let conn = db.open_conn()?;
     let mut stmt = conn
         .prepare(&format!(
-            "{SESSION_SELECT} ORDER BY CASE WHEN status IN ('needs_you','running','starting') THEN 0 WHEN status = 'idle' THEN 1 ELSE 2 END, updated_at DESC LIMIT ?1"
+            "{SESSION_SELECT} ORDER BY CASE WHEN status IN ('needs_you','running','starting') THEN 0 WHEN status = 'idle' THEN 1 WHEN status IN ('interrupted','failed') THEN 2 ELSE 3 END, updated_at DESC LIMIT ?1"
         ))
         .map_err(|e| e.to_string())?;
     let rows = stmt
@@ -849,6 +1163,19 @@ pub fn db_get_session(db: &EvaDb, id: &str) -> Result<Option<WorkSession>, Strin
     .map_err(|e| e.to_string())
 }
 
+fn row_to_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkSessionEvent> {
+    let raw: String = r.get(3)?;
+    let payload: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    Ok(WorkSessionEvent {
+        session_id: r.get(0)?,
+        seq: r.get(1)?,
+        kind: r.get(2)?,
+        payload,
+        created_at: r.get(4)?,
+    })
+}
+
+/// Events with `seq > after_seq`, oldest first.
 pub fn db_list_events(
     db: &EvaDb,
     session_id: &str,
@@ -866,19 +1193,75 @@ pub fn db_list_events(
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map(params![session_id, after_seq, limit as i64], |r| {
-            let raw: String = r.get(3)?;
-            let payload: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-            Ok(WorkSessionEvent {
-                session_id: r.get(0)?,
-                seq: r.get(1)?,
-                kind: r.get(2)?,
-                payload,
-                created_at: r.get(4)?,
-            })
-        })
+        .query_map(params![session_id, after_seq, limit as i64], row_to_event)
         .map_err(|e| e.to_string())?;
     Ok(rows.flatten().collect())
+}
+
+/// The last `limit` events with `seq < before_seq` (all events when `before_seq` is `None`),
+/// returned oldest first.
+pub fn db_list_events_before(
+    db: &EvaDb,
+    session_id: &str,
+    before_seq: Option<i64>,
+    limit: usize,
+) -> Result<Vec<WorkSessionEvent>, String> {
+    let conn = db.open_conn()?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT session_id, seq, kind, payload_json, created_at
+             FROM work_session_events
+             WHERE session_id = ?1 AND seq < ?2
+             ORDER BY seq DESC
+             LIMIT ?3",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(
+            params![session_id, before_seq.unwrap_or(i64::MAX), limit as i64],
+            row_to_event,
+        )
+        .map_err(|e| e.to_string())?;
+    let mut out: Vec<WorkSessionEvent> = rows.flatten().collect();
+    out.reverse();
+    Ok(out)
+}
+
+/// True when the session has any event with `seq < before_seq`.
+pub fn db_has_events_before(db: &EvaDb, session_id: &str, before_seq: i64) -> Result<bool, String> {
+    let conn = db.open_conn()?;
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM work_session_events WHERE session_id = ?1 AND seq < ?2)",
+        params![session_id, before_seq],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|v| v != 0)
+    .map_err(|e| e.to_string())
+}
+
+fn db_next_seq(db: &EvaDb, session_id: &str) -> Result<i64, String> {
+    let conn = db.open_conn()?;
+    conn.query_row(
+        "SELECT COALESCE(MAX(seq), 0) + 1 FROM work_session_events WHERE session_id = ?1",
+        params![session_id],
+        |r| r.get(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// True when the session has run at least one turn (a `user_message` exists).
+fn db_has_prior_turns(db: &EvaDb, session_id: &str) -> bool {
+    db.open_conn()
+        .ok()
+        .and_then(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM work_session_events WHERE session_id = ?1 AND kind = 'user_message')",
+                params![session_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .ok()
+        })
+        .is_some_and(|v| v != 0)
 }
 
 pub fn db_get_profile(db: &EvaDb, project_id: &str) -> Result<Option<WorkSessionProfile>, String> {
@@ -992,15 +1375,55 @@ pub struct LiveWorkSession {
     pub sandbox_enabled: bool,
     pub sandbox_backend: String,
     db: EvaDb,
-    next_seq: AtomicI64,
+    /// Seq allocation, the SQLite insert and the broadcast all happen under this one lock, so
+    /// subscribers always see strictly increasing seqs. Lock order: `inner` before `log`, never
+    /// the other way round.
+    log: StdMutex<EventLog>,
     tx: broadcast::Sender<WorkSessionEvent>,
     inner: StdMutex<LiveInner>,
     driver: Mutex<Option<DriverControl>>,
 }
 
+/// Per-session event writer: the next seq and one reused SQLite connection.
+struct EventLog {
+    next_seq: i64,
+    conn: Option<Connection>,
+}
+
+impl EventLog {
+    fn conn(&mut self, db: &EvaDb, session_id: &str) -> Option<&Connection> {
+        if self.conn.is_none() {
+            match db.open_conn() {
+                Ok(c) => self.conn = Some(c),
+                Err(e) => {
+                    eprintln!("work_sessions: {session_id}: cannot open the database: {e}");
+                    return None;
+                }
+            }
+        }
+        self.conn.as_ref()
+    }
+}
+
+/// Event kinds that stream many small rows; they do not bump the session's `updated_at`.
+fn is_streaming_kind(kind: &str) -> bool {
+    matches!(kind, "text_delta" | "thinking_delta" | "tool_update")
+}
+
 impl LiveWorkSession {
     fn append_event(&self, kind: &str, payload: Value) -> WorkSessionEvent {
-        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
+        let mut log = self.log.lock().unwrap_or_else(|p| p.into_inner());
+        self.append_locked(&mut log, kind, payload)
+    }
+
+    fn append_locked(&self, log: &mut EventLog, kind: &str, payload: Value) -> WorkSessionEvent {
+        if kind == "turn_end" {
+            // A turn (an OMP step, or a whole run for the other harnesses) ended: store its
+            // streamed text as whole messages before the turn_end row.
+            self.compact_locked(log);
+        }
+        let seq = log.next_seq;
+        log.next_seq += 1;
         let created_at = now_iso();
         let ev = WorkSessionEvent {
             session_id: self.id.clone(),
@@ -1009,48 +1432,184 @@ impl LiveWorkSession {
             payload,
             created_at: created_at.clone(),
         };
-        if let Ok(conn) = self.db.open_conn() {
-            let raw = serde_json::to_string(&ev.payload).unwrap_or_else(|_| "{}".to_string());
-            let _ = conn.execute(
-                "INSERT INTO work_session_events (session_id, seq, kind, payload_json, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![self.id, seq, kind, raw, created_at],
+        let raw = serde_json::to_string(&ev.payload).unwrap_or_else(|_| "{}".to_string());
+        let touch = !is_streaming_kind(kind);
+        let saved = match log.conn(&self.db, &self.id) {
+            Some(conn) => conn
+                .prepare_cached(
+                    "INSERT INTO work_session_events (session_id, seq, kind, payload_json, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )
+                .and_then(|mut st| st.execute(params![self.id, seq, kind, raw, created_at]))
+                .and_then(|_| {
+                    if touch {
+                        conn.prepare_cached("UPDATE work_sessions SET updated_at = ?1 WHERE id = ?2")
+                            .and_then(|mut st| st.execute(params![created_at, self.id]))
+                    } else {
+                        Ok(0)
+                    }
+                })
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+            None => Err("no database connection".to_string()),
+        };
+        if let Err(e) = saved {
+            eprintln!(
+                "work_sessions: {}: could not save event {seq} ({kind}): {e}",
+                self.id
             );
-            let _ = conn.execute(
-                "UPDATE work_sessions SET updated_at = ?1 WHERE id = ?2",
-                params![created_at, self.id],
-            );
+            // Reopen the connection on the next write in case this one is broken.
+            log.conn = None;
         }
         let _ = self.tx.send(ev.clone());
         ev
     }
 
-    fn set_status(&self, status: &str, last_error: Option<String>) {
-        let now = now_iso();
-        if let Ok(mut g) = self.inner.lock() {
-            g.status = status.to_string();
-            if status == "running" || status == "starting" {
-                g.running_turn = true;
-            } else if status == "idle" || status == "ended" || status == "error" {
-                g.running_turn = false;
-            }
-            if let Some(ref e) = last_error {
-                g.last_error = Some(e.clone());
-            }
+    fn compact_locked(&self, log: &mut EventLog) {
+        let Some(conn) = log.conn(&self.db, &self.id) else {
+            return;
+        };
+        if let Err(e) = compact_text_deltas(conn, &self.id) {
+            eprintln!(
+                "work_sessions: {}: could not compact streamed text: {e}",
+                self.id
+            );
         }
-        if let Ok(conn) = self.db.open_conn() {
-            if status == "ended" {
-                let _ = conn.execute(
+    }
+
+    fn set_status(&self, status: &str, last_error: Option<String>) {
+        self.set_status_text(status, None, last_error);
+    }
+
+    /// Change the session status. Every actual change is persisted and emitted as one
+    /// `session_status` event (contract §2); setting the same status again is a no-op unless a
+    /// new `last_error` is given. `ended` is final.
+    fn set_status_text(&self, status: &str, text: Option<&str>, last_error: Option<String>) {
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        self.apply_status(&mut g, status, text, last_error);
+    }
+
+    /// [`Self::set_status_text`] with the `inner` lock already held.
+    fn apply_status(
+        &self,
+        g: &mut LiveInner,
+        status: &str,
+        text: Option<&str>,
+        last_error: Option<String>,
+    ) {
+        if g.status == "ended" && status != "ended" {
+            return;
+        }
+        let changed = g.status != status;
+        if !changed && last_error.is_none() {
+            return;
+        }
+        g.status = status.to_string();
+        if status == "running" || status == "starting" {
+            g.running_turn = true;
+        } else if status != "needs_you" {
+            g.running_turn = false;
+        }
+        if let Some(ref e) = last_error {
+            g.last_error = Some(e.clone());
+        }
+        let now = now_iso();
+        let mut log = self.log.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(conn) = log.conn(&self.db, &self.id) {
+            let res = if status == "ended" {
+                conn.execute(
                     "UPDATE work_sessions SET status = ?1, updated_at = ?2, ended_at = ?2, last_error = COALESCE(?3, last_error) WHERE id = ?4",
                     params![status, now, last_error, self.id],
-                );
+                )
             } else {
-                let _ = conn.execute(
+                conn.execute(
                     "UPDATE work_sessions SET status = ?1, updated_at = ?2, last_error = COALESCE(?3, last_error) WHERE id = ?4",
                     params![status, now, last_error, self.id],
-                );
+                )
+            };
+            if let Err(e) = res {
+                eprintln!("work_sessions: {}: could not save status {status}: {e}", self.id);
             }
         }
+        if changed {
+            if !status_is_live(status) {
+                self.compact_locked(&mut log);
+            }
+            let err_for_event = if status == "failed" {
+                g.last_error.clone()
+            } else {
+                None
+            };
+            let text = text
+                .map(str::to_string)
+                .unwrap_or_else(|| default_status_text(status, err_for_event.as_deref()));
+            self.append_locked(
+                &mut log,
+                "session_status",
+                json!({
+                    "status": status,
+                    "text": text,
+                    "last_error": err_for_event,
+                }),
+            );
+        }
+    }
+
+    fn status(&self) -> String {
+        self.inner
+            .lock()
+            .map(|g| g.status.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn is_live(&self) -> bool {
+        status_is_live(&self.status())
+    }
+
+    fn running_turn(&self) -> bool {
+        self.inner.lock().map(|g| g.running_turn).unwrap_or(false)
+    }
+
+    /// Drop every pending approval and question (their harness dialog is gone) and report them
+    /// as one `expired` status event.
+    fn expire_pending(&self, when: &str) {
+        let (approvals, questions) = {
+            let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let a: Vec<String> = g.pending_approvals.drain(..).map(|a| a.request_id).collect();
+            let q: Vec<String> = g.pending_questions.drain(..).map(|q| q.request_id).collect();
+            (a, q)
+        };
+        if approvals.is_empty() && questions.is_empty() {
+            return;
+        }
+        let request_ids: Vec<&String> = approvals.iter().chain(questions.iter()).collect();
+        self.append_event(
+            "status",
+            json!({
+                "state": "expired",
+                "text": expired_requests_text(approvals.len(), questions.len(), when),
+                "approvals": approvals.len(),
+                "questions": questions.len(),
+                "request_ids": request_ids,
+            }),
+        );
+    }
+
+    /// The harness stopped by itself: report why and mark the session `failed`.
+    fn mark_failed(&self, reason: &str, exit_code: Option<i32>, stderr: &[String]) {
+        if self.status() == "ended" {
+            return;
+        }
+        self.expire_pending("when the agent stopped");
+        self.append_event(
+            "error",
+            json!({
+                "message": reason,
+                "exit_code": exit_code,
+                "stderr": stderr,
+            }),
+        );
+        self.set_status("failed", Some(reason.to_string()));
     }
 
     fn set_harness_session_id(&self, hsid: String) {
@@ -1087,20 +1646,20 @@ impl LiveWorkSession {
     }
 
     fn refresh_status_from_pending(&self) {
-        let next_status = {
-            let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            if g.status == "ended" {
-                return;
-            }
-            if !g.pending_approvals.is_empty() || !g.pending_questions.is_empty() {
-                "needs_you"
-            } else if g.running_turn {
-                "running"
-            } else {
-                "idle"
-            }
+        // One critical section, so a concurrent move to `failed` or `ended` is never undone.
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        // Stopped sessions (ended, failed, interrupted) never come back to life here.
+        if !status_is_live(&g.status) {
+            return;
+        }
+        let next_status = if !g.pending_approvals.is_empty() || !g.pending_questions.is_empty() {
+            "needs_you"
+        } else if g.running_turn {
+            "running"
+        } else {
+            "idle"
         };
-        self.set_status(next_status, None);
+        self.apply_status(&mut g, next_status, None, None);
     }
 
     fn emit_queue_update(&self) {
@@ -1148,10 +1707,139 @@ pub fn build_sandboxed_command(
         .current_dir(cwd)
         .env(eva_worklevel::STARTED_BY_EVA_ENV, "1")
         .env("EVA_WORK_LEVEL", work_level.as_str());
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if let Some(path) = harness_path_env(
+        program,
+        std::env::var_os("PATH").as_deref(),
+        home.as_deref(),
+        &|p| p.is_dir(),
+    ) {
+        cmd.env("PATH", path);
+    }
     if sandbox_enabled {
         wrap_command_in_sandbox(&mut cmd, cwd, harness)?;
     }
     Ok(cmd)
+}
+
+/// PATH for a harness child process.
+///
+/// eva-d's service units set only `EVA_HOME`, so its PATH can miss the folders where harness
+/// tools live. A harness found outside PATH (for example `~/.bun/bin/omp`, a
+/// `#!/usr/bin/env bun` script) needs its own folder and its runtime's folder on PATH to start.
+/// When the binary's folder is not on PATH, that folder and the usual tool folders that exist
+/// are put first; otherwise missing tool folders are added at the end. `None` means "keep the
+/// inherited PATH".
+pub(crate) fn harness_path_env(
+    bin: &Path,
+    current: Option<&OsStr>,
+    home: Option<&Path>,
+    dir_exists: &dyn Fn(&Path) -> bool,
+) -> Option<OsString> {
+    let dirs: Vec<PathBuf> = current
+        .map(|p| std::env::split_paths(p).collect())
+        .unwrap_or_default();
+    let bin_dir = bin.parent().filter(|d| !d.as_os_str().is_empty());
+    let bin_dir_on_path = bin_dir.is_some_and(|d| dirs.iter().any(|x| x == d));
+
+    let mut extra: Vec<PathBuf> = Vec::new();
+    if let (Some(d), false) = (bin_dir, bin_dir_on_path) {
+        extra.push(d.to_path_buf());
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(h) = home {
+        for rel in [".bun/bin", ".local/bin", ".cargo/bin", ".pi/agent/bin"] {
+            candidates.push(h.join(rel));
+        }
+    }
+    candidates.push(PathBuf::from("/opt/homebrew/bin"));
+    candidates.push(PathBuf::from("/usr/local/bin"));
+    for c in candidates {
+        if dir_exists(&c) && !dirs.contains(&c) && !extra.contains(&c) {
+            extra.push(c);
+        }
+    }
+    if extra.is_empty() {
+        return None;
+    }
+    let joined: Vec<PathBuf> = if bin_dir_on_path {
+        dirs.into_iter().chain(extra).collect()
+    } else {
+        extra.into_iter().chain(dirs).collect()
+    };
+    std::env::join_paths(joined).ok()
+}
+
+/// Keep the last [`STDERR_TAIL_LINES`] lines of a child's stderr (each cut to 400 chars).
+fn spawn_stderr_tail(
+    pipe: Option<tokio::process::ChildStderr>,
+) -> (Arc<StdMutex<VecDeque<String>>>, Option<tokio::task::JoinHandle<()>>) {
+    let tail = Arc::new(StdMutex::new(VecDeque::new()));
+    let Some(pipe) = pipe else {
+        return (tail, None);
+    };
+    let sink = Arc::clone(&tail);
+    let handle = tokio::spawn(async move {
+        let mut lines = BufReader::new(pipe).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let line: String = line.chars().take(400).collect();
+            if let Ok(mut buf) = sink.lock() {
+                if buf.len() >= STDERR_TAIL_LINES {
+                    buf.pop_front();
+                }
+                buf.push_back(line);
+            }
+        }
+    });
+    (tail, Some(handle))
+}
+
+/// Last non-empty lines of a stderr tail, oldest first.
+fn stderr_lines(tail: &StdMutex<VecDeque<String>>, n: usize) -> Vec<String> {
+    let buf = tail.lock().map(|b| b.clone()).unwrap_or_default();
+    let mut out: Vec<String> = buf
+        .into_iter()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(n)
+        .collect();
+    out.reverse();
+    out
+}
+
+/// "omp exited with code 1: <last stderr line>"
+pub(crate) fn describe_exit(
+    harness: &str,
+    status: Option<std::process::ExitStatus>,
+    stderr: &[String],
+) -> String {
+    let how = match status {
+        Some(s) => match s.code() {
+            Some(code) => format!("{harness} exited with code {code}"),
+            None => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::ExitStatusExt;
+                    match s.signal() {
+                        Some(sig) => format!("{harness} was stopped by signal {sig}"),
+                        None => format!("{harness} exited"),
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    format!("{harness} exited")
+                }
+            }
+        },
+        None => format!("{harness} stopped answering"),
+    };
+    match stderr.last().map(|l| l.trim()).filter(|l| !l.is_empty()) {
+        Some(line) => {
+            let short: String = line.chars().take(240).collect();
+            format!("{how}: {short}")
+        }
+        None => format!("{how}."),
+    }
 }
 
 /// Create an isolated git worktree for `session_id` under `<data_dir>/worktrees/<session_id>`.
@@ -1218,6 +1906,10 @@ pub struct WorkSessionManager {
     cfg: Arc<EvaConfig>,
     db: EvaDb,
     live: StdMutex<HashMap<String, Arc<LiveWorkSession>>>,
+    /// Serializes resumes so two inputs racing on a stopped session launch one harness.
+    resume_lock: Mutex<()>,
+    /// Harness binaries chosen by tests (`omp` -> a fake script) instead of PATH lookup.
+    bin_overrides: StdMutex<HashMap<String, PathBuf>>,
 }
 
 impl WorkSessionManager {
@@ -1226,7 +1918,109 @@ impl WorkSessionManager {
             cfg,
             db,
             live: StdMutex::new(HashMap::new()),
+            resume_lock: Mutex::new(()),
+            bin_overrides: StdMutex::new(HashMap::new()),
         }
+    }
+
+    /// Test seam: launch `path` whenever the `harness` binary is needed.
+    #[cfg(test)]
+    pub(crate) fn set_test_bin(&self, harness: &str, path: PathBuf) {
+        if let Ok(mut m) = self.bin_overrides.lock() {
+            m.insert(harness.to_string(), path);
+        }
+    }
+
+    fn harness_bin(&self, env: &BinEnv, name: &str) -> Option<PathBuf> {
+        if let Some(p) = self
+            .bin_overrides
+            .lock()
+            .ok()
+            .and_then(|m| m.get(name).cloned())
+        {
+            return Some(p);
+        }
+        resolve_cli_bin(env, name)
+    }
+
+    /// A live session that accepts input (status starting, running, needs_you or idle).
+    fn live_handle(&self, id: &str) -> Option<Arc<LiveWorkSession>> {
+        self.get_live(id).filter(|l| l.is_live())
+    }
+
+    fn insert_live(&self, live: &Arc<LiveWorkSession>) {
+        if let Ok(mut map) = self.live.lock() {
+            map.insert(live.id.clone(), Arc::clone(live));
+        }
+    }
+
+    /// Forget `live` unless a newer (resumed) session already took its place.
+    fn remove_live(&self, live: &Arc<LiveWorkSession>) {
+        if let Ok(mut map) = self.live.lock() {
+            if map.get(&live.id).is_some_and(|cur| Arc::ptr_eq(cur, live)) {
+                map.remove(&live.id);
+            }
+        }
+    }
+
+    /// The harness of `live` stopped by itself: drop its driver, mark it failed, forget it.
+    async fn handle_harness_exit(
+        &self,
+        live: &Arc<LiveWorkSession>,
+        reason: &str,
+        exit_code: Option<i32>,
+        stderr: &[String],
+    ) {
+        *live.driver.lock().await = None;
+        live.mark_failed(reason, exit_code, stderr);
+        self.remove_live(live);
+        self.db.append_audit(
+            "eva-d",
+            "work_session_failed",
+            &format!("session={} reason={reason}", live.id),
+        );
+    }
+
+    /// Build the in-memory handle for a session row (new or resumed). Its status starts as the
+    /// row's status; the caller moves it to `starting`.
+    fn build_live(&self, row: &WorkSession) -> Result<Arc<LiveWorkSession>, WorkSessionError> {
+        let harness = HarnessKind::parse(&row.harness)
+            .map_err(|m| WorkSessionError::bad_request("invalid_harness", m))?;
+        let trust_mode = TrustMode::parse(&row.trust_mode).unwrap_or(TrustMode::Strict);
+        let next_seq = db_next_seq(&self.db, &row.id).map_err(WorkSessionError::Internal)?;
+        let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
+        Ok(Arc::new(LiveWorkSession {
+            id: row.id.clone(),
+            project_id: row.project_id.clone(),
+            project_name: row.project_name.clone(),
+            cwd: PathBuf::from(&row.cwd),
+            harness,
+            preset: row.preset.clone(),
+            trust_mode,
+            advisor: row.advisor,
+            worktree: row.worktree,
+            sandbox_enabled: row.sandbox_enabled,
+            sandbox_backend: row.sandbox_backend.clone(),
+            db: self.db.clone(),
+            log: StdMutex::new(EventLog {
+                next_seq,
+                conn: None,
+            }),
+            tx,
+            inner: StdMutex::new(LiveInner {
+                status: row.status.clone(),
+                harness_session_id: row.harness_session_id.clone(),
+                last_error: None,
+                pending_approvals: Vec::new(),
+                pending_questions: Vec::new(),
+                queue: VecDeque::new(),
+                todos: Vec::new(),
+                session_allows: HashSet::new(),
+                submission_ids: HashSet::new(),
+                running_turn: false,
+            }),
+            driver: Mutex::new(None),
+        }))
     }
 
     pub fn db(&self) -> &EvaDb {
@@ -1255,7 +2049,7 @@ impl WorkSessionManager {
         let mut out = Vec::new();
         for s in sessions {
             let g = s.inner.lock().unwrap_or_else(|p| p.into_inner());
-            if g.status == "ended" {
+            if !status_is_live(&g.status) {
                 continue;
             }
             for a in &g.pending_approvals {
@@ -1283,7 +2077,11 @@ impl WorkSessionManager {
                     kind: "question".to_string(),
                     request_id: q.request_id.clone(),
                     title: q.title.clone().unwrap_or_else(|| "Question".to_string()),
-                    detail: q.message.clone().unwrap_or_default(),
+                    detail: if q.text.trim().is_empty() {
+                        q.message.clone().unwrap_or_default()
+                    } else {
+                        q.text.clone()
+                    },
                     irreversible: false,
                     options: q.options.clone().unwrap_or_default(),
                     questions: q.questions.clone(),
@@ -1298,7 +2096,7 @@ impl WorkSessionManager {
     fn enrich_session(&self, mut s: WorkSession) -> WorkSession {
         if let Some(live) = self.get_live(&s.id) {
             let g = live.inner.lock().unwrap_or_else(|p| p.into_inner());
-            s.live = g.status != "ended";
+            s.live = status_is_live(&g.status);
             s.status = g.status.clone();
             s.harness_session_id = g.harness_session_id.clone().or(s.harness_session_id);
             s.last_error = g.last_error.clone().or(s.last_error);
@@ -1306,6 +2104,7 @@ impl WorkSessionManager {
             s.pending_questions_count = g.pending_questions.len();
             s.queue_len = g.queue.len();
         }
+        s.resumable = compute_resumable(&s);
         s
     }
 
@@ -1330,6 +2129,30 @@ impl WorkSessionManager {
         // Ensure the session exists.
         let _ = self.get_session(id)?;
         db_list_events(&self.db, id, after_seq, limit).map_err(WorkSessionError::Internal)
+    }
+
+    /// The last `limit` events before `before_seq` (or the newest ones), oldest first, and
+    /// whether older events exist.
+    pub fn list_events_before(
+        &self,
+        id: &str,
+        before_seq: Option<i64>,
+        limit: usize,
+    ) -> Result<(Vec<WorkSessionEvent>, bool), WorkSessionError> {
+        let _ = self.get_session(id)?;
+        let events = db_list_events_before(&self.db, id, before_seq, limit)
+            .map_err(WorkSessionError::Internal)?;
+        let has_more_before = match events.first() {
+            Some(first) => db_has_events_before(&self.db, id, first.seq)
+                .map_err(WorkSessionError::Internal)?,
+            None => false,
+        };
+        Ok((events, has_more_before))
+    }
+
+    /// True when the session has an event with `seq < before_seq`.
+    pub fn has_events_before(&self, id: &str, before_seq: i64) -> bool {
+        db_has_events_before(&self.db, id, before_seq).unwrap_or(false)
     }
 
     fn resolve_project(&self, target: &str) -> Result<Option<Project>, WorkSessionError> {
@@ -1562,36 +2385,17 @@ impl WorkSessionManager {
             .map_err(|e| WorkSessionError::Internal(format!("Failed saving work session: {e}")))?;
         }
 
-        let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
-        let live = Arc::new(LiveWorkSession {
-            id: id.clone(),
-            project_id: project_id.clone(),
-            project_name: project_name.clone(),
-            cwd: effective_cwd.clone(),
-            harness,
-            preset: preset.clone(),
-            trust_mode,
-            advisor,
-            worktree,
-            sandbox_enabled,
-            sandbox_backend: sandbox_backend.clone(),
-            db: self.db.clone(),
-            next_seq: AtomicI64::new(1),
-            tx,
-            inner: StdMutex::new(LiveInner {
-                status: "starting".to_string(),
-                harness_session_id: initial_hsid.clone(),
-                last_error: None,
-                pending_approvals: Vec::new(),
-                pending_questions: Vec::new(),
-                queue: VecDeque::new(),
-                todos: Vec::new(),
-                session_allows: HashSet::new(),
-                submission_ids: HashSet::new(),
-                running_turn: false,
-            }),
-            driver: Mutex::new(None),
-        });
+        let mut row = db_get_session(&self.db, &id)
+            .map_err(WorkSessionError::Internal)?
+            .ok_or_else(|| WorkSessionError::Internal("The new work session was not saved.".to_string()))?;
+        // A brand-new session has no status yet, so `starting` below counts as a change.
+        row.status = String::new();
+        let live = self.build_live(&row)?;
+        live.set_status_text(
+            "starting",
+            Some(&format!("Starting {} session in {}", harness.as_str(), project_name)),
+            None,
+        );
 
         live.append_event(
             "status",
@@ -1607,24 +2411,21 @@ impl WorkSessionManager {
         );
 
         // Start harness driver.
+        self.insert_live(&live);
         if let Err(err) = self
-            .start_driver(&live, req.resume_session_id.as_deref())
+            .start_driver(&live, req.resume_session_id.as_deref(), false)
             .await
         {
-            live.set_status("error", Some(err.clone()));
-            live.append_event("error", json!({ "message": err }));
+            live.mark_failed(&err, None, &[]);
+            self.remove_live(&live);
             return Err(WorkSessionError::conflict("driver_start_failed", err));
         }
 
-        live.set_status("idle", None);
+        live.set_status_text("idle", Some("Session ready"), None);
         live.append_event(
             "status",
             json!({ "state": "idle", "text": "Session ready" }),
         );
-
-        if let Ok(mut map) = self.live.lock() {
-            map.insert(id.clone(), Arc::clone(&live));
-        }
 
         self.db.append_audit(
             actor,
@@ -1649,30 +2450,106 @@ impl WorkSessionManager {
         self.get_session(&id)
     }
 
+    /// Relaunch a stopped (`interrupted` or `failed`) session's harness in the same folder, with
+    /// the same preset, trust mode, advisor, worktree and sandbox setting, reopening the
+    /// harness's own session so earlier context is kept (contract §5).
+    pub async fn resume_session(
+        self: &Arc<Self>,
+        actor: &str,
+        id: &str,
+    ) -> Result<WorkSession, WorkSessionError> {
+        let _guard = self.resume_lock.lock().await;
+        if self.live_handle(id).is_some() {
+            return self.get_session(id);
+        }
+        let row = self.get_session(id)?;
+        if row.status == "ended" {
+            return Err(WorkSessionError::conflict(
+                "session_ended",
+                "This work session has already ended.",
+            ));
+        }
+        if !row.resumable {
+            return Err(WorkSessionError::conflict(
+                "not_resumable",
+                not_resumable_reason(&row),
+            ));
+        }
+        if !Path::new(&row.cwd).is_dir() {
+            return Err(WorkSessionError::conflict(
+                "not_resumable",
+                format!(
+                    "The session folder '{}' no longer exists, so it cannot be resumed.",
+                    row.cwd
+                ),
+            ));
+        }
+        if row.sandbox_enabled {
+            let sandbox = self.sandbox_status();
+            if !sandbox.available {
+                return Err(WorkSessionError::conflict(
+                    "sandbox_unavailable",
+                    format!(
+                        "Project sandbox is enabled, but OS sandboxing is unavailable: {}",
+                        sandbox.reason
+                    ),
+                ));
+            }
+        }
+
+        // The old failure reason no longer applies once the harness is relaunched.
+        if let Ok(conn) = self.db.open_conn() {
+            let _ = conn.execute(
+                "UPDATE work_sessions SET last_error = NULL WHERE id = ?1",
+                params![id],
+            );
+        }
+        let live = self.build_live(&row)?;
+        live.set_status_text("starting", Some("Resuming the session"), None);
+        self.insert_live(&live);
+        if let Err(err) = self.start_driver(&live, None, true).await {
+            live.mark_failed(&err, None, &[]);
+            self.remove_live(&live);
+            return Err(WorkSessionError::conflict("driver_start_failed", err));
+        }
+        live.set_status_text("idle", Some("Session resumed"), None);
+        self.db.append_audit(
+            actor,
+            "work_session_resume",
+            &format!("session={id} harness={}", live.harness.as_str()),
+        );
+        self.get_session(id)
+    }
+
+    /// Start the harness driver for `live`. `resuming` reopens the harness's own session
+    /// (`harness_session_id`) instead of starting a new one.
     async fn start_driver(
         self: &Arc<Self>,
         live: &Arc<LiveWorkSession>,
         resume_session_id: Option<&str>,
+        resuming: bool,
     ) -> Result<(), String> {
         let work_level = self.current_work_level();
         let env = BinEnv::from_process();
+        let hsid = live
+            .inner
+            .lock()
+            .ok()
+            .and_then(|g| g.harness_session_id.clone());
+        let prior_turns = resuming && db_has_prior_turns(&self.db, &live.id);
 
         match live.harness {
             HarnessKind::Omp => {
-                let bin = resolve_cli_bin(&env, "omp").ok_or_else(|| {
+                let bin = self.harness_bin(&env, "omp").ok_or_else(|| {
                     "OMP CLI (`omp`) is not installed on this computer.".to_string()
                 })?;
-                let hsid = live
-                    .inner
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.harness_session_id.clone());
                 let opts = OmpLaunchOptions {
                     cwd: live.cwd.clone(),
                     preset: (!live.preset.is_empty()).then(|| live.preset.clone()),
                     advisor: live.advisor,
                     // Always run OMP in `always-ask` so Eva's Policy Engine governs and audits every tool approval!
                     approval_mode: "always-ask".to_string(),
+                    // `--session-id <stored id>` reopens the session, or starts one under it.
                     session_id: if resume_session_id.is_none() { hsid } else { None },
                     resume_session_id: resume_session_id.map(str::to_string),
                 };
@@ -1703,6 +2580,17 @@ impl WorkSessionManager {
                             live.set_harness_session_id(sid.to_string());
                         }
                     }
+                    if prior_turns
+                        && state_data.get("messageCount").and_then(Value::as_u64) == Some(0)
+                    {
+                        live.append_event(
+                            "status",
+                            json!({
+                                "state": "context_lost",
+                                "text": "The agent could not find its earlier conversation, so it starts fresh.",
+                            }),
+                        );
+                    }
                     if let Some(todo_ev) = todo_event_from_state(&state_data) {
                         if let Ok(mut g) = live.inner.lock() {
                             if let Some(items) = todo_ev.payload.get("items").and_then(Value::as_array) {
@@ -1718,26 +2606,36 @@ impl WorkSessionManager {
                 Ok(())
             }
             HarnessKind::Freehand => {
-                let bin = crate::freehand_chat::resolve_freehand_bin(&self.cfg.freehand)
-                    .ok_or_else(|| {
-                        "FreeHand CLI (`freehand`) is not installed on this computer.".to_string()
-                    })?;
-                self.start_freehand_persistent_driver(live, bin, resume_session_id)
+                let bin = match self.bin_overrides.lock().ok().and_then(|m| m.get("freehand").cloned()) {
+                    Some(p) => p,
+                    None => crate::freehand_chat::resolve_freehand_bin(&self.cfg.freehand)
+                        .ok_or_else(|| {
+                            "FreeHand CLI (`freehand`) is not installed on this computer.".to_string()
+                        })?,
+                };
+                let load_id = if resuming {
+                    hsid.clone()
+                } else {
+                    resume_session_id.map(str::to_string)
+                };
+                self.start_freehand_persistent_driver(live, bin, load_id.as_deref())
                     .await
             }
             HarnessKind::Claude => {
-                let bin = resolve_cli_bin(&env, "claude").ok_or_else(|| {
+                let bin = self.harness_bin(&env, "claude").ok_or_else(|| {
                     "Claude Code CLI (`claude`) is not installed on this computer.".to_string()
                 })?;
-                self.start_queued_cli_driver(live, bin, HarnessKind::Claude)
+                // A Claude session id that already ran a turn must be continued with `--resume`.
+                let continue_existing = prior_turns || resume_session_id.is_some();
+                self.start_queued_cli_driver(live, bin, HarnessKind::Claude, continue_existing)
                     .await;
                 Ok(())
             }
             HarnessKind::Codex => {
-                let bin = resolve_cli_bin(&env, "codex").ok_or_else(|| {
+                let bin = self.harness_bin(&env, "codex").ok_or_else(|| {
                     "Codex CLI (`codex`) is not installed on this computer.".to_string()
                 })?;
-                self.start_queued_cli_driver(live, bin, HarnessKind::Codex)
+                self.start_queued_cli_driver(live, bin, HarnessKind::Codex, false)
                     .await;
                 Ok(())
             }
@@ -1921,6 +2819,17 @@ impl WorkSessionManager {
                                 .get("secret")
                                 .and_then(Value::as_bool)
                                 .unwrap_or(false),
+                            text: ev
+                                .payload
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            fields: ev
+                                .payload
+                                .get("fields")
+                                .filter(|f| f.is_array())
+                                .and_then(|f| serde_json::from_value(f.clone()).ok()),
                             created_at: now_iso(),
                         };
                         if let Ok(mut g) = live.inner.lock() {
@@ -1990,32 +2899,38 @@ impl WorkSessionManager {
                             .lock()
                             .map(|g| g.queue.is_empty())
                             .unwrap_or(true);
-                        if omp_turn_end_is_terminal(&ev.payload, queue_empty) {
+                        let terminal = omp_turn_end_is_terminal(&ev.payload, queue_empty);
+                        // The turn_end row compacts this step's streamed text first.
+                        live.append_event("turn_end", ev.payload);
+                        if terminal {
                             if let Ok(mut g) = live.inner.lock() {
                                 g.running_turn = false;
                             }
                             live.refresh_status_from_pending();
                         }
-                        live.append_event("turn_end", ev.payload);
                     }
                     other => {
                         live.append_event(other, ev.payload);
                     }
                 }
             }
-            // Event stream ended (process exited).
-            if live.inner.lock().map(|g| g.status != "ended").unwrap_or(false) {
-                live.set_status("ended", None);
-                live.append_event(
-                    "status",
-                    json!({ "state": "ended", "text": "OMP session process exited." }),
-                );
+            // Event stream ended: OMP exited, closed its output, or sent a broken frame (the
+            // client kills it then). Wait for the process so it never lingers as a zombie.
+            let exit = client.wait_exit(Duration::from_secs(5)).await;
+            if client.stopped_by_owner() || live.status() == "ended" {
+                return;
             }
+            let reason = match exit.protocol_error.as_deref() {
+                Some(err) => format!("Eva could not read the agent's output and stopped it: {err}"),
+                None => describe_exit("omp", exit.status, &exit.stderr),
+            };
+            mgr.handle_harness_exit(&live, &reason, exit.status.and_then(|s| s.code()), &exit.stderr)
+                .await;
         });
     }
 
     async fn start_freehand_persistent_driver(
-        &self,
+        self: &Arc<Self>,
         live: &Arc<LiveWorkSession>,
         bin: PathBuf,
         resume_session_id: Option<&str>,
@@ -2036,10 +2951,12 @@ impl WorkSessionManager {
             .stderr(Stdio::piped());
 
         let mut tokio_cmd = TokioCommand::from(std_cmd);
-        tokio_cmd.kill_on_drop(false);
+        // A failed handshake below must not leave FreeHand running.
+        tokio_cmd.kill_on_drop(true);
         let mut child = tokio_cmd
             .spawn()
             .map_err(|e| format!("Failed starting FreeHand ACP: {e}"))?;
+        let (stderr_tail, stderr_task) = spawn_stderr_tail(child.stderr.take());
         let mut stdin = child
             .stdin
             .take()
@@ -2076,6 +2993,7 @@ impl WorkSessionManager {
         let mut next_rpc_id = 2i64;
         let mut sid: Option<String> = None;
 
+        let mut load_failed = false;
         if let Some(prev) = resume_session_id.filter(|s| !s.trim().is_empty()) {
             let req_id = next_rpc_id;
             next_rpc_id += 1;
@@ -2092,6 +3010,7 @@ impl WorkSessionManager {
                     }
                 }
             }
+            load_failed = sid.is_none();
         }
 
         if sid.is_none() {
@@ -2125,6 +3044,15 @@ impl WorkSessionManager {
             return Err("FreeHand ACP did not return a sessionId.".to_string());
         };
         live.set_harness_session_id(acp_sid.clone());
+        if load_failed {
+            live.append_event(
+                "status",
+                json!({
+                    "state": "context_lost",
+                    "text": "FreeHand could not reopen the earlier conversation, so it starts fresh.",
+                }),
+            );
+        }
 
         let wake = Arc::new(Notify::new());
         let (interrupt_tx, mut interrupt_rx) = mpsc::unbounded_channel::<()>();
@@ -2136,7 +3064,10 @@ impl WorkSessionManager {
         });
 
         let session = Arc::clone(live);
+        let mgr = Arc::clone(self);
         tokio::spawn(async move {
+            // Why the loop stopped: `None` = stopped by the owner, `Some(reason)` = FreeHand failed.
+            let mut failure: Option<String> = None;
             loop {
                 let next_msg = {
                     let mut g = session.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -2148,6 +3079,8 @@ impl WorkSessionManager {
                         _ = stop_rx.recv() => break,
                     }
                 };
+                // A Stop pressed while nothing ran must not cancel this new turn.
+                while interrupt_rx.try_recv().is_ok() {}
                 session.emit_queue_update();
                 session.set_status("running", None);
                 session.append_event(
@@ -2167,22 +3100,21 @@ impl WorkSessionManager {
                     }
                 });
                 if let Err(e) = write_ndjson_async(&mut stdin, &prompt_req).await {
-                    session.append_event("error", json!({ "message": e }));
-                    session.set_status("error", Some(e));
+                    failure = Some(format!("FreeHand stopped accepting messages: {e}"));
                     break;
                 }
 
                 // Stream session/update notifications until matching prompt response or cancel/stop.
                 let mut line = String::new();
-                let mut ended_session = false;
+                let mut stop_loop = false;
                 loop {
                     line.clear();
                     tokio::select! {
                         res = reader.read_line(&mut line) => {
                             match res {
                                 Ok(0) => {
-                                    session.append_event("error", json!({ "message": "FreeHand ACP exited unexpectedly." }));
-                                    ended_session = true;
+                                    failure = Some("FreeHand ACP exited unexpectedly".to_string());
+                                    stop_loop = true;
                                     break;
                                 }
                                 Ok(_) => {
@@ -2205,8 +3137,8 @@ impl WorkSessionManager {
                                     }
                                 }
                                 Err(e) => {
-                                    session.append_event("error", json!({ "message": format!("FreeHand ACP read error: {e}") }));
-                                    ended_session = true;
+                                    failure = Some(format!("FreeHand ACP read error: {e}"));
+                                    stop_loop = true;
                                     break;
                                 }
                             }
@@ -2220,20 +3152,47 @@ impl WorkSessionManager {
                             let _ = write_ndjson_async(&mut stdin, &cancel_notif).await;
                         }
                         Some(()) = stop_rx.recv() => {
-                            ended_session = true;
+                            stop_loop = true;
                             break;
                         }
                     }
                 }
-                if ended_session {
+                if stop_loop {
                     break;
                 }
                 session.set_status("idle", None);
             }
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            if session.inner.lock().map(|g| g.status != "ended").unwrap_or(false) {
-                session.set_status("ended", None);
+            let status = if failure.is_some() {
+                // Give a crashing process a moment to finish writing stderr and exit.
+                match tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
+                    Ok(Ok(s)) => Some(s),
+                    _ => {
+                        let _ = child.kill().await;
+                        child.wait().await.ok()
+                    }
+                }
+            } else {
+                let _ = child.kill().await;
+                child.wait().await.ok()
+            };
+            if let Some(h) = stderr_task {
+                let _ = tokio::time::timeout(Duration::from_millis(500), h).await;
+            }
+            match failure {
+                Some(_) if session.status() != "ended" => {
+                    let lines = stderr_lines(&stderr_tail, 5);
+                    let reason = describe_exit("FreeHand", status, &lines);
+                    mgr.handle_harness_exit(
+                        &session,
+                        &reason,
+                        status.and_then(|s| s.code()),
+                        &lines,
+                    )
+                    .await;
+                }
+                // Stopped by Eva: `end_session` already marked it ended, and a daemon stop
+                // leaves the stored status for boot recovery (`interrupted`).
+                _ => {}
             }
         });
 
@@ -2241,10 +3200,11 @@ impl WorkSessionManager {
     }
 
     async fn start_queued_cli_driver(
-        &self,
+        self: &Arc<Self>,
         live: &Arc<LiveWorkSession>,
         bin: PathBuf,
         kind: HarnessKind,
+        continue_existing: bool,
     ) {
         let wake = Arc::new(Notify::new());
         let (interrupt_tx, mut interrupt_rx) = mpsc::unbounded_channel::<()>();
@@ -2258,7 +3218,8 @@ impl WorkSessionManager {
         let session = Arc::clone(live);
         let db = self.db.clone();
         tokio::spawn(async move {
-            let mut turn_num: u64 = 0;
+            // Turns already run under this harness session id (a resumed Claude session has some).
+            let mut turn_num: u64 = u64::from(continue_existing);
             loop {
                 let next_msg = {
                     let mut g = session.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -2270,6 +3231,8 @@ impl WorkSessionManager {
                         _ = stop_rx.recv() => break,
                     }
                 };
+                // A Stop pressed while nothing ran must not kill this new turn.
+                while interrupt_rx.try_recv().is_ok() {}
                 session.emit_queue_update();
                 session.set_status("running", None);
                 turn_num += 1;
@@ -2332,21 +3295,25 @@ impl WorkSessionManager {
                     }
                     Err(e) => {
                         session.append_event("error", json!({ "message": e }));
-                        session.set_status("error", Some(e));
+                        session.append_event("turn_end", json!({ "status": "error" }));
+                        session.set_status("idle", Some(e));
                         continue;
                     }
                 };
 
                 let mut tcmd = TokioCommand::from(std_cmd);
+                tcmd.kill_on_drop(true);
                 let mut child = match tcmd.spawn() {
                     Ok(c) => c,
                     Err(e) => {
                         let msg = format!("Failed starting {}: {e}", kind.as_str());
                         session.append_event("error", json!({ "message": msg }));
-                        session.set_status("error", Some(msg));
+                        session.append_event("turn_end", json!({ "status": "error" }));
+                        session.set_status("idle", Some(msg));
                         continue;
                     }
                 };
+                let (stderr_tail, stderr_task) = spawn_stderr_tail(child.stderr.take());
                 if let Some(mut stdin) = child.stdin.take() {
                     let _ = stdin.write_all(queued.message.as_bytes()).await;
                     let _ = stdin.write_all(b"\n").await;
@@ -2354,6 +3321,8 @@ impl WorkSessionManager {
                 }
                 let Some(stdout) = child.stdout.take() else {
                     let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    session.append_event("turn_end", json!({ "status": "error" }));
                     session.set_status("idle", None);
                     continue;
                 };
@@ -2389,19 +3358,38 @@ impl WorkSessionManager {
                         }
                     }
                 }
-                let _ = child.wait().await;
+                let exit = child.wait().await.ok();
+                if let Some(h) = stderr_task {
+                    let _ = tokio::time::timeout(Duration::from_millis(500), h).await;
+                }
                 if stopped {
                     break;
                 }
-                session.append_event(
-                    "turn_end",
-                    json!({ "status": if aborted { "aborted" } else { "completed" } }),
-                );
-                session.set_status("idle", None);
+                let failed = !aborted && exit.is_some_and(|s| !s.success());
+                if failed {
+                    // The turn's process exited with an error: say why instead of ending quietly.
+                    let lines = stderr_lines(&stderr_tail, 5);
+                    let reason = describe_exit(kind.as_str(), exit, &lines);
+                    session.append_event(
+                        "error",
+                        json!({
+                            "message": reason,
+                            "exit_code": exit.and_then(|s| s.code()),
+                            "stderr": lines,
+                        }),
+                    );
+                    session.append_event("turn_end", json!({ "status": "error" }));
+                    session.set_status_text("idle", Some("The turn ended with an error."), Some(reason));
+                } else {
+                    session.append_event(
+                        "turn_end",
+                        json!({ "status": if aborted { "aborted" } else { "completed" } }),
+                    );
+                    session.set_status("idle", None);
+                }
             }
-            if session.inner.lock().map(|g| g.status != "ended").unwrap_or(false) {
-                session.set_status("ended", None);
-            }
+            // Only `end_session` (already ended) and a daemon stop (recovered as
+            // `interrupted` at the next boot) stop this loop; neither changes the status here.
         });
     }
 
@@ -2429,6 +3417,8 @@ impl WorkSessionManager {
                         _ = stop_rx.recv() => break,
                     }
                 };
+                // A Stop pressed while nothing ran must not cancel this new turn.
+                while interrupt_rx.try_recv().is_ok() {}
                 session.emit_queue_update();
                 session.set_status("running", None);
                 session.append_event(
@@ -2491,15 +3481,15 @@ impl WorkSessionManager {
                 }
                 session.set_status("idle", None);
             }
-            if session.inner.lock().map(|g| g.status != "ended").unwrap_or(false) {
-                session.set_status("ended", None);
-            }
+            // Only `end_session` (already ended) and a daemon stop (recovered as
+            // `interrupted` at the next boot) stop this loop; neither changes the status here.
         });
     }
 
-    /// Submit input (`send`, `queue`, or `steer`) to a live session with optional idempotent `submission_id`.
+    /// Submit input (`send`, `queue`, or `steer`) to a session with optional idempotent
+    /// `submission_id`. A stopped session that is resumable is resumed first (contract §5).
     pub async fn send_input(
-        &self,
+        self: &Arc<Self>,
         actor: &str,
         id: &str,
         mode: &str,
@@ -2525,26 +3515,33 @@ impl WorkSessionManager {
             }
         };
 
-        let live = self.get_live(id).ok_or_else(|| {
-            WorkSessionError::conflict(
-                "session_not_live",
-                "This work session is not running in memory. Start or resume a session first.",
-            )
-        })?;
+        let live = match self.live_handle(id) {
+            Some(l) => l,
+            None => self.resume_for_input(actor, id).await?,
+        };
+        let sub_id = submission_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
 
-        // Idempotent submission_id deduplication.
-        if let Some(sub_id) = submission_id.map(str::trim).filter(|s| !s.is_empty()) {
-            let mut g = live.inner.lock().unwrap_or_else(|p| p.into_inner());
-            if g.status == "ended" {
+        // Holding the driver lock serializes deliveries, so a duplicate submission waits for the
+        // first one and is recognised once it was delivered.
+        let driver_guard = live.driver.lock().await;
+        {
+            let g = live.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if !status_is_live(&g.status) {
                 return Err(WorkSessionError::conflict(
-                    "session_ended",
-                    "This work session has already ended.",
+                    "session_not_live",
+                    "This work session stopped. Resume it and send the message again.",
                 ));
             }
-            if !g.submission_ids.insert(sub_id.to_string()) {
-                let q = g.queue.iter().cloned().collect();
-                drop(g);
-                return Ok((self.get_session(id)?, true, q));
+            if let Some(ref s) = sub_id {
+                if g.submission_ids.contains(s) {
+                    let q = g.queue.iter().cloned().collect();
+                    drop(g);
+                    drop(driver_guard);
+                    return Ok((self.get_session(id)?, true, q));
+                }
             }
         }
 
@@ -2553,64 +3550,13 @@ impl WorkSessionManager {
             json!({
                 "mode": norm_mode,
                 "message": msg,
-                "submission_id": submission_id,
+                "submission_id": sub_id,
                 "actor": actor,
             }),
         );
 
-        let driver_guard = live.driver.lock().await;
-        match driver_guard.as_ref() {
-            Some(DriverControl::Omp(client)) => {
-                let is_running = live
-                    .inner
-                    .lock()
-                    .map(|g| g.running_turn)
-                    .unwrap_or(false);
-                match norm_mode {
-                    "steer" => {
-                        if is_running {
-                            client
-                                .steer(msg)
-                                .await
-                                .map_err(|e| WorkSessionError::conflict("rpc_error", e))?;
-                        } else {
-                            live.set_status("running", None);
-                            client
-                                .prompt(msg, None)
-                                .await
-                                .map_err(|e| WorkSessionError::conflict("rpc_error", e))?;
-                        }
-                    }
-                    "queue" => {
-                        if is_running {
-                            client
-                                .follow_up(msg)
-                                .await
-                                .map_err(|e| WorkSessionError::conflict("rpc_error", e))?;
-                        } else {
-                            live.set_status("running", None);
-                            client
-                                .prompt(msg, None)
-                                .await
-                                .map_err(|e| WorkSessionError::conflict("rpc_error", e))?;
-                        }
-                    }
-                    _ => {
-                        if is_running {
-                            client
-                                .follow_up(msg)
-                                .await
-                                .map_err(|e| WorkSessionError::conflict("rpc_error", e))?;
-                        } else {
-                            live.set_status("running", None);
-                            client
-                                .prompt(msg, None)
-                                .await
-                                .map_err(|e| WorkSessionError::conflict("rpc_error", e))?;
-                        }
-                    }
-                }
-            }
+        let delivered: Result<(), WorkSessionError> = match driver_guard.as_ref() {
+            Some(DriverControl::Omp(client)) => deliver_omp(&live, client, norm_mode, msg).await,
             Some(DriverControl::Queued {
                 wake, interrupt_tx, ..
             }) => {
@@ -2622,7 +3568,7 @@ impl WorkSessionManager {
                         "queue".to_string()
                     },
                     message: msg.to_string(),
-                    submission_id: submission_id.map(str::to_string),
+                    submission_id: sub_id.clone(),
                     created_at: now_iso(),
                 };
                 let should_interrupt = {
@@ -2640,15 +3586,43 @@ impl WorkSessionManager {
                     let _ = interrupt_tx.send(());
                 }
                 wake.notify_one();
+                Ok(())
             }
-            None => {
-                return Err(WorkSessionError::conflict(
-                    "session_ended",
-                    "This work session has no active harness process.",
-                ));
+            None => Err(WorkSessionError::conflict(
+                "session_not_live",
+                "This work session has no active harness process.",
+            )),
+        };
+        drop(driver_guard);
+
+        match delivered {
+            Ok(()) => {
+                // Remember the submission only once it was delivered, so a retry after an error
+                // is not silently dropped.
+                if let Some(s) = sub_id {
+                    if let Ok(mut g) = live.inner.lock() {
+                        g.submission_ids.insert(s);
+                    }
+                }
+            }
+            Err(err) => {
+                let text = match &err {
+                    WorkSessionError::Conflict { message, .. }
+                    | WorkSessionError::BadRequest { message, .. }
+                    | WorkSessionError::NotFound { message, .. } => message.clone(),
+                    WorkSessionError::Internal(m) => m.clone(),
+                    WorkSessionError::Forbidden(_) => "The message was refused.".to_string(),
+                };
+                live.append_event(
+                    "error",
+                    json!({
+                        "message": format!("The message was not delivered. {text}"),
+                        "submission_id": submission_id.map(str::trim),
+                    }),
+                );
+                return Err(err);
             }
         }
-        drop(driver_guard);
 
         let queue = live
             .inner
@@ -2656,6 +3630,34 @@ impl WorkSessionManager {
             .map(|g| g.queue.iter().cloned().collect())
             .unwrap_or_default();
         Ok((self.get_session(id)?, false, queue))
+    }
+
+    /// Input arrived for a session that is not live: resume it when possible.
+    async fn resume_for_input(
+        self: &Arc<Self>,
+        actor: &str,
+        id: &str,
+    ) -> Result<Arc<LiveWorkSession>, WorkSessionError> {
+        let row = self.get_session(id)?;
+        if row.status == "ended" {
+            return Err(WorkSessionError::conflict(
+                "session_ended",
+                "This work session has already ended.",
+            ));
+        }
+        if !row.live && !row.resumable {
+            return Err(WorkSessionError::conflict(
+                "not_resumable",
+                not_resumable_reason(&row),
+            ));
+        }
+        self.resume_session(actor, id).await?;
+        self.live_handle(id).ok_or_else(|| {
+            WorkSessionError::conflict(
+                "session_not_live",
+                "The session could not be resumed. Try again in a moment.",
+            )
+        })
     }
 
     /// Remove a queued follow-up/steering message by 0-based index.
@@ -2701,19 +3703,29 @@ impl WorkSessionManager {
         let live = self.get_live(id).ok_or_else(|| {
             WorkSessionError::not_found("There is no live work session with that id.")
         })?;
-        match live.driver.lock().await.as_ref() {
+        let running = live.running_turn();
+        let sent = match live.driver.lock().await.as_ref() {
             Some(DriverControl::Omp(client)) => {
+                // OMP ignores an abort while idle, and its own background work may be running.
                 let _ = client.abort().await;
+                true
             }
             Some(DriverControl::Queued { interrupt_tx, .. }) => {
-                let _ = interrupt_tx.send(());
+                // Queued drivers keep the signal until the next turn, so only send it while a
+                // turn runs; otherwise it would cancel the next message.
+                if running {
+                    let _ = interrupt_tx.send(());
+                }
+                running
             }
-            None => {}
+            None => false,
+        };
+        if sent {
+            live.append_event(
+                "status",
+                json!({ "state": "interrupt_requested", "text": "Interrupt requested" }),
+            );
         }
-        live.append_event(
-            "status",
-            json!({ "state": "interrupt_requested", "text": "Interrupt requested" }),
-        );
         self.db
             .append_audit(actor, "work_session_interrupt", &format!("session={id}"));
         self.get_session(id)
@@ -2731,6 +3743,24 @@ impl WorkSessionManager {
             WorkSessionError::not_found("There is no live work session with that id.")
         })?;
         let pending = {
+            let g = live.inner.lock().unwrap_or_else(|p| p.into_inner());
+            g.pending_questions
+                .iter()
+                .find(|q| q.request_id == request_id)
+                .cloned()
+                .ok_or_else(|| {
+                    WorkSessionError::not_found(format!(
+                        "No pending question '{request_id}' in this session."
+                    ))
+                })?
+        };
+
+        // Build (and check) the reply before taking the question off the list: OMP sends no
+        // reply frame, so a malformed answer must be caught here.
+        let ui_resp = build_question_response(&pending, body)
+            .map_err(|m| WorkSessionError::bad_request("invalid_answer", m))?;
+
+        let restore_at = {
             let mut g = live.inner.lock().unwrap_or_else(|p| p.into_inner());
             let Some(pos) = g
                 .pending_questions
@@ -2741,109 +3771,23 @@ impl WorkSessionManager {
                     "No pending question '{request_id}' in this session."
                 )));
             };
-            g.pending_questions.remove(pos)
-        };
-
-        let cancelled = body
-            .get("cancelled")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let ui_resp = if cancelled {
-            ExtensionUiResponse::Cancelled { timed_out: false }
-        } else {
-            match pending.method.as_str() {
-                "confirm" => {
-                    let confirmed = body
-                        .get("confirmed")
-                        .and_then(Value::as_bool)
-                        .or_else(|| {
-                            body.get("answer")
-                                .or_else(|| body.get("value"))
-                                .and_then(Value::as_str)
-                                .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "yes" | "y" | "true" | "1"))
-                        })
-                        .unwrap_or(false);
-                    ExtensionUiResponse::Confirm { confirmed }
-                }
-                "ask" => {
-                    if let Some(raw_answers) = body.get("answers") {
-                        let parsed: Vec<AskAnswer> =
-                            serde_json::from_value(raw_answers.clone()).unwrap_or_default();
-                        ExtensionUiResponse::Ask { answers: parsed }
-                    } else {
-                        let val = body
-                            .get("answer")
-                            .or_else(|| body.get("value"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        let qid = pending
-                            .questions
-                            .as_ref()
-                            .and_then(Value::as_array)
-                            .and_then(|a| a.first())
-                            .and_then(|q| q.get("id"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("q1")
-                            .to_string();
-                        ExtensionUiResponse::Ask {
-                            answers: vec![AskAnswer {
-                                id: qid,
-                                selected_options: vec![val],
-                                custom_input: None,
-                            }],
-                        }
-                    }
-                }
-                "form" => {
-                    let data = body
-                        .get("data")
-                        .and_then(Value::as_object)
-                        .cloned()
-                        .unwrap_or_else(|| {
-                            let mut m = Map::new();
-                            if let Some(ans) = body.get("answer").or_else(|| body.get("value")) {
-                                m.insert("answer".to_string(), ans.clone());
-                            }
-                            m
-                        });
-                    ExtensionUiResponse::Form { data }
-                }
-                "editor" => {
-                    let value = body
-                        .get("value")
-                        .or_else(|| body.get("answer"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    ExtensionUiResponse::Editor { value }
-                }
-                "select" => {
-                    let value = body
-                        .get("value")
-                        .or_else(|| body.get("answer"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    ExtensionUiResponse::Select { value }
-                }
-                _ => {
-                    let value = body
-                        .get("value")
-                        .or_else(|| body.get("answer"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    ExtensionUiResponse::Input { value }
-                }
-            }
+            g.pending_questions.remove(pos);
+            pos
         };
 
         if let Some(DriverControl::Omp(client)) = live.driver.lock().await.as_ref() {
-            client
-                .send_extension_ui_response(request_id, &ui_resp)
-                .await
-                .map_err(|e| WorkSessionError::conflict("rpc_error", e))?;
+            if let Err(e) = client.send_extension_ui_response(request_id, &ui_resp).await {
+                // Not delivered: the question is still open.
+                if let Ok(mut g) = live.inner.lock() {
+                    let at = restore_at.min(g.pending_questions.len());
+                    g.pending_questions.insert(at, pending);
+                }
+                live.refresh_status_from_pending();
+                return Err(WorkSessionError::conflict(
+                    "rpc_error",
+                    format!("The answer could not be sent to the agent: {e}"),
+                ));
+            }
         }
         live.refresh_status_from_pending();
         live.append_event(
@@ -2885,7 +3829,7 @@ impl WorkSessionManager {
         let live = self.get_live(id).ok_or_else(|| {
             WorkSessionError::not_found("There is no live work session with that id.")
         })?;
-        let pending = {
+        let (pending, restore_at) = {
             let mut g = live.inner.lock().unwrap_or_else(|p| p.into_inner());
             let Some(pos) = g
                 .pending_approvals
@@ -2896,13 +3840,7 @@ impl WorkSessionManager {
                     "No pending approval '{request_id}' in this session."
                 )));
             };
-            let removed = g.pending_approvals.remove(pos);
-            // Record session-scoped allow ONLY for non-irreversible tools (irreversible ALWAYS asks!).
-            if norm_dec == "allow_session" && !removed.irreversible {
-                g.session_allows
-                    .insert(removed.tool_name.trim().to_ascii_lowercase());
-            }
-            removed
+            (g.pending_approvals.remove(pos), pos)
         };
 
         let ui_resp = match pick_approval_option(&pending.options, norm_dec) {
@@ -2911,10 +3849,25 @@ impl WorkSessionManager {
         };
 
         if let Some(DriverControl::Omp(client)) = live.driver.lock().await.as_ref() {
-            client
-                .send_extension_ui_response(request_id, &ui_resp)
-                .await
-                .map_err(|e| WorkSessionError::conflict("rpc_error", e))?;
+            if let Err(e) = client.send_extension_ui_response(request_id, &ui_resp).await {
+                // Not delivered: the approval is still waiting.
+                if let Ok(mut g) = live.inner.lock() {
+                    let at = restore_at.min(g.pending_approvals.len());
+                    g.pending_approvals.insert(at, pending);
+                }
+                live.refresh_status_from_pending();
+                return Err(WorkSessionError::conflict(
+                    "rpc_error",
+                    format!("The decision could not be sent to the agent: {e}"),
+                ));
+            }
+        }
+        // Record session-scoped allow ONLY for non-irreversible tools (irreversible ALWAYS asks!).
+        if norm_dec == "allow_session" && !pending.irreversible {
+            if let Ok(mut g) = live.inner.lock() {
+                g.session_allows
+                    .insert(pending.tool_name.trim().to_ascii_lowercase());
+            }
         }
         live.refresh_status_from_pending();
         live.append_event(
@@ -2942,6 +3895,13 @@ impl WorkSessionManager {
     pub async fn end_session(&self, actor: &str, id: &str) -> Result<WorkSession, WorkSessionError> {
         let existing = self.get_session(id)?;
         if let Some(live) = self.get_live(id) {
+            // Mark it ended before stopping the harness, so the harness exit is never mistaken
+            // for a failure.
+            live.set_status_text("ended", Some("Session ended"), None);
+            live.append_event(
+                "status",
+                json!({ "state": "ended", "text": "Session ended" }),
+            );
             let drv = live.driver.lock().await.take();
             match drv {
                 Some(DriverControl::Omp(client)) => client.kill().await,
@@ -2950,20 +3910,19 @@ impl WorkSessionManager {
                 }
                 None => {}
             }
-            live.set_status("ended", None);
-            live.append_event(
-                "status",
-                json!({ "state": "ended", "text": "Session ended" }),
-            );
-            if let Ok(mut map) = self.live.lock() {
-                map.remove(id);
-            }
+            self.remove_live(&live);
         } else if existing.status != "ended" {
             let conn = self.db.open_conn().map_err(WorkSessionError::Internal)?;
             let now = now_iso();
             let _ = conn.execute(
                 "UPDATE work_sessions SET status = 'ended', updated_at = ?1, ended_at = ?1 WHERE id = ?2",
                 params![now, id],
+            );
+            let _ = db_append_event(
+                &conn,
+                id,
+                "session_status",
+                &json!({ "status": "ended", "text": "Session ended", "last_error": Value::Null }),
             );
         }
         self.db
@@ -3011,10 +3970,372 @@ impl WorkSessionManager {
                     "title": pq.title,
                     "message": pq.message,
                     "options": pq.options,
+                    "text": pq.text,
+                    "fields": pq.fields,
                 }),
             );
         }
     }
+
+    /// Test helper: behave as if eva-d stopped. Harness processes are stopped without touching
+    /// the stored status (like a crash), and every live handle is forgotten.
+    #[cfg(test)]
+    pub(crate) async fn simulate_daemon_stop(&self) {
+        let sessions: Vec<Arc<LiveWorkSession>> = self
+            .live
+            .lock()
+            .map(|mut m| m.drain().map(|(_, v)| v).collect())
+            .unwrap_or_default();
+        for s in sessions {
+            match s.driver.lock().await.take() {
+                Some(DriverControl::Omp(client)) => client.kill().await,
+                Some(DriverControl::Queued { stop_tx, .. }) => {
+                    let _ = stop_tx.send(());
+                }
+                None => {}
+            }
+        }
+    }
+}
+
+/// Deliver one message to a live OMP session: `prompt` when idle, `steer`/`follow_up` while a
+/// turn runs. A refused prompt, or a slash command OMP handled without a turn, puts the session
+/// back to idle (or needs_you) instead of leaving it "working" forever.
+async fn deliver_omp(
+    live: &Arc<LiveWorkSession>,
+    client: &OmpRpcClient,
+    mode: &str,
+    msg: &str,
+) -> Result<(), WorkSessionError> {
+    if live.running_turn() {
+        let res = if mode == "steer" {
+            client.steer(msg).await
+        } else {
+            client.follow_up(msg).await
+        };
+        return res
+            .map(|_| ())
+            .map_err(|e| WorkSessionError::conflict("rpc_error", format!("The agent did not take the message: {e}")));
+    }
+    live.set_status("running", None);
+    match client.prompt(msg, None).await {
+        Ok(data) => {
+            // OMP answers `{ "agentInvoked": false }` for a command it handled itself; it sends no
+            // prompt_result then. A normal prompt returns no data.
+            if data.get("agentInvoked").and_then(Value::as_bool) == Some(false) {
+                if let Ok(mut g) = live.inner.lock() {
+                    g.running_turn = false;
+                }
+                live.append_event(
+                    "status",
+                    json!({
+                        "state": "handled_without_turn",
+                        "text": "The agent handled this command without starting a turn.",
+                    }),
+                );
+                live.refresh_status_from_pending();
+            }
+            Ok(())
+        }
+        Err(e) => {
+            if let Ok(mut g) = live.inner.lock() {
+                g.running_turn = false;
+            }
+            live.refresh_status_from_pending();
+            Err(WorkSessionError::conflict(
+                "rpc_error",
+                format!("The agent did not accept the message: {e}"),
+            ))
+        }
+    }
+}
+
+fn body_text(body: &Value) -> Option<String> {
+    body.get("answer")
+        .or_else(|| body.get("value"))
+        .and_then(|v| match v {
+            Value::String(s) => Some(s.clone()),
+            Value::Number(n) => Some(n.to_string()),
+            Value::Bool(b) => Some(b.to_string()),
+            _ => None,
+        })
+}
+
+/// Turn an answer body into the OMP reply for `pending`, checking it first.
+pub(crate) fn build_question_response(
+    pending: &PendingQuestion,
+    body: &Value,
+) -> Result<ExtensionUiResponse, String> {
+    if body.get("cancelled").and_then(Value::as_bool).unwrap_or(false) {
+        return Ok(ExtensionUiResponse::Cancelled { timed_out: false });
+    }
+    let data = body.get("data").and_then(Value::as_object);
+    let resp = match pending.method.as_str() {
+        "confirm" => {
+            let confirmed = body
+                .get("confirmed")
+                .and_then(Value::as_bool)
+                .or_else(|| {
+                    body_text(body).map(|s| {
+                        matches!(s.trim().to_ascii_lowercase().as_str(), "yes" | "y" | "true" | "1")
+                    })
+                })
+                .unwrap_or(false);
+            ExtensionUiResponse::Confirm { confirmed }
+        }
+        "ask" => {
+            if let Some(raw_answers) = body.get("answers") {
+                let parsed: Vec<AskAnswer> = serde_json::from_value(raw_answers.clone())
+                    .map_err(|_| "The answers are not in the expected shape.".to_string())?;
+                ExtensionUiResponse::Ask { answers: parsed }
+            } else if let Some(data) = data {
+                ExtensionUiResponse::Ask {
+                    answers: ask_answers_from_data(pending, data)?,
+                }
+            } else {
+                let val = body_text(body).unwrap_or_default();
+                let qid = pending
+                    .questions
+                    .as_ref()
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+                    .and_then(|q| q.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("q1")
+                    .to_string();
+                ExtensionUiResponse::Ask {
+                    answers: vec![AskAnswer {
+                        id: qid,
+                        selected_options: vec![val],
+                        custom_input: None,
+                    }],
+                }
+            }
+        }
+        "form" => {
+            let fields = pending.fields.clone().unwrap_or_default();
+            let given: Map<String, Value> = match (data, body_text(body)) {
+                (Some(d), _) => d.clone(),
+                (None, Some(text)) => {
+                    let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
+                    match names.as_slice() {
+                        [only] => {
+                            let mut m = Map::new();
+                            m.insert((*only).to_string(), Value::String(text));
+                            m
+                        }
+                        [] => {
+                            return Err(
+                                "This form has no fields Eva can fill in. Answer it in the web app."
+                                    .to_string(),
+                            )
+                        }
+                        many => {
+                            return Err(format!(
+                                "This form has several fields. Send each one, for example: {}.",
+                                many.iter()
+                                    .map(|n| format!("{n}=…"))
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            ))
+                        }
+                    }
+                }
+                (None, None) => Map::new(),
+            };
+            let data = if fields.is_empty() {
+                given
+            } else {
+                normalize_form_data(&fields, &given)?
+            };
+            ExtensionUiResponse::Form { data }
+        }
+        "editor" => ExtensionUiResponse::Editor {
+            value: body_text(body).unwrap_or_default(),
+        },
+        "select" => ExtensionUiResponse::Select {
+            value: body_text(body).unwrap_or_default(),
+        },
+        _ => ExtensionUiResponse::Input {
+            value: body_text(body).unwrap_or_default(),
+        },
+    };
+    Ok(resp)
+}
+
+/// Map `{question_id: "Option label" | ["A", "B"] | "free text"}` to OMP `ask` answers.
+fn ask_answers_from_data(
+    pending: &PendingQuestion,
+    data: &Map<String, Value>,
+) -> Result<Vec<AskAnswer>, String> {
+    let fields = pending.fields.clone().unwrap_or_default();
+    let mut out = Vec::new();
+    for (key, val) in data {
+        let field = fields.iter().find(|f| f.name == *key);
+        if !fields.is_empty() && field.is_none() {
+            return Err(format!(
+                "There is no question '{key}'. Questions: {}.",
+                fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", ")
+            ));
+        }
+        let values: Vec<String> = match val {
+            Value::Array(a) => a.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+            Value::String(s) => vec![s.clone()],
+            other => vec![other.to_string()],
+        };
+        let mut selected = Vec::new();
+        let mut custom: Vec<String> = Vec::new();
+        for v in values {
+            let hit = field.and_then(|f| {
+                f.options.iter().find(|o| {
+                    o.label.eq_ignore_ascii_case(v.trim()) || o.value.eq_ignore_ascii_case(v.trim())
+                })
+            });
+            match hit {
+                Some(o) => selected.push(o.label.clone()),
+                None => custom.push(v),
+            }
+        }
+        out.push(AskAnswer {
+            id: key.clone(),
+            selected_options: selected,
+            custom_input: (!custom.is_empty()).then(|| custom.join(", ")),
+        });
+    }
+    Ok(out)
+}
+
+fn value_as_text(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Null => None,
+        _ => None,
+    }
+}
+
+/// Check form data against the parsed fields and shape it the way OMP accepts it: strings for
+/// text fields, one option value for radio/select, a list of option values for checkboxes.
+/// Labels are accepted for options, defaults fill omitted fields, and unknown or missing
+/// required fields are refused with a plain sentence.
+pub(crate) fn normalize_form_data(
+    fields: &[FormField],
+    data: &Map<String, Value>,
+) -> Result<Map<String, Value>, String> {
+    for key in data.keys() {
+        if !fields.iter().any(|f| f.name == *key) {
+            return Err(format!(
+                "This form has no field named '{key}'. Fields: {}.",
+                fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", ")
+            ));
+        }
+    }
+    let mut out = Map::new();
+    for f in fields {
+        let label = if f.label.trim().is_empty() { f.name.as_str() } else { f.label.as_str() };
+        let given = data.get(&f.name).filter(|v| !v.is_null());
+        let raw = given.cloned().or_else(|| f.value.clone());
+        let find_option = |text: &str| -> Option<String> {
+            let t = text.trim();
+            f.options
+                .iter()
+                .find(|o| o.value == t)
+                .or_else(|| {
+                    f.options.iter().find(|o| {
+                        o.value.eq_ignore_ascii_case(t) || o.label.eq_ignore_ascii_case(t)
+                    })
+                })
+                .map(|o| o.value.clone())
+        };
+        match f.kind.as_str() {
+            "radio" | "select" => {
+                let text = raw.as_ref().and_then(value_as_text).unwrap_or_default();
+                if text.trim().is_empty() {
+                    if f.required {
+                        return Err(format!("Choose an option for {label}."));
+                    }
+                    continue;
+                }
+                match find_option(&text) {
+                    Some(v) => {
+                        out.insert(f.name.clone(), Value::String(v));
+                    }
+                    None => {
+                        return Err(format!(
+                            "'{}' is not an option for {label}. Choose one of: {}.",
+                            text.trim(),
+                            f.options.iter().map(|o| o.value.as_str()).collect::<Vec<_>>().join(", ")
+                        ))
+                    }
+                }
+            }
+            "checkbox" => {
+                let items: Vec<String> = match raw {
+                    Some(Value::Array(a)) => a.iter().filter_map(value_as_text).collect(),
+                    Some(Value::Bool(true)) => f.options.first().map(|o| vec![o.value.clone()]).unwrap_or_default(),
+                    Some(Value::Bool(false)) | None | Some(Value::Null) => Vec::new(),
+                    Some(other) => {
+                        let t = value_as_text(&other).unwrap_or_default();
+                        match t.trim().to_ascii_lowercase().as_str() {
+                            "" | "false" | "no" | "off" | "0" => Vec::new(),
+                            "true" | "yes" | "on" | "1" if f.options.len() == 1 && find_option(&t).is_none() => {
+                                vec![f.options[0].value.clone()]
+                            }
+                            _ => t.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+                        }
+                    }
+                };
+                let mut chosen = Vec::new();
+                for item in items {
+                    match find_option(&item) {
+                        Some(v) => chosen.push(Value::String(v)),
+                        None => {
+                            return Err(format!(
+                                "'{item}' is not an option for {label}. Choose from: {}.",
+                                f.options.iter().map(|o| o.value.as_str()).collect::<Vec<_>>().join(", ")
+                            ))
+                        }
+                    }
+                }
+                if chosen.is_empty() && f.required {
+                    return Err(format!("Choose at least one option for {label}."));
+                }
+                out.insert(f.name.clone(), Value::Array(chosen));
+            }
+            "number" => match raw {
+                Some(Value::Number(n)) => {
+                    out.insert(f.name.clone(), Value::Number(n));
+                }
+                other => {
+                    let t = other.as_ref().and_then(value_as_text).unwrap_or_default();
+                    if t.trim().is_empty() {
+                        if f.required {
+                            return Err(format!("Fill in {label}."));
+                        }
+                        continue;
+                    }
+                    if t.trim().parse::<f64>().is_err() {
+                        return Err(format!("{label} must be a number."));
+                    }
+                    out.insert(f.name.clone(), Value::String(t.trim().to_string()));
+                }
+            },
+            _ => {
+                let t = raw.as_ref().and_then(value_as_text).unwrap_or_default();
+                if t.trim().is_empty() {
+                    if f.required {
+                        return Err(format!("Fill in {label}."));
+                    }
+                    if given.is_none() {
+                        continue;
+                    }
+                }
+                out.insert(f.name.clone(), Value::String(t));
+            }
+        }
+    }
+    Ok(out)
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -3269,6 +4590,11 @@ pub(crate) fn omp_turn_end_is_terminal(payload: &Value, queue_empty: bool) -> bo
         return true;
     }
     if event == "agent_end" {
+        // OMP 19.4 marks a pause (a retry, compaction, reminder or other continuation still to
+        // come) as `agent_end` with `isTerminal: false`; the run is not over then.
+        if payload.get("is_terminal").and_then(Value::as_bool) == Some(false) {
+            return false;
+        }
         return queue_empty;
     }
     if settled == Some(false) {
@@ -3449,7 +4775,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_init_and_recovery_marks_open_sessions_idle() {
+    fn schema_init_and_recovery_marks_open_sessions_interrupted() {
         let dir = std::env::temp_dir().join(format!(
             "eva-ws-schema-{}",
             Uuid::new_v4().simple()
@@ -3463,14 +4789,1020 @@ mod tests {
             [],
         )
         .unwrap();
+        // A turn cut off mid-stream, with one approval answered, one still waiting and a
+        // question still open.
+        for (kind, payload) in [
+            ("user_message", json!({"text": "hi"})),
+            ("approval_request", json!({"request_id": "a1", "tool_name": "bash"})),
+            ("status", json!({"state": "approval_decided", "request_id": "a1"})),
+            ("approval_request", json!({"request_id": "a2", "tool_name": "bash"})),
+            ("question", json!({"request_id": "q1", "method": "input"})),
+            ("text_delta", json!({"delta": "Hel", "message_id": "m1"})),
+            ("text_delta", json!({"delta": "lo", "message_id": "m1"})),
+        ] {
+            db_append_event(&conn, "ws_old1", kind, &payload).unwrap();
+        }
         assert_eq!(recover_interrupted(&db).unwrap(), 1);
         assert_eq!(recover_interrupted(&db).unwrap(), 0);
         let sess = db_get_session(&db, "ws_old1").unwrap().unwrap();
-        assert_eq!(sess.status, "idle");
-        let evs = db_list_events(&db, "ws_old1", 0, 10).unwrap();
-        assert_eq!(evs.len(), 1);
-        assert_eq!(evs[0].kind, "status");
-        assert_eq!(evs[0].payload["state"], "interrupted");
+        assert_eq!(sess.status, "interrupted");
+        let evs = db_list_events(&db, "ws_old1", 0, 50).unwrap();
+        let kinds: Vec<&str> = evs.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "user_message",
+                "approval_request",
+                "status",
+                "approval_request",
+                "question",
+                "assistant_text",
+                "status",
+                "session_status"
+            ]
+        );
+        assert_eq!(evs[5].payload["text"], "Hello");
+        assert_eq!(evs[5].seq, 6, "compacted text keeps the first delta's seq");
+        assert_eq!(evs[6].payload["state"], "expired");
+        assert_eq!(
+            evs[6].payload["text"],
+            "1 pending approval and 1 pending question expired when Eva restarted."
+        );
+        assert_eq!(evs[6].payload["request_ids"], json!(["a2", "q1"]));
+        assert_eq!(evs[7].payload["status"], "interrupted");
+        assert_eq!(evs[7].payload["text"], "Eva restarted while this session was open.");
+        // A second restart does not report the same requests again.
+        conn.execute("UPDATE work_sessions SET status = 'idle' WHERE id = 'ws_old1'", [])
+            .unwrap();
+        assert_eq!(recover_interrupted(&db).unwrap(), 1);
+        let evs = db_list_events(&db, "ws_old1", 0, 50).unwrap();
+        assert_eq!(evs.iter().filter(|e| e.payload["state"] == "expired").count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Lifecycle (Work Sessions contract for 0.15.1)
+    // ---------------------------------------------------------------------------------------
+
+    struct TestHome(PathBuf);
+
+    impl TestHome {
+        fn new(tag: &str) -> Self {
+            let p = std::env::temp_dir().join(format!("eva-ws-{tag}-{}", Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+
+    impl Drop for TestHome {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A manager on a fresh database with one project (`example-project`, no sandbox).
+    fn test_manager(home: &TestHome) -> (Arc<WorkSessionManager>, EvaDb, String) {
+        let proj_dir = home.0.join("example-project");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let db = EvaDb::open(home.0.join("data").join("eva.db")).unwrap();
+        let mgr = Arc::new(WorkSessionManager::new(Arc::new(EvaConfig::default()), db.clone()));
+        let projects::AddOutcome::Added(proj) =
+            projects::add_project_with_sandbox(&db, &proj_dir, Some("example-project"), false).unwrap()
+        else {
+            panic!("project not added");
+        };
+        (mgr, db, proj.id)
+    }
+
+    /// Like eva-d starting again on the same database: boot recovery, then a new manager.
+    fn restart_manager(db: &EvaDb, fake: &Path) -> Arc<WorkSessionManager> {
+        recover_interrupted(db).unwrap();
+        let mgr = Arc::new(WorkSessionManager::new(Arc::new(EvaConfig::default()), db.clone()));
+        mgr.set_test_bin("omp", fake.to_path_buf());
+        mgr
+    }
+
+    #[cfg(unix)]
+    fn write_executable(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// A small stand-in for `omp --mode rpc-ui` (protocol v1). It logs its arguments, keeps a
+    /// message count per `--session-id` (its "conversation"), and acts on the prompt text:
+    /// `fail` refuses the prompt, `/…` is handled locally, `crash` exits 7 mid-turn,
+    /// `close-stdin` stops reading, `pause` sends a non-terminal agent_end and waits for the
+    /// `gate` file; anything else is a normal turn.
+    #[cfg(unix)]
+    fn write_fake_omp(dir: &Path) -> PathBuf {
+        let path = dir.join("fake-omp");
+        let script = r#"#!/bin/sh
+DIR='@DIR@'
+echo "$*" >> "$DIR/launches.log"
+SID=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--session-id" ]; then SID="$a"; fi
+  prev="$a"
+done
+[ -n "$SID" ] || SID="fake-$$"
+mkdir -p "$DIR/state"
+ok() {
+  if [ -n "$2" ]; then
+    printf '{"type":"response","id":"%s","success":true,"data":%s}\n' "$1" "$2"
+  else
+    printf '{"type":"response","id":"%s","success":true}\n' "$1"
+  fi
+}
+printf '%s\n' '{"type":"ready","supportedProtocolVersions":[1]}'
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  type=$(printf '%s' "$line" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p')
+  case "$type" in
+    get_state)
+      n=$(cat "$DIR/state/$SID" 2>/dev/null || echo 0)
+      ok "$id" "{\"sessionId\":\"$SID\",\"messageCount\":$n}" ;;
+    prompt)
+      msg=$(printf '%s' "$line" | sed -n 's/.*"message":"\([^"]*\)".*/\1/p')
+      case "$msg" in
+        fail)
+          printf '{"type":"response","id":"%s","success":false,"error":"Model is not available"}\n' "$id" ;;
+        /*)
+          ok "$id" '{"agentInvoked":false}'
+          printf '%s\n' '{"type":"command_output","text":"Handled locally"}' ;;
+        crash)
+          ok "$id"
+          printf '%s\n' '{"type":"agent_start"}'
+          echo "starting model call" >&2
+          echo "fatal: provider unreachable" >&2
+          exit 7 ;;
+        close-stdin)
+          ok "$id"
+          exec 0<&-
+          printf '%s\n' '{"type":"agent_start"}'
+          exec sleep 30 ;;
+        pause)
+          ok "$id"
+          printf '%s\n' '{"type":"agent_start"}'
+          printf '%s\n' '{"type":"agent_end","isTerminal":false,"yielded":true}'
+          while [ ! -f "$DIR/gate" ]; do sleep 0.05; done
+          printf '%s\n' '{"type":"message_update","messageId":"m2","assistantMessageEvent":{"type":"text_delta","delta":"resumed work"}}'
+          printf '%s\n' '{"type":"agent_end","isTerminal":true}' ;;
+        *)
+          n=$(cat "$DIR/state/$SID" 2>/dev/null || echo 0)
+          echo $((n + 1)) > "$DIR/state/$SID"
+          ok "$id"
+          printf '%s\n' '{"type":"agent_start"}'
+          printf '%s\n' '{"type":"message_update","messageId":"m1","assistantMessageEvent":{"type":"text_delta","delta":"Hello "}}'
+          printf '%s\n' '{"type":"message_update","messageId":"m1","assistantMessageEvent":{"type":"text_delta","delta":"there"}}'
+          printf '%s\n' '{"type":"turn_end"}'
+          printf '%s\n' '{"type":"agent_end","isTerminal":true}' ;;
+      esac ;;
+    extension_ui_response) ;;
+    *)
+      [ -n "$id" ] && ok "$id" ;;
+  esac
+done
+"#
+        .replace("@DIR@", &dir.to_string_lossy());
+        write_executable(&path, &script);
+        path
+    }
+
+    async fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !cond() {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    fn all_events(db: &EvaDb, sid: &str) -> Vec<WorkSessionEvent> {
+        db_list_events(db, sid, 0, 100_000).unwrap()
+    }
+
+    fn status_trail(db: &EvaDb, sid: &str) -> Vec<String> {
+        all_events(db, sid)
+            .into_iter()
+            .filter(|e| e.kind == "session_status")
+            .map(|e| e.payload["status"].as_str().unwrap_or("").to_string())
+            .collect()
+    }
+
+    fn launches(dir: &Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("launches.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn omp_request(project_id: &str, prompt: Option<&str>) -> CreateWorkSessionRequest {
+        CreateWorkSessionRequest {
+            project_id: Some(project_id.to_string()),
+            harness: Some("omp".into()),
+            preset: Some("example-preset".into()),
+            trust_mode: Some("strict".into()),
+            advisor: Some(true),
+            prompt: prompt.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    fn is_idle_with_reply(mgr: &WorkSessionManager, db: &EvaDb, sid: &str, replies: usize) -> bool {
+        mgr.get_session(sid).map(|s| s.status == "idle").unwrap_or(false)
+            && all_events(db, sid).iter().filter(|e| e.kind == "assistant_text").count() >= replies
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn omp_session_resumes_after_a_restart_with_the_same_session_id_and_flags() {
+        let home = TestHome::new("resume");
+        let (mgr, db, project_id) = test_manager(&home);
+        let fake = write_fake_omp(&home.0);
+        mgr.set_test_bin("omp", fake.clone());
+
+        let created = mgr
+            .create_session("owner", omp_request(&project_id, Some("hello")))
+            .await
+            .unwrap();
+        let sid = created.id.clone();
+        wait_until("the first reply", || is_idle_with_reply(&mgr, &db, &sid, 1)).await;
+        let hsid = mgr.get_session(&sid).unwrap().harness_session_id.unwrap();
+        // Streamed text was stored as one whole message.
+        let evs = all_events(&db, &sid);
+        assert!(evs.iter().all(|e| e.kind != "text_delta"));
+        assert_eq!(
+            evs.iter().find(|e| e.kind == "assistant_text").unwrap().payload["text"],
+            "Hello there"
+        );
+
+        // eva-d stops and starts again.
+        mgr.simulate_daemon_stop().await;
+        let mgr = restart_manager(&db, &fake);
+        let s = mgr.get_session(&sid).unwrap();
+        assert_eq!(s.status, "interrupted");
+        assert!(!s.live);
+        assert!(s.resumable);
+
+        let resumed = mgr.resume_session("owner", &sid).await.unwrap();
+        assert_eq!(resumed.status, "idle");
+        assert!(resumed.live);
+        assert!(!resumed.resumable);
+        let runs = launches(&home.0);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0], runs[1], "relaunched with the same flags");
+        assert!(runs[1].contains(&format!("--session-id {hsid}")), "{}", runs[1]);
+        assert!(runs[1].contains("example-preset"), "{}", runs[1]);
+        assert!(
+            !all_events(&db, &sid).iter().any(|e| e.payload["state"] == "context_lost"),
+            "the agent found its conversation"
+        );
+        assert_eq!(
+            status_trail(&db, &sid),
+            vec!["starting", "idle", "running", "idle", "interrupted", "starting", "idle"]
+        );
+        // Resuming a live session is a no-op.
+        mgr.resume_session("owner", &sid).await.unwrap();
+        assert_eq!(launches(&home.0).len(), 2);
+
+        // Input on an interrupted session resumes it first, then delivers the message.
+        mgr.simulate_daemon_stop().await;
+        let mgr = restart_manager(&db, &fake);
+        assert_eq!(mgr.get_session(&sid).unwrap().status, "interrupted");
+        let (_, dedup, _) = mgr
+            .send_input("owner", &sid, "send", "again", Some("sub-9"))
+            .await
+            .unwrap();
+        assert!(!dedup);
+        wait_until("the reply after auto-resume", || is_idle_with_reply(&mgr, &db, &sid, 2)).await;
+        let runs = launches(&home.0);
+        assert_eq!(runs.len(), 3);
+        assert_eq!(runs[2], runs[0]);
+        assert_eq!(
+            std::fs::read_to_string(home.0.join("state").join(&hsid)).unwrap().trim(),
+            "2",
+            "both prompts reached the same harness conversation"
+        );
+
+        // When the harness lost the conversation, the session says so and goes on.
+        std::fs::remove_file(home.0.join("state").join(&hsid)).unwrap();
+        mgr.simulate_daemon_stop().await;
+        let mgr = restart_manager(&db, &fake);
+        mgr.resume_session("owner", &sid).await.unwrap();
+        assert!(all_events(&db, &sid).iter().any(|e| e.payload["state"] == "context_lost"));
+
+        // An ended session cannot be resumed.
+        mgr.end_session("owner", &sid).await.unwrap();
+        match mgr.resume_session("owner", &sid).await {
+            Err(WorkSessionError::Conflict { code, .. }) => assert_eq!(code, "session_ended"),
+            other => panic!("expected session_ended, got {other:?}"),
+        }
+        assert_eq!(status_trail(&db, &sid).last().unwrap(), "ended");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn omp_that_exits_by_itself_fails_the_session_with_its_exit_code_and_stderr() {
+        let home = TestHome::new("crash");
+        let (mgr, db, project_id) = test_manager(&home);
+        let fake = write_fake_omp(&home.0);
+        mgr.set_test_bin("omp", fake.clone());
+        let sid = mgr
+            .create_session("owner", omp_request(&project_id, None))
+            .await
+            .unwrap()
+            .id;
+        mgr.send_input("owner", &sid, "send", "crash", None).await.unwrap();
+        wait_until("the failed status", || {
+            mgr.get_session(&sid).map(|s| s.status == "failed").unwrap_or(false)
+                && mgr.get_live(&sid).is_none()
+        })
+        .await;
+        let s = mgr.get_session(&sid).unwrap();
+        assert_eq!(
+            s.last_error.as_deref(),
+            Some("omp exited with code 7: fatal: provider unreachable")
+        );
+        assert!(!s.live);
+        assert!(s.resumable);
+        assert!(mgr.get_live(&sid).is_none());
+        let evs = all_events(&db, &sid);
+        let err = evs
+            .iter()
+            .find(|e| e.kind == "error" && e.payload["exit_code"] == 7)
+            .expect("an error event with the exit code");
+        assert_eq!(
+            err.payload["stderr"],
+            json!(["starting model call", "fatal: provider unreachable"])
+        );
+        let last = evs.iter().rev().find(|e| e.kind == "session_status").unwrap();
+        assert_eq!(last.payload["status"], "failed");
+        assert_eq!(
+            last.payload["last_error"],
+            "omp exited with code 7: fatal: provider unreachable"
+        );
+
+        // A failed session can be resumed, which clears the old error.
+        let resumed = mgr.resume_session("owner", &sid).await.unwrap();
+        assert_eq!(resumed.status, "idle");
+        assert_eq!(resumed.last_error, None);
+        mgr.send_input("owner", &sid, "send", "hello", None).await.unwrap();
+        wait_until("a reply after resume", || is_idle_with_reply(&mgr, &db, &sid, 1)).await;
+        mgr.end_session("owner", &sid).await.unwrap();
+        assert_eq!(mgr.get_session(&sid).unwrap().status, "ended");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refused_prompts_and_local_commands_return_to_idle_and_retries_are_not_dropped() {
+        let home = TestHome::new("prompt-errors");
+        let (mgr, db, project_id) = test_manager(&home);
+        mgr.set_test_bin("omp", write_fake_omp(&home.0));
+        let sid = mgr
+            .create_session("owner", omp_request(&project_id, None))
+            .await
+            .unwrap()
+            .id;
+
+        // A slash command OMP handles itself starts no turn.
+        mgr.send_input("owner", &sid, "send", "/model", None).await.unwrap();
+        wait_until("the command output", || {
+            all_events(&db, &sid).iter().any(|e| e.payload["state"] == "command_output")
+        })
+        .await;
+        assert_eq!(mgr.get_session(&sid).unwrap().status, "idle");
+        assert!(all_events(&db, &sid)
+            .iter()
+            .any(|e| e.payload["state"] == "handled_without_turn"));
+
+        // A refused prompt is an error, the session is idle again, and the submission id is
+        // not remembered.
+        match mgr.send_input("owner", &sid, "send", "fail", Some("sub-1")).await {
+            Err(WorkSessionError::Conflict { code, message }) => {
+                assert_eq!(code, "rpc_error");
+                assert!(message.contains("Model is not available"), "{message}");
+            }
+            other => panic!("expected rpc_error, got {other:?}"),
+        }
+        assert_eq!(mgr.get_session(&sid).unwrap().status, "idle");
+        let not_delivered = all_events(&db, &sid)
+            .into_iter()
+            .find(|e| e.kind == "error")
+            .unwrap();
+        assert_eq!(not_delivered.payload["submission_id"], "sub-1");
+        assert!(not_delivered.payload["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("The message was not delivered."));
+
+        let (_, dedup, _) = mgr
+            .send_input("owner", &sid, "send", "hello", Some("sub-1"))
+            .await
+            .unwrap();
+        assert!(!dedup, "the retry is delivered");
+        let (_, dedup, _) = mgr
+            .send_input("owner", &sid, "send", "hello", Some("sub-1"))
+            .await
+            .unwrap();
+        assert!(dedup, "a repeat of a delivered submission is recognised");
+        wait_until("the reply", || is_idle_with_reply(&mgr, &db, &sid, 1)).await;
+        assert_eq!(
+            all_events(&db, &sid).iter().filter(|e| e.kind == "user_message").count(),
+            3,
+            "/model, fail and one hello"
+        );
+        mgr.end_session("owner", &sid).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_non_terminal_agent_end_keeps_the_turn_running() {
+        let home = TestHome::new("pause");
+        let (mgr, db, project_id) = test_manager(&home);
+        mgr.set_test_bin("omp", write_fake_omp(&home.0));
+        let sid = mgr
+            .create_session("owner", omp_request(&project_id, None))
+            .await
+            .unwrap()
+            .id;
+        mgr.send_input("owner", &sid, "send", "pause", None).await.unwrap();
+        wait_until("the paused agent_end", || {
+            all_events(&db, &sid)
+                .iter()
+                .any(|e| e.kind == "turn_end" && e.payload["is_terminal"] == false)
+        })
+        .await;
+        // Give the pump a moment; the status must stay running.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(mgr.get_session(&sid).unwrap().status, "running");
+        std::fs::write(home.0.join("gate"), "go").unwrap();
+        wait_until("the end of the run", || is_idle_with_reply(&mgr, &db, &sid, 1)).await;
+        assert_eq!(status_trail(&db, &sid), vec!["starting", "idle", "running", "idle"]);
+        mgr.end_session("owner", &sid).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_or_decision_that_cannot_be_sent_stays_pending() {
+        let home = TestHome::new("putback");
+        let (mgr, db, project_id) = test_manager(&home);
+        mgr.set_test_bin("omp", write_fake_omp(&home.0));
+        let sid = mgr
+            .create_session("owner", omp_request(&project_id, None))
+            .await
+            .unwrap()
+            .id;
+        // The fake stops reading its input, so every later write fails.
+        mgr.send_input("owner", &sid, "send", "close-stdin", None).await.unwrap();
+        wait_until("the agent to start", || {
+            all_events(&db, &sid).iter().any(|e| e.payload["text"] == "Agent started")
+        })
+        .await;
+        mgr.inject_test_pending_approval(
+            &sid,
+            PendingApproval {
+                request_id: "appr-1".into(),
+                tool_name: "bash".into(),
+                title: "Allow tool: bash\ngit push".into(),
+                detail: "git push".into(),
+                options: vec!["Approve Once".into(), "Deny".into()],
+                irreversible: false,
+                reason: "Pushing needs your approval.".into(),
+                created_at: now_iso(),
+            },
+        );
+        mgr.inject_test_pending_question(
+            &sid,
+            PendingQuestion {
+                request_id: "q-1".into(),
+                method: "input".into(),
+                title: Some("Branch?".into()),
+                message: None,
+                questions: None,
+                options: None,
+                html: None,
+                placeholder: None,
+                secret: false,
+                created_at: now_iso(),
+                text: "Branch?".into(),
+                fields: None,
+            },
+        );
+        match mgr.decide_approval("owner", &sid, "appr-1", "allow").await {
+            Err(WorkSessionError::Conflict { code, .. }) => assert_eq!(code, "rpc_error"),
+            other => panic!("expected rpc_error, got {other:?}"),
+        }
+        match mgr
+            .answer_question("owner", &sid, "q-1", &json!({ "request_id": "q-1", "answer": "main" }))
+            .await
+        {
+            Err(WorkSessionError::Conflict { code, .. }) => assert_eq!(code, "rpc_error"),
+            other => panic!("expected rpc_error, got {other:?}"),
+        }
+        let (approvals, questions, _, _) = mgr.get_live(&sid).unwrap().snapshot_details();
+        assert_eq!(approvals.len(), 1);
+        assert_eq!(questions.len(), 1);
+        let s = mgr.get_session(&sid).unwrap();
+        assert_eq!(s.status, "needs_you");
+        assert_eq!(s.pending_approvals_count, 1);
+        assert!(!all_events(&db, &sid)
+            .iter()
+            .any(|e| e.payload["state"] == "approval_decided" || e.payload["state"] == "question_answered"));
+        mgr.end_session("owner", &sid).await.unwrap();
+        assert_eq!(mgr.get_session(&sid).unwrap().status, "ended");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cli_turn_that_exits_with_an_error_reports_why_and_the_session_stays_usable() {
+        let home = TestHome::new("codex-exit");
+        let (mgr, db, project_id) = test_manager(&home);
+        let fake = home.0.join("fake-codex");
+        write_executable(
+            &fake,
+            "#!/bin/sh\ncat >/dev/null\necho 'warming up' >&2\necho 'codex: not signed in' >&2\nexit 3\n",
+        );
+        mgr.set_test_bin("codex", fake);
+        let sid = mgr
+            .create_session(
+                "owner",
+                CreateWorkSessionRequest {
+                    project_id: Some(project_id),
+                    harness: Some("codex".into()),
+                    trust_mode: Some("strict".into()),
+                    prompt: Some("hello".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .id;
+        wait_until("the failed turn", || {
+            all_events(&db, &sid)
+                .iter()
+                .any(|e| e.kind == "turn_end" && e.payload["status"] == "error")
+        })
+        .await;
+        wait_until("idle", || mgr.get_session(&sid).unwrap().status == "idle").await;
+        let s = mgr.get_session(&sid).unwrap();
+        assert!(s.live);
+        assert_eq!(
+            s.last_error.as_deref(),
+            Some("codex exited with code 3: codex: not signed in")
+        );
+        let err = all_events(&db, &sid)
+            .into_iter()
+            .find(|e| e.kind == "error")
+            .unwrap();
+        assert_eq!(err.payload["exit_code"], 3);
+        assert_eq!(err.payload["stderr"], json!(["warming up", "codex: not signed in"]));
+        mgr.end_session("owner", &sid).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_pressed_while_idle_does_not_cancel_the_next_turn() {
+        let home = TestHome::new("idle-stop");
+        let (mgr, db, project_id) = test_manager(&home);
+        let sid = mgr
+            .create_session(
+                "owner",
+                CreateWorkSessionRequest {
+                    project_id: Some(project_id),
+                    harness: Some("eva".into()),
+                    trust_mode: Some("strict".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .id;
+        assert_eq!(mgr.get_session(&sid).unwrap().status, "idle");
+        mgr.interrupt("owner", &sid).await.unwrap();
+        mgr.interrupt("owner", &sid).await.unwrap();
+        assert!(
+            !all_events(&db, &sid).iter().any(|e| e.payload["state"] == "interrupt_requested"),
+            "nothing ran, so nothing was interrupted"
+        );
+        mgr.send_input("owner", &sid, "send", "hello", None).await.unwrap();
+        wait_until("the turn end", || {
+            all_events(&db, &sid).iter().any(|e| e.kind == "turn_end")
+        })
+        .await;
+        let turn_end = all_events(&db, &sid)
+            .into_iter()
+            .find(|e| e.kind == "turn_end")
+            .unwrap();
+        assert_eq!(turn_end.payload["status"], "completed");
+        mgr.end_session("owner", &sid).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_appends_get_unique_increasing_seqs_in_db_and_on_the_wire() {
+        let home = TestHome::new("seq");
+        let (mgr, db, project_id) = test_manager(&home);
+        let sid = mgr
+            .create_session(
+                "owner",
+                CreateWorkSessionRequest {
+                    project_id: Some(project_id),
+                    harness: Some("eva".into()),
+                    trust_mode: Some("strict".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .id;
+        let live = mgr.get_live(&sid).unwrap();
+        let mut rx = live.subscribe();
+        let before = all_events(&db, &sid).len();
+        let threads: Vec<_> = (0..4)
+            .map(|t| {
+                let live = Arc::clone(&live);
+                std::thread::spawn(move || {
+                    for i in 0..60 {
+                        live.append_event("tool_update", json!({ "t": t, "i": i }));
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let mut wire = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            wire.push(ev.seq);
+        }
+        assert_eq!(wire.len(), 240);
+        assert!(wire.windows(2).all(|w| w[1] == w[0] + 1), "broadcast order follows seq");
+        let stored: Vec<i64> = all_events(&db, &sid).iter().map(|e| e.seq).collect();
+        assert_eq!(stored.len(), before + 240, "every event was saved");
+        assert!(stored.windows(2).all(|w| w[1] == w[0] + 1));
+        mgr.end_session("owner", &sid).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn status_changes_emit_one_session_status_each() {
+        let home = TestHome::new("status-events");
+        let (mgr, db, project_id) = test_manager(&home);
+        let sid = mgr
+            .create_session(
+                "owner",
+                CreateWorkSessionRequest {
+                    project_id: Some(project_id),
+                    harness: Some("eva".into()),
+                    trust_mode: Some("strict".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .id;
+        let live = mgr.get_live(&sid).unwrap();
+        live.set_status("running", None);
+        live.set_status("running", None);
+        live.set_status("needs_you", None);
+        live.set_status("idle", None);
+        live.set_status("idle", None);
+        let trail = status_trail(&db, &sid);
+        assert_eq!(trail, vec!["starting", "idle", "running", "needs_you", "idle"]);
+        let first = all_events(&db, &sid)
+            .into_iter()
+            .find(|e| e.kind == "session_status" && e.payload["status"] == "running")
+            .unwrap();
+        assert_eq!(first.payload["text"], "Working");
+        assert!(first.payload["last_error"].is_null());
+
+        mgr.end_session("owner", &sid).await.unwrap();
+        // `ended` is final: nothing moves it again.
+        live.set_status("idle", None);
+        assert_eq!(mgr.get_session(&sid).unwrap().status, "ended");
+        assert_eq!(status_trail(&db, &sid).last().unwrap(), "ended");
+        assert_eq!(status_trail(&db, &sid).iter().filter(|s| *s == "ended").count(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn eva_session_resumes_and_input_on_a_stopped_session_resumes_it() {
+        let home = TestHome::new("eva-resume");
+        let (mgr, db, project_id) = test_manager(&home);
+        let sid = mgr
+            .create_session(
+                "owner",
+                CreateWorkSessionRequest {
+                    project_id: Some(project_id),
+                    harness: Some("eva".into()),
+                    trust_mode: Some("strict".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .id;
+        mgr.simulate_daemon_stop().await;
+        assert_eq!(mgr.get_session(&sid).unwrap().status, "idle", "the stored status is left for boot recovery");
+        recover_interrupted(&db).unwrap();
+        let mgr = Arc::new(WorkSessionManager::new(Arc::new(EvaConfig::default()), db.clone()));
+        let s = mgr.get_session(&sid).unwrap();
+        assert_eq!(s.status, "interrupted");
+        assert!(s.resumable);
+        mgr.send_input("owner", &sid, "send", "hello", None).await.unwrap();
+        wait_until("the reply", || {
+            all_events(&db, &sid).iter().any(|e| e.kind == "assistant_text")
+        })
+        .await;
+        wait_until("idle", || mgr.get_session(&sid).unwrap().status == "idle").await;
+        mgr.end_session("owner", &sid).await.unwrap();
+        // Ending a session that is not live also records the change.
+        let other = mgr
+            .create_session(
+                "owner",
+                CreateWorkSessionRequest {
+                    cwd: Some(home.0.join("example-project").to_string_lossy().into_owned()),
+                    harness: Some("eva".into()),
+                    trust_mode: Some("strict".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .id;
+        mgr.simulate_daemon_stop().await;
+        recover_interrupted(&db).unwrap();
+        let mgr = Arc::new(WorkSessionManager::new(Arc::new(EvaConfig::default()), db.clone()));
+        mgr.end_session("owner", &other).await.unwrap();
+        assert_eq!(status_trail(&db, &other).last().unwrap(), "ended");
+        match mgr.send_input("owner", &other, "send", "hi", None).await {
+            Err(WorkSessionError::Conflict { code, .. }) => assert_eq!(code, "session_ended"),
+            other => panic!("expected session_ended, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn compaction_merges_each_run_of_deltas_and_keeps_true_order() {
+        let home = TestHome::new("compact");
+        let db = EvaDb::open(home.0.join("eva.db")).unwrap();
+        let conn = db.open_conn().unwrap();
+        init_schema(&conn).unwrap();
+        for (kind, payload) in [
+            ("user_message", json!({ "message": "hi" })),
+            ("text_delta", json!({ "delta": "A", "message_id": "m1" })),
+            ("thinking_delta", json!({ "delta": "T1", "message_id": "m1" })),
+            ("text_delta", json!({ "delta": "B", "message_id": "m1" })),
+            ("thinking_delta", json!({ "delta": "T2", "message_id": "m1" })),
+            ("tool_start", json!({ "tool_name": "bash" })),
+            ("text_delta", json!({ "delta": "C", "message_id": "m2" })),
+            ("text_delta", json!({ "delta": "D", "message_id": "m3" })),
+            ("text_delta", json!({ "delta": "E", "model": "example-model" })),
+        ] {
+            db_append_event(&conn, "ws_c", kind, &payload).unwrap();
+        }
+        assert_eq!(compact_text_deltas(&conn, "ws_c").unwrap(), 5);
+        assert_eq!(compact_text_deltas(&conn, "ws_c").unwrap(), 0, "nothing left to compact");
+        let evs = db_list_events(&db, "ws_c", 0, 50).unwrap();
+        let got: Vec<(i64, &str, Value)> = evs
+            .iter()
+            .map(|e| (e.seq, e.kind.as_str(), e.payload.get("text").cloned().unwrap_or(Value::Null)))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (1, "user_message", Value::Null),
+                (2, "assistant_text", json!("AB")),
+                (3, "thinking_text", json!("T1T2")),
+                (6, "tool_start", Value::Null),
+                (7, "assistant_text", json!("C")),
+                (8, "assistant_text", json!("D")),
+                (9, "assistant_text", json!("E")),
+            ]
+        );
+        assert_eq!(evs[1].payload["message_id"], "m1");
+        assert!(evs[1].payload.get("delta").is_none());
+        assert_eq!(evs[6].payload["model"], "example-model");
+    }
+
+    #[test]
+    fn non_terminal_agent_end_never_ends_the_turn() {
+        let paused = json!({
+            "status": "completed",
+            "event": "agent_end",
+            "session_settled": false,
+            "is_terminal": false,
+            "yielded": true,
+        });
+        assert!(!omp_turn_end_is_terminal(&paused, true));
+        let done = json!({
+            "status": "completed",
+            "event": "agent_end",
+            "session_settled": false,
+            "is_terminal": true,
+        });
+        assert!(omp_turn_end_is_terminal(&done, true));
+        assert!(!omp_turn_end_is_terminal(&done, false), "a queued follow-up still runs");
+        // OMP builds without the flag keep the old behaviour.
+        let legacy = json!({ "status": "completed", "event": "agent_end", "session_settled": false });
+        assert!(omp_turn_end_is_terminal(&legacy, true));
+    }
+
+    #[test]
+    fn harness_path_puts_the_binary_folder_and_tool_folders_on_path() {
+        let home = Path::new("/home/user");
+        let exists = |p: &Path| {
+            matches!(
+                p.to_str().unwrap(),
+                "/home/user/.bun/bin" | "/home/user/.local/bin" | "/usr/local/bin"
+            )
+        };
+        // Service PATH without the harness folder: binary folder first, then tool folders.
+        let path = harness_path_env(
+            Path::new("/home/user/.bun/bin/omp"),
+            Some(OsStr::new("/usr/bin:/bin")),
+            Some(home),
+            &exists,
+        )
+        .unwrap();
+        assert_eq!(
+            path,
+            OsString::from("/home/user/.bun/bin:/home/user/.local/bin:/usr/local/bin:/usr/bin:/bin")
+        );
+        // Binary folder already on PATH: missing tool folders go at the end.
+        let path = harness_path_env(
+            Path::new("/usr/local/bin/claude"),
+            Some(OsStr::new("/usr/local/bin:/usr/bin")),
+            Some(home),
+            &exists,
+        )
+        .unwrap();
+        assert_eq!(
+            path,
+            OsString::from("/usr/local/bin:/usr/bin:/home/user/.bun/bin:/home/user/.local/bin")
+        );
+        // Nothing to add: keep the inherited PATH.
+        assert_eq!(
+            harness_path_env(
+                Path::new("/usr/bin/codex"),
+                Some(OsStr::new("/usr/bin:/home/user/.bun/bin:/home/user/.local/bin:/usr/local/bin")),
+                Some(home),
+                &exists,
+            ),
+            None
+        );
+        // No PATH at all.
+        assert_eq!(
+            harness_path_env(Path::new("/opt/tools/omp"), None, None, &|_| false),
+            Some(OsString::from("/opt/tools"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_descriptions_name_the_code_or_signal_and_the_last_stderr_line() {
+        use std::os::unix::process::ExitStatusExt;
+        let code7 = std::process::ExitStatus::from_raw(7 << 8);
+        assert_eq!(
+            describe_exit("omp", Some(code7), &["first".into(), "  last line  ".into()]),
+            "omp exited with code 7: last line"
+        );
+        assert_eq!(describe_exit("omp", Some(code7), &[]), "omp exited with code 7.");
+        let killed = std::process::ExitStatus::from_raw(9);
+        assert_eq!(describe_exit("FreeHand", Some(killed), &[]), "FreeHand was stopped by signal 9.");
+        assert_eq!(describe_exit("omp", None, &[]), "omp stopped answering.");
+        let long = "x".repeat(500);
+        assert_eq!(
+            describe_exit("omp", Some(code7), &[long]).chars().count(),
+            "omp exited with code 7: ".len() + 240
+        );
+    }
+
+    fn form_question(fields: Vec<FormField>) -> PendingQuestion {
+        PendingQuestion {
+            request_id: "f-1".into(),
+            method: "form".into(),
+            title: Some("Push".into()),
+            message: None,
+            questions: None,
+            options: None,
+            html: None,
+            placeholder: None,
+            secret: false,
+            created_at: now_iso(),
+            text: "Push".into(),
+            fields: Some(fields),
+        }
+    }
+
+    #[test]
+    fn form_answers_map_to_the_omp_form_response() {
+        let html = r#"<form><p>Commit <code>b3f5a45ad3</code> is local.</p><label>Remote Git URL <input name="remote" type="text" required></label><label>Target branch <input name="branch" type="text" value="main" required></label><fieldset><legend>Push mode</legend><label><input name="mode" type="radio" value="normal" checked>Normal push (rejects non-fast-forward updates)</label><label><input name="mode" type="radio" value="force">Force push</label></fieldset><label><input type="checkbox" name="tags" value="yes"> Push tags</label><label>Retries <input type="number" name="retries"></label></form>"#;
+        let (_, fields) = crate::omp_rpc::parse_form_html(html);
+        let pending = form_question(fields.clone());
+
+        // Defaults fill omitted fields; labels pick options; values are shaped for OMP.
+        let resp = build_question_response(
+            &pending,
+            &json!({ "data": { "remote": "https://git.example.com/notes-app.git", "mode": "Force push" } }),
+        )
+        .unwrap();
+        let ExtensionUiResponse::Form { data } = resp else {
+            panic!("expected a form response");
+        };
+        assert_eq!(
+            Value::Object(data),
+            json!({
+                "remote": "https://git.example.com/notes-app.git",
+                "branch": "main",
+                "mode": "force",
+                "tags": [],
+            })
+        );
+
+        let mut given = Map::new();
+        given.insert("remote".into(), json!("r"));
+        given.insert("tags".into(), json!("true"));
+        given.insert("retries".into(), json!("3"));
+        let out = normalize_form_data(&fields, &given).unwrap();
+        assert_eq!(out["tags"], json!(["yes"]));
+        assert_eq!(out["retries"], json!("3"));
+        assert_eq!(out["mode"], json!("normal"));
+
+        // Refusals are plain sentences.
+        let err = |data: Value| {
+            build_question_response(&pending, &json!({ "data": data })).unwrap_err()
+        };
+        assert_eq!(err(json!({ "branch": "dev" })), "Fill in Remote Git URL.");
+        assert_eq!(
+            err(json!({ "remote": "r", "colour": "red" })),
+            "This form has no field named 'colour'. Fields: remote, branch, mode, tags, retries."
+        );
+        assert_eq!(
+            err(json!({ "remote": "r", "mode": "sideways" })),
+            "'sideways' is not an option for Push mode. Choose one of: normal, force."
+        );
+        assert_eq!(err(json!({ "remote": "r", "retries": "many" })), "Retries must be a number.");
+
+        // Plain text answers a one-field form; several fields need key=value.
+        let one = form_question(vec![FormField {
+            name: "branch".into(),
+            label: "Target branch".into(),
+            kind: "text".into(),
+            options: Vec::new(),
+            value: None,
+            required: true,
+        }]);
+        let ExtensionUiResponse::Form { data } =
+            build_question_response(&one, &json!({ "answer": "release" })).unwrap()
+        else {
+            panic!("expected a form response");
+        };
+        assert_eq!(data["branch"], "release");
+        assert_eq!(
+            build_question_response(&pending, &json!({ "answer": "main" })).unwrap_err(),
+            "This form has several fields. Send each one, for example: remote=… branch=… mode=… tags=… retries=…."
+        );
+        // Cancel works for every method.
+        assert!(matches!(
+            build_question_response(&pending, &json!({ "cancelled": true })).unwrap(),
+            ExtensionUiResponse::Cancelled { .. }
+        ));
+    }
+
+    #[test]
+    fn ask_answers_accept_data_keyed_by_question_id() {
+        let questions = json!([
+            { "id": "db", "question": "Which database?", "options": [{ "label": "SQLite" }, { "label": "Postgres" }] },
+            { "id": "name", "question": "Service name?" }
+        ]);
+        let pending = PendingQuestion {
+            request_id: "a-1".into(),
+            method: "ask".into(),
+            title: None,
+            message: None,
+            questions: Some(questions.clone()),
+            options: None,
+            html: None,
+            placeholder: None,
+            secret: false,
+            created_at: now_iso(),
+            text: "Which database?\nService name?".into(),
+            fields: Some(crate::omp_rpc::fields_from_ask_questions(&questions)),
+        };
+        let ExtensionUiResponse::Ask { answers } = build_question_response(
+            &pending,
+            &json!({ "data": { "db": "postgres", "name": "notes-api" } }),
+        )
+        .unwrap() else {
+            panic!("expected an ask response");
+        };
+        let db_answer = answers.iter().find(|a| a.id == "db").unwrap();
+        assert_eq!(db_answer.selected_options, vec!["Postgres".to_string()]);
+        assert_eq!(db_answer.custom_input, None);
+        let name_answer = answers.iter().find(|a| a.id == "name").unwrap();
+        assert!(name_answer.selected_options.is_empty());
+        assert_eq!(name_answer.custom_input.as_deref(), Some("notes-api"));
+        assert_eq!(
+            build_question_response(&pending, &json!({ "data": { "colour": "red" } })).unwrap_err(),
+            "There is no question 'colour'. Questions: db, name."
+        );
     }
 }

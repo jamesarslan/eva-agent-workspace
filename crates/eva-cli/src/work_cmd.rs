@@ -2,7 +2,7 @@
 //!
 //! - `eva work [--json]`
 //! - `eva work start [PROJECT] [--harness ...] [--preset ...] [--trust ...] [--advisor] [--worktree] [--attach] [--json] [PROMPT...]`
-//! - `eva session ls|show|send|queue|steer|stop|answer|allow|deny|end|attach ...`
+//! - `eva session ls|show|send|queue|steer|stop|resume|answer|allow|deny|end|attach ...`
 
 use std::io::{self, BufRead, BufReader, Write};
 use std::process::ExitCode;
@@ -142,34 +142,39 @@ pub(crate) enum SessionAction {
         id: String,
     },
 
-    /// Answer a pending question in a work session.
+    /// Start a stopped (interrupted or failed) work session again, keeping its conversation.
+    Resume {
+        /// Work session id.
+        id: String,
+    },
+
+    /// Answer a pending question: `answer <ID> [REQUEST_ID] <text>` or, for a form,
+    /// `answer <ID> [REQUEST_ID] name=value ...`. With no answer it shows the question.
     Answer {
         /// Work session id.
         id: String,
-        /// Pending question request id.
-        request_id: String,
-        /// Answer text.
-        #[arg(required = true)]
-        answer: Vec<String>,
+        /// The question's request id (optional when one question is waiting), then the answer.
+        /// Put `--` before an answer that starts with a dash.
+        args: Vec<String>,
     },
 
-    /// Approve a pending tool request in a work session.
+    /// Approve a pending tool request. With no request id, acts on the only one waiting.
     Allow {
-        /// Work session id.
-        id: String,
+        /// Work session id (optional when only one session needs you).
+        id: Option<String>,
         /// Pending approval request id.
-        request_id: String,
+        request_id: Option<String>,
         /// Allow similar requests for the rest of this session.
         #[arg(long)]
         session: bool,
     },
 
-    /// Deny a pending tool request in a work session.
+    /// Deny a pending tool request. With no request id, acts on the only one waiting.
     Deny {
-        /// Work session id.
-        id: String,
+        /// Work session id (optional when only one session needs you).
+        id: Option<String>,
         /// Pending approval request id.
-        request_id: String,
+        request_id: Option<String>,
     },
 
     /// End a work session cleanly.
@@ -182,9 +187,9 @@ pub(crate) enum SessionAction {
     Attach {
         /// Work session id.
         id: String,
-        /// Replay events after this sequence number (default: 0).
-        #[arg(long, default_value_t = 0)]
-        after: u64,
+        /// Replay every event after this sequence number instead of the latest ones.
+        #[arg(long)]
+        after: Option<u64>,
     },
 }
 
@@ -278,21 +283,18 @@ pub(crate) fn run_session_with(
             cmd_session_input(api.as_ref(), &id, "steer", &message.join(" "), json)
         }
         SessionAction::Stop { id } => cmd_session_stop(api.as_ref(), &id, json),
-        SessionAction::Answer {
-            id,
-            request_id,
-            answer,
-        } => cmd_session_answer(api.as_ref(), &id, &request_id, &answer.join(" "), json),
+        SessionAction::Resume { id } => cmd_session_resume(api.as_ref(), &id, json, style),
+        SessionAction::Answer { id, args } => cmd_session_answer(api.as_ref(), &id, &args, json),
         SessionAction::Allow {
             id,
             request_id,
             session,
         } => {
             let decision = if session { "allow_session" } else { "allow" };
-            cmd_session_decide(api.as_ref(), &id, &request_id, decision, json)
+            cmd_session_decide(api.as_ref(), id.as_deref(), request_id.as_deref(), decision, json)
         }
         SessionAction::Deny { id, request_id } => {
-            cmd_session_decide(api.as_ref(), &id, &request_id, "deny", json)
+            cmd_session_decide(api.as_ref(), id.as_deref(), request_id.as_deref(), "deny", json)
         }
         SessionAction::End { id } => cmd_session_end(api.as_ref(), &id, json),
         SessionAction::Attach { id, after } => {
@@ -503,16 +505,52 @@ fn render_work_hub(body: &Value, base_url: &str, style: &Style) -> Vec<String> {
     lines
 }
 
+/// Events loaded by `show` and `attach`: the newest ones (contract §3).
+const SESSION_TAIL_EVENTS: usize = 300;
+
+/// Plain words for a session's status (contract §8): working, needs you, idle,
+/// interrupted (with the resume command), failed: <reason>, ended.
+fn status_words(s: &Value, max_reason: usize) -> String {
+    let id = str_of(s, &["id", "session_id"]);
+    match str_of(s, &["status", "state"]) {
+        "running" | "streaming" | "active" | "working" => "working".to_string(),
+        "needs_you" | "waiting" | "needs_approval" | "needs_answer" => "needs you".to_string(),
+        "interrupted" => {
+            if bool_of(s, &["resumable"]) == Some(false) || id.is_empty() {
+                "interrupted".to_string()
+            } else {
+                format!("interrupted — run `eva session resume {id}`")
+            }
+        }
+        "failed" | "error" => {
+            let reason = str_of(s, &["last_error", "error"]);
+            if reason.is_empty() {
+                "failed".to_string()
+            } else {
+                format!("failed: {}", truncate_single_line(reason, max_reason))
+            }
+        }
+        "stopped" => "ended".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn styled_status_words(s: &Value, max_reason: usize, style: &Style) -> String {
+    let words = status_words(s, max_reason);
+    match str_of(s, &["status", "state"]) {
+        "running" | "streaming" | "active" | "working" | "starting" => style.green(&words),
+        "needs_you" | "waiting" | "needs_approval" | "needs_answer" | "interrupted" => {
+            style.yellow(&words)
+        }
+        "failed" | "error" => style.red(&words),
+        "ended" | "stopped" => style.dim(&words),
+        _ => words,
+    }
+}
+
 fn format_session_row(s: &Value, base_url: &str, style: &Style) -> String {
     let id = str_of(s, &["id", "session_id"]);
-    let status = str_of(s, &["status", "state"]);
-    let status_styled = match status {
-        "running" | "streaming" | "active" => style.green(status),
-        "waiting" | "needs_approval" | "needs_answer" | "needs_you" => style.yellow(status),
-        "error" | "failed" => style.red(status),
-        "ended" | "stopped" => style.dim(status),
-        other => other.to_string(),
-    };
+    let status_styled = styled_status_words(s, 80, style);
     let project = str_of(s, &["project_name", "project", "project_id"]);
     let harness = str_of(s, &["harness"]);
     let preset = str_of(s, &["preset"]);
@@ -680,7 +718,7 @@ fn cmd_work_start(
         }
         let stdin = Box::new(BufReader::new(io::stdin()));
         let out: Arc<Mutex<dyn Write + Send>> = Arc::new(Mutex::new(io::stdout()));
-        return cmd_session_attach_with(api, &id, 0, json, style, stdin, out, true);
+        return cmd_session_attach_with(api, &id, None, json, style, stdin, out, true);
     }
 
     Ok(ExitCode::SUCCESS)
@@ -719,6 +757,7 @@ fn render_session_show(body: &Value, base_url: &str, style: &Style) -> Vec<Strin
     let sess = extract_session_obj(body);
     let id = str_of(sess, &["id", "session_id"]);
     let status = str_of(sess, &["status", "state"]);
+    let status_line = styled_status_words(sess, 200, style);
     let project = str_of(sess, &["project_name", "project", "project_id"]);
     let folder = str_of(sess, &["folder", "cwd", "project_folder"]);
     let harness = str_of(sess, &["harness"]);
@@ -731,7 +770,10 @@ fn render_session_show(body: &Value, base_url: &str, style: &Style) -> Vec<Strin
     let mut lines = Vec::new();
     lines.push(format!("Session:   {id}"));
     if !status.is_empty() {
-        lines.push(format!("Status:    {status}"));
+        lines.push(format!("Status:    {status_line}"));
+    }
+    if status == "failed" && bool_of(sess, &["resumable"]) == Some(true) {
+        lines.push(format!("Resume:    eva session resume {id}"));
     }
     if !project.is_empty() {
         lines.push(format!("Project:   {project}"));
@@ -799,8 +841,14 @@ fn render_session_show(body: &Value, base_url: &str, style: &Style) -> Vec<Strin
     if let Some(questions) = body.get("pending_questions").and_then(Value::as_array) {
         for req in questions {
             let req_id = str_of(req, &["request_id", "id"]);
-            let prompt = str_of(req, &["title", "message", "prompt"]);
-            waiting_lines.push(format!("  [question] {req_id}: {}", truncate_single_line(prompt, 90)));
+            let prompt = question_text(req);
+            waiting_lines.push(format!("  [question] {req_id}: {}", truncate_single_line(&prompt, 90)));
+            if let Some(fields) = req.get("fields").and_then(Value::as_array).filter(|f| !f.is_empty()) {
+                for line in field_lines(fields) {
+                    waiting_lines.push(format!("  {line}"));
+                }
+                waiting_lines.push(format!("    Answer: {}", answer_example(id, req_id, fields)));
+            }
         }
     }
     if waiting_lines.is_empty() {
@@ -843,7 +891,7 @@ fn render_session_show(body: &Value, base_url: &str, style: &Style) -> Vec<Strin
     if let Some(events) = body.get("events").and_then(Value::as_array) {
         if !events.is_empty() {
             lines.push(String::new());
-            lines.push(format!("Recent events ({}):", events.len()));
+            lines.push(format!("Recent events ({} of {}):", events.len().min(20), events.len()));
             let mut renderer = EventRenderer::new(false);
             let mut rendered = Vec::new();
             for ev in events.iter().rev().take(20).rev() {
@@ -865,7 +913,10 @@ fn cmd_session_show(
     json: bool,
     style: &Style,
 ) -> io::Result<ExitCode> {
-    let path = format!("/api/local/work-sessions/{}", encode_segment(id));
+    let path = format!(
+        "/api/local/work-sessions/{}?tail={SESSION_TAIL_EVENTS}",
+        encode_segment(id)
+    );
     let body = match api.get_json(&path) {
         Ok(b) => b,
         Err(err) => return emit_error(&map_work_error(err), json, 1),
@@ -927,29 +978,402 @@ fn cmd_session_stop(api: &dyn WorkApi, id: &str, json: bool) -> io::Result<ExitC
     }
 }
 
+fn cmd_session_resume(api: &dyn WorkApi, id: &str, json: bool, style: &Style) -> io::Result<ExitCode> {
+    let path = format!("/api/local/work-sessions/{}/resume", encode_segment(id));
+    match api.post_json(&path, &json!({})) {
+        Ok(res) => {
+            if json {
+                return print_json(&res);
+            }
+            let sess = extract_session_obj(&res);
+            out_line(&format!(
+                "Resumed work session {id}: {}.",
+                styled_status_words(sess, 200, style)
+            ))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(err) => emit_error(&map_work_error(err), json, 1),
+    }
+}
+
+/// A command-line problem with its exit code (1: nothing to act on, 2: be more specific).
+type Pick<T> = Result<T, (String, u8)>;
+
+fn session_detail_path(id: &str) -> String {
+    // One event is enough: only the session and its pending requests are needed.
+    format!("/api/local/work-sessions/{}?tail=1", encode_segment(id))
+}
+
+fn approvals_of(detail: &Value) -> Vec<Value> {
+    detail
+        .get("pending_approvals")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn approval_summary(a: &Value) -> String {
+    truncate_single_line(
+        str_of(a, &["summary", "command", "detail", "title", "tool_name"]),
+        72,
+    )
+}
+
+/// Find the approval to decide: the one named, the only one in the session, or the only one
+/// waiting anywhere when no session is named (contract §8).
+fn resolve_approval(
+    api: &dyn WorkApi,
+    id: Option<&str>,
+    request_id: Option<&str>,
+    verb: &str,
+) -> Pick<(String, String)> {
+    let id = id.map(str::trim).filter(|s| !s.is_empty());
+    let request_id = request_id.map(str::trim).filter(|s| !s.is_empty());
+    match (id, request_id) {
+        (Some(sid), Some(rid)) => Ok((sid.to_string(), rid.to_string())),
+        (Some(sid), None) => match api.get_json(&session_detail_path(sid)) {
+            Ok(detail) => {
+                let approvals = approvals_of(&detail);
+                match approvals.as_slice() {
+                    [] => Err((format!("Session {sid} has no approval waiting."), 1)),
+                    [only] => Ok((sid.to_string(), str_of(only, &["request_id", "id"]).to_string())),
+                    many => {
+                        let mut msg = format!(
+                            "Session {sid} has {} approvals waiting. Name one:",
+                            many.len()
+                        );
+                        for a in many {
+                            msg.push_str(&format!(
+                                "\n  eva session {verb} {sid} {}   {}",
+                                str_of(a, &["request_id", "id"]),
+                                approval_summary(a)
+                            ));
+                        }
+                        Err((msg, 2))
+                    }
+                }
+            }
+            // The single word may be a request id rather than a session id.
+            Err(DaemonError::NotFound { message }) => {
+                let hub = api.get_json("/api/local/work-sessions").unwrap_or_default();
+                let hit = needs_you_approvals(&hub)
+                    .into_iter()
+                    .find(|a| str_of(a, &["request_id", "id"]) == sid);
+                match hit {
+                    Some(a) => Ok((
+                        str_of(&a, &["session_id", "session"]).to_string(),
+                        sid.to_string(),
+                    )),
+                    None => Err((
+                        map_work_error(DaemonError::NotFound { message }),
+                        1,
+                    )),
+                }
+            }
+            Err(err) => Err((map_work_error(err), 1)),
+        },
+        (None, _) => {
+            let hub = match api.get_json("/api/local/work-sessions") {
+                Ok(h) => h,
+                Err(err) => return Err((map_work_error(err), 1)),
+            };
+            let approvals = needs_you_approvals(&hub);
+            match approvals.as_slice() {
+                [] => Err(("Nothing is waiting for your approval.".to_string(), 1)),
+                [only] => Ok((
+                    str_of(only, &["session_id", "session"]).to_string(),
+                    str_of(only, &["request_id", "id"]).to_string(),
+                )),
+                many => {
+                    let mut msg = format!("{} approvals are waiting. Name one:", many.len());
+                    for a in many {
+                        msg.push_str(&format!(
+                            "\n  eva session {verb} {} {}   {}",
+                            str_of(a, &["session_id", "session"]),
+                            str_of(a, &["request_id", "id"]),
+                            approval_summary(a)
+                        ));
+                    }
+                    Err((msg, 2))
+                }
+            }
+        }
+    }
+}
+
+fn needs_you_approvals(hub: &Value) -> Vec<Value> {
+    hub.get("needs_you")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter(|i| str_of(i, &["kind", "type"]).contains("approval"))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The plain question text (contract §4), falling back to older fields.
+fn question_text(q: &Value) -> String {
+    let text = str_of(q, &["text"]);
+    let title = str_of(q, &["title"]);
+    let message = str_of(q, &["message", "prompt", "question"]);
+    if !text.is_empty() {
+        if !title.is_empty() && title != text && !text.starts_with(title) {
+            return format!("{title}: {text}");
+        }
+        return text.to_string();
+    }
+    if !title.is_empty() && !message.is_empty() && title != message {
+        format!("{title}: {message}")
+    } else if !message.is_empty() {
+        message.to_string()
+    } else if !title.is_empty() {
+        title.to_string()
+    } else {
+        "The agent has a question.".to_string()
+    }
+}
+
+fn field_default(f: &Value) -> String {
+    match f.get("value") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(","),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::Bool(b)) => b.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// One line per form field (and one per option), for `show` and `answer`.
+fn field_lines(fields: &[Value]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for f in fields {
+        let name = str_of(f, &["name"]);
+        let label = str_of(f, &["label"]);
+        let kind = str_of(f, &["kind"]);
+        let mut notes = Vec::new();
+        match kind {
+            "radio" | "select" => notes.push("choose one".to_string()),
+            "checkbox" => notes.push("choose any, comma separated".to_string()),
+            "number" => notes.push("a number".to_string()),
+            _ => {}
+        }
+        if bool_of(f, &["required"]) == Some(true) {
+            notes.push("required".to_string());
+        }
+        let default = field_default(f);
+        if !default.is_empty() {
+            notes.push(format!("default {default}"));
+        }
+        let mut line = format!("  {name}");
+        if !label.is_empty() && label != name {
+            line.push_str(&format!(" — {label}"));
+        }
+        if !notes.is_empty() {
+            line.push_str(&format!(" ({})", notes.join("; ")));
+        }
+        lines.push(line);
+        if let Some(options) = f.get("options").and_then(Value::as_array) {
+            for o in options {
+                let value = str_of(o, &["value"]);
+                let olabel = str_of(o, &["label"]);
+                if olabel.is_empty() || olabel == value {
+                    lines.push(format!("      {value}"));
+                } else {
+                    lines.push(format!("      {value}  {}", truncate_single_line(olabel, 72)));
+                }
+            }
+        }
+    }
+    lines
+}
+
+fn shell_word(raw: &str) -> String {
+    if !raw.is_empty()
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:@,+=%".contains(c))
+    {
+        raw.to_string()
+    } else {
+        format!("'{}'", raw.replace('\'', "'\\''"))
+    }
+}
+
+/// `eva session answer <ID> <REQ> name=value ...` with defaults filled in.
+fn answer_example(session_id: &str, request_id: &str, fields: &[Value]) -> String {
+    let mut parts = vec![format!("eva session answer {session_id} {request_id}")];
+    for f in fields {
+        let name = str_of(f, &["name"]);
+        let default = field_default(f);
+        let value = if !default.is_empty() {
+            default
+        } else {
+            f.get("options")
+                .and_then(Value::as_array)
+                .and_then(|o| o.first())
+                .map(|o| str_of(o, &["value"]).to_string())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "…".to_string())
+        };
+        if value == "…" {
+            parts.push(format!("{name}=…"));
+        } else {
+            parts.push(shell_word(&format!("{name}={value}")));
+        }
+    }
+    parts.join(" ")
+}
+
+fn question_help_lines(session_id: &str, request_id: &str, q: &Value) -> Vec<String> {
+    let mut lines = vec![format!("[question {request_id}] {}", question_text(q))];
+    let fields = q
+        .get("fields")
+        .and_then(Value::as_array)
+        .filter(|f| !f.is_empty());
+    if let Some(fields) = fields {
+        lines.push("Fields:".to_string());
+        lines.extend(field_lines(fields));
+        lines.push(format!("Answer: {}", answer_example(session_id, request_id, fields)));
+    } else {
+        if let Some(options) = q.get("options").and_then(Value::as_array) {
+            for (i, o) in options.iter().enumerate() {
+                let label = o.as_str().unwrap_or_else(|| str_of(o, &["label", "value"]));
+                lines.push(format!("  {}. {label}", i + 1));
+            }
+        }
+        let hint = if str_of(q, &["method"]) == "confirm" {
+            "yes|no"
+        } else {
+            "<your answer>"
+        };
+        lines.push(format!("Answer: eva session answer {session_id} {request_id} {hint}"));
+    }
+    lines
+}
+
+fn is_field_name(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']'))
+}
+
+/// The `/answer` body: `{"data": {...}}` when every word is `name=value` for a question with
+/// fields, otherwise `{"answer": "<text>"}`.
+fn build_answer_body(question: &Value, request_id: &str, words: &[String]) -> Result<Value, String> {
+    let fields: Vec<&str> = question
+        .get("fields")
+        .and_then(Value::as_array)
+        .map(|f| f.iter().map(|x| str_of(x, &["name"])).collect())
+        .unwrap_or_default();
+    let pairs: Option<Vec<(&str, &str)>> = words
+        .iter()
+        .map(|w| w.split_once('=').filter(|(k, _)| is_field_name(k.trim())))
+        .collect();
+    if let (false, Some(pairs)) = (fields.is_empty(), pairs.filter(|p| !p.is_empty())) {
+        let mut data = serde_json::Map::new();
+        for (key, value) in pairs {
+            let key = key.trim();
+            if !fields.contains(&key) {
+                return Err(format!(
+                    "This question has no field '{key}'. Fields: {}.",
+                    fields.join(", ")
+                ));
+            }
+            match data.get_mut(key) {
+                Some(Value::Array(items)) => items.push(json!(value)),
+                Some(prev) => *prev = json!([prev.clone(), value]),
+                None => {
+                    data.insert(key.to_string(), json!(value));
+                }
+            }
+        }
+        return Ok(json!({ "request_id": request_id, "data": data }));
+    }
+    let text = words.join(" ").trim().to_string();
+    if text.is_empty() {
+        return Err("Give an answer.".to_string());
+    }
+    Ok(json!({ "request_id": request_id, "answer": text }))
+}
+
 fn cmd_session_answer(
     api: &dyn WorkApi,
     id: &str,
-    request_id: &str,
-    answer: &str,
+    args: &[String],
     json: bool,
 ) -> io::Result<ExitCode> {
-    let trimmed_req = request_id.trim();
-    let trimmed_ans = answer.trim();
-    if trimmed_req.is_empty() || trimmed_ans.is_empty() {
-        return emit_error("Provide both a request id and an answer.", json, 2);
-    }
-    let path = format!("/api/local/work-sessions/{}/answer", encode_segment(id));
-    let body = json!({
-        "request_id": trimmed_req,
-        "answer": trimmed_ans,
+    let detail = match api.get_json(&session_detail_path(id)) {
+        Ok(d) => d,
+        Err(err) => return emit_error(&map_work_error(err), json, 1),
+    };
+    let listed = detail.get("pending_questions").and_then(Value::as_array);
+    let questions = listed.cloned().unwrap_or_default();
+    let named = args.first().and_then(|a| {
+        questions
+            .iter()
+            .find(|q| str_of(q, &["request_id", "id"]) == a.trim())
     });
+    let (request_id, question, words): (String, Value, &[String]) = if let Some(q) = named {
+        (str_of(q, &["request_id", "id"]).to_string(), q.clone(), &args[1..])
+    } else if questions.len() == 1 {
+        let q = &questions[0];
+        (str_of(q, &["request_id", "id"]).to_string(), q.clone(), args)
+    } else if questions.is_empty() {
+        if listed.is_none() && args.len() >= 2 {
+            // A daemon that does not list questions: `<REQUEST_ID> <ANSWER...>`.
+            (args[0].trim().to_string(), json!({}), &args[1..])
+        } else {
+            return emit_error(
+                &format!("Nothing in session {id} is waiting for an answer."),
+                json,
+                1,
+            );
+        }
+    } else {
+        let mut msg = format!(
+            "Session {id} has {} questions waiting. Name one:",
+            questions.len()
+        );
+        for q in &questions {
+            msg.push_str(&format!(
+                "\n  eva session answer {id} {} …   {}",
+                str_of(q, &["request_id", "id"]),
+                truncate_single_line(&question_text(q), 72)
+            ));
+        }
+        return emit_error(&msg, json, 2);
+    };
+
+    if words.iter().all(|w| w.trim().is_empty()) {
+        // No answer yet: show the question and how to answer it.
+        if json {
+            let _ = print_json(&question)?;
+        } else {
+            for line in question_help_lines(id, &request_id, &question) {
+                out_line(&line)?;
+            }
+        }
+        return Ok(ExitCode::from(2));
+    }
+    let body = match build_answer_body(&question, &request_id, words) {
+        Ok(b) => b,
+        Err(msg) => return emit_error(&msg, json, 2),
+    };
+    let path = format!("/api/local/work-sessions/{}/answer", encode_segment(id));
     match api.post_json(&path, &body) {
         Ok(res) => {
             if json {
                 return print_json(&res);
             }
-            out_line(&format!("Answered request {trimmed_req} in session {id}."))?;
+            out_line(&format!("Answered request {request_id} in session {id}."))?;
             Ok(ExitCode::SUCCESS)
         }
         Err(err) => emit_error(&map_work_error(err), json, 1),
@@ -958,18 +1382,19 @@ fn cmd_session_answer(
 
 fn cmd_session_decide(
     api: &dyn WorkApi,
-    id: &str,
-    request_id: &str,
+    id: Option<&str>,
+    request_id: Option<&str>,
     decision: &str,
     json: bool,
 ) -> io::Result<ExitCode> {
-    let trimmed_req = request_id.trim();
-    if trimmed_req.is_empty() {
-        return emit_error("Request id cannot be empty.", json, 2);
-    }
-    let path = format!("/api/local/work-sessions/{}/decide", encode_segment(id));
+    let verb = if decision == "deny" { "deny" } else { "allow" };
+    let (sid, rid) = match resolve_approval(api, id, request_id, verb) {
+        Ok(pair) => pair,
+        Err((msg, code)) => return emit_error(&msg, json, code),
+    };
+    let path = format!("/api/local/work-sessions/{}/decide", encode_segment(&sid));
     let body = json!({
-        "request_id": trimmed_req,
+        "request_id": rid,
         "decision": decision,
     });
     match api.post_json(&path, &body) {
@@ -982,7 +1407,7 @@ fn cmd_session_decide(
                 "allow" => "Allowed",
                 _ => "Denied",
             };
-            out_line(&format!("{verb}: request {trimmed_req} in session {id}."))?;
+            out_line(&format!("{verb}: request {rid} in session {sid}."))?;
             Ok(ExitCode::SUCCESS)
         }
         Err(err) => emit_error(&map_work_error(err), json, 1),
@@ -1224,7 +1649,8 @@ impl EventRenderer {
                 .or_else(|| event.get("data"))
                 .unwrap_or(event);
             if kind == "session_ended"
-                || (kind == "status" && str_of(payload, &["status", "state"]) == "ended")
+                || (matches!(kind, "status" | "session_status")
+                    && str_of(payload, &["status", "state"]) == "ended")
             {
                 return Ok(RenderOutcome::SessionEnded);
             }
@@ -1269,6 +1695,50 @@ impl EventRenderer {
                     self.in_thinking = true;
                 }
                 Ok(RenderOutcome::Busy(true))
+            }
+            // A finished message, stored once its turn ended (contract §3).
+            "assistant_text" => {
+                self.break_line(out)?;
+                let text = str_of(payload, &["text"]);
+                if !text.is_empty() {
+                    writeln!(out, "{}", text.trim_end())?;
+                    out.flush()?;
+                }
+                Ok(RenderOutcome::Continue)
+            }
+            "thinking_text" => {
+                self.break_line(out)?;
+                writeln!(out, "{}", style.dim("[thought]"))?;
+                out.flush()?;
+                Ok(RenderOutcome::Continue)
+            }
+            "session_status" => {
+                let status = str_of(payload, &["status", "state"]);
+                match status {
+                    "ended" => {
+                        self.break_line(out)?;
+                        writeln!(out, "{}", style.dim("[session ended]"))?;
+                        out.flush()?;
+                        Ok(RenderOutcome::SessionEnded)
+                    }
+                    "interrupted" | "failed" => {
+                        self.break_line(out)?;
+                        let mut s = payload.clone();
+                        if let (Some(obj), Some(id)) = (
+                            s.as_object_mut(),
+                            event.get("session_id").and_then(Value::as_str),
+                        ) {
+                            obj.insert("id".to_string(), json!(id));
+                        }
+                        let words = status_words(&s, 200);
+                        writeln!(out, "{}", style.yellow(&format!("[session {words}]")))?;
+                        out.flush()?;
+                        Ok(RenderOutcome::Busy(false))
+                    }
+                    "needs_you" => Ok(RenderOutcome::Busy(false)),
+                    "running" | "starting" => Ok(RenderOutcome::Busy(true)),
+                    _ => Ok(RenderOutcome::Busy(false)),
+                }
             }
             "tool_start" | "tool_call" => {
                 self.break_line(out)?;
@@ -1523,7 +1993,13 @@ impl EventRenderer {
             }
             "status" => {
                 let state = str_of(payload, &["status", "state"]);
-                let msg = str_of(payload, &["message", "detail"]);
+                // Notes worth reading carry their sentence in `text`; routine progress notes
+                // ("Working", "Agent started") are not repeated.
+                let msg = match state {
+                    "expired" | "context_lost" | "handled_without_turn" | "command_output"
+                    | "notify" | "warning" | "error" => str_of(payload, &["text", "message", "detail"]),
+                    _ => str_of(payload, &["message", "detail"]),
+                };
                 if state == "ended" {
                     self.break_line(out)?;
                     writeln!(out, "{}", style.dim("[session ended]"))?;
@@ -1590,17 +2066,84 @@ Commands while attached:
   /detach                       Detach cleanly (session keeps running on Eva's daemon)
   /help                         Show this help";
 
+/// Load the newest events of a session, print them, and say where the live stream should
+/// continue. Returns `None` when the session is not live (nothing more will happen until it is
+/// resumed) or the daemon could not be asked.
+fn attach_tail(
+    api: &dyn WorkApi,
+    id: &str,
+    json: bool,
+    style: &Style,
+    out: &Arc<Mutex<dyn Write + Send>>,
+) -> Result<Option<u64>, String> {
+    let path = format!(
+        "/api/local/work-sessions/{}?tail={SESSION_TAIL_EVENTS}",
+        encode_segment(id)
+    );
+    let body = api.get_json(&path).map_err(map_work_error)?;
+    let events = body
+        .get("events")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if let Ok(mut w) = out.lock() {
+        let mut renderer = EventRenderer::new(json);
+        if !json && body.get("events_has_more_before").and_then(Value::as_bool) == Some(true) {
+            let _ = writeln!(
+                w,
+                "{}",
+                style.dim("Showing the latest events. Earlier ones are in the web app.")
+            );
+        }
+        for ev in &events {
+            let _ = renderer.render_value(ev, None, &mut *w, style);
+        }
+        let _ = renderer.finish_line(&mut *w);
+    }
+    let last_seq = body
+        .get("events_last_seq")
+        .and_then(Value::as_u64)
+        .or_else(|| events.iter().filter_map(|e| e["seq"].as_u64()).max())
+        .unwrap_or(0);
+    let sess = extract_session_obj(&body);
+    // Older daemons do not say whether a session is live: stream anyway.
+    let live = bool_of(sess, &["live"]).unwrap_or(true) && str_of(sess, &["status"]) != "ended";
+    if !live {
+        let words = status_words(sess, 200);
+        if json {
+            if let Ok(mut w) = out.lock() {
+                let _ = writeln!(w, "{}", json!({ "kind": "attach_closed", "session": sess }));
+            }
+        } else if let Ok(mut w) = out.lock() {
+            let _ = writeln!(w, "Session {id} is not running ({words}).");
+            let _ = w.flush();
+        }
+        return Ok(None);
+    }
+    Ok(Some(last_seq))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_session_attach_with(
     api: Arc<dyn WorkApi>,
     id: &str,
-    after: u64,
+    after: Option<u64>,
     json: bool,
     style: &Style,
     stdin: Box<dyn BufRead + Send>,
     out: Arc<Mutex<dyn Write + Send>>,
     install_ctrlc: bool,
 ) -> io::Result<ExitCode> {
+    // Load the tail first and stream only what comes after it (contract §3); `--after` replays
+    // from a given point instead.
+    let after = match after {
+        Some(a) => a,
+        None => match attach_tail(api.as_ref(), id, json, style, &out) {
+            Ok(Some(last_seq)) => last_seq,
+            Ok(None) => return Ok(ExitCode::SUCCESS),
+            Err(msg) => return emit_error(&msg, json, 1),
+        },
+    };
     let sse_path = format!(
         "/api/local/work-sessions/{}/events?after={after}",
         encode_segment(id)
@@ -2274,8 +2817,7 @@ mod tests {
                 api.clone(),
                 SessionAction::Answer {
                     id: "ws_1".into(),
-                    request_id: "q_1".into(),
-                    answer: vec!["yes".into()],
+                    args: vec!["q_1".into(), "yes".into()],
                 },
                 false,
                 &style,
@@ -2287,8 +2829,8 @@ mod tests {
             run_session_with(
                 api.clone(),
                 SessionAction::Allow {
-                    id: "ws_1".into(),
-                    request_id: "a_1".into(),
+                    id: Some("ws_1".into()),
+                    request_id: Some("a_1".into()),
                     session: false,
                 },
                 false,
@@ -2301,8 +2843,8 @@ mod tests {
             run_session_with(
                 api.clone(),
                 SessionAction::Allow {
-                    id: "ws_1".into(),
-                    request_id: "a_2".into(),
+                    id: Some("ws_1".into()),
+                    request_id: Some("a_2".into()),
                     session: true,
                 },
                 false,
@@ -2315,8 +2857,8 @@ mod tests {
             run_session_with(
                 api.clone(),
                 SessionAction::Deny {
-                    id: "ws_1".into(),
-                    request_id: "a_3".into(),
+                    id: Some("ws_1".into()),
+                    request_id: Some("a_3".into()),
                 },
                 false,
                 &style,
@@ -2330,8 +2872,14 @@ mod tests {
             ExitCode::SUCCESS
         );
 
+        assert_eq!(
+            run_session_with(api.clone(), SessionAction::Resume { id: "ws_1".into() }, false, &style)
+                .unwrap(),
+            ExitCode::SUCCESS
+        );
+
         let calls = api.calls.lock().unwrap().clone();
-        assert_eq!(calls.len(), 9);
+        assert_eq!(calls.len(), 11);
         assert_eq!(calls[0].1, "/api/local/work-sessions/ws_1/input");
         assert_eq!(calls[0].2.as_ref().unwrap()["mode"], "send");
         assert_eq!(calls[0].2.as_ref().unwrap()["message"], "hello there");
@@ -2344,31 +2892,35 @@ mod tests {
 
         assert_eq!(calls[3].1, "/api/local/work-sessions/ws_1/interrupt");
 
-        assert_eq!(calls[4].1, "/api/local/work-sessions/ws_1/answer");
-        assert_eq!(
-            calls[4].2,
-            Some(json!({ "request_id": "q_1", "answer": "yes" }))
-        );
-
-        assert_eq!(calls[5].1, "/api/local/work-sessions/ws_1/decide");
+        // `answer` looks up the waiting question first.
+        assert_eq!(calls[4].0, "GET");
+        assert_eq!(calls[4].1, "/api/local/work-sessions/ws_1?tail=1");
+        assert_eq!(calls[5].1, "/api/local/work-sessions/ws_1/answer");
         assert_eq!(
             calls[5].2,
-            Some(json!({ "request_id": "a_1", "decision": "allow" }))
+            Some(json!({ "request_id": "q_1", "answer": "yes" }))
         );
 
         assert_eq!(calls[6].1, "/api/local/work-sessions/ws_1/decide");
         assert_eq!(
             calls[6].2,
-            Some(json!({ "request_id": "a_2", "decision": "allow_session" }))
+            Some(json!({ "request_id": "a_1", "decision": "allow" }))
         );
 
         assert_eq!(calls[7].1, "/api/local/work-sessions/ws_1/decide");
         assert_eq!(
             calls[7].2,
+            Some(json!({ "request_id": "a_2", "decision": "allow_session" }))
+        );
+
+        assert_eq!(calls[8].1, "/api/local/work-sessions/ws_1/decide");
+        assert_eq!(
+            calls[8].2,
             Some(json!({ "request_id": "a_3", "decision": "deny" }))
         );
 
-        assert_eq!(calls[8].1, "/api/local/work-sessions/ws_1/end");
+        assert_eq!(calls[9].1, "/api/local/work-sessions/ws_1/end");
+        assert_eq!(calls[10].1, "/api/local/work-sessions/ws_1/resume");
     }
 
     #[test]
@@ -2402,7 +2954,7 @@ mod tests {
         let code = cmd_session_attach_with(
             api.clone(),
             "ws_live",
-            0,
+            None,
             false,
             &Style::plain(),
             stdin,
@@ -2464,7 +3016,7 @@ mod tests {
         let code = cmd_session_attach_with(
             api.clone(),
             "ws_done",
-            0,
+            Some(0),
             false,
             &Style::plain(),
             stdin,
@@ -2623,11 +3175,482 @@ mod tests {
             vec!["eva", "preset", "ls", "--json"],
             vec!["eva", "session", "list", "--json"],
             vec!["eva", "session", "allow", "ws_1", "req_1", "--session"],
+            vec!["eva", "session", "allow"],
+            vec!["eva", "session", "deny", "ws_1"],
+            vec!["eva", "session", "resume", "ws_1"],
+            vec!["eva", "session", "answer", "ws_1", "remote=https://example.com/x.git", "branch=main"],
+            vec!["eva", "session", "answer", "ws_1", "q_1", "use", "the", "second", "one"],
+            vec!["eva", "session", "attach", "ws_1", "--after", "5"],
             vec!["eva", "freehand", "switch", "chatgpt", "--model", "gpt-5.1", "--json"],
             vec!["eva", "freehand", "callback", "http://127.0.0.1:1455/auth/callback?code=x"],
         ] {
             crate::Cli::try_parse_from(argv.clone())
                 .unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
         }
+
+        // A trailing `--json` is the flag, not part of the answer.
+        let cli = crate::Cli::try_parse_from([
+            "eva", "session", "answer", "ws_1", "q_1", "Yes,", "please", "--json",
+        ])
+        .expect("parse session answer");
+        assert!(cli.json);
+        match cli.command {
+            crate::Command::Session {
+                action: Some(SessionAction::Answer { id, args }),
+            } => {
+                assert_eq!(id, "ws_1");
+                assert_eq!(args, vec!["q_1", "Yes,", "please"]);
+            }
+            _ => panic!("expected Session Answer"),
+        }
+    }
+
+    fn push_form() -> Value {
+        json!({
+            "request_id": "f_1",
+            "method": "form",
+            "title": "Push",
+            "text": "Commit b3f5a45ad3 is local. Git has no configured push destination.",
+            "fields": [
+                { "name": "remote", "label": "Remote Git URL", "kind": "text", "options": [], "value": null, "required": true },
+                { "name": "branch", "label": "Target branch", "kind": "text", "options": [], "value": "main", "required": true },
+                { "name": "mode", "label": "Push mode", "kind": "radio", "options": [
+                    { "value": "normal", "label": "Normal push (rejects non-fast-forward updates)" },
+                    { "value": "force", "label": "Force push" }
+                ], "value": "normal", "required": false }
+            ]
+        })
+    }
+
+    fn posts(api: &FakeWorkApi) -> Vec<(String, Option<Value>)> {
+        api.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _, _)| m == "POST")
+            .map(|(_, p, b)| (p.clone(), b.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn status_words_name_every_status_plainly() {
+        let words = |v: Value| status_words(&v, 80);
+        assert_eq!(words(json!({ "id": "ws_1", "status": "running" })), "working");
+        assert_eq!(words(json!({ "id": "ws_1", "status": "needs_you" })), "needs you");
+        assert_eq!(words(json!({ "id": "ws_1", "status": "idle" })), "idle");
+        assert_eq!(words(json!({ "id": "ws_1", "status": "starting" })), "starting");
+        assert_eq!(
+            words(json!({ "id": "ws_1", "status": "interrupted", "resumable": true })),
+            "interrupted — run `eva session resume ws_1`"
+        );
+        assert_eq!(
+            words(json!({ "id": "ws_1", "status": "interrupted", "resumable": false })),
+            "interrupted"
+        );
+        assert_eq!(
+            words(json!({ "id": "ws_1", "status": "failed", "last_error": "omp exited with code 7: boom" })),
+            "failed: omp exited with code 7: boom"
+        );
+        assert_eq!(words(json!({ "id": "ws_1", "status": "failed" })), "failed");
+        assert_eq!(words(json!({ "id": "ws_1", "status": "ended" })), "ended");
+
+        let row = format_session_row(
+            &json!({ "id": "ws_1", "status": "interrupted", "resumable": true, "harness": "omp" }),
+            "",
+            &Style::plain(),
+        );
+        assert!(row.contains("interrupted — run `eva session resume ws_1`"), "{row}");
+    }
+
+    #[test]
+    fn allow_and_deny_find_the_only_pending_approval() {
+        let style = Style::plain();
+        let approval = |sid: &str, rid: &str| {
+            json!({ "kind": "approval", "session_id": sid, "request_id": rid, "title": "Allow tool: bash", "detail": "git push" })
+        };
+
+        // No session named: the only approval waiting anywhere.
+        let api = Arc::new(FakeWorkApi::new());
+        api.get_answers
+            .lock()
+            .unwrap()
+            .push(Ok(json!({ "needs_you": [approval("ws_2", "a_9"), { "kind": "question", "session_id": "ws_3", "request_id": "q_1" }] })));
+        let code = run_session_with(
+            api.clone(),
+            SessionAction::Allow { id: None, request_id: None, session: false },
+            false,
+            &style,
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(
+            posts(&api),
+            vec![(
+                "/api/local/work-sessions/ws_2/decide".to_string(),
+                Some(json!({ "request_id": "a_9", "decision": "allow" }))
+            )]
+        );
+
+        // Session named: its only approval.
+        let api = Arc::new(FakeWorkApi::new());
+        api.get_answers.lock().unwrap().push(Ok(json!({
+            "session": { "id": "ws_3", "status": "needs_you" },
+            "pending_approvals": [{ "request_id": "a_1", "tool_name": "bash", "detail": "rm -rf build" }]
+        })));
+        let code = run_session_with(
+            api.clone(),
+            SessionAction::Deny { id: Some("ws_3".into()), request_id: None },
+            false,
+            &style,
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(api.calls.lock().unwrap()[0].1, "/api/local/work-sessions/ws_3?tail=1");
+        assert_eq!(
+            posts(&api),
+            vec![(
+                "/api/local/work-sessions/ws_3/decide".to_string(),
+                Some(json!({ "request_id": "a_1", "decision": "deny" }))
+            )]
+        );
+
+        // Several waiting: list them and decide nothing.
+        let api = Arc::new(FakeWorkApi::new());
+        api.get_answers.lock().unwrap().push(Ok(json!({
+            "pending_approvals": [{ "request_id": "a_1" }, { "request_id": "a_2" }]
+        })));
+        let code = run_session_with(
+            api.clone(),
+            SessionAction::Allow { id: Some("ws_4".into()), request_id: None, session: false },
+            false,
+            &style,
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::from(2));
+        assert!(posts(&api).is_empty());
+        let (msg, code) = resolve_approval(
+            &{
+                let api = FakeWorkApi::new();
+                api.get_answers
+                    .lock()
+                    .unwrap()
+                    .push(Ok(json!({ "needs_you": [approval("ws_5", "a_1"), approval("ws_6", "a_2")] })));
+                api
+            },
+            None,
+            None,
+            "allow",
+        )
+        .unwrap_err();
+        assert_eq!(code, 2);
+        assert_eq!(
+            msg,
+            "2 approvals are waiting. Name one:\n  eva session allow ws_5 a_1   git push\n  eva session allow ws_6 a_2   git push"
+        );
+
+        // Nothing waiting.
+        let api = Arc::new(FakeWorkApi::new());
+        api.get_answers.lock().unwrap().push(Ok(json!({ "needs_you": [] })));
+        let code = run_session_with(
+            api.clone(),
+            SessionAction::Allow { id: None, request_id: None, session: false },
+            false,
+            &style,
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::from(1));
+        assert!(posts(&api).is_empty());
+
+        // One word that is a request id, not a session id.
+        let api = Arc::new(FakeWorkApi::new());
+        {
+            let mut answers = api.get_answers.lock().unwrap();
+            answers.push(Err(DaemonError::NotFound { message: Some("There is no such work session.".into()) }));
+            answers.push(Ok(json!({ "needs_you": [approval("ws_8", "a_7")] })));
+        }
+        let code = run_session_with(
+            api.clone(),
+            SessionAction::Allow { id: Some("a_7".into()), request_id: None, session: true },
+            false,
+            &style,
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(
+            posts(&api),
+            vec![(
+                "/api/local/work-sessions/ws_8/decide".to_string(),
+                Some(json!({ "request_id": "a_7", "decision": "allow_session" }))
+            )]
+        );
+    }
+
+    #[test]
+    fn answer_sends_form_data_and_shows_the_fields_when_asked() {
+        let style = Style::plain();
+        let detail = |questions: Value| json!({ "session": { "id": "ws_1", "status": "needs_you" }, "pending_questions": questions });
+
+        // name=value pairs for the only question, a form.
+        let api = Arc::new(FakeWorkApi::new());
+        api.get_answers.lock().unwrap().push(Ok(detail(json!([push_form()]))));
+        let code = run_session_with(
+            api.clone(),
+            SessionAction::Answer {
+                id: "ws_1".into(),
+                args: vec!["remote=https://git.example.com/notes-app.git".into(), "branch=release".into()],
+            },
+            false,
+            &style,
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(
+            posts(&api),
+            vec![(
+                "/api/local/work-sessions/ws_1/answer".to_string(),
+                Some(json!({
+                    "request_id": "f_1",
+                    "data": { "remote": "https://git.example.com/notes-app.git", "branch": "release" }
+                }))
+            )]
+        );
+
+        // No answer: show the question, send nothing.
+        let api = Arc::new(FakeWorkApi::new());
+        api.get_answers.lock().unwrap().push(Ok(detail(json!([push_form()]))));
+        let code = run_session_with(
+            api.clone(),
+            SessionAction::Answer { id: "ws_1".into(), args: vec![] },
+            false,
+            &style,
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::from(2));
+        assert!(posts(&api).is_empty());
+
+        // An unknown field is refused before anything is sent.
+        let api = Arc::new(FakeWorkApi::new());
+        api.get_answers.lock().unwrap().push(Ok(detail(json!([push_form()]))));
+        let code = run_session_with(
+            api.clone(),
+            SessionAction::Answer { id: "ws_1".into(), args: vec!["colour=red".into()] },
+            false,
+            &style,
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::from(2));
+        assert!(posts(&api).is_empty());
+
+        // Several questions: the request id picks one; plain text answers it.
+        let two = json!([
+            { "request_id": "q_1", "method": "input", "text": "Which branch?" },
+            { "request_id": "q_2", "method": "confirm", "text": "Delete the build folder?" }
+        ]);
+        let api = Arc::new(FakeWorkApi::new());
+        api.get_answers.lock().unwrap().push(Ok(detail(two.clone())));
+        let code = run_session_with(
+            api.clone(),
+            SessionAction::Answer { id: "ws_1".into(), args: vec!["q_2".into(), "yes".into()] },
+            false,
+            &style,
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(
+            posts(&api)[0].1,
+            Some(json!({ "request_id": "q_2", "answer": "yes" }))
+        );
+        let api = Arc::new(FakeWorkApi::new());
+        api.get_answers.lock().unwrap().push(Ok(detail(two)));
+        let code = run_session_with(
+            api.clone(),
+            SessionAction::Answer { id: "ws_1".into(), args: vec!["main".into()] },
+            false,
+            &style,
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::from(2), "which question is unclear");
+        assert!(posts(&api).is_empty());
+
+        // The help text for a form.
+        let help = question_help_lines("ws_1", "f_1", &push_form()).join("\n");
+        assert_eq!(
+            help,
+            "[question f_1] Push: Commit b3f5a45ad3 is local. Git has no configured push destination.\n\
+             Fields:\n  \
+             remote — Remote Git URL (required)\n  \
+             branch — Target branch (required; default main)\n  \
+             mode — Push mode (choose one; default normal)\n      \
+             normal  Normal push (rejects non-fast-forward updates)\n      \
+             force  Force push\n\
+             Answer: eva session answer ws_1 f_1 remote=… branch=main mode=normal"
+        );
+        // Repeated names become a list (checkboxes); text with '=' stays text without fields.
+        assert_eq!(
+            build_answer_body(
+                &json!({ "fields": [{ "name": "tags" }] }),
+                "f_2",
+                &["tags=a".to_string(), "tags=b".to_string()]
+            )
+            .unwrap(),
+            json!({ "request_id": "f_2", "data": { "tags": ["a", "b"] } })
+        );
+        assert_eq!(
+            build_answer_body(&json!({}), "q_9", &["x=1".to_string(), "is".to_string(), "fine".to_string()])
+                .unwrap(),
+            json!({ "request_id": "q_9", "answer": "x=1 is fine" })
+        );
+    }
+
+    #[test]
+    fn show_renders_status_words_question_text_and_form_fields() {
+        let doc = json!({
+            "session": {
+                "id": "ws_9",
+                "status": "failed",
+                "last_error": "omp exited with code 7: fatal: provider unreachable",
+                "resumable": true,
+                "harness": "omp"
+            },
+            "pending_questions": [push_form()],
+            "events": [
+                { "seq": 5, "kind": "assistant_text", "payload": { "text": "Pushed the branch." } }
+            ]
+        });
+        let show = render_session_show(&doc, "http://127.0.0.1:4310", &Style::plain()).join("\n");
+        assert!(show.contains("Status:    failed: omp exited with code 7: fatal: provider unreachable"), "{show}");
+        assert!(show.contains("Resume:    eva session resume ws_9"), "{show}");
+        assert!(show.contains("[question] f_1: Push: Commit b3f5a45ad3 is local."), "{show}");
+        assert!(show.contains("branch — Target branch (required; default main)"), "{show}");
+        assert!(show.contains("Answer: eva session answer ws_9 f_1 remote=… branch=main mode=normal"), "{show}");
+        assert!(show.contains("Pushed the branch."), "{show}");
+    }
+
+    #[test]
+    fn renderer_shows_finished_messages_session_changes_and_notes() {
+        let mut renderer = EventRenderer::new(false);
+        let mut buf = Vec::new();
+        let style = Style::plain();
+        let events = [
+            json!({ "kind": "assistant_text", "payload": { "text": "All tests pass.\n" } }),
+            json!({ "kind": "thinking_text", "payload": { "text": "Let me check" } }),
+            json!({ "kind": "status", "payload": { "state": "running", "text": "Agent started" } }),
+            json!({ "kind": "status", "payload": { "state": "expired", "text": "1 pending approval expired when Eva restarted." } }),
+            json!({ "kind": "status", "payload": { "state": "context_lost", "text": "The agent could not find its earlier conversation, so it starts fresh." } }),
+            json!({ "session_id": "ws_1", "kind": "session_status", "payload": { "status": "failed", "text": "The agent stopped", "last_error": "omp exited with code 7: boom" } }),
+        ];
+        for ev in &events {
+            assert_ne!(
+                renderer.render_value(ev, None, &mut buf, &style).unwrap(),
+                RenderOutcome::SessionEnded
+            );
+        }
+        let ended = renderer
+            .render_value(
+                &json!({ "kind": "session_status", "payload": { "status": "ended" } }),
+                None,
+                &mut buf,
+                &style,
+            )
+            .unwrap();
+        assert_eq!(ended, RenderOutcome::SessionEnded);
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.contains("All tests pass.\n[thought]\n"), "{text}");
+        assert!(!text.contains("Agent started"), "{text}");
+        assert!(text.contains("[status: expired] 1 pending approval expired when Eva restarted."), "{text}");
+        assert!(text.contains("[status: context_lost] The agent could not find"), "{text}");
+        assert!(text.contains("[session failed: omp exited with code 7: boom]"), "{text}");
+        assert!(text.contains("[session ended]"), "{text}");
+
+        let mut json_renderer = EventRenderer::new(true);
+        let mut sink = Vec::new();
+        assert_eq!(
+            json_renderer
+                .render_value(
+                    &json!({ "kind": "session_status", "payload": { "status": "ended" } }),
+                    None,
+                    &mut sink,
+                    &style
+                )
+                .unwrap(),
+            RenderOutcome::SessionEnded
+        );
+    }
+
+    #[test]
+    fn attach_loads_the_tail_then_streams_after_its_last_seq() {
+        let api = Arc::new(FakeWorkApi::new());
+        api.get_answers.lock().unwrap().push(Ok(json!({
+            "session": { "id": "ws_t", "status": "idle", "live": true },
+            "events": [
+                { "seq": 40, "kind": "user_message", "payload": { "message": "hi" } },
+                { "seq": 41, "kind": "assistant_text", "payload": { "text": "Earlier reply" } }
+            ],
+            "events_has_more_before": true,
+            "events_first_seq": 40,
+            "events_last_seq": 41
+        })));
+        api.set_sse_bytes(Ok(concat!(
+            "id: 42\n",
+            "event: text_delta\n",
+            "data: {\"seq\":42,\"kind\":\"text_delta\",\"payload\":{\"delta\":\"Next part\"}}\n\n",
+        )
+        .as_bytes()
+        .to_vec()));
+        let out_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let out_writer: Arc<Mutex<dyn Write + Send>> = out_buf.clone();
+        let code = cmd_session_attach_with(
+            api.clone(),
+            "ws_t",
+            None,
+            false,
+            &Style::plain(),
+            Box::new(Cursor::new(Vec::new())),
+            out_writer,
+            false,
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        let calls = api.calls.lock().unwrap().clone();
+        assert_eq!(calls[0].1, "/api/local/work-sessions/ws_t?tail=300");
+        assert_eq!(calls[1].0, "SSE");
+        assert_eq!(calls[1].1, "/api/local/work-sessions/ws_t/events?after=41");
+        let rendered = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
+        assert!(rendered.contains("Showing the latest events."), "{rendered}");
+        assert!(rendered.contains("Earlier reply"), "{rendered}");
+        assert!(rendered.contains("Next part"), "{rendered}");
+    }
+
+    #[test]
+    fn attach_to_a_stopped_session_shows_its_tail_and_does_not_stream() {
+        let api = Arc::new(FakeWorkApi::new());
+        api.get_answers.lock().unwrap().push(Ok(json!({
+            "session": { "id": "ws_s", "status": "interrupted", "live": false, "resumable": true },
+            "events": [
+                { "seq": 7, "kind": "assistant_text", "payload": { "text": "Half done" } }
+            ],
+            "events_last_seq": 7
+        })));
+        let out_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let out_writer: Arc<Mutex<dyn Write + Send>> = out_buf.clone();
+        let code = cmd_session_attach_with(
+            api.clone(),
+            "ws_s",
+            None,
+            false,
+            &Style::plain(),
+            Box::new(Cursor::new(Vec::new())),
+            out_writer,
+            false,
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(!api.calls.lock().unwrap().iter().any(|(m, _, _)| m == "SSE"));
+        let rendered = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
+        assert!(rendered.contains("Half done"), "{rendered}");
+        assert!(
+            rendered.contains("Session ws_s is not running (interrupted — run `eva session resume ws_s`)."),
+            "{rendered}"
+        );
     }
 }

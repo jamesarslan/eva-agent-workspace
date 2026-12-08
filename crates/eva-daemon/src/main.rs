@@ -1717,7 +1717,7 @@ async fn main() {
     }
     match work_sessions::recover_interrupted(&db) {
         Ok(0) => {}
-        Ok(n) => db.append_audit("eva-d", "work_sessions_interrupted", &format!("{n} work session(s) were active when eva-d stopped; marked idle")),
+        Ok(n) => db.append_audit("eva-d", "work_sessions_interrupted", &format!("{n} work session(s) were active when eva-d stopped; marked interrupted")),
         Err(e) => eprintln!("work_sessions: boot recovery failed: {e}"),
     }
     // v0.9.1: a decision command cut off by the stop "may have run"; one claimed but never started did not.
