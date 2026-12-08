@@ -167,6 +167,7 @@ See [docs/README.md](docs/README.md) for the full index, or jump straight to a p
 - [Web interface](docs/web.md): every view, with screenshots.
 - [Run Eva on a server](docs/server.md): `eva setup --server`, `eva connect` and a one-time link for the browser on your laptop.
 - [Projects](docs/projects.md): folders that chats belong to, which folders are allowed, and what a chat in a project does.
+- [Work sessions](docs/work.md): a coding tool working live in a project, trust modes, approvals, resuming after a restart, and the project sandbox.
 - [Machines](docs/machines.md), [Local models](docs/local-models.md), [Recommended local model](docs/recommended-local-model.md), [Models and lanes](docs/models-and-lanes.md), [Routines](docs/routines.md), [Packs](docs/packs.md), [Plugins](docs/plugins.md), [Web reading](docs/web-reading.md), [Bringing chats along](docs/bringing-chats-along.md).
 - [Measuring the harness](docs/measuring.md), [Architecture](docs/architecture.md), [Release bundles](docs/release-bundles.md), [Brand and logo](docs/brand.md).
 

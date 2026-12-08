@@ -50,13 +50,18 @@ While a project is switched on, Eva may start Workbench runs in its folder and i
 
 A switched-off or removed project's folder is not a run folder (unless it is also your main project or listed under `[workbench] run_folders`). A chat in a switched-off project that asks for a run without naming a folder gets a short note saying the project is switched off, and nothing starts.
 
+## Work sessions in a project
+
+A project is also where [Work sessions](work.md) run: a coding tool such as omp working in the project's folder while Eva asks you before the steps you did not allow. Start one from the project's row in **Work**, or with `eva work start <project> "<first message>"`.
+
 ## Per-project OS sandbox
 
-Each project has an opt-in **Sandbox** switch (off by default). When turned on:
+Each project has a **Sandbox** switch (off by default). It applies to the project's [Work sessions](work.md#the-project-sandbox); chats and Workbench runs in the project are not sandboxed. When it is on, Eva starts each Work session's coding tool inside the operating system's sandbox:
 
-- **Linux (`bwrap`):** harness commands in that project's Work Sessions run inside Bubblewrap with `/` read-only, a private `/tmp`, only the project folder and existing non-secret harness runtime subdirs (such as session logs/locks) mounted writable, and `~/.ssh`, `~/.aws`, and `~/.gnupg` hidden behind empty `tmpfs` mounts. Vendor configs and credentials remain read-only.
-- **macOS (`sandbox-exec`):** runs under a tight Seatbelt profile restricting writes to the project folder, temp dirs, and existing non-secret harness runtime subdirs while denying reads of `~/.ssh`, `~/.aws`, and `~/.gnupg`.
-- **Fail-closed:** if Sandbox is on and the computer has no supported backend (including native Windows, where neither `bwrap` nor `sandbox-exec` exists), Eva refuses to launch the session (`409 sandbox_unavailable`) rather than silently running unsandboxed.
+- **Linux (`bwrap`):** `/` is read-only, `/tmp` is private, and only the project folder and the coding tool's own working folders (for omp, `~/.omp/agent` and its run, log and cache folders) are writable. Empty mounts hide `~/.ssh`, `~/.aws`, `~/.gnupg` and Eva's own private folders: Eva's data folder (`EVA_HOME`, by default `~/.eva-runtime`, with `secrets.env`, `eva.db` and the `eva.sock` control socket), `~/.eva`, `~/.workbench-cli` and `~/.config/eva-gates`.
+- **macOS (`sandbox-exec`):** a Seatbelt profile allows writes only to the project folder, temporary folders and the coding tool's own working folders, and refuses reading, writing and socket connections in the same hidden folders.
+- **The network stays open**, because the models need it.
+- **Fail-closed:** if Sandbox is on and the computer has no supported backend (including native Windows, where neither `bwrap` nor `sandbox-exec` exists), Eva refuses to start the session (`409 sandbox_unavailable`) rather than running it unsandboxed.
 
 Toggle it in **Work -> Options**, **Projects**, or from the command line:
 
