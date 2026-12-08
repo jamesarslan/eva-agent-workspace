@@ -1167,6 +1167,7 @@ fn create_git_worktree(repo_dir: &Path, data_dir: &Path, session_id: &str) -> Re
         .map_err(|e| format!("Failed creating worktrees folder: {e}"))?;
     let wt_path = wt_root.join(session_id);
     let out = std::process::Command::new("git")
+        .args(["-c", "core.fsmonitor=false"])
         .arg("-C")
         .arg(repo_dir)
         .args(["worktree", "add", "--detach"])
@@ -1188,6 +1189,7 @@ pub fn inspect_git_status(folder: &Path) -> (Option<String>, Option<bool>) {
         return (None, None);
     }
     let branch = std::process::Command::new("git")
+        .args(["-c", "core.fsmonitor=false"])
         .arg("-C")
         .arg(folder)
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
@@ -1198,6 +1200,7 @@ pub fn inspect_git_status(folder: &Path) -> (Option<String>, Option<bool>) {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|s| !s.is_empty());
     let dirty = std::process::Command::new("git")
+        .args(["-c", "core.fsmonitor=false"])
         .arg("-C")
         .arg(folder)
         .args(["status", "--porcelain"])
