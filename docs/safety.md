@@ -122,17 +122,18 @@ Interactive Work Sessions (`#/work`, `eva work`) always run OMP with `--approval
   - any `git push`, `git reset --hard`, `git clean -f` and `git branch -D`, and git commands aimed at another folder;
   - deleting a folder (`rm -r`), except build output and caches such as `target`, `node_modules`, `dist` and `__pycache__`, and deleting anything outside the project;
   - `sudo`, `doas` and `su`;
-  - installing packages (`npm install <name>`, `pip install`, `cargo install`, `brew`, `apt`) and piping a download into a shell;
+  - installing packages (`npm install <name>`, `pip install`, `cargo install`, `brew`, `apt`) and piping a download into a shell. A plain `npm install` of the project's own packages runs on its own, because it writes only inside the project; `pip install` asks, because it writes to a Python environment that is often outside the project;
   - network writes (`curl -X POST`, `curl -d`, uploads) to anything but this computer, and `ssh`;
   - reading secrets: `.env` files, `*.pem`, `*.key`, `id_rsa*`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `secrets.*` and `credentials*`;
   - `docker`, `kubectl`, `helm` and `terraform` changes (`apply`, `destroy`, `delete`, `push`), deploys and publishes;
   - `kill -9`, `pkill` and `killall`;
   - `chmod` and `chown` outside the project;
-  - any change outside the project: edits and writes, redirections such as `> /tmp/x`, `tee`, `cp`, `mv` and `ln`.
+  - any change outside the project: edits and writes, redirections such as `> /tmp/x`, `tee`, `cp`, `mv` and `ln`;
+  - OMP tools that run code Eva cannot read (`eval`, `debug`), change things on GitHub or GitLab, start other coding agents, or change the coding tool's saved skills and memory, and tools from MCP servers.
 
   For edits and writes it judges only the file path, never the content.
 
-Eva also asks, in every mode, when it cannot be sure what will run: a command it cannot read, a command that may have been cut short (about 1,900 characters or more), a here-document or pipe that feeds a program it does not know, or a program name it cannot see (such as `$CMD`).
+Eva also asks, in every mode, when it cannot be sure what will run: a command it cannot read, a command that may have been cut short (a dialog of about 1,900 characters or more), a here-document or pipe that feeds a program it does not know, a shell or interpreter with no script, or a program name it cannot see (such as `$CMD`). Deploys are recognised by what runs (`fly deploy`, `npm run deploy`, `./deploy.sh`), not by a word in a file name, flag or search.
 
 New sessions start in **Experienced engineer** at Balanced and Turbo, and in **Ask for everything** at Safe. A project's saved profile wins. If the computer's level is lowered while a session runs, every later call falls back to **Ask for everything**.
 

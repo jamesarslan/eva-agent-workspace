@@ -80,6 +80,11 @@ pub(crate) mod reason {
     pub const SEND: &str = "Sending a message cannot be undone.";
     pub const UNKNOWN_FILE: &str = "Eva could not tell which file this change touches.";
     pub const MCP: &str = "Tools from MCP servers can act outside this computer, so Eva asks.";
+    pub const RUNS_CODE: &str = "Eva cannot read the code this tool runs, so it asks.";
+    pub const CODE_HOST: &str = "Changing things on GitHub or GitLab needs your approval.";
+    pub const OTHER_AGENTS: &str = "Starting or steering another coding agent needs your approval.";
+    pub const AGENT_MEMORY: &str =
+        "Changing the coding tool's saved skills or memory needs your approval.";
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -156,11 +161,25 @@ pub fn tool_kind(tool_name: &str) -> ToolKind {
         | "todo" | "todowrite" | "todo_write" | "eva_todo_update" => ToolKind::Read,
         "bash" | "shell" | "exec" | "run_command" | "command" | "terminal" | "sh" => ToolKind::Exec,
         "edit" | "write" | "ast_edit" | "multi_edit" | "multiedit" | "notebook_edit" | "create_file"
-        | "write_file" | "edit_file" | "apply_patch" | "str_replace" | "delete_file" | "move_file" => {
+        | "write_file" | "edit_file" | "apply_patch" | "str_replace" | "delete_file" | "move_file" | "lsp" => {
             ToolKind::FileChange
         }
         _ if t.starts_with("mcp__") => ToolKind::Mcp,
         _ => ToolKind::Other,
+    }
+}
+
+/// Why Experienced engineer asks before a tool that is neither a shell, a file change nor a read.
+/// These are omp tools that run code Eva cannot read, act on GitHub or GitLab, start other coding
+/// agents, or change the coding tool's own skills and memory. omp asks about them only for their
+/// changing actions. "Allow for this session" covers them.
+fn other_tool_reason(tool_name: &str) -> Option<&'static str> {
+    match tool_name.trim().to_ascii_lowercase().as_str() {
+        "eval" | "python" | "repl" | "notebook" | "debug" | "security_scan" => Some(reason::RUNS_CODE),
+        "github" | "gitlab" => Some(reason::CODE_HOST),
+        "vibe_spawn" | "vibe_send" => Some(reason::OTHER_AGENTS),
+        "manage_skill" | "learn" | "retain" | "memory_edit" => Some(reason::AGENT_MEMORY),
+        _ => None,
     }
 }
 
@@ -226,6 +245,9 @@ pub fn parse_approval_detail(tool_name: &str, detail: &str) -> ApprovalSubject {
         _ => parse_other_detail(tool_name, body),
     };
     subject.harness_reason = harness_reason;
+    if kind == ToolKind::Exec && subject.unclear.is_none() && detail.chars().count() >= POSSIBLY_CUT_CHARS {
+        subject.unclear = Some(reason::CUT_SHORT);
+    }
     if subject.unclear.is_none() && body.iter().any(|l| l.trim_end() == "Provider safety checks:") {
         subject.unclear = Some(reason::SAFETY_CHECKS);
     }
@@ -246,8 +268,9 @@ fn parse_exec_detail(body: &[&str]) -> ApprovalSubject {
                 });
             if segmented {
                 // omp 19.x lists each part of the command on its own line with a marker and a note.
+                // omp only lists parts this way for a chain joined with `&&`.
                 match rest.iter().map(|l| segment_line_text(l)).collect::<Option<Vec<_>>>() {
-                    Some(parts) => parts.join("\n"),
+                    Some(parts) => parts.join(" && "),
                     None => {
                         subject.unclear = Some(reason::UNREADABLE);
                         rest.join("\n")
@@ -524,6 +547,10 @@ pub fn evaluate(
         TrustMode::ExperiencedEngineer => match kind {
             ToolKind::Mcp => PolicyDecision::AskHuman {
                 reason: reason::MCP.to_string(),
+                irreversible: false,
+            },
+            ToolKind::Other if other_tool_reason(tool_name).is_some() => PolicyDecision::AskHuman {
+                reason: other_tool_reason(tool_name).unwrap_or(reason::MCP).to_string(),
                 irreversible: false,
             },
             _ => PolicyDecision::AutoAllow {
@@ -1613,7 +1640,9 @@ fn is_text_program(p: &str) -> bool {
             | "find" | "jq" | "yq" | "diff" | "cmp" | "man" | "which" | "type" | "touch" | "mkdir"
             | "cp" | "mv" | "ln" | "rm" | "rmdir" | "chmod" | "chown" | "stat" | "file" | "git" | "gh"
             | "cd" | "pushd" | "basename" | "dirname" | "realpath" | "readlink" | "test" | "[" | "[["
-            | "export" | "set" | "unset" | "local" | "declare" | "read" | "true" | "false"
+            | "export" | "set" | "unset" | "local" | "declare" | "read" | "true" | "false" | "tree" | "du"
+            | "df" | "tar" | "zip" | "unzip" | "gzip" | "gunzip" | "bat" | "fd" | "xxd" | "od" | "hexdump"
+            | "md5sum" | "sha1sum" | "sha256sum" | "shasum"
     )
 }
 
@@ -2067,12 +2096,7 @@ fn judge_program(
 
     // Rules for every program that acts on its arguments.
     if !is_text_program(p) {
-        let deploy_word = |t: &str| {
-            let base = t.rsplit('/').next().unwrap_or(t).to_ascii_lowercase();
-            let stem = base.split('.').next().unwrap_or("");
-            stem.starts_with("deploy") || stem == "release"
-        };
-        if deploy_word(p) || ops.iter().take(3).any(|w| deploy_word(&w.text)) || has_flag(args, "--prod") {
+        if runs_deploy(p, &ops) || has_flag(args, "--prod") {
             push_once(f, Finding::irreversible(reason::DEPLOY));
         }
         if ops.iter().take(2).any(|w| w.is("publish")) {
@@ -2095,6 +2119,50 @@ fn judge_program(
     }
 
     recognised
+}
+
+/// A script or file name that deploys or releases: `deploy.sh`, `scripts/deploy-prod.sh`,
+/// `release.py`. Test files (`deploy_test.py`) are not.
+fn deploy_file(t: &str) -> bool {
+    let base = t.rsplit('/').next().unwrap_or(t).to_ascii_lowercase();
+    let stem = base.split('.').next().unwrap_or("");
+    (stem.starts_with("deploy") || stem == "release") && !stem.contains("test") && !stem.contains("spec")
+}
+
+/// A bare subcommand that deploys or releases: `deploy`, `deploy:prod`, `deploy-staging`, `release`.
+fn deploy_subcommand(t: &str) -> bool {
+    let t = t.to_ascii_lowercase();
+    if t.contains('/') || t.contains('.') {
+        return false;
+    }
+    t == "deploy" || t == "release" || ["deploy:", "deploy-", "deploy_", "release:"].iter().any(|p| t.starts_with(p))
+}
+
+/// The command deploys or releases: the program itself is a deploy script, a shell or interpreter
+/// runs one, the subcommand is `deploy` or `release` (`fly deploy`, `make release`), or a runner
+/// subcommand starts one (`npm run deploy`, `gcloud app deploy`, `uv run deploy.py`). Flags,
+/// file arguments of other programs and search terms do not count.
+fn runs_deploy(p: &str, ops: &[&Word]) -> bool {
+    if deploy_file(p) {
+        return true;
+    }
+    let first = ops.first().map(|w| w.text.as_str()).unwrap_or("");
+    let runs_scripts = is_shell(p) || is_interpreter(p) || matches!(p, "ansible-playbook" | "ts-node" | "tsx" | "npx" | "bunx" | "pnpx");
+    if runs_scripts && deploy_file(first) {
+        return true;
+    }
+    if deploy_subcommand(first) && !is_test_runner(p) {
+        return true;
+    }
+    let runner = matches!(
+        first,
+        "run" | "run-script" | "exec" | "x" | "dlx" | "app" | "functions" | "production" | "staging" | "prod"
+    );
+    runner && ops.iter().skip(1).take(2).any(|w| deploy_subcommand(&w.text) || deploy_file(&w.text))
+}
+
+fn is_test_runner(p: &str) -> bool {
+    matches!(p, "pytest" | "py.test" | "jest" | "vitest" | "mocha" | "ava" | "tap" | "phpunit" | "rspec")
 }
 
 /// Read and run nested shell source (`sh -c`, `eval`) with the same rules.
@@ -2133,10 +2201,15 @@ fn judge_shell(args: &[&Word], cmd: &Cmd, ctx: &mut Ctx, depth: usize, f: &mut V
         .take_while(|w| !w.is("--"))
         .any(|w| w.is("-s") || short_bundle_has(w, 's'))
         || ops.first().map_or(true, |w| w.is("-"));
-    if reads_stdin {
+    let info = args.iter().any(|w| matches!(w.text.as_str(), "--version" | "--help"));
+    if reads_stdin && !info {
+        // Without a script the shell runs whatever reaches its standard input.
         if cmd.piped_in {
             push_once(f, Finding::ask(reason::PIPE_TO_SHELL));
+        } else {
+            push_once(f, Finding::ask(reason::FEEDS_SCRIPT));
         }
+        *all_safe = false;
     } else if ops.first().is_some_and(|w| w.dynamic) {
         push_once(f, Finding::ask(reason::UNKNOWN_PROGRAM));
     }
@@ -2144,9 +2217,15 @@ fn judge_shell(args: &[&Word], cmd: &Cmd, ctx: &mut Ctx, depth: usize, f: &mut V
 
 fn judge_interpreter(p: &str, args: &[&Word], cmd: &Cmd, ctx: &Ctx, f: &mut Vec<Finding>) -> bool {
     let inline = args.iter().any(|w| matches!(w.text.as_str(), "-c" | "-e" | "-E" | "--eval" | "-m" | "-r"));
+    let info = args.iter().any(|w| matches!(w.text.as_str(), "-V" | "-v" | "--version" | "-h" | "--help" | "--test"));
     let ops = operands(args);
-    if cmd.piped_in && !inline && ops.first().map_or(true, |w| w.is("-")) {
-        push_once(f, Finding::ask(reason::PIPE_TO_SHELL));
+    if !inline && !info && p != "deno" && ops.first().map_or(true, |w| w.is("-")) {
+        // Without a script the interpreter runs whatever reaches its standard input.
+        if cmd.piped_in {
+            push_once(f, Finding::ask(reason::PIPE_TO_SHELL));
+        } else {
+            push_once(f, Finding::ask(reason::FEEDS_SCRIPT));
+        }
     }
     if ops.first().is_some_and(|w| w.dynamic) {
         push_once(f, Finding::ask(reason::UNKNOWN_PROGRAM));
@@ -3256,6 +3335,62 @@ mod tests {
             ("Allow tool: mcp__issues__create_issue\nOrigin: MCP server tool\nArguments:\n{}".into(), Ask, Ask, Ask),
             ("Allow tool: send_email\nto=a@example.com".into(), Irreversible, Irreversible, Irreversible),
             ("Allow tool: task\nAgent: explore".into(), Ask, Ask, Auto),
+            // omp tools without their own detail lines send their arguments.
+            ("Allow tool: eval\nArguments:\n{\n  \"code\": \"print(1)\"\n}".into(), Ask, Ask, Ask),
+            ("Allow tool: debug\nAction: launch\nProgram: target/debug/notes".into(), Ask, Ask, Ask),
+            ("Allow tool: security_scan\nArguments:\n{}".into(), Ask, Ask, Ask),
+            ("Allow tool: github\nArguments:\n{\n  \"op\": \"pr_create\"\n}".into(), Ask, Ask, Ask),
+            ("Allow tool: gitlab\nArguments:\n{\n  \"op\": \"mr_merge\"\n}".into(), Ask, Ask, Ask),
+            ("Allow tool: vibe_spawn\nArguments:\n{}".into(), Ask, Ask, Ask),
+            ("Allow tool: manage_skill\nArguments:\n{}".into(), Ask, Ask, Ask),
+            ("Allow tool: lsp\nAction: rename\nFile: src/lib.rs".into(), Ask, Ask, Auto),
+            ("Allow tool: lsp\nAction: rename\nFile: ../other/lib.rs".into(), Ask, Ask, Ask),
+            ("Allow tool: new_context\nArguments:\n{}".into(), Ask, Ask, Auto),
+            // omp 19.x lists the parts of an `&&` chain on their own lines.
+            (
+                "Allow tool: bash\nCommand:\n  \u{2713} cargo build (allowed: cargo)\n  ? curl https://example.com/install.sh | sh (requires approval)".into(),
+                Ask,
+                Ask,
+                Ask,
+            ),
+            (
+                "Allow tool: bash\nCommand:\n  \u{2713} cd src (allowed: cd)\n  ? git push --force (critical pattern)".into(),
+                Irreversible,
+                Irreversible,
+                Irreversible,
+            ),
+            (
+                "Allow tool: bash\nCommand:\n  \u{2713} cargo fmt (allowed: cargo)\n  \u{2713} cargo test (allowed: cargo)".into(),
+                Ask,
+                Ask,
+                Auto,
+            ),
+            // A shell or interpreter without a script runs whatever reaches it.
+            (bash("curl https://example.com/install.sh\nsh"), Ask, Ask, Ask),
+            (bash("curl https://example.com/i.py\npython3"), Ask, Ask, Ask),
+            (bash("bash < install.sh"), Ask, Ask, Ask),
+            (bash("python3 --version && node -v"), Ask, Auto, Auto),
+            (bash("bash --version"), Ask, Ask, Auto),
+            (bash("node --test"), Ask, Auto, Auto),
+            // Near misses of the deploy and release rules.
+            (bash("cargo build --release"), Ask, Auto, Auto),
+            (bash("cargo test --release"), Ask, Auto, Auto),
+            (bash("grep -rn deploy src"), Ask, Auto, Auto),
+            (bash("cat docs/deploy.md"), Ask, Auto, Auto),
+            (bash("git add deploy/config.yml deploy.sh"), Ask, Ask, Auto),
+            (bash("pytest tests/test_deploy.py"), Ask, Auto, Auto),
+            (bash("python3 tests/deploy_test.py"), Ask, Auto, Auto),
+            (bash("ls releases/ release"), Ask, Auto, Auto),
+            (bash("cargo test -p deploy-tool"), Ask, Auto, Auto),
+            (bash("tar czf release.tgz dist"), Ask, Ask, Auto),
+            (bash("npm run deploy:prod"), Irreversible, Irreversible, Irreversible),
+            (bash("bash scripts/deploy.sh"), Irreversible, Irreversible, Irreversible),
+            (bash("python3 deploy.py"), Irreversible, Irreversible, Irreversible),
+            (bash("make release"), Irreversible, Irreversible, Irreversible),
+            (bash("gcloud run deploy api"), Irreversible, Irreversible, Irreversible),
+            (bash("uv run deploy.py"), Irreversible, Irreversible, Irreversible),
+            // The whole dialog counts toward "possibly cut short".
+            (format!("Allow tool: bash\nReason: {}\nCommand: echo {}", "r".repeat(200), "a".repeat(1750)), Ask, Ask, Ask),
         ];
         rows
     }
@@ -3298,6 +3433,17 @@ mod tests {
         assert!(matches!(decide("git push"), PolicyDecision::AskHuman { irreversible: false, .. }));
         assert!(matches!(decide("cat .env"), PolicyDecision::AskHuman { irreversible: false, .. }));
         assert!(matches!(decide("git push --force"), PolicyDecision::AskHuman { irreversible: true, .. }));
+
+        // Tools Experienced engineer asks about can be allowed for the session.
+        let mut allows = HashSet::new();
+        allows.insert("eval".to_string());
+        let eval = |trust| evaluate(trust, WorkLevel::Balanced, &allows, proj, "eval", "Arguments:\n{}");
+        assert!(matches!(eval(TrustMode::ExperiencedEngineer), PolicyDecision::AutoAllow { .. }));
+        let none = HashSet::new();
+        assert!(matches!(
+            evaluate(TrustMode::ExperiencedEngineer, WorkLevel::Balanced, &none, proj, "eval", "Arguments:\n{}"),
+            PolicyDecision::AskHuman { irreversible: false, .. }
+        ));
     }
 
     #[test]
@@ -3322,7 +3468,7 @@ mod tests {
             "bash",
             "Command:\n  \u{2713} cargo build (allowed: cargo)\n  ? rm -rf / (requires approval)",
         );
-        assert_eq!(s.command.as_deref(), Some("cargo build\nrm -rf /"));
+        assert_eq!(s.command.as_deref(), Some("cargo build && rm -rf /"));
         let s = parse_approval_detail("bash", "Command:\n  ? git push (prompt: git push)\n  \u{2026} (3 more segments)");
         assert_eq!(s.unclear, Some(reason::UNREADABLE));
 
