@@ -3,11 +3,12 @@
 //! Security model:
 //! - REST endpoints sit behind `require_api_bearer` + `check_cf_access`.
 //! - `GET /ws/terminal/{id}` enforces bearer-configured check, `check_cf_access`, anti-CSWSH
-//!   `Origin` vs `Host` matching (when `Origin` is present), and requires the first text frame to
-//!   be `ClientFrame::Auth { ticket }` within 5 seconds, validated single-use via
+//!   `Origin` vs `Host` matching (when `Origin` is present), refuses an id that names no open
+//!   session with a plain 404 before upgrading (no audit row), and requires the first text frame
+//!   to be `ClientFrame::Auth { ticket }` within 5 seconds, validated single-use via
 //!   `TerminalManager::consume_ticket`.
 //! - Every lifecycle event (`terminal_opened`, `terminal_attached`, `terminal_closed`,
-//!   `terminal_expired`, `terminal_rejected`) is audited to `eva.db`.
+//!   `terminal_expired`, `terminal_rejected`) of a real session is audited to `eva.db`.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -320,6 +321,23 @@ async fn ws_terminal_upgrade(
     if let Err(resp) = verify_ws_origin(&headers) {
         return resp;
     }
+    // This route sits outside the bearer middleware (a browser cannot send the token on a
+    // WebSocket), so the id in the path is the client's own text. Refuse an id that names no open
+    // session before upgrading, and write no audit row for it. The session's single-use ticket is
+    // checked on the first frame.
+    if !st.manager.config().enabled {
+        return map_terminal_err(TerminalError::Disabled);
+    }
+    if !st.manager.has_session(&id) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "error": "No open terminal session has that id.",
+                "code": "session_not_found"
+            })),
+        )
+            .into_response();
+    }
     let mgr = Arc::clone(&st.manager);
     ws.on_upgrade(move |socket| handle_terminal_socket(socket, mgr, id))
         .into_response()
@@ -550,6 +568,81 @@ mod tests {
         evil.insert(header::ORIGIN, HeaderValue::from_static("https://evil.example.com"));
         let err_resp = verify_ws_origin(&evil).unwrap_err();
         assert_eq!(err_resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// Sends a WebSocket upgrade request for `/ws/terminal/{id}` and returns the status line.
+    fn ws_upgrade_status_line(addr: std::net::SocketAddr, id: &str) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        write!(
+            stream,
+            "GET /ws/terminal/{id} HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        )
+        .unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        line.trim().to_string()
+    }
+
+    #[tokio::test]
+    async fn ws_upgrade_refuses_unknown_ids_and_missing_token_without_audit_rows() {
+        let dir = std::env::temp_dir().join(format!("eva-term-ws-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = EvaDb::open(dir.join("eva.db")).unwrap();
+        let mut cfg = EvaConfig::default();
+        cfg.terminal.default_cwd = Some(dir.to_string_lossy().into_owned());
+        let cfg = Arc::new(cfg);
+        let mgr = build_terminal_manager(&cfg, db.clone());
+
+        let serve = |bearer: bool| {
+            let app: Router = ws_routes(Arc::clone(&cfg), Arc::clone(&mgr), bearer);
+            async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+                addr
+            }
+        };
+        let with_token = serve(true).await;
+        let without_token = serve(false).await;
+
+        // A made-up id: plain 404, and nothing is written to the audit log.
+        let forged = "forged-session%20detail%3Dinjected";
+        let status = tokio::task::spawn_blocking(move || ws_upgrade_status_line(with_token, forged))
+            .await
+            .unwrap();
+        assert!(status.starts_with("HTTP/1.1 404"), "{status}");
+        // No sign-in token set: plain 401, and nothing is written either.
+        let status =
+            tokio::task::spawn_blocking(move || ws_upgrade_status_line(without_token, "anything"))
+                .await
+                .unwrap();
+        assert!(status.starts_with("HTTP/1.1 401"), "{status}");
+        assert!(db.list_audit(20).unwrap().is_empty());
+
+        // A session this daemon opened passes the check and is upgraded; its ticket is checked on
+        // the first frame.
+        let created = mgr
+            .create_session(eva_terminal::CreateSessionRequest {
+                actor: Some("local-owner".into()),
+                cwd: Some(dir.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        let sid = created.session_id.clone();
+        let status = tokio::task::spawn_blocking(move || ws_upgrade_status_line(with_token, &sid))
+            .await
+            .unwrap();
+        assert!(status.starts_with("HTTP/1.1 101"), "{status}");
+        let audit = db.list_audit(20).unwrap();
+        assert!(audit.iter().all(|a| !a.detail.contains("forged")), "{audit:?}");
+        assert!(audit.iter().any(|a| a.action == "terminal_opened"));
+
+        mgr.close_all();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

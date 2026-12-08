@@ -550,11 +550,49 @@ fn disabled_terminal_refuses_create_and_attach() {
         Some(TerminalError::Disabled)
     );
     assert!(backend.spawned().is_empty());
-    assert_eq!(audit.snapshot().len(), 2);
+    // Only the refused create is recorded; the attach named no real session.
+    assert_eq!(audit.snapshot().len(), 1);
     assert!(audit
         .snapshot()
         .iter()
-        .all(|e| e.kind == TerminalAuditKind::Rejected));
+        .all(|e| e.kind == TerminalAuditKind::Rejected && e.session_id.is_none()));
+}
+
+#[test]
+fn unknown_session_id_is_refused_without_an_audit_row() {
+    let dir = TempDir::new().unwrap();
+    let cfg = TerminalConfig {
+        default_cwd: Some(dir.path().to_path_buf()),
+        ..TerminalConfig::default()
+    };
+    let (mgr, _backend, _clock, audit) = test_harness(cfg);
+
+    let made_up = "session=forged detail=\"injected\"";
+    assert!(!mgr.has_session(made_up));
+    assert_eq!(
+        mgr.consume_ticket(made_up, "ticket").err(),
+        Some(TerminalError::SessionNotFound {
+            session_id: made_up.to_string()
+        })
+    );
+    assert!(audit.snapshot().is_empty(), "{:?}", audit.snapshot());
+
+    // A real session is found, and a wrong ticket for it is recorded from its own record.
+    let created = mgr
+        .create_session(CreateSessionRequest::default())
+        .expect("create");
+    assert!(mgr.has_session(&created.session_id));
+    assert_eq!(
+        mgr.consume_ticket(&created.session_id, "wrong").err(),
+        Some(TerminalError::InvalidTicket)
+    );
+    let events = audit.snapshot();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1].kind, TerminalAuditKind::Rejected);
+    assert_eq!(events[1].session_id.as_deref(), Some(created.session_id.as_str()));
+    assert!(events
+        .iter()
+        .all(|e| e.session_id.as_deref() != Some(made_up)));
 }
 
 #[test]

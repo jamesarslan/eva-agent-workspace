@@ -639,7 +639,20 @@ impl TerminalManager {
         })
     }
 
+    /// Whether a session with this id is open. Writes no audit row, so callers can turn away an
+    /// unknown id (one the client made up) before anything is recorded.
+    pub fn has_session(&self, session_id: &str) -> bool {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(session_id)
+    }
+
     /// Validate and consume a session's single-use WebSocket ticket.
+    ///
+    /// An unknown session id, or any id while the terminal is disabled, is refused without an
+    /// audit row: the id came from the client and nothing it names exists. Audit rows for a
+    /// refused attach are written only for a real session, from that session's own record.
     ///
     /// Enforces:
     /// - Terminal enabled check
@@ -654,12 +667,6 @@ impl TerminalManager {
         ticket: &str,
     ) -> Result<AttachedSession, TerminalError> {
         if !self.config.enabled {
-            self.record_audit(self.make_audit_event(
-                TerminalAuditKind::Rejected,
-                Some(session_id.to_string()),
-                DEFAULT_ACTOR.into(),
-                "attach rejected: terminal disabled",
-            ));
             return Err(TerminalError::Disabled);
         }
 
@@ -673,21 +680,9 @@ impl TerminalManager {
             let attached_count = map.values().filter(|rec| rec.attached).count();
 
             match map.get_mut(session_id) {
-                None => {
-                    rejected_event = Some(TerminalAuditEvent {
-                        kind: TerminalAuditKind::Rejected,
-                        session_id: Some(session_id.to_string()),
-                        actor: DEFAULT_ACTOR.into(),
-                        shell: None,
-                        cwd: None,
-                        command: None,
-                        detail: "attach rejected: session not found".into(),
-                        timestamp_ms: now_ms,
-                    });
-                    Err(TerminalError::SessionNotFound {
-                        session_id: session_id.to_string(),
-                    })
-                }
+                None => Err(TerminalError::SessionNotFound {
+                    session_id: session_id.to_string(),
+                }),
                 Some(rec) => match &rec.ticket {
                     TicketState::Consumed => {
                         rejected_event = Some(rec.audit_event(
