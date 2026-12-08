@@ -2538,8 +2538,9 @@ enum AcpAttemptError {
     Cancelled(String),
     /// Runtime error after session started.
     Failed(String),
-    /// The connection reached a quota or rate limit (see [`is_limit_error`]).
-    Limited(String),
+    /// The connection reached a quota or rate limit (see [`is_limit_error`]). `tools_ran` is
+    /// true when any tool had started before the limit.
+    Limited { error: String, tools_ran: bool },
 }
 
 /// How one FreeHand attempt (ACP, or the NDJSON fallback) ended without a reply.
@@ -2547,8 +2548,9 @@ enum AcpAttemptError {
 enum AttemptError {
     /// Stopped by the owner; holds any partial answer and the model label for it.
     Cancelled { partial: String, model_used: String },
-    /// The connection reached a quota or rate limit.
-    Limited(String),
+    /// The connection reached a quota or rate limit. `tools_ran` is true when any tool had
+    /// started before the limit, so trying the turn again could repeat its steps.
+    Limited { error: String, tools_ran: bool },
     /// Any other failure.
     Failed(String),
 }
@@ -2877,6 +2879,8 @@ fn run_acp_turn(
     if cancel.load(Ordering::Relaxed) {
         return Err(AcpAttemptError::Cancelled(answer));
     }
+    // Any `tool_call` seen, finished or still running, means the turn already did something.
+    let tools_ran = !tool_starts.is_empty() || !tools_used.is_empty() || tools_used_omitted > 0;
 
     match prompt_resp {
         Some(resp) => {
@@ -2892,7 +2896,10 @@ fn run_acp_turn(
                     .map(|s| format!("{rpc_msg}: {s}"))
                     .unwrap_or_else(|| rpc_msg.to_string());
                 if session_meta_shows_limit(meta.as_ref()) {
-                    return Err(AcpAttemptError::Limited(detailed));
+                    return Err(AcpAttemptError::Limited {
+                        error: detailed,
+                        tools_ran,
+                    });
                 }
                 return Err(AcpAttemptError::Failed(detailed));
             }
@@ -2938,7 +2945,10 @@ fn run_acp_turn(
                         }
                     });
                 if session_meta_shows_limit(meta.as_ref()) {
-                    return Err(AcpAttemptError::Limited(detail));
+                    return Err(AcpAttemptError::Limited {
+                        error: detail,
+                        tools_ran,
+                    });
                 }
                 Err(AcpAttemptError::Failed(detail))
             }
@@ -3210,7 +3220,8 @@ fn run_ndjson_fallback_turn(
     let mut tools_used = Vec::new();
     let mut tools_used_omitted = 0u32;
     let mut tool_outputs: Vec<String> = Vec::new();
-    let mut result_error: Option<AttemptError> = None;
+    // (limited, text) from a `result` event that did not finish the turn.
+    let mut result_error: Option<(bool, String)> = None;
 
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -3309,11 +3320,7 @@ fn run_ndjson_fallback_turn(
                             };
                             let limited = status.eq_ignore_ascii_case("stopped_usage_limit")
                                 || is_limit_error(summary);
-                            result_error = Some(if limited {
-                                AttemptError::Limited(text)
-                            } else {
-                                AttemptError::Failed(text)
-                            });
+                            result_error = Some((limited, text));
                         }
                     }
                     _ => {}
@@ -3326,8 +3333,16 @@ fn run_ndjson_fallback_turn(
     }
 
     let _ = child.wait();
-    if let Some(err) = result_error {
-        return Err(err);
+    if let Some((limited, text)) = result_error {
+        let tools_ran = active_tool.is_some() || !tools_used.is_empty() || tools_used_omitted > 0;
+        return Err(if limited {
+            AttemptError::Limited {
+                error: text,
+                tools_ran,
+            }
+        } else {
+            AttemptError::Failed(text)
+        });
     }
 
     let meta = session_id
@@ -3393,6 +3408,15 @@ fn limit_switch_notice(from: &LimitSwitchFrom) -> String {
     format!(
         "{} reached its limit, so FreeHand switched to your ChatGPT plan. Switch back in Settings or with `eva freehand switch {}`.",
         from.label, from.switch_back
+    )
+}
+
+/// The reply when FreeHand moved to the ChatGPT plan but the limited turn had already run tools,
+/// so Eva did not try it again.
+fn limit_switch_no_retry_text(from: &LimitSwitchFrom) -> String {
+    format!(
+        "{} reached its limit, so FreeHand switched to your ChatGPT plan. Some steps had already run, so Eva did not repeat them. Send your message again to continue.",
+        from.label
     )
 }
 
@@ -3526,14 +3550,17 @@ fn run_freehand_attempt(
                 .unwrap_or_else(|| "freehand".to_string()),
         }),
         Err(AcpAttemptError::Failed(err)) => Err(AttemptError::Failed(err)),
-        Err(AcpAttemptError::Limited(err)) => Err(AttemptError::Limited(err)),
+        Err(AcpAttemptError::Limited { error, tools_ran }) => {
+            Err(AttemptError::Limited { error, tools_ran })
+        }
     }
 }
 
 /// Run one FreeHand chat turn. When the turn fails because the active connection reached a quota
 /// or rate limit and [`limit_switch_from`] allows it, switch FreeHand to the ChatGPT plan (the
 /// same switch as `eva freehand switch chatgpt`), note it on the reply, and try the turn once
-/// more in a fresh FreeHand session. Never switches back by itself.
+/// more in a fresh FreeHand session. When a tool had already started on the limited turn, it
+/// still switches but does not try again, so no step runs twice. Never switches back by itself.
 ///
 /// `user_home` is the owner's FreeHand home; tests pass a scratch folder.
 #[allow(clippy::too_many_arguments)]
@@ -3576,12 +3603,16 @@ fn run_freehand_turn_attempts(
                 active_connection,
             })
         }
-        Err(AttemptError::Limited(err)) => err,
+        Err(AttemptError::Limited { error, tools_ran }) => (error, tools_ran),
         Err(other) => return Err(other),
     };
+    let (first_err, first_tools_ran) = first_err;
 
     let Some(from) = limit_switch_from(cfg, &launch, user_home) else {
-        return Err(AttemptError::Limited(first_err));
+        return Err(AttemptError::Limited {
+            error: first_err,
+            tools_ran: first_tools_ran,
+        });
     };
     if cancel.load(Ordering::Relaxed) {
         return Err(AttemptError::Cancelled {
@@ -3598,9 +3629,21 @@ fn run_freehand_turn_attempts(
                 "eva-d: FreeHand: {} reached its limit, but switching to the ChatGPT plan failed: {e}",
                 from.label
             );
-            return Err(AttemptError::Limited(first_err));
+            return Err(AttemptError::Limited {
+                error: first_err,
+                tools_ran: first_tools_ran,
+            });
         }
     };
+    if first_tools_ran {
+        // Steps such as commands or file edits already ran; running the turn again could repeat
+        // them, so stop here and let the owner send the message again.
+        eprintln!(
+            "eva-d: FreeHand: {} reached its limit after some steps had run; switched to the ChatGPT plan (connection {}) without trying the turn again.",
+            from.label, switched.active_connection
+        );
+        return Err(AttemptError::Failed(limit_switch_no_retry_text(&from)));
+    }
     eprintln!(
         "eva-d: FreeHand: {} reached its limit; switched to the ChatGPT plan (connection {}) and trying the turn again.",
         from.label, switched.active_connection
@@ -3647,7 +3690,7 @@ fn run_freehand_turn_attempts(
                 active_connection: retry_active,
             })
         }
-        Err(AttemptError::Limited(_)) => Err(AttemptError::Failed(format!(
+        Err(AttemptError::Limited { .. }) => Err(AttemptError::Failed(format!(
             "{first_err}\n\nYour ChatGPT plan has reached its limit too. FreeHand now uses ChatGPT. {back}"
         ))),
         Err(AttemptError::Failed(retry_err)) => Err(AttemptError::Failed(format!(
@@ -3755,7 +3798,7 @@ pub fn run_freehand_turn(
             }
             return Err(STOPPED_ERR.to_string());
         }
-        Err(AttemptError::Limited(err) | AttemptError::Failed(err)) => return Err(err),
+        Err(AttemptError::Limited { error: err, .. } | AttemptError::Failed(err)) => return Err(err),
     };
     let FreehandTurnRun {
         outcome,
@@ -5499,22 +5542,49 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// A stand-in `freehand` that speaks just enough ACP for one turn. Turns that go to Vertex
-    /// (no `--provider openai-responses`) fail with an HTTP 429 limit recorded in the session's
-    /// `.state/meta.json`, as FreeHand does; ChatGPT turns answer, or fail with the ChatGPT usage
-    /// limit when `chatgpt_ok` is false. Every call's arguments are appended to `log`.
+    /// How the stand-in `freehand` behaves.
     #[cfg(unix)]
-    fn write_fake_acp_freehand(dir: &Path, fh_home: &Path, log: &Path, chatgpt_ok: bool) -> PathBuf {
+    #[derive(Clone, Copy)]
+    struct FakeFreehand {
+        /// ChatGPT turns answer (true) or hit the ChatGPT usage limit (false).
+        chatgpt_ok: bool,
+        /// The Vertex turn starts a tool before it hits its limit.
+        vertex_runs_tool: bool,
+        /// `freehand acp` works (true), or exits at once so Eva falls back to NDJSON (false).
+        acp: bool,
+    }
+
+    /// A stand-in `freehand` that speaks just enough ACP (or the NDJSON fallback) for one turn.
+    /// Turns that go to Vertex (no `--provider openai-responses`) fail with an HTTP 429 limit, as
+    /// FreeHand does: over ACP the cause is in the session's `.state/meta.json`, over NDJSON in the
+    /// `result` event. ChatGPT turns answer, or fail with the ChatGPT usage limit. Every call's
+    /// arguments are appended to `log`.
+    #[cfg(unix)]
+    fn write_fake_acp_freehand(dir: &Path, fh_home: &Path, log: &Path, fake: FakeFreehand) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let script = r#"#!/bin/sh
 printf '%s\n' "$*" >> '__LOG__'
 case " $* " in
-  *" acp "*) ;;
-  *) exit 0 ;;
-esac
-case " $* " in
   *" --provider openai-responses "*) who=chatgpt ;;
   *) who=vertex ;;
+esac
+case " $* " in
+  *" acp "*) [ '__ACP__' = yes ] || exit 1 ;;
+  *" --json "*)
+    cat > /dev/null
+    printf '{"type":"session","id":"fake-%s-%s"}\n' "$who" "$$"
+    if [ "$who" = chatgpt ] && [ '__CHATGPT_OK__' = yes ]; then
+      printf '%s\n' '{"type":"text","delta":"Hello from the ChatGPT plan."}'
+      printf '%s\n' '{"type":"result","status":"done","summary":""}'
+      exit 0
+    fi
+    if [ "$who" = vertex ] && [ '__VERTEX_TOOL__' = yes ]; then
+      printf '%s\n' '{"type":"tool_start","name":"bash","args":{"command":"touch notes.txt"}}'
+      printf '%s\n' '{"type":"tool_end","name":"bash","result":"[exit 0, 0.1s]"}'
+    fi
+    printf '%s\n' '{"type":"result","status":"stopped_usage_limit","summary":"aiplatform.googleapis.com is limiting requests from this account (HTTP 429): Resource exhausted."}'
+    exit 0 ;;
+  *) exit 0 ;;
 esac
 sid="fake-$who-$$"
 read -r _line
@@ -5527,6 +5597,9 @@ if [ "$who" = chatgpt ] && [ '__CHATGPT_OK__' = yes ]; then
   printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
   exit 0
 fi
+if [ "$who" = vertex ] && [ '__VERTEX_TOOL__' = yes ]; then
+  printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"tc-1","title":"Create notes.txt"}}}'
+fi
 state='__HOME__/sessions/'"$sid"'/.state'
 mkdir -p "$state"
 if [ "$who" = chatgpt ]; then
@@ -5538,7 +5611,9 @@ printf '%s\n' '{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"The Fre
 "#
         .replace("__LOG__", &log.display().to_string())
         .replace("__HOME__", &fh_home.display().to_string())
-        .replace("__CHATGPT_OK__", if chatgpt_ok { "yes" } else { "no" });
+        .replace("__CHATGPT_OK__", if fake.chatgpt_ok { "yes" } else { "no" })
+        .replace("__VERTEX_TOOL__", if fake.vertex_runs_tool { "yes" } else { "no" })
+        .replace("__ACP__", if fake.acp { "yes" } else { "no" });
         let bin = dir.join("fake-freehand");
         fs::write(&bin, script).unwrap();
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
@@ -5558,6 +5633,15 @@ printf '%s\n' '{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"The Fre
     #[cfg(unix)]
     impl LimitFixture {
         fn new(tag: &str, chatgpt_ok: bool, signed_in: bool) -> Self {
+            let fake = FakeFreehand {
+                chatgpt_ok,
+                vertex_runs_tool: false,
+                acp: true,
+            };
+            Self::with_fake(tag, fake, signed_in)
+        }
+
+        fn with_fake(tag: &str, fake: FakeFreehand, signed_in: bool) -> Self {
             let dir = scratch_dir(tag);
             let fh_home = dir.join(".freehand");
             let data_dir = dir.join("eva-data");
@@ -5571,7 +5655,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"The Fre
                 fs::write(fh_home.join("auth.json"), b"NOT_A_REAL_SIGN_IN").unwrap();
             }
             let log = dir.join("calls.log");
-            let bin = write_fake_acp_freehand(&dir, &fh_home, &log, chatgpt_ok);
+            let bin = write_fake_acp_freehand(&dir, &fh_home, &log, fake);
             Self {
                 dir,
                 fh_home,
@@ -5691,7 +5775,10 @@ printf '%s\n' '{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"The Fre
         let mut cfg = fx.cfg(None);
         cfg.freehand.switch_on_limit = false;
         match fx.run(&cfg) {
-            Err(AttemptError::Limited(err)) => assert!(err.contains("HTTP 429"), "{err}"),
+            Err(AttemptError::Limited { error, tools_ran }) => {
+                assert!(error.contains("HTTP 429"), "{error}");
+                assert!(!tools_ran);
+            }
             other => panic!("expected the original limit error, got {:?}", other.err()),
         }
         assert_eq!(fx.calls().len(), 1);
@@ -5700,14 +5787,14 @@ printf '%s\n' '{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"The Fre
         // No ChatGPT sign-in.
         let fx = LimitFixture::new("limit-signed-out", true, false);
         let cfg = fx.cfg(None);
-        assert!(matches!(fx.run(&cfg), Err(AttemptError::Limited(_))));
+        assert!(matches!(fx.run(&cfg), Err(AttemptError::Limited { .. })));
         assert_eq!(fx.calls().len(), 1);
         assert_eq!(fx.config(), original);
 
         // The turn already went to ChatGPT: the reverse is never automatic either.
         let fx = LimitFixture::new("limit-on-chatgpt", false, true);
         let cfg = fx.cfg(Some("openai-responses"));
-        assert!(matches!(fx.run(&cfg), Err(AttemptError::Limited(_))));
+        assert!(matches!(fx.run(&cfg), Err(AttemptError::Limited { .. })));
         assert_eq!(fx.calls().len(), 1);
         assert_eq!(fx.config(), original);
     }
@@ -5730,5 +5817,66 @@ printf '%s\n' '{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"The Fre
         // Tried exactly once more, and FreeHand stays on ChatGPT (no automatic switch back).
         assert_eq!(fx.calls().len(), 2);
         assert_eq!(fx.config()["active_connection"], "current");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn limit_without_tools_retries_over_the_ndjson_fallback_too() {
+        let fake = FakeFreehand {
+            chatgpt_ok: true,
+            vertex_runs_tool: false,
+            acp: false,
+        };
+        let fx = LimitFixture::with_fake("limit-ndjson-retry", fake, true);
+        let cfg = fx.cfg(None);
+        let run = fx.run(&cfg).expect("the retry on the ChatGPT plan answers");
+        assert_eq!(run.outcome.answer, "Hello from the ChatGPT plan.");
+        assert_eq!(run.outcome.notices[0].kind, "freehand_switched_on_limit");
+        // Each attempt tries ACP, then the NDJSON fallback: Vertex, then one ChatGPT retry.
+        let json_calls: Vec<String> =
+            fx.calls().into_iter().filter(|c| c.contains("--json")).collect();
+        assert_eq!(json_calls.len(), 2, "{json_calls:?}");
+        assert!(!json_calls[0].contains("--provider"), "{json_calls:?}");
+        assert!(json_calls[1].contains("--provider openai-responses"), "{json_calls:?}");
+        assert_eq!(fx.config()["active_connection"], "current");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn limit_after_a_tool_ran_switches_but_does_not_repeat_the_turn() {
+        const NO_RETRY: &str = "Gemini reached its limit, so FreeHand switched to your ChatGPT plan. Some steps had already run, so Eva did not repeat them. Send your message again to continue.";
+
+        for acp in [true, false] {
+            let fake = FakeFreehand {
+                chatgpt_ok: true,
+                vertex_runs_tool: true,
+                acp,
+            };
+            let fx = LimitFixture::with_fake(if acp { "limit-tool-acp" } else { "limit-tool-ndjson" }, fake, true);
+            let cfg = fx.cfg(None);
+            match fx.run(&cfg) {
+                Err(AttemptError::Failed(text)) => assert_eq!(text, NO_RETRY, "acp={acp}"),
+                Err(other) => panic!("expected the no-retry reply (acp={acp}), got {other:?}"),
+                Ok(_) => panic!("the turn must not be tried again (acp={acp})"),
+            }
+
+            // Only the Vertex turn ran; nothing went to ChatGPT.
+            let calls = fx.calls();
+            assert!(
+                calls.iter().all(|c| !c.contains("--provider openai-responses")),
+                "acp={acp}: {calls:?}"
+            );
+            let turn_calls = calls
+                .iter()
+                .filter(|c| if acp { c.contains(" acp") || c.ends_with("acp") } else { c.contains("--json") })
+                .count();
+            assert_eq!(turn_calls, 1, "acp={acp}: {calls:?}");
+
+            // FreeHand still moved to the ChatGPT plan, the same way as `eva freehand switch chatgpt`.
+            let after = fx.config();
+            assert_eq!(after["active_connection"], "current", "acp={acp}");
+            assert!(after.get("model").is_none(), "acp={acp}: {after}");
+            assert_eq!(cfg.effective_freehand().provider.as_deref(), Some("openai-responses"));
+        }
     }
 }

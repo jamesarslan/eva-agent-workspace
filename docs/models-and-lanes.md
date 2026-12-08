@@ -72,7 +72,8 @@ With `switch_on_limit = true` (the default), if a FreeHand chat turn fails becau
 - It only happens when FreeHand has a ChatGPT sign-in (Eva checks that the sign-in file exists and never reads it) and the turn did not already use ChatGPT.
 - FreeHand stays on ChatGPT afterwards. Eva never switches back by itself, and a limit on ChatGPT never moves FreeHand to Vertex.
 - If ChatGPT has reached its limit too, Eva shows the original error.
-- A retried turn starts a fresh FreeHand session, and work the first try already did (such as commands it ran) is not undone.
+- Eva tries the turn again only when the first try ran no steps (no command, file edit or other tool). If a step had already run, FreeHand still moves to your ChatGPT plan, but Eva does not repeat the turn. The reply then says: "Gemini reached its limit, so FreeHand switched to your ChatGPT plan. Some steps had already run, so Eva did not repeat them. Send your message again to continue."
+- A retried turn starts a fresh FreeHand session.
 
 Turn it off with `switch_on_limit = false`, or with `PUT /api/settings/harness` and `{"freehand": {"switch_on_limit": false}}`. `eva freehand status` and `GET /api/settings/harness` (`freehand.active_connection`, `freehand.active_connection_name`, `freehand.active_is_chatgpt`, `freehand.switch_on_limit`) show which connection is active and whether the switch is on.
 
