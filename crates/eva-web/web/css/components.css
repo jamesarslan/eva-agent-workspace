@@ -157,9 +157,6 @@ input:not([type]),
 input[type="text"],
 input[type="password"],
 input[type="search"],
-input[type="url"],
-input[type="email"],
-input[type="number"],
 select,
 textarea {
   display: block;

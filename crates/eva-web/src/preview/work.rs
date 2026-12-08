@@ -1505,8 +1505,7 @@ fn handle_input(stream: &mut TcpStream, s: &mut MockSession, body: &[u8]) -> io:
         }
     }
     // A message to an interrupted or failed session resumes it first (contract section 5).
-    let resumed = !s.live();
-    if resumed {
+    if !s.live() {
         s.resume();
     }
     // A plain send while a turn is running waits in the queue, like the daemon's follow-up.
@@ -1556,7 +1555,7 @@ fn handle_input(stream: &mut TcpStream, s: &mut MockSession, body: &[u8]) -> io:
     write_json(
         stream,
         "200 OK",
-        &json!({ "ok": true, "session": s.to_json(), "deduplicated": false, "resumed": resumed, "queue": s.queue }),
+        &json!({ "ok": true, "session": s.to_json(), "deduplicated": false, "queue": s.queue }),
         false,
     )?;
     Ok(true)
@@ -1905,16 +1904,10 @@ pub(crate) fn handle(
                 }
             }
             s.pending_questions.remove(pos);
-            let text = if cancelled {
-                "Question skipped".to_string()
-            } else if data.is_some() {
-                "Answered".to_string()
-            } else {
-                format!("Answered: {answer}")
-            };
+            // Like Eva: the same quiet text for every answer, so secrets never reach the log.
             s.push(
                 "status",
-                json!({ "state": "question_answered", "request_id": request_id, "text": text }),
+                json!({ "state": "question_answered", "request_id": request_id, "text": "Question answered" }),
             );
             s.refresh_status_from_pending();
             let out = json!({ "ok": true, "session": s.to_json() });

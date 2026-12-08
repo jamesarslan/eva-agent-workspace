@@ -87,6 +87,9 @@ const state = {
   lastHubJson: "",
   expandedProjects: new Set(),
   presets: null,
+  trustNamesLoading: false,
+  // Questions skipped from this page; Eva logs every answer as "Question answered".
+  skippedQuestions: new Set(),
   startingProjectId: "",
   openDialog: null,
   session: null,
@@ -2332,8 +2335,11 @@ function buildTimelineBlocks(events, session) {
           Boolean(q.secret) ||
           (Array.isArray(q.fields) && q.fields.some((f) => f && f.kind === "password"));
         let text = "You answered the question.";
-        if (/skipped|cancel/i.test(raw)) text = "You skipped the question.";
-        else if (!secret && /^Answered: /.test(raw)) text = "You answered: " + raw.slice("Answered: ".length);
+        if (/skipped|cancel/i.test(raw) || state.skippedQuestions.has(String(p.request_id || ""))) {
+          text = "You skipped the question.";
+        } else if (!secret && /^Answered: /.test(raw)) {
+          text = "You answered: " + raw.slice("Answered: ".length);
+        }
         push({ type: "milestone", key: "m-" + seq, text });
       } else if (st === "expired") {
         push({ type: "milestone", key: "m-" + seq, text: p.text || "Pending requests expired when Eva restarted." });
@@ -3702,7 +3708,7 @@ async function refreshTailQuietly() {
     // The next event or user action shows any error.
   } finally {
     state.tailRefreshing = false;
-    if (state.tailRefreshAgain && state.mode === "session" && state.sessionId === id) {
+    if (state.tailRefreshAgain && state.mode === "session" && state.sessionId) {
       state.tailRefreshAgain = false;
       refreshTailQuietly();
     }
@@ -3995,6 +4001,7 @@ async function handleAnswerQuestion(requestId, answer) {
     if (state.mode !== "session") return;
     state.questionBusy.delete(requestId);
     state.questionDrafts.delete(requestId);
+    if (answer && answer.cancelled) state.skippedQuestions.add(String(requestId));
     state.pendingQuestions = state.pendingQuestions.filter((q) => q.request_id !== requestId);
     if (res && res.session) state.session = { ...state.session, ...res.session };
     renderSessionHeader();

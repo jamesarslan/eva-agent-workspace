@@ -804,8 +804,8 @@ fn preview_work_api_follows_the_work_contract() {
     );
     assert_eq!(status, "HTTP/1.1 200 OK", "{body}");
     let sent = json_of(&body, "send to failed");
-    assert_eq!(sent["resumed"], true);
     assert_eq!(sent["session"]["status"], "running");
+    assert_eq!(sent["session"]["live"], true);
     assert!(sent["session"]["last_error"].is_null());
 
     // Live stream: replay, then live events while the session is live.

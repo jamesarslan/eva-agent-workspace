@@ -460,6 +460,11 @@ export function handleArtifactClick(ev) {
   }
 }
 
+function isOrchestratorDot(dot) {
+  if (!dot) return true;
+  return String(dot.capability || "").toLowerCase() === "orchestrator" || dot.id === "eva";
+}
+
 function dotDescription(dot) {
   if (!dot) return "";
   if (dot.role && dot.role.trim()) return dot.role.trim();
@@ -3287,8 +3292,9 @@ export function renderChat(
             }),
             el("p", {
               class: "chat-empty-lede",
+              // Eva herself gets the one sentence that says what Chat is; other agents keep their role.
               text:
-                dotDescription(activeDot) ||
+                (isOrchestratorDot(activeDot) ? "" : dotDescription(activeDot)) ||
                 "Talk with Eva. Quick questions and small jobs, kept in Eva's own folder.",
             }),
             prompts,
