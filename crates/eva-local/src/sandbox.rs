@@ -141,15 +141,31 @@ pub fn wrap_command_in_sandbox(
 fn harness_writable_runtime_dirs(home: &Path, harness: &str) -> Vec<PathBuf> {
     match harness.trim().to_ascii_lowercase().as_str() {
         "omp" => vec![
+            home.join(".omp").join("run"),
+            home.join(".omp").join("logs"),
+            home.join(".omp").join("debug"),
+            home.join(".omp").join("cache"),
             home.join(".omp").join("agent").join("sessions"),
             home.join(".omp").join("agent").join("tmp"),
+            home.join(".omp").join("agent").join("blobs"),
+            home.join(".omp").join("agent").join("attachments"),
+            home.join(".omp").join("agent").join("cache"),
+            home.join(".omp").join("agent").join("terminal-sessions"),
         ],
-        "freehand" => vec![home.join(".freehand").join("sessions")],
+        "freehand" => vec![
+            home.join(".freehand").join("sessions"),
+            home.join(".freehand").join("trace"),
+            home.join(".freehand").join("snapshots"),
+        ],
         "claude" => vec![
             home.join(".claude").join("projects"),
             home.join(".claude").join("todos"),
+            home.join(".claude").join("debug"),
         ],
-        "codex" => vec![home.join(".codex").join("sessions")],
+        "codex" => vec![
+            home.join(".codex").join("sessions"),
+            home.join(".codex").join("tmp"),
+        ],
         _ => Vec::new(),
     }
 }
@@ -433,6 +449,8 @@ mod tests {
         let existing: HashSet<PathBuf> = [
             home.join(".ssh"),
             home.join(".aws"),
+            home.join(".omp").join("run"),
+            home.join(".omp").join("logs"),
             home.join(".omp").join("agent").join("sessions"),
         ]
         .into_iter()
@@ -471,12 +489,17 @@ mod tests {
         assert!(!args
             .iter()
             .any(|a| a.contains(".gnupg")));
-        // Non-secret runtime dir bound writable, while ~/.omp/agent/auth.json stays read-only.
-        let omp_sessions = home.join(".omp").join("agent").join("sessions");
-        let omp_sessions_s = omp_sessions.to_string_lossy().into_owned();
-        assert!(args
-            .windows(3)
-            .any(|w| w == ["--bind", omp_sessions_s.as_str(), omp_sessions_s.as_str()]));
+        // Non-secret runtime dirs bound writable, while ~/.omp/agent/config.yml & credentials stay read-only.
+        for runtime in [
+            home.join(".omp").join("run"),
+            home.join(".omp").join("logs"),
+            home.join(".omp").join("agent").join("sessions"),
+        ] {
+            let runtime_s = runtime.to_string_lossy().into_owned();
+            assert!(args
+                .windows(3)
+                .any(|w| w == ["--bind", runtime_s.as_str(), runtime_s.as_str()]));
+        }
         // Project dir bound writable.
         let proj_s = project.to_string_lossy().into_owned();
         assert!(args
