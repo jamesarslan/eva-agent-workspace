@@ -27,11 +27,11 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::config::{persist_harness_settings_to_toml, EvaConfig, HarnessRuntimeChoice};
+use crate::config::EvaConfig;
 use crate::db::EvaDb;
 use crate::freehand_chat::{
     chatgpt_auth_file_exists, default_user_freehand_home, probe_freehand_status_with_home,
-    switch_freehand_connection,
+    switch_freehand_connection_and_sync,
 };
 
 /// Total deadline for connecting to and receiving the response from the local callback listener.
@@ -377,19 +377,6 @@ fn check_owner(cfg: &EvaConfig, headers: &HeaderMap) -> Result<String, Response>
     }
 }
 
-fn eva_provider_for_switched(provider: &str, auth: Option<&str>) -> String {
-    if auth.is_some_and(|a| a.eq_ignore_ascii_case("google")) {
-        return "vertex".to_string();
-    }
-    match provider.trim().to_ascii_lowercase().as_str() {
-        "openai-responses" | "openai" => "openai-responses".to_string(),
-        "openai-chat" => "openai-chat".to_string(),
-        "anthropic" => "anthropic".to_string(),
-        "copilot" => "copilot".to_string(),
-        _ => "default".to_string(),
-    }
-}
-
 /// `POST /api/local/freehand/connection`
 ///
 /// Atomically switches the active connection in `$FREEHAND_HOME/config.json`, invalidates saved
@@ -427,27 +414,13 @@ pub async fn api_switch_freehand_connection(
     let cfg_clone = Arc::clone(&st.cfg);
 
     let res = tokio::task::spawn_blocking(move || {
-        let switched = switch_freehand_connection(
+        let switched = switch_freehand_connection_and_sync(
+            &cfg_clone,
+            &data_dir,
             &freehand_home,
             &target,
             model_override.as_deref(),
-            Some(&data_dir),
         )?;
-
-        let next_engine = cfg_clone.effective_chat_engine();
-        let next_mode = cfg_clone.effective_chat_mode();
-        let mut next_fh = cfg_clone.effective_freehand();
-        let mapped_provider =
-            eva_provider_for_switched(&switched.provider, switched.auth.as_deref());
-        next_fh.provider = Some(mapped_provider);
-        next_fh.model = switched.model.clone();
-
-        persist_harness_settings_to_toml(&data_dir, next_engine, &next_mode, &next_fh)?;
-        cfg_clone.harness_choice.set(HarnessRuntimeChoice {
-            chat_engine: Some(next_engine),
-            chat_mode: Some(next_mode),
-            freehand: Some(next_fh),
-        });
 
         let status = probe_freehand_status_with_home(&cfg_clone, &freehand_home);
         Ok::<_, String>((switched, status))
@@ -467,9 +440,12 @@ pub async fn api_switch_freehand_connection(
             Json(json!({
                 "ok": true,
                 "active_connection": switched.active_connection,
+                "active_connection_name": switched.connection_name,
+                "active_is_chatgpt": switched.chatgpt_plan,
                 "provider": switched.provider,
                 "model": switched.model,
                 "chatgpt_signed_in": switched.chatgpt_signed_in,
+                "switch_on_limit": status.switch_on_limit,
                 "status_line": status.status_line,
                 "message": status.status_line,
                 "connections": switched.connections,
@@ -811,7 +787,8 @@ mod tests {
                     "api_base": "https://aiplatform.googleapis.com/v1/projects/demo-proj/locations/global/endpoints/openapi",
                     "model": "google/gemini-4-neon"
                   }
-                }
+                },
+                "current": { "name": "OpenAI", "config": {} }
               }
             }"#,
         )
@@ -826,6 +803,8 @@ mod tests {
         let db = EvaDb::open(dir.join("eva.db")).unwrap();
         let mut cfg = EvaConfig::default();
         cfg.freehand.bin = Some(dir.join("no-such-freehand").display().to_string());
+        cfg.freehand.provider = Some("vertex".to_string());
+        cfg.freehand.model = Some("google/gemini-4-neon".to_string());
         let cfg = Arc::new(cfg);
         let state = FreehandAuthRelayState::with_freehand_home(
             Arc::clone(&cfg),
@@ -840,7 +819,7 @@ mod tests {
 
         let switched: serde_json::Value = tokio::task::spawn_blocking(move || {
             ureq::post(&format!("{base}/api/local/freehand/connection"))
-                .send_json(json!({ "connection": "chatgpt", "model": "gpt-5.1" }))
+                .send_json(json!({ "connection": "chatgpt" }))
                 .unwrap()
                 .into_json()
                 .unwrap()
@@ -848,22 +827,35 @@ mod tests {
         .await
         .unwrap();
 
+        // FreeHand's own ChatGPT connection ("current", empty config) is reused, not duplicated,
+        // and no model is chosen for it.
         assert_eq!(switched["ok"], true);
-        assert_eq!(switched["active_connection"], "chatgpt");
+        assert_eq!(switched["active_connection"], "current");
+        assert_eq!(switched["active_connection_name"], "OpenAI");
+        assert_eq!(switched["active_is_chatgpt"], true);
         assert_eq!(switched["provider"], "openai-responses");
-        assert_eq!(switched["model"], "gpt-5.1");
+        assert!(switched["model"].is_null(), "{switched}");
         assert_eq!(switched["chatgpt_signed_in"], false);
+        assert_eq!(switched["switch_on_limit"], true);
         assert!(switched["status_line"].as_str().is_some());
         assert_eq!(switched["connections"].as_array().unwrap().len(), 2);
         assert!(!stale_session.exists(), "stale ACP session record must be invalidated");
 
+        // Eva's own `[freehand]` follows: ChatGPT provider, the Gemini model is gone.
+        let fh_now = cfg.effective_freehand();
+        assert_eq!(fh_now.provider.as_deref(), Some("openai-responses"));
+        assert_eq!(fh_now.model, None);
+        let saved_toml = fs::read_to_string(dir.join("eva.toml")).unwrap();
+        assert!(!saved_toml.contains("gemini"), "{saved_toml}");
+
         let disk: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(fh_home.join("config.json")).unwrap())
                 .unwrap();
-        assert_eq!(disk["active_connection"], "chatgpt");
+        assert_eq!(disk["active_connection"], "current");
         assert_eq!(disk["provider"], "openai-responses");
-        assert_eq!(disk["auth"], "chatgpt");
-        assert_eq!(disk["model"], "gpt-5.1");
+        assert!(disk.get("model").is_none(), "no model may be written for ChatGPT: {disk}");
+        assert!(disk.get("auth").is_none(), "{disk}");
+        assert_eq!(disk["connections"]["current"]["config"], json!({}));
         assert!(disk.get("api_base").is_none(), "Vertex api_base must NOT bleed into ChatGPT");
         assert!(disk.get("api_key_env").is_none(), "api_key_env must NOT bleed into ChatGPT");
         // Outgoing Vertex connection preserved cleanly in connections map!

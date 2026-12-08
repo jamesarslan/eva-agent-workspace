@@ -255,7 +255,7 @@ impl MockDaemon {
                         "label": "ChatGPT",
                         "source": "freehand",
                         "provider": "openai-responses",
-                        "model": "gpt-5.1",
+                        "model": "gpt-6.1-sol",
                         "harness_compat": ["freehand"],
                         "ready": true,
                         "active": true
@@ -625,8 +625,9 @@ fn handle_connection(
                 &json!({
                     "ok": true,
                     "active_connection": body.get("connection").and_then(Value::as_str).unwrap_or("chatgpt"),
+                    "active_connection_name": if body["connection"] == "chatgpt" { json!("OpenAI") } else { Value::Null },
                     "provider": "openai-responses",
-                    "model": body.get("model").and_then(Value::as_str).unwrap_or("gpt-5.1"),
+                    "model": body.get("model").cloned().unwrap_or(Value::Null),
                     "message": "FreeHand connection updated."
                 }),
             );
@@ -1157,7 +1158,7 @@ fn freehand_switch_and_callback_relay_validate_and_never_leak_query_params() {
 
     // 1. eva freehand switch (plain + json)
     let sw = run_eva(
-        &["freehand", "switch", "chatgpt", "--model", "gpt-5.1"],
+        &["freehand", "switch", "chatgpt"],
         &scratch,
     );
     assert!(
@@ -1167,7 +1168,7 @@ fn freehand_switch_and_callback_relay_validate_and_never_leak_query_params() {
     );
     let sw_out = String::from_utf8_lossy(&sw.stdout);
     assert!(
-        sw_out.contains("Switched FreeHand connection to chatgpt (provider: openai-responses, model: gpt-5.1)."),
+        sw_out.contains("Switched FreeHand connection to OpenAI (provider: openai-responses)."),
         "{sw_out}"
     );
 
@@ -1241,7 +1242,7 @@ fn freehand_switch_and_callback_relay_validate_and_never_leak_query_params() {
             && r.path == "/api/local/freehand/connection"
             && r.body
                 .as_ref()
-                .is_some_and(|b| b["connection"] == "chatgpt" && b["model"] == "gpt-5.1")
+                .is_some_and(|b| b["connection"] == "chatgpt" && b.get("model").is_none())
     }));
     assert!(reqs.iter().any(|r| {
         r.method == "POST"

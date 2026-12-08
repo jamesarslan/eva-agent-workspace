@@ -3183,7 +3183,7 @@ mod tests {
             vec!["eva", "session", "answer", "ws_1", "remote=https://example.com/x.git", "branch=main"],
             vec!["eva", "session", "answer", "ws_1", "q_1", "use", "the", "second", "one"],
             vec!["eva", "session", "attach", "ws_1", "--after", "5"],
-            vec!["eva", "freehand", "switch", "chatgpt", "--model", "gpt-5.1", "--json"],
+            vec!["eva", "freehand", "switch", "chatgpt", "--model", "gpt-6-luna", "--json"],
             vec!["eva", "freehand", "callback", "http://127.0.0.1:1455/auth/callback?code=x"],
         ] {
             crate::Cli::try_parse_from(argv.clone())
