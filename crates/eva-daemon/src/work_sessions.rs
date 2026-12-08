@@ -1494,13 +1494,13 @@ impl WorkSessionManager {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| s.chars().take(80).collect::<String>())
+            .map(|s| truncate_title(s, 80))
             .or_else(|| {
                 req.prompt
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(|s| s.lines().next().unwrap_or("").chars().take(60).collect())
+                    .map(|s| truncate_title(s, 60))
             })
             .unwrap_or_else(|| format!("{} ({})", project_name, harness.as_str()));
 
@@ -1967,7 +1967,8 @@ impl WorkSessionManager {
                         live.append_event("queue_update", ev.payload);
                     }
                     "status" => {
-                        if ev.payload.get("state").and_then(Value::as_str) == Some("ui_cancelled") {
+                        let state = ev.payload.get("state").and_then(Value::as_str);
+                        if state == Some("ui_cancelled") {
                             if let Some(tid) = ev.payload.get("target_id").and_then(Value::as_str) {
                                 if let Ok(mut g) = live.inner.lock() {
                                     g.pending_approvals.retain(|a| a.request_id != tid);
@@ -1975,14 +1976,26 @@ impl WorkSessionManager {
                                 }
                                 live.refresh_status_from_pending();
                             }
+                        } else if state == Some("running") {
+                            if let Ok(mut g) = live.inner.lock() {
+                                g.running_turn = true;
+                            }
+                            live.refresh_status_from_pending();
                         }
                         live.append_event("status", ev.payload);
                     }
                     "turn_end" => {
-                        if let Ok(mut g) = live.inner.lock() {
-                            g.running_turn = false;
+                        let queue_empty = live
+                            .inner
+                            .lock()
+                            .map(|g| g.queue.is_empty())
+                            .unwrap_or(true);
+                        if omp_turn_end_is_terminal(&ev.payload, queue_empty) {
+                            if let Ok(mut g) = live.inner.lock() {
+                                g.running_turn = false;
+                            }
+                            live.refresh_status_from_pending();
                         }
-                        live.refresh_status_from_pending();
                         live.append_event("turn_end", ev.payload);
                     }
                     other => {
@@ -2555,16 +2568,32 @@ impl WorkSessionManager {
                     .unwrap_or(false);
                 match norm_mode {
                     "steer" => {
-                        client
-                            .steer(msg)
-                            .await
-                            .map_err(|e| WorkSessionError::conflict("rpc_error", e))?;
+                        if is_running {
+                            client
+                                .steer(msg)
+                                .await
+                                .map_err(|e| WorkSessionError::conflict("rpc_error", e))?;
+                        } else {
+                            live.set_status("running", None);
+                            client
+                                .prompt(msg, None)
+                                .await
+                                .map_err(|e| WorkSessionError::conflict("rpc_error", e))?;
+                        }
                     }
                     "queue" => {
-                        client
-                            .follow_up(msg)
-                            .await
-                            .map_err(|e| WorkSessionError::conflict("rpc_error", e))?;
+                        if is_running {
+                            client
+                                .follow_up(msg)
+                                .await
+                                .map_err(|e| WorkSessionError::conflict("rpc_error", e))?;
+                        } else {
+                            live.set_status("running", None);
+                            client
+                                .prompt(msg, None)
+                                .await
+                                .map_err(|e| WorkSessionError::conflict("rpc_error", e))?;
+                        }
                     }
                     _ => {
                         if is_running {
@@ -3200,9 +3229,109 @@ fn emit_cli_stream_event(session: &Arc<LiveWorkSession>, kind: HarnessKind, v: &
     }
 }
 
+/// Truncate a single-line session title cleanly on a word boundary with an ellipsis.
+pub(crate) fn truncate_title(raw: &str, max_chars: usize) -> String {
+    let first_line = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .trim();
+    if max_chars == 0 || first_line.chars().count() <= max_chars {
+        return first_line.to_string();
+    }
+    let budget = max_chars.saturating_sub(1);
+    let prefix: String = first_line.chars().take(budget).collect();
+    let cut = match prefix.rfind(char::is_whitespace) {
+        Some(idx) if prefix[..idx].chars().count() >= budget / 2 => &prefix[..idx],
+        _ => prefix.as_str(),
+    };
+    let clean = cut.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '-'));
+    format!("{clean}…")
+}
+
+/// Decide whether an OMP `turn_end` normalized event ends the entire active run (returning the
+/// session to `idle`) or is merely an intermediate step (e.g. right after a tool call before the
+/// assistant speaks or while a queued follow-up is about to drain).
+pub(crate) fn omp_turn_end_is_terminal(payload: &Value, queue_empty: bool) -> bool {
+    let status = payload.get("status").and_then(Value::as_str).unwrap_or("");
+    let event = payload.get("event").and_then(Value::as_str).unwrap_or("");
+    let settled = payload.get("session_settled").and_then(Value::as_bool);
+
+    // Intermediate step boundary inside a multi-step tool turn: NEVER flip to idle!
+    if status == "turn_end" {
+        return false;
+    }
+    if settled == Some(true) {
+        return true;
+    }
+    if matches!(status, "error" | "aborted" | "cancelled") {
+        return true;
+    }
+    if event == "agent_end" {
+        return queue_empty;
+    }
+    if settled == Some(false) {
+        return false;
+    }
+    queue_empty
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn omp_turn_end_keeps_session_running_across_tool_steps_and_queued_followups() {
+        // Intermediate step end right after a tool call MUST stay running.
+        assert!(!omp_turn_end_is_terminal(
+            &json!({ "status": "turn_end", "usage": null }),
+            true
+        ));
+        assert!(!omp_turn_end_is_terminal(
+            &json!({ "status": "turn_end", "usage": null }),
+            false
+        ));
+        // Unsettled prompt_result stays running.
+        assert!(!omp_turn_end_is_terminal(
+            &json!({ "status": "completed", "session_settled": false }),
+            true
+        ));
+        // agent_end stays running if a follow-up is still queued, settles once queue is drained.
+        assert!(!omp_turn_end_is_terminal(
+            &json!({ "status": "completed", "event": "agent_end", "session_settled": false }),
+            false
+        ));
+        assert!(omp_turn_end_is_terminal(
+            &json!({ "status": "completed", "event": "agent_end", "session_settled": false }),
+            true
+        ));
+        // session_settled / terminal prompt_result / error / aborted always settle.
+        assert!(omp_turn_end_is_terminal(
+            &json!({ "status": "completed", "event": "session_settled", "session_settled": true }),
+            false
+        ));
+        assert!(omp_turn_end_is_terminal(
+            &json!({ "status": "error", "session_settled": false }),
+            false
+        ));
+        assert!(omp_turn_end_is_terminal(
+            &json!({ "status": "aborted" }),
+            false
+        ));
+    }
+
+    #[test]
+    fn truncate_title_avoids_mid_word_chops_and_adds_ellipsis() {
+        assert_eq!(truncate_title("Short title", 60), "Short title");
+        assert_eq!(
+            truncate_title(
+                "Read README.md in this folder and reply in one short sentence with the number mentioned in it.",
+                60
+            ),
+            "Read README.md in this folder and reply in one short…"
+        );
+    }
 
     #[test]
     fn policy_engine_enforces_strict_ask_experienced_engineer_and_irreversible_guards() {

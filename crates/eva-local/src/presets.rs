@@ -365,6 +365,41 @@ fn non_empty_str(v: Option<&Value>) -> Option<String> {
         .map(str::to_string)
 }
 
+fn infer_freehand_connection_defaults(
+    cid: &str,
+    name: &str,
+    cfg: &Value,
+    provider: &mut Option<String>,
+    auth_kind: &mut Option<String>,
+) {
+    let name_lower = name.to_ascii_lowercase();
+    let id_lower = cid.to_ascii_lowercase();
+    let cfg_empty = cfg.as_object().is_some_and(|m| m.is_empty());
+    let has_custom_base = non_empty_str(cfg.get("api_base")).is_some();
+
+    if provider.is_none()
+        && (name_lower.contains("openai")
+            || name_lower.contains("chatgpt")
+            || id_lower.contains("openai")
+            || id_lower.contains("chatgpt")
+            || (id_lower == "current" && cfg_empty))
+    {
+        *provider = Some("openai-responses".to_string());
+    }
+
+    if auth_kind.is_none() && !has_custom_base {
+        let prov_openai = provider.as_deref().is_some_and(|p| {
+            matches!(
+                p.trim().to_ascii_lowercase().as_str(),
+                "openai-responses" | "openai-chat" | "openai"
+            )
+        });
+        if prov_openai || name_lower.contains("chatgpt") || id_lower.contains("chatgpt") {
+            *auth_kind = Some("chatgpt".to_string());
+        }
+    }
+}
+
 fn freehand_connection_readiness(
     installed: bool,
     auth_kind: Option<&str>,
@@ -431,12 +466,19 @@ pub fn parse_freehand_config_metadata(
                 let name = non_empty_str(entry.get("name"))
                     .or_else(|| non_empty_str(entry.get("label")))
                     .unwrap_or_else(|| cid.clone());
-                let provider = non_empty_str(cfg.get("provider"))
+                let mut provider = non_empty_str(cfg.get("provider"))
                     .or_else(|| non_empty_str(entry.get("provider")));
                 let model = non_empty_str(cfg.get("model"))
                     .or_else(|| non_empty_str(entry.get("model")));
-                let auth_kind = non_empty_str(cfg.get("auth"))
+                let mut auth_kind = non_empty_str(cfg.get("auth"))
                     .or_else(|| non_empty_str(entry.get("auth")));
+                infer_freehand_connection_defaults(
+                    cid,
+                    &name,
+                    cfg,
+                    &mut provider,
+                    &mut auth_kind,
+                );
                 let active = active_id.as_deref() == Some(cid.as_str());
                 let (ready, detail) = freehand_connection_readiness(
                     installed,
@@ -464,12 +506,19 @@ pub fn parse_freehand_config_metadata(
                 let name = non_empty_str(entry.get("name"))
                     .or_else(|| non_empty_str(entry.get("label")))
                     .unwrap_or_else(|| cid.clone());
-                let provider = non_empty_str(cfg.get("provider"))
+                let mut provider = non_empty_str(cfg.get("provider"))
                     .or_else(|| non_empty_str(entry.get("provider")));
                 let model = non_empty_str(cfg.get("model"))
                     .or_else(|| non_empty_str(entry.get("model")));
-                let auth_kind = non_empty_str(cfg.get("auth"))
+                let mut auth_kind = non_empty_str(cfg.get("auth"))
                     .or_else(|| non_empty_str(entry.get("auth")));
+                infer_freehand_connection_defaults(
+                    &cid,
+                    &name,
+                    cfg,
+                    &mut provider,
+                    &mut auth_kind,
+                );
                 let active = active_id.as_deref() == Some(cid.as_str());
                 let (ready, detail) = freehand_connection_readiness(
                     installed,
@@ -981,6 +1030,29 @@ otherSection:
             .unwrap();
         assert!(!chatgpt.ready);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn freehand_empty_openai_current_connection_infers_chatgpt_and_requires_auth_file() {
+        let cfg = r#"{
+            "active_connection": "vertex",
+            "connections": {
+                "current": { "name": "OpenAI", "config": {} },
+                "vertex": {
+                    "name": "Vertex",
+                    "config": { "provider": "openai-chat", "auth": "google", "model": "google/gemini-2.5-pro" }
+                }
+            }
+        }"#;
+        let unsigned = parse_freehand_config_metadata(Some(cfg), true, false, true);
+        let cur = unsigned.connections.iter().find(|c| c.id == "current").unwrap();
+        assert_eq!(cur.provider.as_deref(), Some("openai-responses"));
+        assert_eq!(cur.auth_kind.as_deref(), Some("chatgpt"));
+        assert!(!cur.ready);
+
+        let signed = parse_freehand_config_metadata(Some(cfg), true, true, true);
+        let cur_signed = signed.connections.iter().find(|c| c.id == "current").unwrap();
+        assert!(cur_signed.ready);
     }
 
     #[test]
