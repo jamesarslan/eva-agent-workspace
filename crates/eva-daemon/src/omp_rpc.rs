@@ -8,10 +8,10 @@
 //!   or surfaced to the human.
 //! - Implements protocol v2 `rpc_chunk` reassembly up to 64 MiB with strict pure-Rust base64.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -35,6 +35,8 @@ const MAX_CHUNK_ID_CHARS: usize = 128;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+/// Lines of OMP's stderr kept for diagnostics (the last ones, not the first).
+const STDERR_TAIL_LINES: usize = 40;
 
 // ------------------------------------------------------------------------------------------------
 // Protocol v2 rpc_chunk reassembly
@@ -467,6 +469,609 @@ pub fn cmd_extension_ui_response(request_id: &str, resp: &ExtensionUiResponse) -
 }
 
 // ------------------------------------------------------------------------------------------------
+// Question forms (contract §4)
+// ------------------------------------------------------------------------------------------------
+
+/// One choice of a radio, checkbox or select field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormOption {
+    pub value: String,
+    pub label: String,
+}
+
+/// One field of a question form, for clients that never render the raw html.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormField {
+    pub name: String,
+    pub label: String,
+    /// text, url, email, number, password, textarea, radio, checkbox or select.
+    pub kind: String,
+    #[serde(default)]
+    pub options: Vec<FormOption>,
+    /// Default or prefilled value (an array of option values for checkboxes).
+    #[serde(default)]
+    pub value: Option<Value>,
+    #[serde(default)]
+    pub required: bool,
+}
+
+/// Fallback question text when a dialog carries neither a title nor any text.
+pub const QUESTION_FALLBACK_TEXT: &str = "The agent has a question.";
+
+enum HtmlTok {
+    Open {
+        name: String,
+        attrs: Vec<(String, Option<String>)>,
+    },
+    Close(String),
+    Text(String),
+}
+
+fn decode_entities(raw: &str) -> String {
+    if !raw.contains('&') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        let end = tail.find(';').filter(|e| *e <= 10);
+        let decoded = end.and_then(|e| {
+            let ent = &tail[1..e];
+            let ch = match ent {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" | "#39" => Some('\''),
+                "nbsp" => Some(' '),
+                _ => {
+                    if let Some(hex) = ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X")) {
+                        u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                    } else if let Some(dec) = ent.strip_prefix('#') {
+                        dec.parse::<u32>().ok().and_then(char::from_u32)
+                    } else {
+                        None
+                    }
+                }
+            };
+            ch.map(|c| (c, e))
+        });
+        match decoded {
+            Some((c, e)) => {
+                out.push(c);
+                rest = &tail[e + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A small, forgiving HTML tokenizer: tags with quoted, unquoted or bare attributes, text with
+/// entities, comments skipped. Never fails; stray `<` is kept as text.
+fn tokenize_html(html: &str) -> Vec<HtmlTok> {
+    let bytes = html.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut text_start = 0usize;
+    let mut skip_until: Option<String> = None;
+    let flush = |out: &mut Vec<HtmlTok>, from: usize, to: usize, skip: bool| {
+        if !skip && to > from {
+            out.push(HtmlTok::Text(decode_entities(&html[from..to])));
+        }
+    };
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if html[i..].starts_with("<!--") {
+            flush(&mut out, text_start, i, skip_until.is_some());
+            i = html[i + 4..].find("-->").map(|p| i + 4 + p + 3).unwrap_or(bytes.len());
+            text_start = i;
+            continue;
+        }
+        let closing = bytes.get(i + 1) == Some(&b'/');
+        let name_start = if closing { i + 2 } else { i + 1 };
+        let mut j = name_start;
+        while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-') {
+            j += 1;
+        }
+        if j == name_start || !bytes[name_start].is_ascii_alphabetic() {
+            i += 1; // Not a tag: keep the `<` as text.
+            continue;
+        }
+        let name = html[name_start..j].to_ascii_lowercase();
+        if let Some(ref waiting) = skip_until {
+            if !(closing && name == *waiting) {
+                i = j;
+                continue;
+            }
+        }
+        flush(&mut out, text_start, i, skip_until.is_some());
+        // Attributes.
+        let mut attrs: Vec<(String, Option<String>)> = Vec::new();
+        let mut k = j;
+        loop {
+            while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k >= bytes.len() {
+                break;
+            }
+            if bytes[k] == b'>' {
+                k += 1;
+                break;
+            }
+            if bytes[k] == b'/' {
+                k += 1;
+                continue;
+            }
+            let an_start = k;
+            while k < bytes.len()
+                && !bytes[k].is_ascii_whitespace()
+                && !matches!(bytes[k], b'=' | b'>' | b'/')
+            {
+                k += 1;
+            }
+            let attr_name = html[an_start..k].to_ascii_lowercase();
+            while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            let mut value = None;
+            if k < bytes.len() && bytes[k] == b'=' {
+                k += 1;
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < bytes.len() && (bytes[k] == b'"' || bytes[k] == b'\'') {
+                    let q = bytes[k];
+                    let vs = k + 1;
+                    let ve = html[vs..].find(q as char).map(|p| vs + p).unwrap_or(bytes.len());
+                    value = Some(decode_entities(&html[vs..ve]));
+                    k = (ve + 1).min(bytes.len());
+                } else {
+                    let vs = k;
+                    while k < bytes.len() && !bytes[k].is_ascii_whitespace() && bytes[k] != b'>' {
+                        k += 1;
+                    }
+                    value = Some(decode_entities(&html[vs..k]));
+                }
+            }
+            if !attr_name.is_empty() {
+                attrs.push((attr_name, value));
+            }
+        }
+        if closing {
+            if skip_until.as_deref() == Some(name.as_str()) {
+                skip_until = None;
+            }
+            out.push(HtmlTok::Close(name));
+        } else {
+            if matches!(name.as_str(), "script" | "style") {
+                skip_until = Some(name.clone());
+            }
+            out.push(HtmlTok::Open { name, attrs });
+        }
+        i = k;
+        text_start = k;
+    }
+    flush(&mut out, text_start, bytes.len(), skip_until.is_some());
+    out
+}
+
+fn attr<'a>(attrs: &'a [(String, Option<String>)], name: &str) -> Option<&'a str> {
+    attrs
+        .iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.as_deref().unwrap_or(""))
+}
+
+fn has_attr(attrs: &[(String, Option<String>)], name: &str) -> bool {
+    attrs.iter().any(|(k, _)| k == name)
+}
+
+fn collapse_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_block_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "p" | "div" | "br" | "li" | "ul" | "ol" | "form" | "fieldset" | "section" | "table"
+            | "tr" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "hr" | "pre" | "blockquote"
+            | "header" | "footer" | "details" | "summary" | "dl" | "dt" | "dd"
+    )
+}
+
+/// Parse the html of an OMP `form` dialog into plain question text and its fields.
+///
+/// Handles labels that wrap their control (text before or after it), `<label for=…>`,
+/// fieldset legends as the label of radio and checkbox groups, `<select>`/`<option>`,
+/// `<textarea>`, boolean and unquoted attributes and entities. Hidden inputs and buttons are
+/// skipped; inline tags such as `<code>` add no spaces.
+pub fn parse_form_html(html: &str) -> (String, Vec<FormField>) {
+    struct LabelCtx {
+        for_id: Option<String>,
+        text: String,
+        controls: Vec<(usize, Option<usize>)>,
+    }
+    let mut fields: Vec<FormField> = Vec::new();
+    let mut ids: HashMap<String, (usize, Option<usize>)> = HashMap::new();
+    let mut for_labels: Vec<(String, String)> = Vec::new();
+    let mut paragraphs: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut labels: Vec<LabelCtx> = Vec::new();
+    let mut legends: Vec<Option<String>> = Vec::new(); // one slot per open fieldset
+    let mut in_legend: Option<String> = None;
+    let mut select: Option<usize> = None;
+    let mut option: Option<(usize, String, Option<String>, bool)> = None; // field, text, value, selected
+    let mut textarea: Option<(usize, String)> = None;
+    let mut in_button = 0usize;
+
+    let field_index = |fields: &mut Vec<FormField>, name: &str, kind: &str| -> usize {
+        if matches!(kind, "radio" | "checkbox") {
+            if let Some(i) = fields.iter().position(|f| f.name == name && f.kind == kind) {
+                return i;
+            }
+        }
+        fields.push(FormField {
+            name: name.to_string(),
+            label: String::new(),
+            kind: kind.to_string(),
+            options: Vec::new(),
+            value: None,
+            required: false,
+        });
+        fields.len() - 1
+    };
+
+    for tok in tokenize_html(html) {
+        match tok {
+            HtmlTok::Text(t) => {
+                if let Some((_, ref mut buf, _, _)) = option {
+                    buf.push_str(&t);
+                } else if let Some((_, ref mut buf)) = textarea {
+                    buf.push_str(&t);
+                } else if let Some(ref mut buf) = in_legend {
+                    buf.push_str(&t);
+                } else if let Some(l) = labels.last_mut() {
+                    l.text.push_str(&t);
+                } else if in_button == 0 && select.is_none() {
+                    current.push_str(&t);
+                }
+            }
+            HtmlTok::Open { name, attrs } => {
+                if is_block_tag(&name) {
+                    let p = collapse_ws(&current);
+                    if !p.is_empty() {
+                        paragraphs.push(p);
+                    }
+                    current.clear();
+                }
+                match name.as_str() {
+                    "label" => labels.push(LabelCtx {
+                        for_id: attr(&attrs, "for").map(str::to_string),
+                        text: String::new(),
+                        controls: Vec::new(),
+                    }),
+                    "fieldset" => legends.push(None),
+                    "legend" => in_legend = Some(String::new()),
+                    "button" => in_button += 1,
+                    "input" => {
+                        let ty = attr(&attrs, "type").unwrap_or("text").to_ascii_lowercase();
+                        if matches!(ty.as_str(), "hidden" | "submit" | "button" | "reset" | "image") {
+                            continue;
+                        }
+                        let Some(fname) = attr(&attrs, "name").filter(|n| !n.is_empty()) else {
+                            continue;
+                        };
+                        let kind = match ty.as_str() {
+                            "radio" | "checkbox" | "url" | "email" | "number" | "password" => ty.clone(),
+                            "range" => "number".to_string(),
+                            _ => "text".to_string(),
+                        };
+                        let idx = field_index(&mut fields, fname, &kind);
+                        let required = has_attr(&attrs, "required");
+                        let f = &mut fields[idx];
+                        f.required |= required;
+                        let control = if matches!(kind.as_str(), "radio" | "checkbox") {
+                            let value = attr(&attrs, "value").unwrap_or("on").to_string();
+                            f.options.push(FormOption {
+                                value: value.clone(),
+                                label: String::new(),
+                            });
+                            if has_attr(&attrs, "checked") {
+                                if kind == "radio" {
+                                    f.value = Some(Value::String(value));
+                                } else {
+                                    let mut arr = f.value.take().and_then(|v| v.as_array().cloned()).unwrap_or_default();
+                                    arr.push(Value::String(value));
+                                    f.value = Some(Value::Array(arr));
+                                }
+                            }
+                            if let Some(Some(legend)) = legends.last() {
+                                if f.label.is_empty() {
+                                    f.label = legend.clone();
+                                }
+                            }
+                            (idx, Some(f.options.len() - 1))
+                        } else {
+                            if let Some(v) = attr(&attrs, "value").filter(|v| !v.is_empty()) {
+                                f.value = Some(Value::String(v.to_string()));
+                            }
+                            if f.label.is_empty() {
+                                if let Some(l) = attr(&attrs, "aria-label").filter(|v| !v.trim().is_empty()) {
+                                    f.label = collapse_ws(l);
+                                }
+                            }
+                            (idx, None)
+                        };
+                        if let Some(id) = attr(&attrs, "id").filter(|v| !v.is_empty()) {
+                            ids.insert(id.to_string(), control);
+                        }
+                        if let Some(l) = labels.last_mut() {
+                            l.controls.push(control);
+                        }
+                    }
+                    "select" => {
+                        let Some(fname) = attr(&attrs, "name").filter(|n| !n.is_empty()) else {
+                            continue;
+                        };
+                        let kind = if has_attr(&attrs, "multiple") { "checkbox" } else { "select" };
+                        let idx = field_index(&mut fields, fname, kind);
+                        fields[idx].required |= has_attr(&attrs, "required");
+                        if let Some(id) = attr(&attrs, "id").filter(|v| !v.is_empty()) {
+                            ids.insert(id.to_string(), (idx, None));
+                        }
+                        if let Some(l) = labels.last_mut() {
+                            l.controls.push((idx, None));
+                        }
+                        select = Some(idx);
+                    }
+                    "option" => {
+                        if let Some(idx) = select {
+                            option = Some((
+                                idx,
+                                String::new(),
+                                attr(&attrs, "value").map(str::to_string),
+                                has_attr(&attrs, "selected"),
+                            ));
+                        }
+                    }
+                    "textarea" => {
+                        let Some(fname) = attr(&attrs, "name").filter(|n| !n.is_empty()) else {
+                            continue;
+                        };
+                        let idx = field_index(&mut fields, fname, "textarea");
+                        fields[idx].required |= has_attr(&attrs, "required");
+                        if let Some(id) = attr(&attrs, "id").filter(|v| !v.is_empty()) {
+                            ids.insert(id.to_string(), (idx, None));
+                        }
+                        if let Some(l) = labels.last_mut() {
+                            l.controls.push((idx, None));
+                        }
+                        textarea = Some((idx, String::new()));
+                    }
+                    _ => {}
+                }
+            }
+            HtmlTok::Close(name) => {
+                match name.as_str() {
+                    "label" => {
+                        if let Some(l) = labels.pop() {
+                            let text = collapse_ws(&l.text);
+                            if l.controls.is_empty() {
+                                if let Some(for_id) = l.for_id {
+                                    for_labels.push((for_id, text.clone()));
+                                }
+                            }
+                            for (fi, oi) in l.controls {
+                                match oi {
+                                    Some(o) => fields[fi].options[o].label = text.clone(),
+                                    None => {
+                                        if fields[fi].label.is_empty() {
+                                            fields[fi].label = text.clone();
+                                        }
+                                    }
+                                }
+                            }
+                            // Text of a label around nothing (or only a `for=`) is still a label,
+                            // not question text.
+                        }
+                    }
+                    "legend" => {
+                        if let Some(t) = in_legend.take() {
+                            if let Some(slot) = legends.last_mut() {
+                                *slot = Some(collapse_ws(&t));
+                            }
+                        }
+                    }
+                    "fieldset" => {
+                        legends.pop();
+                    }
+                    "button" => in_button = in_button.saturating_sub(1),
+                    "option" => {
+                        if let Some((fi, text, value, selected)) = option.take() {
+                            let label = collapse_ws(&text);
+                            let value = value.unwrap_or_else(|| label.clone());
+                            let f = &mut fields[fi];
+                            f.options.push(FormOption {
+                                value: value.clone(),
+                                label,
+                            });
+                            if selected {
+                                if f.kind == "checkbox" {
+                                    let mut arr = f.value.take().and_then(|v| v.as_array().cloned()).unwrap_or_default();
+                                    arr.push(Value::String(value));
+                                    f.value = Some(Value::Array(arr));
+                                } else {
+                                    f.value = Some(Value::String(value));
+                                }
+                            }
+                        }
+                    }
+                    "select" => {
+                        if let Some(fi) = select.take() {
+                            let f = &mut fields[fi];
+                            // A single select shows its first option when none is marked.
+                            if f.kind == "select" && f.value.is_none() {
+                                f.value = f.options.first().map(|o| Value::String(o.value.clone()));
+                            }
+                        }
+                    }
+                    "textarea" => {
+                        if let Some((fi, text)) = textarea.take() {
+                            let t = text.trim_matches('\n').to_string();
+                            if !t.trim().is_empty() {
+                                fields[fi].value = Some(Value::String(t));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if is_block_tag(&name) {
+                    let p = collapse_ws(&current);
+                    if !p.is_empty() {
+                        paragraphs.push(p);
+                    }
+                    current.clear();
+                }
+            }
+        }
+    }
+    let p = collapse_ws(&current);
+    if !p.is_empty() {
+        paragraphs.push(p);
+    }
+
+    for (for_id, text) in for_labels {
+        if let Some((fi, oi)) = ids.get(&for_id).copied() {
+            match oi {
+                Some(o) => {
+                    if fields[fi].options[o].label.is_empty() {
+                        fields[fi].options[o].label = text;
+                    }
+                }
+                None => {
+                    if fields[fi].label.is_empty() {
+                        fields[fi].label = text;
+                    }
+                }
+            }
+        }
+    }
+    for f in &mut fields {
+        for o in &mut f.options {
+            if o.label.is_empty() {
+                o.label = o.value.clone();
+            }
+        }
+        if f.label.is_empty() {
+            f.label = f.name.clone();
+        }
+    }
+    (paragraphs.join("\n"), fields)
+}
+
+/// Fields for an OMP `ask` dialog: one per question, keyed by the question id.
+pub fn fields_from_ask_questions(questions: &Value) -> Vec<FormField> {
+    let Some(list) = questions.as_array() else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter_map(|q| {
+            let id = q.get("id").and_then(Value::as_str)?.to_string();
+            let label = q
+                .get("question")
+                .or_else(|| q.get("header"))
+                .and_then(Value::as_str)
+                .map(collapse_ws)
+                .unwrap_or_else(|| id.clone());
+            let options: Vec<FormOption> = q
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|opts| {
+                    opts.iter()
+                        .filter_map(|o| {
+                            o.as_str()
+                                .or_else(|| o.get("label").and_then(Value::as_str))
+                                .map(|l| FormOption {
+                                    value: l.to_string(),
+                                    label: l.to_string(),
+                                })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let multi = q.get("multi").and_then(Value::as_bool).unwrap_or(false);
+            let kind = if options.is_empty() {
+                "text"
+            } else if multi {
+                "checkbox"
+            } else {
+                "radio"
+            };
+            Some(FormField {
+                name: id,
+                label,
+                kind: kind.to_string(),
+                options,
+                value: None,
+                required: false,
+            })
+        })
+        .collect()
+}
+
+/// Plain text and fields for one `extension_ui_request` question frame.
+pub fn question_text_and_fields(frame: &Value) -> (String, Option<Vec<FormField>>) {
+    let non_empty = |key: &str| {
+        frame
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+    let mut fields = None;
+    let mut text = non_empty("message").unwrap_or_default();
+    if let Some(html) = frame.get("html").and_then(Value::as_str) {
+        let (html_text, html_fields) = parse_form_html(html);
+        if text.is_empty() {
+            text = html_text;
+        }
+        if method == "form" {
+            fields = Some(html_fields);
+        }
+    }
+    if let Some(questions) = frame.get("questions").filter(|q| q.is_array()) {
+        let ask_fields = fields_from_ask_questions(questions);
+        if text.is_empty() {
+            text = ask_fields
+                .iter()
+                .map(|f| f.label.clone())
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        if !ask_fields.is_empty() {
+            fields = Some(ask_fields);
+        }
+    }
+    if text.is_empty() && non_empty("title").is_none() {
+        text = QUESTION_FALLBACK_TEXT.to_string();
+    }
+    (text, fields)
+}
+
+// ------------------------------------------------------------------------------------------------
 // Normalized event translation
 // ------------------------------------------------------------------------------------------------
 
@@ -769,32 +1374,41 @@ pub fn translate_omp_frame(frame: &Value) -> Vec<NormalizedEvent> {
                             }),
                         ));
                     } else {
+                        let text = if title.trim().is_empty() {
+                            QUESTION_FALLBACK_TEXT.to_string()
+                        } else {
+                            title.trim().to_string()
+                        };
                         out.push(NormalizedEvent::new(
                             "question",
                             json!({
                                 "request_id": req_id,
                                 "method": "select",
                                 "title": title,
+                                "text": text,
                                 "options": options,
                             }),
                         ));
                     }
                 }
                 "ask" | "form" | "confirm" | "input" | "editor" => {
-                    out.push(NormalizedEvent::new(
-                        "question",
-                        json!({
-                            "request_id": req_id,
-                            "method": method,
-                            "title": frame.get("title").and_then(Value::as_str),
-                            "message": frame.get("message").and_then(Value::as_str),
-                            "questions": frame.get("questions").cloned(),
-                            "html": frame.get("html").and_then(Value::as_str),
-                            "placeholder": frame.get("placeholder").and_then(Value::as_str),
-                            "prefill": frame.get("prefill").and_then(Value::as_str),
-                            "secret": frame.get("secret").and_then(Value::as_bool).unwrap_or(false),
-                        }),
-                    ));
+                    let (text, fields) = question_text_and_fields(frame);
+                    let mut payload = json!({
+                        "request_id": req_id,
+                        "method": method,
+                        "title": frame.get("title").and_then(Value::as_str),
+                        "message": frame.get("message").and_then(Value::as_str),
+                        "text": text,
+                        "questions": frame.get("questions").cloned(),
+                        "html": frame.get("html").and_then(Value::as_str),
+                        "placeholder": frame.get("placeholder").and_then(Value::as_str),
+                        "prefill": frame.get("prefill").and_then(Value::as_str),
+                        "secret": frame.get("secret").and_then(Value::as_bool).unwrap_or(false),
+                    });
+                    if let Some(fields) = fields {
+                        payload["fields"] = serde_json::to_value(fields).unwrap_or(Value::Null);
+                    }
+                    out.push(NormalizedEvent::new("question", payload));
                 }
                 "notify" | "setStatus" => {
                     let text = frame
@@ -969,15 +1583,44 @@ pub fn translate_omp_frame(frame: &Value) -> Vec<NormalizedEvent> {
             ));
         }
 
-        "agent_end" | "session_settled" => {
+        "agent_end" => {
+            // OMP pauses the agent loop (yield, async work) with `agent_end` + `isTerminal:false`;
+            // only a terminal `agent_end` ends the turn (contract I8).
             out.push(NormalizedEvent::new(
                 "turn_end",
                 json!({
                     "status": "completed",
                     "event": frame_type,
-                    "session_settled": frame_type == "session_settled",
+                    "session_settled": false,
+                    "is_terminal": frame.get("isTerminal").and_then(Value::as_bool),
+                    "yielded": frame.get("yielded").and_then(Value::as_bool),
+                    "awaiting_async_work": frame.get("awaitingAsyncWork").and_then(Value::as_bool),
                 }),
             ));
+        }
+
+        "session_settled" => {
+            out.push(NormalizedEvent::new(
+                "turn_end",
+                json!({
+                    "status": "completed",
+                    "event": frame_type,
+                    "session_settled": true,
+                }),
+            ));
+        }
+
+        "command_output" => {
+            let text = frame.get("text").and_then(Value::as_str).unwrap_or("");
+            if !text.trim().is_empty() {
+                out.push(NormalizedEvent::new(
+                    "status",
+                    json!({
+                        "state": "command_output",
+                        "text": text,
+                    }),
+                ));
+            }
         }
 
         _ => {}
@@ -990,20 +1633,49 @@ pub fn translate_omp_frame(frame: &Value) -> Vec<NormalizedEvent> {
 // Async persistent OMP RPC-UI client
 // ------------------------------------------------------------------------------------------------
 
+/// How an OMP child process ended.
+#[derive(Debug, Clone, Default)]
+pub struct OmpExit {
+    /// `None` when the process could not be waited for.
+    pub status: Option<std::process::ExitStatus>,
+    /// The last lines OMP wrote to stderr, oldest first.
+    pub stderr: Vec<String>,
+    /// Set when Eva stopped OMP because its output could not be decoded.
+    pub protocol_error: Option<String>,
+}
+
 /// Live OMP `--mode rpc-ui` subprocess client.
 pub struct OmpRpcClient {
     stdin: Arc<Mutex<ChildStdin>>,
     child: Arc<Mutex<Child>>,
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
     next_id: AtomicU64,
-    stderr_tail: Arc<StdMutex<String>>,
+    stderr_tail: Arc<StdMutex<VecDeque<String>>>,
+    stderr_task: StdMutex<Option<tokio::task::JoinHandle<()>>>,
+    protocol_error: Arc<StdMutex<Option<String>>>,
+    owner_stopped: AtomicBool,
     protocol_version: u32,
+}
+
+fn stderr_summary(tail: &StdMutex<VecDeque<String>>, n: usize) -> String {
+    let buf = tail.lock().map(|b| b.clone()).unwrap_or_default();
+    let mut lines: Vec<String> = buf
+        .into_iter()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(n)
+        .collect();
+    lines.reverse();
+    lines.join("\n")
 }
 
 impl OmpRpcClient {
     /// Spawn OMP from a pre-configured `std::process::Command` (which may already be wrapped in
     /// `eva_local::sandbox::wrap_command_in_sandbox`), perform the v2 handshake, enable delta
     /// message updates and `ask` dialog support, and return `(client, event_rx)`.
+    ///
+    /// The event channel closes when OMP closes its output. A frame that cannot be decoded
+    /// kills the child (the stream can no longer be trusted); see [`OmpRpcClient::wait_exit`].
     pub async fn spawn_command(
         mut std_cmd: std::process::Command,
     ) -> Result<(Self, mpsc::UnboundedReceiver<NormalizedEvent>), String> {
@@ -1013,7 +1685,8 @@ impl OmpRpcClient {
             .stderr(Stdio::piped());
 
         let mut tokio_cmd = TokioCommand::from(std_cmd);
-        tokio_cmd.kill_on_drop(false);
+        // Dropping the client without `kill` must not leave OMP running.
+        tokio_cmd.kill_on_drop(true);
         let mut child = tokio_cmd
             .spawn()
             .map_err(|e| format!("Failed to start OMP RPC process: {e}"))?;
@@ -1027,35 +1700,39 @@ impl OmpRpcClient {
             .take()
             .ok_or_else(|| "OMP RPC stdout unavailable".to_string())?;
         let stderr = child.stderr.take();
+        let child = Arc::new(Mutex::new(child));
 
         let pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let (event_tx, event_rx) = mpsc::unbounded_channel::<NormalizedEvent>();
         let (ready_tx, ready_rx) = oneshot::channel::<Value>();
-        let stderr_tail = Arc::new(StdMutex::new(String::new()));
+        let stderr_tail: Arc<StdMutex<VecDeque<String>>> = Arc::new(StdMutex::new(VecDeque::new()));
+        let protocol_error: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
 
-        if let Some(err_pipe) = stderr {
+        let stderr_task = stderr.map(|err_pipe| {
             let tail = Arc::clone(&stderr_tail);
             tokio::spawn(async move {
                 let mut lines = BufReader::new(err_pipe).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
+                    let line: String = line.chars().take(400).collect();
                     if let Ok(mut buf) = tail.lock() {
-                        if buf.len() < 8192 {
-                            if !buf.is_empty() {
-                                buf.push('\n');
-                            }
-                            buf.push_str(&line);
+                        if buf.len() >= STDERR_TAIL_LINES {
+                            buf.pop_front();
                         }
+                        buf.push_back(line);
                     }
                 }
-            });
-        }
+            })
+        });
 
-        // Background stdout JSONL v2 reader task.
+        // Background stdout JSONL v2 reader task. It holds the child weakly so that dropping
+        // the client still kills OMP.
         {
             let pending_map = Arc::clone(&pending);
             let ev_tx = event_tx.clone();
             let tail = Arc::clone(&stderr_tail);
+            let weak_child = Arc::downgrade(&child);
+            let proto_err = Arc::clone(&protocol_error);
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stdout);
                 let mut decoder = FrameDecoder::new();
@@ -1078,10 +1755,18 @@ impl OmpRpcClient {
                                 Ok(Some(f)) => f,
                                 Ok(None) => continue,
                                 Err(err) => {
+                                    if let Ok(mut slot) = proto_err.lock() {
+                                        *slot = Some(err.clone());
+                                    }
                                     let _ = ev_tx.send(NormalizedEvent::new(
                                         "error",
                                         json!({ "message": err, "code": "rpc_frame_error" }),
                                     ));
+                                    // The stream is broken: stop OMP rather than leave it
+                                    // running with nobody reading it.
+                                    if let Some(child) = weak_child.upgrade() {
+                                        let _ = child.lock().await.start_kill();
+                                    }
                                     break;
                                 }
                             };
@@ -1119,7 +1804,7 @@ impl OmpRpcClient {
 
                 // Fail any pending commands on EOF.
                 let mut map = pending_map.lock().await;
-                let diag = tail.lock().map(|g| g.clone()).unwrap_or_default();
+                let diag = stderr_summary(&tail, 5);
                 for (_, tx) in map.drain() {
                     let _ = tx.send(json!({
                         "type": "response",
@@ -1136,29 +1821,33 @@ impl OmpRpcClient {
 
         let mut client = Self {
             stdin: Arc::new(Mutex::new(stdin)),
-            child: Arc::new(Mutex::new(child)),
+            child,
             pending,
             next_id: AtomicU64::new(1),
             stderr_tail,
+            stderr_task: StdMutex::new(stderr_task),
+            protocol_error,
+            owner_stopped: AtomicBool::new(false),
             protocol_version: 1,
         };
 
-        // Wait for `ready` frame.
-        let ready = tokio::time::timeout(HANDSHAKE_TIMEOUT, ready_rx)
-            .await
-            .map_err(|_| "Timed out waiting for OMP RPC ready frame".to_string())?
-            .map_err(|_| {
-                let diag = client
-                    .stderr_tail
-                    .lock()
-                    .map(|g| g.clone())
-                    .unwrap_or_default();
-                if diag.trim().is_empty() {
+        // Wait for `ready` frame. On failure stop the child so it never lingers.
+        let ready = match tokio::time::timeout(HANDSHAKE_TIMEOUT, ready_rx).await {
+            Ok(Ok(frame)) => frame,
+            Ok(Err(_)) => {
+                let exit = client.wait_exit(Duration::from_secs(2)).await;
+                let diag = exit.stderr.join("\n");
+                return Err(if diag.trim().is_empty() {
                     "OMP RPC exited before sending ready frame".to_string()
                 } else {
                     format!("OMP RPC exited before ready: {}", diag.trim())
-                }
-            })?;
+                });
+            }
+            Err(_) => {
+                client.kill().await;
+                return Err("Timed out waiting for OMP RPC ready frame".to_string());
+            }
+        };
 
         let supports_v2 = ready
             .get("supportedProtocolVersions")
@@ -1304,11 +1993,50 @@ impl OmpRpcClient {
         self.write_frame(&frame).await
     }
 
-    /// Terminate the underlying OMP child process cleanly.
+    /// Terminate the underlying OMP child process cleanly. Marks the stop as Eva's own, so the
+    /// session driver does not report it as a crash.
     pub async fn kill(&self) {
+        self.owner_stopped.store(true, Ordering::SeqCst);
         let mut child = self.child.lock().await;
         let _ = child.kill().await;
         let _ = child.wait().await;
+    }
+
+    /// True once Eva itself asked OMP to stop (end, shutdown, restart).
+    pub fn stopped_by_owner(&self) -> bool {
+        self.owner_stopped.load(Ordering::SeqCst)
+    }
+
+    /// Wait for OMP to exit after its output closed. Gives it `grace` to exit by itself, then
+    /// kills it. Returns the exit status, the last stderr lines and any protocol error.
+    pub async fn wait_exit(&self, grace: Duration) -> OmpExit {
+        let status = {
+            let mut child = self.child.lock().await;
+            match tokio::time::timeout(grace, child.wait()).await {
+                Ok(Ok(status)) => Some(status),
+                Ok(Err(_)) => None,
+                Err(_) => {
+                    let _ = child.start_kill();
+                    match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+                        Ok(Ok(status)) => Some(status),
+                        _ => None,
+                    }
+                }
+            }
+        };
+        // Let the stderr reader drain what the process wrote last.
+        let task = self.stderr_task.lock().ok().and_then(|mut t| t.take());
+        if let Some(task) = task {
+            let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
+        }
+        let buf = self.stderr_tail.lock().map(|b| b.clone()).unwrap_or_default();
+        let stderr: Vec<String> = buf.into_iter().filter(|l| !l.trim().is_empty()).collect();
+        let protocol_error = self.protocol_error.lock().ok().and_then(|g| g.clone());
+        OmpExit {
+            status,
+            stderr,
+            protocol_error,
+        }
     }
 }
 
@@ -1539,5 +2267,263 @@ mod tests {
             &ExtensionUiResponse::Cancelled { timed_out: false },
         );
         assert_eq!(cancel["cancelled"], true);
+    }
+
+    const RECORDED_FORM_1: &str = r#"<form><p>Commit <code>b3f5a45ad3</code> is local. Git has no configured push destination. A force push can overwrite commits on the target branch.</p><label>Remote Git URL <input name="remote" type="text" required></label><label>Target branch <input name="branch" type="text" value="main" required></label><fieldset><legend>Push mode</legend><label><input name="mode" type="radio" value="normal" checked>Normal push (rejects non-fast-forward updates)</label><label><input name="mode" type="radio" value="force">Force push</label></fieldset></form>"#;
+    const RECORDED_FORM_2: &str = r#"<form><p>No Git remote is configured. Enter the remote URL and branch where you authorize a force push of commit b3f5a45ad3. A force push can overwrite remote commits.</p><label>Remote URL <input type="url" name="remote" required></label><label>Target branch <input type="text" name="branch" value="main" required></label></form>"#;
+
+    fn field(name: &str, label: &str, kind: &str, value: Option<Value>, required: bool) -> FormField {
+        FormField {
+            name: name.into(),
+            label: label.into(),
+            kind: kind.into(),
+            options: Vec::new(),
+            value,
+            required,
+        }
+    }
+
+    #[test]
+    fn parse_form_html_reads_the_recorded_push_forms() {
+        let (text, fields) = parse_form_html(RECORDED_FORM_1);
+        assert_eq!(
+            text,
+            "Commit b3f5a45ad3 is local. Git has no configured push destination. A force push can overwrite commits on the target branch."
+        );
+        let mut mode = field("mode", "Push mode", "radio", Some(json!("normal")), false);
+        mode.options = vec![
+            FormOption {
+                value: "normal".into(),
+                label: "Normal push (rejects non-fast-forward updates)".into(),
+            },
+            FormOption {
+                value: "force".into(),
+                label: "Force push".into(),
+            },
+        ];
+        assert_eq!(
+            fields,
+            vec![
+                field("remote", "Remote Git URL", "text", None, true),
+                field("branch", "Target branch", "text", Some(json!("main")), true),
+                mode,
+            ]
+        );
+
+        let (text, fields) = parse_form_html(RECORDED_FORM_2);
+        assert_eq!(
+            text,
+            "No Git remote is configured. Enter the remote URL and branch where you authorize a force push of commit b3f5a45ad3. A force push can overwrite remote commits."
+        );
+        assert_eq!(
+            fields,
+            vec![
+                field("remote", "Remote URL", "url", None, true),
+                field("branch", "Target branch", "text", Some(json!("main")), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_form_html_handles_for_labels_selects_textareas_checkboxes_and_entities() {
+        let html = r#"
+            <h3>Deploy</h3>
+            <p>Pick &amp; choose &lt;carefully&gt;:</p>
+            <label for="env">Environment</label>
+            <select id="env" name="env"><option value="dev">Development</option><option value="prod" selected>Production</option></select>
+            <label for="notes">Notes</label><textarea id="notes" name="notes">line one</textarea>
+            <input type="hidden" name="token" value="x">
+            <label><input type=checkbox name=flags value=a checked> Alpha</label>
+            <label><input type=checkbox name=flags value=b> Beta</label>
+            <input name="count" type="number" aria-label="How many">
+            <!-- <input name="ghost"> -->
+            <button type="submit">Send</button>
+            <script>document.write("<input name='evil'>")</script>
+        "#;
+        let (text, fields) = parse_form_html(html);
+        assert_eq!(text, "Deploy\nPick & choose <carefully>:");
+        let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["env", "notes", "flags", "count"]);
+        assert_eq!(fields[0].kind, "select");
+        assert_eq!(fields[0].label, "Environment");
+        assert_eq!(fields[0].value, Some(json!("prod")));
+        assert_eq!(fields[0].options[0].label, "Development");
+        assert_eq!(fields[1].kind, "textarea");
+        assert_eq!(fields[1].label, "Notes");
+        assert_eq!(fields[1].value, Some(json!("line one")));
+        assert_eq!(fields[2].kind, "checkbox");
+        assert_eq!(fields[2].value, Some(json!(["a"])));
+        assert_eq!(
+            fields[2].options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(),
+            vec!["Alpha", "Beta"]
+        );
+        assert_eq!(fields[3].kind, "number");
+        assert_eq!(fields[3].label, "How many");
+
+        // Broken markup never panics and keeps the text.
+        let (text, fields) = parse_form_html("<p>a < b & c <unclosed");
+        assert_eq!(text, "a < b & c");
+        assert!(fields.is_empty());
+    }
+
+    #[test]
+    fn question_frames_carry_plain_text_and_fields() {
+        let form = translate_omp_frame(&json!({
+            "type": "extension_ui_request",
+            "id": "ui-1",
+            "method": "form",
+            "title": "Push",
+            "html": RECORDED_FORM_2,
+        }));
+        assert_eq!(form[0].kind, "question");
+        assert!(form[0].payload["text"].as_str().unwrap().starts_with("No Git remote is configured."));
+        assert_eq!(form[0].payload["fields"][0]["name"], "remote");
+        assert_eq!(form[0].payload["fields"][0]["kind"], "url");
+        assert_eq!(form[0].payload["fields"][1]["value"], "main");
+        assert_eq!(form[0].payload["html"], RECORDED_FORM_2, "raw html is still passed through");
+
+        let ask = translate_omp_frame(&json!({
+            "type": "extension_ui_request",
+            "id": "ui-2",
+            "method": "ask",
+            "questions": [
+                { "id": "db", "question": "Which database?", "options": [{ "label": "SQLite" }, { "label": "Postgres" }] },
+                { "id": "extras", "question": "Extras?", "options": ["Cache", "Queue"], "multi": true },
+                { "id": "name", "question": "Service name?" }
+            ]
+        }));
+        assert_eq!(ask[0].payload["text"], "Which database?\nExtras?\nService name?");
+        let fields: Vec<FormField> = serde_json::from_value(ask[0].payload["fields"].clone()).unwrap();
+        assert_eq!(fields[0].kind, "radio");
+        assert_eq!(fields[0].options[1].value, "Postgres");
+        assert_eq!(fields[1].kind, "checkbox");
+        assert_eq!(fields[2].kind, "text");
+
+        let input = translate_omp_frame(&json!({
+            "type": "extension_ui_request",
+            "id": "ui-3",
+            "method": "input",
+            "title": "",
+        }));
+        assert_eq!(input[0].payload["text"], QUESTION_FALLBACK_TEXT);
+        assert!(input[0].payload.get("fields").is_none());
+
+        let confirm = translate_omp_frame(&json!({
+            "type": "extension_ui_request",
+            "id": "ui-4",
+            "method": "confirm",
+            "title": "Continue?",
+            "message": "  Delete the build folder?  ",
+        }));
+        assert_eq!(confirm[0].payload["text"], "Delete the build folder?");
+
+        let select = translate_omp_frame(&json!({
+            "type": "extension_ui_request",
+            "id": "ui-5",
+            "method": "select",
+            "title": "",
+            "options": ["a", "b"],
+        }));
+        assert_eq!(select[0].kind, "question");
+        assert_eq!(select[0].payload["text"], QUESTION_FALLBACK_TEXT);
+    }
+
+    #[test]
+    fn agent_end_carries_terminal_flags_and_command_output_becomes_a_note() {
+        let paused = translate_omp_frame(&json!({
+            "type": "agent_end",
+            "isTerminal": false,
+            "yielded": true,
+            "awaitingAsyncWork": false,
+        }));
+        assert_eq!(paused[0].kind, "turn_end");
+        assert_eq!(paused[0].payload["is_terminal"], false);
+        assert_eq!(paused[0].payload["yielded"], true);
+        assert_eq!(paused[0].payload["awaiting_async_work"], false);
+        assert_eq!(paused[0].payload["session_settled"], false);
+
+        let done = translate_omp_frame(&json!({ "type": "agent_end", "isTerminal": true }));
+        assert_eq!(done[0].payload["is_terminal"], true);
+        let legacy = translate_omp_frame(&json!({ "type": "agent_end" }));
+        assert!(legacy[0].payload["is_terminal"].is_null());
+
+        let settled = translate_omp_frame(&json!({ "type": "session_settled" }));
+        assert_eq!(settled[0].payload["session_settled"], true);
+
+        let out = translate_omp_frame(&json!({ "type": "command_output", "text": "Model: example-model" }));
+        assert_eq!(out[0].kind, "status");
+        assert_eq!(out[0].payload["state"], "command_output");
+        assert_eq!(out[0].payload["text"], "Model: example-model");
+        assert!(translate_omp_frame(&json!({ "type": "command_output", "text": "  " })).is_empty());
+    }
+
+    #[cfg(unix)]
+    fn write_script(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_broken_frame_kills_omp_and_the_exit_is_reported() {
+        let dir = std::env::temp_dir().join(format!("eva-omp-frame-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Answers the handshake, then sends an impossible chunk and would otherwise run on.
+        let script = write_script(
+            &dir,
+            "fake-omp",
+            r#"#!/bin/sh
+printf '%s\n' '{"type":"ready","supportedProtocolVersions":[1]}'
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  printf '{"type":"response","id":"%s","success":true}\n' "$id"
+  case "$line" in
+    *set_ask_dialog*)
+      echo "about to break" >&2
+      printf '%s\n' '{"type":"rpc_chunk","chunkId":"c1","index":0,"count":1,"byteLength":1,"data":"QQ=="}'
+      exec sleep 30 ;;
+  esac
+done
+"#,
+        );
+        let started = std::time::Instant::now();
+        let (client, mut rx) = OmpRpcClient::spawn_command(std::process::Command::new(&script))
+            .await
+            .unwrap();
+        let mut saw_error = false;
+        while let Some(ev) = rx.recv().await {
+            if ev.kind == "error" && ev.payload["code"] == "rpc_frame_error" {
+                saw_error = true;
+            }
+        }
+        assert!(saw_error);
+        let exit = client.wait_exit(Duration::from_secs(5)).await;
+        assert!(started.elapsed() < Duration::from_secs(10), "the child was not killed");
+        assert!(exit.status.is_some_and(|s| !s.success()));
+        assert_eq!(exit.protocol_error.as_deref(), Some("Invalid RPC chunk metadata"));
+        assert_eq!(exit.stderr, vec!["about to break".to_string()]);
+        assert!(!client.stopped_by_owner());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_omp_that_dies_before_ready_is_reaped_with_its_stderr() {
+        let dir = std::env::temp_dir().join(format!("eva-omp-ready-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = write_script(
+            &dir,
+            "fake-omp",
+            "#!/bin/sh\necho 'error: unknown flag --mode' >&2\nexit 2\n",
+        );
+        let err = match OmpRpcClient::spawn_command(std::process::Command::new(&script)).await {
+            Ok(_) => panic!("expected a handshake failure"),
+            Err(e) => e,
+        };
+        assert_eq!(err, "OMP RPC exited before ready: error: unknown flag --mode");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
