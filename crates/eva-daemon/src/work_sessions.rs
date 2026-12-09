@@ -4473,7 +4473,7 @@ mod tests {
 
     #[test]
     fn policy_engine_enforces_strict_ask_experienced_engineer_and_irreversible_guards() {
-        let proj = Path::new("/home/user/demo-repo");
+        let proj = Path::new(if cfg!(windows) { "C:/Users/user/demo-repo" } else { "/home/user/demo-repo" });
         let empty = HashSet::new();
 
         // Ceiling checks.
@@ -5434,6 +5434,7 @@ done
     }
 
     #[test]
+    #[cfg(unix)]
     fn harness_path_puts_the_binary_folder_and_tool_folders_on_path() {
         let home = Path::new("/home/user");
         let exists = |p: &Path| {

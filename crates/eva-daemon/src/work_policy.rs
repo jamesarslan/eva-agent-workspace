@@ -1314,6 +1314,10 @@ impl Ctx {
             return Place::Outside;
         };
         let p = Path::new(t);
+        // On Windows "/tmp/x" or "\\x" is rooted at the drive, not under the project.
+        if !p.is_absolute() && (t.starts_with('/') || t.starts_with('\\')) {
+            return Place::Outside;
+        }
         let abs = if p.is_absolute() {
             normalize(p)
         } else {
@@ -3120,7 +3124,10 @@ mod tests {
     use crate::omp_rpc::{parse_allow_tool_title, translate_omp_frame};
     use serde_json::json;
 
+    #[cfg(not(windows))]
     const PROJECT: &str = "/home/user/notes-app";
+    #[cfg(windows)]
+    const PROJECT: &str = "C:/Users/user/notes-app";
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Expect {
