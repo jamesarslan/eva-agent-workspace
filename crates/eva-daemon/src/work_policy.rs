@@ -3326,8 +3326,8 @@ mod tests {
             // Edits and writes judge only the path.
             ("Allow tool: edit\nFile: ../other/file".into(), Ask, Ask, Ask),
             ("Allow tool: edit\nFile: /etc/hosts".into(), Ask, Ask, Ask),
-            ("Allow tool: edit\nFile: /home/user/notes-app/src/lib.rs".into(), Ask, Ask, Auto),
-            ("Allow tool: edit\nFile: /home/user/notes-app2/src/lib.rs".into(), Ask, Ask, Ask),
+            (format!("Allow tool: edit\nFile: {PROJECT}/src/lib.rs"), Ask, Ask, Auto),
+            (format!("Allow tool: edit\nFile: {PROJECT}2/src/lib.rs"), Ask, Ask, Ask),
             ("Allow tool: edit\nFile: .env".into(), Ask, Ask, Ask),
             ("Allow tool: edit\nFile: src/a.rs\nMove: src/a.rs \u{2192} ../a.rs".into(), Ask, Ask, Ask),
             ("Allow tool: edit\nFile: (unknown)".into(), Ask, Ask, Ask),
