@@ -34,6 +34,7 @@ Work sessions you can leave running, safe defaults that stay out of your way, an
 - **Coding tools start under the background service** when they live in `~/.bun/bin` or `~/.local/bin`.
 - **The sandbox hides Eva's own folder** (secrets and the control socket) and lets OMP write its own data, so it can start and resume inside it.
 - **Coding tools never receive Eva's sign-in token** in their environment.
+- **On Windows, paths like `/tmp/x` count as outside the project**, so Experienced engineer asks before writing there.
 - **Reading a project's Git status cannot run a program** set up by that project (`core.fsmonitor` is off for Eva's reads).
 - **The web terminal refuses unknown sessions before logging anything.**
 - **Release gates pass on machines that run a local page reader.**
