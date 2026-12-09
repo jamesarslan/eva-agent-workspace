@@ -110,7 +110,7 @@ Projects keep OS sandboxing **off by default**. Enabling it for a project (`eva 
 
 - Only the project folder, private temporary storage, and the harness's own existing working folders (`~/.omp/agent`, where omp keeps its databases, sessions and settings, plus `~/.omp/run`, `~/.omp/logs`, `~/.omp/debug`, `~/.omp/cache`; `~/.freehand/sessions`, `~/.claude/projects`, `~/.codex/sessions`) are writable. Everything else is read-only.
 - `~/.ssh`, `~/.aws`, `~/.gnupg` and Eva's own private folders are hidden behind empty mounts (Linux) or denied for reading, writing and socket connections (macOS). Eva's private folders are its data folder (`EVA_HOME`, by default `~/.eva-runtime`: `secrets.env` with Eva's sign-in token, `eva.db`, and the `eva.sock` control socket, also where that socket was moved when its path was too long), the older `~/.eva`, the workbench's `~/.workbench-cli` (its key store) and `~/.config/eva-gates`. A Git work copy that Eva keeps inside its data folder stays visible and writable. Vendor sign-in files elsewhere remain read-only and are never read or copied by Eva.
-- The network is not cut off: the models need it. Eva's own web address still asks for Eva's sign-in token, which the sandbox hides when it is kept in `secrets.env`. A token given to Eva in the `EVA_API_BEARER_TOKEN` environment variable is passed on to the coding tool with the rest of Eva's environment.
+- The network is not cut off: the models need it. Eva's own web address still asks for Eva's sign-in token, which the sandbox hides when it is kept in `secrets.env`. A token given to Eva in the `EVA_API_BEARER_TOKEN` environment variable is removed from the coding tool's environment, so the tool does not receive it.
 - **Fail-closed:** if Sandbox is enabled and no supported OS backend is available (for example, `bwrap` is not installed on Linux, or on native Windows), Eva refuses to launch (`409 sandbox_unavailable`) with a plain explanation instead of silently running unsandboxed.
 
 ### Work Session Policy Engine
@@ -142,7 +142,7 @@ New sessions start in **Experienced engineer** at Balanced and Turbo, and in **A
 
 **Allow for this session** lets later calls of the same tool run without asking when nothing in them is risky. Risky steps still ask. Eva answers OMP's dialog with its one-time option, so OMP keeps sending every call to Eva.
 
-Limits: code given inline to an interpreter (`python3 -c`, `node -e`) and scripts the agent runs are judged as one command, not line by line. In **Experienced engineer** they run on their own when they sit inside the project.
+Limits: code given inline to an interpreter (`python3 -c`, `node -e`) and scripts the agent runs are judged as one command, not line by line. In **Experienced engineer** they run on their own when they sit inside the project. The coding tool's own read tool does not ask Eva, so in every mode it can open files inside the project, including a `.env` file there; the "reading secrets" rule covers commands such as `cat .env`. Keep secrets out of project folders, and use the sandbox to hide `~/.ssh`, `~/.aws` and `~/.gnupg`.
 
 A plain guide to Work sessions is in [Work sessions](work.md).
 

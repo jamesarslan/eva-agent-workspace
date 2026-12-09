@@ -103,7 +103,7 @@ Inside the sandbox the coding tool:
 - sees the rest of the computer read-only;
 - cannot see `~/.ssh`, `~/.aws` and `~/.gnupg`;
 - cannot see Eva's own private folders: Eva's data folder (`EVA_HOME`, by default `~/.eva-runtime`, with Eva's sign-in token in `secrets.env`, its database `eva.db` and its control socket `eva.sock`), its older name `~/.eva`, the workbench's folder `~/.workbench-cli` with its key store, and `~/.config/eva-gates`;
-- can still use the network, because the models need it. Eva's own web address still needs Eva's sign-in token, which the tool cannot read from `secrets.env`. If you give Eva its token in an environment variable instead (`EVA_API_BEARER_TOKEN`, for example in a container), the coding tool inherits that variable.
+- can still use the network, because the models need it. Eva's own web address still needs Eva's sign-in token, which the tool cannot read from `secrets.env`. If you give Eva its token in an environment variable instead (`EVA_API_BEARER_TOKEN`, for example in a container), Eva removes that variable before starting the coding tool.
 
 A session that works in a separate Git work copy (`--worktree`) works in a folder inside Eva's data folder. The sandbox shows that one folder and keeps the rest of Eva's data folder hidden.
 
