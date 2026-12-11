@@ -107,6 +107,7 @@ The test `parity_doc_matches_workspace_tests` (`crates/xtask/tests/parity.rs`) r
 
 | Ability | Verdict | Proof or notes |
 | --- | --- | --- |
+| Offer a verified local phone address when a VPN captures the default route on Linux | kept | `eva-pair::linux_lan_preserves_normal_sources_and_only_probes_on_vpn`, `eva-pair::linux_vpn_lan_requires_a_single_verified_default`, `eva-pair::linux_vpn_lan_excludes_virtual_down_and_stale_sources`, `eva-pair::linux_vpn_lan_checks_device_carrier_and_bridge_membership` |
 | Routes called by the phone serve the fields it reads (`/api/health`, `/api/overview`, `/api/approvals`, `/api/dots/{id}/chat/stream` per `docs/stream-contract.md`, `/api/dots/{id}/messages`, `/api/dots/{id}/activity`, `/api/dots/{id}/threads`, `/api/runs`, `/api/workbench/route`, `/api/routines`, `/api/connectors`, `/api/recordings`) | kept | `eva-daemon::legacy_and_phone_routes_serve_expected_fields`, `eva-daemon::chat_stream_delta_events_include_both_names_for_both_engines`, `eva-daemon::projects_need_token_and_chats_carry_project_ids` |
 | Feature flags it asks for | kept | `eva-daemon::legacy_and_phone_routes_serve_expected_fields` |
 | Streamed chat with the field name it reads | kept | `eva-daemon::filtered_delta_emit_and_flush_send_both_delta_and_text`, `eva-daemon::chat_stream_delta_events_include_both_names_for_both_engines`, `eva-daemon::recorded_chat_stream_matches_stream_contract_doc` |
