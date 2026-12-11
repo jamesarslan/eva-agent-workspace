@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -19,6 +20,7 @@ jobs:
   build-and-test:
     name: Build & Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     permissions:
       contents: read
     strategy:
@@ -27,7 +29,7 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
@@ -56,6 +58,10 @@ jobs:
       - name: Test workspace (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
+        # Parallel test daemons compete for disk on hosted Windows runners. Keep the
+        # strict response-time checks and isolate cases within each test executable.
+        env:
+          RUST_TEST_THREADS: 1
         run: |
           $scratch = Join-Path $env:RUNNER_TEMP "eva-ci-$PID"
           New-Item -ItemType Directory -Force -Path "$scratch\home", "$scratch\eva-home" | Out-Null
@@ -86,11 +92,12 @@ jobs:
   dist:
     name: Release bundle (Linux)
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
@@ -113,3 +120,38 @@ jobs:
           bundles=(target/dist/eva-*.tar.gz)
           test "${#bundles[@]}" -eq 1
           cargo run -p xtask --locked -- dist --check "${bundles[0]}"
+
+  container:
+    name: Container health and isolation
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Validate Compose and build the local image
+        run: |
+          docker compose --profile '*' config --quiet
+          docker compose build eva
+      - name: Verify the service without a host mount or a published port
+        run: |
+          set -euo pipefail
+          container=$(docker compose run -d --no-deps --pull never eva)
+          trap 'docker container stop --timeout 5 "$container" >/dev/null && docker container rm "$container" >/dev/null; docker compose down --volumes' EXIT
+          for _ in {1..30}; do
+            if docker exec "$container" curl -fsS http://127.0.0.1:4310/api/health >/dev/null; then
+              docker exec "$container" sh -ec '
+                test "$(id -u)" != 0
+                test "$(stat -c %a /data/secrets.env)" = 600
+                grep -Eq "^NoNewPrivs:[[:space:]]+1$" /proc/self/status
+                grep -Eq "^CapEff:[[:space:]]+0+$" /proc/self/status
+                grep -Eq "^CapBnd:[[:space:]]+0+$" /proc/self/status
+                python3 -m unittest --help >/dev/null
+              '
+              test "$(docker inspect -f '{{.HostConfig.Memory}} {{.HostConfig.NanoCpus}} {{.HostConfig.PidsLimit}}' "$container")" = "6442450944 1000000000 512"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Eva did not become healthy" >&2
+          exit 1

@@ -2,7 +2,7 @@
   "name": "Eva",
   "short_name": "Eva",
   "id": "/",
-  "start_url": "/#/chat",
+  "start_url": "/app/",
   "scope": "/",
   "display": "standalone",
   "background_color": "#0b0f14",

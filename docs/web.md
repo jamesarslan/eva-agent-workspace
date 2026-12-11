@@ -1,6 +1,8 @@
 # Web interface
 
-Eva's web interface is built into the binary from plain HTML, CSS, and JavaScript files in `crates/eva-web`. It makes no requests to external hosts and serves a strict Content Security Policy (`default-src 'none'`). HTML, JavaScript, and CSS assets under `/app/` are served with `Cache-Control: no-store` so browsers and reverse proxies always load fresh files after an upgrade. Opening a legacy `/#<route>` hash (such as `/#/terminal` or `/#/plugins`) automatically redirects to `/app/#<route>`, while `/` and `/#/inbox` stay on the older dashboard.
+Eva serves one web interface. Opening `/` takes you to `/app/`. Bookmarks such as `/#/work` open the same view at `/app/#/work`. Older chat links select the requested assistant and thread when available. The old Inbox opens Chat and the connection page opens Settings. If you last used the retired dashboard, you may need to sign in once.
+
+Eva builds the interface into the binary from HTML, CSS and JavaScript files in `crates/eva-web`. The interface serves a strict Content Security Policy (`default-src 'none'`). The HTML, scripts and styles use `Cache-Control: no-store`. Changes to the embedded files give the scripts, their imports and styles a fresh URL, even if the version number stays the same. Reload an open tab after an upgrade to pick up the new build.
 
 When `eva-d` is running, run `eva open` or open `http://127.0.0.1:4310/app/`. To explore the interface with neutral sample data without starting a model server, run:
 

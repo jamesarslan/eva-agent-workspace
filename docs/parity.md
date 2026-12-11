@@ -23,7 +23,9 @@ The test `parity_doc_matches_workspace_tests` (`crates/xtask/tests/parity.rs`) r
 | Routines made from plain words | kept | `eva-daemon::draft_parser_table`, `eva-daemon::custom_routines_http_auth_crud_validation_limits_and_builtin_separation`, `eva-daemon::custom_routine_run_answers_and_is_readable_in_chat_even_in_classic_mode` |
 | Message-bot notices and approvals | kept | `eva-daemon::callback_data_round_trips_and_fits_telegrams_64_bytes`, `eva-daemon::workbench_cards_need_a_confirm_naming_the_command_other_cards_do_not`, `eva-daemon::progress_message_renders_live_line_and_recent_steps`, `eva-daemon::telegram_runs_message`, `eva-daemon::watcher_blocked_approvals_use_plain_guard_detail_and_hide_secrets` |
 | Approvals of the new engine sent to the message bot | kept | `eva-daemon::harness_chat_approval_forwards_to_mock_telegram_and_resolves_cleanly`, `eva-daemon::harness_chat_approval_degrades_cleanly_when_telegram_disabled_or_missing` |
-| Approvals of the new engine shown and decided in the older dashboard's chat | kept | `eva-daemon::older_page_chat_shows_and_decides_turn_approval_in_headless_browser`, `eva-daemon::older_page_chat_stream_renders_and_decides_turn_approvals` |
+| Root link, bookmarks, sign-in and versioned web assets | kept | `eva-daemon::root_opens_current_interface_in_headless_browser`, `eva-daemon::app_routes_serve_eva_web_with_headers_and_refuse_traversal`, `eva-daemon::app_routes_enforce_cf_access_like_dashboard`, `eva-daemon::serve_app_asset_revalidates_the_entire_module_graph` |
+| A chat waits for the correct approval, respects refusals and timeouts, and stops within one second while keeping a partial answer | kept | `eva-daemon::harness_approval_approve_deny_stop_changed_command_and_plain_tools_used`, `eva-daemon::harness_approval_repeat_cap_timeout_wording_and_disconnected_client`, `eva-daemon::harness_stop_cancels_within_one_second_and_stores_partial_answer`, `eva-daemon::session_allow_decide_skips_second_turn_same_thread_and_prompts_new_thread` |
+| Chat approval API compatibility with the prior client (test fixture only) | kept | `eva-daemon::older_page_chat_shows_and_decides_turn_approval_in_headless_browser`, `eva-daemon::older_page_chat_stream_renders_and_decides_turn_approvals` |
 | Evidence gate for drafts | kept | `eva-daemon::deterministic_secret_scanner_catches_tokens_and_hard_blocks`, `eva-daemon::tier4_safe_degrade_and_low_evidence_always_block_send`, `eva-daemon::queue_draft_runs_evidence_gate_and_blocks_secret_hit` |
 | Database opens a file of the older version and the older version opens it again afterwards | kept | `eva-daemon::database_forward_and_backward_compatibility`, `eva-daemon::database_from_before_projects_opens_and_lists_old_chats_unchanged` |
 | Settings file that does not parse is reported | kept | `eva-daemon::unparseable_settings_file_returns_plain_sentence_with_path_line_col_reason`, `eva-daemon::daemon_stops_with_plain_error_and_does_not_start_on_unparseable_settings_file` |
@@ -44,9 +46,9 @@ The test `parity_doc_matches_workspace_tests` (`crates/xtask/tests/parity.rs`) r
 | Three modes (ask before building, build without asking, unattended) | kept | `wb::explain_loop_checkpoint_and_resume_replay`, `wb::none_of_the_flags_matches_baseline_events_and_batch_supports_env_vars`, `eva-factory::graph_invariants_across_levels`, `eva-cli::levels_dry_run_autonomous_gates_and_no_plain_merge`, `wb::safe_waits_on_the_plan_then_stops_at_a_risky_command`, `eva-cli::factory_levels_follow_the_work_level` |
 | Approvals, inbox, and watch | kept | `wb::approval_prerequisite_blocks_unapproved_or_incomplete_checkpoints`, `wb::a_run_an_older_wb_blocked_while_planning_goes_back_to_the_pause_and_never_starts_on_a_reply`, `wb::a_reply_does_not_approve_a_finding_that_waits_for_approval_after_the_build`, `wb::critic_pass_revise_then_pass_and_never_satisfied`, `wb::suppresses_heartbeats_dedupes_restarts_and_suppresses_stale_approvals`, `wb::failed_and_blocked_suppress_stale_approvals_and_emit_digest` |
 | Reply to a run that waits, also from the web page, with the reply text never read as an option | kept | `wb::reply_takes_everything_after_a_double_dash_as_feedback`, `eva-daemon::a_reply_reaches_wb_only_for_a_run_that_waits`, `eva-daemon::reply_command_puts_the_text_after_a_double_dash`, `eva-web::new_run_form_and_reply_box_in_headless_browser` |
-| Batches with "after" links | kept | `wb::batch_after_links_enforce_dependency_order_and_reject_cycles` |
+| Batches with "after" links | kept | `wb::batch_after_links_enforce_dependency_order_and_reject_cycles`, `wb::batch_paused_plan_never_unlocks_a_dependent` |
 | Swarm with a verifier | kept | `wb::rejects_overlapping_ownership_pre_launch`, `wb::composes_disjoint_patches_and_deterministic_checks_outrank_model_vote` |
-| Prove | kept | `wb::prove_runs_multiple_harnesses_and_reports_comparison` |
+| Prove | kept | `wb::prove_runs_multiple_harnesses_and_reports_comparison`, `wb::prove_denied_memory_never_invokes_harness_or_publishes_results`, `wb::strict_proof_keeps_failed_comparison_and_returns_failure`, `wb::proof_checks_committed_staged_untracked_and_replaced_tests`, `wb::proof_checks_require_each_expected_test_and_a_successful_footer`, `wb::cgroup_limits_respect_parent_pressure_and_missing_usage` |
 | A check that was repaired is not reported as a failure | kept | `wb::retry_pass_all_fail_blocked_and_live_pass_progress`, `wb::repaired_high_reviewer_finding_emits_no_failure_notice_and_unrepaired_emits_one` |
 | An agent's own commits are kept | kept | `wb::agent_committed_work_completes_merges_and_scans_intermediate_commits`, `wb::agent_committed_work_guardrails_empty_run_and_commit_failures` |
 | Plan critic | kept | `wb::critic_pass_revise_then_pass_and_never_satisfied`, `wb::critic_and_reviewer_json_parsers_validate_schema_and_reject_garbage` |
@@ -112,3 +114,27 @@ The test `parity_doc_matches_workspace_tests` (`crates/xtask/tests/parity.rs`) r
 | Routines list it reads includes routines made from plain words | kept | `eva-daemon::legacy_and_phone_routes_serve_expected_fields` |
 | Feature flags for the newer functions | kept | `eva-daemon::legacy_and_phone_routes_serve_expected_fields` |
 | Phone can reach a fresh install over the home network with a token | kept | `eva-cli::serve_lan_refuses_without_token_and_applies_with_generated_token_preserving_config` |
+
+### Checking a batch in automation
+
+Use `wb batch tasks.json --require-check --require-success --json` for a job that must
+finish with checks. A task waiting for approval cannot unlock a dependent. After resolving
+it, queue only the remaining work and remove `after` references to fulfilled tasks outside
+the new batch. The scheduler does not automatically retry skipped tasks.
+
+The `completed` array retains every returned run summary, including paused and blocked runs.
+Check `all_succeeded` for the overall result. With `--require-success`, an empty batch or
+a run that did not finish successfully exits nonzero. `--require-check` separately requires
+verification to run. A proof blocked by the memory guard exits nonzero without writing a
+comparison. Use a fresh output directory for each proof to avoid reading an older report.
+
+Use `wb prove --require-solved` when every benchmark case must pass. It still saves the
+comparison for review and exits nonzero if any case was unsolved. Without that flag a
+completed comparison exits successfully even if a case failed. Both modes record
+`all_solved` in the report and omit patch text when the diff scanner reports a finding.
+
+
+Each proof suite uses a fresh directory, a copy of the same candidate source and the
+original tests. Both suites must report all expected methods and a successful test count.
+The harness timeout applies separately to each suite, with a 30 second maximum per suite.
+These checks run code with the worker's permissions. Use an isolated worker for untrusted code.

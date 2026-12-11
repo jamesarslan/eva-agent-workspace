@@ -2,6 +2,9 @@
 
 FROM rust:1-bookworm AS builder
 
+# Keep compilation bounded on small build hosts. Override with --build-arg.
+ARG CARGO_BUILD_JOBS=2
+
 WORKDIR /src
 COPY . .
 
@@ -21,6 +24,7 @@ RUN apt-get update \
         ca-certificates \
         curl \
         git \
+        python3 \
         openssh-client \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 --system eva \

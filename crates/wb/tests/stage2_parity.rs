@@ -1216,3 +1216,68 @@ fn local_auto_discovers_running_server_on_non_default_port() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn batch_paused_plan_never_unlocks_a_dependent() {
+    let (root, repo) = init_git_repo("batch-paused");
+    let home = root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let capture = root.join("replay.jsonl");
+    let steps = write_script(&root, "steps.json", json!([
+        {"id":"prepare","task":"Prepare a plan"},
+        {"id":"ship","task":"Never execute this dependent","after":["prepare"]}
+    ]));
+    let out = run_wb(&home, &[
+        "batch", &steps.to_string_lossy(), "--repo", &repo.to_string_lossy(),
+        "--safety", "safe", "--replay", "--workers", "2", "--min-free-ram-gb", "0.05", "--json",
+    ], &[("WB_REPLAY_CAPTURE", &capture.to_string_lossy())]);
+    assert!(!out.status.success());
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["all_succeeded"], false);
+    assert_eq!(result["completed"].as_array().unwrap().len(), 1);
+    assert_eq!(result["completed"][0]["status"], "awaiting_approval");
+    assert!(result["errors"][0].as_str().unwrap().contains("ship"));
+    assert!(!fs::read_to_string(capture).unwrap().contains("Never execute this dependent"));
+
+    let single = write_script(&root, "single.json", json!([{"id":"plan","task":"Review first"}]));
+    let strict = run_wb(&home, &[
+        "batch", &single.to_string_lossy(), "--repo", &repo.to_string_lossy(), "--safety", "safe",
+        "--replay", "--min-free-ram-gb", "0.05", "--require-success", "--json",
+    ], &[]);
+    assert!(!strict.status.success());
+    let result: Value = serde_json::from_slice(&strict.stdout).unwrap();
+    assert_eq!(result["completed"][0]["status"], "awaiting_approval");
+    assert_eq!(result["errors"], json!([]));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn prove_denied_memory_never_invokes_harness_or_publishes_results() {
+    let root = temp_dir("proof-denied");
+    let capture = root.join("replay.jsonl");
+    let out = run_wb(&root, &[
+        "prove", "--configs", "replay", "--min-free-ram-gb", "999999",
+        "--out-dir", &root.to_string_lossy(),
+    ], &[("WB_REPLAY_CAPTURE", &capture.to_string_lossy())]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("RAM guard blocked launch"));
+    assert!(!capture.exists());
+    assert!(!root.join("rust-multi-harness-proof.json").exists());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn strict_proof_keeps_failed_comparison_and_returns_failure() {
+    let root = temp_dir("proof-strict");
+    let out = run_wb(&root, &[
+        "prove", "--configs", "replay", "--min-free-ram-gb", "0.05",
+        "--require-solved", "--out-dir", &root.to_string_lossy(),
+    ], &[]);
+    assert!(!out.status.success());
+    let report: Value = serde_json::from_slice(
+        &fs::read(root.join("rust-multi-harness-proof.json")).unwrap()
+    ).unwrap();
+    assert_eq!(report["all_solved"], false);
+    assert_eq!(report["cells"].as_array().unwrap().len(), 3);
+    let _ = fs::remove_dir_all(root);
+}

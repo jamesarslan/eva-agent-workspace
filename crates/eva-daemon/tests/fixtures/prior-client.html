@@ -11,19 +11,6 @@
 <link rel="icon" id="favicon" href="data:,">
 <link rel="manifest" href="manifest.webmanifest" crossorigin="use-credentials">
 <title>Eva</title>
-<script>
-(() => {
-  const h = location.hash || '';
-  if (!h.startsWith('#/')) return;
-  const seg = h.slice(2).split(/[/?#]/)[0].toLowerCase();
-  const newUiRoutes = new Set([
-    'terminal', 'plugins', 'settings', 'first-steps', 'runs',
-    'models', 'packs', 'machines', 'sessions', 'routines',
-    'factories', 'templates', 'computer'
-  ]);
-  if (newUiRoutes.has(seg)) location.replace('/app/' + h);
-})();
-</script>
 <style>
 :root {
   --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", system-ui, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
@@ -629,7 +616,7 @@ dialog.sheet.wide .sheet-body { padding: 12px 18px 20px; }
       <a class="side-link" href="#/ops" data-area="ops"><svg class="ic"><use href="#i-ops"/></svg><span class="grow">Ops</span></a>
     </nav>
     <div class="side-ctx" id="side-ctx"></div>
-    <div class="side-foot"><span class="xs muted" id="side-ver">eva-d</span><a class="xs" href="/app/">Try the new interface</a><a class="xs" href="#/ops/connection">Connection</a></div>
+    <div class="side-foot"><span class="xs muted" id="side-ver">eva-d</span><a class="xs" href="#/ops/connection">Connection</a></div>
   </aside>
 
   <main class="main" id="main">
@@ -1087,18 +1074,6 @@ function go(hash, replace) {
 }
 
 function route() {
-  const rawHash = location.hash || '';
-  if (rawHash.startsWith('#/')) {
-    const seg = rawHash.slice(2).split(/[/?#]/)[0].toLowerCase();
-    if ([
-      'terminal', 'plugins', 'settings', 'first-steps', 'runs',
-      'models', 'packs', 'machines', 'sessions', 'routines',
-      'factories', 'templates', 'computer'
-    ].includes(seg)) {
-      location.replace('/app/' + rawHash);
-      return;
-    }
-  }
   const { area, parts } = parseHash();
   state.area = area;
   if (area === 'chat') {
