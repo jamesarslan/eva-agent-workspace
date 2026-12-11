@@ -276,19 +276,21 @@ pub fn run_simultaneous_prove(
     min_free_ram_gb: f64,
     timeout_secs: u64,
     out_dir: &Path,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, bool), String> {
     let t_all = Instant::now();
     let results = Arc::new(Mutex::new(Vec::<ProofCellOut>::new()));
     let mut handles = Vec::new();
     let py_bin = if cfg!(target_os = "windows") { "python" } else { "python3" };
 
     for cfg_id in configs {
+        let worker_id = uuid::Uuid::new_v4().simple().to_string();
         let res_arc = Arc::clone(&results);
-        handles.push(thread::spawn(move || {
+        handles.push(thread::spawn(move || -> Result<(), String> {
             let db = RegistryDb::open_default().ok();
             for (idx, case) in embedded_cases().into_iter().enumerate() {
-                let _ = wait_for_ram_headroom(min_free_ram_gb, 30);
-                let inst_id = format!("rs-{}-{}", &cfg_id[..cfg_id.len().min(7)], idx + 1);
+                wait_for_ram_headroom(min_free_ram_gb, 30)
+                    .map_err(|why| format!("{} / {}: {why}", cfg_id, case.id))?;
+                let inst_id = format!("rs-{}-{}", worker_id, idx + 1);
                 if let Some(ref d) = db {
                     let _ = d.upsert(&InstanceRecord {
                         instance_id: inst_id.clone(),
@@ -355,16 +357,29 @@ pub fn run_simultaneous_prove(
                 }
                 res_arc.lock().unwrap().push(cell);
             }
+            Ok(())
         }));
     }
+    // Join every worker, even after an error. Never publish partial results
+    // as a complete comparison or leave a worker running after return.
+    let mut errors = Vec::new();
     for h in handles {
-        let _ = h.join();
+        match h.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(reason)) => errors.push(reason),
+            Err(_) => errors.push("A proof worker stopped unexpectedly".into()),
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors.join("\n"));
     }
 
     let cells = Arc::try_unwrap(results).unwrap().into_inner().unwrap();
     let _ = fs::create_dir_all(out_dir);
     let out_json = out_dir.join("rust-multi-harness-proof.json");
+    let all_solved = !cells.is_empty() && cells.iter().all(|cell| cell.solved);
     let payload = serde_json::json!({
+        "all_solved": all_solved,
         "generated_at_utc": Utc::now().to_rfc3339(),
         "wall_clock_seconds": (t_all.elapsed().as_secs_f64() * 10.0).round() / 10.0,
         "engine": "pure-rust-wb-v1.0.0",
@@ -372,20 +387,107 @@ pub fn run_simultaneous_prove(
     });
     fs::write(&out_json, serde_json::to_string_pretty(&payload).unwrap_or_default())
         .map_err(|e| format!("Write proof failed: {e}"))?;
-    Ok(out_json)
+    Ok((out_json, all_solved))
+}
+
+fn proof_git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let output = Command::new("git").current_dir(dir).args(args)
+        .stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err(format!("Proof repository: git {} failed", args[0]));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn prepare_fixture(dir: &Path, case: &SweCase) -> Result<String, String> {
+    proof_git(dir, &["init", "-b", "main"])?;
+    proof_git(dir, &["config", "user.name", "wb"])?;
+    proof_git(dir, &["config", "user.email", "wb@local"])?;
+    fs::write(dir.join(case.src_file), case.src_code).map_err(|e| e.to_string())?;
+    fs::write(dir.join(case.reg_file), case.reg_code).map_err(|e| e.to_string())?;
+    proof_git(dir, &["add", "-A"])?;
+    proof_git(dir, &["-c", "commit.gpgsign=false", "commit", "-m", "base"])?;
+    Ok(proof_git(dir, &["rev-parse", "--verify", "HEAD"])?.trim().to_string())
+}
+
+fn checked_patch(dir: &Path, base: &str, case: &SweCase) -> Result<String, String> {
+    // A worker can stage or commit its changes. Never rely on a working-tree-only diff.
+    proof_git(dir, &["merge-base", "--is-ancestor", base, "HEAD"])?;
+    let diff = proof_git(dir, &["diff", "--no-ext-diff", base, "--"])?;
+    proof_git(dir, &["ls-files", "--others", "--exclude-standard"])?;
+    let patch = crate::engine::collect_whole_patch_for_guardrails(dir, base);
+    if patch.tracked_diff != diff || !patch.findings.is_empty() || !scan_text(case.id, &diff).is_empty() {
+        return Err("Proof patch did not pass review".into());
+    }
+    if fs::read(dir.join(case.reg_file)).ok().as_deref() != Some(case.reg_code.as_bytes()) {
+        return Err("The original regression test changed".into());
+    }
+    Ok(diff)
+}
+
+// A clean exit alone can also mean the candidate exited during import.
+// Match each embedded method and the complete unittest success footer.
+fn tests_completed(code: &str, output: &str) -> bool {
+    let names: Vec<_> = code.lines().filter_map(|line| {
+        let name = line.trim_start().strip_prefix("def ")?.split_once('(')?.0;
+        name.starts_with("test_").then_some(name)
+    }).collect();
+    let count = names.len();
+    let suffix = if count == 1 { "" } else { "s" };
+    let summary = format!("Ran {count} test{suffix} in ");
+    let mut footer = output.lines().rev().map(str::trim).filter(|line| !line.is_empty());
+    count > 0 && footer.next() == Some("OK")
+        && footer.next().is_some_and(|line| line.starts_with(&summary))
+        && names.iter().all(|name| output.lines().any(|line| {
+            line.split_whitespace().next() == Some(*name) && line.trim_end().ends_with(" ... ok")
+        }))
+}
+
+fn check_suite(py_bin: &str, root: &Path, case: &SweCase, file: &str, code: &str,
+               source: &[u8], timeout_secs: u64) -> Result<(), String> {
+    let module = file.trim_end_matches(".py");
+    let dir = root.join(module);
+    fs::create_dir(&dir)
+        .and_then(|_| fs::write(dir.join(case.src_file), source))
+        .and_then(|_| fs::write(dir.join(file), code))
+        .map_err(|e| e.to_string())?;
+    let mut cmd = Command::new(py_bin);
+    cmd.args(["-E", "-s", "-B", "-m", "unittest", module, "-v"])
+        .env("NO_COLOR", "1")
+        .current_dir(dir);
+    let report = crate::engine::run_command_with_timeout(cmd, module, timeout_secs.clamp(1, 30));
+    if report.outcome == crate::engine::CheckOutcome::Pass {
+        return tests_completed(code, &report.evidence).then_some(())
+            .ok_or_else(|| format!("{module} did not confirm every expected test"));
+    }
+    if report.timed_out {
+        return Err(format!("{module} timed out"));
+    }
+    let last = report.evidence.lines().rev().find(|line| !line.trim().is_empty())
+        .unwrap_or("no result");
+    Err(format!("{module} failed ({last})"))
 }
 
 fn run_one_cell(cfg_id: &str, case: &SweCase, py_bin: &str, timeout_secs: u64) -> ProofCellOut {
     let t0 = Instant::now();
-    let tmp = std::env::temp_dir().join(format!("wb-rs-prove-{}-{}", cfg_id, uuid::Uuid::new_v4().simple()));
-    let _ = fs::create_dir_all(&tmp);
-    let _ = Command::new("git").args(["init", "-b", "main", &tmp.to_string_lossy()]).output();
-    let _ = Command::new("git").args(["-C", &tmp.to_string_lossy(), "config", "user.name", "wb"]).output();
-    let _ = Command::new("git").args(["-C", &tmp.to_string_lossy(), "config", "user.email", "wb@local"]).output();
-    let _ = fs::write(tmp.join(case.src_file), case.src_code);
-    let _ = fs::write(tmp.join(case.reg_file), case.reg_code);
-    let _ = Command::new("git").args(["-C", &tmp.to_string_lossy(), "add", "-A"]).output();
-    let _ = Command::new("git").args(["-C", &tmp.to_string_lossy(), "commit", "-m", "base"]).output();
+    let tmp = std::env::temp_dir().join(format!("wb-rs-prove-{}", uuid::Uuid::new_v4().simple()));
+    let failure = |reason: String| ProofCellOut {
+        config_id: cfg_id.into(), case_id: case.id.into(), solved: false,
+        regression_passed: false, eval_passed: false, guardrails_passed: false,
+        model_used: String::new(), duration_s: t0.elapsed().as_secs_f64(),
+        prompt_tokens: 0, completion_tokens: 0, cost_usd: 0.0, diff_lines: 0,
+        eval_summary: reason.chars().take(200).collect(), patch_diff: String::new(),
+    };
+    if let Err(error) = fs::create_dir(&tmp) {
+        return failure(error.to_string());
+    }
+    let base = match prepare_fixture(&tmp, case) {
+        Ok(base) => base,
+        Err(reason) => {
+            let _ = fs::remove_dir_all(&tmp);
+            return failure(reason);
+        }
+    };
 
     let resp = invoke_profile(&InvokeOpts {
         profile: cfg_id.to_string(),
@@ -403,60 +505,42 @@ fn run_one_cell(cfg_id: &str, case: &SweCase, py_bin: &str, timeout_secs: u64) -
         check_commands: Vec::new(),
     });
 
-    let dur = (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0;
-    let Ok(r) = resp else {
-        let err = resp.unwrap_err();
-        let _ = fs::remove_dir_all(&tmp);
-        return ProofCellOut {
-            config_id: cfg_id.into(),
-            case_id: case.id.into(),
-            solved: false,
-            regression_passed: false,
-            eval_passed: false,
-            guardrails_passed: false,
-            model_used: String::new(),
-            duration_s: dur,
-            prompt_tokens: 0,
-            completion_tokens: 0,
-            cost_usd: 0.0,
-            diff_lines: 0,
-            eval_summary: err.chars().take(200).collect(),
-            patch_diff: String::new(),
-        };
-    };
-
-    let diff_txt = Command::new("git")
-        .args(["-C", &tmp.to_string_lossy(), "diff"])
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-        .unwrap_or_default();
-    let guard_ok = scan_text(case.id, &diff_txt).is_empty();
-
-    let reg_ok = Command::new(py_bin)
-        .args(["-m", "unittest", "discover", "-q"])
-        .current_dir(&tmp)
-        .stdin(Stdio::null())
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-
-    let _ = fs::write(tmp.join(case.eval_file), case.eval_code);
-    let ev_out = Command::new(py_bin)
-        .args(["-m", "unittest", case.eval_file.trim_end_matches(".py"), "-v"])
-        .current_dir(&tmp)
-        .stdin(Stdio::null())
-        .output();
-    let (eval_ok, eval_summary) = match ev_out {
-        Ok(o) => {
-            let combined = format!("{}\n{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
-            let tail: String = combined.lines().rev().take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | ");
-            (o.status.success(), tail)
+    let r = match resp {
+        Ok(response) => response,
+        Err(reason) => {
+            let _ = fs::remove_dir_all(&tmp);
+            return failure(reason);
         }
-        Err(e) => (false, e.to_string()),
     };
 
+    // Run only the candidate module with the original tests in a fresh directory.
+    // Extra files left by the worker cannot change test discovery or the expected cases.
+    let patch = checked_patch(&tmp, &base, case);
+    let verify = std::env::temp_dir().join(format!("wb-rs-tests-{}", uuid::Uuid::new_v4().simple()));
+    if let Err(error) = fs::create_dir(&verify) {
+        let _ = fs::remove_dir_all(&tmp);
+        return failure(error.to_string());
+    }
+    let src = tmp.join(case.src_file);
+    let source = if patch.is_ok() && src.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        fs::read(src).ok()
+    } else {
+        None
+    };
+    let guard_ok = source.is_some();
+    let diff_txt = patch.unwrap_or_default();
+    let run = |file: &str, code: &str| {
+        let bytes = source.as_deref().ok_or_else(|| "Proof setup or patch checks failed".to_string())?;
+        check_suite(py_bin, &verify, case, file, code, bytes, timeout_secs)
+    };
+    let regression = run(case.reg_file, case.reg_code);
+    let evaluation = run(case.eval_file, case.eval_code);
+    let reg_ok = regression.is_ok();
+    let eval_ok = evaluation.is_ok();
+    let eval_summary = regression.and(evaluation).err().unwrap_or_else(|| "All tests passed".into());
+    let _ = fs::remove_dir_all(&verify);
     let _ = fs::remove_dir_all(&tmp);
+    let dur = (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0;
     ProofCellOut {
         config_id: cfg_id.into(),
         case_id: case.id.into(),
@@ -471,6 +555,49 @@ fn run_one_cell(cfg_id: &str, case: &SweCase, py_bin: &str, timeout_secs: u64) -
         cost_usd: r.cost_usd,
         diff_lines: diff_txt.lines().count(),
         eval_summary: eval_summary.chars().take(220).collect(),
-        patch_diff: diff_txt.chars().take(3500).collect(),
+        patch_diff: if guard_ok { diff_txt.chars().take(3500).collect() } else { String::new() },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proof_checks_require_each_expected_test_and_a_successful_footer() {
+        let code = embedded_cases()[0].reg_code;
+        let output = "test_basic (test_httpclient.TestReg.test_basic) ... ok\nRan 1 test in 0.001s\n\nOK\n";
+        assert!(tests_completed(code, output));
+        assert!(!tests_completed(code, ""));
+        assert!(!tests_completed(code, "Ran 0 tests in 0.000s\nOK"));
+        assert!(!tests_completed(code, &output.replace("test_basic", "test_wrong")));
+        assert!(!tests_completed(code, &output.replace("OK", "OK (skipped=1)")));
+        assert!(!tests_completed(embedded_cases()[0].eval_code, output));
+    }
+
+    #[test]
+    fn proof_checks_committed_staged_untracked_and_replaced_tests() {
+        let root = std::env::temp_dir().join(format!("proof-check-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let case = &embedded_cases()[0];
+        let base = prepare_fixture(&root, case).unwrap();
+        let source = root.join(case.src_file);
+        fs::write(&source, format!("{}\n# example fix\n", case.src_code)).unwrap();
+        proof_git(&root, &["add", "-A"]).unwrap();
+        assert!(checked_patch(&root, &base, case).unwrap().contains("example fix"));
+        proof_git(&root, &["-c", "commit.gpgsign=false", "commit", "-m", "fix"]).unwrap();
+        assert!(checked_patch(&root, &base, case).unwrap().contains("example fix"));
+        assert!(checked_patch(&root, "missing-base", case).is_err());
+        fs::write(root.join(case.reg_file), "# changed").unwrap();
+        assert!(checked_patch(&root, &base, case).is_err());
+        fs::write(root.join(case.reg_file), case.reg_code).unwrap();
+        let extra = root.join("extra.txt");
+        fs::write(&extra, format!("example={}{}", "sk-or-v1-", "0123456789abcdef".repeat(3))).unwrap();
+        assert!(checked_patch(&root, &base, case).is_err());
+        proof_git(&root, &["add", "-A"]).unwrap();
+        assert!(checked_patch(&root, &base, case).is_err());
+        proof_git(&root, &["-c", "commit.gpgsign=false", "commit", "-m", "extra"]).unwrap();
+        assert!(checked_patch(&root, &base, case).is_err());
+        let _ = fs::remove_dir_all(root);
     }
 }

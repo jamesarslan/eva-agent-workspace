@@ -49,7 +49,10 @@ pub const LOOPBACK_PORTS: [(u16, &str); 14] = [
 ];
 
 pub fn snapshot_memory() -> MemorySnapshot {
-    let (total_gb, avail_gb) = read_os_ram_gb();
+    memory_snapshot(read_os_ram_gb())
+}
+
+fn memory_snapshot((total_gb, avail_gb): (f64, f64)) -> MemorySnapshot {
     let used_gb = (total_gb - avail_gb).max(0.0);
     let used_pct = if total_gb > 0.0 {
         ((used_gb / total_gb) * 100.0).clamp(0.0, 100.0)
@@ -105,39 +108,69 @@ fn read_os_ram_gb() -> (f64, f64) {
         let gib = 1024.0 * 1024.0 * 1024.0;
         return (st.ull_total_phys as f64 / gib, st.ull_avail_phys as f64 / gib);
     }
-    (32.0, 16.0)
+    (0.0, 0.0)
+}
+
+/// /proc/meminfo can report host memory inside a container. Respect the
+/// tightest remaining allowance across visible cgroup v2 parents.
+#[cfg(any(target_os = "linux", test))]
+fn cgroup_headroom(
+    host: (u64, u64),
+    group: &str,
+    read: impl Fn(&Path) -> Option<String>,
+) -> (u64, u64) {
+    use std::path::Component;
+    let root = Path::new("/sys/fs/cgroup");
+    let Some(relative) = group.lines().find_map(|line| line.strip_prefix("0::/")) else {
+        return host;
+    };
+    let relative = Path::new(relative);
+    if relative.components().any(|c| !matches!(c, Component::Normal(_))) {
+        return (host.0, 0);
+    }
+    let (mut capacity, mut free) = host;
+    let leaf = root.join(relative);
+    for directory in leaf.ancestors().take_while(|p| p.starts_with(root)) {
+        let Some(limit) = read(&directory.join("memory.max")) else { continue };
+        if limit.trim() == "max" {
+            continue;
+        }
+        let Ok(limit) = limit.trim().parse::<u64>() else { return (capacity, 0) };
+        let used = read(&directory.join("memory.current"))
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(limit);
+        capacity = capacity.min(limit);
+        free = free.min(limit.saturating_sub(used));
+    }
+    (capacity, free.min(capacity))
 }
 
 #[cfg(target_os = "linux")]
 fn read_os_ram_gb() -> (f64, f64) {
-    if let Ok(txt) = std::fs::read_to_string("/proc/meminfo") {
-        let mut total_kb: f64 = 0.0;
-        let mut avail_kb: f64 = 0.0;
-        for line in txt.lines() {
-            if let Some(rest) = line.strip_prefix("MemTotal:") {
-                total_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
-            } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
-                avail_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
-            }
-        }
-        if total_kb > 0.0 {
-            return (total_kb / (1024.0 * 1024.0), avail_kb / (1024.0 * 1024.0));
-        }
-    }
-    (16.0, 8.0)
+    let info = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let bytes = |key: &str| {
+        info.lines().find_map(|s| s.strip_prefix(key))
+            .and_then(|s| s.split_whitespace().next()?.parse::<u64>().ok())
+            .unwrap_or(0).saturating_mul(1024)
+    };
+    let host = (bytes("MemTotal:"), bytes("MemAvailable:"));
+    let group = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let (total, available) = cgroup_headroom(host, &group, |p| std::fs::read_to_string(p).ok());
+    let gib = 1024.0 * 1024.0 * 1024.0;
+    (total as f64 / gib, available.min(total) as f64 / gib)
 }
 
 #[cfg(target_os = "macos")]
 fn read_os_ram_gb() -> (f64, f64) {
-    let total_bytes: u64 = Command::new("sysctl")
+    let total_bytes: u64 = Command::new("/usr/sbin/sysctl")
         .args(["-n", "hw.memsize"])
         .output()
         .ok()
         .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
-        .unwrap_or(16 * 1024 * 1024 * 1024);
+        .unwrap_or(0);
     let total_gb = total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     // Parse vm_stat free + inactive pages for realistic macOS available RAM
-    let avail_gb = Command::new("vm_stat")
+    let avail_gb = Command::new("/usr/bin/vm_stat")
         .output()
         .ok()
         .map(|o| {
@@ -162,13 +195,13 @@ fn read_os_ram_gb() -> (f64, f64) {
             }
             (pages * page_size) / (1024.0 * 1024.0 * 1024.0)
         })
-        .unwrap_or(total_gb * 0.5);
+        .unwrap_or(0.0);
     (total_gb, avail_gb.min(total_gb))
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 fn read_os_ram_gb() -> (f64, f64) {
-    (16.0, 8.0)
+    (0.0, 0.0)
 }
 
 fn detect_gpu() -> (String, f64, f64, f64) {
@@ -278,25 +311,37 @@ pub(crate) fn detect_linux_drm_gpu(drm_dir: &Path) -> Option<(String, f64, f64)>
     best.map(|(_, name, tot, used)| (name, tot, used))
 }
 
-/// System RAM Admission Guard: prevents parallel agent launches from OOM-crashing active sessions.
-/// Waits up to `max_wait_secs` if available RAM is below `min_free_ram_gb`.
-pub fn wait_for_ram_headroom(min_free_ram_gb: f64, max_wait_secs: u64) -> Result<MemorySnapshot, String> {
-    if min_free_ram_gb <= 0.0 {
-        return Ok(snapshot_memory());
+fn admits_ram(free: f64, threshold: f64) -> Result<bool, String> {
+    if !threshold.is_finite() || threshold < 0.0 {
+        return Err("RAM guard needs a finite, non-negative threshold".into());
     }
+    Ok(free >= threshold)
+}
+
+pub fn preview_ram(threshold: f64) -> Result<(MemorySnapshot, bool), String> {
+    let (total, free) = read_os_ram_gb();
+    let ok = admits_ram(free, threshold)?;
+    Ok((memory_snapshot((total, free)), ok))
+}
+
+/// Check headroom before starting work. A check does not reserve memory.
+pub fn wait_for_ram_headroom(min_free_ram_gb: f64, max_wait_secs: u64) -> Result<MemorySnapshot, String> {
     let start = Instant::now();
+    let budget = Duration::from_secs(max_wait_secs);
     loop {
-        let snap = snapshot_memory();
-        if snap.available_ram_gb >= min_free_ram_gb {
-            return Ok(snap);
+        // Compare unrounded measurements. Rounding is for display only.
+        let (total, free) = read_os_ram_gb();
+        if admits_ram(free, min_free_ram_gb)? {
+            return Ok(memory_snapshot((total, free)));
         }
-        if start.elapsed() >= Duration::from_secs(max_wait_secs) {
+        if total < min_free_ram_gb || start.elapsed() >= budget {
+            let snap = memory_snapshot((total, free));
             return Err(format!(
                 "RAM guard blocked launch: only {:.1} GB free (threshold {:.1} GB, {:.0}% of {:.1} GB used)",
                 snap.available_ram_gb, min_free_ram_gb, snap.used_pct, snap.total_ram_gb
             ));
         }
-        thread::sleep(Duration::from_millis(750));
+        thread::sleep(Duration::from_millis(750).min(budget.saturating_sub(start.elapsed())));
     }
 }
 
@@ -455,6 +500,39 @@ mod tests {
         assert!(snap.total_ram_gb > 0.5);
         assert!(snap.cpu_cores >= 1);
         assert!(wait_for_ram_headroom(0.05, 1).is_ok());
+    }
+
+    #[test]
+    fn cgroup_limits_respect_parent_pressure_and_missing_usage() {
+        let simulated = |path: &Path| {
+            let relative = path.strip_prefix("/sys/fs/cgroup").unwrap();
+            [
+                ("memory.max", "max"),
+                ("jobs/memory.max", "8000"),
+                ("jobs/memory.current", "7800"),
+                ("jobs/worker/memory.max", "4000"),
+                ("jobs/worker/memory.current", "1200"),
+                ("unknown/memory.max", "1000"),
+                ("full/memory.max", "1000"),
+                ("full/memory.current", "1100"),
+            ].iter().find(|(name, _)| relative == Path::new(name))
+                .map(|(_, v)| v.to_string())
+        };
+        let host = (32000, 9000);
+        assert_eq!(cgroup_headroom(host, "0::/jobs/worker", simulated), (4000, 200));
+        assert_eq!(cgroup_headroom(host, "0::/unknown", simulated), (1000, 0));
+        assert_eq!(cgroup_headroom(host, "0::/full", simulated), (1000, 0));
+        assert_eq!(cgroup_headroom(host, "0::/", simulated), host);
+        assert_eq!(cgroup_headroom(host, "0::/../../host", simulated), (32000, 0));
+        assert_eq!(cgroup_headroom(host, "0::/", |p| {
+            Some(if p.ends_with("memory.max") { "4096" } else { "3072" }.into())
+        }), (4096, 1024));
+        assert_eq!(admits_ram(1.96, 2.0), Ok(false));
+        assert_eq!(admits_ram(2.0, 2.0), Ok(true));
+        for value in [f64::NAN, f64::INFINITY, -1.0] {
+            assert!(preview_ram(value).is_err());
+            assert!(wait_for_ram_headroom(value, 0).is_err());
+        }
     }
 
     #[test]

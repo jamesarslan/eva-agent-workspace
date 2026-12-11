@@ -8,6 +8,12 @@ services:
       dockerfile: Dockerfile
     image: ghcr.io/jamesarslan/eva-agent-workspace:latest
     container_name: eva
+    init: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: "${EVA_MEMORY_LIMIT:-6g}"
+    cpus: "${EVA_CPU_LIMIT:-1}"
+    pids_limit: ${EVA_PIDS_LIMIT:-512}
     restart: unless-stopped
     ports:
       - "127.0.0.1:${EVA_PORT:-4310}:${EVA_PORT:-4310}"
