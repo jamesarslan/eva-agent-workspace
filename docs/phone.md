@@ -114,6 +114,7 @@ Eva runs fine on a computer with no screen. Everything below happens in your SSH
 
 ## Troubleshooting
 
+- **The VPN hides the local network on Linux.** If the normal route selects a VPN address, Eva checks the main routing table with the system `ip` tool. It offers a local address only when one active physical interface has an unambiguous private source address. If that check fails, you can still supply an address with `--url`.
 - **The phone cannot reach any address.** Check that the phone is on the same Wi-Fi (not a guest network), or that the VPN is on at both ends. Check that Eva listens beyond the computer itself: `eva phone` notes when it listens only on `127.0.0.1`. From another computer on the same network, `curl http://192.168.1.20:4310/api/health` should answer.
 - **The code expired.** Run `eva phone` again; each run makes a fresh code.
 - **A firewall blocks the port.**

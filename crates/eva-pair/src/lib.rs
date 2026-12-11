@@ -27,6 +27,9 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(any(target_os = "linux", test))]
+mod linux_lan;
+
 /// How long a code works.
 pub const CODE_TTL: Duration = Duration::from_secs(600);
 /// Most addresses one link carries.
@@ -319,9 +322,10 @@ pub fn detect_lan_ipv4() -> Result<Option<String>, String> {
         return Ok(Some(ip.to_string()));
     }
     // 192.0.2.1 is a documentation address: the route toward it is the default route.
-    Ok(source_ipv4_toward("192.0.2.1:80")
-        .filter(|ip| !is_cgnat(*ip))
-        .map(|ip| ip.to_string()))
+    let source = source_ipv4_toward("192.0.2.1:80");
+    #[cfg(target_os = "linux")]
+    let source = linux_lan::resolve(source, linux_lan::detect);
+    Ok(source.filter(|ip| !is_cgnat(*ip)).map(|ip| ip.to_string()))
 }
 
 /// This computer's VPN address (100.64.0.0/10, the range Tailscale uses), if it has one.
@@ -720,9 +724,9 @@ pub fn no_address_notes() -> Vec<String> {
 mod tests {
     use super::*;
 
-    struct TempDir(std::path::PathBuf);
+    pub(super) struct TempDir(pub(super) std::path::PathBuf);
     impl TempDir {
-        fn new(tag: &str) -> Self {
+        pub(super) fn new(tag: &str) -> Self {
             let code = new_code().unwrap();
             let p = env::temp_dir().join(format!("eva-pair-{tag}-{code}"));
             fs::create_dir_all(&p).unwrap();

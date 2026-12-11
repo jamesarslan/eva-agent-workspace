@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+
+- Phone pairing on Linux can find a single verified home-network address when a VPN captures the default route.
+
 ## [0.15.1] - 2026-12-09
 
 Work sessions you can leave running, safe defaults that stay out of your way, and FreeHand that really switches to your ChatGPT plan.
