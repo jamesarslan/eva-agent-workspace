@@ -119,7 +119,7 @@ Once the browser is connected, everything below happens in it. Nothing needs a t
 
 - **Start a run.** Open **Runs** and press **New run**. Pick a folder on the server, write the task, choose **Look into it and ask me first** (the agent plans and waits for your answer before it changes anything) or **Make the change**, and pick the agent. The agent starts as Eva's first pick; change that in Settings.
 - **Answer a run that waits for you.** A waiting run shows its plan and questions. **Reply** sends your answer or notes back to the agent. **Reply and do it** asks once more, then tells the agent to go ahead and make the changes.
-- **Approve from the chat.** When a chat asks to start a run, its approval card shows in the chat, in both the web interface and the older page at `/`. In the web interface the card has a **Folder** and an **Agent** choice, so you can move the run before you approve it. Inbox lists the same cards.
+- **Approve from the chat.** When a chat asks to start a run, its approval card shows in the chat. The card has a **Folder** and an **Agent** choice, so you can move the run before you approve it. Inbox lists the same cards.
 - **A chat in a project works in the project.** A run started from a chat that belongs to a project starts in the project's folder, unless you name another folder or the scratch folder. See [Projects](projects.md).
 
 ### Where a run may start

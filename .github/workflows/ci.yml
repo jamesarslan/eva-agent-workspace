@@ -56,6 +56,10 @@ jobs:
       - name: Test workspace (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
+        # Parallel test daemons compete for disk on hosted Windows runners. Keep the
+        # strict response-time checks and isolate cases within each test executable.
+        env:
+          RUST_TEST_THREADS: 1
         run: |
           $scratch = Join-Path $env:RUNNER_TEMP "eva-ci-$PID"
           New-Item -ItemType Directory -Force -Path "$scratch\home", "$scratch\eva-home" | Out-Null

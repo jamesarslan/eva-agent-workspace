@@ -239,9 +239,9 @@ When a harness chat turn in `eva-d` wants to run a command or call a plugin tool
 
 ### Where the card shows
 
-The card shows in the chat that asked, in both web pages: the web interface (`/app/`) and the older dashboard (`/`). It also waits in **Inbox**, and goes to the message bot when one is set up (not in its quiet hours). An answer in any of these places counts.
+The card appears in the chat that asked for approval. It also waits in **Inbox** and goes to the message bot when one is set up and outside quiet hours. An answer in any of these places counts.
 
-In the older dashboard the card scrolls into view and says how long is left before no answer counts as no, and the tab title shows `Waiting for your approval` until it is decided. When notifications are allowed in that browser (and **New approvals** is on in the Notifications settings under Ops, as it is by default) and the tab is not the one in front, a notification says that the assistant needs your approval. Once the card is decided, there or anywhere else, or the time runs out, it shows the outcome instead of its buttons. A card asked for by another chat does not show in this one.
+In the web interface, review the request in its chat before you approve or decline it. See [Chat](web.md) for the controls available for each kind of request.
 
 ### What each answer does
 
@@ -281,7 +281,7 @@ By default, a chat turn waits `180` seconds (3 minutes) for your answer. To chan
 approval_wait_secs = 180
 ```
 
-Each card records when its wait ends (`expires_at` in its details); Inbox in the older dashboard shows it as **Counts as no after**.
+Each card records when its wait ends in the `expires_at` field of its details.
 
 ## Unattended runs (routines)
 

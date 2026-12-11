@@ -26,7 +26,7 @@ When a run waits for your approval in the web interface, its card shows two choi
 - Eva checks your choice on the server first. A folder outside the list, an agent she does not know, or one that is not installed is refused in plain words; the card keeps waiting and nothing starts.
 - Under **Antigravity only** the agent cannot be changed; the card says so.
 - Each change is written to Eva's audit log (`approval_run_changed`), with the folder and agent before and after.
-- Approving without changing anything works exactly as before, and so do the iPhone app, the older dashboard and the message bot, which do not offer these choices.
+- Approving without changing anything works exactly as before, and so do the iPhone app and the message bot, which do not offer these choices.
 
 ### The folders a run may start in
 
@@ -45,7 +45,7 @@ run_folders = ["/home/user/work", "~/experiments"]
 - The list is empty unless you fill it. Eva reads it when she starts, so restart her after a change.
 - Project folders need no setting: adding a project, or switching it on, makes its folder a run folder at once, together with what is inside it. A switched-off or removed project's folder is not one. The same link and `..` rule applies, so a link inside a project folder that points somewhere else does not count.
 
-The rule is the same wherever a run is started: from chat, the message bot, a recording, the "New run" form in the web interface, the older dashboard, the API, and a swarm. For any other folder nothing is started, and Eva answers: "Eva starts runs only in her default folder, the scratch folder, the folders of projects that are switched on, and the folders listed under `[workbench] run_folders` in eva.toml. Add /home/user/other to that list and restart Eva, or add it as a project." A run asked for in a chat whose project is switched off is not started in that project's folder; Eva says the project is switched off and that you can switch it on or name another folder. Factories are not part of this rule: a factory keeps the folder you gave it when you made it.
+The rule is the same wherever a run is started: from chat, the message bot, a recording, the "New run" form in the web interface, the API, and a swarm. For any other folder nothing is started, and Eva answers: "Eva starts runs only in her default folder, the scratch folder, the folders of projects that are switched on, and the folders listed under `[workbench] run_folders` in eva.toml. Add /home/user/other to that list and restart Eva, or add it as a project." A run asked for in a chat whose project is switched off is not started in that project's folder; Eva says the project is switched off and that you can switch it on or name another folder. Factories are not part of this rule: a factory keeps the folder you gave it when you made it.
 
 ## The two routes
 

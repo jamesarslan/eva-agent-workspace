@@ -1606,7 +1606,7 @@ Content-Type: application/json
 }
 ```
 
-- `dot_id` (optional): the assistant the run is started as (defaults to `eva`). Its capability must allow starting runs (`worktree_write` or `orchestrator`). The web interface sends `eva`; the older dashboard sends `forge`.
+- `dot_id` (optional): the assistant the run is started as (defaults to `eva`). Its capability must allow starting runs (`worktree_write` or `orchestrator`). The web interface sends `eva`.
 - `repo` (optional): the folder, or `scratch`. When both `repo` (or `folder`) and `project_id` are omitted or empty, Eva automatically provisions a valid Git scratch repository at `<data_dir>/workspaces/scratch` (with repo-local Git author config and an initial empty commit).
 - `profile` (optional): one of the `profiles` ids of the run route. Under `agy-only` the run uses `agy-cli` whatever is sent.
 - `workflow` (optional): `explain-loop` (plan, then wait for the owner), `sdlc` or `direct`.

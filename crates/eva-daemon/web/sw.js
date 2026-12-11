@@ -10,7 +10,7 @@
 // and a push sender in eva-d, so it is deliberately not implemented.
 //
 // Bump SW_VERSION whenever this file changes.
-const SW_VERSION = 'eva-sw-1';
+const SW_VERSION = 'eva-sw-2';
 
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', event => event.waitUntil(self.clients.claim()));
@@ -22,7 +22,7 @@ self.addEventListener('notificationclick', event => {
   event.notification.close();
   const hash = safeHash(event.notification.data && event.notification.data.hash);
   const work = (async () => {
-    const scope = new URL(self.registration.scope);
+    const scope = new URL('app/', self.registration.scope);
     const wins = (await self.clients.matchAll({ type: 'window', includeUncontrolled: true }))
       .filter(c => { const u = new URL(c.url); return u.origin === scope.origin && u.pathname === scope.pathname; });
     const win = wins.find(c => c.focused) || wins.find(c => c.visibilityState === 'visible') || wins[0];
