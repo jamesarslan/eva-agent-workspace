@@ -9,6 +9,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Opening Eva at `/` now takes you directly to `/app/`. Existing bookmarks keep their route, and updated scripts and styles get fresh URLs after upgrades.
 
+### Changed
+
+- Workbench batches keep dependents on hold while a prerequisite is paused or blocked. Use `--require-success` for batches and `--require-solved` for proofs to make unsuccessful results fail automated checks.
+- Proofs use fresh test directories, enforce complete test results and account for Linux container memory limits. The standalone Compose service has configurable memory, CPU and process limits. The release workflow checks the workspace, bundles and container before publishing.
+
 ## [0.15.1] - 2026-12-09
 
 Work sessions you can leave running, safe defaults that stay out of your way, and FreeHand that really switches to your ChatGPT plan.

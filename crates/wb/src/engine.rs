@@ -697,8 +697,7 @@ pub fn build_run_preview(cfg: &RunConfig) -> Result<RunPreview, String> {
         })
         .collect();
 
-    let snap = snapshot_memory();
-    let ram_ok = eff.min_free_ram_gb <= 0.0 || snap.available_ram_gb >= eff.min_free_ram_gb;
+    let (snap, ram_ok) = crate::system::preview_ram(eff.min_free_ram_gb)?;
 
     Ok(RunPreview {
         repo: repo.to_string_lossy().to_string(),
@@ -1949,12 +1948,31 @@ pub fn assert_approval_prerequisite(cp: &CheckpointData, approve: bool) -> Resul
     Ok(())
 }
 
-fn run_command_with_timeout(
+// Keep draining verbose checks without retaining their entire output in RAM.
+fn verification_tail(mut stream: impl std::io::Read) -> String {
+    const LIMIT: usize = 12 * 1024;
+    let mut buffer = [0u8; 4096];
+    let mut tail = Vec::with_capacity(LIMIT);
+    loop {
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => {
+                let excess = (tail.len() + n).saturating_sub(LIMIT);
+                tail.drain(..excess);
+                tail.extend_from_slice(&buffer[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&tail).into_owned()
+}
+
+pub(crate) fn run_command_with_timeout(
     mut cmd: Command,
     label: &str,
     timeout_secs: u64,
 ) -> VerificationReport {
-    use std::io::Read;
     use std::time::Duration;
 
     cmd.stdin(Stdio::null())
@@ -1974,22 +1992,10 @@ fn run_command_with_timeout(
         }
     };
 
-    let out_pipe = child.stdout.take();
-    let err_pipe = child.stderr.take();
-    let out_handle = thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(mut p) = out_pipe {
-            let _ = p.read_to_string(&mut s);
-        }
-        s
-    });
-    let err_handle = thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(mut p) = err_pipe {
-            let _ = p.read_to_string(&mut s);
-        }
-        s
-    });
+    let out_pipe = child.stdout.take().expect("piped stdout");
+    let err_pipe = child.stderr.take().expect("piped stderr");
+    let out_handle = thread::spawn(move || verification_tail(out_pipe));
+    let err_handle = thread::spawn(move || verification_tail(err_pipe));
 
     let limit = Duration::from_secs(timeout_secs.max(1));
     let start = Instant::now();
@@ -6308,6 +6314,15 @@ struct BatchSchedulerState {
     results: Vec<Result<RunSummary, String>>,
 }
 
+impl RunSummary {
+    // A summary is also returned when a run pauses or is blocked. Only a
+    // finished run can satisfy another task's "after" condition.
+    pub fn batch_succeeded(&self) -> bool {
+        matches!(self.status.as_str(), "completed" | "merged")
+            && self.delivery_state != "unproven"
+    }
+}
+
 pub fn run_batch(
     tasks: Vec<BatchTaskItem>,
     base_cfg: RunConfig,
@@ -6373,7 +6388,7 @@ pub fn run_batch(
                         }) {
                             st.states[i] = BatchNodeState::Skipped;
                             st.results.push(Err(format!(
-                                "Skipped batch task `{}`: prerequisite `{}` failed",
+                                "Skipped batch task `{}`: prerequisite `{}` did not succeed",
                                 ids_ref[i], ids_ref[failed_dep]
                             )));
                             skipped_any = true;
@@ -6407,8 +6422,8 @@ pub fn run_batch(
 
             let Some(idx) = next_idx else { break };
             let item = &tasks_ref[idx];
-            // Enforce RAM guard before every parallel worker launch
-            let _ = wait_for_ram_headroom(template.min_free_ram_gb, 30);
+            // run_factory checks RAM before allocating the worktree and records
+            // an admission failure. Do not retry a timed-out guard here.
             let mut cfg = template.clone();
             cfg.task = item.task.clone();
             if !item.profile.is_empty() {
@@ -6420,11 +6435,10 @@ pub fn run_batch(
             if !item.mode.is_empty() {
                 cfg.mode = item.mode.clone();
             }
-            let r = run_factory(cfg);
-            let succeeded = match &r {
-                Ok(sum) => !matches!(sum.status.as_str(), "failed" | "blocked" | "rejected"),
-                Err(_) => false,
-            };
+            // A panicking worker must not leave the rest of the graph waiting forever.
+            let r = std::panic::catch_unwind(|| run_factory(cfg))
+                .unwrap_or_else(|_| Err(format!("Batch task `{}` stopped unexpectedly", ids_ref[idx])));
+            let succeeded = r.as_ref().is_ok_and(|sum| sum.batch_succeeded());
             let (lock, cvar) = &*sched_arc;
             let mut st = lock.lock().unwrap();
             st.states[idx] = if succeeded {

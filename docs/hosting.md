@@ -235,3 +235,15 @@ Encrypt backups before shipping them off-host; `secrets.env` and the vault file 
 - [ ] **Restrict firewall ingress**: allow only `22` (SSH) and `80`/`443` (if using Caddy), or SSH-only when using Cloudflare Tunnel.
 - [ ] **Verify SSE streaming**: confirm your reverse proxy disables response buffering (`flush_interval -1` in Caddy).
 - [ ] **Monitor `/api/health`** and test restoring a backup of `EVA_HOME` before relying on it in production.
+
+## Budget for a standalone container
+
+The root Compose file limits the Eva service to 6 GiB of memory, one CPU and 512
+processes or threads. Set `EVA_MEMORY_LIMIT`, `EVA_CPU_LIMIT` and `EVA_PIDS_LIMIT` before
+starting Compose to adjust these defaults. Leave room for other services. A local model
+or page reader in a separate container has its own budget. The separate server-mode
+configuration mounts your home folder and has different privileges and limits.
+
+On Linux with cgroup v2, the workbench uses the smaller of available host RAM and
+remaining memory under visible cgroup limits. A low reading can delay or block a new
+worker. This check does not reserve memory for jobs that start at the same time.

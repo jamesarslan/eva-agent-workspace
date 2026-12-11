@@ -46,9 +46,9 @@ The test `parity_doc_matches_workspace_tests` (`crates/xtask/tests/parity.rs`) r
 | Three modes (ask before building, build without asking, unattended) | kept | `wb::explain_loop_checkpoint_and_resume_replay`, `wb::none_of_the_flags_matches_baseline_events_and_batch_supports_env_vars`, `eva-factory::graph_invariants_across_levels`, `eva-cli::levels_dry_run_autonomous_gates_and_no_plain_merge`, `wb::safe_waits_on_the_plan_then_stops_at_a_risky_command`, `eva-cli::factory_levels_follow_the_work_level` |
 | Approvals, inbox, and watch | kept | `wb::approval_prerequisite_blocks_unapproved_or_incomplete_checkpoints`, `wb::a_run_an_older_wb_blocked_while_planning_goes_back_to_the_pause_and_never_starts_on_a_reply`, `wb::a_reply_does_not_approve_a_finding_that_waits_for_approval_after_the_build`, `wb::critic_pass_revise_then_pass_and_never_satisfied`, `wb::suppresses_heartbeats_dedupes_restarts_and_suppresses_stale_approvals`, `wb::failed_and_blocked_suppress_stale_approvals_and_emit_digest` |
 | Reply to a run that waits, also from the web page, with the reply text never read as an option | kept | `wb::reply_takes_everything_after_a_double_dash_as_feedback`, `eva-daemon::a_reply_reaches_wb_only_for_a_run_that_waits`, `eva-daemon::reply_command_puts_the_text_after_a_double_dash`, `eva-web::new_run_form_and_reply_box_in_headless_browser` |
-| Batches with "after" links | kept | `wb::batch_after_links_enforce_dependency_order_and_reject_cycles` |
+| Batches with "after" links | kept | `wb::batch_after_links_enforce_dependency_order_and_reject_cycles`, `wb::batch_paused_plan_never_unlocks_a_dependent` |
 | Swarm with a verifier | kept | `wb::rejects_overlapping_ownership_pre_launch`, `wb::composes_disjoint_patches_and_deterministic_checks_outrank_model_vote` |
-| Prove | kept | `wb::prove_runs_multiple_harnesses_and_reports_comparison` |
+| Prove | kept | `wb::prove_runs_multiple_harnesses_and_reports_comparison`, `wb::prove_denied_memory_never_invokes_harness_or_publishes_results`, `wb::strict_proof_keeps_failed_comparison_and_returns_failure`, `wb::proof_checks_committed_staged_untracked_and_replaced_tests`, `wb::proof_checks_require_each_expected_test_and_a_successful_footer`, `wb::cgroup_limits_respect_parent_pressure_and_missing_usage` |
 | A check that was repaired is not reported as a failure | kept | `wb::retry_pass_all_fail_blocked_and_live_pass_progress`, `wb::repaired_high_reviewer_finding_emits_no_failure_notice_and_unrepaired_emits_one` |
 | An agent's own commits are kept | kept | `wb::agent_committed_work_completes_merges_and_scans_intermediate_commits`, `wb::agent_committed_work_guardrails_empty_run_and_commit_failures` |
 | Plan critic | kept | `wb::critic_pass_revise_then_pass_and_never_satisfied`, `wb::critic_and_reviewer_json_parsers_validate_schema_and_reject_garbage` |
@@ -113,3 +113,27 @@ The test `parity_doc_matches_workspace_tests` (`crates/xtask/tests/parity.rs`) r
 | Routines list it reads includes routines made from plain words | kept | `eva-daemon::legacy_and_phone_routes_serve_expected_fields` |
 | Feature flags for the newer functions | kept | `eva-daemon::legacy_and_phone_routes_serve_expected_fields` |
 | Phone can reach a fresh install over the home network with a token | kept | `eva-cli::serve_lan_refuses_without_token_and_applies_with_generated_token_preserving_config` |
+
+### Checking a batch in automation
+
+Use `wb batch tasks.json --require-check --require-success --json` for a job that must
+finish with checks. A task waiting for approval cannot unlock a dependent. After resolving
+it, queue only the remaining work and remove `after` references to fulfilled tasks outside
+the new batch. The scheduler does not automatically retry skipped tasks.
+
+The `completed` array retains every returned run summary, including paused and blocked runs.
+Check `all_succeeded` for the overall result. With `--require-success`, an empty batch or
+a run that did not finish successfully exits nonzero. `--require-check` separately requires
+verification to run. A proof blocked by the memory guard exits nonzero without writing a
+comparison. Use a fresh output directory for each proof to avoid reading an older report.
+
+Use `wb prove --require-solved` when every benchmark case must pass. It still saves the
+comparison for review and exits nonzero if any case was unsolved. Without that flag a
+completed comparison exits successfully even if a case failed. Both modes record
+`all_solved` in the report and omit patch text when the diff scanner reports a finding.
+
+
+Each proof suite uses a fresh directory, a copy of the same candidate source and the
+original tests. Both suites must report all expected methods and a successful test count.
+The harness timeout applies separately to each suite, with a 30 second maximum per suite.
+These checks run code with the worker's permissions. Use an isolated worker for untrusted code.

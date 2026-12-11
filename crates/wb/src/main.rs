@@ -446,6 +446,10 @@ enum Commands {
         /// Block a run without committing or merging if no verification check ran.
         #[arg(long = "require-check")]
         require_check: bool,
+        /// Exit unsuccessfully for an empty batch or any unfinished or unsuccessful task.
+        #[arg(long)]
+        require_success: bool,
+
         /// Force offline replay profile for dry-run verification
         #[arg(long)]
         replay: bool,
@@ -657,7 +661,11 @@ enum Commands {
         #[arg(long, default_value_t = 2.0)]
         min_free_ram_gb: f64,
 
-        /// Per-cell timeout in seconds
+        /// Write the comparison but exit unsuccessfully unless every case was solved.
+        #[arg(long)]
+        require_solved: bool,
+
+        /// Harness timeout in seconds. Each test suite also has a separate limit of up to 30 seconds.
         #[arg(long, default_value_t = 240)]
         timeout: u64,
 
@@ -3265,6 +3273,7 @@ fn print_run_preview(p: &RunPreview) {
             max_changed_lines,
             max_changed_files,
             require_check,
+            require_success,
             replay,
             json: as_json,
         }) => {
@@ -3375,10 +3384,13 @@ fn print_run_preview(p: &RunPreview) {
                     Err(e) => err_list.push(e),
                 }
             }
+            let succeeded = ok_list.iter().filter(|s| s.batch_succeeded()).count();
+            let all_succeeded = succeeded > 0 && succeeded == ok_list.len() && err_list.is_empty();
             if as_json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
+                        "all_succeeded": all_succeeded,
                         "completed": ok_list,
                         "errors": err_list,
                     }))
@@ -3386,8 +3398,9 @@ fn print_run_preview(p: &RunPreview) {
                 );
             } else {
                 println!(
-                    "Batch finished: {} succeeded, {} errors (RAM guard >= {:.1} GB)",
-                    ok_list.len(),
+                    "Batch finished: {} succeeded, {} incomplete or unsuccessful, {} errors (RAM guard >= {:.1} GB)",
+                    succeeded,
+                    ok_list.len() - succeeded,
                     err_list.len(),
                     min_free_ram_gb
                 );
@@ -3406,7 +3419,7 @@ fn print_run_preview(p: &RunPreview) {
                     eprintln!("  [ERR] {e}");
                 }
             }
-            if !err_list.is_empty() {
+            if !err_list.is_empty() || (require_success && !all_succeeded) {
                 std::process::exit(1);
             }
         }
@@ -4067,6 +4080,7 @@ fn print_run_preview(p: &RunPreview) {
         }
         Some(Commands::Prove {
             configs,
+            require_solved,
             min_free_ram_gb,
             timeout,
             out_dir,
@@ -4078,7 +4092,7 @@ fn print_run_preview(p: &RunPreview) {
             );
             println!("Hardware: {}", describe_memory_banner());
             match run_simultaneous_prove(configs, min_free_ram_gb, timeout, &out_dir) {
-                Ok(out_path) => {
+                Ok((out_path, all_solved)) => {
                     println!("Saved Pure Rust multi-harness proof -> {}", out_path.display());
                     if let Ok(raw) = fs::read_to_string(&out_path) {
                         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
@@ -4095,6 +4109,10 @@ fn print_run_preview(p: &RunPreview) {
                                 }
                             }
                         }
+                    }
+                    if require_solved && !all_solved {
+                        eprintln!("At least one proof case was not solved.");
+                        std::process::exit(1);
                     }
                 }
                 Err(e) => {
