@@ -480,6 +480,10 @@ impl ApprovalContext {
         };
 
         let waiter = register_harness_waiter(&approval_id, &self.turn_id, &prompt.fingerprint);
+        // The row exists before a decision can be delivered. Wake the test client only
+        // after registration, so it cannot approve an orphaned row during that gap.
+        #[cfg(test)]
+        let _ = self.db.approval_ready.send(approval_id.clone());
         let _ = self.ui_tx.send(UiMsg::Progress(
             "approval".to_string(),
             "Waiting for your approval".to_string(),

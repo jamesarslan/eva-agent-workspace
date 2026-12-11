@@ -184,6 +184,12 @@ pub(crate) fn upsert_chat_session_allow_on_conn(
 #[derive(Clone)]
 pub struct EvaDb {
     path: PathBuf,
+    // Per-fixture signals shared only by clones of this test database. Never global:
+    // independent daemons can use identical assistant and thread names concurrently.
+    #[cfg(test)]
+    pub(crate) approval_ready: tokio::sync::broadcast::Sender<String>,
+    #[cfg(test)]
+    pub(crate) first_delta: std::sync::Arc<tokio::sync::Notify>,
 }
 
 impl EvaDb {
@@ -191,7 +197,13 @@ impl EvaDb {
         if let Some(p) = path.parent() {
             let _ = fs::create_dir_all(p);
         }
-        let db = Self { path };
+        let db = Self {
+            path,
+            #[cfg(test)]
+            approval_ready: tokio::sync::broadcast::channel(16).0,
+            #[cfg(test)]
+            first_delta: std::sync::Arc::new(tokio::sync::Notify::new()),
+        };
         db.init()?;
         db.seed_defaults()?;
         Ok(db)

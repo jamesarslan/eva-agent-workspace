@@ -999,6 +999,10 @@ async fn api_chat_dot_stream(
             let filter = std::cell::RefCell::new(new_stream_filter());
             let streamed = std::cell::RefCell::new(String::new());
             let on_delta = |text: &str| {
+                #[cfg(test)]
+                if !text.is_empty() && streamed.borrow().is_empty() {
+                    db.first_delta.notify_one();
+                }
                 streamed.borrow_mut().push_str(text);
                 emit_filtered_delta(&filter, &delta_tx, text);
             };
@@ -4098,16 +4102,12 @@ mod tests {
                 .unwrap()
         });
 
-        // Wait until the mock model has received the request and delivered the first chunk, then cancel.
-        let wait_deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while recorded.lock().unwrap().is_empty() && std::time::Instant::now() < wait_deadline {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(
-            !recorded.lock().unwrap().is_empty(),
-            "harness turn never reached the mock model within 5s"
-        );
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        // A request reaching the model does not mean the harness received its reply.
+        // Wait for that exact milestone before timing the complete Stop-to-reply path.
+        tokio::time::timeout(Duration::from_secs(30), db.first_delta.notified())
+            .await
+            .expect("harness did not consume the first model delta");
+        assert_eq!(recorded.lock().unwrap().len(), 1);
         let t_cancel = std::time::Instant::now();
         let stopped_ids = activity::cancel_thread("eva", "th-stop");
         assert!(!stopped_ids.is_empty(), "expected an active turn to cancel");
@@ -5195,24 +5195,36 @@ for raw in sys.stdin:
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn wait_for_pending_harness_card(base: &str) -> Value {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while std::time::Instant::now() < deadline {
-            if let Ok(resp) = authed_get(&format!("{base}/api/approvals")).call() {
-                if let Ok(v) = resp.into_json::<Value>() {
-                    if let Some(arr) = v["approvals"].as_array() {
-                        if let Some(card) = arr
-                            .iter()
-                            .find(|c| c["kind"] == "harness_tool" && c["status"] == "pending")
-                        {
-                            return card.clone();
-                        }
-                    }
-                }
-            }
-            std::thread::sleep(Duration::from_millis(30));
-        }
-        panic!("timed out waiting for pending harness_tool approval card");
+    async fn wait_for_pending_harness_card(
+        base: &str,
+        ready: &mut tokio::sync::broadcast::Receiver<String>,
+    ) -> Value {
+        // Waiting for model startup is separate from checking the public approval API.
+        // Avoid hammering the same SQLite file with speculative requests while it starts.
+        let id = tokio::time::timeout(Duration::from_secs(30), ready.recv())
+            .await
+            .expect("harness did not register a decision waiter")
+            .expect("missed approval registration");
+        let url = format!("{base}/api/approvals");
+        tokio::task::spawn_blocking(move || {
+            let list = authed_get(&url)
+                .timeout(Duration::from_secs(5))
+                .call()
+                .unwrap()
+                .into_json::<Value>()
+                .unwrap();
+            let card = list["approvals"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|card| card["id"] == id)
+                .expect("registered approval is missing from the API");
+            assert_eq!(card["kind"], "harness_tool");
+            assert_eq!(card["status"], "pending");
+            card.clone()
+        })
+        .await
+        .unwrap()
     }
 
     #[tokio::test]
@@ -5308,6 +5320,7 @@ for raw in sys.stdin:
         let db = EvaDb::open(dir.join("eva.db")).unwrap();
         activity::recover_interrupted(&db).unwrap();
         approvals_exec::recover(&db).unwrap();
+        let mut ready = db.approval_ready.subscribe();
         let state = AppState {
             cfg: Arc::new(cfg),
             db: db.clone(),
@@ -5337,12 +5350,7 @@ for raw in sys.stdin:
                 .unwrap()
         });
 
-        let card1 = tokio::task::spawn_blocking({
-            let b = base.clone();
-            move || wait_for_pending_harness_card(&b)
-        })
-        .await
-        .unwrap();
+        let card1 = wait_for_pending_harness_card(&base, &mut ready).await;
         let id1 = card1["id"].as_str().unwrap().to_string();
         assert_eq!(card1["kind"], "harness_tool");
         assert_eq!(card1["title"], "Run a command in demo-repo");
@@ -5409,12 +5417,7 @@ for raw in sys.stdin:
         assert_eq!(decide1["status"], "approved");
 
         // Model changes command to "echo changed-cmd" -> must ask again with a NEW approval card!
-        let card2 = tokio::task::spawn_blocking({
-            let b = base.clone();
-            move || wait_for_pending_harness_card(&b)
-        })
-        .await
-        .unwrap();
+        let card2 = wait_for_pending_harness_card(&base, &mut ready).await;
         let id2 = card2["id"].as_str().unwrap().to_string();
         assert_ne!(id1, id2);
         assert!(card2["body"].as_str().unwrap().contains("echo changed-cmd"));
@@ -5462,12 +5465,7 @@ for raw in sys.stdin:
                     .unwrap()
             }
         });
-        let deny_card = tokio::task::spawn_blocking({
-            let b = base.clone();
-            move || wait_for_pending_harness_card(&b)
-        })
-        .await
-        .unwrap();
+        let deny_card = wait_for_pending_harness_card(&base, &mut ready).await;
         let deny_id = deny_card["id"].as_str().unwrap().to_string();
         let _ = tokio::task::spawn_blocking({
             let b = base.clone();
@@ -5510,12 +5508,7 @@ for raw in sys.stdin:
                     .send_string(r#"{"message":"run stopped cmd","thread_id":"th-stop"}"#)
             }
         });
-        let stop_card = tokio::task::spawn_blocking({
-            let b = base.clone();
-            move || wait_for_pending_harness_card(&b)
-        })
-        .await
-        .unwrap();
+        let stop_card = wait_for_pending_harness_card(&base, &mut ready).await;
         let stop_id = stop_card["id"].as_str().unwrap().to_string();
         let t0 = std::time::Instant::now();
         let cancelled = activity::cancel_thread("forge", "th-stop");
@@ -5838,9 +5831,14 @@ for raw in sys.stdin:
         let mode_srv = Arc::clone(&mode);
         let step_srv = Arc::clone(&step_counter);
 
+        let timeout_started = Arc::new(std::sync::OnceLock::new());
+        let timeout_clock = Arc::clone(&timeout_started);
         let (mock_url, recorded) = spawn_mock_openai(move |_, _| {
             let m = mode_srv.lock().unwrap().clone();
             let s = step_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if m == "timeout" && s == 0 {
+                timeout_clock.set(std::time::Instant::now()).unwrap();
+            }
             match (m.as_str(), s) {
                 // 1) Repeat same command (with extra whitespace) after a decline
                 ("repeat", 0) => MockReply::Immediate {
@@ -5947,6 +5945,7 @@ for raw in sys.stdin:
         let db = EvaDb::open(dir.join("eva.db")).unwrap();
         activity::recover_interrupted(&db).unwrap();
         approvals_exec::recover(&db).unwrap();
+        let mut ready = db.approval_ready.subscribe();
         let state = AppState {
             cfg: Arc::new(cfg.clone()),
             db: db.clone(),
@@ -5979,12 +5978,7 @@ for raw in sys.stdin:
             }
         });
 
-        let card = tokio::task::spawn_blocking({
-            let b = base.clone();
-            move || wait_for_pending_harness_card(&b)
-        })
-        .await
-        .unwrap();
+        let card = wait_for_pending_harness_card(&base, &mut ready).await;
         let card_id = card["id"].as_str().unwrap().to_string();
         tokio::task::spawn_blocking({
             let b = base.clone();
@@ -6072,12 +6066,7 @@ for raw in sys.stdin:
             }
         });
         // Decline #1 (no note)
-        let c1 = tokio::task::spawn_blocking({
-            let b = base.clone();
-            move || wait_for_pending_harness_card(&b)
-        })
-        .await
-        .unwrap();
+        let c1 = wait_for_pending_harness_card(&base, &mut ready).await;
         let c1_id = c1["id"].as_str().unwrap().to_string();
         tokio::task::spawn_blocking({
             let b = base.clone();
@@ -6091,12 +6080,7 @@ for raw in sys.stdin:
         .await
         .unwrap();
         // Decline #2 (with note)
-        let c2 = tokio::task::spawn_blocking({
-            let b = base.clone();
-            move || wait_for_pending_harness_card(&b)
-        })
-        .await
-        .unwrap();
+        let c2 = wait_for_pending_harness_card(&base, &mut ready).await;
         let c2_id = c2["id"].as_str().unwrap().to_string();
         tokio::task::spawn_blocking({
             let b = base.clone();
@@ -6165,7 +6149,6 @@ for raw in sys.stdin:
 
         *mode.lock().unwrap() = "timeout".to_string();
         step_counter.store(0, std::sync::atomic::Ordering::SeqCst);
-        let t_before = std::time::Instant::now();
         let _to_reply = tokio::task::spawn_blocking({
             let b = base_short.clone();
             move || {
@@ -6181,12 +6164,16 @@ for raw in sys.stdin:
         })
         .await
         .unwrap();
-        // Only 1 approval card created for timeout turn (3 previous + 1 = 4 total), and the
-        // second step was refused immediately without waiting another timeout.
+        // Exactly one waiter was registered for this turn. A second wait is a bug even
+        // when both one-second waits would fit inside the five-second performance bound.
+        let timed_out = ready.try_recv().expect("first step never requested approval");
+        assert_eq!(db.get_approval(&timed_out).unwrap().unwrap().status, "expired");
+        assert!(matches!(ready.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Empty)));
         assert_eq!(db.list_approvals(50).unwrap().len(), 4);
+        let elapsed = timeout_started.get().expect("model was not called").elapsed();
         assert!(
-            t_before.elapsed() < Duration::from_secs(5),
-            "second step after timeout must not wait"
+            elapsed < Duration::from_secs(5),
+            "approval timeout and follow-up took {elapsed:?} after model startup"
         );
         let to_msgs = db.list_messages_for_thread("forge", "th-to", 20).unwrap();
         let to_asst = to_msgs.iter().rfind(|m| m.sender == "assistant").unwrap();
@@ -6223,12 +6210,7 @@ for raw in sys.stdin:
 
         // Give the server a brief moment to notice the dropped SSE client, then check /activity.
         tokio::time::sleep(Duration::from_millis(80)).await;
-        let dc_card = tokio::task::spawn_blocking({
-            let b = base.clone();
-            move || wait_for_pending_harness_card(&b)
-        })
-        .await
-        .unwrap();
+        let dc_card = wait_for_pending_harness_card(&base, &mut ready).await;
         let dc_id = dc_card["id"].as_str().unwrap().to_string();
 
         let act: Value = tokio::task::spawn_blocking({
@@ -10581,6 +10563,7 @@ for raw in sys.stdin:
         let db = EvaDb::open(dir.join("eva.db")).unwrap();
         activity::recover_interrupted(&db).unwrap();
         approvals_exec::recover(&db).unwrap();
+        let mut ready = db.approval_ready.subscribe();
         let state = AppState {
             cfg: Arc::new(cfg),
             db: db.clone(),
@@ -10628,12 +10611,7 @@ for raw in sys.stdin:
             }
         });
 
-        let card1 = tokio::task::spawn_blocking({
-            let b = base.clone();
-            move || wait_for_pending_harness_card(&b)
-        })
-        .await
-        .unwrap();
+        let card1 = wait_for_pending_harness_card(&base, &mut ready).await;
         let id1 = card1["id"].as_str().unwrap().to_string();
         let p1: Value = serde_json::from_str(card1["action_payload_json"].as_str().unwrap()).unwrap();
         assert_eq!(p1["session_allow_key"], "cmd:git");
@@ -10709,12 +10687,7 @@ for raw in sys.stdin:
                     .unwrap()
             }
         });
-        let card3 = tokio::task::spawn_blocking({
-            let b = base.clone();
-            move || wait_for_pending_harness_card(&b)
-        })
-        .await
-        .unwrap();
+        let card3 = wait_for_pending_harness_card(&base, &mut ready).await;
         let id3 = card3["id"].as_str().unwrap().to_string();
         assert_ne!(id3, id1);
         let decide3: Value = tokio::task::spawn_blocking({
@@ -10748,12 +10721,7 @@ for raw in sys.stdin:
                     .unwrap()
             }
         });
-        let card4 = tokio::task::spawn_blocking({
-            let b = base.clone();
-            move || wait_for_pending_harness_card(&b)
-        })
-        .await
-        .unwrap();
+        let card4 = wait_for_pending_harness_card(&base, &mut ready).await;
         let id4 = card4["id"].as_str().unwrap().to_string();
         let p4: Value = serde_json::from_str(card4["action_payload_json"].as_str().unwrap()).unwrap();
         assert!(p4.get("session_allow_key").is_none(), "bash must never have session_allow_key: {p4}");
