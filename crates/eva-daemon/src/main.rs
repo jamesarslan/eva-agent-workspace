@@ -73,7 +73,7 @@ use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::{Html, IntoResponse, Json, Redirect, Response};
+use axum::response::{IntoResponse, Json, Redirect, Response};
 use axum::routing::{delete, get, post, put};
 use axum::Router;
 use serde::{Deserialize, Serialize};
@@ -86,7 +86,9 @@ use crate::db::{ApprovalCard, DotProfile, EvaDb};
 use crate::policy::{ActionKind, CapabilityLevel};
 use crate::router::EndpointHealth;
 
-const DASHBOARD_HTML: &str = include_str!("../web/index.html");
+// Retain the prior HTTP client only as a regression fixture. No production route serves it.
+#[cfg(test)]
+const PRIOR_CLIENT: &str = include_str!("../tests/fixtures/prior-client.html");
 /// Dashboard service worker: notification clicks only, no fetch handler (never caches or intercepts `/api/*`).
 const DASHBOARD_SW_JS: &str = include_str!("../web/sw.js");
 const DASHBOARD_MANIFEST: &str = include_str!("../web/manifest.webmanifest");
@@ -237,7 +239,8 @@ async fn index_html(State(st): State<AppState>, headers: HeaderMap) -> impl Into
     if let Err(e) = check_cf_access(&st.cfg, &headers) {
         return e.into_response();
     }
-    Html(DASHBOARD_HTML).into_response()
+    // A Location with no fragment preserves bookmarks and one-time pairing links in the browser.
+    ([(header::CACHE_CONTROL, "no-store")], Redirect::temporary("/app/")).into_response()
 }
 
 /// Static dashboard asset with `no-cache`, so the browser revalidates and picks up a new build's worker/manifest.
@@ -260,13 +263,38 @@ async fn app_redirect(State(st): State<AppState>, headers: HeaderMap) -> Respons
     if let Err(e) = check_cf_access(&st.cfg, &headers) {
         return e.into_response();
     }
-    Redirect::permanent("/app/").into_response()
+    ([(header::CACHE_CONTROL, "no-store")], Redirect::permanent("/app/")).into_response()
+}
+
+/// A shared path for the entire module graph. Relative imports inherit it, so a change to
+/// even one embedded dependency gives every module a fresh URL, including same-version builds.
+/// This is only a browser cache key, never a signature or an authorization credential.
+fn web_asset_prefix() -> &'static str {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    use std::sync::OnceLock;
+
+    static PREFIX: OnceLock<String> = OnceLock::new();
+    PREFIX.get_or_init(|| {
+        let mut hash = DefaultHasher::new();
+        for path in eva_web::asset_paths() {
+            path.hash(&mut hash);
+            eva_web::asset(path).expect("listed asset").bytes.hash(&mut hash);
+        }
+        format!("assets/{:016x}/", hash.finish())
+    })
 }
 
 fn serve_app_asset(st: &AppState, headers: &HeaderMap, path: &str) -> Response {
     if let Err(e) = check_cf_access(&st.cfg, headers) {
         return e.into_response();
     }
+    // Existing open clients can still request unversioned assets. A stale build prefix
+    // must never silently resolve to a different build's JavaScript.
+    let path = path
+        .strip_prefix(web_asset_prefix())
+        .filter(|file| file.starts_with("ui/") || file.starts_with("css/"))
+        .unwrap_or(path);
     let Some(item) = eva_web::asset(path) else {
         return (
             StatusCode::NOT_FOUND,
@@ -291,8 +319,8 @@ fn serve_app_asset(st: &AppState, headers: &HeaderMap, path: &str) -> Response {
     if is_html {
         let html = std::str::from_utf8(item.bytes)
             .unwrap_or_default()
-            .replace("src=\"/ui/", "src=\"/app/ui/")
-            .replace("href=\"/css/", "href=\"/app/css/");
+            .replace("src=\"/ui/", &format!("src=\"/app/{}ui/", web_asset_prefix()))
+            .replace("href=\"/css/", &format!("href=\"/app/{}css/", web_asset_prefix()));
         (hdrs, html).into_response()
     } else {
         (hdrs, item.bytes).into_response()
@@ -2532,7 +2560,10 @@ mod tests {
     async fn dashboard_sw_and_manifest_routes() {
         assert!(!DASHBOARD_SW_JS.contains("addEventListener('fetch'") && !DASHBOARD_SW_JS.contains("addEventListener(\"fetch\""));
         assert!(DASHBOARD_SW_JS.contains("notificationclick") && DASHBOARD_SW_JS.contains("SW_VERSION"));
-        serde_json::from_str::<Value>(DASHBOARD_MANIFEST).expect("manifest is JSON");
+        let manifest = serde_json::from_str::<Value>(DASHBOARD_MANIFEST).expect("manifest is JSON");
+        assert_eq!(manifest["start_url"], "/app/");
+        assert_eq!(manifest["id"], "/");
+        assert!(DASHBOARD_SW_JS.contains("new URL('app/', self.registration.scope)"));
         let dir = std::env::temp_dir().join(format!("eva-d-test-{}", uuid::Uuid::new_v4().simple()));
         let state = AppState {
             cfg: Arc::new(EvaConfig::default()),
@@ -3004,7 +3035,7 @@ mod tests {
     }
 
     /// `/app` serves `eva-web` with CSP, `nosniff`, and no-store HTML; rejects traversal;
-    /// `/` keeps the old dashboard with a quiet link; data routes keep their bearer check.
+    /// `/` redirects to the same interface; data routes keep their bearer check.
     #[tokio::test]
     async fn app_routes_serve_eva_web_with_headers_and_refuse_traversal() {
         use std::io::{Read, Write};
@@ -3017,7 +3048,7 @@ mod tests {
         let base = format!("http://{addr}");
         tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
 
-        let (redir, index, script, old_dash, bad_statuses, raw_traversal, api_statuses) =
+        let (redir, index, script, root, bad_statuses, raw_traversal, api_statuses) =
             tokio::task::spawn_blocking(move || {
                 let no_redir = ureq::AgentBuilder::new().redirects(0).build();
 
@@ -3046,8 +3077,12 @@ mod tests {
                     r_js.into_string().unwrap(),
                 );
 
-                let r_old = ureq::get(&format!("{base}/")).call().unwrap();
-                let old_dash = (r_old.status(), r_old.into_string().unwrap());
+                let response = no_redir.get(&format!("{base}/")).call().unwrap();
+                let root = (
+                    response.status(),
+                    response.header("location").unwrap_or("").to_string(),
+                    response.header("cache-control").unwrap_or("").to_string(),
+                );
 
                 let status_of = |path: &str| -> u16 {
                     match ureq::get(&format!("{base}{path}")).call() {
@@ -3085,7 +3120,7 @@ mod tests {
                 ]
                 .map(status_of);
 
-                (redir, index, script, old_dash, bad_statuses, raw_status_line, api_statuses)
+                (redir, index, script, root, bad_statuses, raw_status_line, api_statuses)
             })
             .await
             .unwrap();
@@ -3097,8 +3132,10 @@ mod tests {
         assert_eq!(index.2, eva_web::CSP);
         assert_eq!(index.3, "nosniff");
         assert_eq!(index.4, "no-store");
-        assert!(index.5.contains("src=\"/app/ui/app.js\""));
-        assert!(index.5.contains("href=\"/app/css/tokens.css\""));
+        let prefix = web_asset_prefix();
+        assert!(index.5.contains(&format!("src=\"/app/{prefix}ui/app.js\"")));
+        assert!(index.5.contains(&format!("href=\"/app/{prefix}css/tokens.css\"")));
+        assert!(!index.5.contains("Try the new interface"));
 
         assert_eq!(script.0, 200);
         assert_eq!(script.1, "application/javascript; charset=utf-8");
@@ -3109,10 +3146,7 @@ mod tests {
             eva_web::asset("ui/app.js").unwrap().bytes
         );
 
-        assert_eq!(old_dash.0, 200);
-        assert_eq!(old_dash.1, DASHBOARD_HTML);
-        assert!(old_dash.1.contains("href=\"/app/\""));
-        assert!(old_dash.1.contains("Try the new interface"));
+        assert_eq!(root, (307, "/app/".into(), "no-store".into()));
 
         assert_eq!(bad_statuses, [404, 404, 404, 404]);
         assert!(
@@ -3123,9 +3157,9 @@ mod tests {
     }
 
     /// `/app/` JS and CSS assets send `Cache-Control: no-store` so proxies and browsers never
-    /// serve stale UI scripts after an upgrade, and legacy `/` redirects new-UI hash routes.
+    /// serve stale UI scripts after an upgrade, including direct imports.
     #[tokio::test]
-    async fn serve_app_asset_sends_no_store_for_js_and_css_and_legacy_redirects_new_hash_routes() {
+    async fn serve_app_asset_revalidates_the_entire_module_graph() {
         let dir = std::env::temp_dir().join(format!(
             "eva-d-cache-{}",
             uuid::Uuid::new_v4().simple()
@@ -3136,50 +3170,63 @@ mod tests {
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
 
-        let (js_cc, css_cc, html_cc) = tokio::task::spawn_blocking(move || {
-            let r_js = ureq::get(&format!("{base}/app/ui/app.js")).call().unwrap();
-            let r_css = ureq::get(&format!("{base}/app/css/tokens.css")).call().unwrap();
-            let r_html = ureq::get(&format!("{base}/app/")).call().unwrap();
-            (
-                r_js.header("cache-control").unwrap_or("").to_string(),
-                r_css.header("cache-control").unwrap_or("").to_string(),
-                r_html.header("cache-control").unwrap_or("").to_string(),
-            )
+        tokio::task::spawn_blocking(move || {
+            let prefix = web_asset_prefix();
+            for asset in ["ui/app.js", "ui/router.js", "css/tokens.css"] {
+                for url in [format!("{base}/app/{asset}"), format!("{base}/app/{prefix}{asset}")] {
+                    let response = ureq::get(&url).call().unwrap();
+                    assert_eq!(response.header("cache-control"), Some("no-store"));
+                    assert_eq!(response.into_string().unwrap().as_bytes(), eva_web::asset(asset).unwrap().bytes);
+                }
+            }
+            for path in ["assets/obsolete/ui/app.js".to_string(), "tests/fixtures/prior-client.html".to_string(), format!("{prefix}index.html")] {
+                let url = format!("{base}/app/{path}");
+                assert!(matches!(ureq::get(&url).call(), Err(ureq::Error::Status(404, _))), "{url}");
+            }
         })
         .await
         .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
 
-        assert_eq!(js_cc, "no-store");
-        assert_eq!(css_cc, "no-store");
-        assert_eq!(html_cc, "no-store");
+    /// The browser keeps the fragment through the redirect, loads the current module
+    /// graph and shows its sign-in screen without sending API credentials to the server.
+    #[tokio::test]
+    async fn root_opens_current_interface_in_headless_browser() {
+        use eva_web::headless::{CdpSession, HEADLESS_TEST_TIMEOUT};
+        let Some(browser_bin) = eva_web::headless::find_headless_browser() else {
+            eprintln!("skipping headless browser test: no chromium/chrome found");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("eva-root-{}", uuid::Uuid::new_v4().simple()));
+        let mut state = offline_state(&dir);
+        state.api_bearer = test_bearer();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
 
-        // Legacy `/` redirects new-UI hash routes to `/app/<hash>` while leaving `/` and `#/inbox` intact.
-        assert!(DASHBOARD_HTML.contains("location.replace('/app/' + h)"));
-        for route_name in [
-            "'terminal'",
-            "'plugins'",
-            "'settings'",
-            "'first-steps'",
-            "'runs'",
-            "'models'",
-            "'packs'",
-            "'machines'",
-            "'sessions'",
-            "'routines'",
-            "'factories'",
-            "'templates'",
-            "'computer'",
-        ] {
-            assert!(
-                DASHBOARD_HTML.contains(route_name),
-                "legacy dashboard redirect missing {route_name}"
-            );
-        }
-        assert!(
-            !DASHBOARD_HTML.contains("'inbox',\n    'terminal'"),
-            "legacy #/inbox must remain on legacy dashboard"
-        );
+        tokio::task::spawn_blocking(move || {
+            let mut cdp = CdpSession::launch(browser_bin, std::time::Instant::now() + HEADLESS_TEST_TIMEOUT)
+                .expect("launch headless browser");
+            let ready = r#"(() => {
+                const signIn = document.getElementById('signin-view');
+                if (!signIn || signIn.hidden) return false;
+                const modules = performance.getEntriesByType('resource').filter(r => r.name.endsWith('/ui/router.js'));
+                if (!modules.some(r => r.name.includes('/app/assets/'))) return false;
+                return location.pathname + location.hash;
+            })()"#;
+            for (hash, expected) in [
+                ("#/work", "/app/#/work"),
+                ("#/ops/connection", "/app/#/settings"),
+                ("#/chat/forge", "/app/#/chat"),
+                ("#/inbox", "/app/#/inbox"),
+            ] {
+                let url = format!("{base}/{hash}");
+                let landed = cdp.open_and_wait(&url, 412, 850, true, ready, "current sign-in", Duration::from_secs(20)).unwrap();
+                assert_eq!(landed, expected);
+            }
+        }).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `/app` routes follow the same Cloudflare Access allowlist as `/`.
@@ -3209,9 +3256,11 @@ mod tests {
                 }
             };
             [
+                call("/", None),
                 call("/app", None),
                 call("/app/", None),
                 call("/app/ui/app.js", None),
+                call("/", Some("owner@example.com")),
                 call("/app", Some("owner@example.com")),
                 call("/app/", Some("owner@example.com")),
                 call("/app/ui/app.js", Some("owner@example.com")),
@@ -3221,7 +3270,7 @@ mod tests {
         .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
 
-        assert_eq!(got, [403, 403, 403, 308, 200, 200]);
+        assert_eq!(got, [403, 403, 403, 403, 307, 308, 200, 200]);
     }
 
     /// Chat replies, SSE chat stream terminal events, and stored message listings return structured
@@ -4855,11 +4904,11 @@ for raw in sys.stdin:
             .unwrap_or(false)
     }
 
-    /// The older page (`/`) shows an approval that its own chat turn asks for in the chat, not
+    /// The prior client fixture shows an approval that its own chat turn asks for in the chat, not
     /// only in Inbox.
     #[test]
     fn older_page_chat_stream_renders_and_decides_turn_approvals() {
-        let page = DASHBOARD_HTML;
+        let page = PRIOR_CLIENT;
         let has = |needle: &str, why: &str| assert!(page.contains(needle), "{why}: missing `{needle}`");
         // The stream handler notes the approval id carried by `status` and `activity` events.
         has("noteStreamApproval(t, ev.data.stage === 'approval' ? ev.data.approval_id : '')", "status event");
@@ -4937,11 +4986,15 @@ for raw in sys.stdin:
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+        let router = build_router(state).route(
+            "/prior-client-test",
+            axum::routing::get(|| async { axum::response::Html(PRIOR_CLIENT) }),
+        );
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         (base, db)
     }
 
-    /// The older page in a real browser against a real daemon. A chat turn that asks for approval
+    /// The prior client fixture in a real browser against a real daemon. A chat turn that asks for approval
     /// shows a card in the chat, scrolled into view, with the time left and a marker in the tab
     /// title; Approve and Deny on the card decide it through the decide route; a decision made elsewhere
     /// and a timeout update the card; an approval from another chat never shows there.
@@ -5039,7 +5092,7 @@ for raw in sys.stdin:
             };
 
             // 1) The card shows in the chat while the turn waits, and Approve on it decides it.
-            let url_a = format!("{base_a}/#/chat/forge");
+            let url_a = format!("{base_a}/prior-client-test#/chat/forge");
             let t = Duration::from_secs(25);
             let st = cdp.open_and_wait(&url_a, 1280, 800, false, ready, "older page ready", t).unwrap();
             assert_eq!(st, "ready", "the older page signed in and loaded");
@@ -5123,7 +5176,7 @@ for raw in sys.stdin:
             assert_eq!(saved["approval"]["decided_via"], "dashboard", "decided by the page's button");
 
             // 4) Nobody answers in time: the card says so and its buttons go away.
-            let url_b = format!("{base_b}/#/chat/forge");
+            let url_b = format!("{base_b}/prior-client-test#/chat/forge");
             let st = cdp.open_and_wait(&url_b, 1280, 800, false, ready, "older page ready (short wait)", t).unwrap();
             assert_eq!(st, "ready");
             eval(&mut cdp, "sendMessage('Run echo nobody-answers in the demo folder'); true");
@@ -8264,7 +8317,7 @@ for raw in sys.stdin:
                 // 2. Static sign-in pages/assets carrying no data stay reachable without a token.
                 let no_redirect = ureq::AgentBuilder::new().redirects(0).build();
                 for (path, expected_status) in [
-                    ("/", 200u16),
+                    ("/", 307u16),
                     ("/sw.js", 200),
                     ("/manifest.webmanifest", 200),
                     ("/app", 308),

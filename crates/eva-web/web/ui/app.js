@@ -8657,9 +8657,34 @@ function startPolling() {
   }, 10000);
 }
 
+// Old bookmarks may name a chat or the connection page. Accept identifiers only.
+// loadChatData checks the assistant and thread against the signed-in user's lists.
+function restoreBookmark() {
+  const match = /^#\/chat\/([A-Za-z0-9_-]+)(?:\/([A-Za-z0-9_-]+))?$/.exec(location.hash);
+  if (match) {
+    state.chatDotId = match[1];
+    state.chatThreadId = match[2] || "";
+    state.chatNewDraft = false;
+    history.replaceState(null, "", "#/chat");
+  } else if (location.hash === "#/ops/connection") {
+    history.replaceState(null, "", "#/settings");
+  }
+}
+
 async function boot() {
   // First of all: a connect link's one-time code leaves the address before anything else reads it.
   const openedPairLink = takePairCodeFromHash();
+  if (!openedPairLink) restoreBookmark();
+  // Installed clients can still receive a click from the root notification worker.
+  if (navigator.serviceWorker) {
+    navigator.serviceWorker.addEventListener("message", (event) => {
+      const data = event.data;
+      if (event.origin !== location.origin || !data || data.type !== "eva-open") return;
+      if (typeof data.hash === "string" && /^#\/[A-Za-z0-9._~%/-]*$/.test(data.hash)) {
+        location.hash = data.hash;
+      }
+    });
+  }
   applyTheme(document.documentElement.dataset.themeChoice || "system");
   syncNavigationForLevel();
   wireShellControls();
