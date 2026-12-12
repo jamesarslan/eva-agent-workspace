@@ -71,3 +71,5 @@ Every pull request also runs CI: build, tests and secret scan on Linux, macOS an
 ## Releases
 
 Releases are made by the maintainer: the `[Unreleased]` section of `CHANGELOG.md` becomes the new version's section, the version in the crates' `Cargo.toml` files is raised, and a tag `v<version>` is pushed. The release workflow then builds the bundles for Linux, macOS and Windows and the container image, and publishes them with that changelog section as the release text.
+
+Update the release number and archive names in `site/index.html` and `site/llms.txt` with the release commit. The Pages workflow keeps the previous site live until the advertised version matches the latest published release. After the release succeeds, run **Deploy site to GitHub Pages** from `main` and check the download links on the published page.
