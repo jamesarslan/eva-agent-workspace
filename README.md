@@ -1,41 +1,31 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="brand/eva-mark-light.svg">
-    <source media="(prefers-color-scheme: light)" srcset="brand/eva-mark.svg">
-    <img alt="Eva" src="brand/eva-mark.svg" width="96">
-  </picture>
-</p>
-
-<h1 align="center">Eva</h1>
-
-<p align="center">
-  <strong>A private AI workspace that runs on your own computer.</strong><br>
-  Coding agents such as Claude Code and Codex do real work as checked, repeatable jobs on machines you own, and ask you, in a browser or on your phone, wherever your safety level says they must.
+  <a href="https://jamesarslan.github.io/eva-agent-workspace/#watch-factory"><img src="site/assets/social-preview.png" width="100%" alt="Eva runs coding agents on your computer. Play the interactive Watch factory demo."></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/jamesarslan/eva-agent-workspace/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/jamesarslan/eva-agent-workspace/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/jamesarslan/eva-agent-workspace?sort=semver&amp;label=release&amp;color=38bdf8"></a>
-  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-38bdf8"></a>
+  <a href="https://jamesarslan.github.io/eva-agent-workspace/#watch-factory"><strong>Try the demo</strong></a> &nbsp; · &nbsp;
+  <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/latest">Download Eva</a> &nbsp; · &nbsp;
+  <a href="https://jamesarslan.github.io/eva-agent-workspace/guide/">Install</a> &nbsp; · &nbsp;
+  <a href="docs/README.md">Docs</a> &nbsp; · &nbsp;
+  <a href="CHANGELOG.md">Changelog</a>
 </p>
 
-<p align="center">
-  <a href="https://jamesarslan.github.io/eva-agent-workspace/"><img alt="A short looping animation of Eva: installing it from a release bundle, approving a run that paused for a decision, and a factory run that has finished." src="docs/images/eva-loop.webp"></a>
-</p>
+# Eva
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/chat-dark.png">
-  <img alt="Eva's web interface, Chat view, with sample data: a paused Workbench run in demo-repo waits for a decision, with its check result and Approve and Deny buttons." src="docs/images/chat-light.png">
-</picture>
+Eva runs coding agents on your computer. Close the tab while a test runs, pick up the session from your phone and review the change before you merge it. Eva is written in Rust and available for Linux, macOS and Windows under the [MIT license](LICENSE).
+
+[![CI](https://github.com/jamesarslan/eva-agent-workspace/actions/workflows/ci.yml/badge.svg)](https://github.com/jamesarslan/eva-agent-workspace/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/jamesarslan/eva-agent-workspace?sort=semver&label=release)](https://github.com/jamesarslan/eva-agent-workspace/releases/latest)
 
 ## Why Eva
 
-- **Your machines, your data.** A small server (`eva-d`) listens on `127.0.0.1` by default. Chats, runs and approvals stay in one data folder; keys go into your operating system's credential vault.
-- **Agents as checked jobs.** A *factory* turns a code folder into a repeatable recipe: a worker does the task in its own Git worktree, your project's checks decide, and the work waits on its own branch.
-- **You set how far they go.** Three safety levels, from "asks first" to "never asks", and the highest can only be switched on at the computer itself.
-- **Your sign-ins stay yours.** Eva runs each vendor's own command-line tool with the sign-in already on the machine. It never reads, copies or stores those tokens.
+| Space | Try it with a bug report |
+| --- | --- |
+| [Chat](docs/web.md) | “I choose Friday, but after a refresh I see Thursday. Where does the filter change the date?” |
+| [Work](docs/work.md) | Start a session in the project. Ask the agent to reproduce the error, then queue a leap day check. |
+| [Build](docs/web.md) | Save the check for the next run. Inspect the test result and the change in its own Git worktree. |
 
-Eva is a small background server (`eva-d`, with the web interface built in), a command line (`eva`), and a workbench that runs coding agents (`wb`). Written in Rust, MIT licensed, for Linux, macOS and Windows. Project page: <https://jamesarslan.github.io/eva-agent-workspace/>.
+**New on main** · Enter `/watch-factory` in Chat. Pick a project to see staged runs, live sessions and supported agents started outside Eva. [Replay an exchange](docs/web.md#watch-factory) to see who sent a message or raised a concern. The [browser demo](https://jamesarslan.github.io/eva-agent-workspace/#watch-factory) uses sample data. Watch factory arrived after the 0.16.0 release.
 
 ## Quick start
 
@@ -67,7 +57,7 @@ The install script checks `SHA256SUMS`, copies `eva`, `eva-d`, `wb` and `eva-eva
 docker pull ghcr.io/jamesarslan/eva-agent-workspace:latest
 docker run -d --name eva -p 127.0.0.1:4310:4310 -v eva-data:/data \
   ghcr.io/jamesarslan/eva-agent-workspace:latest
-docker exec eva cat /data/secrets.env    # the sign-in token
+docker exec -it eva eva connect
 ```
 
 Or with Docker Compose, which uses the same published image:
@@ -81,7 +71,7 @@ docker compose up -d
 
 To build the image from your copy of the source instead, run `docker compose up -d --build`.
 
-Either way `eva-d` listens on `127.0.0.1:4310` with its data in the named volume `eva-data`, and generates its sign-in token on first start (with Compose, read it with `docker compose exec eva cat /data/secrets.env`). Optional Compose profiles add HTTPS (`--profile tls`), a local Ollama (`--profile local-llm`) and page reading (`--profile web-search`); see [docs/hosting.md](docs/hosting.md).
+Either way `eva-d` listens on `127.0.0.1:4310` with its data in the named volume `eva-data`, and generates its sign-in token on first start (with Compose, request a one-time sign-in code with `docker compose exec eva eva connect`). Optional Compose profiles add HTTPS (`--profile tls`), a local Ollama (`--profile local-llm`) and page reading (`--profile web-search`); see [docs/hosting.md](docs/hosting.md).
 
 **From source** (needs a current stable Rust toolchain):
 
@@ -116,18 +106,23 @@ A folder is a project. Add it once with `eva project add <folder>` (or `--sandbo
 
 ## What it does
 
-- **Three spaces: Chat, Work, and Build.** **Chat** is lean everyday conversation (with or without a project) and one-click **Open in Work →**. **Work** runs persistent daemon-owned interactive coding sessions (`eva work`, `eva session`, `#/work`) across **Oh-My-Pi (OMP)** (native `--mode rpc-ui` JSONL v2 with `modelPresets`, `--advisor`, live task checklists, mid-turn queue/steer/interrupt, and keyboard-navigable questions), persistent **Microsoft FreeHand** ACP, **Claude Code**, **Codex CLI**, and **Eva Built-in** — surviving browser disconnects without tmux, governed by Eva's Policy Engine under your safety level. **Build** (`#/factories`) runs repeatable, proof-checked Software Factories.
-- **Proof-checked software factory.** `eva look <folder>` inspects a folder read-only and proposes how to check a change. `eva factory new --folder <folder> --name <name> --check "<command>"` saves a recipe (at least one check), or pick any server folder visually in Build with **Browse folders…**. `eva factory run <name> "<task>"` (or `wb run --proof-verify`) runs in its own Git worktree, writes an immutable `proof.json` bundle bound to `candidate_sha` (checking diff scope, protected paths, deleted/skipped tests, optional loopback headless Chromium artifacts, and an optional fresh-context verifier over `eva.sock`), and honestly reports `verified`, `unproven` (amber — never faked green), or `failed` in the **Proof Ledger**. `wb` never pushes.
-- **Opt-in per-project OS Sandbox.** Toggle OS sandboxing on per project in **Work -> Options**, **Projects**, or with `eva project sandbox <project> on`. On Linux (`bwrap`) and macOS (Seatbelt `sandbox-exec`), a Work session's coding tool can write only inside the project folder, private `/tmp`, and its own working folders (for omp, `~/.omp/agent`), while `~/.ssh`, `~/.aws`, `~/.gnupg` and Eva's own private folders (its data folder with `secrets.env`, `eva.db` and the `eva.sock` control socket, `~/.workbench-cli`, `~/.config/eva-gates`) are hidden. The network stays reachable. See [docs/work.md](docs/work.md#the-project-sandbox). Off by default; fails closed if enabled without a supported backend.
-- **Multi-agent Chat, Microsoft FreeHand, and remote sign-in helpers.** Switch who answers right in the Chat composer — **Eva Native**, **FreeHand**, **Oh-My-Pi (OMP)**, **Claude Code**, **Codex CLI**, or **Antigravity** — with live readiness dots and server-side Stop (`POST /api/dots/{id}/stop`). FreeHand supports **Google Vertex AI (gcloud ADC)**, **ChatGPT / OpenAI**, **Anthropic**, **GitHub Copilot**, and isolated local OpenAI-compatible models, with atomic connection switching (`eva freehand switch`, Settings -> FreeHand connections), Rule-3-safe remote ChatGPT callback relay (`eva freehand callback`), and pure-Rust batteries (`eva freehand setup`, `eva freehand status`, `eva hook freehand-pre-bash`, `eva mcp serve`, and `POST /api/local/mcp`).
-- **Chat that asks first, interactive questions, and inline images.** When a chat wants to run a command or a plugin tool that is not allowed on its own, it pauses on a card with the exact step; repeatable tools (such as plugin calls, concrete non-shell commands, file writes/edits, and sending files) also offer **Allow for this chat**, scoped strictly to that thread while keeping new chats and broad shells safe. Structured multi-question cards (`ask_user` and `update_todo`, plus normalizers for OMP and Claude `AskUserQuestion`) work in Web Chat and `eva chat`. Generated images and files are served safely via authenticated `GET /api/files/artifact` and render inline in Web Chat with lightbox zoom under Eva's strict CSP. Text from files, web pages and tools is treated as data, never as instructions.
-- **Interactive Web Terminal (`#/terminal`).** Pure-Rust PTY terminal (`eva-terminal`) built into `eva-d` with single-use 15-second WebSocket attach tickets, origin checks, a default cap of 4 concurrent sessions, environment sanitization, audit logging, and 10 safe quick-command presets for vendor logins (`freehand login`, Vertex AI ADC) and diagnostics (`eva doctor`, `eva plugins list`).
-- **Web interface and phone.** Built into `eva-d`, light and dark, works at phone width, and sends a strict Content Security Policy (`default-src 'none'`) with no requests to other sites. A native iPhone app (chat, approvals inbox, voice notes, an Ops area) is coming to TestFlight as a public beta in the coming weeks; it is not available yet. Today the web interface works in a phone's browser, and `eva phone` at the computer pairs a phone that has the app. See [docs/phone.md](docs/phone.md). When Eva runs on a server, `eva setup --server` there sets it up, lets it listen on the network and prints a one-time link that signs in the browser on your laptop; `eva connect` prints a new link later. See [docs/server.md](docs/server.md).
-- **A server you use from your laptop.** `eva setup --server` puts Eva on the network and ends with a one-time link that signs in the browser on your laptop; `eva connect` makes a new link at any time. In Docker, server mode (`deploy/docker/server-up.sh`) runs Eva as your own user, so she can use the agent tools already installed in your home folder. From the browser you start runs (**New run** or **Start run…** in Chat), answer the ones that wait for you, and approve a chat's request with the folder and agent you choose. Runs start only in folders you allow. See [Run Eva on a server](docs/server.md).
-- **Other computers over SSH.** `eva machines add|pair|check` uses your installed OpenSSH and reports whether a hybrid post-quantum key exchange was negotiated. Factories and runs on other machines show a machine badge.
-- **Local models.** `eva hardware`, `eva recommend`, `eva engines`, `eva models` and `eva serve` go from checking your hardware to a model server on loopback. A server you already run (such as Ollama or `llama-server`) is reused. Models are tried in the order you set; a backup lane can be read-only.
-- **Routines, packs, templates, plugins.** Routines run a request by hand, on a schedule or after a run, and never write files or run commands unattended. Five optional packs, a template gallery, MCP plugins managed in the Web UI or CLI (`eva plugins add|enable|disable|test|allow`) with keys in the credential vault, and read-only import of ChatGPT and Claude exports.
-- **Release bundles and hosting.** `cargo run -p xtask -- dist` builds deterministic archives with `SHA256SUMS`. `Dockerfile`, `docker-compose.yml` and `deploy/` cover Docker, systemd and VPS hosting.
+- **[Work sessions](docs/work.md)** keep OMP, FreeHand, Claude Code and Codex working on the host. Read live output, queue a follow-up or review an approval. Available controls depend on the tool.
+- **[Repeatable runs](docs/web.md)** start with `eva look <folder>`. Save a recipe and at least one check using `eva factory new`. Review the branch and its evidence before merging.
+- **[Web Terminal](docs/web.md)** gives the signed-in owner a terminal on the host when enabled. Outside agents can be previewed only when Eva can verify their pane.
+- **[Tools](docs/plugins.md)** connect through MCP. [Routines](docs/routines.md) run saved requests by hand, on a schedule or after a run. [Packs](docs/packs.md) add optional capabilities.
+- **[Local models](docs/local-models.md)** can run on a server you already operate. Cloud models may receive prompts and project context. Check [what leaves the machine](docs/privacy-and-security.md).
+
+<details>
+<summary>See the web interface with sample data</summary>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/chat-dark.png">
+  <img alt="A sample Eva conversation waiting for an approval" src="docs/images/chat-light.png">
+</picture>
+
+![Watch factory with six sample sessions](docs/images/watch-factory.png)
+
+</details>
 
 ## Recommended local model
 
@@ -147,7 +142,7 @@ Attach another computer with `eva machines add <name> <user@host>`, pair keys wi
 
 - **Native Windows OS sandbox**: opt-in per-project OS sandboxing uses Linux Bubblewrap (`bwrap`) or macOS Seatbelt (`sandbox-exec`) and fails closed on native Windows (use WSL2 or Linux for sandboxed projects). When sandbox is left off (the default), workers run as your user account.
 - **Desktop app window**: the web interface runs in your browser; there is no standalone desktop window.
-- **Public phone app**: the native iPhone app is not available yet; it is coming to TestFlight as a public beta in the coming weeks. It is not on the App Store, and there is no Android app. On any phone, the web interface works in the browser at phone width. Connecting a phone that has the app is described in [docs/phone.md](docs/phone.md).
+- **Public phone app**. The native iPhone app is in private testing. It is not on the App Store, and there is no Android app. On any phone, the web interface works in the browser at phone width. Connecting a phone that has the app is described in [docs/phone.md](docs/phone.md).
 - **System packages**: there are no published `.deb`, `.rpm`, `.dmg`, `.pkg` or `.msi` packages, and no Homebrew, Scoop or winget listing. Templates live in `deploy/packaging/` (for example [`eva.rb`](deploy/packaging/eva.rb)) but are not published.
 - **Signed binaries**: release bundles are not code-signed or notarized. On macOS, `install.sh` clears the download quarantine mark on the copies it installs.
 - **Sign-in for more than one person**: `eva-d` uses a single bearer token for one owner; multi-user accounts and per-user permissions do not exist.
