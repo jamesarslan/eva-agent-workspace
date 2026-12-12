@@ -1,5 +1,6 @@
 // Work space: live project sessions hub (#/work, #/work/p/:project) and session screen (#/work/s/:id).
 
+import { handoff, relayCard } from "./watch-sources.js";
 import { announce, clear, el, formatDateTime, shortRunTitle } from "./dom.js";
 import { chip, commandBox, empty, icon, kv, mark, notice, skeleton } from "./components.js";
 import { renderMarkdown } from "./markdown.js";
@@ -104,6 +105,8 @@ const state = {
   pendingQuestions: [],
   queue: [],
   todos: [],
+  connected: false,
+  streamError: "",
   reconnecting: false,
   streamAbort: null,
   reconnectTimer: null,
@@ -386,9 +389,12 @@ function stopStreamOnly() {
     state.streamAbort = null;
   }
   state.reconnecting = false;
+  state.connected = false;
+  state.streamError = "";
 }
 
 function teardownRuntime() {
+  state.sessionSlots?.removeScrollListener();
   stopStreamOnly();
   closeOpenDialog();
 }
@@ -429,12 +435,19 @@ function resetSessionState(sessionId) {
   state.lastPendingSig = "";
   state.dirty = new Set();
   state.scrolledInitially = false;
+  state.renderQueued = false;
+  state.skippedQuestions = new Set();
+  state.tailRefreshing = false;
+  state.tailRefreshAgain = false;
+  state.streamError = "";
+  state.connected = false;
 }
 
 async function refreshNeedsYouCountQuietly() {
+  const slots = state.sessionSlots;
   try {
     const hub = await fetchWorkSessions();
-    if (hub && Array.isArray(hub.needs_you)) {
+    if (slots === state.sessionSlots && hub && Array.isArray(hub.needs_you)) {
       state.hub = hub;
       reportNeedsYou(hub.needs_you.length);
     }
@@ -461,6 +474,21 @@ function scrollToBottom() {
 // ---------------------------------------------------------------------------
 // Hub view (#/work and #/work/p/:project)
 // ---------------------------------------------------------------------------
+
+// Hand off a prompt within this tab. The URL carries only the project ID.
+// The user still reviews the project, agent, permissions and prompt before launch.
+let preparedLaunch = null;
+export function prepareWorkLaunch(projectId, prompt) {
+  preparedLaunch = { projectId: String(projectId || ""), prompt: String(prompt || "") };
+}
+
+function watchLink(projectId) {
+  return el("a", {
+    class: "btn quiet sm",
+    href: "#/watch-factory" + (projectId ? "?project=" + encodeURIComponent(projectId) : ""),
+    text: "Watch factory",
+  });
+}
 
 function mountHubShell(host) {
   clear(host);
@@ -517,7 +545,7 @@ function mountHubShell(host) {
       "div",
       { class: "work-page-head" },
       el("div", { class: "work-page-head-main" }, backSlot, heading, lede, summary),
-      el("div", { class: "work-page-actions" }, startBtn),
+      el("div", { class: "work-page-actions" }, watchLink(state.projectFilter), startBtn),
     ),
     bannerSlot,
     needsSlot,
@@ -1013,6 +1041,13 @@ async function loadHubData({ silent = false } = {}) {
     state.hubLoading = false;
     reportNeedsYou(Array.isArray(hubRes && hubRes.needs_you) ? hubRes.needs_you.length : 0);
     if (!silent || changed) renderHubIntoSlots();
+    const launch = state.hubSlots.launch;
+    if (launch && !state.openDialog) {
+      state.hubSlots.launch = null;
+      if (orderedProjects().some((p) => !launch.projectId || p.id === launch.projectId)) {
+        openLauncherDialog(launch.projectId, launch.prompt);
+      }
+    }
   } catch (err) {
     if (state.mode !== "hub") return;
     state.hubLoading = false;
@@ -1027,12 +1062,14 @@ async function loadHubData({ silent = false } = {}) {
 
 async function handleQuickStart(project) {
   if (!project || state.startingProjectId) return;
+  const slots = state.hubSlots;
   state.startingProjectId = project.id;
   state.hubBanner = null;
   renderHubIntoSlots();
   try {
     const res = await createWorkSession({ project_id: project.id });
     state.startingProjectId = "";
+    if (state.hubSlots !== slots) return;
     if (res && res.session && res.session.id) {
       announce("Started a session in " + project.name);
       navigateTo("#/work/s/" + encodeURIComponent(res.session.id));
@@ -1041,6 +1078,7 @@ async function handleQuickStart(project) {
     }
   } catch (err) {
     state.startingProjectId = "";
+    if (state.hubSlots !== slots) return;
     const code = err && err.code ? err.code : "";
     state.hubBanner = {
       kind: "danger",
@@ -1080,7 +1118,7 @@ function mountDialog(dialog) {
   }
 }
 
-function openLauncherDialog(initialProjectId = "") {
+function openLauncherDialog(initialProjectId = "", initialPrompt = "") {
   const projects = orderedProjects();
   let selectedProjectId =
     initialProjectId && projects.some((p) => p.id === initialProjectId)
@@ -1118,19 +1156,18 @@ function openLauncherDialog(initialProjectId = "") {
         change: (ev) => {
           selectedProjectId = ev.target.value;
           const p = findProject();
-          if (p && p.last_profile) {
-            selectedHarness = String(p.last_profile.harness || "omp").toLowerCase();
-            selectedPreset = String(p.last_profile.preset || "");
-            savedTrust = String(p.last_profile.trust_mode || "").toLowerCase();
-            advisor = Boolean(p.last_profile.advisor);
-            worktree = Boolean(p.last_profile.worktree);
-            advisorCheck.checked = advisor;
-            worktreeCheck.checked = worktree;
-            if (!trustTouched) selectedTrust = defaultTrust(savedTrust);
-            syncHarnessButtons();
-            syncPresets();
-            syncTrust();
-          }
+          // A different folder must never inherit a one-off agent or trust override.
+          const profile = p?.last_profile || {};
+          selectedHarness = String(profile.harness || "omp").toLowerCase();
+          selectedPreset = String(profile.preset || "");
+          savedTrust = String(profile.trust_mode || "").toLowerCase();
+          advisorCheck.checked = advisor = Boolean(profile.advisor);
+          worktreeCheck.checked = worktree = profile.worktree ?? Boolean(p?.active_sessions);
+          trustTouched = false;
+          selectedTrust = defaultTrust(savedTrust);
+          syncHarnessButtons();
+          syncPresets();
+          syncTrust();
           syncProjectWarnings();
         },
       },
@@ -1142,8 +1179,10 @@ function openLauncherDialog(initialProjectId = "") {
     class: "segmented",
     attrs: { role: "group", "aria-label": "Agent", "data-work-harness-group": "true" },
   });
+  const harnessHint = el("span", { class: "hint", id: "work-harness-hint" });
+  harnessGroup.setAttribute("aria-describedby", harnessHint.id);
   const harnessList = HARNESS_CHOICES.slice();
-  if (selectedHarness === "eva") harnessList.push({ id: "eva", label: "Eva Built-in" });
+  if (projects.some((p) => p.last_profile?.harness === "eva")) harnessList.push({ id: "eva", label: "Eva Built-in" });
   const harnessBtns = harnessList.map((h) => {
     const btn = el("button", {
       class: "seg-btn",
@@ -1164,6 +1203,12 @@ function openLauncherDialog(initialProjectId = "") {
   });
 
   function syncHarnessButtons() {
+    harnessHint.textContent = selectedHarness === "omp"
+      ? "Queue a follow-up or steer the current turn."
+      : selectedHarness === "freehand"
+        ? "Queue a follow-up or interrupt the current turn to change direction."
+        : "";
+    harnessHint.hidden = !harnessHint.textContent;
     for (const btn of harnessBtns) {
       btn.setAttribute("aria-pressed", btn.dataset.harness === selectedHarness ? "true" : "false");
     }
@@ -1331,7 +1376,16 @@ function openLauncherDialog(initialProjectId = "") {
   const promptInput = el("textarea", {
     id: "work-launch-prompt",
     rows: 3,
-    placeholder: "For example: fix the failing test in notes.py",
+    value: initialPrompt,
+    placeholder: "Describe the task, constraints and how to verify it…",
+    attrs: { "aria-keyshortcuts": "Control+Enter Meta+Enter" },
+    on: {
+      keydown: (ev) => {
+        if (ev.key !== "Enter" || !(ev.metaKey || ev.ctrlKey) || ev.isComposing || ev.repeat) return;
+        ev.preventDefault();
+        form.requestSubmit();
+      },
+    },
   });
 
   const errorSlot = el("div", {
@@ -1375,6 +1429,7 @@ function openLauncherDialog(initialProjectId = "") {
             const promptText = promptInput.value.trim();
             if (promptText) payload.prompt = promptText;
             const res = await createWorkSession(payload);
+            if (state.openDialog !== dialog) return;
             dialog.close();
             if (res && res.session && res.session.id) {
               announce("Started a session in " + p.name);
@@ -1411,7 +1466,7 @@ function openLauncherDialog(initialProjectId = "") {
       el("label", { class: "field-label", htmlFor: "work-launch-prompt", text: "What should it do? (optional)" }),
       promptInput,
     ),
-    el("div", { class: "field" }, el("span", { class: "field-label", text: "Agent" }), harnessGroup),
+    el("div", { class: "field" }, el("span", { class: "field-label", text: "Agent" }), harnessGroup, harnessHint),
     el(
       "div",
       { class: "field" },
@@ -1477,6 +1532,8 @@ function openLauncherDialog(initialProjectId = "") {
   syncTrust();
   syncProjectWarnings();
   mountDialog(dialog);
+
+  promptInput.focus({ preventScroll: true });
 
   // Ask again each time: the safety level may have changed at the computer since the page loaded.
   fetchLocalPresets()
@@ -1694,6 +1751,11 @@ function mountSessionShell(host) {
         syncComposerButtons();
       },
       keydown: (ev) => {
+        if (ev.isComposing || ev.keyCode === 229) return;
+        if (ev.repeat && (ev.key === "Escape" || ev.key === "Enter")) {
+          ev.preventDefault();
+          return;
+        }
         if (ev.key === "Escape") {
           if (state.session && isSessionBusyStatus(state.session.status) && isLiveSession(state.session)) {
             ev.preventDefault();
@@ -1702,7 +1764,7 @@ function mountSessionShell(host) {
           return;
         }
         if (ev.key === "Enter" && !ev.shiftKey && !ev.ctrlKey && !ev.metaKey) {
-          if (ev.altKey) {
+          if (ev.altKey && composerMode() === "queue") {
             ev.preventDefault();
             const canSteer = Boolean(state.session && state.session.capabilities && state.session.capabilities.steer);
             if (!canSteer) {
@@ -1747,9 +1809,34 @@ function mountSessionShell(host) {
     hidden: true,
     attrs: { role: "alert", "data-composer-error": "true" },
   });
+  const stage = el("span", {
+    class: "work-stage",
+    attrs: { role: "status", "aria-atomic": "true", "data-work-stage": "" },
+  });
+  const latestBtn = el("button", {
+    type: "button", class: "btn sm quiet", text: "Latest ↓", hidden: true,
+    on: { click: scrollToBottom },
+  });
+  const reviewBtn = el("button", {
+    type: "button", class: "btn sm", hidden: true,
+    on: {
+      click: () => {
+        const card = pendingSlot.firstElementChild;
+        if (!card) return;
+        card.tabIndex = -1;
+        card.scrollIntoView({ block: "center" });
+        card.focus({ preventScroll: true });
+      },
+    },
+  });
+  const retryBtn = el("button", {
+    type: "button", class: "btn sm", text: "Reconnect", hidden: true,
+    on: { click: () => startSessionStream(state.sessionId) },
+  });
   const composer = el(
     "div",
     { class: "work-composer", attrs: { "data-work-composer": "true" } },
+    el("div", { class: "work-monitor" }, stage, reviewBtn, retryBtn, latestBtn),
     queueBar,
     composerInput,
     el(
@@ -1826,7 +1913,15 @@ function mountSessionShell(host) {
   host.append(root);
   state.root = root;
   state.hubSlots = null;
+  const scroller = scrollHost();
+  const onScroll = () => { latestBtn.hidden = isNearBottom(); };
+  scroller?.addEventListener("scroll", onScroll, { passive: true });
   state.sessionSlots = {
+    removeScrollListener: () => scroller?.removeEventListener("scroll", onScroll),
+    stage,
+    reviewBtn,
+    retryBtn,
+    timelineRows: new Map(),
     titleEl,
     metaSlot,
     headErrorSlot,
@@ -2032,6 +2127,10 @@ function describeTool(item) {
   const kind = toolKind(item.toolName);
   const path = toolPath(item.args);
   const intent = typeof item.intent === "string" ? item.intent.trim() : "";
+  if (item.unconfirmed || item.isError) {
+    const cmd = kind === "command" ? pickString(a, ["command", "cmd", "script"]) : "";
+    return { lead: humanToolName(item.toolName), code: firstLine(cmd || path || intent, 80) };
+  }
   switch (kind) {
     case "command": {
       const cmd = pickString(a, ["command", "cmd", "script"]) || (typeof item.args === "string" ? item.args : "");
@@ -2093,7 +2192,8 @@ function describeTool(item) {
 function contentText(value) {
   if (Array.isArray(value)) {
     const texts = value
-      .map((part) => (part && typeof part === "object" && typeof part.text === "string" ? part.text : typeof part === "string" ? part : ""))
+      .map((part) => typeof part === "string" ? part : part?.text ?? part?.content?.text)
+      .filter((text) => typeof text === "string")
       .filter(Boolean);
     if (texts.length) return texts.join("\n");
   }
@@ -2185,7 +2285,10 @@ function toolBodyNodes(item) {
     const out = outputNode(item.result);
     if (out) nodes.push(out);
   } else {
-    nodes.push(el("p", { class: "work-tool-note", text: "Still running…" }));
+    if (item.partial) nodes.push(outputNode(item.partial));
+    if (item.unconfirmed || !item.partial) {
+      nodes.push(el("p", { class: "work-tool-note", text: item.unconfirmed ? "No result was reported." : "Still running…" }));
+    }
   }
   return nodes;
 }
@@ -2201,7 +2304,7 @@ function toolLineNode(desc) {
 }
 
 function toolStateText(item) {
-  return !item.done ? "Running" : item.isError ? "Failed" : "Done";
+  return item.unconfirmed ? "No result" : !item.done ? "Running" : item.isError ? "Failed" : "Done";
 }
 
 function buildDisclosure(key, summaryChildren, bodyNodes, attrs = {}) {
@@ -2214,9 +2317,10 @@ function buildDisclosure(key, summaryChildren, bodyNodes, attrs = {}) {
     {
       class: "work-tool",
       open: state.openDetails.has(key),
-      attrs,
+      attrs: { ...attrs, "data-detail-key": key },
       on: {
         toggle: (ev) => {
+          if (!ev.target.isConnected) return;
           if (ev.target.open) state.openDetails.add(key);
           else state.openDetails.delete(key);
         },
@@ -2228,14 +2332,15 @@ function buildDisclosure(key, summaryChildren, bodyNodes, attrs = {}) {
 }
 
 function buildToolRow(item) {
-  const stateKey = !item.done ? "running" : item.isError ? "error" : "ok";
+  const stateKey = item.unconfirmed ? "unknown" : !item.done ? "running" : item.isError ? "error" : "ok";
   const summaryChildren = [
     el("span", { class: "work-tool-dot", attrs: { "aria-hidden": "true", "data-state": stateKey } }),
     toolLineNode(describeTool(item)),
     el("span", { class: "sr-only", text: " (" + toolStateText(item) + ")" }),
     item.isError ? el("span", { class: "work-tool-failed", text: "Failed" }) : null,
+    item.unconfirmed ? el("span", { class: "work-tool-note", text: "No result" }) : null,
   ];
-  const body = toolKind(item.toolName) === "todo" && !item.isError ? [] : toolBodyNodes(item);
+  const body = toolKind(item.toolName) === "todo" && item.done && !item.isError ? [] : toolBodyNodes(item);
   return buildDisclosure(item.key, summaryChildren, body, {
     "data-tool-call-id": item.callId,
     "data-tool-error": item.isError ? "true" : "false",
@@ -2325,6 +2430,11 @@ function buildTimelineBlocks(events, session) {
   let activity = null;
   let prevStatus = "";
 
+  const finishTools = () => {
+    for (const item of toolByCallId.values()) item.unconfirmed = true;
+    toolByCallId.clear();
+    closeActivity();
+  };
   const closeActivity = () => {
     activity = null;
   };
@@ -2370,40 +2480,33 @@ function buildTimelineBlocks(events, session) {
       } else {
         push({ type: "assistant", key: "assistant-" + seq, messageId: p.message_id || "", text: delta, streaming: true });
       }
-    } else if (kind === "tool_start") {
+    } else if (kind === "tool_start" || kind === "tool_update" || kind === "tool_end") {
       const callId = String(p.tool_call_id || "seq-" + seq);
-      const item = {
-        key: "tool-" + callId,
-        callId,
-        toolName: p.tool_name || "tool",
-        args: p.args,
-        intent: p.intent || "",
-        result: null,
-        isError: false,
-        done: false,
-      };
-      toolByCallId.set(callId, item);
-      ensureActivity(seq).items.push(item);
-    } else if (kind === "tool_end") {
-      const callId = String(p.tool_call_id || "seq-" + seq);
-      const existing = toolByCallId.get(callId);
-      if (existing) {
-        existing.result = p.result;
-        existing.isError = Boolean(p.is_error);
-        existing.done = true;
-      } else {
-        const item = {
+      let item = toolByCallId.get(callId);
+      // The first event in a tail may already be a partial or final output.
+      if (!item || kind === "tool_start") {
+        item = {
           key: "tool-" + callId,
           callId,
           toolName: p.tool_name || "tool",
-          args: null,
-          intent: "",
-          result: p.result,
-          isError: Boolean(p.is_error),
-          done: true,
+          args: p.args,
+          intent: p.intent || "",
         };
         toolByCallId.set(callId, item);
         ensureActivity(seq).items.push(item);
+      }
+      item.version = seq;
+      if (kind === "tool_update") {
+        // OMP sends snapshots. FreeHand sends ACP content blocks, including nested text.
+        const value = p.partial_result;
+        const text = typeof value === "string" ? value : contentText(value?.content || value)
+          || pickString(value || {}, ["text", "output", "stdout", "message", "delta"]);
+        if (text) item.partial = text;
+      } else if (kind === "tool_end") {
+        item.result = p.result;
+        item.isError = Boolean(p.is_error);
+        item.done = true;
+        toolByCallId.delete(callId);
       }
     } else if (kind === "approval_request") {
       approvalInfo.set(String(p.request_id || ""), p);
@@ -2411,7 +2514,10 @@ function buildTimelineBlocks(events, session) {
       questionInfo.set(String(p.request_id || ""), p);
     } else if (kind === "status") {
       const st = String(p.state || "").toLowerCase();
-      if (st === "policy_auto_approved") {
+      const relay = handoff(p);
+      if (relay) {
+        push({ type: "relay", key: "relay-" + seq, relay });
+      } else if (st === "policy_auto_approved") {
         ensureActivity(seq).autos.push(p.tool_name || "");
       } else if (st === "approval_decided") {
         const info = approvalInfo.get(String(p.request_id || "")) || {};
@@ -2453,12 +2559,21 @@ function buildTimelineBlocks(events, session) {
           note: st,
           text: p.text || "The agent handled this command without starting a turn.",
         });
+      } else if (st === "interrupt_requested") {
+        push({ type: "milestone", key: "m-" + seq, text: "Stop requested" });
+      } else if (st === "model_changed") {
+        const name = typeof p.model === "string" ? p.model : p.model?.id || p.model?.name;
+        push({ type: "milestone", key: "m-" + seq, text: name ? "Model · " + name : "Model updated" });
+      } else if (["thinking_level_changed", "info", "warn", "warning", "error"].includes(st) && p.text) {
+        const tone = st === "error" ? "danger" : st.startsWith("warn") ? "warn" : "";
+        push({ type: "milestone", key: "m-" + seq, text: p.text, tone });
       } else if (st === "command_output") {
         const out = String(p.text || "").replace(/\s+$/, "");
         if (out.trim()) push({ type: "output", key: "out-" + seq, text: out });
       }
     } else if (kind === "session_status") {
       const st = String(p.status || "").toLowerCase();
+      if (["idle", "ended", "interrupted", "failed"].includes(st)) finishTools();
       if (st === "interrupted") {
         push({ type: "milestone", key: "m-" + seq, tone: "warn", text: "Eva restarted here, so the session stopped." });
       } else if (st === "failed") {
@@ -2474,6 +2589,7 @@ function buildTimelineBlocks(events, session) {
     } else if (kind === "error") {
       push({ type: "error", key: "error-" + seq, message: p.message || "Something went wrong." });
     } else if (kind === "turn_end") {
+      if (["aborted", "cancelled", "error"].includes(p.status)) finishTools();
       if (p.status === "aborted") {
         push({ type: "milestone", key: "m-" + seq, text: "You stopped this turn." });
       }
@@ -2490,6 +2606,7 @@ function buildTimelineBlocks(events, session) {
 
   // The newest unfinished text is the message being typed while the agent works.
   const typing = Boolean(session && isLiveSession(session) && isSessionBusyStatus(session.status));
+  if (!typing) finishTools();
   for (let i = blocks.length - 1; i >= 0; i -= 1) {
     const b = blocks[i];
     if (b.type === "user") break;
@@ -2498,7 +2615,9 @@ function buildTimelineBlocks(events, session) {
       break;
     }
   }
-  return blocks;
+  const active = [...toolByCallId.values()].pop();
+  const current = active && describeTool(active);
+  return { blocks, activeTool: current ? [current.lead, current.code].filter(Boolean).join(" ") : "" };
 }
 
 function buildUserBlock(block) {
@@ -2517,9 +2636,10 @@ function buildThinkingBlock(block) {
     {
       class: "work-thinking",
       open: state.openDetails.has(block.key),
-      attrs: { "data-thinking-key": block.key },
+      attrs: { "data-thinking-key": block.key, "data-detail-key": block.key },
       on: {
         toggle: (ev) => {
+          if (!ev.target.isConnected) return;
           if (ev.target.open) state.openDetails.add(block.key);
           else state.openDetails.delete(block.key);
         },
@@ -2558,6 +2678,9 @@ function buildAssistantBlock(block) {
 function renderEarlierControl() {
   const slots = state.sessionSlots;
   if (!slots) return;
+  const key = [Boolean(state.session), state.hasMoreBefore, state.loadingEarlier, state.earlierError].join("/");
+  if (slots.earlierKey === key) return;
+  slots.earlierKey = key;
   clear(slots.earlierSlot);
   if (!state.session || !state.hasMoreBefore) return;
   slots.earlierSlot.append(
@@ -2579,7 +2702,7 @@ function renderTimeline() {
   const slots = state.sessionSlots;
   if (!slots) return;
   renderEarlierControl();
-  clear(slots.timelineSlot);
+  if (!slots.timelineRows.size) clear(slots.timelineSlot);
 
   if (state.sessionLoading && !state.session) {
     slots.timelineSlot.append(skeleton(4, "session"));
@@ -2602,41 +2725,82 @@ function renderTimeline() {
     return;
   }
 
-  const blocks = buildTimelineBlocks(sortedEvents(), state.session);
+  const { blocks, activeTool } = buildTimelineBlocks(sortedEvents(), state.session);
+  slots.activeTool = activeTool;
   const visible = blocks.filter((b) => b.type !== "activity" || b.items.length || b.autos.length);
   if (!visible.length) {
-    slots.timelineSlot.append(
+    slots.timelineRows.clear();
+    slots.timelineSlot.replaceChildren(
       empty("The session is ready.", { detail: "Tell the agent what to do in the box below." }),
     );
     return;
   }
 
+  // Keep earlier Markdown, focus, selection and expanded tools mounted as tokens arrive.
+  const next = new Map();
   for (const block of visible) {
-    if (block.type === "user") {
-      slots.timelineSlot.append(buildUserBlock(block));
-    } else if (block.type === "thinking") {
-      slots.timelineSlot.append(buildThinkingBlock(block));
-    } else if (block.type === "assistant") {
-      slots.timelineSlot.append(buildAssistantBlock(block));
-    } else if (block.type === "activity") {
-      slots.timelineSlot.append(...buildActivity(block));
-    } else if (block.type === "proof") {
-      slots.timelineSlot.append(buildProofCard(block.proof));
-    } else if (block.type === "error") {
-      slots.timelineSlot.append(notice("danger", block.message));
-    } else if (block.type === "milestone") {
-      slots.timelineSlot.append(
-        el("p", {
-          class: "work-milestone",
-          attrs: { "data-tone": block.tone || "", "data-note": block.note || null },
-          text: block.text,
-        }),
-      );
-    } else if (block.type === "output") {
-      // What a command such as /model printed: a quiet note, kept as it was written.
-      slots.timelineSlot.append(el("pre", { class: "work-command-output", attrs: { "data-note": "command_output" }, text: block.text }));
+    // Events are immutable by sequence, except merged text. Never serialise large tool bodies.
+    const signature = block.type === "activity"
+      ? block.items.map((it) => it.version + (it.unconfirmed ? "?" : "")).join(",") + ":" + block.autos.length
+      : block.type === "assistant" || block.type === "thinking"
+        ? (block.typing || block.live ? "+" : "-") + block.text
+        : block.text || "";
+    const old = slots.timelineRows.get(block.key);
+    if (old && old.signature === signature) next.set(block.key, old);
+    else {
+      // A token can arrive between a click and the asynchronous toggle event.
+      for (const node of old?.nodes || []) {
+        const details = node.matches("details") ? [node] : node.querySelectorAll("details[data-detail-key]");
+        for (const detail of details) {
+          if (detail.open) state.openDetails.add(detail.dataset.detailKey);
+          else state.openDetails.delete(detail.dataset.detailKey);
+        }
+      }
+      next.set(block.key, { signature, nodes: renderBlock(block) });
     }
   }
+  for (const [key, row] of slots.timelineRows) {
+    if (row !== next.get(key)) row.nodes.forEach((node) => node.remove());
+  }
+  let cursor = slots.timelineSlot.firstChild;
+  for (const row of next.values()) {
+    for (const node of row.nodes) {
+      if (node === cursor) cursor = cursor.nextSibling;
+      else slots.timelineSlot.insertBefore(node, cursor);
+    }
+  }
+  slots.timelineRows = next;
+}
+
+function renderBlock(block) {
+  const fragment = document.createDocumentFragment();
+  if (block.type === "user") {
+    fragment.append(buildUserBlock(block));
+  } else if (block.type === "thinking") {
+    fragment.append(buildThinkingBlock(block));
+  } else if (block.type === "assistant") {
+    fragment.append(buildAssistantBlock(block));
+  } else if (block.type === "activity") {
+    fragment.append(...buildActivity(block));
+  } else if (block.type === "proof") {
+    fragment.append(buildProofCard(block.proof));
+  } else if (block.type === "error") {
+    fragment.append(notice("danger", block.message));
+  } else if (block.type === "relay") {
+    fragment.append(relayCard(block.relay));
+  } else if (block.type === "milestone") {
+    fragment.append(
+      el("p", {
+        class: "work-milestone",
+        attrs: { "data-tone": block.tone || "", "data-note": block.note || null },
+        text: block.text,
+      }),
+    );
+  } else if (block.type === "output") {
+    // What a command such as /model printed: a quiet note, kept as it was written.
+    fragment.append(el("pre", { class: "work-command-output", attrs: { "data-note": "command_output" }, text: block.text }));
+  }
+  return Array.from(fragment.childNodes);
 }
 
 // ---------------------------------------------------------------------------
@@ -2682,6 +2846,7 @@ function renderSessionHeader() {
     if (s.preset) bits.push(el("span", { text: s.preset }));
     bits.push(el("span", { text: trustLabel(s.trust_mode) }));
     bits.push(el("span", { text: s.sandbox_enabled ? "Sandboxed" : "Host" }));
+    bits.push(watchLink(s.project_id));
     bits.forEach((node, idx) => {
       if (idx > 0) slots.metaSlot.append(el("span", { class: "work-meta-sep", text: "·", attrs: { "aria-hidden": "true" } }));
       slots.metaSlot.append(node);
@@ -2694,10 +2859,10 @@ function renderSessionHeader() {
   const busy = Boolean(s && live && isSessionBusyStatus(s.status));
   const canInterrupt = Boolean(s && (!s.capabilities || s.capabilities.interrupt !== false) && busy);
   slots.interruptBtn.hidden = !canInterrupt && state.headerActionBusy !== "interrupt";
-  slots.interruptBtn.disabled = state.headerActionBusy === "interrupt";
+  slots.interruptBtn.disabled = Boolean(state.headerActionBusy);
   slots.interruptBtn.textContent = state.headerActionBusy === "interrupt" ? "Stopping…" : "Interrupt";
   slots.endBtn.hidden = ended;
-  slots.endBtn.disabled = state.headerActionBusy === "end";
+  slots.endBtn.disabled = Boolean(state.headerActionBusy);
   slots.endBtn.textContent = state.headerActionBusy === "end" ? "Ending…" : "End session";
 
   clear(slots.headErrorSlot);
@@ -3372,6 +3537,38 @@ function renderQueueChips() {
   });
 }
 
+function syncMonitor() {
+  const slots = state.sessionSlots;
+  if (!slots) return;
+  const s = state.session;
+  const pending = state.pendingApprovals.length + state.pendingQuestions.length;
+  const busy = s && isLiveSession(s) && isSessionBusyStatus(s.status);
+  const active = state.todos.find((t) => todoStatusLabel(t.status).key === "in_progress");
+  const completed = state.todos.filter((t) => todoStatusLabel(t.status).key === "completed").length;
+  const progress = state.todos.length ? completed + "/" + state.todos.length + " done" : "";
+  const task = active && [active.phase, active.title].filter(Boolean).join(" › ");
+  const activity = busy && (task || slots.activeTool);
+  let status = "Unavailable";
+  if (!s && state.sessionLoading) status = "Loading…";
+  else if (s && !isLiveSession(s)) status = statusInfo(s.status).label;
+  else if (state.streamError) status = state.streamError;
+  else if (state.reconnecting) status = "Reconnecting…";
+  else if (s && !state.connected) status = "Connecting…";
+  else if (pending) status = "Needs you";
+  else if (s) status = activity || statusInfo(s.status).label;
+  const label = [status, progress].filter(Boolean).join(" · ");
+  if (slots.stage.textContent !== label) {
+    slots.stage.textContent = label;
+    slots.stage.title = label;
+  }
+  slots.stage.dataset.tone = pending || state.streamError || state.reconnecting ? "warn"
+    : state.connected && isLiveSession(s) ? "live" : "idle";
+  slots.reviewBtn.hidden = !pending;
+  const review = "Review (" + pending + ")";
+  if (slots.reviewBtn.textContent !== review) slots.reviewBtn.textContent = review;
+  slots.retryBtn.hidden = !state.streamError;
+}
+
 function syncComposerButtons() {
   const slots = state.sessionSlots;
   if (!slots) return;
@@ -3382,11 +3579,15 @@ function syncComposerButtons() {
   const closed = ended || (!live && !resumable);
   const busy = Boolean(s && live && isSessionBusyStatus(s.status));
   const canSteer = Boolean(s && live && s.capabilities && s.capabilities.steer);
+  syncMonitor();
+  const freehand = s?.harness === "freehand";
+  const canQueue = s?.capabilities?.queue !== false;
+  const canInterrupt = s?.capabilities?.interrupt !== false;
   const hasText = Boolean(slots.composerInput.value.trim());
   const pendingHoldsPrimary =
     state.pendingQuestions.length > 0 || state.pendingApprovals.some((a) => !a.irreversible);
 
-  slots.composerInput.disabled = closed || state.composerBusy;
+  slots.composerInput.disabled = closed || state.composerBusy || state.resumeBusy;
   slots.composerInput.placeholder = ended
     ? "This session has ended."
     : closed
@@ -3394,12 +3595,13 @@ function syncComposerButtons() {
       : resumable
         ? "Message the agent to resume where it left off…"
         : busy
-          ? "Queue a follow-up…"
+          ? (canQueue ? "Queue a follow-up…" : "Draft your next message…")
           : "Message the agent…";
 
   slots.sendBtn.textContent = state.composerBusy ? (resumable ? "Resuming…" : "Sending…") : busy ? "Queue" : "Send";
   slots.sendBtn.className = "btn sm" + (pendingHoldsPrimary ? "" : " primary");
-  slots.sendBtn.disabled = closed || state.composerBusy || state.resumeBusy || !hasText;
+  slots.sendBtn.disabled = closed || state.composerBusy || state.resumeBusy || !hasText || (busy && !canQueue);
+  slots.steerBtn.textContent = freehand ? "Interrupt & send" : "Steer";
 
   slots.steerBtn.hidden = !busy;
   slots.steerBtn.disabled = closed || state.composerBusy || !canSteer || !hasText;
@@ -3409,13 +3611,15 @@ function syncComposerButtons() {
     slots.steerBtn.setAttribute("aria-disabled", "true");
     slots.steerBtn.setAttribute("data-steer-disabled-reason", reason);
   } else {
-    slots.steerBtn.title = "Send this now, in the middle of the turn (Alt+Enter)";
+    slots.steerBtn.title = freehand
+      ? "Cancel the current turn and send this next (Alt+Enter)"
+      : "Change direction during this turn (Alt+Enter)";
     slots.steerBtn.removeAttribute("aria-disabled");
     slots.steerBtn.removeAttribute("data-steer-disabled-reason");
   }
 
-  slots.stopBtn.hidden = !busy;
-  slots.stopBtn.disabled = state.headerActionBusy === "interrupt";
+  slots.stopBtn.hidden = !busy || !canInterrupt;
+  slots.stopBtn.disabled = Boolean(state.headerActionBusy);
 
   if (ended) {
     slots.composerHint.textContent = "Start a new session from Work to keep going.";
@@ -3424,9 +3628,11 @@ function syncComposerButtons() {
   } else if (resumable) {
     slots.composerHint.textContent = "Sending a message resumes the session first.";
   } else if (busy) {
-    slots.composerHint.textContent = canSteer
-      ? "Enter queues · Alt+Enter steers · Esc stops"
-      : "Enter queues · Esc stops";
+    slots.composerHint.textContent = [
+      canQueue && "Enter queues",
+      canSteer && (freehand ? "Alt+Enter interrupts & sends" : "Alt+Enter steers"),
+      canInterrupt && "Esc stops",
+    ].filter(Boolean).join(" · ");
   } else {
     slots.composerHint.textContent = "Enter sends · Shift+Enter for a new line";
   }
@@ -3587,9 +3793,10 @@ function renderSessionAll({ forcePending = false } = {}) {
 function scheduleSessionRender(parts) {
   for (const p of parts) state.dirty.add(p);
   if (state.renderQueued) return;
-  state.renderQueued = true;
+  const ticket = {};
+  state.renderQueued = ticket;
   const flush = () => {
-    if (!state.renderQueued) return;
+    if (state.renderQueued !== ticket) return;
     state.renderQueued = false;
     flushSessionRender();
   };
@@ -3611,6 +3818,7 @@ function flushSessionRender() {
   if (dirty.has("queue")) renderQueueChips();
   if (dirty.has("header") || dirty.has("pending") || dirty.has("composer")) syncComposerButtons();
   if (dirty.has("side")) renderSidePane();
+  syncMonitor();
   if (pin) scrollToBottom();
 }
 
@@ -3686,7 +3894,14 @@ function applyIncomingEvent(ev) {
     }
   } else if (kind === "status") {
     const st = String(p.state || "").toLowerCase();
-    if (st === "question_answered" && p.request_id) {
+    if (st === "ui_cancelled" && p.target_id) {
+      state.pendingQuestions = state.pendingQuestions.filter((q) => q.request_id !== p.target_id);
+      state.pendingApprovals = state.pendingApprovals.filter((a) => a.request_id !== p.target_id);
+      state.questionDrafts.delete(p.target_id);
+      state.approvalConfirm.delete(p.target_id);
+      parts.push("pending");
+      needsYouChanged = true;
+    } else if (st === "question_answered" && p.request_id) {
       const before = state.pendingQuestions.length;
       state.pendingQuestions = state.pendingQuestions.filter((q) => q.request_id !== p.request_id);
       if (state.pendingQuestions.length !== before) {
@@ -3716,10 +3931,15 @@ function applyIncomingEvent(ev) {
       parts.push("side");
     }
   } else if (kind === "queue_update") {
-    if (Array.isArray(p.items)) {
-      state.queue = p.items;
-      parts.push("queue", "side");
+    // Match the daemon's index order so removing a chip addresses the right message.
+    if (Array.isArray(p.items)) state.queue = p.items;
+    else if (Array.isArray(p.steering) || Array.isArray(p.follow_up)) {
+      const messages = (list, mode) => Array.isArray(list)
+        ? list.filter((m) => typeof m === "string").map((message) => ({ mode, message }))
+        : [];
+      state.queue = [...messages(p.steering, "steer"), ...messages(p.follow_up, "queue")];
     }
+    parts.push("queue", "side");
   } else if (kind === "question" && p.request_id) {
     if (!state.pendingQuestions.some((q) => q.request_id === p.request_id)) {
       state.pendingQuestions = [...state.pendingQuestions, { ...p, created_at: ev.created_at || "" }];
@@ -3773,6 +3993,7 @@ function applyDetail(detail, { replaceEvents = false } = {}) {
 async function refreshTailQuietly() {
   const id = state.sessionId;
   if (!id) return;
+  const slots = state.sessionSlots;
   if (state.tailRefreshing) {
     state.tailRefreshAgain = true;
     return;
@@ -3781,7 +4002,7 @@ async function refreshTailQuietly() {
   state.tailRefreshAgain = false;
   try {
     const detail = await fetchWorkSession(id, { tail: TAIL_SIZE });
-    if (state.mode !== "session" || state.sessionId !== id || !detail) return;
+    if (state.sessionSlots !== slots || !detail) return;
     const events = Array.isArray(detail.events) ? detail.events : [];
     const seqs = events.map((ev) => Number(ev.seq) || 0).filter((seq) => seq > 0);
     const first = Number(detail.events_first_seq) || (seqs.length ? Math.min(...seqs) : 0);
@@ -3803,20 +4024,26 @@ async function refreshTailQuietly() {
   } catch (_err) {
     // The next event or user action shows any error.
   } finally {
-    state.tailRefreshing = false;
-    if (state.tailRefreshAgain && state.mode === "session" && state.sessionId) {
-      state.tailRefreshAgain = false;
-      refreshTailQuietly();
+    if (state.sessionSlots === slots) {
+      state.tailRefreshing = false;
+      if (state.tailRefreshAgain) {
+        state.tailRefreshAgain = false;
+        refreshTailQuietly();
+      }
     }
   }
 }
 
-function waitMs(ms) {
+function waitMs(ms, signal) {
   return new Promise((resolve) => {
-    state.reconnectTimer = setTimeout(() => {
+    const finish = () => {
+      signal.removeEventListener("abort", finish);
+      clearTimeout(state.reconnectTimer);
       state.reconnectTimer = null;
       resolve();
-    }, ms);
+    };
+    signal.addEventListener("abort", finish, { once: true });
+    state.reconnectTimer = setTimeout(finish, ms);
   });
 }
 
@@ -3829,6 +4056,16 @@ function startSessionStream(sessionId) {
 
   const controller = new AbortController();
   state.streamAbort = controller;
+  syncMonitor();
+  const stopped = (err) => {
+    if (![401, 403, 404].includes(err?.status)) return false;
+    state.streamError = err.status === 401 ? "Sign in to reconnect"
+      : err.status === 403 ? "Access denied" : "Session unavailable";
+    state.connected = false;
+    state.reconnecting = false;
+    scheduleSessionRender(["header"]);
+    return true;
+  };
   const stale = () => controller.signal.aborted || state.mode !== "session" || state.sessionId !== sessionId;
 
   const run = async () => {
@@ -3837,17 +4074,16 @@ function startSessionStream(sessionId) {
       if (!isLiveSession(state.session)) return;
       let openedAt = 0;
       let gotEvents = false;
-      let failed = false;
       try {
         await streamWorkSessionEvents(sessionId, {
           after: state.lastSeq,
           signal: controller.signal,
           onOpen: () => {
+            if (stale()) return;
             openedAt = Date.now();
-            if (state.reconnecting) {
-              state.reconnecting = false;
-              scheduleSessionRender(["header"]);
-            }
+            state.connected = true;
+            state.reconnecting = false;
+            scheduleSessionRender(["header"]);
           },
           onEvent: (ev) => {
             if (stale()) return;
@@ -3856,13 +4092,7 @@ function startSessionStream(sessionId) {
           },
         });
       } catch (err) {
-        if (stale() || (err && err.name === "AbortError")) return;
-        if (err && (err.status === 401 || err.status === 404)) {
-          state.reconnecting = false;
-          scheduleSessionRender(["header"]);
-          return;
-        }
-        failed = true;
+        if (stale() || stopped(err)) return;
       }
       if (stale()) return;
       if (!isLiveSession(state.session)) return;
@@ -3870,22 +4100,33 @@ function startSessionStream(sessionId) {
       if (gotEvents || (openedAt && Date.now() - openedAt > HEALTHY_STREAM_MS)) attempt = 0;
       const delay = RECONNECT_DELAYS_MS[Math.min(attempt, RECONNECT_DELAYS_MS.length - 1)];
       attempt += 1;
-      if (failed && !state.reconnecting) {
+      state.connected = false;
+      if (!state.reconnecting) {
         state.reconnecting = true;
         scheduleSessionRender(["header"]);
       }
-      await waitMs(delay);
+      await waitMs(delay, controller.signal);
       if (stale()) return;
 
       // Re-fetch first: catch up on anything missed and learn whether it is still live.
       try {
         const detail = await fetchWorkSession(sessionId, { after: state.lastSeq });
         if (stale()) return;
-        applyDetail(detail);
+        // Replay history without allowing superseded pending cards or statuses to
+        // overwrite the authoritative snapshot. Refresh merged deltas around the gap.
+        for (const ev of detail.events || []) {
+          const seq = Number(ev.seq);
+          if (seq > 0) state.eventsBySeq.set(seq, ev);
+          if (seq > state.lastSeq) state.lastSeq = seq;
+        }
+        applyDetail({ ...detail, events: [] });
+        if (!isLiveSession(state.session)) state.reconnecting = false;
+        refreshTailQuietly();
+        refreshNeedsYouCountQuietly();
         scheduleSessionRender(["header", "timeline", "pending", "queue", "side", "composer"]);
       } catch (err) {
         if (stale()) return;
-        if (err && (err.status === 401 || err.status === 404)) return;
+        if (stopped(err)) return;
         if (!state.reconnecting) {
           state.reconnecting = true;
           scheduleSessionRender(["header"]);
@@ -3895,7 +4136,9 @@ function startSessionStream(sessionId) {
     }
   };
 
-  run();
+  run().finally(() => {
+    if (state.streamAbort === controller) state.streamAbort = null;
+  });
 }
 
 // The session header and details use the server's names for trust modes; fetch them once.
@@ -3918,6 +4161,7 @@ function loadTrustNamesQuietly() {
 }
 
 async function loadSessionData(sessionId, { quiet = false } = {}) {
+  const slots = state.sessionSlots;
   if (!quiet) {
     state.sessionLoading = true;
     state.sessionError = "";
@@ -3925,7 +4169,7 @@ async function loadSessionData(sessionId, { quiet = false } = {}) {
   }
   try {
     const detail = await fetchWorkSession(sessionId, { tail: TAIL_SIZE });
-    if (state.mode !== "session" || state.sessionId !== sessionId) return;
+    if (state.sessionSlots !== slots) return;
     state.sessionLoading = false;
     state.sessionError = "";
     applyDetail(detail, { replaceEvents: true });
@@ -3939,7 +4183,7 @@ async function loadSessionData(sessionId, { quiet = false } = {}) {
     refreshNeedsYouCountQuietly();
     loadTrustNamesQuietly();
   } catch (err) {
-    if (state.mode !== "session" || state.sessionId !== sessionId) return;
+    if (state.sessionSlots !== slots) return;
     state.sessionLoading = false;
     state.sessionError = (err && err.message) || "Could not load this Work session.";
     renderSessionAll();
@@ -3947,6 +4191,7 @@ async function loadSessionData(sessionId, { quiet = false } = {}) {
 }
 
 async function loadEarlier() {
+  const slots = state.sessionSlots;
   if (state.loadingEarlier || !state.hasMoreBefore || !state.session) return;
   const id = state.sessionId;
   const before = firstLoadedSeq();
@@ -3959,7 +4204,7 @@ async function loadEarlier() {
   const prevTop = host ? host.scrollTop : 0;
   try {
     const res = await fetchWorkSessionHistory(id, { before, limit: HISTORY_PAGE });
-    if (state.mode !== "session" || state.sessionId !== id) return;
+    if (state.sessionSlots !== slots) return;
     const events = res && Array.isArray(res.events) ? res.events : [];
     for (const ev of events) {
       const seq = Number(ev.seq) || 0;
@@ -3975,7 +4220,7 @@ async function loadEarlier() {
     const btn = state.sessionSlots && state.sessionSlots.earlierSlot.querySelector("[data-work-show-earlier]");
     if (btn) btn.focus({ preventScroll: true });
   } catch (err) {
-    if (state.mode !== "session" || state.sessionId !== id) return;
+    if (state.sessionSlots !== slots) return;
     state.loadingEarlier = false;
     state.earlierError = (err && err.message) || "Could not load earlier messages.";
     renderEarlierControl();
@@ -3988,12 +4233,19 @@ async function loadEarlier() {
 
 async function handleComposerSubmit(mode) {
   const slots = state.sessionSlots;
-  if (!slots || state.composerBusy || !state.session) return;
+  if (!slots || state.composerBusy || state.resumeBusy || !state.session) return;
+  const before = state.lastSeq;
   const text = slots.composerInput.value.trim();
   if (!text) return;
   const s = state.session;
   const resuming = isResumable(s);
   if (!isLiveSession(s) && !resuming) return;
+  if (mode === "steer" && (!s.capabilities?.steer || !isSessionBusyStatus(s.status))) return;
+  if (mode === "queue" && s.capabilities?.queue === false) {
+    state.composerError = "This agent cannot queue messages. Send when the turn ends.";
+    syncComposerButtons();
+    return;
+  }
 
   if (!state.pendingSubmissionId) state.pendingSubmissionId = freshSubmissionId();
   const submissionId = state.pendingSubmissionId;
@@ -4008,7 +4260,7 @@ async function handleComposerSubmit(mode) {
       message: text,
       submissionId,
     });
-    if (state.mode !== "session") return;
+    if (state.sessionSlots !== slots) return;
     state.composerBusy = false;
     state.pendingSubmissionId = "";
     state.composerDraft = "";
@@ -4017,11 +4269,12 @@ async function handleComposerSubmit(mode) {
       // The server resumed the session first; load it fresh and follow it live again.
       announce("Session resumed");
       await loadSessionData(state.sessionId, { quiet: true });
+      if (slots !== state.sessionSlots) return;
       slots.composerInput.focus({ preventScroll: true });
       return;
     }
-    if (res && res.session) state.session = { ...state.session, ...res.session };
-    if (res && Array.isArray(res.queue)) state.queue = res.queue;
+    if (before === state.lastSeq && res?.session) state.session = { ...state.session, ...res.session };
+    if (before === state.lastSeq && Array.isArray(res?.queue)) state.queue = res.queue;
     renderSessionHeader();
     renderQueueChips();
     syncComposerButtons();
@@ -4029,7 +4282,7 @@ async function handleComposerSubmit(mode) {
     if (isLiveSession(state.session) && !state.streamAbort) startSessionStream(state.sessionId);
     slots.composerInput.focus({ preventScroll: true });
   } catch (err) {
-    if (state.mode !== "session") return;
+    if (state.sessionSlots !== slots) return;
     state.composerBusy = false;
     state.composerError = (err && err.message) || "Could not send the message.";
     syncComposerButtons();
@@ -4038,24 +4291,26 @@ async function handleComposerSubmit(mode) {
 }
 
 async function handleResumeSession() {
-  if (!state.session || state.resumeBusy || !isResumable(state.session)) return;
+  const slots = state.sessionSlots;
+  if (!state.session || state.resumeBusy || state.composerBusy || !isResumable(state.session)) return;
   state.resumeBusy = true;
   state.resumeError = "";
   renderSessionBanner();
   syncComposerButtons();
   try {
     await resumeWorkSession(state.sessionId);
-    if (state.mode !== "session") return;
+    if (state.sessionSlots !== slots) return;
     state.resumeBusy = false;
     announce("Session resumed");
     await loadSessionData(state.sessionId, { quiet: true });
-    if (state.sessionSlots) state.sessionSlots.composerInput.focus({ preventScroll: true });
+    if (slots === state.sessionSlots) slots.composerInput.focus({ preventScroll: true });
   } catch (err) {
-    if (state.mode !== "session") return;
+    if (state.sessionSlots !== slots) return;
     state.resumeBusy = false;
     state.resumeError = (err && err.message) || "Could not resume the session.";
     if (err && (err.code === "not_resumable" || err.code === "session_ended")) {
       await loadSessionData(state.sessionId, { quiet: true });
+      if (slots !== state.sessionSlots) return;
     }
     renderSessionBanner();
     syncComposerButtons();
@@ -4063,11 +4318,17 @@ async function handleResumeSession() {
 }
 
 async function handleRemoveQueueItem(index) {
+  const slots = state.sessionSlots;
+  const before = state.lastSeq;
   if (!state.session) return;
   state.composerError = "";
   try {
     const res = await removeWorkSessionQueueItem(state.sessionId, index);
-    if (state.mode !== "session") return;
+    if (state.sessionSlots !== slots) return;
+    if (before !== state.lastSeq) {
+      refreshTailQuietly();
+      return;
+    }
     if (res && Array.isArray(res.queue)) {
       state.queue = res.queue;
     } else {
@@ -4077,6 +4338,7 @@ async function handleRemoveQueueItem(index) {
     renderSidePane();
     announce("Removed the queued message");
   } catch (err) {
+    if (state.sessionSlots !== slots) return;
     state.composerError = (err && err.message) || "Could not remove the queued message.";
     syncComposerButtons();
   }
@@ -4084,6 +4346,8 @@ async function handleRemoveQueueItem(index) {
 
 // `answer` is one of { answer: "text" }, { data: { field: value } } or { cancelled: true }.
 async function handleAnswerQuestion(requestId, answer) {
+  const slots = state.sessionSlots;
+  const before = state.lastSeq;
   if (!state.session || state.questionBusy.get(requestId)) return;
   state.questionBusy.set(requestId, true);
   state.questionError.delete(requestId);
@@ -4094,19 +4358,19 @@ async function handleAnswerQuestion(requestId, answer) {
     else if (answer && answer.data) payload.data = answer.data;
     else payload.answer = answer && typeof answer.answer === "string" ? answer.answer : "";
     const res = await answerWorkSessionQuestion(state.sessionId, payload);
-    if (state.mode !== "session") return;
+    if (state.sessionSlots !== slots) return;
     state.questionBusy.delete(requestId);
     state.questionDrafts.delete(requestId);
     if (answer && answer.cancelled) state.skippedQuestions.add(String(requestId));
     state.pendingQuestions = state.pendingQuestions.filter((q) => q.request_id !== requestId);
-    if (res && res.session) state.session = { ...state.session, ...res.session };
+    if (before === state.lastSeq && res?.session) state.session = { ...state.session, ...res.session };
     renderSessionHeader();
     renderPendingCards();
     syncComposerButtons();
     announce(answer && answer.cancelled ? "Question skipped" : "Answer sent");
     refreshNeedsYouCountQuietly();
   } catch (err) {
-    if (state.mode !== "session") return;
+    if (state.sessionSlots !== slots) return;
     state.questionBusy.delete(requestId);
     state.questionError.set(requestId, (err && err.message) || "Could not send the answer.");
     renderPendingCards();
@@ -4114,25 +4378,27 @@ async function handleAnswerQuestion(requestId, answer) {
 }
 
 async function handleDecideApproval(requestId, decision) {
+  const slots = state.sessionSlots;
+  const before = state.lastSeq;
   if (!state.session || state.approvalBusy.get(requestId)) return;
   state.approvalBusy.set(requestId, true);
   state.approvalError.delete(requestId);
   renderPendingCards();
   try {
     const res = await decideWorkSessionApproval(state.sessionId, { requestId, decision });
-    if (state.mode !== "session") return;
+    if (state.sessionSlots !== slots) return;
     state.approvalBusy.delete(requestId);
     state.approvalConfirm.delete(requestId);
     state.expandedCommands.delete(requestId);
     state.pendingApprovals = state.pendingApprovals.filter((a) => a.request_id !== requestId);
-    if (res && res.session) state.session = { ...state.session, ...res.session };
+    if (before === state.lastSeq && res?.session) state.session = { ...state.session, ...res.session };
     renderSessionHeader();
     renderPendingCards();
     syncComposerButtons();
     announce(decision === "deny" ? "Denied" : "Approved");
     refreshNeedsYouCountQuietly();
   } catch (err) {
-    if (state.mode !== "session") return;
+    if (state.sessionSlots !== slots) return;
     state.approvalBusy.delete(requestId);
     state.approvalError.set(requestId, (err && err.message) || "Could not record your decision.");
     renderPendingCards();
@@ -4140,25 +4406,26 @@ async function handleDecideApproval(requestId, decision) {
 }
 
 async function handleInterruptSession() {
-  if (!state.session || state.headerActionBusy) return;
+  const slots = state.sessionSlots;
+  const before = state.lastSeq;
+  if (!state.session || state.headerActionBusy || !isLiveSession(state.session)
+      || !isSessionBusyStatus(state.session.status) || state.session.capabilities?.interrupt === false) return;
   state.headerActionBusy = "interrupt";
   state.headerError = "";
   renderSessionHeader();
   syncComposerButtons();
   try {
     const res = await interruptWorkSession(state.sessionId);
-    if (state.mode !== "session") return;
+    if (state.sessionSlots !== slots) return;
     state.headerActionBusy = "";
-    if (res && res.session) state.session = { ...state.session, ...res.session };
-    state.pendingApprovals = [];
-    state.pendingQuestions = [];
+    if (before === state.lastSeq && res?.session) state.session = { ...state.session, ...res.session };
     renderSessionHeader();
-    renderPendingCards();
     syncComposerButtons();
-    announce("Stopped the current turn");
+    announce("Stop requested");
+    refreshTailQuietly();
     refreshNeedsYouCountQuietly();
   } catch (err) {
-    if (state.mode !== "session") return;
+    if (state.sessionSlots !== slots) return;
     state.headerActionBusy = "";
     state.headerError = (err && err.message) || "Could not stop the session.";
     renderSessionHeader();
@@ -4167,13 +4434,14 @@ async function handleInterruptSession() {
 }
 
 async function handleEndSession() {
+  const slots = state.sessionSlots;
   if (!state.session || state.headerActionBusy || state.session.status === "ended") return;
   state.headerActionBusy = "end";
   state.headerError = "";
   renderSessionHeader();
   try {
     const res = await endWorkSession(state.sessionId);
-    if (state.mode !== "session") return;
+    if (state.sessionSlots !== slots) return;
     state.headerActionBusy = "";
     if (res && res.session) state.session = { ...state.session, ...res.session };
     state.session.live = false;
@@ -4186,7 +4454,7 @@ async function handleEndSession() {
     refreshNeedsYouCountQuietly();
     refreshTailQuietly();
   } catch (err) {
-    if (state.mode !== "session") return;
+    if (state.sessionSlots !== slots) return;
     state.headerActionBusy = "";
     state.headerError = (err && err.message) || "Could not end the session.";
     renderSessionHeader();
@@ -4208,12 +4476,13 @@ export function renderWork(host, ctx = {}) {
   const nextMode = nextSessionId ? "session" : "hub";
   const nextRouteKey = nextSessionId ? "session:" + nextSessionId : nextProjectId ? "project:" + nextProjectId : "hub";
 
-  const alreadyMounted = state.routeKey === nextRouteKey && Boolean(state.root) && host.contains(state.root);
+  const launch = nextMode === "hub" && params.launch === "1";
+  const alreadyMounted = state.routeKey === nextRouteKey && state.launch === launch && Boolean(state.root) && host.contains(state.root);
 
   if (alreadyMounted) {
     if (nextMode === "hub") {
       loadHubData({ silent: true });
-    } else if (nextMode === "session" && !state.streamAbort && !state.reconnectTimer && isLiveSession(state.session)) {
+    } else if (nextMode === "session" && !state.streamError && !state.streamAbort && !state.reconnectTimer && isLiveSession(state.session)) {
       startSessionStream(nextSessionId);
     }
     return host;
@@ -4222,12 +4491,18 @@ export function renderWork(host, ctx = {}) {
   teardownRuntime();
   state.mode = nextMode;
   state.routeKey = nextRouteKey;
+  state.launch = launch;
   state.projectFilter = nextProjectId;
 
   if (nextMode === "hub") {
     state.sessionId = "";
     state.hubBanner = null;
     mountHubShell(host);
+    if (launch) {
+      const prompt = preparedLaunch?.projectId === nextProjectId ? preparedLaunch.prompt : "";
+      state.hubSlots.launch = { projectId: nextProjectId, prompt };
+    }
+    preparedLaunch = null;
     renderHubIntoSlots();
     loadHubData({ silent: Boolean(state.hub) });
   } else {

@@ -3986,6 +3986,15 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                     head_only,
                 );
             }
+            "/api/local/watch" => {
+                let body = json!({
+                    "project": query_param(query, "project"),
+                    "sessions": [],
+                    "tmux": false,
+                    "supported": false
+                });
+                return write_json(&mut stream, "200 OK", &body, head_only);
+            }
             "/api/local/sessions" => {
                 let raw_folder = query_param(query, "folder");
                 let folder = match raw_folder {

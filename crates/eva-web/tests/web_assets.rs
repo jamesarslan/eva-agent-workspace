@@ -6092,6 +6092,7 @@ fn preview_endpoints_for_view(view: &str) -> Option<&'static [&'static str]> {
             "/api/dots/eva/messages?thread_id=th-morning",
             "/api/approvals?status=pending",
         ]),
+        "watch-factory" => Some(&["/api/local/work-sessions", "/api/runs", "/api/local/watch"]),
         "work" => Some(&["/api/local/work-sessions", "/api/local/presets"]),
         "templates" => Some(&["/api/local/templates"]),
         "runs" => Some(&["/api/runs"]),
@@ -6905,8 +6906,8 @@ fn three_levels_chat_work_build_in_headless_browser() {
       issues.push("NothingSetUp should not persist implicit level");
     }
     const chatRoutes = visibleRoutes("#rail-nav a[data-route]");
-    if (chatRoutes.join(",") !== "chat,work,factories,first-steps,templates,models,settings") {
-      issues.push("NothingSetUp sidebar routes expected chat,work,factories,first-steps,templates,models,settings, got " + chatRoutes.join(","));
+    if (chatRoutes.join(",") !== "chat,work,factories,first-steps,watch-factory,templates,models,settings") {
+      issues.push("NothingSetUp sidebar routes expected chat,work,factories,first-steps,watch-factory,templates,models,settings, got " + chatRoutes.join(","));
     }
     const headingsAtChat = visibleHeadings();
     if (headingsAtChat.join(",") !== "Tools & System") {
@@ -6956,7 +6957,7 @@ fn three_levels_chat_work_build_in_headless_browser() {
     const routes = Array.from(document.querySelectorAll("#rail-nav a[data-route]"))
       .filter((el) => !el.hidden)
       .map((el) => el.dataset.route);
-    const expected = "chat,work,factories,runs,sessions,routines,templates,packs,plugins,models,machines,computer,terminal,settings";
+    const expected = "chat,work,factories,watch-factory,runs,sessions,routines,templates,packs,plugins,models,machines,computer,terminal,settings";
     if (routes.join(",") !== expected) {
       issues.push("AllDone sidebar routes expected " + expected + ", got " + routes.join(","));
     }
@@ -12402,3 +12403,128 @@ fn keyboard_question_nav_and_chat_stop_in_headless_browser() {
     );
 }
 
+#[test]
+fn watch_factory_demo_steers_only_example_sessions_in_headless_browser() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("Skipping the factory demo test: no headless browser installed");
+        return;
+    };
+
+    let driver = r##"
+    const original = window.fetch;
+    window.fetch = (input, init) => {
+      const url = new URL(input.url || input, location.href);
+      const method = (init?.method || input.method || "GET").toUpperCase();
+      const discovery = url.pathname.startsWith("/api/local/watch");
+      const action = /^\/api\/(local\/(terminal|work-sessions)|runs)\b/.test(url.pathname)
+        && method !== "GET" && method !== "HEAD";
+      if (discovery || action) {
+        issues.push("demo attempted " + method + " " + url.pathname);
+        return Promise.reject(new Error("demo cannot use active sessions"));
+      }
+      return original.call(window, input, init);
+    };
+    const desks = () => [...document.querySelectorAll(".watch-view .wf-row")];
+    const button = text => [...document.querySelectorAll(".watch-view button")]
+      .find(node => node.textContent.trim() === text && !node.disabled);
+    const click = async text => {
+      const target = await waitForState(() => button(text), text, 4000);
+      if (!target) throw new Error("Missing " + text);
+      target.click();
+    };
+    const selected = (i, state) => {
+      const row = desks()[i];
+      return row?.getAttribute("aria-pressed") === "true" && row.dataset.state === state;
+    };
+    try {
+      await click("Pause demo");
+      const { projectRows, handoff, relayCard } = await import("/ui/watch-sources.js");
+      const project = { id: "p", folder: "/demo/app" };
+      const projects = [project, { id: "sub", folder: "/demo/app/sub" },
+        { id: "hidden", folder: "/demo/app/private", shown: false }];
+      const history = folder => projectRows(project, projects, {}, {}, {},
+        { folder, sessions: [{ id: "saved" }] });
+      for (const folder of ["/demo/app", "/demo/app/src"]) {
+        const rows = history(folder);
+        if (rows.length !== 1 || rows[0].cwd !== folder) issues.push("lost project history " + folder);
+      }
+      const excluded = [undefined, "/demo/app-old", "/demo/app/sub", "/demo/app/private/src"];
+      for (const folder of excluded) {
+        if (history(folder).length) issues.push("out-of-scope history " + folder);
+      }
+      const outside = projectRows(project, projects, {}, {}, { folder: project.folder,
+        sessions: [...excluded, "/demo/app/src"].map((cwd, id) => ({ id, cwd, pid: id + 1 })) }, {});
+      if (outside.length !== 1 || outside[0].cwd !== "/demo/app/src") {
+        issues.push("outside sessions must have a working directory owned by this project");
+      }
+      const message = reply_to => handoff({ state: "helper_message", text: "Ready",
+        detail: { from: "Tester", to: "Builder", message_id: "m2", reply_to } });
+      const reply = message("m1"), plain = message(null);
+      const card = relayCard(reply);
+      if (reply.kind !== "answer" || reply.reply !== true || !card.textContent.includes("Reply")
+          || card.querySelector(".wf-emote")?.textContent !== "↩") issues.push("unmarked explicit reply");
+      if (plain.kind !== "message" || plain.reply || relayCard(plain).textContent.includes("Reply")) {
+        issues.push("an unthreaded message was labelled as a reply");
+      }
+      const floor = document.querySelector(".watch-view canvas");
+      if (!floor || !floor.clientWidth || !floor.clientHeight) issues.push("missing factory floor");
+      if (desks().length !== 6 || !selected(0, "active") || !button("Play demo")) {
+        issues.push("expected a paused simulation with six desks and the first task running");
+      }
+      const relay = () => document.querySelector(".wf-conversation .wf-relay");
+      if (relay()?.dataset.kind !== "question") issues.push("expected a question first");
+      await click("Next step");
+      if (relay()?.dataset.kind !== "answer") issues.push("missing answer");
+      await click("Next step");
+      await click("Next step");
+      if (relay()?.dataset.kind !== "advice" || !relay().textContent.includes("Advisor")) {
+        issues.push("expected an attributed advisor note");
+      }
+      await click("Reset");
+      await click("Pause demo");
+      const prompt = document.querySelector(".wf-composer input");
+      prompt.value = "Keep the original date format.";
+      prompt.dispatchEvent(new Event("input", { bubbles: true }));
+      await click("Steer");
+      if (!document.querySelector(".wf-lines").textContent.includes("Keep the original date format.")) {
+        issues.push("steering did not reach the simulated transcript");
+      }
+      await click("Interrupt");
+      if (!selected(0, "active")) issues.push("interrupted before confirmation");
+      await click("Confirm interrupt");
+      if (!selected(0, "idle")) issues.push("interrupt did not pause the first task");
+      await click("Resume example");
+      if (!selected(0, "active")) issues.push("resume did not restart the first task");
+
+      desks()[1].click();
+      if (!selected(1, "waiting")) issues.push("expected a review checkpoint on desk two");
+      await click("Approve example");
+      const stage = document.querySelector('.wf-stages [data-state="active"]');
+      if (!selected(1, "active") || stage?.textContent !== "Verify" || desks()[0].dataset.state !== "active") {
+        issues.push("approval must advance only the review task to Verify");
+      }
+      await click("Reset");
+      if (!selected(0, "active") || desks()[1].dataset.state !== "waiting" || !button("Pause demo")) {
+        issues.push("reset must restore the starting selection, checkpoint and playback");
+      }
+      if (document.documentElement.scrollWidth > window.innerWidth + 1) {
+        issues.push("factory overflow at " + window.innerWidth);
+      }
+    } finally {
+      window.fetch = original;
+    }
+    location.hash = "#/";
+    await waitForState(() => !document.querySelector(".watch-view") && document.getElementById("chat-input"),
+      "return to Chat after leaving the factory");
+"##;
+
+    run_headless_driver(
+        browser_bin,
+        "#/watch-factory?demo=1",
+        "/watch-factory-demo.js",
+        driver,
+        "watch-factory-demo-result",
+        &[("1280,800", false), ("375,667", true)],
+        20000,
+    );
+}

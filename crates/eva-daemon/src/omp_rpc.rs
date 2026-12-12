@@ -1196,6 +1196,205 @@ pub fn todo_event_from_state(state_data: &Value) -> Option<NormalizedEvent> {
     ))
 }
 
+/// Only surface a displayable excerpt. Never copy a child transcript, task arguments,
+/// session path, reasoning, or a full vendor frame to the persistent Work feed.
+fn card_text(value: &Value, limit: usize) -> Option<String> {
+    let mut chars = value
+        .as_str()?
+        .chars()
+        .map(|ch| match ch {
+            '\n' | '\r' | '\t' => ' ',
+            other => other,
+        })
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        });
+    let text: String = chars.by_ref().take(limit).collect();
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let lower = text.to_ascii_lowercase();
+    if [
+        "bearer ",
+        "authorization:",
+        "password=",
+        "password:",
+        "secret=",
+        "api_key=",
+        "api-key:",
+        "token=",
+        "token:",
+        "-----begin",
+        "cookie:",
+        "ghp_",
+        "github_pat_",
+        "sk-proj-",
+        "xoxb-",
+        "xoxp-",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+    {
+        return None;
+    }
+    Some(if chars.next().is_some() {
+        format!("{text}…")
+    } else {
+        text.to_owned()
+    })
+}
+
+fn display_cards(frame: &Value) -> Vec<NormalizedEvent> {
+    let message = &frame["message"];
+    if message["role"] != "custom"
+        || message["display"] != true
+        || message["attribution"] != "agent"
+        || message["secret"] == true
+        || message["details"]["secret"] == true
+    {
+        return Vec::new();
+    }
+    let data = &message["details"];
+    match (frame["type"].as_str(), message["customType"].as_str()) {
+        // RPC reports both message_start and message_end. Consume the completed card once.
+        (Some("message_end"), Some("advisor")) => data["notes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(16)
+            .filter_map(|row| {
+                let text = card_text(&row["note"], 800)?;
+                let severity = row["severity"]
+                    .as_str()
+                    .filter(|s| matches!(*s, "nit" | "concern" | "blocker"));
+                Some(NormalizedEvent::new(
+                    "status",
+                    json!({
+                        "state": "advisor_note",
+                        "text": text,
+                        "detail": {
+                            "advisor": card_text(&row["advisor"], 64),
+                            "severity": severity,
+                            "turn": row["turn"].as_u64(),
+                            "turns_ago": row["turnsAgo"].as_u64(),
+                        }
+                    }),
+                ))
+            })
+            .collect(),
+        (Some("irc_message"), Some(kind @ ("irc:incoming" | "irc:relay"))) => {
+            let incoming = kind == "irc:incoming";
+            if data["progress"] == true {
+                return Vec::new();
+            }
+            let to = if incoming {
+                Some("main".to_owned())
+            } else {
+                card_text(&data["to"], 96)
+            };
+            let body = if incoming {
+                &data["message"]
+            } else {
+                &data["body"]
+            };
+            let (Some(from), Some(to), Some(text)) =
+                (card_text(&data["from"], 96), to, card_text(body, 800))
+            else {
+                return Vec::new();
+            };
+            vec![NormalizedEvent::new(
+                "status",
+                json!({
+                    "state": "helper_message",
+                    "text": text,
+                    "detail": {
+                        "from": from,
+                        "to": to,
+                        "message_id": card_text(&data["id"], 96),
+                        "reply_to": card_text(&data["replyTo"], 96),
+                    }
+                }),
+            )]
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn helper_event(frame: &Value) -> Option<NormalizedEvent> {
+    let payload = &frame["payload"];
+    let lifecycle = frame["type"] == "subagent_lifecycle";
+    let progress = &payload["progress"];
+    let row = if lifecycle { payload } else { progress };
+    let id = card_text(&row["id"], 96)?;
+    let agent = card_text(&payload["agent"], 64)?;
+    let status = row["status"].as_str()?;
+    let tool = card_text(&progress["currentTool"], 64);
+    let (state, text) = match (lifecycle, status) {
+        (true, "started") => (
+            "helper_start",
+            card_text(&row["description"], 180).unwrap_or_else(|| "Started".into()),
+        ),
+        (true, "completed" | "failed" | "aborted") => ("helper_done", status.to_owned()),
+        (false, "running") => ("helper_progress", tool.clone()?),
+        _ => return None,
+    };
+    Some(NormalizedEvent::new(
+        "status",
+        json!({
+            "state": state,
+            "text": text,
+            "detail": {
+                "id": id, "agent": agent, "status": status,
+                "parent_tool_call_id": card_text(&payload["parentToolCallId"], 128),
+                "tool": tool, "tool_count": progress["toolCount"].as_u64(),
+            }
+        }),
+    ))
+}
+
+/// A helper can report progress for every token. Keep only changes of tool every
+/// two seconds while the helper is active. The lifecycle always goes through.
+#[derive(Default)]
+struct HelperProgress {
+    seen: HashMap<String, (String, std::time::Instant)>,
+}
+
+impl HelperProgress {
+    fn admit(&mut self, frame: &Value) -> bool {
+        let payload = &frame["payload"];
+        match frame["type"].as_str() {
+            Some("subagent_lifecycle") => {
+                if let Some(id) = card_text(&payload["id"], 96) {
+                    self.seen.remove(&id);
+                }
+                true
+            }
+            Some("subagent_progress") => {
+                let progress = &payload["progress"];
+                let (Some(id), Some(tool)) = (
+                    card_text(&progress["id"], 96),
+                    card_text(&progress["currentTool"], 64),
+                ) else {
+                    return false;
+                };
+                if progress["status"] != "running" {
+                    return false;
+                }
+                if let Some((last, time)) = self.seen.get(&id) {
+                    if last == &tool || time.elapsed() < Duration::from_secs(2) {
+                        return false;
+                    }
+                } else if self.seen.len() >= 128 {
+                    return false;
+                }
+                self.seen.insert(id, (tool, std::time::Instant::now()));
+                true
+            }
+            _ => true,
+        }
+    }
+}
 /// Translate one OMP RPC JSONL event frame into zero or more normalized Eva Work Session events.
 pub fn translate_omp_frame(frame: &Value) -> Vec<NormalizedEvent> {
     let Some(frame_type) = frame.get("type").and_then(Value::as_str) else {
@@ -1204,6 +1403,8 @@ pub fn translate_omp_frame(frame: &Value) -> Vec<NormalizedEvent> {
     let mut out = Vec::new();
 
     match frame_type {
+        "message_end" | "irc_message" => return display_cards(frame),
+        "subagent_lifecycle" | "subagent_progress" => out.extend(helper_event(frame)),
         "message_update" => {
             let msg_id = frame.get("messageId").and_then(Value::as_str);
             if let Some(ev) = frame.get("assistantMessageEvent") {
@@ -1737,6 +1938,7 @@ impl OmpRpcClient {
                 let mut reader = BufReader::new(stdout);
                 let mut decoder = FrameDecoder::new();
                 let mut ready_opt = Some(ready_tx);
+                let mut helpers = HelperProgress::default();
                 let mut line = String::new();
 
                 loop {
@@ -1787,6 +1989,9 @@ impl OmpRpcClient {
                                         continue;
                                     }
                                 }
+                            }
+                            if !helpers.admit(&frame) {
+                                continue;
                             }
                             for norm in translate_omp_frame(&frame) {
                                 let _ = ev_tx.send(norm);
@@ -1867,6 +2072,25 @@ impl OmpRpcClient {
             .await;
         let _ = client.request(|id| cmd_set_ask_dialog(id, true)).await;
 
+        // Older RPC servers do not advertise a feature list. Check the read-only
+        // roster first. No raw child stream, subscription change on disk, or extra CLI.
+        if client.protocol_version == 2
+            && client
+                .request_with_timeout(
+                    |id| json!({"id":id, "type":"get_subagents"}),
+                    Duration::from_millis(750),
+                )
+                .await
+                .is_ok_and(|data| data["subagents"].is_array())
+        {
+            let _ = client
+                .request_with_timeout(
+                    |id| json!({"id":id, "type":"set_subagent_subscription","level":"progress"}),
+                    Duration::from_millis(750),
+                )
+                .await;
+        }
+
         Ok((client, event_rx))
     }
 
@@ -1909,6 +2133,14 @@ impl OmpRpcClient {
     }
 
     async fn request(&self, build: impl FnOnce(&str) -> Value) -> Result<Value, String> {
+        self.request_with_timeout(build, COMMAND_TIMEOUT).await
+    }
+
+    async fn request_with_timeout(
+        &self,
+        build: impl FnOnce(&str) -> Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
         let id = self.next_req_id();
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id.clone(), tx);
@@ -1917,10 +2149,12 @@ impl OmpRpcClient {
             self.pending.lock().await.remove(&id);
             return Err(e);
         }
-        let resp = tokio::time::timeout(COMMAND_TIMEOUT, rx)
-            .await
-            .map_err(|_| format!("Timed out waiting for OMP RPC response ({id})"))?
-            .map_err(|_| "OMP RPC response channel closed".to_string())?;
+        let response = tokio::time::timeout(timeout, rx).await;
+        let Ok(response) = response else {
+            self.pending.lock().await.remove(&id);
+            return Err(format!("Timed out waiting for OMP RPC response ({id})"));
+        };
+        let resp = response.map_err(|_| "OMP RPC response channel closed".to_string())?;
         if resp.get("success").and_then(Value::as_bool) == Some(true) {
             Ok(resp.get("data").cloned().unwrap_or(Value::Null))
         } else {
@@ -2045,6 +2279,137 @@ impl OmpRpcClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn omp_display_cards_only_surface_explicit_advice_and_peer_messages() {
+        let mut frame = json!({
+            "type":"message_end",
+            "message":{
+                "role":"custom", "customType":"advisor", "display":true, "attribution":"agent",
+                "content":"omitted", "details":{"notes":[
+                    {"advisor":"Reviewer","severity":"blocker","note":"Cover retries", "turn":3, "turnsAgo":1},
+                    {"note":"Keep it small","severity":"omitted","trace":"omitted"},
+                    {"note":"   "}
+                ]}
+            }
+        });
+        let result = translate_omp_frame(&frame);
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0].kind, "status");
+        assert_eq!(result[0].payload["state"], "advisor_note");
+        assert_eq!(result[0].payload["text"], "Cover retries");
+        assert_eq!(result[0].payload["detail"]["turns_ago"], 1);
+        assert_eq!(result[0].payload["detail"]["advisor"], "Reviewer");
+        assert_eq!(result[0].payload["detail"]["severity"], "blocker");
+        assert!(!serde_json::to_string(&result).unwrap().contains("omitted"));
+        frame["type"] = json!("message_start");
+        assert!(translate_omp_frame(&frame).is_empty());
+        frame["type"] = json!("message_end");
+        frame["message"]["display"] = json!(false);
+        assert!(translate_omp_frame(&frame).is_empty());
+        let mut peer = json!({"type":"irc_message","message":{
+            "role":"custom","customType":"irc:incoming","display":true,"attribution":"agent",
+            "details":{"from":"reviewer","id":"m2","replyTo":"m1","message":"Tested."}
+        }});
+        let reply = &translate_omp_frame(&peer)[0].payload;
+        assert_eq!(reply["state"], "helper_message");
+        assert_eq!(reply["detail"]["reply_to"], "m1");
+        assert_eq!(reply["detail"]["to"], "main");
+        peer["message"]["customType"] = json!("irc:relay");
+        peer["message"]["details"] = json!({"from":"test","to":"build","body":"Ready?"});
+        let relay = &translate_omp_frame(&peer)[0].payload;
+        assert_eq!(relay["detail"]["to"], "build");
+        assert_eq!(relay["text"], "Ready?");
+        peer["message"]["details"]["body"] = json!("password=example");
+        assert!(translate_omp_frame(&peer).is_empty());
+        peer["message"]["details"]["body"] = json!("Ready?");
+        peer["message"]["display"] = json!(false);
+        assert!(translate_omp_frame(&peer).is_empty());
+        assert_eq!(card_text(&json!("abcd\u{202e}efg"), 4).unwrap(), "abcd…");
+    }
+
+    #[test]
+    fn omp_helper_progress_is_bounded_and_excludes_child_transcripts() {
+        let mut gate = HelperProgress::default();
+        let mut lifecycle = json!({"type":"subagent_lifecycle","payload":{
+            "id":"a","agent":"review","status":"started","description":"Check tests",
+            "parentToolCallId":"c","sessionFile":"omitted"
+        }});
+        let start = &translate_omp_frame(&lifecycle)[0].payload;
+        assert_eq!(start["state"], "helper_start");
+        assert_eq!(start["detail"]["parent_tool_call_id"], "c");
+        assert!(!start.to_string().contains("omitted"));
+        let progress = json!({"type":"subagent_progress","payload":{
+            "agent":"review","task":"omitted","progress":{
+                "id":"a","status":"running","currentTool":"read","toolCount":3,
+                "recentOutput":["omitted"],"currentToolArgs":"omitted","assignment":"omitted"
+            }
+        }});
+        assert!(gate.admit(&progress));
+        assert!(!gate.admit(&progress));
+        let update = &translate_omp_frame(&progress)[0].payload;
+        assert_eq!(update["detail"]["tool_count"], 3);
+        assert_eq!(update["text"], "read");
+        assert!(!update.to_string().contains("omitted"));
+        assert!(translate_omp_frame(&json!({"type":"subagent_event","payload":{
+            "id":"a","event":{"type":"message_update","assistantMessageEvent":{
+                "type":"thinking_delta","delta":"omitted"
+            }}
+        }})).is_empty());
+        lifecycle["payload"]["status"] = json!("failed");
+        assert!(gate.admit(&lifecycle));
+        assert!(gate.seen.is_empty());
+        let done = &translate_omp_frame(&lifecycle)[0].payload;
+        assert_eq!(done["state"], "helper_done");
+        assert_eq!(done["detail"]["status"], "failed");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn omp_progress_subscription_requires_a_supported_roster() {
+        let dir = std::env::temp_dir().join(format!("eva-omp-roster-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = write_script(
+            &dir,
+            "fake-omp",
+            r#"#!/bin/sh
+printf '%s\n' '{"type":"ready","supportedProtocolVersions":[1,2]}'
+subscribed=false
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  result='{}'
+  case "$line" in
+    *negotiate_protocol*) result='{"protocolVersion":2}' ;;
+    *get_subagents*)
+      case "$1" in
+        old) printf '{"type":"response","id":"%s","success":false,"error":"unknown command"}\n' "$id"; continue ;;
+        silent) continue ;;
+        *) result='{"subagents":[]}' ;;
+      esac ;;
+    *set_subagent_subscription*)
+      case "$line" in *'"level":"progress"'*) subscribed=true ;; *) exit 2 ;; esac ;;
+    *get_state*) result="{\"subscribed\":$subscribed}" ;;
+  esac
+  printf '{"type":"response","id":"%s","success":true,"data":%s}\n' "$id" "$result"
+done
+"#,
+        );
+        for server in ["modern", "old", "silent"] {
+            let mut command = std::process::Command::new(&script);
+            command.arg(server);
+            let (client, _rx) = tokio::time::timeout(
+                Duration::from_secs(8),
+                OmpRpcClient::spawn_command(command),
+            )
+            .await
+            .expect("an unsupported optional RPC command must not hang startup")
+            .unwrap();
+            assert_eq!(client.get_state().await.unwrap()["subscribed"], server == "modern");
+            assert!(client.pending.lock().await.is_empty());
+            client.kill().await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn frame_decoder_reassembles_v2_chunks_and_rejects_corruption() {

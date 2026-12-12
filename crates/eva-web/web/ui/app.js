@@ -165,6 +165,7 @@ import {
 import { phoneCountdownText, renderSettings } from "./view-settings.js";
 import { renderTemplates } from "./view-templates.js";
 import { renderSessions } from "./view-sessions.js";
+import { renderWatch, stopWatch } from "./view-watch.js";
 import { renderWork, stopWork } from "./view-work.js";
 import {
   AnsiScreenBuffer,
@@ -1083,6 +1084,7 @@ async function connectPendingPairCode() {
 }
 
 function showSignIn(message = "") {
+  stopWatch();
   state.needsSignIn = true;
   $("main-content").hidden = true;
   $("signin-view").hidden = false;
@@ -1238,6 +1240,7 @@ function refreshCurrentView() {
 }
 
 const PALETTE_ITEMS = [
+  { id: "view-watch-factory", group: "Tool", label: "Watch factory", hint: "Live agents", href: "#/watch-factory", minLevel: "chat", keywords: "monitor tmux projects live runs demo" },
   { id: "view-chat", group: "Space", label: "Chat", hint: "Quick questions and small jobs", href: "#/", minLevel: "chat", keywords: "messages conversation g c" },
   { id: "view-work", group: "Space", label: "Work", hint: "Coding sessions in your projects", href: "#/work", minLevel: "chat", keywords: "sessions projects agents coding needs you g w" },
   { id: "view-factories", group: "Space", label: "Build", hint: "Larger builds, planned and proved", href: "#/factories", minLevel: "chat", keywords: "factories code pipelines makers proof g b" },
@@ -2145,6 +2148,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
   const { name, params } = state.route;
   if (name !== "terminal") detachTerminalObservers();
   if (name !== "work") stopWork();
+  if (name !== "watch-factory") stopWatch();
   const keptSettingsFocus = name === "settings" ? settingsFocusKey(host) : null;
 
   syncNavCurrent(name);
@@ -2305,6 +2309,14 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
     });
     const sheet = $("chat-threads-sheet");
     if (sheet && sheet.open) renderChatThreadsSheetBody();
+  } else if (name === "watch-factory") {
+    updatePageChrome("Watch factory", "Watch factory");
+    renderWatch(host, params || {}, {
+      onTerminal: (cwd, command = "") => {
+        window.location.hash = "#/terminal";
+        launchTerminalSession("shell", { cwd, command });
+      },
+    });
   } else if (name === "work") {
     updatePageChrome("Work", "Work");
     renderWork(host, {
@@ -3846,6 +3858,11 @@ function stopChatStream() {
 async function sendChatMessage(rawText) {
   const text = String(rawText || "").trim();
   if (!text || state.chatStreaming || state.needsSignIn) return;
+  if (text === "/watch-factory") {
+    state.chatDraft = "";
+    window.location.hash = "#/watch-factory";
+    return;
+  }
 
   if (!state.welcomeDismissed) {
     state.welcomeDismissed = true;
@@ -6587,7 +6604,7 @@ async function handleCloseTerminalSession(sessionId) {
   }
 }
 
-async function launchTerminalSession(presetId = "shell") {
+async function launchTerminalSession(presetId = "shell", handoff = null) {
   if (state.needsSignIn || state.terminalLaunchingPreset) return;
   state.terminalLaunchingPreset = presetId;
   state.terminalError = "";
@@ -6595,6 +6612,7 @@ async function launchTerminalSession(presetId = "shell") {
 
   try {
     const created = await createTerminalSession({
+      ...(handoff?.cwd ? { cwd: handoff.cwd } : {}),
       preset: presetId || "shell",
       cols: 100,
       rows: 28,
@@ -6611,6 +6629,7 @@ async function launchTerminalSession(presetId = "shell") {
       label: (presetMeta && presetMeta.label) || created.shell || presetId || "Shell",
       shell: created.shell || "",
       cwd: created.cwd || "",
+      watchDraft: handoff?.command || "",
       cols,
       rows,
       status: "connecting",
@@ -8456,6 +8475,7 @@ function openPairLink() {
 }
 
 function performSignOut() {
+  stopWatch();
   stopChatStream();
   stopWork();
   setWorkNeedsYouCount(0);
