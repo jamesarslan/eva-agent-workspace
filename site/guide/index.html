@@ -78,7 +78,7 @@ eva setup token --copy</code></pre>
     <p>Open <code>http://127.0.0.1:4310</code> on this computer and paste the code. To use the host’s projects and tools, follow the <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.16.0/docs/hosting.md#use-the-tools-already-installed-on-the-server-server-mode">Docker server setup</a>.</p>
 
     <h2 id="source">Build from source</h2>
-    <p>Use Git and stable Rust. This builds the latest main branch, including Watch factory. For the release, check out the v0.16.0 tag instead.</p>
+    <p>Use Git and stable Rust. This builds the latest main branch, including Watch factory. To build the release, add <code>--branch v0.16.0</code> before the repository URL.</p>
     <pre><code>git clone --depth 1 https://github.com/jamesarslan/eva-agent-workspace.git
 cd eva-agent-workspace
 cargo build --workspace --locked</code></pre>
