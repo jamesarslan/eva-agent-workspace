@@ -57,6 +57,7 @@ mod templates_api;
 mod terminal_api;
 mod tg_format;
 mod wb_plugin;
+mod watch;
 mod work_level_api;
 mod work_policy;
 mod work_sessions;
@@ -2034,6 +2035,11 @@ fn build_router(state: AppState) -> Router {
         ))
         .merge(terminal_api::rest_routes(Arc::clone(&state.cfg), Arc::clone(&state.terminal)))
         .merge(sessions_api::routes(Arc::clone(&state.cfg)))
+        .merge(watch::routes(
+            Arc::clone(&state.cfg),
+            state.db.clone(),
+            normalize_bearer(state.api_bearer.as_deref()).is_some(),
+        ))
         .merge(templates_api::routes(Arc::clone(&state.cfg)))
         .merge(mcp_api::routes(Arc::clone(&state.cfg), state.db.data_dir()))
         .merge(makers_api::routes(Arc::clone(&state.cfg), state.db.data_dir()))
@@ -2053,6 +2059,7 @@ fn build_router(state: AppState) -> Router {
         .route("/", get(index_html))
         .route("/sw.js", get(dashboard_sw))
         .route("/manifest.webmanifest", get(dashboard_manifest))
+        .route("/watch-factory", get(|| async { Redirect::temporary("/app/#/watch-factory") }))
         .route("/app", get(app_redirect))
         .route("/app/", get(app_index))
         .route("/app/{*path}", get(app_asset))

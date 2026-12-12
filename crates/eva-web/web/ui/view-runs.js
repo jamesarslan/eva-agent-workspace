@@ -439,6 +439,7 @@ export function renderRunsList(
     ),
   );
 
+  page.append(el("a", { class: "watch-entry", href: "#/watch-factory", text: "Watch factory  ·  Projects, tmux & saved sessions  →" }));
   if (newRun && newRun.notice && !formOpen) {
     page.append(el("div", { class: "field", id: "new-run-notice" }, notice("ok", newRun.notice, { title: "Run started" })));
   }

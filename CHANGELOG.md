@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- [Watch factory](docs/web.md#watch-factory) groups Work, staged runs, outside agents and saved sessions by project. Try a simulated exchange, replay recorded advisor notes and peer messages, or review a terminal handoff.
+
 ### Changed
 
 - [Work](docs/web.md#work) keeps questions and approvals visible while you search or filter sessions. In [Build](docs/web.md#factories), filter proofs by result and expand a record to see the checks.

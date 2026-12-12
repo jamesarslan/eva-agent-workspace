@@ -1610,6 +1610,7 @@ export function renderPlugins(
     ),
   );
 
+  page.append(el("a", { class: "watch-entry", href: "#/watch-factory", text: "Built in  ·  /watch-factory  ·  Watch agents by project  →" }));
   if (loading && !pluginsData && !kitsData) {
     const loadPanel = panel("Loading plugins");
     loadPanel.body.append(skeleton(5, "plugins"));

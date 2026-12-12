@@ -1142,6 +1142,8 @@ export function renderTerminal(
       type: "text",
       class: "terminal-mobile-input",
       id: "terminal-mobile-input",
+      value: activeSession.watchDraft || "",
+      on: { input: (ev) => { activeSession.watchDraft = ev.target.value; } },
       disabled: activeSession.status !== "connected",
       placeholder:
         activeSession.status === "connected"
@@ -1158,6 +1160,7 @@ export function renderTerminal(
             ev.preventDefault();
             if (!activeSession || activeSession.status !== "connected") return;
             const val = mobileInput.value;
+            activeSession.watchDraft = "";
             mobileInput.value = "";
             if (onSendInput) onSendInput(activeSession.id, val + "\r");
           },
@@ -1172,7 +1175,11 @@ export function renderTerminal(
       }),
     );
 
-    frame.append(screenWrap, mobileForm);
+    frame.append(screenWrap);
+    if (activeSession.watchDraft) {
+      frame.append(el("small", { class: "hint", text: "Review this command and the working folder before sending." }));
+    }
+    frame.append(mobileForm);
 
     // Keep scrolled to bottom and observe resize for live PTY dimensions
     window.requestAnimationFrame(() => {

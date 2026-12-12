@@ -75,6 +75,23 @@ The **Work** view (`#/work`, health feature `work_sessions`) replaces manual tmu
 
 ![Work shows two pending requests above the session filters](images/work.png)
 
+## Watch factory
+
+Open **Watch factory** from Work, Runs or Plugins, or type `/watch-factory` in Chat. **Demo** walks through a sample bug from the first question to a human checkpoint. It sends nothing to running agents.
+
+In **Live**, choose a project and select a desk or session. **New task** opens the Work launcher with your brief ready to review. Filter by folder, task or agent. The floor shows six desks at a time. Selecting a later row brings it onto the floor.
+
+- **Work** streams a session. Queue a follow-up, steer the current turn or interrupt it. Open Work to answer questions and review approvals. When OMP supplies displayable advisor notes or peer messages, Eva includes them in local session history. **Replay exchange** shows the recorded sender and recipient on two desks. It never grants approval.
+- **Staged runs** show the current step and the stages reported by the run. Open a run for its evidence.
+- **Outside Eva** finds recognized agent processes on the same Mac or Linux host, inside the selected project. A separately registered subproject has its own scope. Discovery requires sign-in and an enabled terminal. Interpreter wrappers, containers and custom tmux sockets can prevent detection.
+- **Saved sessions** shows recent history for that folder. Select a session to read its turns. Review the resume command in Terminal after checking that the original agent has stopped.
+
+For agents you start yourself, use a dedicated pane such as `tmux new-session -s sample-work omp` in the project folder. On a verified dedicated pane, **Send** types the prompt and presses Enter. Check the visible screen first, especially if someone else is using the pane. **Interrupt** asks for confirmation. A shell-launched agent may allow preview only. **Review tmux attach** prepares an editable Terminal command that shares the session when you send it. A process without a verified pane shows metadata only.
+
+Terminal output may contain private information. Eva reads it only when you select a verified agent. You can disable outside discovery or hide the floor in **Settings → Chat engine & FreeHand → Live monitor** at the Work level. These preferences apply to the current browser.
+
+![A simulated exchange between the builder and tester on the factory floor](images/watch-factory.png)
+
 ## Runs
 
 The Runs view lists background Workbench runs grouped by All, Active, Needs attention, and Finished. When remote computers are paired over SSH, a **machine switcher** lets you view runs on this computer, a specific paired machine, or all machines together, with a machine badge on remote runs. Selecting a run shows its stage timeline, live progress steps, and why a run is waiting for approval or held back.

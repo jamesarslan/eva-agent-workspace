@@ -1,3 +1,4 @@
+import { watchSettings } from "./watch-sources.js";
 // Settings view: How much to show, Appearance, Connection, Phone, Safety level, who does the work,
 // the models in order, Setup guide, and About.
 
@@ -2223,7 +2224,7 @@ function buildHarnessPanel(props) {
   p.body.append(
     el("p", {
       class: "hint",
-      text: "Choose which engine drives Chat and Planning turns. Changes take effect immediately without restarting Eva.",
+      text: "Choose an engine for Chat and Planning. Work uses the agent and preset you pick at launch.",
     }),
   );
 
@@ -2275,7 +2276,7 @@ function buildHarnessPanel(props) {
       ),
     );
   }
-  p.body.append(engineGroup);
+  p.body.append(engineGroup, watchSettings());
 
   const connectedAgentsBlock = buildConnectedAgentsOverview(data.available_agents);
   if (connectedAgentsBlock) {
@@ -2284,6 +2285,11 @@ function buildHarnessPanel(props) {
 
   // FreeHand status badges
   const fhSignedIn = Boolean(fh.logged_in || fh.vertex_configured);
+  const freehandPanel = el("details", {
+    class: "wf-freehand",
+    open: formState.chat_engine === "freehand" || Boolean(freehandSwitchError || freehandCallbackError || freehandLimitError),
+  }, el("summary", { text: "FreeHand · Account, provider & model" }));
+  p.body.append(freehandPanel);
   const badges = el(
     "div",
     { class: "harness-status-row", id: "settings-freehand-status" },
@@ -2305,10 +2311,10 @@ function buildHarnessPanel(props) {
         )
       : null,
   );
-  p.body.append(badges);
+  freehandPanel.append(badges);
 
   if (fh.status_line) {
-    p.body.append(el("p", { class: "hint", text: fh.status_line }));
+    freehandPanel.append(el("p", { class: "hint", text: fh.status_line }));
   }
 
   const effectiveConnections =
@@ -2334,7 +2340,7 @@ function buildHarnessPanel(props) {
     onToggle: onToggleFreehandSwitchOnLimit,
   });
   if (limitBlock) {
-    p.body.append(limitBlock);
+    freehandPanel.append(limitBlock);
   }
 
   const connectionsBlock = buildFreehandConnectionsBlock({
@@ -2359,11 +2365,11 @@ function buildHarnessPanel(props) {
     onRelayCallback: onRelayFreehandCallback,
   });
   if (connectionsBlock) {
-    p.body.append(connectionsBlock);
+    freehandPanel.append(connectionsBlock);
   }
 
   if ((!fh.available || !fh.has_acp) && typeof fh.install_hint === "string" && fh.install_hint.trim()) {
-    p.body.append(
+    freehandPanel.append(
       el(
         "div",
         { class: "harness-hint-box" },
@@ -2479,15 +2485,17 @@ function buildHarnessPanel(props) {
     ),
   );
 
-  const grid = el(
-    "div",
-    { class: "harness-config-grid" },
+  p.body.append(
     el(
       "div",
       { class: "field" },
       el("label", { class: "field-label", attrs: { for: "settings-chat-mode" }, text: "Default chat mode" }),
       chatModeSelect,
     ),
+  );
+  const grid = el(
+    "div",
+    { class: "harness-config-grid" },
     el(
       "div",
       { class: "field" },
@@ -2514,9 +2522,10 @@ function buildHarnessPanel(props) {
       effortSelect,
     ),
   );
-  p.body.append(grid);
 
-  p.body.append(
+  freehandPanel.append(grid);
+
+  freehandPanel.append(
     el(
       "div",
       { class: "plugin-setup-checks" },

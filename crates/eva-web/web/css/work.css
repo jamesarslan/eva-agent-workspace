@@ -594,6 +594,13 @@ a.work-project-name:focus-visible {
   line-height: 1.45;
 }
 
+.work-dialog[data-work-dialog="launcher"] .work-dialog-actions {
+  position: sticky;
+  bottom: calc(-1 * var(--space-6));
+  background: var(--surface);
+  padding-block: var(--space-5);
+}
+
 .work-dialog-actions {
   display: flex;
   flex-wrap: wrap;
@@ -1429,9 +1436,83 @@ details.work-tool > .work-tool-summary:hover {
 /* Composer                                                            */
 /* ------------------------------------------------------------------ */
 
+.work-monitor {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.work-stage {
+  min-width: 0;
+  flex: 1;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  line-height: 1.5;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.work-stage::before {
+  content: "";
+  display: inline-block;
+  vertical-align: middle;
+  width: var(--space-4);
+  height: var(--space-4);
+  margin-right: var(--space-4);
+  border-radius: 50%;
+  background: var(--text-faint);
+}
+
+.work-stage[data-tone="live"]::before {
+  background: var(--ok);
+}
+
+.work-stage[data-tone="warn"] {
+  color: var(--warn-text);
+}
+
+.work-stage[data-tone="warn"]::before {
+  background: var(--warn);
+}
+
+.work-monitor button[hidden] {
+  display: none;
+}
+
+.work-monitor button {
+  flex-shrink: 0;
+}
+
+/* Keep controls in reach while reading history. Leave room for the keyboard and approvals. */
+@media (min-height: 600px) {
+  .work-composer {
+    position: sticky;
+    bottom: var(--space-3);
+    z-index: 1;
+    box-shadow: var(--shadow-1);
+  }
+
+  .work-pending-cards > * {
+    scroll-margin-bottom: min(42dvh, 20rem);
+  }
+}
+
+@media (min-width: 1180px) {
+  .work-session-layout > .work-side {
+    position: sticky;
+    top: var(--space-4);
+    max-height: calc(100dvh - 9rem);
+    overflow: auto;
+  }
+}
+
 .work-composer {
   display: grid;
-  gap: var(--space-4);
+  gap: var(--space-3);
   padding: var(--space-5);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-2xl);
@@ -1440,6 +1521,8 @@ details.work-tool > .work-tool-summary:hover {
 }
 
 .work-queue-bar {
+  max-height: 14dvh;
+  overflow: auto;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -1898,11 +1981,16 @@ details.work-tool > .work-tool-summary:hover {
     margin-left: var(--space-4);
   }
 
+  .work-composer-hint {
+    display: none;
+  }
+
   .work-composer-actions {
     align-items: stretch;
   }
 
   .work-composer-btns {
+    gap: var(--space-2);
     width: 100%;
     justify-content: flex-end;
   }

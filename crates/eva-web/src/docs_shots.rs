@@ -176,6 +176,16 @@ pub const DOC_SHOTS: &[DocShot] = &[
         verify_logo_and_no_error: true,
     },
     DocShot {
+        file: "watch-factory.png",
+        view: Some("watch-factory"),
+        route: "#/watch-factory?demo=1",
+        dark: false,
+        width: DESKTOP_WIDTH,
+        height: DESKTOP_HEIGHT,
+        require_signin: false,
+        verify_logo_and_no_error: true,
+    },
+    DocShot {
         file: "work-session.png",
         view: None,
         route: "#/work/s/ws_demo1",

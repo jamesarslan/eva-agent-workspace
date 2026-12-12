@@ -72,6 +72,7 @@ export const ROUTE_MIN_LEVEL = {
   "first-steps": "chat",
   chat: "chat",
   work: "chat",
+  "watch-factory": "chat",
   factories: "chat",
   templates: "chat",
   models: "chat",
@@ -131,6 +132,7 @@ export function parseHash(rawHash) {
   }
   const parts = pathPart.split("/").filter(Boolean);
   if (!parts.length) return { name: "chat", params: queryParams };
+  if (parts[0] === "watch-factory") return { name: "watch-factory", params: queryParams };
   if (parts[0] === "work") {
     if (parts[1] === "s" && parts[2]) {
       return { name: "work", params: { ...queryParams, session: decodeURIComponent(parts[2]) } };
