@@ -1083,55 +1083,19 @@ function buildFactoryCard(factory, props) {
           "div",
           { class: "factory-card-actions" },
           el("button", {
-            class: "btn sm primary",
+            class: "btn sm",
             type: "button",
             text: isGraphOpen ? "Graph open" : "Open graph",
             attrs: { "data-action": "open-graph", "data-factory": factory.name },
             on: { click: () => props.onOpenGraph(factory.name) },
           }),
           el("button", {
-            class: "btn sm",
+            class: "btn sm primary",
             type: "button",
-            text: "Run a task",
-            attrs: { "data-action": "run-task", "data-factory": factory.name },
+            text: runPanelName === factory.name ? "Hide task" : "Run a task",
+            attrs: { "data-action": "run-task", "data-factory": factory.name, "aria-expanded": String(runPanelName === factory.name) },
             on: { click: () => props.onToggleRunPanel(factory.name) },
           }),
-          el("button", {
-            class: "btn sm",
-            type: "button",
-            text: "Change level",
-            attrs: { "data-action": "change-level", "data-factory": factory.name },
-            on: { click: () => props.onToggleLevelPanel(factory) },
-          }),
-          confirmDeleteName === factory.name
-            ? el(
-                "span",
-                { class: "factory-inline-row" },
-                el("button", {
-                  class: "btn sm danger",
-                  type: "button",
-                  text: deletingName === factory.name ? "Deleting…" : "Confirm delete",
-                  attrs: {
-                    "data-action": "confirm-delete-factory",
-                    "data-factory": factory.name,
-                    disabled: deletingName === factory.name ? "" : null,
-                  },
-                  on: { click: () => props.onDeleteFactory(factory.name) },
-                }),
-                el("button", {
-                  class: "btn sm quiet",
-                  type: "button",
-                  text: "Cancel",
-                  on: { click: () => props.onCancelDelete() },
-                }),
-              )
-            : el("button", {
-                class: "btn sm quiet",
-                type: "button",
-                text: "Delete",
-                attrs: { "data-action": "delete-factory", "data-factory": factory.name },
-                on: { click: () => props.onAskDelete(factory.name) },
-              }),
         ),
   );
 
@@ -1147,7 +1111,54 @@ function buildFactoryCard(factory, props) {
     el("span", { text: checksSummary }),
   );
 
-  card.append(head, meta);
+  // Keep the safety level in view and group setup changes with their context.
+  const settings = el("details", { class: "factory-settings" },
+    el("summary", { text: "Setup", attrs: { "aria-label": "Setup for " + factory.name } }),
+    meta,
+  );
+  if (!isRemote) {
+    settings.append(el(
+      "div",
+      { class: "factory-settings-actions" },
+      el("button", {
+        class: "btn sm",
+        type: "button",
+        text: "Change level",
+        attrs: { "data-action": "change-level", "data-factory": factory.name },
+        on: { click: () => props.onToggleLevelPanel(factory) },
+      }),
+      confirmDeleteName === factory.name
+        ? el(
+            "span",
+            { class: "factory-inline-row" },
+            el("button", {
+              class: "btn sm danger",
+              type: "button",
+              text: deletingName === factory.name ? "Deleting…" : "Confirm delete",
+              attrs: {
+                "data-action": "confirm-delete-factory",
+                "data-factory": factory.name,
+                disabled: deletingName === factory.name ? "" : null,
+              },
+              on: { click: () => props.onDeleteFactory(factory.name) },
+            }),
+            el("button", {
+              class: "btn sm quiet",
+              type: "button",
+              text: "Cancel",
+              on: { click: () => props.onCancelDelete() },
+            }),
+          )
+        : el("button", {
+            class: "btn sm quiet",
+            type: "button",
+            text: "Delete",
+            attrs: { "data-action": "delete-factory", "data-factory": factory.name },
+            on: { click: () => props.onAskDelete(factory.name) },
+          }),
+    ));
+  }
+  card.append(head, settings);
   const cardLevelNote = levelNote(factory.level_note);
   if (cardLevelNote) {
     cardLevelNote.dataset.levelNote = factory.name;
@@ -1904,17 +1915,17 @@ function buildProofCard(entry) {
   badge.dataset.proofStatusBadge = info.status;
 
   const head = el(
-    "div",
+    "span",
     { class: "proof-card-head" },
     el(
-      "div",
+      "span",
       { class: "proof-card-title-row" },
       badge,
       factoryName ? el("span", { class: "proof-card-factory", text: factoryName }) : null,
-      el("span", { class: "proof-card-run", text: runId }),
+      factoryName ? null : el("span", { class: "proof-card-run", text: runId }),
     ),
     el(
-      "div",
+      "span",
       { class: "proof-card-meta" },
       shortSha ? el("code", { class: "proof-sha", text: shortSha, attrs: { title: fullSha } }) : null,
       createdAt ? el("span", { class: "proof-time", text: formatDateTime(createdAt) || String(createdAt) }) : null,
@@ -1922,13 +1933,16 @@ function buildProofCard(entry) {
   );
 
   const card = el(
-    "article",
+    "details",
     {
       class: "proof-card is-" + info.status,
       attrs: { "data-proof-status": info.status, "data-run-id": runId },
     },
-    head,
-    summary ? el("p", { class: "proof-summary", text: summary }) : null,
+    el("summary", { class: "proof-toggle" },
+      head,
+      summary ? el("span", { class: "proof-summary", text: summary }) : null,
+    ),
+    factoryName ? el("span", { class: "proof-card-run", text: runId }) : null,
   );
 
   if (reasons.length) {
@@ -2033,7 +2047,7 @@ function buildProofCard(entry) {
   return card;
 }
 
-function buildProofLedgerPanel(props) {
+function buildProofLedgerPanel(props, previous) {
   const proofs = props.proofsData && Array.isArray(props.proofsData.proofs) ? props.proofsData.proofs : [];
   const p = panel("Proof ledger", {
     id: "factory-proof-ledger",
@@ -2072,15 +2086,46 @@ function buildProofLedgerPanel(props) {
       el("p", {
         class: "muted proof-ledger-note",
         id: "proof-ledger-empty",
-        text: "No proof records yet. Run a code factory with proof checking enabled to record verified evidence here.",
+        text: "Enable proof checking on a task to see its results here.",
       }),
     );
     return p.el;
   }
 
   const list = el("div", { class: "proof-ledger-list", id: "proof-ledger-list" });
+  const counts = new Map();
   for (const item of proofs) {
-    list.append(buildProofCard(item));
+    const card = buildProofCard(item);
+    const status = card.dataset.proofStatus;
+    counts.set(status, (counts.get(status) || 0) + 1);
+    card.open = previous.expanded.has(card.dataset.runId);
+    list.append(card);
+  }
+  const filters = el("div", {
+    class: "proof-filters",
+    attrs: { role: "group", "aria-label": "Filter proof records" },
+  });
+  const select = (status) => {
+    for (const btn of filters.children) {
+      btn.setAttribute("aria-pressed", String(status === btn.dataset.proofFilter));
+    }
+    for (const card of list.children) {
+      card.hidden = status !== "all" && status !== card.dataset.proofStatus;
+    }
+  };
+  if (counts.size > 1) {
+    for (const status of ["all", "failed", "unproven", "verified"]) {
+      if (status !== "all" && !counts.has(status)) continue;
+      const label = status === "all" ? "All" : proofStatusInfo(status).label;
+      filters.append(el("button", {
+        type: "button",
+        class: "focus-filter",
+        attrs: { "data-proof-filter": status },
+        on: { click: () => select(status) },
+      }, label, counts.has(status) ? el("span", { class: "filter-count", text: counts.get(status) }) : null));
+    }
+    select(counts.has(previous.status) ? previous.status : "all");
+    p.body.append(filters);
   }
   p.body.append(list);
   return p.el;
@@ -2176,6 +2221,13 @@ function buildImportDrawer(props) {
 }
 
 export function renderFactories(host, props) {
+  // Preserve open records and filters on data refresh, without persistent
+  // storage or carrying choices between workspaces.
+  const previous = {
+    expanded: new Set(Array.from(host.querySelectorAll(".proof-card[open]"), (card) => card.dataset.runId)),
+    status: host.querySelector('[data-proof-filter][aria-pressed="true"]')?.dataset.proofFilter,
+    setup: new Set(Array.from(host.querySelectorAll(".factory-settings[open]"), (item) => item.parentElement.dataset.factoryName)),
+  };
   clear(host);
 
   const root = el("div", { class: "view factories-view", attrs: { "data-loaded": props.loading ? "false" : "true" } });
@@ -2184,15 +2236,7 @@ export function renderFactories(host, props) {
   const head = el(
     "div",
     { class: "factories-head" },
-    el(
-      "div",
-      { class: "factories-head-copy" },
-      el("h1", { class: "title", text: "Build" }),
-      el("p", {
-        class: "lede factories-subtitle",
-        text: "Larger builds that a team of agents plans, checks and proves.",
-      }),
-    ),
+    el("h1", { class: "title", text: "Build" }),
     el(
       "div",
       { class: "factories-head-actions" },
@@ -2200,14 +2244,15 @@ export function renderFactories(host, props) {
         class: "btn",
         type: "button",
         id: "factory-import-open",
-        text: importOpen ? "Hide import" : "Import existing folder",
+        text: importOpen ? "Hide import" : "Import folder",
         on: { click: () => props.onToggleImport && props.onToggleImport() },
       }),
       el("button", {
-        class: props.wizard.open || importOpen ? "btn" : "btn primary",
+        class: props.wizard.open || importOpen || props.data?.factories?.length ? "btn" : "btn primary",
         type: "button",
         id: "factory-create-open",
-        text: props.wizard.open ? "Hide wizard" : "Create a code factory",
+        hidden: !props.wizard.open && !props.error && props.data?.factories?.length === 0,
+        text: props.wizard.open ? "Hide wizard" : "New factory",
         on: { click: () => props.onToggleWizard() },
       }),
     ),
@@ -2260,7 +2305,7 @@ export function renderFactories(host, props) {
   }
   const factories = props.data && Array.isArray(props.data.factories) ? props.data.factories : [];
 
-  if (!factories.length && !props.error) {
+  if (!factories.length && !props.error && !props.wizard.open) {
     root.append(
       el(
         "section",
@@ -2268,7 +2313,7 @@ export function renderFactories(host, props) {
         el("h2", { class: "factories-empty-title", text: "No code factories yet" }),
         el("p", {
           class: "factories-empty-text",
-          text: "A code factory links one code folder to a repeatable pipeline: Eva looks at the folder, proves your checks pass, and runs tasks through clear steps with your chosen level of oversight.",
+          text: "A code factory runs tasks in one folder using your checks and approval rules.",
         }),
         el(
           "div",
@@ -2286,17 +2331,18 @@ export function renderFactories(host, props) {
   } else if (factories.length) {
     const list = el("div", { class: "factories-list", id: "factories-list" });
     for (const factory of factories) {
-      list.append(
-        buildFactoryCard(factory, {
-          ...props,
-          actionError: (props.actionErrorsByName && props.actionErrorsByName[factory.name]) || "",
-        }),
-      );
+      const card = buildFactoryCard(factory, {
+        ...props,
+        actionError: (props.actionErrorsByName && props.actionErrorsByName[factory.name]) || "",
+      });
+      card.querySelector(".factory-settings").open =
+        previous.setup.has(factory.name) || props.confirmDeleteName === factory.name || props.levelPanelName === factory.name;
+      list.append(card);
     }
     root.append(list);
   }
 
-  root.append(buildProofLedgerPanel(props));
+  root.append(buildProofLedgerPanel(props, previous));
 
   if (!props.makersUnavailable) {
     root.append(buildMakersPanel(props));

@@ -994,6 +994,46 @@ fn work_hub_projects_launcher_and_options_in_headless_browser() {
       if (!notesRow.includes(expected)) issues.push("notes-app row missing " + expected);
     }
 
+    // One session may have several pending requests. Session filters never
+    // filter the requests out, and search composes with the status choice.
+    const working = document.querySelector('[data-work-filter="working"]');
+    const lookup = document.querySelector(".work-find");
+    const compact = document.querySelector(".work-status-select");
+    const shownIds = () => Array.from(document.querySelectorAll(".work-session-row"))
+      .map((row) => row.dataset.sessionId).join(",");
+    if (!working || !lookup || !compact) {
+      issues.push("session filters or search missing");
+    } else {
+      working.click();
+      if (shownIds() !== "ws_work1" || compact.value !== "working" || working.getAttribute("aria-pressed") !== "true") {
+        issues.push("working filter should only show the running session");
+      }
+      if (document.querySelectorAll(".work-needs-item").length !== 2) {
+        issues.push("the working filter hid a pending request");
+      }
+      lookup.value = "EXAMPLE-API";
+      lookup.dispatchEvent(new Event("input"));
+      if (shownIds() || !textOf(".work-groups-slot").includes("Clear filters")) {
+        issues.push("no matches should offer to clear the filters");
+      }
+      compact.value = "waiting";
+      compact.dispatchEvent(new Event("change"));
+      if (shownIds() !== "ws_demo1" || working.getAttribute("aria-pressed") !== "false") {
+        issues.push("compact status filter or project search did not work");
+      }
+      compact.value = "all";
+      compact.dispatchEvent(new Event("change"));
+      lookup.value = "Claude Code";
+      lookup.dispatchEvent(new Event("input"));
+      if (!shownIds().split(",").includes("ws_demo2")) issues.push("search did not match agent");
+      lookup.value = "no matching project here";
+      lookup.dispatchEvent(new Event("input"));
+      document.querySelector(".work-groups-slot button")?.click();
+      if (lookup.value || compact.value !== "all" || document.activeElement !== lookup || !shownIds().includes("ws_work1")) {
+        issues.push("clearing filters did not restore the session list and search focus");
+      }
+    }
+
     // Project options: the sandbox switch says what it does.
     document.querySelector('[data-project-options="p_web"]')?.click();
     const optDlg = await waitForState(

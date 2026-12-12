@@ -21,7 +21,7 @@
   height: 100dvh;
   min-width: 0;
   padding: var(--space-7) var(--space-5) var(--space-6);
-  background: var(--surface-sunken);
+  background: var(--surface);
   border-right: 1px solid var(--border);
   overflow: hidden auto;
 }
@@ -30,7 +30,7 @@
   display: flex;
   align-items: center;
   gap: var(--space-4);
-  padding: 0 var(--space-3);
+  padding: 0 var(--space-5);
   font-size: var(--text-xl);
   font-weight: var(--weight-strong);
   letter-spacing: -0.03em;
@@ -80,7 +80,7 @@
   gap: var(--space-4);
   padding: 0 var(--page-pad);
   border-bottom: 1px solid var(--border);
-  background: var(--bg);
+  background: var(--surface);
   position: relative;
   z-index: var(--z-header);
   min-width: 0;
@@ -116,24 +116,21 @@
   display: inline-flex;
   align-items: center;
   gap: var(--space-3);
-  padding: 4px 10px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-pill);
-  background: var(--surface);
+  padding: var(--space-2) var(--space-4);
   color: var(--text-muted);
   font-size: var(--text-sm);
   white-space: nowrap;
 }
 
-.header-jump-btn {
-  border: 1px solid var(--border);
-  background: var(--surface);
+.btn.header-jump-btn {
+  border-color: var(--border);
+  background: var(--bg);
   color: var(--text-muted);
   padding: 3px 8px;
   gap: var(--space-2);
 }
 
-.header-jump-btn:hover {
+.btn.header-jump-btn:hover {
   border-color: var(--border-strong);
   color: var(--text);
 }
@@ -633,5 +630,9 @@
   .bar-item {
     font-size: var(--text-xs);
     padding: var(--space-2) var(--space-1);
+  }
+
+  #bar-first-steps {
+    flex-grow: 1.3;
   }
 }

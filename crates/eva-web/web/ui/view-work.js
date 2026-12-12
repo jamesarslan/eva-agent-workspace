@@ -1,7 +1,7 @@
 // Work space: live project sessions hub (#/work, #/work/p/:project) and session screen (#/work/s/:id).
 
 import { announce, clear, el, formatDateTime, shortRunTitle } from "./dom.js";
-import { chip, commandBox, empty, kv, mark, notice, skeleton } from "./components.js";
+import { chip, commandBox, empty, icon, kv, mark, notice, skeleton } from "./components.js";
 import { renderMarkdown } from "./markdown.js";
 import {
   answerWorkSessionQuestion,
@@ -468,7 +468,7 @@ function mountHubShell(host) {
   const heading = el("h1", { class: "title", text: "Work" });
   const lede = el("p", { class: "lede work-lede", text: WORK_LEDE });
   const summary = el("p", {
-    class: "work-summary",
+    class: "work-summary sr-only",
     attrs: { "data-work-summary": "true", "aria-live": "polite" },
   });
   const startBtn = el("button", {
@@ -488,6 +488,27 @@ function mountHubShell(host) {
   const bannerSlot = el("div", { class: "work-banner-slot" });
   const needsSlot = el("div", { class: "work-needs-slot" });
   const groupsSlot = el("div", { class: "work-groups-slot" });
+  const search = el("input", {
+    class: "work-find",
+    type: "search",
+    attrs: { placeholder: "Search work", "aria-label": "Find a project or session", autocomplete: "off" },
+    on: { input: () => renderHubProjects() },
+  });
+  const filters = el("div", {
+    class: "session-filters",
+    attrs: { role: "group", "aria-label": "Filter sessions by status" },
+  });
+  const compact = el("select", {
+    class: "work-status-select",
+    attrs: { "aria-label": "Filter sessions by status" },
+    on: {
+      change: () => {
+        state.hubSlots.status = compact.value;
+        renderHubProjects();
+      },
+    },
+  });
+  const toolbar = el("div", { class: "work-toolbar" }, filters, compact, search);
 
   const root = el(
     "div",
@@ -500,12 +521,16 @@ function mountHubShell(host) {
     ),
     bannerSlot,
     needsSlot,
+    toolbar,
     groupsSlot,
   );
 
   host.append(root);
   state.root = root;
-  state.hubSlots = { backSlot, heading, lede, summary, startBtn, bannerSlot, needsSlot, groupsSlot };
+  state.hubSlots = {
+    backSlot, heading, lede, summary, startBtn, bannerSlot, needsSlot, groupsSlot,
+    search, toolbar, filters, compact, status: "all",
+  };
   state.sessionSlots = null;
 }
 
@@ -540,32 +565,71 @@ function orderedProjects() {
     .map((x) => x.p);
 }
 
-// "2 working · 1 needs you · 1 ready · 2 stopped"
-function hubSummaryParts(sessions) {
-  let working = 0;
-  let needs = 0;
-  let ready = 0;
-  let stopped = 0;
-  for (const s of sessions) {
-    const key = statusInfo(s.status).key;
-    if (key === "running" || key === "starting") working += 1;
-    else if (key === "needs_you") needs += 1;
-    else if (key === "idle") ready += 1;
-    else if (key === "interrupted" || key === "failed") stopped += 1;
+// The request queue counts individual decisions. Status filters count sessions.
+function sessionGroup(session) {
+  switch (statusInfo(session.status).key) {
+    case "starting":
+    case "running": return "working";
+    case "needs_you": return "waiting";
+    case "idle": return "ready";
+    case "interrupted":
+    case "failed": return "stopped";
+    case "ended": return "ended";
+    default: return "other";
   }
-  const parts = [];
-  if (working) parts.push({ text: working + " working", tone: "busy" });
-  if (needs) parts.push({ text: needs === 1 ? "1 needs you" : needs + " need you", tone: "warn" });
-  if (ready) parts.push({ text: ready + " ready", tone: "ok" });
-  if (stopped) parts.push({ text: stopped + " stopped", tone: "idle" });
-  return parts;
+}
+
+function updateSessionFilters(slots, sessions) {
+  const counts = new Map();
+  for (const session of sessions) {
+    const group = sessionGroup(session);
+    counts.set(group, (counts.get(group) || 0) + 1);
+  }
+  const filters = [
+    ["all", "All", ""],
+    ["working", "Working", "busy"],
+    ["waiting", "Needs you", "warn"],
+    ["ready", "Ready", "ok"],
+    ["stopped", "Stopped", "down"],
+    ["ended", "Ended", "idle"],
+  ];
+  const summary = [];
+  for (const [id, label, tone] of filters) {
+    const count = counts.get(id) || 0;
+    const visible = id === "all" || count > 0 || id === slots.status;
+    if (count) summary.push(count + " " + (id === "waiting" && count > 1 ? "need you" : label.toLowerCase()));
+    let btn = slots.filters.querySelector('[data-work-filter="' + id + '"]');
+    if (!btn) {
+      btn = el("button", {
+        class: "focus-filter",
+        type: "button",
+        attrs: { "data-work-filter": id },
+        on: {
+          click: () => {
+            slots.status = id;
+            renderHubProjects();
+          },
+        },
+      }, tone ? mark(tone) : null, label, el("span", { class: "filter-count" }));
+      slots.filters.append(btn);
+      slots.compact.append(el("option", { value: id }));
+    }
+    const option = slots.compact.querySelector('[value="' + id + '"]');
+    option.hidden = !visible;
+    option.disabled = !visible;
+    option.textContent = id === "all" ? "All sessions" : label + " (" + count + ")";
+    btn.hidden = !visible;
+    btn.setAttribute("aria-pressed", String(slots.status === id));
+    btn.querySelector(".filter-count").textContent = id === "all" ? "" : String(count);
+  }
+  slots.compact.value = slots.status;
+  const text = summary.join(" · ");
+  if (slots.summary.textContent !== text) slots.summary.textContent = text;
 }
 
 function buildSessionRow(s) {
   const st = statusInfo(s.status);
-  const metaParts = [harnessLabel(s.harness)];
   const when = formatDateTime(s.updated_at || s.created_at);
-  if (when) metaParts.push(when);
   return el(
     "a",
     {
@@ -582,7 +646,8 @@ function buildSessionRow(s) {
         "span",
         { class: "work-session-row-meta" },
         el("span", { class: "work-status-word", attrs: { "data-tone": st.chipKind || "idle" }, text: st.label }),
-        el("span", { text: " · " + metaParts.join(" · ") }),
+        el("span", { class: "work-agent-label", text: harnessLabel(s.harness) }),
+        when ? el("span", { class: "work-row-date", text: when }) : null,
       ),
     ),
     el("span", { class: "work-row-chev", text: "›", attrs: { "aria-hidden": "true" } }),
@@ -693,7 +758,8 @@ function buildProjectCard(project, sessions, filterId) {
     card.append(el("p", { class: "work-project-empty", text: "No sessions yet." }));
     return card;
   }
-  const expanded = state.expandedProjects.has(project.id) || Boolean(filterId);
+  const expanded = state.expandedProjects.has(project.id) || Boolean(filterId)
+    || Boolean(state.hubSlots.search.value.trim()) || state.hubSlots.status === "ended";
   const shown = [];
   let endedShown = 0;
   let hidden = 0;
@@ -707,12 +773,8 @@ function buildProjectCard(project, sessions, filterId) {
     }
     shown.push(s);
   }
-  const list = el("div", { class: "work-sessions-list", attrs: { role: "list" } });
-  for (const s of shown) {
-    const row = buildSessionRow(s);
-    row.setAttribute("role", "listitem");
-    list.append(row);
-  }
+  const list = el("div", { class: "work-sessions-list" });
+  for (const s of shown) list.append(buildSessionRow(s));
   card.append(list);
   if (hidden > 0) {
     card.append(
@@ -736,8 +798,7 @@ function renderHubIntoSlots() {
   const slots = state.hubSlots;
   if (!slots) return;
 
-  const projects = orderedProjects();
-  const sessions = getHubSessions();
+  const projects = getHubProjects();
   const allNeeds = getHubNeedsYou();
   const filterId = state.projectFilter;
   const filteredProject = filterId ? projects.find((p) => p.id === filterId) || null : null;
@@ -754,14 +815,7 @@ function renderHubIntoSlots() {
     slots.lede.classList.remove("mono");
   }
 
-  const visibleSessions = filterId ? sessions.filter((s) => s.project_id === filterId) : sessions;
-  clear(slots.summary);
-  const parts = hubSummaryParts(visibleSessions);
-  slots.summary.hidden = parts.length === 0;
-  parts.forEach((part, idx) => {
-    if (idx > 0) slots.summary.append(el("span", { class: "work-summary-sep", text: " · ", attrs: { "aria-hidden": "true" } }));
-    slots.summary.append(el("span", { class: "work-summary-item", attrs: { "data-tone": part.tone }, text: part.text }));
-  });
+  slots.lede.hidden = !filterId && state.hub?.sessions?.length > 0;
 
   slots.startBtn.disabled = !state.hubLoading && projects.length === 0;
 
@@ -830,6 +884,7 @@ function renderHubIntoSlots() {
               "data-irreversible": item.irreversible ? "true" : "false",
             },
           },
+          icon(item.kind === "approval" ? "notice-approval" : "chat", { large: true }),
           el(
             "span",
             { class: "work-needs-item-main" },
@@ -839,7 +894,7 @@ function renderHubIntoSlots() {
             }),
             el("span", { class: "work-needs-item-label", text: item.title || "Waiting for you" }),
           ),
-          el("span", { class: "work-needs-item-cta", text: "Open ›" }),
+          el("span", { class: "work-needs-item-cta", text: item.kind === "approval" ? "Review ›" : "Answer ›" }),
         ),
       );
     }
@@ -850,7 +905,7 @@ function renderHubIntoSlots() {
         el(
           "h2",
           { class: "work-needs-title" },
-          "Needs you",
+          "Requests",
           el("span", { class: "work-needs-count", text: String(visibleNeeds.length) }),
         ),
         list,
@@ -858,7 +913,19 @@ function renderHubIntoSlots() {
     );
   }
 
-  // Projects, each with its sessions (newest first).
+  renderHubProjects();
+}
+
+// Keep the search field and filter buttons mounted while polling. A search
+// never hides a pending approval or question above the project list.
+function renderHubProjects() {
+  const slots = state.hubSlots;
+  if (!slots) return;
+  const filterId = state.projectFilter;
+  const projects = orderedProjects();
+  const filteredProject = filterId ? projects.find((p) => p.id === filterId) : null;
+  const sessions = getHubSessions().filter((s) => !filterId || filterId === s.project_id);
+  slots.toolbar.hidden = !projects.length || Boolean(filterId && !filteredProject);
   clear(slots.groupsSlot);
   if (state.hubLoading && !state.hub) {
     slots.groupsSlot.append(skeleton(4, "projects and sessions"));
@@ -876,21 +943,50 @@ function renderHubIntoSlots() {
   if (!visibleProjects.length) {
     slots.groupsSlot.append(
       empty("No projects yet.", {
-        detail: "Add a project folder in Chat first. Then start a Work session in it here.",
+        detail: "Add a folder in Chat to start your first session.",
+        actions: [el("a", { class: "btn sm", href: "#/", text: "Open Chat" })],
       }),
     );
     return;
   }
+  const query = slots.search.value.trim().toLowerCase();
+  const matches = (value) => String(value || "").toLowerCase().includes(query);
+  const selected = new Set(visibleProjects.filter((p) => matches(p.name)).map((p) => p.id));
+  const results = sessions.filter((s) =>
+    selected.has(s.project_id) || matches(s.title || sessionTitle(s)) || matches(harnessLabel(s.harness)),
+  );
+  updateSessionFilters(slots, results);
   const byProject = new Map();
-  for (const s of sessions) {
+  for (const s of results) {
+    if (slots.status !== "all" && sessionGroup(s) !== slots.status) continue;
     const key = s.project_id || "";
     if (!byProject.has(key)) byProject.set(key, []);
     byProject.get(key).push(s);
   }
   for (const list of byProject.values()) list.sort((a, b) => sessionTime(b) - sessionTime(a));
-  const groups = el("div", { class: "work-project-groups" });
+  const groups = el("div", { class: "work-project-groups", attrs: { "aria-label": "Projects", role: "group" } });
   for (const project of visibleProjects) {
-    groups.append(buildProjectCard(project, byProject.get(project.id) || [], filterId));
+    const rows = byProject.get(project.id) || [];
+    if (!rows.length && (slots.status !== "all" || !selected.has(project.id))) continue;
+    groups.append(buildProjectCard(project, rows, filterId));
+  }
+  if (!groups.childElementCount) {
+    slots.groupsSlot.append(empty("No matching sessions.", {
+      actions: [el("button", {
+        class: "btn sm",
+        type: "button",
+        text: "Clear filters",
+        on: {
+          click: () => {
+            slots.status = "all";
+            slots.search.value = "";
+            renderHubProjects();
+            slots.search.focus();
+          },
+        },
+      })],
+    }));
+    return;
   }
   slots.groupsSlot.append(groups);
 }
