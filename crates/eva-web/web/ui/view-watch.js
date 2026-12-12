@@ -7,7 +7,7 @@ import {
   fetchLocalSessionDetail, fetchRuns, fetchRunDetail,
 } from "./api.js";
 import { createFactoryFloor } from "./factory-floor.js";
-import { handoff, relayCard, rehearsal, preference, projectRows, workLines, advance, examples, exampleStages, inside } from "./watch-sources.js";
+import { handoff, relayCard, rehearsal, preference, projectRows, workLines, advance, examples, exampleStages, inside, belongsToProject } from "./watch-sources.js";
 import { prepareWorkLaunch } from "./view-work.js";
 
 const btn = (text, click, cls = "") => el("button", {
@@ -36,6 +36,7 @@ export function renderWatch(host, params, { onTerminal }) {
   let listAbort, timer, tick, destroyed = false, auto = true, floor;
   let beat = 0, replay = null;
   let revision = 0, selectedId = "", historyFolder = "", explicit = false;
+  let suspended = null;
   const page = el("div", { class: "view watch-view" });
   const title = el("h1", { class: "title", tabindex: -1, text: "Watch factory" });
   const mode = box("mode", link("Live", "#/watch-factory"), link("Demo", "#/watch-factory?demo=1"));
@@ -140,10 +141,10 @@ export function renderWatch(host, params, { onTerminal }) {
       revision++;
       listAbort?.abort();
       clearTimeout(timer);
-      stopDetail();
+      suspendDetail();
       clear(inspector);
       stamp.textContent = "Paused";
-    } else load(false);
+    } else load(true);
   }
 
   function resetDemo() {
@@ -184,16 +185,23 @@ export function renderWatch(host, params, { onTerminal }) {
       const wanted = params.project || project?.id;
       const next = wanted ? projects.find(p => p.id === wanted) :
         projects.find(p => p.needs_you_count) || projects.find(p => p.active_sessions) || projects[0];
-      if (!next || next.id !== project?.id || next.folder !== project?.folder) {
+      const changed = !next || next.id !== project?.id || next.folder !== project?.folder;
+      if (changed || project.sandbox_enabled !== next.sandbox_enabled ||
+        !belongsToProject(historyFolder, next, all) ||
+        (["Outside", "Saved"].includes(selected?.source) && !belongsToProject(selected.cwd, next, all))) {
+        // A newly registered child owns its history, even when hidden. Drop
+        // the cached rows and any open transcript before the next network wait.
+        suspended = null;
         history = {};
         historyFolder = next?.folder || "";
         reloadHistory = true;
         selectedId = "";
-        explicit = false;
+        explicit = !changed;
         rows = [];
         stopDetail();
-        prompt.value = "";
-        clear(inspector);
+        if (changed) prompt.value = "";
+        clear(status);
+        paint();
       }
       project = next;
       const options = projects.map(p => option(p.id, p.name || p.folder));
@@ -211,21 +219,30 @@ export function renderWatch(host, params, { onTerminal }) {
         return;
       }
       const issues = [];
-      const safe = (promise, label) => promise.catch(() => { issues.push(label + " unavailable"); return {}; });
+      const safe = (promise, label, fallback = {}) => promise.catch(() => {
+        issues.push(label + " unavailable");
+        return fallback;
+      });
       const [runs, processes, files] = await Promise.all([
         safe(fetchRuns("all", 100), "Runs"),
-        preference("outside") ? safe(request("/api/local/watch?project=" + param(project.id), { signal }), "Outside agents") : {},
-        reloadHistory ? safe(fetchLocalSessions(historyFolder, 24), "History") : history,
+        preference("outside") ? safe(request("/api/local/watch?project=" + param(project.id), { signal }), "Outside agents", null) : {},
+        reloadHistory || history.folder !== historyFolder || selected?.source === "Saved" ?
+          safe(fetchLocalSessions(historyFolder, 24), "History") : history,
       ]);
       if (stale()) return;
-      external = processes;
-      history = files;
-      if (processes.supported === false) issues.push("Process discovery unsupported here");
+      external = processes || {};
+      history = files.folder === historyFolder ? files : {};
+      if (!processes && selected?.source === "Outside") suspendDetail();
+      if (external.supported === false) issues.push("Process discovery unsupported here");
       if (!preference("outside")) issues.push("Outside discovery off in Settings");
       if (historyFolder !== project.folder) {
         issues.push("History in " + historyFolder);
       }
       rows = projectRows(project, all, hub, runs, external, history);
+      if (suspended && (processes || !suspended.id.startsWith("Outside:"))) {
+        if (rows.some(row => row.id === suspended.id)) selectedId = suspended.id;
+        else suspended = null;
+      }
       stamp.textContent = "Updated " + new Date().toLocaleTimeString();
       const path = project.folder + (project.git_branch ? "  ·  " + project.git_branch : "");
       status.replaceChildren(note(path), issues.length ? note(issues.join(" · ")) : nullNode(),
@@ -235,7 +252,7 @@ export function renderWatch(host, params, { onTerminal }) {
     } catch (error) {
       if (stale()) return;
       stamp.textContent = "Disconnected";
-      stopDetail();
+      suspendDetail();
       clear(inspector);
       status.replaceChildren(note(error.message || "Project list unavailable."));
       launch.disabled = true;
@@ -279,6 +296,7 @@ export function renderWatch(host, params, { onTerminal }) {
   function choose(id) {
     if (replay) closeExchange();
     if (!visible.some(r => r.id === id)) return;
+    suspended = null;
     explicit = true;
     selectedId = id;
     paint();
@@ -335,10 +353,23 @@ export function renderWatch(host, params, { onTerminal }) {
       return;
     }
     const identity = [selected.id, selected.data?.live, selected.data?.status, selected.data?.can_control,
-      selected.data?.can_preview, selected.data?.pending_approvals_count, selected.data?.pending_questions_count, project?.sandbox_enabled, selected.cwd].join("|");
+      selected.data?.can_preview, selected.data?.pending_approvals_count, selected.data?.pending_questions_count,
+      selected.source === "Saved" ? selected.data.updated : "", project?.sandbox_enabled, selected.cwd].join("|");
     if (detail?.identity !== identity) openDetail(selected, identity);
     if (demo) renderExample(selected);
     else if (selected.source === "Run") readRun(selected, detail);
+  }
+
+  function suspendDetail() {
+    if (detail) {
+      suspended = { id: detail.id, key: detail.key, draft: draftOf(detail) };
+      stopDetail();
+    }
+  }
+
+  // Never recover text which may already be on its way to a terminal.
+  function draftOf(d) {
+    return d.submitting ? "" : d.input?.value ?? d.draft ?? "";
   }
 
   function stopDetail() {
@@ -351,9 +382,11 @@ export function renderWatch(host, params, { onTerminal }) {
   }
 
   function openDetail(row, identity) {
-    const draft = detail?.id === row.id ? (detail.input?.value ?? detail.draft) : "";
+    const key = JSON.stringify([project?.id, project?.folder, project?.sandbox_enabled, row.id, row.cwd]);
+    const draft = detail?.key === key ? draftOf(detail) : suspended?.key === key ? suspended.draft : "";
+    suspended = null;
     stopDetail();
-    const d = detail = { id: row.id, identity, abort: new AbortController(), draft,
+    const d = detail = { id: row.id, key, identity, abort: new AbortController(), draft,
       text: box("lines"), tools: box("actions"), meta: note(""), stages: box("stages"),
       feedback: el("span", { class: "wf-note", attrs: { role: "status" } }) };
     d.text.tabIndex = 0;
@@ -492,7 +525,7 @@ export function renderWatch(host, params, { onTerminal }) {
           if (ev.kind === "todo_update") todo(ev.payload?.items);
           if (["session_status", "approval_request", "question"].includes(ev.kind)) {
             if (ev.kind !== "session_status" || ev.payload?.status !== s.status) {
-              d.draft = d.input?.value;
+              d.draft = draftOf(d);
               d.input = null;
               d.tools.replaceChildren(open);
               d.identity = "";
@@ -514,7 +547,7 @@ export function renderWatch(host, params, { onTerminal }) {
     }
     if (detail !== d) return;
     d.meta.textContent = "Reconnecting…";
-    d.draft = d.input?.value;
+    d.draft = draftOf(d);
     d.input = null;
     d.tools.replaceChildren(open);
     d.retry = setTimeout(() => readWork(row, d), 3000);
@@ -524,13 +557,20 @@ export function renderWatch(host, params, { onTerminal }) {
     try {
       const file = await fetchLocalSessionDetail(row.data.id, { folder: row.cwd, limit: 16 });
       if (detail !== d) return;
+      if ((file.id != null && file.id !== row.data.id) ||
+        (file.folder != null && file.folder !== row.cwd) || row.cwd !== historyFolder) {
+        d.meta.textContent = "History changed";
+        return;
+      }
       lines(d, (file.turns || []).map(t => ({ name: t.speaker, text: t.text })));
       const cmd = file.command || "";
       // Only offer the server-generated resume form. Never execute it on selection.
       if (!project.sandbox_enabled && /^(omp --resume|pi --session|claude --resume|codex resume|opencode --session) /.test(cmd)
         && !/[\x00-\x1f\x7f\u2028\u2029\u202a-\u202e\u2066-\u2069]/.test(cmd)) {
         d.tools.append(note("Check that the original session has stopped before resuming."),
-          btn("Review resume command", () => onTerminal(row.cwd, cmd)));
+          btn("Review resume command", () => {
+            if (detail === d && !project.sandbox_enabled && row.cwd === historyFolder) onTerminal(row.cwd, cmd);
+          }));
       }
     } catch { if (detail === d) d.meta.textContent = "History unavailable"; }
   }
@@ -573,12 +613,17 @@ export function renderWatch(host, params, { onTerminal }) {
         }
         if (d.input && !data.can_control) throw new Error();
         d.retry = setTimeout(read, 2200);
-      } catch {
+      } catch (error) {
         if (detail !== d) return;
+        const retry = !error.status || error.status === 429 || error.status >= 500;
+        d.draft = retry ? draftOf(d) : "";
+        d.input = null;
         clear(d.tools);
         clear(d.text);
-        d.meta.textContent = "Pane changed or unavailable";
-        d.tools.append(btn("Check again", () => { stopDetail(); load(false); }));
+        clear(d.feedback);
+        if (retry) d.identity = "";
+        d.meta.textContent = retry ? "Reconnecting…" : "Pane changed or unavailable";
+        d.tools.append(btn("Check again", () => { d.identity = ""; load(false); }));
       }
     }
     if (!project.sandbox_enabled && /^%\d+$/.test(proc.pane)) {
@@ -612,11 +657,12 @@ export function renderWatch(host, params, { onTerminal }) {
         return;
       }
       sending = true;
+      d.submitting = !interrupt;
       for (const control of form.elements) control.disabled = true;
       try {
         await run(action.toLowerCase(), text);
         if (detail !== d) return;
-        if (!interrupt) field.value = "";
+        if (!interrupt) d.draft = field.value = "";
         d.feedback.textContent = demo ? "" : interrupt ? "Interrupt requested. Waiting for the agent." :
           action === "Queue" ? "Queued." : "Prompt submitted.";
         if (!demo) load(false);
@@ -624,6 +670,7 @@ export function renderWatch(host, params, { onTerminal }) {
         if (detail === d) d.feedback.textContent = error.message || "Request failed. Check the session.";
       } finally {
         sending = false;
+        d.submitting = false;
         confirming = false;
         button.textContent = action;
         for (const control of form.elements) control.disabled = false;

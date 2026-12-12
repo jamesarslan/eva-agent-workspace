@@ -12438,6 +12438,34 @@ fn watch_factory_demo_steers_only_example_sessions_in_headless_browser() {
     };
     try {
       await click("Pause demo");
+      const { projectRows, handoff, relayCard } = await import("/ui/watch-sources.js");
+      const project = { id: "p", folder: "/demo/app" };
+      const projects = [project, { id: "sub", folder: "/demo/app/sub" },
+        { id: "hidden", folder: "/demo/app/private", shown: false }];
+      const history = folder => projectRows(project, projects, {}, {}, {},
+        { folder, sessions: [{ id: "saved" }] });
+      for (const folder of ["/demo/app", "/demo/app/src"]) {
+        const rows = history(folder);
+        if (rows.length !== 1 || rows[0].cwd !== folder) issues.push("lost project history " + folder);
+      }
+      const excluded = [undefined, "/demo/app-old", "/demo/app/sub", "/demo/app/private/src"];
+      for (const folder of excluded) {
+        if (history(folder).length) issues.push("out-of-scope history " + folder);
+      }
+      const outside = projectRows(project, projects, {}, {}, { folder: project.folder,
+        sessions: [...excluded, "/demo/app/src"].map((cwd, id) => ({ id, cwd, pid: id + 1 })) }, {});
+      if (outside.length !== 1 || outside[0].cwd !== "/demo/app/src") {
+        issues.push("outside sessions must have a working directory owned by this project");
+      }
+      const message = reply_to => handoff({ state: "helper_message", text: "Ready",
+        detail: { from: "Tester", to: "Builder", message_id: "m2", reply_to } });
+      const reply = message("m1"), plain = message(null);
+      const card = relayCard(reply);
+      if (reply.kind !== "answer" || reply.reply !== true || !card.textContent.includes("Reply")
+          || card.querySelector(".wf-emote")?.textContent !== "↩") issues.push("unmarked explicit reply");
+      if (plain.kind !== "message" || plain.reply || relayCard(plain).textContent.includes("Reply")) {
+        issues.push("an unthreaded message was labelled as a reply");
+      }
       const floor = document.querySelector(".watch-view canvas");
       if (!floor || !floor.clientWidth || !floor.clientHeight) issues.push("missing factory floor");
       if (desks().length !== 6 || !selected(0, "active") || !button("Play demo")) {

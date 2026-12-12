@@ -54,10 +54,14 @@ function entry(source, data, status, stage) {
   };
 }
 
+export function belongsToProject(path, project, projects) {
+  return inside(path, project.folder) && !projects.some(p => p.id !== project.id &&
+    inside(p.folder, project.folder) && inside(path, p.folder));
+}
+
 export function projectRows(project, projects, hub, runs, external, history) {
   const rows = [];
-  const belongs = path => inside(path, project.folder) && !projects.some(p => p.id !== project.id &&
-    inside(p.folder, project.folder) && inside(path, p.folder));
+  const belongs = path => belongsToProject(path, project, projects);
   for (const session of hub.sessions || []) {
     if (session.project_id ? session.project_id !== project.id : !belongs(session.cwd)) continue;
     const pending = session.pending_questions_count || session.pending_approvals_count;
@@ -65,6 +69,7 @@ export function projectRows(project, projects, hub, runs, external, history) {
     rows.push(entry("Work", session, status, pending ? "Needs input" : status?.replaceAll("_", " ")));
   }
   for (const proc of external.sessions || []) {
+    if (!belongs(proc.cwd)) continue;
     const row = entry("Outside", proc, "running", proc.pane ? "tmux " + proc.pane : "Process only");
     const rel = proc.cwd?.slice(external.folder?.length || project.folder.length).replace(/^\/+/, "");
     row.label = (rel || project.name) + " · " + proc.pid;
@@ -80,9 +85,10 @@ export function projectRows(project, projects, hub, runs, external, history) {
   const rank = { waiting: 0, active: 1, idle: 2, failed: 3, done: 4 };
   rows.sort((a, b) => rank[a.state] - rank[b.state] ||
     String(b.data.updated_at || "").localeCompare(String(a.data.updated_at || "")));
+  if (!belongs(history.folder)) return rows;
   for (const file of history.sessions || []) {
     const row = entry("Saved", file, "idle", file.when || "History");
-    row.cwd = history.folder || project.folder;
+    row.cwd = history.folder;
     rows.push(row);
   }
   return rows;
@@ -186,7 +192,11 @@ export function handoff(payload) {
   const text = typeof p.text === "string" ? p.text : "";
   if (p.state === "advisor_note" && text) return { from: "Advisor", to: "Agent", kind: "advice", text,
     severity: ["nit", "concern", "blocker"].includes(info.severity) ? info.severity : "" };
-  if (p.state === "helper_message" && text && from) return { from, to, kind: "message", reply: Boolean(info.reply_to), text };
+  if (p.state === "helper_message" && text && from) {
+    // A reply marker does not imply the original message was visible to this session.
+    const reply = typeof info.reply_to === "string" && !!info.reply_to.trim();
+    return { from, to, kind: reply ? "answer" : "message", reply, text };
+  }
   if (p.state === "helper_question" && text) return { from: name || "Helper", to, kind: "question", text };
   if (["helper_start", "helper_progress", "helper_done"].includes(p.state)) {
     const status = p.state === "helper_start" ? "Started" : p.state === "helper_done" ? "Finished" : "Working";
@@ -200,7 +210,7 @@ export function relayCard(item) {
   return el("div", { class: "wf-relay", attrs: { "data-kind": item.kind } },
     el("span", { class: "wf-emote", text: icon[item.kind] || "·", attrs: { "aria-hidden": "true" } }),
     el("div", { class: "wf-quote" },
-      el("strong", { text: item.from + (item.to ? "  →  " + item.to : "") }),
+      el("strong", { text: item.from + (item.to ? "  →  " + item.to : "") + (item.reply ? " · Reply" : "") }),
       item.severity ? el("small", { text: item.severity }) : null,
       el("span", { text: item.text })));
 }
