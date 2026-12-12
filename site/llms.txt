@@ -1,6 +1,6 @@
 # Eva
 
-> Eva is a private AI workspace that runs on your own computer: a small background server (`eva-d`, with the web interface built in), a command line (`eva`), and a workbench (`wb`) that runs coding agents such as Oh-My-Pi (OMP), Microsoft FreeHand, Claude Code, and Codex in persistent Work sessions and proof-checked "software factory" jobs on machines you own. Written in Rust. MIT licence. Version 0.15.1 is the latest release.
+> Eva is a private AI workspace that runs on your own computer: a small background server (`eva-d`, with the web interface built in), a command line (`eva`), and a workbench (`wb`) that runs coding agents such as Oh-My-Pi (OMP), Microsoft FreeHand, Claude Code, and Codex in persistent Work sessions and proof-checked "software factory" jobs on machines you own. Written in Rust. MIT licence. Version 0.16.0 is the latest release.
 
 - Project page: https://jamesarslan.github.io/eva-agent-workspace/
 - Source: https://github.com/jamesarslan/eva-agent-workspace

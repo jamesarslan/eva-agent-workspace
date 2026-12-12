@@ -6,15 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-### Fixed
+## [0.16.0] - 2026-12-12
 
-- Phone pairing on Linux can find a single verified home-network address when a VPN captures the default route.
-- Opening Eva at `/` now takes you directly to `/app/`. Existing bookmarks keep their route, and updated scripts and styles get fresh URLs after upgrades.
+Eva opens directly in the current web interface. Workbench 1.14.0 adds two options for automated jobs that need to stop when checks fail.
+
+### Added
+
+- Use `wb batch tasks.json --require-check --require-success --json` to require checks and a successful result for every task. An empty batch also fails. With `wb prove --require-solved`, an unsolved case returns a failing exit code and saves the comparison for review. See [Checking a batch in automation](docs/parity.md#checking-a-batch-in-automation).
+- Set memory, CPU and process limits for the standalone Compose service. Its defaults are 6 GiB of memory, one CPU and 512 processes or threads. See [Container limits](docs/hosting.md#budget-for-a-standalone-container).
 
 ### Changed
 
-- Workbench batches keep dependents on hold while a prerequisite is paused or blocked. Use `--require-success` for batches and `--require-solved` for proofs to make unsuccessful results fail automated checks.
-- Proofs use fresh test directories, enforce complete test results and account for Linux container memory limits. The standalone Compose service has configurable memory, CPU and process limits. The release workflow checks the workspace, bundles and container before publishing.
+- Opening `/` takes you to `/app/`. Existing bookmarks keep their route, and updated scripts and styles get fresh URLs after upgrades. If you used the retired dashboard, you may need to [sign in once](docs/web.md).
+- Each proof suite runs in a fresh directory with the original tests. Workbench checks that every expected result was reported and accounts for Linux cgroup v2 memory limits before starting work.
+- The release workflow checks the workspace, a Linux bundle and container isolation before building the five downloadable bundles and both image architectures.
+
+### Fixed
+
+- A paused or blocked task keeps dependent tasks on hold. After resolving the issue, queue the remaining work again.
+- [Phone pairing](docs/phone.md) on Linux can offer a local address first when a VPN captures the default route. Eva only adds a fallback when it can verify a single active physical network connection.
 
 ## [0.15.1] - 2026-12-09
 
