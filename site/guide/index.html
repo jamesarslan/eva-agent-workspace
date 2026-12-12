@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; media-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <title>Install Eva and start your first Work session</title>
+  <meta name="description" content="Download and verify Eva for macOS, Linux or Windows, run it with Docker or build from source. Open a project and ask an agent to find its tests.">
+  <link rel="canonical" href="https://jamesarslan.github.io/eva-agent-workspace/guide/">
+  <link rel="icon" type="image/svg+xml" href="../assets/eva-app-dark.svg">
+  <link rel="stylesheet" href="../styles.css">
+  <script src="../app.js"></script>
+</head>
+<body class="guide">
+  <header class="wrap nav">
+    <a class="brand" href="../"><img src="../assets/eva-app-dark.svg" width="36" height="36" alt="">Eva</a>
+    <nav aria-label="Main">
+      <a href="../">Overview</a>
+      <a href="https://github.com/jamesarslan/eva-agent-workspace">GitHub</a>
+    </nav>
+  </header>
+  <main class="wrap article">
+    <h1>Install Eva</h1>
+    <p>Install Eva on the computer that holds your code, then ask a coding agent to find a test in one of your projects.</p>
+    <nav aria-label="Installation methods">
+      <a href="#macos">macOS</a>
+      <a href="#linux">Linux</a>
+      <a href="#windows">Windows</a>
+      <a href="#docker">Docker</a>
+      <a href="#source">Source</a>
+      <a href="#work">First session</a>
+    </nav>
+
+    <h2>Check your download</h2>
+    <p>Save one <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.16.0">Eva v0.16.0</a> archive in an empty folder. Open a terminal there as a regular user. Compare the first command’s output below with the line for your filename in <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.16.0/SHA256SUMS">SHA256SUMS</a>. Only continue if the hashes match. These builds are unsigned. After installing, continue to <a href="#setup">Start Eva</a>.</p>
+
+    <h2 id="macos">macOS</h2>
+    <p>Check About This Mac, then download for
+      <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.16.0/eva-0.16.0-macos-aarch64.tar.gz">Apple silicon</a> or
+      <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.16.0/eva-0.16.0-macos-x86_64.tar.gz">Intel Mac</a>.</p>
+    <pre><code>shasum -a 256 eva-0.16.0-macos-*.tar.gz</code></pre>
+    <pre><code>tar -xzf eva-0.16.0-macos-*.tar.gz
+cd eva-0.16.0-macos-*/
+./install.sh</code></pre>
+
+    <h2 id="linux">Linux</h2>
+    <p>Run <code>uname -m</code> and choose the matching archive for
+      <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.16.0/eva-0.16.0-linux-x86_64.tar.gz">x86_64</a> or
+      <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.16.0/eva-0.16.0-linux-aarch64.tar.gz">aarch64</a>.</p>
+    <pre><code>sha256sum eva-0.16.0-linux-*.tar.gz</code></pre>
+    <pre><code>tar -xzf eva-0.16.0-linux-*.tar.gz
+cd eva-0.16.0-linux-*/
+./install.sh</code></pre>
+
+    <h2 id="windows">Windows</h2>
+    <p>Download the <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.16.0/eva-0.16.0-windows-x86_64.zip">Windows x64 ZIP</a> and use PowerShell.</p>
+    <pre><code>(Get-FileHash .\eva-0.16.0-windows-x86_64.zip -Algorithm SHA256).Hash</code></pre>
+    <pre><code>Expand-Archive .\eva-0.16.0-windows-x86_64.zip .
+Set-Location .\eva-0.16.0-windows-x86_64
+.\install.ps1</code></pre>
+
+    <h2 id="setup">Start Eva on your computer</h2>
+    <p>Follow the installer’s PATH instructions if prompted, then reopen your terminal. Choose <strong>Safe</strong> during setup.</p>
+    <pre><code>eva setup
+eva service status</code></pre>
+    <p>If the service is stopped, run <code>eva service start</code>. Open Eva and copy the sign-in token to paste into the browser.</p>
+    <pre><code>eva open
+eva setup token --copy</code></pre>
+    <p>Continue to <a href="#work">your first Work session</a>.</p>
+
+    <h2 id="docker">Docker</h2>
+    <p>For a separate workspace, start the container and give it a persistent data volume.</p>
+    <pre><code>docker run -d --name eva -p 127.0.0.1:4310:4310 -v eva-data:/data ghcr.io/jamesarslan/eva-agent-workspace:0.16.0</code></pre>
+    <p>Once Eva starts, request a one-time sign-in code.</p>
+    <pre><code>docker exec -it eva eva connect</code></pre>
+    <p>Open <code>http://127.0.0.1:4310</code> on this computer and paste the code. To use the host’s projects and tools, follow the <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.16.0/docs/hosting.md#use-the-tools-already-installed-on-the-server-server-mode">Docker server setup</a>.</p>
+
+    <h2 id="source">Build from source</h2>
+    <p>Use Git and stable Rust. This builds the latest main branch, including Watch factory. For the release, check out the v0.16.0 tag instead.</p>
+    <pre><code>git clone --depth 1 https://github.com/jamesarslan/eva-agent-workspace.git
+cd eva-agent-workspace
+cargo build --workspace --locked</code></pre>
+    <p>Follow <a href="#setup">Start Eva</a> using <code>./target/debug/eva</code> in place of <code>eva</code>.</p>
+
+    <h2 id="work">Your first Work session</h2>
+    <ol>
+      <li>In <strong>Chat</strong>, choose <strong>Add project</strong>. Select a test repository in your home folder.</li>
+      <li>Open <strong>Work</strong>. Use the arrow beside <strong>Start</strong> to pick an installed, signed-in coding agent and <strong>Ask for everything</strong>.</li>
+      <li>Start the session and send this prompt.</li>
+    </ol>
+    <p>“Find one test for a user-facing feature. Give me the file path, what it checks and the command to run it. Leave all files unchanged.”</p>
+    <p>Review any requests under <strong>Needs you</strong>. Check the agent’s answer against the test file before running the command.</p>
+    <p><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.16.0/docs/local-models.md">Use a local model</a> or <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.16.0/docs/phone.md">connect from a phone</a>.</p>
+  </main>
+</body>
+</html>

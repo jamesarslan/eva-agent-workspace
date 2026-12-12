@@ -7,7 +7,16 @@ use std::path::Path;
 
 use xtask::workspace_root;
 
-const SITE_TEXT_FILES: &[&str] = &["site/index.html", "site/styles.css", "site/app.js"];
+const SITE_TEXT_FILES: &[&str] = &[
+    "site/index.html",
+    "site/guide/index.html",
+    "site/styles.css",
+    "site/app.js",
+    "site/index.md",
+    "site/llms.txt",
+    "site/robots.txt",
+    "site/sitemap.xml",
+];
 
 const REQUIRED_BRAND_ASSETS: &[&str] = &[
     "site/assets/eva-mark.svg",
@@ -122,7 +131,7 @@ fn site_assets_exist_and_have_no_trackers_or_secrets() {
     }
 
     // Enforce zero unsafe DOM sinks in HTML and JS.
-    for rel in ["site/index.html", "site/app.js"] {
+    for rel in ["site/index.html", "site/guide/index.html", "site/app.js"] {
         let content = read_repo_file(&root, rel);
         for sink in ["innerHTML", "outerHTML", "document.write"] {
             assert!(
@@ -175,5 +184,30 @@ fn pages_workflow_exists_and_deploys_site() {
             workflow.contains(needle),
             ".github/workflows/pages.yml missing `{needle}`"
         );
+    }
+}
+
+#[test]
+fn discovery_links_cover_the_install_guide_and_the_advertised_version() {
+    let root = workspace_root().expect("workspace_root");
+    let site = "https://jamesarslan.github.io/eva-agent-workspace/";
+    let sitemap = read_repo_file(&root, "site/sitemap.xml");
+    let robots = read_repo_file(&root, "site/robots.txt");
+    assert!(robots.contains(&format!("Sitemap: {site}sitemap.xml")));
+    for (file, path) in [("site/index.html", ""), ("site/guide/index.html", "guide/")] {
+        let page = read_repo_file(&root, file);
+        assert!(page.contains(&format!(r#"rel="canonical" href="{site}{path}""#)));
+        assert!(sitemap.contains(&format!("<loc>{site}{path}</loc>")));
+        assert!(page.contains(r#"name="description""#));
+        assert_eq!(page.matches("<h1").count(), 1);
+    }
+    let page = read_repo_file(&root, "site/index.html");
+    let version = env!("CARGO_PKG_VERSION");
+    assert!(page.contains(&format!(r#"itemprop="softwareVersion" content="{version}""#)));
+    assert!(page.contains(r#"id="watch-factory""#));
+    assert_eq!(page.matches("<li data-icon=").count(), 9);
+    for file in ["site/llms.txt", "site/index.md", "site/guide/index.html"] {
+        let text = read_repo_file(&root, file);
+        assert!(text.contains(&format!("v{version}")), "{file} needs a release update");
     }
 }

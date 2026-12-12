@@ -1,4 +1,4 @@
 User-agent: *
-Allow: /
+Allow: /eva-agent-workspace/
 
 Sitemap: https://jamesarslan.github.io/eva-agent-workspace/sitemap.xml
