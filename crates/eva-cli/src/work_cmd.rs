@@ -2949,8 +2949,51 @@ mod tests {
             "/stop\n",
             "/detach\n",
         );
-        let stdin: Box<dyn BufRead + Send> = Box::new(Cursor::new(stdin_data.as_bytes().to_vec()));
-        let out_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        // The terminal can only answer a request after it sees it. Otherwise
+        // /detach on the input thread can stop the stream between the two frames.
+        struct Terminal {
+            output: Vec<u8>,
+            approval_shown: Option<mpsc::Sender<()>>,
+        }
+        impl Write for Terminal {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.output.write(buf)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                if String::from_utf8_lossy(&self.output).contains("[approval req_7] Run cargo test") {
+                    if let Some(tx) = self.approval_shown.take() {
+                        let _ = tx.send(());
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        struct Input {
+            approval: mpsc::Receiver<()>,
+            commands: Cursor<&'static [u8]>,
+        }
+        impl io::Read for Input {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.commands.position() == 0 {
+                    self.approval
+                        .recv_timeout(Duration::from_secs(5))
+                        .map_err(io::Error::other)?;
+                }
+                io::Read::read(&mut self.commands, buf)
+            }
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let stdin = Box::new(BufReader::new(Input {
+            approval: rx,
+            commands: Cursor::new(stdin_data.as_bytes()),
+        }));
+        let out_buf = Arc::new(Mutex::new(Terminal {
+            output: Vec::new(),
+            approval_shown: Some(tx),
+        }));
         let out_writer: Arc<Mutex<dyn Write + Send>> = out_buf.clone();
 
         let code = cmd_session_attach_with(
@@ -2999,7 +3042,7 @@ mod tests {
             "detach must NEVER call /end"
         );
 
-        let rendered = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
+        let rendered = String::from_utf8(out_buf.lock().unwrap().output.clone()).unwrap();
         assert!(rendered.contains("Working on it."), "{rendered}");
         assert!(rendered.contains("[approval req_7] Run cargo test"), "{rendered}");
         assert!(rendered.contains("Detached from session ws_live"), "{rendered}");

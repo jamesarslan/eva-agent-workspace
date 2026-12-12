@@ -19,15 +19,21 @@
   align-items: flex-start;
   justify-content: space-between;
   gap: var(--space-5);
-  margin-bottom: var(--space-8);
+  margin-bottom: var(--space-7);
 }
 
 .work-page-head-main {
   min-width: 0;
-  flex: 1 1 260px;
+  flex: 1 1 100px;
+}
+
+.work-page-head .title {
+  margin-bottom: 0;
+  overflow-wrap: anywhere;
 }
 
 .work-page-head .lede {
+  margin-top: var(--space-3);
   margin-bottom: 0;
   overflow-wrap: anywhere;
 }
@@ -40,30 +46,44 @@
   margin-bottom: var(--space-4);
 }
 
-.work-summary {
-  margin-top: var(--space-4);
-  font-size: var(--text-md);
-  color: var(--text-muted);
+.work-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  margin-bottom: var(--space-5);
 }
 
-.work-summary[hidden] {
+.work-toolbar .work-status-select {
   display: none;
 }
 
-.work-summary-item {
-  font-weight: var(--weight-medium);
+.session-filters {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  min-width: 0;
 }
 
-.work-summary-item[data-tone="warn"] {
-  color: var(--warn-text);
+.work-toolbar input.work-find {
+  flex: 0 1 232px;
+  min-width: 0;
+  font-size: var(--text-md);
+  background: var(--surface);
+  border-color: var(--border-strong);
 }
 
-.work-summary-item[data-tone="busy"] {
-  color: var(--accent-soft-text);
+.work-toolbar .mark {
+  width: 8px;
+  height: 8px;
 }
 
-.work-summary-sep {
-  color: var(--text-faint);
+.work-toolbar .mark.busy {
+  animation: none;
+  background: var(--accent);
+  border: none;
 }
 
 .work-page-actions {
@@ -89,51 +109,46 @@
 
 /* Needs-you strip */
 .work-needs-strip {
-  margin-bottom: var(--space-8);
+  margin-bottom: var(--space-7);
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  overflow: hidden;
 }
 
 .work-needs-title {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: var(--space-3);
-  margin-bottom: var(--space-4);
-  font-size: var(--text-lg);
-  font-weight: var(--weight-strong);
-  color: var(--text);
+  gap: var(--space-4);
+  padding: var(--space-5) var(--space-6);
+  color: var(--warn-text);
+  background: var(--warn-soft);
+  font-size: var(--text-base);
 }
 
 .work-needs-count {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: var(--space-7);
-  padding: 0 var(--space-3);
-  border-radius: var(--radius-pill);
-  background: var(--warn-soft);
-  color: var(--warn-text);
-  font-size: var(--text-sm);
-  font-weight: var(--weight-strong);
   font-variant-numeric: tabular-nums;
-}
-
-.work-needs-list {
-  display: grid;
-  gap: var(--space-3);
+  font-size: var(--text-md);
 }
 
 .work-needs-item {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: var(--space-5);
-  padding: var(--space-5) var(--space-6);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  background: var(--surface);
+  padding: var(--space-4) var(--space-6);
+  border-top: 1px solid var(--border);
   color: var(--text);
   text-decoration: none;
   min-width: 0;
-  transition: background var(--ease), border-color var(--ease);
+  transition: background var(--ease);
+}
+
+.work-needs-item .icon {
+  color: var(--warn-text);
+}
+
+.work-needs-item[data-irreversible="true"] .icon {
+  color: var(--danger-text);
 }
 
 .work-needs-item:hover {
@@ -143,7 +158,7 @@
 
 .work-needs-item:focus-visible {
   outline: 2px solid var(--focus);
-  outline-offset: 2px;
+  outline-offset: -2px;
 }
 
 .work-needs-item-main {
@@ -156,7 +171,7 @@
 .work-needs-item-kind {
   font-size: var(--text-sm);
   font-weight: var(--weight-medium);
-  color: var(--warn-text);
+  color: var(--text-muted);
   overflow-wrap: anywhere;
 }
 
@@ -187,7 +202,7 @@
 
 .work-project-card {
   border: 1px solid var(--border);
-  border-radius: var(--radius-xl);
+  border-radius: var(--radius-lg);
   background: var(--surface);
   min-width: 0;
   overflow: hidden;
@@ -199,8 +214,12 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--space-4) var(--space-5);
-  padding: var(--space-6) var(--space-7);
+  padding: var(--space-5) var(--space-6);
   min-width: 0;
+}
+
+.work-project-row:has(+ .work-sessions-list) {
+  background: var(--surface-control);
 }
 
 .work-project-info {
@@ -252,6 +271,8 @@ a.work-project-name:focus-visible {
 }
 
 .work-git-meta {
+  overflow-wrap: anywhere;
+  min-width: 0;
   display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
@@ -313,7 +334,7 @@ a.work-project-name:focus-visible {
   grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
   gap: var(--space-5);
-  padding: var(--space-5) var(--space-7);
+  padding: var(--space-5) var(--space-6);
   border-top: 1px solid var(--border);
   color: var(--text);
   text-decoration: none;
@@ -351,9 +372,35 @@ a.work-project-name:focus-visible {
 }
 
 .work-session-row-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-4);
   font-size: var(--text-md);
   color: var(--text-muted);
   overflow-wrap: anywhere;
+}
+
+.work-row-date {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (min-width: 900px) {
+  .work-session-row-main {
+    grid-template-columns: minmax(0, 1fr) minmax(265px, 38%);
+    align-items: center;
+    gap: var(--space-6);
+  }
+
+  .work-session-row-meta {
+    display: grid;
+    grid-template-columns: 1fr 1.3fr 1fr;
+    column-gap: var(--space-5);
+  }
+
+  .work-row-date {
+    text-align: right;
+  }
 }
 
 .work-status-word {
@@ -1776,7 +1823,30 @@ details.work-tool > .work-tool-summary:hover {
   }
 
   .work-page-head {
-    margin-bottom: var(--space-7);
+    align-items: center;
+    margin-bottom: var(--space-6);
+  }
+
+  .session-filters {
+    display: none;
+  }
+
+  .work-toolbar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+
+  .work-toolbar .work-status-select,
+  .work-toolbar input.work-find {
+    display: block;
+    font-size: 1rem;
+    min-height: 44px;
+    padding-inline: var(--space-4);
+  }
+
+  .work-needs-item {
+    gap: var(--space-4);
+    padding-inline: var(--space-5);
   }
 
   .work-project-row {

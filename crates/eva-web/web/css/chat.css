@@ -16,7 +16,7 @@
   overflow-y: auto;
   padding: var(--space-5) var(--space-4) var(--space-6);
   border-right: 1px solid var(--border);
-  background: var(--surface-sunken);
+  background: var(--surface-control);
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
@@ -88,6 +88,14 @@
   font-size: var(--text-xs);
   color: var(--text-muted);
   line-height: 1.4;
+}
+
+/* Only the active role needs a paragraph on desktop. Keep the others
+   available to assistive technology and on touch displays. */
+@media (hover: hover) and (min-width: 1031px) {
+  .chat-agent-item:not(.is-active):not(:focus-visible) .chat-agent-item-role {
+    display: none;
+  }
 }
 
 .chat-agent-item.is-active .chat-agent-item-role {

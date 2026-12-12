@@ -104,6 +104,49 @@ textarea:focus-visible {
   cursor: default;
 }
 
+/* Shared status filters. Keep each count tied to its button when rows wrap. */
+.focus-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--text-md);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+}
+
+.focus-filter:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.focus-filter[aria-pressed="true"] {
+  color: var(--accent-soft-text);
+  background: var(--accent-soft);
+  font-weight: var(--weight-strong);
+}
+
+.filter-count {
+  min-width: 1ch;
+  font-variant-numeric: tabular-nums;
+}
+
+.filter-count:empty {
+  display: none;
+}
+
+@media (max-width: 719px) {
+  .focus-filter {
+    min-height: 44px;
+    min-width: 44px;
+    justify-content: center;
+  }
+}
+
 /* Icons */
 .icon {
   flex: none;

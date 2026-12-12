@@ -528,8 +528,13 @@ export function buildThreadsPanelContent({
         "button",
         {
           class: "chat-agent-item" + (isSelected ? " is-active" : ""),
+          title: isSelected ? "" : roleText,
           type: "button",
-          attrs: { "aria-pressed": String(isSelected) },
+          attrs: {
+            "aria-pressed": String(isSelected),
+            "aria-label": d.name || d.id,
+            "aria-description": roleText || null,
+          },
           on: { click: () => onSelectDot(d.id) },
         },
         el(

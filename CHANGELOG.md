@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+
+- [Work](docs/web.md#work) keeps questions and approvals visible while you search or filter sessions. In [Build](docs/web.md#factories), filter proofs by result and expand a record to see the checks.
+
 ## [0.16.0] - 2026-12-12
 
 Eva opens directly in the current web interface. Workbench 1.14.0 adds two options for automated jobs that need to stop when checks fail.

@@ -60,7 +60,7 @@ When the daemon supports projects, the chat history is grouped by project: one f
 
 ### Phone layout
 
-On narrow screens and phones (shown below at 390 by 844), the left navigation rail switches to a bottom navigation bar (`Chat`, `Runs`, `Computer`, `Models`, and `More`), and the agent and thread list moves into the top-left **Chats** button.
+On narrow screens and phones (shown below at 390 by 844), the left navigation rail switches to a bottom navigation bar (`Chat`, `Work`, `Build`, and `More`), and the agent and thread list moves into the top-left **Chats** button.
 
 ![Chat view at phone width (390 by 844)](images/chat-phone.png)
 
@@ -68,9 +68,12 @@ On narrow screens and phones (shown below at 390 by 844), the left navigation ra
 
 The **Work** view (`#/work`, health feature `work_sessions`) replaces manual tmux tabs with persistent daemon-owned interactive coding sessions across your projects:
 
-- **Needs you strip**: pending tool approvals and interactive question cards from any active session surface right at the top of Work and increment the sidebar/bottom-bar **Work** badge.
+- **Requests** lists approvals and questions above the sessions. Choose **Review** or **Answer** to open the session. A single session can have several requests.
+- **Search work** finds a project, session title or coding agent. Select a status to narrow the results. Search and status filters leave pending requests visible.
 - **Project rows**: each registered project displays its Git branch and clean/dirty state, a **Host** or **Sandboxed** badge, an **Options** button (to toggle per-project OS sandboxing on Linux `bwrap` or macOS Seatbelt, off by default), and a **Start ▾** split button that launches with the project's last-used profile or opens the full session launcher (choosing harness, OMP `modelPresets` or FreeHand connection, trust mode, optional `--advisor`, and optional Git worktree).
 - **Live session screen (`#/work/s/<id>`)**: streams live events over Bearer-authenticated SSE (`GET /api/local/work-sessions/{id}/events?after=seq`), survives browser reloads, collapses model thinking by default, shows one-line expandable tool calls, renders **Proof cards** (strictly amber for `unproven`, never green), offers keyboard-navigable **Question cards** (`↑/↓`, `1–9`, `Enter`, `o` for custom text) and lean **Approval cards** (with explicit confirmation on irreversible commands), and lets you **Queue** (`Enter`), **Steer** (`Alt+Enter`), or **Interrupt** (`Esc`) mid-turn while viewing live Tasks, Queue, Proofs, and Session info in the side pane.
+
+![Work shows two pending requests above the session filters](images/work.png)
 
 ## Runs
 
@@ -100,13 +103,15 @@ Only a run that is waiting takes a reply; for any other run the server refuses. 
 
 ## Factories
 
-The Factories view (`#/factories`) sets up and runs structured code jobs against Git folders without leaving the browser:
+In **Build** (`#/factories`), open **Setup** to inspect a factory’s folder, worker and checks. Choose **Run a task** to enter a task. Leave **Preview command only (dry run)** checked to see the command before running it.
 
 - **Guided wizard & Server Folder Picker**: walks through picking a folder via **Browse folders…** (showing registered project chips and live home-folder browsing on the server), read-only inspection of languages, Git status, rules files, and proposed checks, configuring **Proof checking** (require proof artifacts, loopback browser URLs, protected path globs, fresh-context verifier), and choosing a worker/autonomy level (`Guarded` by default).
-- **Proof Ledger**: lists immutable proof bundles (`GET /api/local/proofs`, health feature `proofs`) bound to `candidate_sha`, showing deterministic command checks, runtime artifacts, fresh-context verifier verdicts, and strictly distinguishing **Verified**, **Unproven** (amber), and **Failed**.
+- **Proof ledger** lists proof bundles for each candidate commit (`GET /api/local/proofs`, health feature `proofs`). Filter by **Failed**, **Unproven** or **Verified**. Expand a record to inspect command checks, artifacts and the verifier’s verdict.
 - **SVG pipeline view**: shows each factory's stages as an interactive node graph so you can inspect inputs, checks, and delivery mode (such as its own branch).
 - **Import existing folder**: an inline drawer with **Browse folders…** auto-detects existing project folders and pre-fills rules files and test commands.
 - **Multi-machine switcher**: when SSH machines are paired, switch between this computer, a named remote machine, or **All machines**, with remote factories clearly marked by a machine badge.
+
+![Build lists factories and proof results for three sample commits](images/factories.png)
 
 ## Templates
 

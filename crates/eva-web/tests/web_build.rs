@@ -628,6 +628,26 @@ function checkNoOverflow(screen) {
       }
     }
 
+    const filterFailed = document.querySelector('[data-proof-filter="failed"]');
+    const setup = document.querySelector('[data-factory-name="demo-app"] .factory-settings');
+    if (!filterFailed || !setup || !verifiedCard || !failedCard || !unprovenCard) {
+      issues.push("proof filters or setup disclosure missing");
+    } else {
+      filterFailed.click();
+      if (!verifiedCard.hidden || !unprovenCard.hidden || failedCard.hidden) {
+        issues.push("failed filter must only show failed records");
+      }
+      document.querySelector('[data-proof-filter="all"]').click();
+      if (verifiedCard.hidden || verifiedCard.open) issues.push("proof starts with summary only");
+      verifiedCard.querySelector("summary").click();
+      if (!verifiedCard.open || !verifiedCard.innerText.includes("cargo test --locked")) {
+        issues.push("expanded proof should reveal the check");
+      }
+      if (setup.open) issues.push("setup should start closed");
+      setup.querySelector("summary").click();
+      if (!setup.open || !setup.innerText.includes("Change level")) issues.push("setup actions unreachable");
+    }
+
     // Open Create Factory wizard
     document.getElementById("factory-create-open").click();
     await waitForState(
