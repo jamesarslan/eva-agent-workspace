@@ -1041,6 +1041,23 @@ button.pick-row.is-selected .choice-radio {
   min-width: 0;
 }
 
+#first-steps-openrouter {
+  min-width: 0;
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+#first-steps-openrouter summary {
+  cursor: pointer;
+  font-weight: 600;
+  font-size: var(--text-sm);
+}
+
+#first-steps-openrouter[open] summary {
+  margin-bottom: var(--space-3);
+}
+
 .first-step-line {
   margin: 0;
   color: var(--text);

@@ -96,7 +96,8 @@ The test `parity_doc_matches_workspace_tests` (`crates/xtask/tests/parity.rs`) r
 | What each coding agent reads in a folder | kept | `eva-lookaround::inspect_agent_files_identifies_each_agents_instruction_files`, `eva-cli::look_agents_prints_and_emits_json` |
 | Folder trust | kept | `wb::folder_trust_blocks_untrusted_launch_and_persists_trust_and_revoke` |
 | Plugins handed to coding agents | kept | `wb::launch_coding_agent_passes_chosen_model_and_plugin_handoff_safely` |
-| Setup steps that act from the web page | kept | `eva-web::first_steps_actions_run_live_checks_directly_from_web_page` |
+| Setup steps that act from the web page | kept | `eva-web::first_steps_actions_run_live_checks_directly_from_web_page`, `eva-web::first_steps_three_states_skip_settings_and_responsive_in_headless_browser` |
+| Windows first run, service recovery and separate desktop shortcuts | kept | `eva-cli::failed_task_registration_keeps_and_reports_the_previous_level`, `eva-cli::windows_shortcut_writes_lnk_and_silent_launcher_and_removes_both`, `eva-cli::windows_shortcut_preserves_another_launchers_link` |
 | MCP servers added by command or address | kept | `eva-daemon::custom_mcp_routes_enforce_auth_crud_and_sandbox_approval`, `eva-web::plugins_custom_mcp_servers_crud_and_sandbox_confirm_in_headless_browser` |
 | More kinds of hosted service and a context size per connection | kept | `eva-router::lane_config_supports_provider_kinds_and_custom_context_window` |
 | Pairing through SSH and taking the key back on remove | kept | `eva-machines::remove_machine_revokes_tagged_ssh_key_and_reports_offline_warning` |

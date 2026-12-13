@@ -6539,7 +6539,7 @@ fn first_steps_three_states_skip_settings_and_responsive_in_headless_browser() {
         7000,
     );
 
-    // B. Model found, no lane turned on: verify states, findings, eva settings command, disabled button, no phone overflow.
+    // B. No native model turned on: offer OpenRouter setup or an installed chat agent.
     let model_found_driver = r##"
     const stepModel = await waitForState(
       () => {
@@ -6568,8 +6568,8 @@ fn first_steps_three_states_skip_settings_and_responsive_in_headless_browser() {
     if (!modelText.includes("Ollama") || !modelText.includes("Google sign-in is working")) {
       issues.push("ModelFoundNoLane missing detected server/cloud findings: " + modelText);
     }
-    if (!modelText.includes("eva lanes on <name>")) {
-      issues.push("ModelFoundNoLane missing eva lanes on <name> command");
+    if (modelText.includes("eva lanes on <name>")) {
+      issues.push("ModelFoundNoLane offers an incomplete command");
     }
     const askBtn = document.getElementById("first-steps-ask-btn");
     if (!askBtn || !askBtn.disabled) {
@@ -6581,6 +6581,40 @@ fn first_steps_three_states_skip_settings_and_responsive_in_headless_browser() {
     }
     if (document.documentElement.scrollWidth > window.innerWidth + 1) {
       issues.push("ModelFoundNoLane horizontal overflow: " + document.documentElement.scrollWidth);
+    }
+
+    // The list of chat agents loads separately from the five setup checks.
+    const omp = await waitForState(
+      () => document.querySelector('[data-first-steps-engine="omp"]:enabled'),
+      "installed OMP chat option",
+    );
+    if (document.querySelector('[data-first-steps-engine="pi"]')) {
+      issues.push("Run-only Pi should not be a chat option");
+    }
+    const router = document.getElementById("first-steps-openrouter");
+    if (!router || router.open || !router.querySelector("summary")) {
+      issues.push("OpenRouter setup should start collapsed");
+    } else {
+      router.querySelector("summary").click();
+      const command = "eva lanes add openrouter-free --service openrouter --model openrouter/free --key-from-vault";
+      const code = Array.from(router.querySelectorAll(".cmd-code")).find(el => el.textContent === command);
+      if (!router.open || !code?.closest(".cmd-box")?.querySelector('button[aria-label="Copy command: ' + command + '"]')) {
+        issues.push("OpenRouter setup should reveal the copyable vault command");
+      }
+      if (!router.querySelector('a[href="https://openrouter.ai/settings/keys"]')) {
+        issues.push("OpenRouter setup should link to the provider's key settings");
+      }
+      if (document.documentElement.scrollWidth > window.innerWidth + 1) {
+        issues.push("Expanded OpenRouter setup overflows at " + window.innerWidth);
+      }
+    }
+    if (omp) {
+      omp.click();
+      await waitForState(
+        () => document.querySelector('#first-steps-ask-btn:enabled') &&
+          document.getElementById("first-step-model")?.textContent.includes("OMP"),
+        "OMP selected and ready to ask without a native model",
+      );
     }
 "##;
     run_headless_driver_for_scenario(

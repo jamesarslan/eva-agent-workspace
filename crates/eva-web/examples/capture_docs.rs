@@ -158,6 +158,7 @@ fn wait_script_for_shot(shot: &DocShot) -> String {
                 h1 &&
                 h1.textContent.trim() === "First steps" &&
                 cards.length === 5 &&
+                document.querySelector('[data-first-steps-engine="omp"]') &&
                 modelCard &&
                 modelCard.dataset.state === "todo"
               );
@@ -410,7 +411,7 @@ fn run_capture(browser: &str, out_dir: PathBuf, only: Option<&str>) -> Result<()
 
     let fresh_preview_handle = if need_fresh_preview {
         let preview =
-            PreviewServer::bind_with_scenario("127.0.0.1:0", PreviewScenario::NothingSetUp)
+            PreviewServer::bind_with_scenario("127.0.0.1:0", PreviewScenario::ModelFoundNoLane)
                 .map_err(|err| format!("bind fresh preview server failed: {err}"))?;
         let handle = preview.spawn();
         wait_for_http_ready(handle.addr(), "/", DEFAULT_SERVER_READY_TIMEOUT)?;

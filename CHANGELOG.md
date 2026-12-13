@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+
+- The Windows installer and setup now print copyable PowerShell commands for the selected installation. Setup explains how to start Eva when sign-in registration fails and reports the safety level in effect. A desktop shortcut keeps its data folder and leaves another copy's shortcut alone.
+- First steps offers installed chat assistants such as OMP, shows how to set up OpenRouter Free, and gives commands with actual model names. An installed assistant can take a first question without an Eva Native model.
+
 ## [0.17.0] - 2026-12-13
 
 Open **Today** to see where work has paused. Follow a question back to its chat, review a plan or check the evidence on a specific revision. Enter `/today` in Chat or run `eva today` in a terminal.
