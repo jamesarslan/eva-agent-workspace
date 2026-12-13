@@ -1236,8 +1236,8 @@ export function fetchLocalPresets({ signal } = {}) {
   return request("/api/local/presets", { signal });
 }
 
-export function fetchWorkSessions({ signal } = {}) {
-  return request("/api/local/work-sessions", { signal });
+export function fetchWorkSessions({ signal, activity = false } = {}) {
+  return request("/api/local/work-sessions" + (activity ? "?activity=true" : ""), { signal });
 }
 
 export function createWorkSession(payload = {}) {

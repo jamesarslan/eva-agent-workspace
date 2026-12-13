@@ -51,6 +51,50 @@ pub fn status_is_live(status: &str) -> bool {
     LIVE_STATUSES.contains(&status)
 }
 
+fn summarize_work_tasks(tasks: &[Value]) -> Option<Value> {
+    if tasks.is_empty() {
+        return None;
+    }
+    let mut done = 0;
+    let mut current = None;
+    for task in tasks {
+        match task.get("status").and_then(Value::as_str)? {
+            "completed" | "done" => done += 1,
+            "in_progress" | "active" if current.is_none() => {
+                if let Some(title) = task.get("title").and_then(Value::as_str) {
+                    let label: String = title.trim().chars().take(120).collect();
+                    if !label.is_empty() {
+                        current = Some(label);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(json!({ "done": done, "total": tasks.len(), "current": current }))
+}
+
+#[test]
+fn work_task_summary_is_bounded_and_contains_no_event_details() {
+    assert!(summarize_work_tasks(&[]).is_none());
+    assert!(summarize_work_tasks(&[json!({"title": "invalid"})]).is_none());
+    let tasks = [
+        json!({"status":"done", "title":"Earlier", "result":"omitted"}),
+        json!({"status":"completed"}),
+        json!({"status":"active", "title":"ä".repeat(150), "args":{"message":"omitted"}}),
+        json!({"status":"in_progress", "title":"Another"}),
+        json!({"status":"pending", "title":"Later"}),
+    ];
+    assert_eq!(
+        summarize_work_tasks(&tasks),
+        Some(json!({"done":2, "total":5, "current":"ä".repeat(120)}))
+    );
+    assert_eq!(
+        summarize_work_tasks(&tasks[3..]),
+        Some(json!({"done":0, "total":2, "current":"Another"}))
+    );
+}
+
 /// Plain-language default note for a `session_status` event.
 fn default_status_text(status: &str, last_error: Option<&str>) -> String {
     match status {
@@ -1384,6 +1428,16 @@ impl LiveWorkSession {
 
     pub fn subscribe(&self) -> broadcast::Receiver<WorkSessionEvent> {
         self.tx.subscribe()
+    }
+
+    /// The project list needs a count and at most one task name. Do not copy
+    /// the queue, commands, question answers or event history to produce it.
+    pub(crate) fn task_progress(&self) -> Option<Value> {
+        let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if !matches!(g.status.as_str(), "running" | "needs_you") {
+            return None;
+        }
+        summarize_work_tasks(&g.todos)
     }
 
     pub fn snapshot_details(

@@ -32,6 +32,24 @@
     <a class="btn skip-link" id="skip-link" href="#main-content">Skip to main content</a>
 
     <svg class="sprite" aria-hidden="true" focusable="false">
+      <symbol id="i-folder" viewBox="0 0 24 24">
+        <path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
+        <path d="M3 10h18" />
+      </symbol>
+      <symbol id="i-plus" viewBox="0 0 24 24">
+        <path d="M12 5v14M5 12h14" />
+      </symbol>
+      <symbol id="i-chevron" viewBox="0 0 24 24">
+        <path d="m6 9 6 6 6-6" />
+      </symbol>
+      <symbol id="i-inspect" viewBox="0 0 24 24">
+        <rect x="3" y="4" width="18" height="16" rx="3" />
+        <path d="M14 4v16M7 9h3M7 13h2" />
+      </symbol>
+      <symbol id="i-search" viewBox="0 0 24 24">
+        <circle cx="10.5" cy="10.5" r="6.5" />
+        <path d="m16 16 4 4" />
+      </symbol>
       <symbol id="i-today" viewBox="0 0 24 24">
         <rect x="3" y="4.5" width="18" height="16.5" rx="3" />
         <path d="M7.5 2.5v4m9-4v4M3 9.5h18m-13 6 2.5 2.5 5.5-5.5" />
@@ -257,26 +275,33 @@
           <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-templates"></use></svg>
           <span class="nav-label">Templates</span>
         </a>
-        <a class="nav" id="nav-packs" href="#/packs" data-route="packs" data-level="work">
-          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-packs"></use></svg>
-          <span class="nav-label">Packs</span>
-        </a>
-        <a class="nav" id="nav-plugins" href="#/plugins" data-route="plugins" data-level="work">
-          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-plugins"></use></svg>
-          <span class="nav-label">Plugins</span>
-        </a>
-        <a class="nav" id="nav-models" href="#/models" data-route="models" data-level="chat">
-          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-models"></use></svg>
-          <span class="nav-label">Models</span>
-        </a>
-        <a class="nav" id="nav-machines" href="#/machines" data-route="machines" data-level="work">
-          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-machines"></use></svg>
-          <span class="nav-label">Machines</span>
-        </a>
-        <a class="nav" id="nav-computer" href="#/computer" data-route="computer" data-level="work">
-          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-computer"></use></svg>
-          <span class="nav-label">This computer</span>
-        </a>
+        <details id="rail-system" class="rail-system">
+          <summary class="nav" title="Tools for models, plugins and computers">
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-machines"></use></svg>
+            <span class="nav-label">System tools</span>
+            <svg class="icon rail-chevron" aria-hidden="true" focusable="false"><use href="#i-chevron"></use></svg>
+          </summary>
+          <a class="nav" id="nav-packs" href="#/packs" data-route="packs" data-level="work">
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-packs"></use></svg>
+            <span class="nav-label">Packs</span>
+          </a>
+          <a class="nav" id="nav-plugins" href="#/plugins" data-route="plugins" data-level="work">
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-plugins"></use></svg>
+            <span class="nav-label">Plugins</span>
+          </a>
+          <a class="nav" id="nav-models" href="#/models" data-route="models" data-level="chat">
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-models"></use></svg>
+            <span class="nav-label">Models</span>
+          </a>
+          <a class="nav" id="nav-machines" href="#/machines" data-route="machines" data-level="work">
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-machines"></use></svg>
+            <span class="nav-label">Machines</span>
+          </a>
+          <a class="nav" id="nav-computer" href="#/computer" data-route="computer" data-level="work">
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-computer"></use></svg>
+            <span class="nav-label">This computer</span>
+          </a>
+        </details>
         <a class="nav" id="nav-terminal" href="#/terminal" data-route="terminal" data-level="work">
           <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-terminal"></use></svg>
           <span class="nav-label">Terminal</span>

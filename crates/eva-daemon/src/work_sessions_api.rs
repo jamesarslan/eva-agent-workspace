@@ -181,21 +181,53 @@ async fn api_presets(State(st): State<WorkSessionsApiState>, headers: HeaderMap)
     }
 }
 
-/// `GET /api/local/work-sessions`
+#[derive(Debug, Default, Deserialize)]
+struct ListQuery {
+    #[serde(default)]
+    activity: bool,
+}
+
+fn work_list_response(value: Value) -> Response {
+    ([(axum::http::header::CACHE_CONTROL, "no-store")], Json(value)).into_response()
+}
+
+/// `GET /api/local/work-sessions` or `?activity=true` to skip project and Git inspection.
 ///
-/// Returns `{ checked_at, needs_you, projects, sessions, sandbox, work_level }`.
+/// Returns `{ checked_at, needs_you, projects, sessions, progress, sandbox, work_level }`.
 async fn api_list_work_sessions(
     State(st): State<WorkSessionsApiState>,
     headers: HeaderMap,
+    Query(query): Query<ListQuery>,
 ) -> Response {
     if let Err(r) = check_owner(&st.cfg, &headers) {
         return r;
     }
-    let sessions = match st.manager.list_sessions(DEFAULT_SESSIONS_LIMIT) {
+    let mut sessions = match st.manager.list_sessions(DEFAULT_SESSIONS_LIMIT + 1) {
         Ok(s) => s,
         Err(e) => return map_err(e),
     };
+    let has_more = sessions.len() > DEFAULT_SESSIONS_LIMIT;
+    sessions.truncate(DEFAULT_SESSIONS_LIMIT);
     let needs_you = st.manager.list_needs_you();
+    let mut progress = serde_json::Map::new();
+    for session in sessions.iter().filter(|s| s.live) {
+        if let Some(summary) = st
+            .manager
+            .get_live(&session.id)
+            .and_then(|live| live.task_progress())
+        {
+            progress.insert(session.id.clone(), summary);
+        }
+    }
+    if query.activity {
+        return work_list_response(json!({
+            "checked_at": now_iso(),
+            "needs_you": needs_you,
+            "sessions": sessions,
+            "has_more": has_more,
+            "progress": progress,
+        }));
+    }
     let sandbox = st.manager.sandbox_status();
     let wl = st.manager.current_work_level();
     let db = st.manager.db().clone();
@@ -210,7 +242,7 @@ async fn api_list_work_sessions(
             .map(|p| {
                 let active_sessions = sessions_for_proj
                     .iter()
-                    .filter(|s| s.project_id.as_deref() == Some(p.id.as_str()) && s.status != "ended")
+                    .filter(|s| s.project_id.as_deref() == Some(p.id.as_str()) && s.live)
                     .count();
                 let needs_you_count = needs_for_proj
                     .iter()
@@ -244,11 +276,13 @@ async fn api_list_work_sessions(
     .await
     .unwrap_or_default();
 
-    Json(json!({
+    work_list_response(json!({
         "checked_at": now_iso(),
         "needs_you": needs_you,
         "projects": enriched_projects,
         "sessions": sessions,
+        "has_more": has_more,
+        "progress": progress,
         "sandbox": sandbox,
         "work_level": {
             "level": wl.as_str(),
@@ -256,7 +290,6 @@ async fn api_list_work_sessions(
             "tagline": wl.tagline(),
         },
     }))
-    .into_response()
 }
 
 /// `POST /api/local/work-sessions`
@@ -916,6 +949,15 @@ mod tests {
         assert_eq!(hub["projects"].as_array().unwrap().len(), 1);
         assert_eq!(hub["projects"][0]["last_profile"]["harness"], "eva");
         assert_eq!(hub["work_level"]["level"], "safe");
+        let activity_url = format!("{base}/api/local/work-sessions?activity=true");
+        let (code, activity) = req_json("GET", activity_url, None).await;
+        assert_eq!(code, 200);
+        for field in ["sessions", "progress", "needs_you", "has_more"] {
+            assert_eq!(activity[field], hub[field], "{field}");
+        }
+        assert_eq!(activity["has_more"], false);
+        assert_eq!(activity.as_object().unwrap().len(), 5);
+        assert!(activity.get("projects").is_none());
 
         let (code, dec) = req_json(
             "POST",
@@ -1233,6 +1275,40 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn work_activity_preserves_live_rows_and_marks_partial_history() {
+        let (_tmp, db, mgr, base, sid) = setup_eva_session("activity-page").await;
+        {
+            let conn = db.open_conn().unwrap();
+            for i in 0..DEFAULT_SESSIONS_LIMIT {
+                conn.execute(
+                    "INSERT INTO work_sessions (id, project_id, project_name, cwd, harness, preset,
+                     trust_mode, advisor, worktree, sandbox_enabled, sandbox_backend, status, title,
+                     created_at, updated_at)
+                     SELECT ?1, project_id, project_name, cwd, harness, preset, trust_mode, advisor,
+                     worktree, sandbox_enabled, sandbox_backend, 'ended', title, created_at, updated_at
+                     FROM work_sessions WHERE id = ?2",
+                    [format!("ws_old{i}"), sid.clone()],
+                )
+                .unwrap();
+            }
+        }
+        for suffix in ["?activity=true", ""] {
+            let url = format!("{base}/api/local/work-sessions{suffix}");
+            let (code, snapshot) = req_json("GET", url, None).await;
+            assert_eq!(code, 200);
+            assert_eq!(snapshot["has_more"], true);
+            assert_eq!(snapshot["sessions"][0]["id"], sid);
+            assert_eq!(snapshot["sessions"][0]["live"], true);
+            let rows = snapshot["sessions"].as_array().unwrap();
+            assert_eq!(rows.len(), DEFAULT_SESSIONS_LIMIT);
+            if suffix.is_empty() {
+                assert_eq!(snapshot["projects"][0]["active_sessions"], 1);
+            }
+        }
+        mgr.simulate_daemon_stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn resume_endpoint_relaunches_stopped_sessions_and_refuses_the_rest() {
         let (_tmp, db, mgr, base, sid) = setup_eva_session("resume").await;
         // Live: a no-op.
@@ -1254,6 +1330,8 @@ mod tests {
         assert_eq!(body["session"]["resumable"], true);
         let (_, list) = req_json("GET", format!("{base}/api/local/work-sessions"), None).await;
         assert_eq!(list["sessions"][0]["status"], "interrupted");
+        assert_eq!(list["projects"][0]["active_sessions"], 0);
+        assert_eq!(list["progress"], json!({}));
 
         let (code, body) = req_json(
             "POST",
@@ -1265,6 +1343,8 @@ mod tests {
         assert_eq!(body["ok"], true);
         assert_eq!(body["session"]["status"], "idle");
         assert_eq!(body["session"]["live"], true);
+        let (_, list) = req_json("GET", format!("{base}/api/local/work-sessions"), None).await;
+        assert_eq!(list["projects"][0]["active_sessions"], 1);
         let (_, detail) = req_json("GET", format!("{base}/api/local/work-sessions/{sid}?tail=4"), None).await;
         let kinds: Vec<String> = detail["events"]
             .as_array()

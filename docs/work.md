@@ -12,6 +12,18 @@ Eva has three spaces. They do different jobs.
 
 From a chat, **Open in Work →** opens Work at the chat's project, where you can start a session. The chat itself stays in Chat.
 
+## Check progress
+
+Press **G W** to open Work. **Working** means the agent is busy. **Ready** means it is waiting for input. A project can have several live sessions, even when none is working.
+
+![A project list with requests, a running test and its task preview](images/work.png)
+
+Select **Preview session** at the right of a row. A wide window shows a preview beside the projects. A phone opens it under the row. Select it again to close it. When an agent reports tasks, the preview shows how many are complete and the current task. **Open to resume** takes you to the conversation. The agent waits for you to resume or send a message.
+
+Use **Requests** to open the original question or approval. Filtering by status or typing into **Search work** keeps those requests visible. Expand a project's ended sessions to read past work. The list shows up to 50 sessions with live work first. When older sessions are outside this list, search and counts cover only the displayed set.
+
+While this page is visible, Eva checks session activity every ten seconds. Use **Refresh** to check branches, local changes and project settings again. **Watch factory** also shows supported sessions that started outside Eva.
+
 ## Starting a session
 
 You need a [project](projects.md) first: the folder the tool works in.

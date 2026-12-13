@@ -167,7 +167,7 @@ import { renderTemplates } from "./view-templates.js";
 import { renderSessions } from "./view-sessions.js";
 import { renderWatch, stopWatch } from "./view-watch.js";
 import { renderToday, stopToday, refreshToday } from "./view-today.js";
-import { renderWork, stopWork } from "./view-work.js";
+import { refreshWorkActivity, renderWork, stopWork } from "./view-work.js";
 import {
   AnsiScreenBuffer,
   detachTerminalObservers,
@@ -731,6 +731,15 @@ function syncNavigationForLevel() {
     }
     for (const heading of railNav.querySelectorAll("[data-level-heading]")) {
       heading.hidden = !railNav.querySelector("a[data-route][data-level]:not([hidden])");
+    }
+    // Essentials has a single system destination, so keep Models one click away.
+    const system = $("rail-system");
+    if (system) {
+      const single = current === "chat";
+      if (single !== system.classList.contains("single")) {
+        system.classList.toggle("single", single);
+        system.open = single || Boolean(system.querySelector('[aria-current="page"]:not([hidden])'));
+      }
     }
     const railShowMore = $("rail-show-more");
     if (railShowMore) {
@@ -2366,7 +2375,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       },
     });
   } else if (name === "work") {
-    updatePageChrome("Work", "Work");
+    updatePageChrome(params?.session ? "Session" : params?.project ? "Project" : "Projects & sessions", "Work");
     renderWork(host, {
       route: { name, params: params || {} },
       onNeedsYouCount: (count) => setWorkNeedsYouCount(count),
@@ -8800,6 +8809,7 @@ function startPolling() {
     checkHealthVersion();
     if (state.needsSignIn) return;
     if (state.route.name === "today") return; // Owns one cancellable refresh while visible.
+    if (state.route.name === "work") refreshWorkActivity();
     if (state.route.name === "chat" || state.route.name === "runs") {
       loadRuns({ silent: true });
     } else if (state.route.name === "run-detail" && state.route.params.id) {

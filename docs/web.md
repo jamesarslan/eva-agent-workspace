@@ -67,11 +67,14 @@ On narrow screens and phones (shown below at 390 by 844), the left navigation ra
 The **Work** view (`#/work`, health feature `work_sessions`) replaces manual tmux tabs with persistent daemon-owned interactive coding sessions across your projects:
 
 - **Requests** lists approvals and questions above the sessions. Choose **Review** or **Answer** to open the session. A single session can have several requests.
-- **Search work** finds a project, session title or coding agent. Select a status to narrow the results. Search and status filters leave pending requests visible.
+- **Search work** finds projects, Git branches, session titles, current tasks and coding agents. Search and status filters leave pending requests visible.
+- Select **Preview session** to check task progress, queued messages or whether you can resume. On a phone it opens below the row. Select the title to enter the session. Expand ended sessions within their project.
 - **Project rows**: each registered project displays its Git branch and clean/dirty state, a **Host** or **Sandboxed** badge, an **Options** button (to toggle per-project OS sandboxing on Linux `bwrap` or macOS Seatbelt, off by default), and a **Start ▾** split button that launches with the project's last-used profile or opens the full session launcher (choosing harness, OMP `modelPresets` or FreeHand connection, trust mode, optional `--advisor`, and optional Git worktree).
 - **Live session screen (`#/work/s/<id>`)**: streams live events over Bearer-authenticated SSE (`GET /api/local/work-sessions/{id}/events?after=seq`), survives browser reloads, collapses model thinking by default, shows one-line expandable tool calls, renders **Proof cards** (strictly amber for `unproven`, never green), offers keyboard-navigable **Question cards** (`↑/↓`, `1–9`, `Enter`, `o` for custom text) and lean **Approval cards** (with explicit confirmation on irreversible commands), and lets you **Queue** (`Enter`), **Steer** (`Alt+Enter`), or **Interrupt** (`Esc`) mid-turn while viewing live Tasks, Queue, Proofs, and Session info in the side pane.
 
-![Work shows two pending requests above the session filters](images/work.png)
+![Work shows two pending requests and a running task beside the project list](images/work.png)
+
+At the Work and Build interface levels, expand **System tools** for Packs, Plugins, Models, Machines and This computer. A direct link opens the group for you. At the Essentials level, Models stays visible on its own.
 
 ## Watch factory
 
