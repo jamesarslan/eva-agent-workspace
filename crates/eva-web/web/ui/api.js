@@ -756,8 +756,8 @@ export function removeLocalPack(id) {
 
 // --- Plugin tools & accounts ---
 
-export function fetchLocalPluginTools(account) {
-  return request("/api/local/plugins/" + encodeURIComponent(account) + "/tools");
+export function fetchLocalPluginTools(account, { signal } = {}) {
+  return request("/api/local/plugins/" + encodeURIComponent(account) + "/tools", { signal });
 }
 
 export function saveLocalPluginTools(account, allowed) {

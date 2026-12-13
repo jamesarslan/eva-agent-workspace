@@ -601,6 +601,9 @@ pub struct LocalPluginAccount {
     pub fields: BTreeMap<String, String>,
     #[serde(default)]
     pub enabled_harnesses: Vec<String>,
+    /// Filled by the daemon when the main assistant's plugin policy is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eva_allowed_by_config: Option<bool>,
     #[serde(default)]
     pub enabled_projects: Vec<String>,
 }
@@ -623,6 +626,10 @@ pub struct LocalPlugin {
     pub fields: Vec<LocalPluginField>,
     #[serde(default)]
     pub setup_steps: Vec<String>,
+    #[serde(default)]
+    pub read_only_enforced: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only_note: Option<String>,
     #[serde(default)]
     pub transport: String,
 }
@@ -1535,12 +1542,16 @@ pub fn plugins_with_vault<V: eva_plugins::Vault>(
             } else {
                 PluginKeyState::Ready
             };
-            let enabled_harnesses: Vec<String> = acct
-                .enabled
-                .harnesses
-                .iter()
-                .filter_map(|(k, &on)| if on { Some(k.clone()) } else { None })
-                .collect();
+            let mut enabled_harnesses = Vec::new();
+            if acct.enabled.eva.unwrap_or(true) {
+                enabled_harnesses.push("eva".to_string());
+            }
+            enabled_harnesses.extend(
+                acct.enabled
+                    .harnesses
+                    .iter()
+                    .filter_map(|(k, &on)| if on { Some(k.clone()) } else { None }),
+            );
             let enabled_projects: Vec<String> = acct
                 .enabled
                 .projects
@@ -1558,6 +1569,7 @@ pub fn plugins_with_vault<V: eva_plugins::Vault>(
                 allowed_tools: acct.allowed_tools,
                 fields: acct.fields,
                 enabled_harnesses,
+                eva_allowed_by_config: None,
                 enabled_projects,
             });
         }
@@ -1592,6 +1604,10 @@ pub fn plugins_with_vault<V: eva_plugins::Vault>(
             accounts,
             fields: catalog_fields,
             setup_steps,
+            read_only_enforced: entry.is_some_and(|e| e.read_only_enforced()),
+            read_only_note: entry
+                .and_then(|e| e.read_only_option.as_ref())
+                .and_then(|opt| opt.note.clone()),
             transport,
         });
     }
@@ -2881,6 +2897,19 @@ mod tests {
             .plugins_with_vault(&data, SharedMemoryVault(std::sync::Arc::clone(&shared)), false)
             .unwrap();
         let gitlab_after = after.plugins.iter().find(|p| p.id == "gitlab").unwrap();
+        let google = after
+            .plugins
+            .iter()
+            .find(|p| p.id == "google-workspace")
+            .unwrap();
+        assert!(google.read_only_enforced);
+        assert!(google
+            .read_only_note
+            .as_deref()
+            .unwrap()
+            .contains("--read-only"));
+        let playwright = after.plugins.iter().find(|p| p.id == "playwright").unwrap();
+        assert!(!playwright.read_only_enforced);
         assert!(gitlab_after.added);
         assert_eq!(gitlab_after.account_id.as_deref(), Some(saved.id.as_str()));
         assert_eq!(gitlab_after.accounts.len(), 1);
@@ -2895,7 +2924,7 @@ mod tests {
             acct.fields.get("api_url").map(String::as_str),
             Some("https://gitlab.example.com/api/v4")
         );
-        assert_eq!(acct.enabled_harnesses, vec!["freehand"]);
+        assert_eq!(acct.enabled_harnesses, vec!["eva", "freehand"]);
         assert_eq!(acct.enabled_projects.len(), 1);
 
         let json = serde_json::to_string(&after).unwrap();

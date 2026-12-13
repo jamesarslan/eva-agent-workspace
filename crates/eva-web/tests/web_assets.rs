@@ -3957,12 +3957,12 @@ fn plugin_tools_switches_save_and_errors_in_headless_browser() {
       "GitHub tools loaded",
     );
     const allowReadBtn = Array.from(document.querySelectorAll('.plugin-tools-box[data-plugin-tools-account="a1b2c3d4e5f60001"] button'))
-      .find((b) => b.textContent.trim() === "Allow all that only read");
-    if (!allowReadBtn) issues.push("missing 'Allow all that only read' button");
+      .find((b) => b.textContent.trim() === "Allow tools marked read-only");
+    if (!allowReadBtn) issues.push("missing 'Allow tools marked read-only' button");
     allowReadBtn?.click();
     await waitForState(
       () => document.getElementById("plugin-tool-a1b2c3d4e5f60001-list_issues")?.checked === true,
-      "Allow all that only read checked list_issues",
+      "Allow tools marked read-only checked list_issues",
     );
     const saveToolsBtn = Array.from(document.querySelectorAll('.plugin-tools-box[data-plugin-tools-account="a1b2c3d4e5f60001"] button'))
       .find((b) => b.textContent.trim() === "Save");
@@ -4005,6 +4005,100 @@ fn plugin_tools_switches_save_and_errors_in_headless_browser() {
         "/plugin-tools-e2e-driver.js",
         driver_js,
         "plugin-tools-e2e-result",
+        &[("1280,800", false), ("390,844", true)],
+        9000,
+    );
+}
+
+#[test]
+fn plugin_account_engines_and_tools_refresh_in_headless_browser() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+
+    let driver_js = r##"
+    const byId = (id) => document.getElementById(id);
+    const open = async (id) => {
+      const summary = await waitForState(
+        () => document.querySelector('[data-plugin-id="' + id + '"] > summary'),
+        id + " disclosure",
+      );
+      summary.click();
+    };
+    const gh = "a1b2c3d4e5f60001";
+    const ghTool = () => byId("plugin-tool-" + gh + "-create_issue");
+    const eva = (id) => byId("acc-h-" + id + "-eva");
+    await open("github");
+    await waitForState(ghTool, "initial tool list");
+    document.querySelector('[data-plugin-edit-account="' + gh + '"]').click();
+    const edit = document.querySelector('[data-plugin-account-form="' + gh + '"]');
+    if (!edit.querySelector("#plugin-form-" + gh + "-ro")?.checked ||
+        !edit.textContent.includes("Read-only mode limits")) {
+      issues.push("missing server read-only explanation");
+    }
+    if (!eva(gh)?.disabled) issues.push("inline picker conflicts with the open edit form");
+    byId("plugin-form-" + gh + "-h-eva").click();
+    edit.querySelector("button[type=submit]").click();
+    await waitForState(
+      () => eva(gh) && !eva(gh).disabled && !eva(gh).checked && ghTool(),
+      "edited account reloaded its tools and kept Eva off",
+    );
+    if (!byId("plugin-tool-" + gh + "-read_pr")?.checked || ghTool().checked) {
+      issues.push("editing an account changed its saved permissions");
+    }
+    eva(gh).click();
+    await waitForState(() => eva(gh)?.checked && !eva(gh).disabled, "inline Eva toggle saved");
+    ghTool().click();
+
+    // Saving a second service must not clear the first account's open list or draft.
+    await open("calendar");
+    const add = await waitForState(
+      () => document.querySelector('[data-plugin-account-form="calendar"]'),
+      "new account form",
+    );
+    if (byId("plugin-form-calendar-ro") || !add.textContent.includes("no read-only mode")) {
+      issues.push("unsupported read-only mode was offered");
+    }
+    const bulkApproval = add.querySelector("#plugin-form-calendar-allow-ro");
+    if (!bulkApproval || !add.textContent.includes("tools marked read-only without asking")) {
+      issues.push("bulk approval checkbox or explanation missing");
+    } else if (bulkApproval.checked) {
+      issues.push("bulk approval was preselected");
+    }
+    byId("plugin-form-calendar-h-eva").click();
+    byId("plugin-form-calendar-h-freehand").click();
+    add.querySelector("button[type=submit]").click();
+    const retry = await waitForState(
+      () => document.querySelector('[data-plugin-id="calendar"] [data-plugin-retry-tools]'),
+      "created account loaded tools and showed retry after a failed probe",
+    );
+    const id = retry.dataset.pluginRetryTools;
+    if (eva(id).checked || byId("acc-h-" + id + "-freehand").checked) {
+      issues.push("empty engine selection reverted to defaults");
+    }
+    if (!ghTool()?.checked || !eva(gh)?.checked) issues.push("unrelated account lost state");
+    const originalFetch = window.fetch;
+    window.fetch = async (url, opts) => {
+      if (String(url).endsWith("/plugins/" + id + "/tools")) {
+        return Response.json({ reachable: true, tools: [{ name: "list_events", allowed: false }] });
+      }
+      return originalFetch(url, opts);
+    };
+    retry.click();
+    await waitForState(() => byId("plugin-tool-" + id + "-list_events"), "retry loaded tools");
+    window.fetch = originalFetch;
+    if (document.documentElement.scrollWidth > window.innerWidth + 1) {
+      issues.push("horizontal overflow in account settings");
+    }
+"##;
+
+    run_headless_driver(
+        browser_bin,
+        "#/plugins",
+        "/plugin-account-driver.js",
+        driver_js,
+        "plugin-account-result",
         &[("1280,800", false), ("390,844", true)],
         9000,
     );

@@ -151,7 +151,7 @@ import { evaluateFirstSteps, hasAnsweringLane, renderFirstSteps } from "./view-f
 import { renderMachines } from "./view-machines.js";
 import { renderModels } from "./view-models.js";
 import { renderPacks } from "./view-packs.js";
-import { renderPlugins } from "./view-plugins.js";
+import { pluginAccountsList, pluginToolsExpanded, renderPlugins } from "./view-plugins.js";
 import { renderRoutines } from "./view-routines.js";
 import {
   RUN_MODES,
@@ -2913,15 +2913,13 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       pluginDeletingAccountId: state.pluginDeletingAccountId,
       pluginTogglingHarnessId: state.pluginTogglingHarnessId,
       pluginAccountActionErrors: state.pluginAccountActionErrors,
-      onTogglePlugin: (id, isOpen, accountId) => {
+      onTogglePlugin: (id, isOpen) => {
         const wasOpen = state.expandedPluginIds.has(id);
         if (wasOpen === isOpen) return;
         if (isOpen) {
           state.expandedPluginIds.add(id);
           renderCurrentRoute();
-          if (accountId && !state.pluginToolsByAccount[accountId]) {
-            loadPluginTools(accountId);
-          }
+          loadExpandedPluginTools();
         } else {
           state.expandedPluginIds.delete(id);
           renderCurrentRoute();
@@ -2945,7 +2943,8 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
           [accountId]: Boolean(open),
         };
         renderCurrentRoute();
-        if (open && !state.pluginToolsByAccount[accountId]) {
+        const entry = state.pluginToolsByAccount[accountId];
+        if (open && !entry?.loading && (!entry?.data || entry.data.reachable === false)) {
           loadPluginTools(accountId);
         }
       },
@@ -2968,6 +2967,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       onTabChange: (tab) => {
         state.pluginsTab = tab;
         renderCurrentRoute();
+        if (tab === "plugins") loadExpandedPluginTools();
         if (tab === "kits" && !state.kitsData && !state.kitsLoading) {
           loadKits({ fresh: false });
         }
@@ -5691,6 +5691,20 @@ async function handleCheckMachine(name) {
   }
 }
 
+// An expanded service can gain a new account or change its primary account
+// without a new disclosure toggle. Keep every visible tool list populated.
+function loadExpandedPluginTools() {
+  if (state.route.name !== "plugins" || state.pluginsTab !== "plugins") return;
+  for (const plugin of state.pluginsData?.plugins || []) {
+    if (!state.expandedPluginIds.has(plugin.id)) continue;
+    for (const { id } of pluginAccountsList(plugin)) {
+      if (!state.pluginToolsByAccount[id] && pluginToolsExpanded(plugin, id, state.pluginToolsOpenByAccount)) {
+        loadPluginTools(id);
+      }
+    }
+  }
+}
+
 async function loadPlugins({ fresh = false, silent = false } = {}) {
   if (state.needsSignIn) return;
   if (!silent) {
@@ -5702,6 +5716,7 @@ async function loadPlugins({ fresh = false, silent = false } = {}) {
     const pluginsReport = await fetchLocalPlugins({ fresh });
     state.pluginsData = pluginsReport;
     state.pluginsError = "";
+    loadExpandedPluginTools();
   } catch (err) {
     if (err && err.unauthorized) return;
     state.pluginsError = err && err.message ? err.message : "Could not load plugins.";
@@ -6198,6 +6213,7 @@ async function handleSubmitPluginAccountForm(formKey, payload) {
   renderCurrentRoute();
 
   try {
+    let accountId = payload.accountId;
     if (isEdit) {
       const body = {
         fields: payload.fields || {},
@@ -6218,19 +6234,27 @@ async function handleSubmitPluginAccountForm(formKey, payload) {
         secrets: payload.secrets || {},
         read_only: Boolean(payload.read_only),
         allow_read_only_tools: Boolean(payload.allow_read_only_tools),
-        enabled_harnesses:
-          Array.isArray(payload.enabled_harnesses) && payload.enabled_harnesses.length
-            ? payload.enabled_harnesses
-            : ["eva", "freehand"],
+        enabled_harnesses: Array.isArray(payload.enabled_harnesses)
+          ? payload.enabled_harnesses
+          : ["eva", "freehand"],
       };
-      await createPluginAccount(body);
+      const saved = await createPluginAccount(body);
+      accountId = saved?.account?.id;
+      if (accountId) state.pluginToolsOpenByAccount[accountId] = true;
       state.pluginFormOpenIds.delete(payload.service);
-      state.pluginAccountNotice = "Connected \"" + payload.label + "\".";
+      state.pluginAccountNotice = "Saved \"" + payload.label + "\".";
+      if (body.allow_read_only_tools && !saved?.account?.allowed_tools?.length) {
+        state.pluginAccountNotice += " No tools were approved automatically. Review Tool permissions.";
+      }
     }
     const nextDrafts = { ...state.pluginFormDrafts };
     delete nextDrafts[formKey];
     state.pluginFormDrafts = nextDrafts;
-    state.pluginToolsByAccount = {};
+    if (accountId) {
+      delete state.pluginToolsByAccount[accountId];
+      delete state.pluginTestResults[accountId];
+      delete state.pluginTestErrors[accountId];
+    }
     announce(state.pluginAccountNotice);
     await loadPlugins({ fresh: true, silent: true });
   } catch (err) {
@@ -6256,7 +6280,7 @@ async function handleTestPluginAccount(accountId) {
   try {
     const res = await testPluginAccount(accountId);
     state.pluginTestResults = { ...state.pluginTestResults, [accountId]: res };
-    announce(res && res.ready ? "Connection test passed." : "Connection test finished.");
+    announce(res?.ok ? "Connection test passed." : "Connection test failed.");
   } catch (err) {
     if (err && err.unauthorized) return;
     state.pluginTestErrors = {
@@ -7199,17 +7223,23 @@ async function handleResumeSession(id, folder) {
 }
 
 async function loadPluginTools(accountId) {
-  if (!accountId || state.needsSignIn) return;
+  if (!accountId || state.needsSignIn || state.pluginToolsByAccount[accountId]?.loading) return;
+  const pending = { loading: true };
   state.pluginToolsByAccount = {
     ...state.pluginToolsByAccount,
-    [accountId]: { loading: true, unavailable: false, message: "", error: "", data: null },
+    [accountId]: pending,
   };
   state.pluginToolsSaved = { ...state.pluginToolsSaved, [accountId]: "" };
   state.pluginToolsSaveErrors = { ...state.pluginToolsSaveErrors, [accountId]: "" };
   if (state.route.name === "plugins") renderCurrentRoute();
 
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 60000);
   try {
-    const report = await fetchLocalPluginTools(accountId);
+    const report = await fetchLocalPluginTools(accountId, { signal: controller.signal });
+    // Saving, deleting or signing out invalidates any older in-flight probe.
+    if (state.pluginToolsByAccount[accountId] !== pending) return;
+    if (controller.signal.aborted) throw new Error("Timed out loading tools.");
     const tools = Array.isArray(report && report.tools) ? report.tools : [];
     const allowedSet = new Set(tools.filter((t) => t && t.allowed).map((t) => t.name));
     state.pluginToolsByAccount = {
@@ -7218,31 +7248,13 @@ async function loadPluginTools(accountId) {
     };
     state.pluginToolDrafts = { ...state.pluginToolDrafts, [accountId]: allowedSet };
   } catch (err) {
-    if (err && err.unauthorized) return;
-    if (err && err.status === 404) {
-      state.pluginToolsByAccount = {
-        ...state.pluginToolsByAccount,
-        [accountId]: {
-          loading: false,
-          unavailable: true,
-          message: "Tool settings are not available for this plugin yet.",
-          error: "",
-          data: null,
-        },
-      };
-    } else {
-      state.pluginToolsByAccount = {
-        ...state.pluginToolsByAccount,
-        [accountId]: {
-          loading: false,
-          unavailable: false,
-          message: "",
-          error: err && err.message ? err.message : "Could not load tools for this plugin.",
-          data: null,
-        },
-      };
-    }
+    if (err?.unauthorized || state.pluginToolsByAccount[accountId] !== pending) return;
+    const error = controller.signal.aborted
+      ? "Timed out loading tools. Check the plugin setup and try again."
+      : err?.message || "Could not load tools for this plugin.";
+    state.pluginToolsByAccount = { ...state.pluginToolsByAccount, [accountId]: { error } };
   } finally {
+    window.clearTimeout(timer);
     if (!state.needsSignIn && state.route.name === "plugins") {
       renderCurrentRoute();
     }
@@ -7287,11 +7299,18 @@ async function handleSavePluginTools(accountId) {
 
   try {
     const res = await saveLocalPluginTools(accountId, allowed);
-    const savedAllowed = Array.isArray(res && res.allowed) ? res.allowed : allowed;
+    const savedAllowed = Array.isArray(res?.tools) && res.reachable
+      ? res.tools.filter((tool) => tool.allowed).map((tool) => tool.name)
+      : Array.isArray(res?.allowed) ? res.allowed : allowed;
     const nextSet = new Set(savedAllowed);
     state.pluginToolDrafts = { ...state.pluginToolDrafts, [accountId]: nextSet };
     const existing = state.pluginToolsByAccount[accountId];
-    if (existing && existing.data && Array.isArray(existing.data.tools)) {
+    if (existing?.data && Array.isArray(res?.tools)) {
+      state.pluginToolsByAccount = {
+        ...state.pluginToolsByAccount,
+        [accountId]: { data: res },
+      };
+    } else if (existing && existing.data && Array.isArray(existing.data.tools)) {
       state.pluginToolsByAccount = {
         ...state.pluginToolsByAccount,
         [accountId]: {

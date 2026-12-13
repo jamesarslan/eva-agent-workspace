@@ -2217,7 +2217,9 @@ fn build_acp_mcp_servers(
                     .get(Harness::Freehand.id())
                     .copied()
                     .unwrap_or(false)
-                    || acct.enabled.harnesses.is_empty();
+                    // A legacy account with no engine settings used FreeHand by default.
+                    // An explicit choice of only Eva (or none) must stay off here.
+                    || (acct.enabled.eva.is_none() && acct.enabled.harnesses.is_empty());
                 if !enabled_for_freehand || !acct.ready {
                     continue;
                 }

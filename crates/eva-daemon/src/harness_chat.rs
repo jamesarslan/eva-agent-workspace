@@ -996,6 +996,8 @@ pub struct PluginCandidate {
     pub key: String,
     /// Account ID in `eva-plugins`.
     pub account_id: String,
+    /// Only interactive Eva Native chats use the account's engine selection.
+    pub eva_enabled: bool,
     /// Display name of the plugin service (e.g. `"GitHub"`).
     pub plugin_name: String,
     /// Short catalogue line from `eva-plugins` (never contains account name, label, or address).
@@ -1007,6 +1009,11 @@ pub struct PluginCandidate {
 /// Abstracts `PluginStore` access for harness chat so tests can inject a `MemoryVault` store.
 pub trait PluginLoader: Send + Sync {
     fn list_candidates(&self, selection: &PluginSelection) -> Vec<PluginCandidate>;
+    fn chat_candidates(&self, selection: &PluginSelection) -> Vec<PluginCandidate> {
+        let mut candidates = self.list_candidates(selection);
+        candidates.retain(|candidate| candidate.eva_enabled);
+        candidates
+    }
     fn build_mcp_config(&self, account_id: &str) -> Result<PluginConfig, eva_plugins::Error>;
     fn account_exists(&self, account_id: &str) -> bool {
         !self
@@ -1067,6 +1074,7 @@ impl<V: Vault + Send + Sync> PluginLoader for StorePluginLoader<V> {
             out.push(PluginCandidate {
                 key,
                 account_id: acct.id,
+                eva_enabled: acct.enabled.eva.unwrap_or(true),
                 plugin_name: entry.label.clone(),
                 catalogue_line,
                 setup_guidance: entry.setup.clone(),
@@ -1143,6 +1151,7 @@ impl<V: Vault + Send + Sync> PluginLoader for CompositePluginLoader<V> {
             out.push(PluginCandidate {
                 key: base_key.clone(),
                 account_id: format!("custom:{}", srv.id),
+                eva_enabled: true,
                 plugin_name: srv.name.clone(),
                 catalogue_line: format!("{base_key}: {summary}"),
                 setup_guidance: Vec::new(),
@@ -3835,7 +3844,7 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
     };
     let plugin_selection = cfg.plugins_for_agent(dot_id, cap);
     let plugin_session: Option<Arc<PluginSession>> = plugin_loader.and_then(|loader| {
-        let candidates = loader.list_candidates(&plugin_selection);
+        let candidates = loader.chat_candidates(&plugin_selection);
         if candidates.is_empty() {
             None
         } else {
@@ -5009,6 +5018,45 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn eva_plugin_picker_narrows_agent_access_and_preserves_explicit_routines() {
+        let dir = temp_dir("plugin-engines");
+        let store =
+            PluginStore::with_default_catalog(&dir, eva_plugins::MemoryVault::new()).unwrap();
+        let account = store
+            .save_account(
+                "playwright",
+                "Demo",
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                None,
+                &[],
+            )
+            .unwrap();
+        let loader = StorePluginLoader::new(store, Box::new(PathLookup));
+        let defaults = EvaConfig::default().plugins_for_agent("eva", CapabilityLevel::Orchestrator);
+        let explicit = PluginSelection::Accounts(vec![account.id.clone()]);
+        // Existing accounts have no picker setting. No tool server is launched here.
+        assert_eq!(loader.chat_candidates(&defaults).len(), 1);
+        loader
+            .store
+            .set_account_engines(&account.id, false, &BTreeSet::new())
+            .unwrap();
+        assert!(loader.chat_candidates(&defaults).is_empty());
+        assert!(loader.chat_candidates(&explicit).is_empty());
+        assert_eq!(loader.list_candidates(&explicit).len(), 1);
+        loader
+            .store
+            .set_account_engines(&account.id, true, &BTreeSet::new())
+            .unwrap();
+        assert_eq!(loader.chat_candidates(&defaults)[0].account_id, account.id);
+        assert!(loader.chat_candidates(&PluginSelection::None).is_empty());
+        assert!(loader
+            .chat_candidates(&PluginSelection::Accounts(vec!["other".into()]))
+            .is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
