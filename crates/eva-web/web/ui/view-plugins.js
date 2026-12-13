@@ -573,6 +573,12 @@ function buildConnectedAccountCard({
         'The main assistant cannot use this account. To grant access, add "' + accId +
         '" to the plugins list under [agents.eva] in eva.toml and restart Eva.'));
     }
+    if (account.freehand_chat_only && enabledSet.has("freehand")) {
+      card.append(el("small", {
+        class: "hint",
+        text: "This older account is available in FreeHand chat only. Project launches still require separate permission.",
+      }));
+    }
   }
 
   if (confirmDelete) {
@@ -646,6 +652,7 @@ function buildConnectedAccountCard({
     card.append(
       buildPluginToolsSection({
         accountId: accId,
+        savedGrants: account.allowed_tools,
         pluginLabel: account.label || plugin.label || plugin.id,
         toolsState,
         draftAllowed,
@@ -681,6 +688,7 @@ function pluginToolSummary(tool) {
 
 function buildPluginToolsSection({
   accountId,
+  savedGrants,
   pluginLabel,
   toolsState,
   draftAllowed,
@@ -743,6 +751,31 @@ function buildPluginToolsSection({
 
   const hasReadOnly = tools.some((tool) => tool?.reads_only);
   const dirty = tools.some((tool) => tool?.name && Boolean(tool.allowed) !== allowedSet.has(tool.name));
+  const visible = new Set(tools.map((tool) => tool?.name));
+  const hidden = Array.isArray(savedGrants) ? savedGrants.filter((name) => !visible.has(name)) : [];
+  function save(ev) {
+    if (!hidden.length) return onSaveTools(accountId);
+    // Saving replaces the full account list. Do not silently drop grants
+    // hidden by the current mode, or copy unseen names into the request.
+    const button = ev.currentTarget;
+    wrap.querySelector("[data-review-hidden-tools]")?.remove();
+    const cancel = el("button", {
+      type: "button", class: "btn sm", text: "Cancel",
+      on: { click: () => { review.remove(); button.focus(); } },
+    });
+    const review = el("div", {
+      class: "plugin-delete-confirm",
+      attrs: { role: "alert", "data-review-hidden-tools": accountId },
+    },
+      el("span", { text: "The last account report listed tools missing here. Saving removes any remaining automatic approvals for " + hidden.join(", ") + "." }),
+      el("div", { class: "actions" }, cancel, el("button", {
+        type: "button", class: "btn sm danger", text: "Save and remove hidden approvals",
+        on: { click: () => onSaveTools(accountId) },
+      })),
+    );
+    button.parentElement.after(review);
+    cancel.focus();
+  }
   const actions = () => {
     const select = (selection, text) => el("button", {
       class: "btn sm",
@@ -763,7 +796,7 @@ function buildPluginToolsSection({
         type: "button",
         disabled: Boolean(saving),
         text: saving ? "Saving…" : "Save",
-        on: { click: () => onSaveTools(accountId) },
+        on: { click: save },
       }),
       el("span", {
         class: "hint",
@@ -773,7 +806,7 @@ function buildPluginToolsSection({
   };
   wrap.append(el("p", {
     class: "hint",
-    text: "After you save, Eva can run selected tools without asking. Select all can include tools that change or delete data. Only the listed tools on this account are affected. Read-only labels come from the plugin.",
+    text: "Save replaces this account’s automatic approvals with the selected tools. Select all can include tools that change or delete data. Read-only labels come from the plugin.",
   }), actions());
   if (saveError) wrap.append(notice("danger", saveError));
   else if (savedMessage) wrap.append(notice("ok", savedMessage));

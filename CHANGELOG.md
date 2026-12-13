@@ -19,6 +19,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Add project shows the home folder Eva browses and accepts Windows paths copied from File Explorer with or without quotes.
 - Plugins keeps the selected assistants, explains which services can enforce read-only mode and gives a retry when tools fail to load. New accounts ask before running tools unless you grant permission.
 - Windows can start Playwright through npm and find Blender from a pasted installation folder. OMP failures during a turn are visible in Work.
+- Editing an older plugin account preserves its FreeHand chat choice. Eva warns before saving a list that would remove hidden tool approvals.
+- On Mac, temporary browsers for local checks use an in-memory test keychain to avoid prompting for personal keychain access.
 
 ## [0.17.1] - 2026-12-13
 

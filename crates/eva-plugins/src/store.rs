@@ -32,8 +32,18 @@ pub struct AccountEnabled {
     /// Older accounts had no engine picker for Eva and were available by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eva: Option<bool>,
+    /// Old accounts without any engine choices were available in FreeHand
+    /// chat. That never granted delivery to a separate project launch.
+    #[serde(default)]
+    pub freehand_chat_only: bool,
     pub harnesses: BTreeMap<String, bool>,
     pub projects: BTreeMap<String, bool>,
+}
+
+impl AccountEnabled {
+    pub fn freehand_chat_enabled(&self) -> bool {
+        self.freehand_chat_only || self.harnesses.get(Harness::Freehand.id()) == Some(&true)
+    }
 }
 
 /// Last connection-test metadata stored on disk (never contains secrets).
@@ -407,7 +417,10 @@ impl<V: Vault> PluginStore<V> {
                     has: BTreeMap::new(),
                     created: now_utc(),
                     updated: String::new(),
-                    enabled: AccountEnabled::default(),
+                    enabled: AccountEnabled {
+                        eva: Some(true),
+                        ..AccountEnabled::default()
+                    },
                     read_only: entry.read_only_enforced(),
                     allowed_tools: Vec::new(),
                     tested: None,
@@ -567,6 +580,11 @@ impl<V: Vault> PluginStore<V> {
             .get_mut(account_id)
             .ok_or_else(Error::no_account)?;
         if let Some(h) = harness {
+            // An empty map after a CLI disable is an explicit choice.
+            record.enabled.eva.get_or_insert(true);
+            if h == Harness::Freehand {
+                record.enabled.freehand_chat_only = false;
+            }
             if on {
                 record.enabled.harnesses.insert(h.id().to_string(), true);
             } else {
@@ -609,8 +627,13 @@ impl<V: Vault> PluginStore<V> {
             .get_mut(account_id)
             .ok_or_else(Error::no_account)?;
         record.enabled.eva = Some(eva);
+        // A web form round-trips the effective chat choices, including the
+        // legacy default. Do not turn that default into a new project grant.
+        let chat_only = record.enabled.freehand_chat_only && harnesses.contains(&Harness::Freehand);
+        record.enabled.freehand_chat_only = chat_only;
         record.enabled.harnesses = harnesses
             .iter()
+            .filter(|&&h| !(chat_only && h == Harness::Freehand))
             .map(|h| (h.id().to_string(), true))
             .collect();
         record.updated = now_utc();
@@ -1208,10 +1231,21 @@ fn parse_record(raw: &Value, ident: &str) -> Option<AccountRecord> {
 
     let harness_ids: Vec<&str> = Harness::ALL.iter().map(|h| h.id()).collect();
     let enabled_obj = obj.get("enabled").and_then(Value::as_object);
+    // Inspect the original map before parse_bool_map drops false entries.
+    // A previous explicit "off" must not become an inherited "on".
+    let legacy_chat = enabled_obj.is_none_or(|settings| {
+        !settings.contains_key("eva")
+            && settings
+                .get("harnesses")
+                .is_none_or(|v| v.as_object().is_some_and(|m| m.is_empty()))
+    });
     let enabled = AccountEnabled {
         eva: enabled_obj
             .and_then(|e| e.get("eva"))
             .and_then(Value::as_bool),
+        freehand_chat_only: enabled_obj
+            .and_then(|e| e.get("freehand_chat_only"))
+            .map_or(legacy_chat, |v| v.as_bool() == Some(true)),
         harnesses: parse_bool_map(
             enabled_obj.and_then(|e| e.get("harnesses")),
             Some(&harness_ids),

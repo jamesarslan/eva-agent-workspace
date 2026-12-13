@@ -24,7 +24,7 @@ use axum::routing::{get, post};
 use axum::Router;
 use eva_kits::{install_freehand_batteries, write_local_model_config, FreehandInstallOpts, FreehandMcpTransport};
 use eva_mcp::CustomMcpStore;
-use eva_plugins::{freehand_acp_entry_from_config, Harness, PathLookup, PluginStore};
+use eva_plugins::{freehand_acp_entry_from_config, PathLookup, PluginStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -2211,16 +2211,7 @@ fn build_acp_mcp_servers(
     if let Ok(store) = PluginStore::open_default(data_dir) {
         if let Ok(accounts) = store.list_accounts(None) {
             for acct in accounts {
-                let enabled_for_freehand = acct
-                    .enabled
-                    .harnesses
-                    .get(Harness::Freehand.id())
-                    .copied()
-                    .unwrap_or(false)
-                    // A legacy account with no engine settings used FreeHand by default.
-                    // An explicit choice of only Eva (or none) must stay off here.
-                    || (acct.enabled.eva.is_none() && acct.enabled.harnesses.is_empty());
-                if !enabled_for_freehand || !acct.ready {
+                if !acct.enabled.freehand_chat_enabled() || !acct.ready {
                     continue;
                 }
                 if let Ok(mut cfg) = store.mcp_config(&acct.id, &PathLookup) {

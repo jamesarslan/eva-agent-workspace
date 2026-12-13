@@ -760,15 +760,19 @@ mod tests {
     fn windows_shortcut_writes_lnk_and_silent_launcher_and_removes_both() {
         let root = temp_root("windows");
         let bundle = root.join("Eva's programs %TEMP%");
+        // A temporary path can be relative or contain redundant separators.
+        // Force a dot segment even on clean paths and check the exact absolute spelling.
+        let profile = "User's data 資料 %TEMP%";
+        let expected_dir = std::path::absolute(&root).unwrap().join(profile);
         let host = FakeShortcutHost {
             platform: Platform::Windows,
             home: root.join("home"),
             eva_bin: bundle.join("eva.exe"),
             daemon_bin: bundle.join("eva-d.exe"),
-            data_dir: root.join("User's data 資料 %TEMP%"),
+            data_dir: root.join(".").join(profile),
         };
         let lnk_file = host.home.join("Desktop").join("Eva.lnk");
-        let vbs_file = host.data_dir.join("Eva-launcher.vbs");
+        let vbs_file = expected_dir.join("Eva-launcher.vbs");
 
         // Dry run creates neither file.
         let dry = run_shortcut_with_host(
@@ -813,7 +817,7 @@ mod tests {
             .unwrap();
         assert!(before.contains(&format!(
             "env(\"EVA_HOME\") = \"{}\"",
-            host.data_dir.display()
+            expected_dir.display()
         )));
         assert!(before.contains(&format!(
             "env(\"EVA_SHORTCUT_DAEMON\") = \"{}\"",
@@ -830,7 +834,7 @@ mod tests {
         let lnk = fs::read_to_string(&lnk_file).unwrap();
         assert!(lnk.contains("wscript.exe"));
         assert!(lnk.contains(&format!("args=\"{}\"", vbs_file.display())));
-        assert!(lnk.contains(&format!("wd={}", host.data_dir.display())));
+        assert!(lnk.contains(&format!("wd={}", expected_dir.display())));
 
         // Remove cleans up both.
         let removed = run_shortcut_with_host(
@@ -862,7 +866,9 @@ mod tests {
         };
         let primary = host.home.join("Desktop/Eva.lnk");
         let fallback = primary.with_file_name("Eva (new).lnk");
-        let launcher = host.data_dir.join("Eva-launcher.vbs");
+        let launcher = std::path::absolute(&host.data_dir)
+            .unwrap()
+            .join("Eva-launcher.vbs");
         fs::create_dir_all(primary.parent().unwrap()).unwrap();
         fs::create_dir_all(&host.data_dir).unwrap();
         fs::write(

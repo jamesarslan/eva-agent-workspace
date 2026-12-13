@@ -4073,6 +4073,65 @@ fn plugin_tools_switches_save_and_errors_in_headless_browser() {
 }
 
 #[test]
+fn plugin_hidden_approvals_need_confirmation_before_replacement() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+    let driver_js = r##"
+    const id = "a1b2c3d4e5f60001";
+    const account = () => document.querySelector('[data-plugin-tools-account="' + id + '"]');
+    const review = () => account()?.querySelector("[data-review-hidden-tools]");
+    const calls = [];
+    const originalFetch = window.fetch;
+    // The preview account allows read_pr, but this list omits that tool.
+    window.fetch = async (url, opts) => {
+      if (String(url).endsWith("/plugins/" + id + "/tools")) {
+        if (opts?.method === "POST") calls.push(JSON.parse(opts.body).allowed);
+        const tools = [{ name: calls.length ? "replacement" : "visible", allowed: false }];
+        return Response.json({ reachable: true, tools });
+      }
+      return originalFetch(url, opts);
+    };
+    const summary = await waitForState(
+      () => document.querySelector('[data-plugin-id="github"] > summary'), "account disclosure");
+    summary.click();
+    const tool = await waitForState(() => account()?.querySelector('input[role="switch"]'), "visible tool");
+    tool.click();
+    const save = () => account().querySelector(".plugin-tools-actions .primary").click();
+    save();
+    if (!review()?.textContent.includes("read_pr") || calls.length) {
+      issues.push("saving did not first identify the hidden grant");
+    } else {
+      review().querySelector("button").click();
+      if (review() || calls.length || !account().querySelector('input[role="switch"]').checked) {
+        issues.push("cancel changed the selection or issued a request");
+      }
+      save();
+      review().querySelector(".danger").click();
+      await waitForState(() => account()?.textContent.includes("Saved tool permissions."), "confirmed save");
+      if (JSON.stringify(calls) !== '[["visible"]]') issues.push("saved more than the chosen tool");
+      // The response now omits the newly saved grant. A second save must
+      // review it and must not keep reporting the former grant.
+      save();
+      if (!review()?.textContent.includes("visible") || review().textContent.includes("read_pr") ||
+          calls.length !== 1) issues.push("subsequent review lost the latest grant list");
+    }
+    window.fetch = originalFetch;
+    if (document.documentElement.scrollWidth > window.innerWidth + 1) issues.push("horizontal overflow");
+"##;
+    run_headless_driver(
+        browser_bin,
+        "#/plugins",
+        "/plugin-hidden-driver.js",
+        driver_js,
+        "plugin-hidden-result",
+        &[("1280,800", false), ("390,844", true)],
+        9000,
+    );
+}
+
+#[test]
 fn plugin_account_engines_and_tools_refresh_in_headless_browser() {
     let Some(browser_bin) = find_headless_browser() else {
         eprintln!("skipping headless browser test: no chromium/chrome found on PATH");

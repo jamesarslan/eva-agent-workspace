@@ -601,6 +601,9 @@ pub struct LocalPluginAccount {
     pub fields: BTreeMap<String, String>,
     #[serde(default)]
     pub enabled_harnesses: Vec<String>,
+    /// Inherited FreeHand chat access does not enable project delivery.
+    #[serde(default)]
+    pub freehand_chat_only: bool,
     /// Filled by the daemon when the main assistant's plugin policy is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eva_allowed_by_config: Option<bool>,
@@ -1546,12 +1549,14 @@ pub fn plugins_with_vault<V: eva_plugins::Vault>(
             if acct.enabled.eva.unwrap_or(true) {
                 enabled_harnesses.push("eva".to_string());
             }
-            enabled_harnesses.extend(
-                acct.enabled
-                    .harnesses
-                    .iter()
-                    .filter_map(|(k, &on)| if on { Some(k.clone()) } else { None }),
-            );
+            if acct.enabled.freehand_chat_enabled() {
+                enabled_harnesses.push("freehand".to_string());
+            }
+            for (name, &on) in &acct.enabled.harnesses {
+                if on && name != "freehand" {
+                    enabled_harnesses.push(name.clone());
+                }
+            }
             let enabled_projects: Vec<String> = acct
                 .enabled
                 .projects
@@ -1569,6 +1574,7 @@ pub fn plugins_with_vault<V: eva_plugins::Vault>(
                 allowed_tools: acct.allowed_tools,
                 fields: acct.fields,
                 enabled_harnesses,
+                freehand_chat_only: acct.enabled.freehand_chat_only,
                 eva_allowed_by_config: None,
                 enabled_projects,
             });
@@ -2823,6 +2829,51 @@ mod tests {
             detect_split_brain_data_dir(Some(explicit.as_os_str()), Some(&home)),
             None
         );
+    }
+
+    #[test]
+    fn legacy_freehand_chat_round_trips_without_granting_project_access() {
+        use eva_plugins::{Harness, MemoryVault, PluginStore, RowStatus};
+        let tmp = TempDir::new("legacy-plugin-chat");
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let store = PluginStore::with_default_catalog(&data, MemoryVault::new()).unwrap();
+        let id = "0123456789abcdef";
+        let old = serde_json::json!({"version":1,"accounts":{(id):{
+            "id":id,"name":"playwright-demo","label":"Demo","service":"playwright",
+            "enabled":{"harnesses":{},"projects":{}},"allowed_tools":["read_page"]
+        }}});
+        std::fs::write(store.store_path(), old.to_string()).unwrap();
+        let account = || {
+            plugins_with_vault(&data, MemoryVault::new())
+                .unwrap()
+                .plugins
+                .into_iter()
+                .flat_map(|p| p.accounts)
+                .find(|a| a.id == id)
+                .unwrap()
+        };
+        assert_eq!(account().enabled_harnesses, ["eva", "freehand"]);
+        assert!(account().freehand_chat_only);
+        store.set_enabled(id, None, Some(tmp.path()), true, false).unwrap();
+        let project_access = || {
+            let rows = store.rows(tmp.path(), Harness::Freehand, &Default::default()).unwrap();
+            assert_eq!(rows.len(), 1);
+            rows[0].status.clone()
+        };
+        assert_eq!(project_access(), RowStatus::Off);
+        store.set_account_engines(id, true, &[Harness::Freehand].into()).unwrap();
+        assert_eq!(account().enabled_harnesses, ["eva", "freehand"]);
+        assert_eq!(project_access(), RowStatus::Off);
+        store.set_account_engines(id, false, &[Harness::Freehand, Harness::Omp].into()).unwrap();
+        assert_eq!(account().enabled_harnesses, ["freehand", "omp"]);
+        assert_eq!(project_access(), RowStatus::Off);
+        store.set_harness_enabled(id, Harness::Freehand, false).unwrap();
+        assert_eq!(account().enabled_harnesses, ["omp"]);
+        store.set_harness_enabled(id, Harness::Omp, false).unwrap();
+        assert!(account().enabled_harnesses.is_empty());
+        assert!(!account().freehand_chat_only);
+        assert_eq!(account().allowed_tools, ["read_page"]);
     }
 
     #[test]

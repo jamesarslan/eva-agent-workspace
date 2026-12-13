@@ -261,6 +261,21 @@ fn kill_process_tree(root_pid: u32, child: &mut Option<Child>) {
     *child = None;
 }
 
+// A disposable user data directory alone still lets Chrome ask macOS for
+// persistent keychain storage. These switches are for disposable profiles
+// only, never for a browser opened by the user.
+fn scratch_browser_args(mac: bool) -> &'static [&'static str] {
+    const ARGS: &[&str] = &[
+        "--use-mock-keychain",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-background-networking",
+        "--disable-extensions",
+        "--disable-sync",
+    ];
+    if mac { ARGS } else { &ARGS[1..] }
+}
+
 /// Guard that owns a headless-browser (or stand-in) process and its temporary profile folder.
 /// On drop — whether the caller succeeds, fails, times out, or panics — it terminates the process
 /// and all of its descendants by PID and removes the profile folder.
@@ -401,6 +416,7 @@ impl HeadlessTestBudget {
         let mut full_args: Vec<&str> = Vec::with_capacity(args.len() + 2);
         full_args.push(&user_data_arg);
         full_args.push("--disable-dev-shm-usage");
+        full_args.extend_from_slice(scratch_browser_args(cfg!(target_os = "macos")));
         full_args.extend_from_slice(args);
 
         let guard = HeadlessBrowserGuard::spawn(browser_bin, &full_args, profile_dir)
@@ -458,10 +474,8 @@ impl CdpSession {
             "--remote-debugging-port=0",
             "--window-size=1280,800",
         ];
-        if isolated {
-            args.extend(["--no-first-run", "--no-default-browser-check",
-                "--disable-background-networking", "--disable-extensions", "--disable-sync"]);
-        } else {
+        args.extend_from_slice(scratch_browser_args(cfg!(target_os = "macos")));
+        if !isolated && cfg!(target_os = "linux") {
             args.push("--no-sandbox");
         }
         args.push("about:blank");
@@ -1137,6 +1151,17 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         let _ = TcpStream::connect(addr);
         let _ = join.join();
+    }
+
+    #[test]
+    fn disposable_mac_browsers_use_an_in_memory_keychain() {
+        for mac in [false, true] {
+            let args = scratch_browser_args(mac);
+            assert_eq!(args.contains(&"--use-mock-keychain"), mac);
+            assert!(args.contains(&"--disable-sync"));
+            assert!(args.contains(&"--disable-background-networking"));
+            assert!(!args.contains(&"--no-sandbox"));
+        }
     }
 
     #[test]

@@ -101,6 +101,13 @@ account grants. To replace a mixed selection with read-only tools, choose **Clea
 then **Allow tools marked read-only**, then **Save**. Expand **Full description** for
 the complete text supplied by a tool.
 
+Saving replaces the account's whole list. If the last account report includes
+approvals for tools that are hidden now, Eva shows their names and asks before
+removing them. Cancel to leave the saved list alone.
+
+An older account may say **FreeHand chat only**. Editing its label keeps that
+choice. Giving FreeHand access in a project is a separate decision.
+
 ![Assistant selection and individual tool permissions for a demo plugin](images/plugins.png)
 
 ## Using plugins in `eva chat` and `eva run`
@@ -163,7 +170,8 @@ Eva sends each query to [Exa](https://github.com/exa-labs/exa-mcp-server) at `ht
 Start your app, then open **Plugins → Browser → Eva Browser Tests (built-in Rust)**.
 Enter its local address, such as `http://127.0.0.1:3000`. Choose **Eva** and save.
 The plugin needs Chrome, Chromium or Edge. It starts the browser with a new profile for
-each check, so existing tabs, cookies and sign-ins stay separate.
+each check, so existing tabs, cookies and sign-ins stay separate. On macOS,
+Eva asks Chromium to use an in-memory test keychain for that profile.
 
 In Eva Native Chat, ask Eva to check the text on `/about` or to take a phone screenshot
 of `/`. The tools accept a path on the configured app. `browser_check` reports the title,

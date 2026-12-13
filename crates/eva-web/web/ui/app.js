@@ -7312,6 +7312,10 @@ async function handleSavePluginTools(accountId) {
 
   try {
     const res = await saveLocalPluginTools(accountId, allowed);
+    // The returned probe may omit tools that disappeared during the save.
+    // Keep the full replacement list for the next permission review.
+    const account = (state.pluginsData?.plugins || []).flatMap(pluginAccountsList).find((a) => a.id === accountId);
+    if (account) account.allowed_tools = allowed.slice();
     const savedAllowed = Array.isArray(res?.tools) && res.reachable
       ? res.tools.filter((tool) => tool.allowed).map((tool) => tool.name)
       : Array.isArray(res?.allowed) ? res.allowed : allowed;

@@ -26,6 +26,8 @@ export const WORK_LEDE = "Coding sessions that run in your projects, even when t
 const SANDBOX_TITLE = "Run Work sessions for this project in a sandbox";
 const SANDBOX_COPY =
   "Agents can then change files only in this project folder and cannot see your SSH keys or other projects. Off by default.";
+const NATIVE_AUTO_ACCESS = "Automatic order may run a command-line tool with its configured arguments and access.";
+const NATIVE_DIRECT_ACCESS = "A direct provider has no agent tools.";
 
 // How many events a session screen loads first, and how many each "Show earlier" adds.
 const TAIL_SIZE = 300;
@@ -818,6 +820,12 @@ function buildProjectCard(project, sessions, filterId) {
   }));
 
   const lastProfile = profileSummary(project.last_profile);
+  // Start reuses the saved preset without opening the model picker.
+  let nativeAccess = "";
+  if (project.last_profile?.harness === "eva") {
+    nativeAccess = String(project.last_profile.preset || "").startsWith("lane:") ? NATIVE_DIRECT_ACCESS : NATIVE_AUTO_ACCESS;
+    metaBits.push(el("span", { text: "Eva Native · " + nativeAccess }));
+  }
   const split = el(
     "div",
     { class: "work-split" },
@@ -829,7 +837,8 @@ function buildProjectCard(project, sessions, filterId) {
       title: lastProfile ? "Start with " + lastProfile : "Start a session",
       attrs: {
         "data-work-start": project.id,
-        "aria-label": "Start a session in " + project.name + (lastProfile ? " with " + lastProfile : ""),
+        "aria-label": "Start a session in " + project.name + (lastProfile ? " with " + lastProfile : "") +
+          (nativeAccess ? ". " + nativeAccess : ""),
       },
       on: { click: () => handleQuickStart(project) },
     }),
@@ -1406,9 +1415,9 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "") {
         : "";
     if (selectedHarness === "eva") {
       harnessHint.append(
-        "Text replies only, one message at a time. For file edits and tools, ",
-        el("a", { href: "#/", text: "open Chat", on: { click: () => dialog.close() } }),
-        " and choose this project.",
+        NATIVE_DIRECT_ACCESS + " " + NATIVE_AUTO_ACCESS,
+        el("br"),
+        el("a", { class: "link", href: "#/", text: "Open Chat for Eva’s project tools →", on: { click: () => dialog.close() } }),
       );
     }
     harnessHint.hidden = !harnessHint.textContent;
@@ -1428,12 +1437,20 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "") {
       },
     },
   });
-  const presetHint = el("span", { class: "hint work-preset-uses", id: "work-launch-preset-uses" });
+  const presetHint = el("span", {
+    class: "hint work-preset-uses", id: "work-launch-preset-uses", attrs: { "aria-live": "polite" },
+  });
 
   function syncPresetDetail() {
     const list = presetsForHarness(selectedHarness);
     const cur = list.find((p) => p.name === selectedPreset) || list[0] || null;
-    const line = cur ? presetUsesLine(cur) : "";
+    let line = cur ? presetUsesLine(cur) : "";
+    if (selectedHarness === "eva" && cur?.ready !== false) {
+      const access = selectedPreset.startsWith("lane:")
+        ? "Text replies only, one message at a time."
+        : "Work trust modes don’t limit a command-line tool’s own access.";
+      line = [line, access].filter(Boolean).join(" ");
+    }
     presetHint.textContent = line;
     presetHint.hidden = !line;
   }

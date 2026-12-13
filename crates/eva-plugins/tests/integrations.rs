@@ -1268,6 +1268,33 @@ fn find_account_any_resolves_id_name_and_unique_service() {
 }
 
 #[test]
+fn cli_disable_does_not_restore_freehand_when_the_last_harness_is_removed() {
+    let (_dir, _data, store) = make_store();
+    let id = "0123456789abcdef";
+    for (choices, before, disable) in [
+        (json!({}), true, Harness::Freehand),
+        (json!({"freehand": true}), true, Harness::Freehand),
+        (json!({"freehand": false}), false, Harness::Freehand),
+        (json!({"omp": true}), false, Harness::Omp),
+    ] {
+        let legacy = json!({"version":1, "accounts":{(id):{
+            "id":id, "name":"playwright-demo", "label":"Demo", "service":"playwright",
+            "enabled":{"harnesses":choices, "projects":{}}
+        }}});
+        fs::write(store.store_path(), legacy.to_string()).unwrap();
+        assert_eq!(store.account(id).unwrap().enabled.freehand_chat_enabled(), before);
+        store.set_harness_enabled(id, disable, false).unwrap();
+        let disabled = store.account(id).unwrap();
+        assert!(!disabled.enabled.freehand_chat_enabled());
+        assert_eq!(disabled.enabled.eva, Some(true));
+        store.set_harness_enabled(id, Harness::Freehand, true).unwrap();
+        let selected = store.account(id).unwrap();
+        assert!(selected.enabled.freehand_chat_enabled());
+        assert!(!selected.enabled.freehand_chat_only);
+    }
+}
+
+#[test]
 fn set_harness_enabled_and_test_account_ready_helpers() {
     let (_dir, _data, store) = make_store();
     let tok = test_token();
