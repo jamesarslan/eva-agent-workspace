@@ -1,7 +1,8 @@
 //! `eva work` and `eva session`: interactive daemon-owned coding work sessions.
 //!
 //! - `eva work [--json]`
-//! - `eva work start [PROJECT] [--harness ...] [--preset ...] [--trust ...] [--advisor] [--worktree] [--attach] [--json] [PROMPT...]`
+//! - `eva work connections [--json]`
+//! - `eva work start [PROJECT] [--harness ...] [--preset ...] [--connection ID|default] [--trust ...] [--advisor] [--worktree] [--attach] [--json] [PROMPT...]`
 //! - `eva session ls|show|send|queue|steer|stop|resume|answer|allow|deny|end|attach ...`
 
 use std::io::{self, BufRead, BufReader, Write};
@@ -17,10 +18,15 @@ use serde_json::{json, Value};
 use crate::daemon_client::{DaemonClient, DaemonError};
 use crate::{emit_error, out_line, print_json, Style};
 
+mod connections;
+
 static SUBMISSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Subcommand, Debug, Clone)]
 pub(crate) enum WorkAction {
+    /// List saved model accounts, local readiness and supported agents.
+    Connections,
+
     /// Start a new persistent work session in a project.
     Start(WorkStartArgs),
 }
@@ -76,6 +82,11 @@ pub(crate) struct WorkStartArgs {
     /// Model preset or FreeHand connection name.
     #[arg(long, value_name = "NAME")]
     pub(crate) preset: Option<String>,
+
+    /// Exact ID from `eva work connections`, or "default" for Agent default.
+    /// Omit to keep the project's saved account for the same agent.
+    #[arg(long, value_name = "ID|default")]
+    pub(crate) connection: Option<String>,
 
     /// Approval mode: strict asks for everything, ask asks for changes, experienced_engineer
     /// (alias: auto) works on its own inside the project and asks only for risky steps. Left out:
@@ -262,6 +273,7 @@ pub(crate) fn run_work_with(
 ) -> io::Result<ExitCode> {
     match action {
         None => cmd_work_hub(api.as_ref(), json, style),
+        Some(WorkAction::Connections) => connections::list(api.as_ref(), json),
         Some(WorkAction::Start(args)) => cmd_work_start(api, args, json, style),
     }
 }
@@ -482,6 +494,9 @@ fn render_work_hub(body: &Value, base_url: &str, style: &Style) -> Vec<String> {
                 row.push_str("  [sandbox: on]");
             }
             row.push_str(&format!("  active: {active}"));
+            if let Some(account) = connections::selected(&p["last_profile"]) {
+                row.push_str(&format!("  saved connection: {account}"));
+            }
             if !folder.is_empty() {
                 row.push_str(&format!("  {folder}"));
             }
@@ -571,6 +586,9 @@ fn format_session_row(s: &Value, base_url: &str, style: &Style) -> String {
             parts.push(format!("{harness}/{preset}"));
         }
     }
+    if let Some(account) = connections::selected(s) {
+        parts.push(format!("connection:{account}"));
+    }
     if !trust.is_empty() {
         parts.push(format!("trust:{trust}"));
     }
@@ -629,6 +647,9 @@ fn build_start_payload(args: &WorkStartArgs) -> Value {
             payload["preset"] = json!(trimmed);
         }
     }
+    if let Some(id) = connections::requested(args) {
+        payload["model_connection"] = json!(id);
+    }
     if let Some(t) = args.trust {
         payload["trust_mode"] = json!(t.as_str());
     }
@@ -655,6 +676,9 @@ fn cmd_work_start(
     json: bool,
     style: &Style,
 ) -> io::Result<ExitCode> {
+    if let Err(message) = connections::check_start(api.as_ref(), &args) {
+        return emit_error(message, json, 1);
+    }
     let payload = build_start_payload(&args);
     let res = match api.post_json("/api/local/work-sessions", &payload) {
         Ok(r) => r,
@@ -663,6 +687,18 @@ fn cmd_work_start(
 
     let sess = extract_session_obj(&res);
     let id = str_of(sess, &["id", "session_id"]).to_string();
+    if let Some(expected) = connections::requested(&args) {
+        // Agent default is omitted from the daemon's serialized session.
+        if id.is_empty()
+            || sess.get("model_connection").map_or(Some(""), Value::as_str) != Some(expected)
+        {
+            return emit_error(
+                "Eva did not confirm the requested account. Check `eva work` before retrying.",
+                json,
+                1,
+            );
+        }
+    }
     let web_url = if id.is_empty() {
         String::new()
     } else {
@@ -691,6 +727,11 @@ fn cmd_work_start(
         }
         if !preset.is_empty() {
             meta.push(format!("preset: {preset}"));
+        }
+        if let Some(account) = connections::selected(sess) {
+            meta.push(format!("connection: {account}"));
+        } else if args.connection.is_some() {
+            meta.push("connection: Agent default".to_string());
         }
         if !trust.is_empty() {
             meta.push(format!("trust: {trust}"));
@@ -788,6 +829,9 @@ fn render_session_show(body: &Value, base_url: &str, style: &Style) -> Vec<Strin
     }
     if !preset.is_empty() {
         lines.push(format!("Preset:    {preset}"));
+    }
+    if let Some(account) = connections::selected(sess) {
+        lines.push(format!("Connection: {account}"));
     }
     if !trust.is_empty() {
         lines.push(format!("Trust:     {trust}"));
@@ -988,8 +1032,11 @@ fn cmd_session_resume(api: &dyn WorkApi, id: &str, json: bool, style: &Style) ->
                 return print_json(&res);
             }
             let sess = extract_session_obj(&res);
+            let connection = connections::selected(sess)
+                .map(|account| format!(" (connection: {account})"))
+                .unwrap_or_default();
             out_line(&format!(
-                "Resumed work session {id}: {}.",
+                "Resumed work session {id}{connection}: {}.",
                 styled_status_words(sess, 200, style)
             ))?;
             Ok(ExitCode::SUCCESS)
@@ -2518,6 +2565,8 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
+    mod accounts;
+
     struct StreamingSseReader {
         rx: mpsc::Receiver<Vec<u8>>,
         buf: Vec<u8>,
@@ -2737,6 +2786,7 @@ mod tests {
             project: None,
             harness: None,
             preset: None,
+            connection: None,
             trust: None,
             advisor: false,
             worktree: false,
@@ -2749,6 +2799,7 @@ mod tests {
             project: Some("demo-repo".into()),
             harness: Some(HarnessArg::Omp),
             preset: Some("vertex-fast".into()),
+            connection: None,
             trust: Some(TrustArg::ExperiencedEngineer),
             advisor: true,
             worktree: true,

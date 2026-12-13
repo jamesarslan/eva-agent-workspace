@@ -55,6 +55,7 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
     cfg: Arc<EvaConfig>,
     manager: Arc<WorkSessionManager>,
 ) -> Router<S> {
+    let connections = crate::model_connections::routes(Arc::clone(&manager.accounts));
     let state = WorkSessionsApiState::new(cfg, manager);
     Router::new()
         .route("/api/local/presets", get(api_presets))
@@ -100,9 +101,10 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
             post(api_work_session_end),
         )
         .with_state(state)
+        .merge(connections)
 }
 
-fn check_owner(cfg: &EvaConfig, headers: &HeaderMap) -> Result<String, Response> {
+pub(crate) fn check_owner(cfg: &EvaConfig, headers: &HeaderMap) -> Result<String, Response> {
     let allowed = &cfg.server.cf_access_allowed_emails;
     if allowed.is_empty() {
         return Ok("local-owner".into());
@@ -207,6 +209,9 @@ async fn api_presets(State(st): State<WorkSessionsApiState>, headers: HeaderMap)
             report.presets.extend(native);
             let mut body = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
             if let Some(obj) = body.as_object_mut() {
+                if let Ok(Value::Object(connections)) = st.manager.accounts.describe().await {
+                    obj.extend(connections);
+                }
                 if prefer_eva {
                     obj.insert("preferred_harness".to_string(), json!("eva"));
                 }
@@ -215,7 +220,7 @@ async fn api_presets(State(st): State<WorkSessionsApiState>, headers: HeaderMap)
                     json!(crate::work_policy::trust_mode_options(st.manager.current_work_level())),
                 );
             }
-            Json(body).into_response()
+            work_list_response(body)
         }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,

@@ -786,22 +786,45 @@ Start and control persistent daemon-owned interactive Work Sessions from your te
 
 ```sh
 eva preset list                                     # list OMP presets, FreeHand connections, and OS sandbox status
-eva work [PROJECT]                                  # show the Work hub (Needs you, projects, active sessions)
+eva work                                            # show the Work hub (Needs you, projects, active sessions)
+eva work connections [--json]                       # list saved accounts and host support
 eva work start [PROJECT] [--harness omp|freehand|claude|codex|eva] \
-  [--preset <NAME>] [--trust strict|ask|experienced_engineer] \
-  [--advisor] [--worktree] [--prompt <TEXT>]
-eva session ls [--project <PROJECT>]
+  [--connection <ID|default>] [--preset <NAME>] [--trust strict|ask|experienced_engineer] \
+  [--advisor] [--worktree] [--attach] [PROMPT...]
+eva session ls
 eva session show <SESSION_ID>
 eva session attach <SESSION_ID>                     # stream live SSE events and type send/queue/steer/answer/allow/deny
 eva session send <SESSION_ID> <TEXT>
 eva session queue <SESSION_ID> <TEXT>
 eva session steer <SESSION_ID> <TEXT>
 eva session stop <SESSION_ID>                       # interrupt current turn
+eva session resume <SESSION_ID>                     # resume the same conversation and account
 eva session answer <SESSION_ID> <REQUEST_ID> <ANSWER>
 eva session allow <SESSION_ID> <REQUEST_ID> [--session]
 eva session deny <SESSION_ID> <REQUEST_ID>
 eva session end <SESSION_ID>
 ```
+
+Use `eva work connections` to find an OpenRouter Free account. Copy its exact ID, including
+the `mc_` or `lane:` prefix. The list shows whether Models or the CLI manages each account.
+**Saved** means the account is configured. Listing accounts never opens the credential
+vault. Eva checks the account with OpenRouter before use.
+
+```sh
+eva work start demo-repo --harness omp --connection lane:demo "Explain the tests"
+eva work start demo-repo --connection default
+```
+
+Omit `--connection` to reuse the project's saved account for the same agent. Use
+`--connection default` to return to Agent default. An explicit selection requires a daemon
+that supports accounts. Eva stops on a failed check without switching to another account.
+The Work hub shows the saved account ID. Use `eva session show <SESSION_ID>` to check
+which account a session uses.
+
+Named accounts require a supported OMP or FreeHand installation, the default preset,
+Advisor off and a project without an OS sandbox. FreeHand runs commands without asking
+and requires Turbo with `experienced_engineer`. Eva keeps your existing approval and
+sandbox settings. Use Agent default for incompatible sessions or slash commands.
 
 `--trust` sets how often Eva asks: `strict` (Ask for everything), `ask` (Ask for changes) or `experienced_engineer` (works on its own inside the project and asks only for risky steps). `ask` and `experienced_engineer` need the Balanced level. Left out, a session uses the project's saved profile, else `experienced_engineer` at Balanced and Turbo and `strict` at Safe. See [docs/safety.md](safety.md#work-session-policy-engine).
 

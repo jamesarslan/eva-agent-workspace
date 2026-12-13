@@ -1,5 +1,7 @@
 # Models and lanes
 
+For **OMP** or **FreeHand** with an OpenRouter Free account, see [Use a named account](model-connections.md). You can try it with one file and no local model.
+
 Eva separates local model selection (`eva recommend`, `eva models`, `eva serve`, `eva endpoints` — see [Local models](local-models.md)) from how the background service `eva-d` routes chat and background work across one or more model backends (`eva-router` and `eva-turns`).
 
 ## Chat engine and chat modes

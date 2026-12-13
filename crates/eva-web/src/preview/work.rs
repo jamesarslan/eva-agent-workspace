@@ -1746,6 +1746,14 @@ pub(crate) fn handle(
         return Ok(true);
     }
 
+    // The standalone preview has no account store or provider sign-in. Omit
+    // the capability, just like a host without named connections. Browser
+    // tests supply an in-memory implementation for the full lifecycle.
+    if path == "/api/local/model-connections" && is_get {
+        write_json(stream, "200 OK", &json!({}), head_only)?;
+        return Ok(true);
+    }
+
     // Preview-only switch so tests can see how a missing OS sandbox looks.
     if path == "/api/preview/work/sandbox" && method == "POST" {
         let input = body_json(body);

@@ -494,6 +494,19 @@ a.work-project-name:hover { color: var(--link); text-decoration: underline; }
   margin-bottom: 0;
 }
 
+.work-model-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: var(--space-4);
+  align-items: end;
+}
+
+.work-model-fields .field:first-child:has(+ [hidden]),
+.work-model-fields .work-preset-uses,
+.work-connection-summary { grid-column: 1 / -1; }
+.work-connection-summary:empty { display: none; }
+.work-project-account { overflow-wrap: anywhere; }
+
 .work-dialog-project-bar {
   display: flex;
   flex-wrap: wrap;

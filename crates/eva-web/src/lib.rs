@@ -222,6 +222,20 @@ const ASSETS: &[(&str, Asset)] = &[
         },
     ),
     (
+        "ui/model-connections.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/model-connections.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/connection-accounts.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/connection-accounts.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
         "ui/view-models.js",
         Asset {
             bytes: include_bytes!("../web/ui/view-models.js"),

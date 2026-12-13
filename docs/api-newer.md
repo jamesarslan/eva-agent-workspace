@@ -1930,7 +1930,7 @@ Revokes one specific allowance (when `allow_key` is given) or clears all session
 
 ## Persistent Work Sessions, Presets, and Chat Stop
 
-Feature flags: `work_sessions`, `chat_stop`.
+Feature flags: `work_sessions`, `chat_stop`, `model_connections` (named accounts).
 
 - `GET /api/local/presets` — returns secret-free OMP `modelPresets` & capabilities, FreeHand connections & existence-only readiness, live OS sandbox backend detection (`bubblewrap`, `seatbelt`, or `unavailable`), and `trust_modes` (see [Trust modes](#trust-modes)).
 - `GET /api/local/work-hub` — returns aggregated `needs_you` items, projects (with `sandbox_enabled`, git branch/dirty status, and saved profile), and active/recent sessions.
@@ -1947,6 +1947,30 @@ Feature flags: `work_sessions`, `chat_stop`.
 - `POST /api/local/work-sessions/{id}/approval/{request_id}` — decides a pending tool approval (`allow`, `allow_session`, or `deny`). `allow_session` lets later calls of the same tool run without asking when nothing in them is risky; risky and irreversible steps still ask. Eva answers OMP with its one-time option either way, so OMP keeps sending every call to Eva.
 - `POST /api/local/work-sessions/{id}/end` — cleanly terminates the session.
 - `POST /api/dots/{dot_id}/stop` — cancels an active streamed Chat turn on the server (`chat_stop`).
+
+### Named model connections
+
+All routes below require the same bearer and owner checks as Work. Use JSON
+objects with exactly the listed fields. Account labels are for display. Send
+the ID returned by Eva when choosing the account. Keep keys and codes out of
+query strings, logs and message text.
+
+| Method and path under `/api/local/model-connections` | Input and result |
+| --- | --- |
+| `GET` | Lists `model_connections` and `connection_support` for OMP and FreeHand, also included in `GET /api/local/presets` when available. `ready` means configured with no known vault read failure in this process. Listing does not query the vault or the provider. Use `check` to verify a key. |
+| `POST` | `label` and `api_key`. Checks the provider, saves the new connection and returns its `id`. |
+| `POST /{id}/check` | Empty body or `{}`. Checks the credential with the provider. |
+| `POST /{id}/reconnect` | `api_key`. Replaces the credential for a managed account after checking it. |
+| `DELETE /{id}` | Empty body or `{}`. Removes a managed account. |
+| `POST /authorize` | `label` for a new account or `id` to reconnect. Returns `url`, `request_id` and `expires_in` in seconds. |
+| `POST /complete` | `request_id` and the one-time `code` from OpenRouter. The same owner must finish the attempt. |
+| `POST /cancel` | `request_id`. Discards an unfinished sign-in. A restart also discards pending sign-ins. |
+
+On `POST /api/local/work-sessions`, pass `model_connection` with the exact ID,
+or an empty string to select the agent's default. An omitted value inherits the
+project's saved connection only for the same agent. Resume uses the original
+session's ID. Clients should check for support before sending a named choice to
+an older server. See [requirements and recovery](model-connections.md).
 
 ### Trust modes
 

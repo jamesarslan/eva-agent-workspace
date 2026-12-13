@@ -1828,3 +1828,418 @@ fn work_zero_horizontal_overflow_across_viewports_and_themes() {
         ],
     );
 }
+
+#[test]
+fn model_connections_manage_accounts_and_single_use_codes_in_headless_browser() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+    let driver = concat!(
+        include_str!("fixtures/model-connections.js"),
+        r##"
+    location.hash = "#/models";
+    const dialog = ".model-account-dialog[open]";
+    const card = "#model-accounts";
+    const credential = "#model-account-credential";
+    const action = (name, container = card) =>
+      Array.from(query(container).querySelectorAll("button")).find((b) => b.textContent === name);
+    const submit = () => query(dialog + " [type=submit]").click();
+    const closed = () => waitForState(() => !query(dialog) && !query(card)?.inert, "dialog settled");
+    const verifyPrivate = () => {
+      const shown = [document.body.innerText, location.href, JSON.stringify(localStorage), JSON.stringify(sessionStorage)].join(" ");
+      expect(!/sample-key|sample-code|sample-error|one-request/.test(shown), "private input appeared outside the dialog");
+    };
+    await ready(card + " .model-account-row");
+    expect(!action("Reconnect") && !action("Remove"), "CLI-only entry must stay read-only");
+    action("Check").click();
+    await waitForState(() => query(card).innerText.includes("accepted"), "CLI check result");
+    action("Add account").click();
+    query("#model-account-label").value = "Travel";
+    const key = query(credential);
+    expect(key.type === "password" && !key.name && key.autocomplete === "off", "protected input");
+    key.value = "sample-error";
+    submit();
+    await waitForState(() => query(dialog + " [role=alert]")?.textContent.length > 0, "safe error");
+    expect(!key.value, "clear key even on failure");
+    verifyPrivate();
+    key.value = "sample-key";
+    submit();
+    await closed();
+    expect(query(card).innerText.includes("Travel"), "refresh after add");
+    expect(query(card).scrollWidth <= query(card).clientWidth + 1, "account panel overflow");
+    action("Reconnect").click();
+    query(credential).value = "sample-key";
+    submit();
+    await closed();
+    expect(accountActions.includes("/named%3Ablue/reconnect"), "encoded reconnect");
+    const begin = () => {
+      action("Reconnect").click();
+      action("Sign in with OpenRouter", dialog).click();
+    };
+    begin();
+    const link = await ready(dialog + " a");
+    expect(link.href === signInUrl && link.rel.includes("noreferrer"), "explicit provider link");
+    const code = query(credential);
+    code.value = "sample-code";
+    submit();
+    query(dialog + " form")?.requestSubmit();
+    await closed();
+    verifyPrivate();
+    expect(!code.value && accountActions.filter((a) => a === "/complete").length === 1, "single-use completion");
+
+    begin();
+    await ready(dialog + " a");
+    query(credential).value = "sample-error";
+    submit();
+    await waitForState(() => query(dialog + " [role=alert]")?.innerText.includes("fresh code"), "failed sign-in restarts");
+    verifyPrivate();
+    expect(!query(dialog + " a"), "spent code flow removed");
+    action("Cancel", dialog).click();
+    await closed();
+    begin();
+    await ready(dialog + " a");
+    const attempts = accountActions.filter((a) => a === "/complete").length;
+    query(credential).value = "https://example.invalid/?code=sample-error";
+    submit();
+    expect(accountActions.filter((a) => a === "/complete").length === attempts &&
+      !query(dialog + " a"), "never forward a callback URL as a code");
+    verifyPrivate();
+    action("Cancel", dialog).click();
+    invalidSignIn = true;
+    begin();
+    await waitForState(() => query(dialog + " [role=alert]")?.innerText.includes("Could not start"), "invalid URL rejected");
+    expect(!query(dialog + " a"), "unexpected link accepted");
+    action("Cancel", dialog).click();
+    invalidSignIn = false;
+    expires = 0.1;
+    begin();
+    await waitForState(() => query(dialog + " [role=alert]")?.innerText.includes("expired"), "expired sign-in cleared");
+    action("Cancel", dialog).click();
+    expires = 600;
+    begin();
+    await ready(dialog + " a");
+    query(dialog).dispatchEvent(new Event("cancel", { cancelable: true }));
+    await closed();
+    expect(accountActions.filter((a) => a === "/cancel").length === 4, "invalid, expired and cancelled requests discarded");
+    action("Remove").click();
+    action("Cancel", dialog).click();
+    expect(query(card).innerText.includes("Travel"), "remove must ask for confirmation");
+    action("Remove").click();
+    submit();
+    await closed();
+    expect(!action("Remove") && !query(card).innerText.includes("Travel"), "refresh after remove");
+    action("Add account").click();
+    query("#model-account-label").value = "Travel";
+    let resolve;
+    lateSignIn = new Promise((done) => { resolve = done; });
+    action("Sign in with OpenRouter", dialog).click();
+    location.hash = "#/work";
+    await ready('[data-project-card="p_notes"]');
+    resolve();
+    await waitForState(() => accountActions.filter((a) => a === "/cancel").length === 5, "late request cancelled");
+    expect(!query(dialog), "sign-in persisted after navigation");
+    verifyPrivate();
+    "##
+    );
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::Default,
+        "#/today",
+        "/test-accounts.js",
+        driver,
+        "account-management-result",
+        &[("1280,800", false), ("375,812", true)],
+    );
+}
+
+#[test]
+fn model_connections_review_chat_draft_and_guard_work_launch_in_headless_browser() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+    let driver = concat!(
+        include_str!("fixtures/model-connections.js"),
+        r##"
+    const chat = "#chat-model-connection";
+    const pin = "#work-launch-connection";
+    const hint = pin + "-hint";
+    const preset = "#work-launch-preset";
+    const submit = "[data-launcher-submit]";
+    const launcher = 'dialog[data-work-dialog="launcher"][open]';
+    const open = '[data-work-launcher="p_notes"]';
+    const quick = '[data-work-start="p_notes"]';
+    const composer = "#work-composer-input";
+    const profile = '.work-session-meta a[href="#/models"]';
+    const text = "Review the setup guide";
+    const input = (field, value) => {
+      query(field).value = value;
+      query(field).dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    const close = async () => {
+      query(launcher).close();
+      await waitForState(() => !query(pin), "launcher closed");
+    };
+    const enter = (field) => query(field).dispatchEvent(new KeyboardEvent("keydown", {
+      key: "Enter", cancelable: true, ctrlKey: field === "#work-launch-prompt",
+    }));
+    const shows = (selector, phrase) => Boolean(query(selector)?.innerText.includes(phrase));
+    const fits = (selector) => expect(query(selector).scrollWidth <= query(selector).clientWidth + 1, selector + " overflow");
+    const startSession = () => waitForState(() =>
+      location.hash.startsWith("#/work/s/") && shows(profile, "Studio") && shows(profile, "OpenRouter Free"), "pinned session");
+    report.model_connections.push({ ...account, id: "named:blue", managed: true, ready: false, label: "Studio" });
+    const fetchPreview = window.fetch;
+    window.fetch = async (target, options) => {
+      const url = new URL(target, location.href);
+      if (url.pathname.endsWith("/messages") && url.searchParams.get("thread_id") === "th-main") {
+        return json({ messages: [{ id: 510, sender: "assistant", content: "Partial response", stopped: true }] });
+      }
+      return fetchPreview(target, options);
+    };
+    location.hash = "#/";
+    await ready('#chat-composer-engine option[value="omp"]');
+    expect(!query(chat) && shows("#chat-send-btn", "Send"), "normal Chat defaults preserved");
+    choose("#chat-composer-engine", "freehand");
+    await ready(chat);
+    expect(query(chat).disabled && shows(chat + "-hint", "macOS or Linux"), "unsupported explanation");
+    choose("#chat-composer-engine", "omp");
+    await waitForState(() => query(chat) && !query(chat).disabled, "OMP available");
+    expect(query(chat + ' option[value="named:blue"]').disabled &&
+      query(chat + ' option[value="lane:studio"]').textContent.includes("CLI"), "distinct duplicate names and unavailable account");
+    const thread = (title) => [...document.querySelectorAll(".chat-thread-item")]
+      .find((el) => el.querySelector(".chat-thread-title")?.textContent === title);
+    await ready(".chat-continue-btn");
+    choose(chat, cliId);
+    await ready('#chat-composer-project option[value="p_notes"]');
+    choose("#chat-composer-project", "");
+    input("#chat-input", text);
+    enter("#chat-input");
+    expect(query("#chat-send-btn").disabled && !chatSends && !creates.length && location.hash === "#/",
+      "missing project cannot send on another agent");
+    choose("#chat-composer-project", "p_notes");
+    input("#chat-input", text);
+    expect(!query(".chat-continue-btn"), "Continue cannot redirect an existing Chat to a new session");
+    thread("Morning check-in").click();
+    await waitForState(() => thread("Morning check-in")?.classList.contains("is-active") && !query(chat)?.value,
+      "different thread has its own composer");
+    expect(!query("#chat-input").value && !query("#chat-composer-project").value, "no draft or target leaked");
+    input("#chat-input", "Different task");
+    query(".chat-new-btn").click();
+    expect(!query(chat).value && !query("#chat-input").value, "new conversation starts with its own destination");
+    thread("General").click();
+    await waitForState(() => query(chat)?.value === cliId && query("#chat-input")?.value === text &&
+      query("#chat-composer-project")?.value === "p_notes", "return to named draft");
+    expect(!query(".chat-continue-btn") && !chatSends && !creates.length, "thread changes never send a draft");
+    expect(shows("#chat-send-btn", "Review in Work") && !query("#chat-open-work"), "Chat handoff is explicit");
+    expect(shows(chat + "-hint", "OMP") && shows(chat + "-hint", "OpenRouter Free"), "effective account and agent");
+    fits("#chat-composer-form");
+    expect(!query("#chat-send-btn").disabled, "valid Chat choice allows review");
+    enter("#chat-input");
+    await ready(pin);
+    expect(location.hash === "#/work?launch=review", "draft, project and connection must stay in memory");
+    expect(!chatSends && !creates.length, "review must not send anything");
+    expect(query(pin).value === cliId && query("#work-launch-project").value === "p_notes" &&
+      query("#work-launch-prompt").value === text && query(preset).value === "fast", "exact reviewed draft and project preset");
+    expect(query("#work-launch-worktree").checked && query("#work-launch-advisor").checked &&
+      query('input[data-trust="ask"]').checked, "project choices preserved");
+    expect(query(submit).disabled && shows(hint, "Default preset") && shows(hint, "Advisor"), "explain incompatible settings");
+    expect(!query("#work-launch-preset-uses").innerText, "no contradictory provider claims");
+    enter("#work-launch-prompt");
+    expect(!creates.length, "keyboard cannot bypass conflicts");
+    await close();
+    location.hash = "#/";
+    await waitForState(() => query(chat)?.value === cliId && !query("#chat-send-btn").disabled, "draft restored");
+    expect(query("#chat-input").value === text, "cancel keeps draft");
+    query("#chat-send-btn").click();
+    await ready(pin);
+    choose(preset, "default");
+    query("#work-launch-advisor").click();
+    await waitForState(() => !query(submit).disabled, "compatible launch");
+    fits(launcher);
+    unavailable = true;
+    query(submit).click();
+    await waitForState(() => shows(hint, "Could not verify"), "stale metadata blocks launch");
+    expect(!creates.length && query("#work-launch-prompt").value === text, "failed recheck preserves draft");
+    unavailable = false;
+    query(hint + " button").click();
+    await waitForState(() => !query(submit).disabled, "connection recovered");
+    query(submit).click();
+    await startSession();
+    const actual = creates[0];
+    expect(!chatSends && creates.length === 1 && actual?.project_id === "p_notes" && actual?.model_connection === cliId &&
+      actual?.trust_mode === "ask" && actual?.harness === "omp" && actual?.preset === "default" &&
+      !actual?.advisor && actual?.worktree && actual?.prompt === text, "one exact Work creation");
+    location.hash = "#/";
+    await ready(chat);
+    expect(!query("#chat-input").value && !query(chat).value, "draft and pin clear on success");
+    await ready(".chat-continue-btn");
+    thread("Morning check-in").click();
+    await waitForState(() => query("#chat-input")?.value === "Different task", "other unsent draft was preserved");
+    location.hash = "#/work";
+    (await ready(quick)).click();
+    await startSession();
+    expect(creates.length === 2 && creates[1].model_connection === cliId && creates[1].harness === "omp", "quick start retains pin");
+    report.model_connections = [];
+    location.hash = "#/work/s/ws_fail1";
+    await waitForState(() => shows(".work-session-meta", "Missing connection"), "stopped missing account");
+    input(composer, "Continue");
+    expect(query("[data-session-resume]").disabled && query("[data-composer-send]").disabled && query(profile),
+      "missing connection blocks resume and send with a path to Models");
+    location.hash = "#/work";
+    (await ready(quick)).click();
+    await ready(pin);
+    expect(query(pin).value === cliId && query(submit).disabled && creates.length === 2, "missing pin cannot silently fall back");
+    await ready(hint + " button:enabled");
+    report.model_connections = [{...account, ready: false, detail: "Reconnect this account in Models."}];
+    query(hint + " button").click();
+    await waitForState(() => shows(hint, "Reconnect this account"), "unready pin details");
+    expect(query(submit).disabled && query(pin).value === cliId, "pinned account must be ready");
+    choose(pin, "");
+    expect(!query(submit).disabled, "explicit Agent default allowed");
+    query(submit).click();
+    await waitForState(() => creates.length === 3 && location.hash.startsWith("#/work/s/") &&
+      shows(".work-session-meta", "OMP") && !query(profile), "default session created");
+    expect(creates[2].model_connection === "", "explicit empty override clears the profile pin");
+
+    report.model_connections = [account];
+    report.connection_support.freehand = { supported: true, detail: "" };
+    level = "turbo";
+    location.hash = "#/work";
+    (await ready(open)).click();
+    await ready(pin);
+    query('[data-harness="freehand"]').click();
+    choose(pin, cliId);
+    choose(preset, "default");
+    query("#work-launch-advisor").click();
+    expect(query(submit).disabled && query('input[data-trust="ask"]').checked && shows(hint, "Experienced engineer") &&
+      shows(hint, "without asking"), "FreeHand never raises permissions itself");
+    query('input[data-trust="experienced_engineer"]').click();
+    await waitForState(() => !query(submit).disabled, "FreeHand explicit compatible trust");
+    query('[data-harness="claude"]').click();
+    expect(query(submit).disabled && query(pin).value === cliId, "unsupported agent never silently resets account");
+    choose("#work-launch-project", "p_api");
+    choose(pin, cliId);
+    expect(query(submit).disabled && shows(hint, "sandbox"), "mandatory sandbox remains intact");
+    await close();
+    old = true;
+    location.hash = "#/";
+    await ready("#chat-send-btn");
+    location.hash = "#/work";
+    (await ready(open)).click();
+    await ready(launcher);
+    expect(!query(pin), "legacy host has no named accounts");
+    await close();
+    saved = cliId;
+    location.hash = "#/work/p/p_notes";
+    await waitForState(() => shows("#main-content h1", "notes-app"), "filtered project");
+    query(quick).click();
+    await ready(pin);
+    expect(query(pin).value === cliId && query(submit).disabled && creates.length === 3, "legacy host cannot start a stale pin");
+    "##
+    );
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::Default,
+        "#/today",
+        "/test-model-connections.js",
+        driver,
+        "work-connections-result",
+        &[("1280,800", false), ("375,812", true)],
+    );
+}
+
+#[test]
+fn model_connections_recover_without_redirecting_session_or_losing_draft() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+    let driver = concat!(
+        include_str!("fixtures/model-connections.js"),
+        r##"
+    const session = "#/work/s/ws_fail1";
+    const field = "#work-composer-input";
+    const review = "[data-connection-review]";
+    const resume = "[data-session-resume]";
+    const pin = "#work-launch-connection";
+    const prompt = "#work-launch-prompt";
+    const draft = "Draft only, no previous conversation";
+    const edit = (selector, value) => {
+      query(selector).value = value;
+      query(selector).dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    const opensModels = async (selector) => {
+      query(selector).click();
+      await ready("#model-accounts");
+      history.back();
+    };
+    saved = cliId;
+    report.model_connections = [];
+    location.hash = session;
+    await ready(review);
+    edit(field, draft);
+
+    // Resolve the older read *after* a successful refresh. It cannot
+    // replace the newer account status, or edit the session identity.
+    const real = window.fetch;
+    let release;
+    const slow = new Promise((resolve) => { release = resolve; });
+    let count = 0;
+    window.fetch = async (...args) => {
+      if (args[0] === accountPath && !count++) {
+        const response = await real(...args);
+        await slow;
+        return response;
+      }
+      return real(...args);
+    };
+    const refresh = Array.from(document.querySelectorAll(".work-session-banner button"))
+      .find((button) => button.textContent === "Refresh");
+    refresh.click();
+    report.model_connections = [account];
+    refresh.click();
+    await waitForState(() => !query(resume)?.disabled && !query(review), "newer account status");
+    release();
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    expect(!query(resume).disabled && !query(review) && query(field).value === draft, "late read overwrote a newer check");
+    window.fetch = real;
+
+    report.model_connections = [];
+    await opensModels('.work-session-meta a[href="#/models"]');
+    await ready(review);
+    expect(query(field).value === draft && query(resume).disabled, "unsent draft must survive a detour to Models");
+    query(review).click();
+    await ready(pin);
+    expect(query(prompt).value === draft && query("#work-launch-project").value === "p_notes" &&
+      query(pin).value === cliId && query("[data-launcher-submit]").disabled, "review only the draft with no automatic account switch");
+    expect(location.hash === "#/work?launch=review" && !creates.length && !chatSends, "no implicit launch or IDs in navigation");
+    const updated = "Edited while reviewing";
+    edit(prompt, updated);
+    choose("#work-launch-preset", "default");
+    query('input[data-trust="strict"]').click();
+    await opensModels('#work-launch-connection-hint a[href="#/models"]');
+    await ready(pin);
+    expect(query(prompt).value === updated && query(pin).value === cliId &&
+      query("#work-launch-preset").value === "default" && query('input[data-trust="strict"]').checked,
+      "launcher options lost after opening Models");
+    history.back();
+    await ready(review);
+    expect(query(field).value === draft && location.hash === session && !creates.length && !chatSends,
+      "review must leave original session and draft untouched");
+    location.hash = "#/work/s/ws_int1";
+    await waitForState(() => query(".work-session-meta")?.innerText.includes("example-api"), "another conversation");
+    expect(!query(field).value && !JSON.stringify([localStorage, sessionStorage]).includes(draft),
+      "never carry a draft to another conversation or browser storage");
+    "##
+    );
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::Default,
+        "#/today",
+        "/test-connection-recovery.js",
+        driver,
+        "work-connection-recovery-result",
+        &[("1280,800", false), ("375,812", true)],
+    );
+}

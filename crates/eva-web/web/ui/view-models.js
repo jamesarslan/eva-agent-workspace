@@ -3,6 +3,7 @@
 import { clear, el, formatSize } from "./dom.js";
 import { chip, empty, kv, mark, notice, panel, skeleton } from "./components.js";
 import { plainLaneKind } from "./view-settings.js";
+import { connectionAccounts } from "./connection-accounts.js";
 function fitLabel(fit) {
   switch (String(fit || "").toLowerCase()) {
     case "comfortable":
@@ -431,12 +432,13 @@ export function renderModels(
         el("h1", { class: "title", text: "Models", tabindex: -1 }),
         el("p", {
           class: "lede",
-          text: "What Eva recommends for this computer and which local models are on disk.",
+          text: "See how Eva answers and which local models fit this computer.",
         }),
       ),
     ),
   );
 
+  page.append(connectionAccounts());
   if (loading && !recommendation && !models) {
     const loadPanel = panel("Loading models");
     loadPanel.body.append(skeleton(4, "models"));

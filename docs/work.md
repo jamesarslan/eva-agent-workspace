@@ -42,6 +42,10 @@ You need a [project](projects.md) first: the folder the tool works in.
 
 ### Presets
 
+To keep your coding agent and choose an API account for this session, see
+[Use a named account](model-connections.md). Choose **Agent default** to use
+the agent's own configuration.
+
 The **Agent** selection controls which models appear. Open the arrow next to **Start** to
 change a project's last choice.
 

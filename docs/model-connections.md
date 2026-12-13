@@ -1,0 +1,39 @@
+# Use a named account with a coding agent
+
+Use this when you want OMP or FreeHand to do the work and OpenRouter Free to answer. You don't need a local model. **Agent default** keeps the agent's own setup.
+
+## Try one file
+
+1. On the computer running Eva, make a clean project with a single text file named `example.txt`. Write a sentence in it. Use a sentence you can share with an external model.
+2. Open **Models → Model connections → Add account**. Give the account a name such as **Studio**.
+3. Choose **Sign in with OpenRouter**, approve it on the provider's page and paste the one-time code into **Authorization code** within ten minutes. Alternatively, enter an OpenRouter API key in the key field. Keep both out of Chat.
+4. Choose **Check**. This verifies the key. It doesn't send a prompt or guarantee that a free model is available.
+5. In **Work → Start session**, choose that project, **OMP**, its default preset, **Studio** and **Ask for everything**. Leave Advisor off. Enter `Read example.txt and quote the first sentence.` Review the settings and start.
+6. In the session, check the requested file before approving the read. Compare the reply with the sentence you wrote. Change the task, press **Stop**, or come back to this session later.
+
+You can also begin in **Chat**. Select the coding agent, account and project. Choose **Review in Work**. Eva brings your draft to the launcher. Only starting the session sends it. Existing Chat history stays in Chat. Use plain messages in a connected session. For an agent's own slash commands, choose **Agent default** in a new session.
+
+## What runs where
+
+| Choice | What to expect |
+| --- | --- |
+| Agent default | Your usual agent, preset and sign-in on the computer running Eva. |
+| OMP with a named connection | A separate profile with read, write and edit tools. OMP asks Eva about each tool. Eva applies the session's trust rules. Use the standalone program on Windows, with `omp.exe` on PATH or its full path in `WB_OMP_BIN`. |
+| FreeHand with a named connection | A separate FreeHand profile. Its commands can run **without asking**. Available only on macOS, Linux or inside WSL when Eva runs there too, the computer is already on Turbo and the session uses Experienced engineer. |
+| Eva Native | A separate choice with its own [model order and tool behavior](work.md#presets). |
+
+Connected sessions require the default preset and Advisor off. A project that requires a sandbox keeps that requirement. Use **Agent default** if your settings are incompatible. OMP also checks for local environment and agent configuration files. Use a clean project for the example. Keep your original project's settings intact.
+
+## What you share
+
+A connected session sends prompts, relevant conversation history and tool results to the selected API. Review the project before granting file access. Eva keeps the API key in the host's system credential vault. The agent gets a temporary local connection for that session. No vendor subscription sign-in is imported. A separate profile doesn't isolate files or commands from the operating system.
+
+Eva asks [OpenRouter Free](https://openrouter.ai/docs/guides/routing/routers/free-models-router) for `openrouter/free` with zero prompt, completion and request price limits. The underlying free model can change between requests. A busy service, unsupported tool or rate limit can stop a turn. Eva won't try another account or a paid fallback. Check [OpenRouter's sign-in guide](https://openrouter.ai/docs/guides/overview/auth/oauth) for the provider's authorization steps.
+
+## If a session pauses
+
+- **Saved** means the account is configured. Listing accounts leaves the system vault closed. Choose **Check** to verify the key. If the vault is locked, unlock it and check again. Eva verifies the account before sending work.
+- **Reconnect** updates the same named connection. Review which account you are authorizing, then resume the original session. Eva checks the connection and verifies the conversation before sending new input.
+- **Choose another account** opens a new session for review. The previous conversation stays on its original connection. **Cancel** leaves it there.
+- **Remove** forgets a managed connection in Eva. It doesn't delete conversations or revoke the provider's key. A new account with the same name has a different identity.
+- If a connection says **CLI**, it comes from an eligible active OpenRouter Free lane stored in the system vault. Change it in the CLI. Keep the agent's own subscriptions in the agent.

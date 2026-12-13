@@ -106,6 +106,7 @@ import {
   createTerminalSession,
   closeTerminalSession,
   fetchLocalPresets,
+  fetchModelConnections,
   fetchLocalProofs,
   switchFreehandConnection,
   relayFreehandCallback,
@@ -150,6 +151,8 @@ import {
 import { evaluateFirstSteps, hasAnsweringLane, renderFirstSteps, selectedChatTool } from "./view-first-steps.js";
 import { renderMachines } from "./view-machines.js";
 import { renderModels } from "./view-models.js";
+import { stopConnectionAccounts } from "./connection-accounts.js";
+import { modelConnectionInfo } from "./model-connections.js";
 import { renderPacks } from "./view-packs.js";
 import { pluginAccountsList, pluginToolsExpanded, renderPlugins } from "./view-plugins.js";
 import { renderRoutines } from "./view-routines.js";
@@ -167,7 +170,7 @@ import { renderTemplates } from "./view-templates.js";
 import { renderSessions } from "./view-sessions.js";
 import { renderWatch, stopWatch } from "./view-watch.js";
 import { renderToday, stopToday, refreshToday } from "./view-today.js";
-import { refreshWorkActivity, renderWork, stopWork } from "./view-work.js";
+import { discardWorkLaunch, prepareWorkLaunch, refreshWorkActivity, renderWork, stopWork } from "./view-work.js";
 import {
   AnsiScreenBuffer,
   detachTerminalObservers,
@@ -442,6 +445,11 @@ const state = {
   chatReview: null,
   chatError: "",
   chatDraft: "",
+  chatConnection: "",
+  chatReviewProject: null,
+  chatComposers: new Map(),
+  chatAccounts: null,
+  chatAccountsRequest: null,
   chatStreaming: null,
   chatAbort: null,
   chatMode: "chat",
@@ -1111,6 +1119,15 @@ async function connectPendingPairCode() {
 }
 
 function showSignIn(message = "") {
+  stopConnectionAccounts();
+  discardWorkLaunch();
+  stopWork();
+  state.chatAccountsRequest?.abort();
+  state.chatAccounts = null;
+  state.chatConnection = "";
+  state.chatReviewProject = null;
+  state.chatDraft = "";
+  state.chatComposers.clear();
   stopWatch();
   stopToday();
   clearTemplateDetail();
@@ -1246,6 +1263,7 @@ function refreshCurrentView() {
     if (state.factoryGraphName) openFactoryGraph(state.factoryGraphName);
   } else if (state.route.name === "chat") {
     loadHarnessSettings({ silent: true });
+    loadChatAccounts();
     loadChatData({ refreshOverview: true });
   } else if (state.route.name === "work") {
     renderCurrentRoute({ moveFocus: false });
@@ -1257,6 +1275,7 @@ function refreshCurrentView() {
   } else if (state.route.name === "computer") {
     loadComputer({ fresh: true });
   } else if (state.route.name === "models") {
+    stopConnectionAccounts();
     loadModels({ fresh: true });
   } else if (state.route.name === "packs") {
     loadPacks();
@@ -2183,6 +2202,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
   const { name, params } = state.route;
   if (name !== "terminal") detachTerminalObservers();
   if (name !== "work") stopWork();
+  if (name !== "models") stopConnectionAccounts();
   if (name !== "today") stopToday();
   if (name !== "watch-factory") stopWatch();
   const keptSettingsFocus = name === "settings" ? settingsFocusKey(host) : null;
@@ -2194,6 +2214,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
   if (name === "first-steps") {
     updatePageChrome("First steps", "First steps");
     renderFirstSteps(host, {
+      modelConnectionsAvailable: healthHasFeature("model_connections"),
       loading: state.firstStepsLoading,
       error: state.firstStepsError || state.harnessSaveError,
       hardware: state.hardware,
@@ -2264,9 +2285,11 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       onDraftChange: (val) => {
         state.chatDraft = val;
       },
-      onSend: (text) => sendChatMessage(text),
+      onSend: (text, project) => sendChatMessage(text, project),
       onStop: () => stopChatStream(),
-      onContinue: () => sendChatMessage("Please continue from where you left off."),
+      onContinue: state.chatConnection ? null : () => {
+        if (!state.chatConnection) sendChatMessage("Please continue from where you left off.", undefined, true);
+      },
       onOpenApprovals: () => scrollToApprovals(),
       onRequestConfirmApproval: (id, decision) => {
         state.confirmingApproval = { id, decision };
@@ -2311,6 +2334,18 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       onChatActions: (thread, openerId) => openChatOptions(thread, openerId),
       chatMode: state.chatMode,
       chatEngine: state.chatEngine,
+      chatAccounts: state.chatAccounts,
+      chatConnection: state.chatConnection,
+      chatReviewProject: state.chatReviewProject,
+      onChangeChatConnection: (value, project) => {
+        state.chatConnection = value;
+        state.chatReviewProject = value ? project : null;
+        renderKeepingFocus();
+      },
+      onChangeReviewProject: (id) => {
+        state.chatReviewProject = id;
+        renderKeepingFocus();
+      },
       harnessSettings: state.harnessData,
       pluginsData: state.pluginsData,
       onChangeChatMode: (mode) => handleChangeChatMode(mode),
@@ -3564,8 +3599,31 @@ function persistChatSelection() {
   writeStorage(CHAT_THREAD_STORAGE_KEY, state.chatNewDraft ? "" : state.chatThreadId);
 }
 
+// A draft and the Work destination it was written for travel together, only
+// in this tab. Changing conversations must not retarget an unsent prompt.
+function composerKey(dot = state.chatDotId, thread = state.chatThreadId, isNew = state.chatNewDraft) {
+  return JSON.stringify([dot, thread, isNew]);
+}
+
+function switchComposer(dot, thread = "", isNew = false) {
+  const previous = composerKey();
+  const next = composerKey(dot, thread, isNew);
+  if (previous === next) return;
+  if (state.chatDraft || state.chatConnection) {
+    state.chatComposers.set(previous, {
+      draft: state.chatDraft, connection: state.chatConnection, project: state.chatReviewProject,
+    });
+  }
+  const saved = state.chatComposers.get(next);
+  state.chatComposers.delete(next);
+  state.chatDraft = saved?.draft || "";
+  state.chatConnection = saved?.connection || "";
+  state.chatReviewProject = saved?.project ?? null;
+}
+
 async function selectChatDot(dotId) {
   if (!dotId || dotId === state.chatDotId || state.chatStreaming) return;
+  switchComposer(dotId);
   state.chatDotId = dotId;
   state.chatThreadId = "";
   state.chatNewDraft = false;
@@ -3581,6 +3639,7 @@ async function selectChatDot(dotId) {
 
 async function selectChatThread(threadId) {
   if (!threadId || (!state.chatNewDraft && threadId === state.chatThreadId) || state.chatStreaming) return;
+  switchComposer(state.chatDotId, threadId);
   const picked = state.chatThreads.find((t) => t && t.id === threadId);
   state.projectFocusId = (picked && picked.project_id) || "";
   state.chatNewDraft = false;
@@ -3606,6 +3665,10 @@ function defaultNewChatProject() {
 
 function startNewChat(projectId) {
   if (state.chatCreatingThread || state.chatStreaming || state.needsSignIn) return;
+  switchComposer(state.chatDotId, "", true);
+  if (state.chatConnection && typeof projectId === "string" && projectId !== state.chatReviewProject) {
+    state.chatReviewProject = "";
+  }
   state.chatNewProjectId = typeof projectId === "string" ? projectId : defaultNewChatProject();
   if (typeof projectId === "string") state.projectFocusId = projectId;
   state.chatNewDraft = true;
@@ -3642,6 +3705,7 @@ async function loadChatData({ silent = false, refreshOverview = false } = {}) {
           state.dots = dots;
           const enabled = dots.filter((d) => d && d.enabled !== false);
           if (!review && enabled.length && !enabled.some((d) => d.id === state.chatDotId)) {
+            switchComposer(enabled[0].id);
             state.chatDotId = enabled[0].id;
             state.chatThreadId = "";
             state.chatNewDraft = false;
@@ -3739,13 +3803,11 @@ async function loadChatData({ silent = false, refreshOverview = false } = {}) {
         state.chatThreadId === DEFAULT_THREAD_ID ||
         threads.some((t) => t.id === state.chatThreadId);
       if (!hasSelectedThread) {
-        if (threads.length && threads[0].id) {
-          state.chatThreadId = threads[0].id;
-        } else if (state.chatHasDefaultMessages) {
-          state.chatThreadId = DEFAULT_THREAD_ID;
-        } else {
-          state.chatThreadId = "";
+        const next = threads[0]?.id || (state.chatHasDefaultMessages ? DEFAULT_THREAD_ID : "");
+        if (state.chatThreadId || state.chatConnection || state.chatComposers.has(composerKey(state.chatDotId, next))) {
+          switchComposer(state.chatDotId, next);
         }
+        state.chatThreadId = next;
       }
       persistChatSelection();
 
@@ -3960,9 +4022,41 @@ function stopChatStream({ notify = true } = {}) {
   }
 }
 
-async function sendChatMessage(rawText) {
+async function loadChatAccounts() {
+  state.chatAccountsRequest?.abort();
+  const request = new AbortController();
+  state.chatAccountsRequest = request;
+  const report = await fetchModelConnections({ signal: request.signal }).catch(() => null);
+  if (request.signal.aborted || state.needsSignIn || state.route.name !== "chat") return;
+  state.chatAccounts = report;
+  renderKeepingFocus();
+}
+
+async function sendChatMessage(rawText, project = state.chatReviewProject ?? activeChatProjectId(), continuing = false) {
   const text = String(rawText || "").trim();
   if (!text || state.chatStreaming || state.needsSignIn) return;
+  // A named account runs via a new Work session. Never send a turn on the
+  // Chat engine, create a thread or forward the existing conversation.
+  if (state.chatConnection) {
+    const harness = state.chatEngine;
+    if (continuing || !project || modelConnectionInfo(state.chatAccounts, harness, state.chatConnection).blocked) return;
+    const draft = state.chatDraft;
+    const source = composerKey();
+    const account = state.chatConnection;
+    prepareWorkLaunch(project, text, {
+      harness,
+      model_connection: account,
+      onStarted: (sent) => {
+        if (sent !== text || draft.trim() !== text || source !== composerKey() ||
+            state.chatDraft !== draft || state.chatConnection !== account) return;
+        state.chatDraft = "";
+        state.chatConnection = "";
+        state.chatReviewProject = null;
+      },
+    });
+    window.location.hash = "#/work?launch=review";
+    return;
+  }
   if (text === "/watch-factory" || text === "/today") {
     state.chatDraft = "";
     window.location.hash = "#" + text;
@@ -3974,7 +4068,7 @@ async function sendChatMessage(rawText) {
     writeStorage(WELCOME_DISMISSED_STORAGE_KEY, "1");
   }
 
-  state.chatDraft = "";
+  if (!continuing) state.chatDraft = "";
   state.chatError = "";
 
   // If starting a new chat (or no thread exists yet), create a titled thread first so it appears immediately and persists.
@@ -3998,7 +4092,7 @@ async function sendChatMessage(rawText) {
       state.chatCreatingThread = false;
       if (err && err.unauthorized) return;
       state.chatError = err && err.message ? err.message : "Could not start a new chat.";
-      state.chatDraft = text;
+      if (!continuing) state.chatDraft = text;
       renderCurrentRoute();
       return;
     } finally {
@@ -4517,6 +4611,7 @@ function openChatThread(agentId, threadId, reviewKind = "") {
   const targetDot = String(agentId || "eva").trim() || "eva";
   const targetThread = String(threadId || "").trim();
   stopChatStream();
+  switchComposer(targetDot, targetThread);
   state.chatDotId = targetDot;
   state.chatThreadId = targetThread;
   state.chatReview = reviewKind ? { kind: reviewKind, dot: targetDot, thread: targetThread } : null;
@@ -8250,6 +8345,8 @@ async function handleFirstStepsLiveCheck() {
 
 function handleRouteChange({ moveFocus = true } = {}) {
   state.route = parseHash(window.location.hash);
+  state.chatAccountsRequest?.abort();
+  state.chatAccounts = null;
   if (state.route.name === "templates" && state.route.params.id !== state.templateSelectedId) clearTemplateDetail();
   if (state.route.name !== "settings") stopPhonePairTimers();
   if (state.needsSignIn) return;
@@ -8270,6 +8367,7 @@ function handleRouteChange({ moveFocus = true } = {}) {
       loadHarnessSettings({ silent: true });
     }
     loadChatData({ silent: state.chatLoaded });
+    loadChatAccounts();
     refreshWorkNeedsYou();
   } else if (state.route.name === "templates") {
     loadTemplates({ silent: Boolean(state.templatesData) });
@@ -8656,6 +8754,7 @@ function openPairLink() {
 }
 
 function performSignOut({ expired = false } = {}) {
+  stopConnectionAccounts();
   state.needsSignIn = true;
   stopWatch();
   stopToday();

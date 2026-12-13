@@ -11861,6 +11861,16 @@ firstSteps.renderFirstSteps(fsRoot, {{
 assert.ok(fsRoot.find((n) => n.id === "first-steps-readiness-strip"));
 assert.equal(fsRoot.findAll((n) => n.getAttribute("data-starter-id")).length, 4);
 assert.equal(fsRoot.find((n) => n.id === "first-steps-open-terminal-vertex").getAttribute("href"), "#/terminal?preset=freehand-login-vertex");
+assert.equal(fsRoot.querySelector("#first-step-model-accounts"), null, "older hosts omit account setup");
+
+// Account setup is optional. It neither replaces Eva Native setup nor marks a model ready.
+firstSteps.renderFirstSteps(fsRoot, {{
+  modelConnectionsAvailable: true,
+  lanes: {{ lanes: [] }},
+}});
+assert.equal(fsRoot.querySelector("#first-step-model-accounts").getAttribute("href"), "#/models");
+assert.match(fsRoot.querySelector("#first-steps-openrouter").querySelector("summary").textContent, /Eva Native/);
+assert.ok(fsRoot.querySelector("#first-steps-ask-btn").disabled);
 
 console.log("PHASE4_UNIT_OK");
 "##,
