@@ -1356,6 +1356,11 @@ fn install_ps1_static_checks() {
         "eva setup remove",
         "Remove-Item",
         "EVA_INSTALL_TEST_UNIT_PATH",
+        // The current shell may resolve a bare eva to an older installation.
+        "GetUnresolvedProviderPathFromPSPath($BinDir)",
+        "EscapeSingleQuotedStringContent($BinDir)",
+        r"& '$escapedBinDir\eva.exe' setup",
+        "'$escapedBinDir;' + [Environment]::GetEnvironmentVariable",
     ] {
         assert!(
             content.contains(required),

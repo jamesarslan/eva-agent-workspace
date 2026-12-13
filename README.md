@@ -51,9 +51,10 @@ eva open
 Expand-Archive eva-*-windows-x86_64.zip .
 cd eva-*-windows-x86_64
 .\install.ps1
-eva setup
-eva open
+& "$env:LOCALAPPDATA\Programs\Eva\eva.exe" setup
 ```
+
+On Windows, follow the start and open commands that setup prints. If you chose a different install folder, use the exact setup command from the installer. To [try Eva beside an existing install](docs/first-steps.md#installing-beside-another-eva), select a new data folder before setup.
 
 The install script checks `SHA256SUMS`, copies `eva`, `eva-d`, `wb` and `eva-evals` into your own bin folder (`~/.local/bin`, or `%LOCALAPPDATA%\Programs\Eva`), never uses `sudo`, and downloads nothing. `eva setup --dry-run` shows every setup step before anything changes. When the browser asks for your sign-in token, run `eva setup token --copy`.
 

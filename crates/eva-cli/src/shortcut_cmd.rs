@@ -45,6 +45,7 @@ pub(crate) trait ShortcutHost {
     fn eva_bin(&self) -> PathBuf;
     fn daemon_bin(&self) -> PathBuf;
     fn data_dir(&self) -> PathBuf;
+    fn windows_lnk_matches(&self, lnk_path: &Path, launcher: &Path) -> Result<bool, String>;
     fn create_windows_lnk(
         &self,
         lnk_path: &Path,
@@ -64,6 +65,26 @@ impl SystemShortcutHost {
         Self {
             setup_host: RealHost::new(),
         }
+    }
+
+    // Shell.Application supports Unicode paths. WScript.Shell.CreateShortcut
+    // replaces characters outside the active ANSI code page with question marks.
+    // Keep literal paths (including quotes in the arguments) out of PowerShell source.
+    fn windows_link_command(lnk_path: &Path, action: &str) -> Command {
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg(format!(
+                "$ErrorActionPreference = 'Stop'; \
+                 $shell = New-Object -ComObject Shell.Application; \
+                 $dir = $shell.NameSpace([IO.Path]::GetDirectoryName($env:EVA_LINK_PATH)); \
+                 $sc = $dir.ParseName([IO.Path]::GetFileName($env:EVA_LINK_PATH)).GetLink; \
+                 {action}"
+            ))
+            .env("EVA_LINK_PATH", lnk_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        cmd
     }
 }
 
@@ -110,6 +131,19 @@ impl ShortcutHost for SystemShortcutHost {
         daemon_data_dir(&self.setup_host.home_dir())
     }
 
+    fn windows_lnk_matches(&self, lnk_path: &Path, launcher: &Path) -> Result<bool, String> {
+        // A link we cannot read must not be overwritten or removed either.
+        let output = Self::windows_link_command(
+            lnk_path,
+            "if ($sc.Path -ne $env:EVA_LINK_TARGET -or $sc.Arguments -ne $env:EVA_LINK_ARGS) { exit 1 }",
+        )
+        .env("EVA_LINK_TARGET", WINDOWS_SCRIPT_HOST)
+        .env("EVA_LINK_ARGS", format!("\"{}\"", launcher.display()))
+        .output()
+        .map_err(|e| format!("Could not check Windows shortcut '{}': {e}", lnk_path.display()))?;
+        Ok(output.status.success())
+    }
+
     fn create_windows_lnk(
         &self,
         lnk_path: &Path,
@@ -118,35 +152,30 @@ impl ShortcutHost for SystemShortcutHost {
         working_dir: &Path,
         description: &str,
     ) -> Result<(), String> {
-        let esc = |s: &str| s.replace('\'', "''");
-        let ps_script = format!(
-            "$ws = New-Object -ComObject WScript.Shell; \
-             $sc = $ws.CreateShortcut('{}'); \
-             $sc.TargetPath = '{}'; \
-             $sc.Arguments = '{}'; \
-             $sc.WorkingDirectory = '{}'; \
-             $sc.Description = '{}'; \
-             $sc.Save()",
-            esc(&lnk_path.display().to_string()),
-            esc(&target.display().to_string()),
-            esc(arguments),
-            esc(&working_dir.display().to_string()),
-            esc(description),
-        );
-        let status = Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                &ps_script,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|e| format!("Could not run powershell.exe to create shortcut: {e}"))?;
+        // Shell.Application needs a directory entry to open as a link.
+        let created = match fs::File::create_new(lnk_path) {
+            Ok(_) => true,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
+            Err(e) => return Err(format!("Could not create '{}': {e}", lnk_path.display())),
+        };
+        let result = Self::windows_link_command(
+            lnk_path,
+            "$sc.Path = $env:EVA_LINK_TARGET; \
+             $sc.Arguments = $env:EVA_LINK_ARGS; \
+             $sc.WorkingDirectory = $env:EVA_LINK_DIR; \
+             $sc.Description = $env:EVA_LINK_DESCRIPTION; \
+             $sc.Save($env:EVA_LINK_PATH)",
+        )
+        .env("EVA_LINK_TARGET", target)
+        .env("EVA_LINK_ARGS", arguments)
+        .env("EVA_LINK_DIR", working_dir)
+        .env("EVA_LINK_DESCRIPTION", description)
+        .output();
+        if created && !result.as_ref().is_ok_and(|output| output.status.success()) {
+            let _ = fs::remove_file(lnk_path);
+        }
+        let status =
+            result.map_err(|e| format!("Could not run powershell.exe to create shortcut: {e}"))?;
         if !status.status.success() {
             let err = String::from_utf8_lossy(&status.stderr);
             return Err(format!(
@@ -184,6 +213,32 @@ fn shortcut_paths(platform: Platform, home: &Path, data_dir: &Path) -> (PathBuf,
     }
 }
 
+const WINDOWS_SCRIPT_HOST: &str = r"C:\Windows\System32\wscript.exe";
+
+fn windows_shortcut_path(
+    host: &dyn ShortcutHost,
+    primary: &Path,
+    launcher: &Path,
+    port: u16,
+) -> Result<PathBuf, String> {
+    let alternate = primary.with_file_name(format!("Eva ({port}).lnk"));
+    let mut available = None;
+    // Prefer this profile's existing shortcut, even if the primary name became free.
+    for path in [primary, alternate.as_path()] {
+        if !path
+            .try_exists()
+            .map_err(|e| format!("Could not check '{}': {e}", path.display()))?
+        {
+            available.get_or_insert_with(|| path.to_path_buf());
+        } else if host.windows_lnk_matches(path, launcher)? {
+            return Ok(path.to_path_buf());
+        }
+    }
+    available.ok_or_else(|| {
+        format!("Eva.lnk and Eva ({port}).lnk belong to other launchers. Rename one and try again.")
+    })
+}
+
 fn linux_desktop_entry(eva_bin: &Path) -> String {
     let exe = eva_bin.display().to_string().replace('"', "\\\"");
     format!(
@@ -204,18 +259,28 @@ fn macos_command_script(eva_bin: &Path) -> String {
     format!("#!/bin/sh\nexec \"{exe}\" open --app\n")
 }
 
-fn windows_vbs_launcher(daemon_bin: &Path, url: &str) -> String {
+fn windows_vbs_launcher(daemon_bin: &Path, data_dir: &Path, url: &str) -> String {
     let daemon = daemon_bin.display().to_string().replace('"', "\"\"");
+    let data = data_dir.display().to_string().replace('"', "\"\"");
     let app_url = url.replace('"', "\"\"");
+    // Run expands %variables% once. Pass the daemon path as a value so names such
+    // as %TEMP% in a directory are taken literally. Restore the launcher's own
+    // environment before opening the browser.
     format!(
         "Option Explicit\r\n\
-         Dim shell, fso, daemonCmd, appUrl, edgePath, chromePath\r\n\
+         Dim shell, fso, env, oldHome, oldDaemon, appUrl, edgePath, chromePath\r\n\
          Set shell = CreateObject(\"WScript.Shell\")\r\n\
          Set fso = CreateObject(\"Scripting.FileSystemObject\")\r\n\
-         daemonCmd = \"\"\"{daemon}\"\"\"\r\n\
+         Set env = shell.Environment(\"PROCESS\")\r\n\
+         oldHome = env(\"EVA_HOME\")\r\n\
+         oldDaemon = env(\"EVA_SHORTCUT_DAEMON\")\r\n\
+         env(\"EVA_HOME\") = \"{data}\"\r\n\
+         env(\"EVA_SHORTCUT_DAEMON\") = \"{daemon}\"\r\n\
          appUrl = \"{app_url}\"\r\n\
          On Error Resume Next\r\n\
-         shell.Run daemonCmd, 0, False\r\n\
+         shell.Run \"\"\"%EVA_SHORTCUT_DAEMON%\"\"\", 0, False\r\n\
+         env(\"EVA_HOME\") = oldHome\r\n\
+         env(\"EVA_SHORTCUT_DAEMON\") = oldDaemon\r\n\
          WScript.Sleep 600\r\n\
          edgePath = \"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe\"\r\n\
          If Not fso.FileExists(edgePath) Then edgePath = \"C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe\"\r\n\
@@ -230,11 +295,18 @@ fn windows_vbs_launcher(daemon_bin: &Path, url: &str) -> String {
     )
 }
 
-pub(crate) fn run_shortcut(
-    args: &ShortcutArgs,
-    json: bool,
-    style: &Style,
-) -> io::Result<ExitCode> {
+fn windows_script_bytes(script: &str) -> Vec<u8> {
+    // Windows Script Host reads scripts without a BOM using the local ANSI code page.
+    if script.is_ascii() {
+        return script.as_bytes().to_vec();
+    }
+    std::iter::once(0xfeff)
+        .chain(script.encode_utf16())
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+
+pub(crate) fn run_shortcut(args: &ShortcutArgs, json: bool, style: &Style) -> io::Result<ExitCode> {
     let host = SystemShortcutHost::new();
     run_shortcut_with_host(args, &host, json, style)
 }
@@ -253,17 +325,27 @@ pub(crate) fn run_shortcut_with_host(
             1,
         );
     };
-    let data_dir = host.data_dir();
+    let mut data_dir = host.data_dir();
+    if platform == Platform::Windows {
+        // Explorer's working folder can differ from the shell where the link was made.
+        data_dir = std::path::absolute(&data_dir)?;
+    }
     let bind = match read_configured_bind(&data_dir) {
         Ok(b) => b,
         Err(msg) => return emit_error(&msg, json, 1),
     };
-    let (_connect_host, _port, url) = match resolve_app_address(&bind) {
+    let (_connect_host, port, url) = match resolve_app_address(&bind) {
         Ok(parts) => parts,
         Err(msg) => return emit_error(&msg, json, 1),
     };
 
-    let (shortcut_path, launcher_path) = shortcut_paths(platform, &home, &data_dir);
+    let (mut shortcut_path, launcher_path) = shortcut_paths(platform, &home, &data_dir);
+    if let Some(launcher) = &launcher_path {
+        shortcut_path = match windows_shortcut_path(host, &shortcut_path, launcher, port) {
+            Ok(path) => path,
+            Err(msg) => return emit_error(&msg, json, 1),
+        };
+    }
 
     if args.remove {
         let shortcut_exists = shortcut_path.exists();
@@ -344,7 +426,7 @@ pub(crate) fn run_shortcut_with_host(
     let content = match platform {
         Platform::Linux => linux_desktop_entry(&eva_bin),
         Platform::MacOs => macos_command_script(&eva_bin),
-        Platform::Windows => windows_vbs_launcher(&daemon_bin, &url),
+        Platform::Windows => windows_vbs_launcher(&daemon_bin, &data_dir, &url),
     };
 
     if !args.dry_run {
@@ -410,14 +492,14 @@ pub(crate) fn run_shortcut_with_host(
                         );
                     }
                 }
-                if let Err(e) = fs::write(lp, &content) {
+                if let Err(e) = fs::write(lp, windows_script_bytes(&content)) {
                     return emit_error(
                         &format!("Could not write launcher script '{}': {e}", lp.display()),
                         json,
                         1,
                     );
                 }
-                let wscript = PathBuf::from(r"C:\Windows\System32\wscript.exe");
+                let wscript = PathBuf::from(WINDOWS_SCRIPT_HOST);
                 let wscript_args = format!("\"{}\"", lp.display());
                 if let Err(msg) = host.create_windows_lnk(
                     &shortcut_path,
@@ -501,6 +583,14 @@ mod tests {
 
         fn data_dir(&self) -> PathBuf {
             self.data_dir.clone()
+        }
+
+        fn windows_lnk_matches(&self, lnk_path: &Path, launcher: &Path) -> Result<bool, String> {
+            let body = fs::read_to_string(lnk_path).map_err(|e| e.to_string())?;
+            Ok(body.starts_with(&format!(
+                "target={WINDOWS_SCRIPT_HOST}\nargs=\"{}\"\n",
+                launcher.display()
+            )))
         }
 
         fn create_windows_lnk(
@@ -664,12 +754,13 @@ mod tests {
     #[test]
     fn windows_shortcut_writes_lnk_and_silent_launcher_and_removes_both() {
         let root = temp_root("windows");
+        let bundle = root.join("Eva's programs %TEMP%");
         let host = FakeShortcutHost {
             platform: Platform::Windows,
             home: root.join("home"),
-            eva_bin: PathBuf::from(r"C:\Users\demo\AppData\Local\Programs\Eva\eva.exe"),
-            daemon_bin: PathBuf::from(r"C:\Users\demo\AppData\Local\Programs\Eva\eva-d.exe"),
-            data_dir: root.join("data"),
+            eva_bin: bundle.join("eva.exe"),
+            daemon_bin: bundle.join("eva-d.exe"),
+            data_dir: root.join("User's data 資料 %TEMP%"),
         };
         let lnk_file = host.home.join("Desktop").join("Eva.lnk");
         let vbs_file = host.data_dir.join("Eva-launcher.vbs");
@@ -704,14 +795,37 @@ mod tests {
         assert!(lnk_file.is_file());
         assert!(vbs_file.is_file());
 
-        let vbs = fs::read_to_string(&vbs_file).unwrap();
-        assert!(vbs.contains("eva-d.exe"));
+        let bytes = fs::read(&vbs_file).unwrap();
+        assert!(bytes.starts_with(&[0xff, 0xfe]));
+        let utf16: Vec<_> = bytes[2..]
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        let vbs = String::from_utf16(&utf16).unwrap();
+        assert!(vbs.contains("shell.Environment(\"PROCESS\")"));
+        let (before, after) = vbs
+            .split_once("shell.Run \"\"\"%EVA_SHORTCUT_DAEMON%\"\"\", 0, False")
+            .unwrap();
+        assert!(before.contains(&format!(
+            "env(\"EVA_HOME\") = \"{}\"",
+            host.data_dir.display()
+        )));
+        assert!(before.contains(&format!(
+            "env(\"EVA_SHORTCUT_DAEMON\") = \"{}\"",
+            host.daemon_bin.display()
+        )));
+        assert!(after
+            .split_once("shell.Run")
+            .unwrap()
+            .0
+            .contains("env(\"EVA_HOME\") = oldHome"));
         assert!(vbs.contains("http://127.0.0.1:4310/app/"));
         assert!(vbs.contains("--app="));
 
         let lnk = fs::read_to_string(&lnk_file).unwrap();
         assert!(lnk.contains("wscript.exe"));
-        assert!(lnk.contains("Eva-launcher.vbs"));
+        assert!(lnk.contains(&format!("args=\"{}\"", vbs_file.display())));
+        assert!(lnk.contains(&format!("wd={}", host.data_dir.display())));
 
         // Remove cleans up both.
         let removed = run_shortcut_with_host(
@@ -728,6 +842,52 @@ mod tests {
         assert!(!lnk_file.exists());
         assert!(!vbs_file.exists());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windows_shortcut_preserves_another_launchers_link() {
+        let root = temp_root("two-profiles");
+        let host = FakeShortcutHost {
+            platform: Platform::Windows,
+            home: root.join("home"),
+            eva_bin: root.join("bin/eva.exe"),
+            daemon_bin: root.join("bin/eva-d.exe"),
+            data_dir: root.join("new"),
+        };
+        let primary = host.home.join("Desktop/Eva.lnk");
+        let fallback = primary.with_file_name("Eva (4311).lnk");
+        let launcher = host.data_dir.join("Eva-launcher.vbs");
+        fs::create_dir_all(primary.parent().unwrap()).unwrap();
+        fs::create_dir_all(&host.data_dir).unwrap();
+        fs::write(
+            host.data_dir.join("eva.toml"),
+            "[server]\nbind = '127.0.0.1:4311'\n",
+        )
+        .unwrap();
+        fs::write(&primary, "other launcher").unwrap();
+
+        let run = |dry_run, remove| {
+            let args = ShortcutArgs { dry_run, remove };
+            let result = run_shortcut_with_host(&args, &host, false, &Style::plain()).unwrap();
+            assert_eq!(result, ExitCode::SUCCESS);
+        };
+        run(true, false);
+        assert!(!fallback.exists() && !launcher.exists());
+        run(false, false);
+        run(false, false);
+        assert!(host.windows_lnk_matches(&fallback, &launcher).unwrap());
+        assert_eq!(fs::read_to_string(&primary).unwrap(), "other launcher");
+
+        fs::remove_file(&primary).unwrap();
+        run(true, true);
+        assert!(fallback.is_file() && launcher.is_file());
+        run(false, true);
+        assert!(!fallback.exists() && !launcher.exists());
+
+        fs::write(&primary, "other launcher").unwrap();
+        fs::write(&fallback, "another launcher").unwrap();
+        assert!(windows_shortcut_path(&host, &primary, &launcher, 4311).is_err());
         let _ = fs::remove_dir_all(&root);
     }
 }

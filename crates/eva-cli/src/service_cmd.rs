@@ -24,7 +24,9 @@ use crate::open_cmd::{
     read_configured_bind_if_present, resolve_app_address, DEFAULT_BIND,
 };
 use crate::program_lookup;
-use crate::setup_cmd::{daemon_data_dir, resolve_daemon_bin};
+use crate::setup_cmd::{
+    daemon_data_dir, eva_cli_command, manual_start_command, resolve_daemon_bin,
+};
 use crate::{emit_error, out_line, out_str, print_json, Style};
 
 pub(crate) const PID_FILE_NAME: &str = "eva-d.pid";
@@ -310,38 +312,6 @@ pub(crate) fn run_service(args: ServiceArgs, json: bool, style: &Style) -> io::R
     run_service_with(&host, &runtime, &data_dir, &daemon_bin, args.action, json, style)
 }
 
-fn shell_quote(platform: Platform, value: &str) -> String {
-    match platform {
-        Platform::Windows => {
-            if !value.is_empty()
-                && !value
-                    .chars()
-                    .any(|c| c.is_whitespace() || matches!(c, '\'' | '"' | ';' | '&' | '$'))
-            {
-                value.to_string()
-            } else {
-                format!("'{}'", value.replace('\'', "''"))
-            }
-        }
-        Platform::Linux | Platform::MacOs => {
-            if !value.is_empty()
-                && value.chars().all(|c| {
-                    c.is_ascii_alphanumeric()
-                        || matches!(c, '/' | '.' | '_' | '-' | ':' | '~' | '+')
-                })
-            {
-                value.to_string()
-            } else {
-                format!("'{}'", value.replace('\'', "'\\''"))
-            }
-        }
-    }
-}
-
-fn is_custom_data_dir(home_dir: &Path, data_dir: &Path) -> bool {
-    !paths_match(data_dir, &home_dir.join(".eva-runtime"))
-}
-
 pub(crate) fn daemon_on_path(platform: Platform) -> bool {
     let bin_name = match platform {
         Platform::Windows => "eva-d.exe",
@@ -350,46 +320,30 @@ pub(crate) fn daemon_on_path(platform: Platform) -> bool {
     program_lookup::find_program(bin_name).is_some()
 }
 
-fn manual_daemon_command(
-    platform: Platform,
-    home_dir: &Path,
+fn manual_start_clause(
+    host: &dyn SetupHost,
     data_dir: &Path,
     daemon_bin: &Path,
     on_path: bool,
 ) -> String {
-    let bin_str = if on_path {
-        match platform {
-            Platform::Windows => "eva-d.exe".to_string(),
-            Platform::Linux | Platform::MacOs => "eva-d".to_string(),
-        }
+    let platform = host.platform();
+    let home = host.home_dir();
+    // On Windows a different installation may be first on PATH.
+    let bin = if on_path && platform != Platform::Windows {
+        Path::new("eva-d")
     } else {
-        daemon_bin.display().to_string()
+        daemon_bin
     };
-    let bin_q = shell_quote(platform, &bin_str);
-    let custom_home = is_custom_data_dir(home_dir, data_dir);
-    match platform {
-        Platform::Windows => {
-            let run_bin = if bin_q.starts_with('\'') {
-                format!("& {bin_q}")
-            } else {
-                bin_q
-            };
-            if custom_home {
-                let home_q = shell_quote(platform, &data_dir.display().to_string());
-                format!("$env:EVA_HOME={home_q}; {run_bin}")
-            } else {
-                run_bin
-            }
-        }
-        Platform::Linux | Platform::MacOs => {
-            if custom_home {
-                let home_q = shell_quote(platform, &data_dir.display().to_string());
-                format!("EVA_HOME={home_q} {bin_q}")
-            } else {
-                bin_q
-            }
-        }
-    }
+    let cmd = manual_start_command(platform, &home, data_dir, bin);
+    let setup = eva_cli_command(platform, &home, data_dir, "setup");
+    let where_to_run = if platform == Platform::Windows {
+        " in a separate PowerShell window"
+    } else {
+        ""
+    };
+    format!(
+        "start it{where_to_run} with `{cmd}`, or run `{setup}` to have it start with this computer"
+    )
 }
 
 pub(crate) fn daemon_start_clause(
@@ -402,16 +356,10 @@ pub(crate) fn daemon_start_clause(
         autostart_status_for(host, data_dir),
         AutostartStatus::Owned { .. }
     ) {
-        "start it with `eva service start`".to_string()
+        let start = eva_cli_command(host.platform(), &host.home_dir(), data_dir, "service start");
+        format!("start it with `{start}`")
     } else {
-        let cmd = manual_daemon_command(
-            host.platform(),
-            &host.home_dir(),
-            data_dir,
-            daemon_bin,
-            on_path,
-        );
-        format!("start it with `{cmd}`, or run `eva setup` to have it start with this computer")
+        manual_start_clause(host, data_dir, daemon_bin, on_path)
     }
 }
 
@@ -432,16 +380,8 @@ pub(crate) fn no_unit_start_message(
     daemon_bin: &Path,
     on_path: bool,
 ) -> String {
-    let cmd = manual_daemon_command(
-        host.platform(),
-        &host.home_dir(),
-        data_dir,
-        daemon_bin,
-        on_path,
-    );
-    format!(
-        "No start-up unit is registered for this install; start it with `{cmd}`, or run `eva setup` to have it start with this computer."
-    )
+    let clause = manual_start_clause(host, data_dir, daemon_bin, on_path);
+    format!("No start-up unit is registered for this install; {clause}.")
 }
 
 fn parse_semver_core(version: &str) -> Option<(u64, u64, u64)> {
@@ -1626,6 +1566,23 @@ mod tests {
     }
 
     #[test]
+    fn windows_start_hint_prefers_bundled_daemon_even_with_another_on_path() {
+        let host = FakeHost::new("windows-hint", Platform::Windows);
+        let bin = Path::new(r"C:\Program Files\Eva's tools\eva-d.exe");
+        let data = Path::new(r"C:\Data\Eva & work");
+        let hint = no_unit_start_message(&host, data, bin, true);
+        assert_eq!(hint, no_unit_start_message(&host, data, bin, false));
+        assert!(hint.contains("separate PowerShell window"), "{hint}");
+        assert!(hint.contains(
+            r"$env:EVA_HOME='C:\Data\Eva & work'; & 'C:\Program Files\Eva''s tools\eva-d.exe'"
+        ));
+        assert_eq!(
+            hint.matches(r"$env:EVA_HOME='C:\Data\Eva & work'").count(),
+            2
+        );
+    }
+
+    #[test]
     fn daemon_not_answering_hint_varies_by_unit_home_and_path() {
         let host = FakeHost::new("hint-cases", Platform::Linux);
         let default_dir = host.home.join(".eva-runtime");
@@ -1648,7 +1605,8 @@ mod tests {
         );
 
         // The folder is quoted the way the message quotes it (a Windows temp path has `\` and `~`).
-        let quoted_custom = shell_quote(Platform::Linux, &custom_dir.display().to_string());
+        let quoted_custom =
+            crate::setup_cmd::shell_quote(Platform::Linux, &custom_dir.display().to_string());
         // No unit, non-default home, eva-d on PATH
         let msg = daemon_not_answering_message(url, &host, &custom_dir, daemon_bin, true);
         assert_eq!(
