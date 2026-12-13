@@ -93,6 +93,8 @@ The **read-only mode** switch appears when the service supports it. For example,
 
 Choose **Save & Connect** to save the account and load its tools. A local plugin may download its server on first use. If the list fails to load, check the instructions for that plugin and select **Retry loading tools**. Under **Tool permissions**, turn on **May run without asking** only for tools you trust, then choose **Save**. **Test connection** checks the account and server without changing those permissions.
 
+![Assistant selection and individual tool permissions for a demo plugin](images/plugins.png)
+
 ## Using plugins in `eva chat` and `eva run`
 
 In terminal sessions, plugins are off unless you pass `--plugin` or `--plugins`:
