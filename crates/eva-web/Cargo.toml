@@ -1,6 +1,6 @@
 [package]
 name = "eva-web"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2021"
 license.workspace = true
 repository.workspace = true
@@ -10,6 +10,7 @@ description = "Eva's web interface: plain files built into the binary."
 publish = false
 
 [dependencies]
+eva-templates = { path = "../eva-templates" }
 serde_json = "1.0"
 
 [lints]

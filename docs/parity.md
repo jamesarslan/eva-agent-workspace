@@ -8,6 +8,8 @@ The test `parity_doc_matches_workspace_tests` (`crates/xtask/tests/parity.rs`) r
 
 | Ability | Verdict | Proof or notes |
 | --- | --- | --- |
+| Daily overview, read-only CLI and review links | kept | `eva-daemon::today_counts_pending_cards_without_returning_or_preparing_them`, `eva-daemon::today_details_limit_proofs_and_do_not_return_prompts_or_commands`, `eva-cli::today_reads_only_summary_routes_and_keeps_private_content_out_of_both_formats`, `eva-web::today_opens_the_right_review_without_launching_work_in_headless_browser` |
+| Turn a report into a guarded draft with template preview | kept | `eva-templates::bug_report_needs_an_expected_result_and_a_saved_factory_in_a_code_folder`, `eva-web::recipe_links_open_and_preview_without_starting_a_job` |
 | Every web route answers as before | kept | `eva-daemon::legacy_and_phone_routes_serve_expected_fields` |
 | Sign-in with a token | kept | `eva-daemon::bearer_accepts_matching_token`, `eva-daemon::bearer_rejects_missing_wrong_or_malformed`, `eva-daemon::router_bearer_layer_guards_api_except_health`, `eva-daemon::token_set_accepts_right_token_rejects_wrong_token_and_health_omits_not_set_up` |
 | Chat with model lanes that fall back in order | kept | `eva-daemon::old_models_config_and_new_lanes_config_make_identical_calls_in_order`, `eva-router::router_reports_hops_and_failover_to_progress`, `eva-turns::failover_when_first_lane_down_and_second_answers_clean_session`, `eva-daemon::harness_failover_before_output_emits_progress_and_answers_on_backup` |

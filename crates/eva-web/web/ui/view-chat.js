@@ -80,11 +80,11 @@ export const STARTER_FLOWS = [
   },
 ];
 
-const EXAMPLE_QUESTIONS = [
-  "What are my agents working on right now?",
-  "What needs my attention?",
-  "What finished today?",
-  "What can this computer run?",
+const QUICK_LINKS = [
+  ["today", "Review requests", "#/today"],
+  ["work", "Follow a session", "#/work"],
+  ["templates", "Start from a template", "#/templates"],
+  ["factories", "Watch a sample run", "#/watch-factory?demo=1"],
 ];
 
 export function buildReadinessStrip({
@@ -532,8 +532,6 @@ export function buildThreadsPanelContent({
           type: "button",
           attrs: {
             "aria-pressed": String(isSelected),
-            "aria-label": d.name || d.id,
-            "aria-description": roleText || null,
           },
           on: { click: () => onSelectDot(d.id) },
         },
@@ -541,7 +539,7 @@ export function buildThreadsPanelContent({
           "div",
           { class: "chat-agent-item-head" },
           el("span", { class: "chat-agent-name", text: d.name || d.id }),
-          isSelected ? el("span", { class: "chat-agent-check", text: "Chosen" }) : null,
+          isSelected ? el("span", { class: "chat-agent-check", text: "✓", attrs: { "aria-hidden": "true" } }) : null,
         ),
         roleText ? el("span", { class: "chat-agent-item-role", text: roleText }) : null,
       ),
@@ -581,7 +579,6 @@ export function buildThreadsPanelContent({
         class: "chat-thread-item" + (isActive ? " is-active" : ""),
         type: "button",
         attrs: {
-          role: "listitem",
           "aria-current": isActive ? "true" : undefined,
           "data-title": item.title || "Conversation",
         },
@@ -624,7 +621,7 @@ export function buildThreadsPanelContent({
   } else {
     historyRoot = el("div", {
       class: "chat-threads-list",
-      attrs: { role: "list", "aria-label": "Earlier chats" },
+      attrs: { role: "group", "aria-label": "Earlier chats" },
     });
     if (!threadList.length) {
       historyRoot.append(empty("No earlier chats yet"));
@@ -3277,15 +3274,8 @@ export function renderChat(
         );
       } else {
         const prompts = el("div", { class: "chat-prompts" });
-        for (const question of EXAMPLE_QUESTIONS) {
-          prompts.append(
-            el("button", {
-              class: "chat-prompt-btn",
-              type: "button",
-              text: question,
-              on: { click: () => onSend(question) },
-            }),
-          );
+        for (const [mark, label, href] of QUICK_LINKS) {
+          prompts.append(el("a", { class: "chat-prompt-btn", href }, icon(mark), label));
         }
         thread.append(
           el(

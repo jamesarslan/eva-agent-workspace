@@ -53,6 +53,13 @@ pub(crate) struct BuildPreview {
 }
 
 impl BuildPreview {
+    pub(super) fn today_proofs(&self) -> Vec<Value> {
+        self.proofs.iter().take(20).map(|p| json!({
+            "id":p["id"], "status":p["status"], "candidate_sha":p["candidate_sha"],
+            "stage":p["stage"], "created_at":p["created_at"]
+        })).collect()
+    }
+
     pub fn new(scenario: PreviewScenario) -> Self {
         let proofs = if scenario == PreviewScenario::NothingSetUp {
             Vec::new()

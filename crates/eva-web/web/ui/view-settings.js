@@ -2,7 +2,7 @@ import { watchSettings } from "./watch-sources.js";
 // Settings view: How much to show, Appearance, Connection, Phone, Safety level, who does the work,
 // the models in order, Setup guide, and About.
 
-import { clear, el, formatDateTime } from "./dom.js";
+import { clear, el, formatDateTime, prefersReducedMotion } from "./dom.js";
 import {
   chip,
   commandBox,
@@ -16,7 +16,7 @@ import {
   workLevelRaiseCommand,
   workLevelTitle,
 } from "./components.js";
-import { LEVELS, LEVEL_META, normalizeLevel } from "./router.js";
+import { isLevelVisible, LEVELS, LEVEL_META, normalizeLevel } from "./router.js";
 const APPEARANCE_OPTIONS = [
   { id: "system", label: "System" },
   { id: "light", label: "Light" },
@@ -134,27 +134,43 @@ const SETTINGS_MAP_GROUPS = [
 
 function scrollToSettingsAnchor(anchorId) {
   const target = document.getElementById(anchorId);
-  if (!target) return;
-  target.scrollIntoView({ behavior: "smooth", block: "start" });
+  if (!target || target.hidden) return;
+  target.tabIndex = -1;
+  target.focus({ preventScroll: true });
+  target.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "start" });
 }
 
-function buildSettingsMap(features = []) {
+function buildSettingsMap(level, features, previousFilter) {
   const nav = el("nav", {
     class: "settings-map",
     id: "settings-map",
     attrs: { "aria-label": "Settings map" },
   });
+  const filter = el("input", {
+    id: "settings-map-filter",
+    type: "search",
+    value: previousFilter?.value || "",
+    placeholder: "Find a shortcut",
+    attrs: { "aria-label": "Filter settings shortcuts", "aria-controls": nav.id, autocomplete: "off" },
+  });
+  if (previousFilter && previousFilter === document.activeElement) {
+    filter.setSelectionRange(previousFilter.selectionStart, previousFilter.selectionEnd, previousFilter.selectionDirection);
+  }
+  const status = el("p", { class: "settings-map-status sr-only", attrs: { role: "status" } });
+  nav.append(status);
 
   for (const group of SETTINGS_MAP_GROUPS) {
     const grid = el("div", { class: "settings-map-grid" });
     for (const item of group.items) {
-      // Cards for parts an older Eva does not have stay out of the map.
+      // Older versions may lack the feature behind a shortcut.
       if (item.feature && !features.includes(item.feature)) continue;
       const isAnchor = Boolean(item.anchor);
       const card = el(
         "a",
         {
           class: "settings-map-card",
+          id: "settings-map-link-" + item.id,
+          title: item.desc,
           href: isAnchor ? "#/settings" : item.href,
           attrs: {
             "data-settings-map-item": item.id,
@@ -179,6 +195,7 @@ function buildSettingsMap(features = []) {
       "section",
       {
         class: "settings-map-group",
+        hidden: !isLevelVisible(group.level, level),
         attrs: {
           "data-level": group.level,
           "data-settings-map-group": group.level,
@@ -195,7 +212,46 @@ function buildSettingsMap(features = []) {
     nav.append(sec);
   }
 
-  return nav;
+  function filterLinks() {
+    const query = filter.value.trim().toLowerCase();
+    const terms = query.split(/\s+/);
+    let count = 0;
+    for (const group of nav.querySelectorAll("[data-settings-map-group]")) {
+      let matches = 0;
+      for (const link of group.querySelectorAll("[data-settings-map-item]")) {
+        const text = (link.firstElementChild.textContent + " " + link.title).toLowerCase();
+        link.hidden = !terms.every((term) => text.includes(term));
+        if (!link.hidden) matches++;
+      }
+      // The app controls the group's hidden attribute when the display level changes.
+      group.classList.toggle("is-empty", !matches);
+      if (!group.hidden) count += matches;
+    }
+    nav.classList.toggle("is-filtered", Boolean(query));
+    status.classList.toggle("sr-only", count > 0);
+    if (!query) status.textContent = "";
+    else if (count) status.textContent = count + (count === 1 ? " shortcut found." : " shortcuts found.");
+    else status.textContent = "No matching shortcuts at this level. Try another word or clear the search.";
+  }
+  filter.addEventListener("input", filterLinks);
+  filter.addEventListener("keydown", (ev) => {
+    if (ev.isComposing) return;
+    if (ev.key === "Escape" && filter.value) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      filter.value = "";
+      filterLinks();
+    } else if (ev.key === "ArrowDown" || ev.key === "Enter") {
+      const link = nav.querySelector("[data-settings-map-group]:not([hidden]) a:not([hidden])");
+      if (!link) return;
+      ev.preventDefault();
+      if (ev.key === "Enter") link.click();
+      else link.focus();
+    }
+  });
+  // The initial list is unfiltered. Only walk it when restoring a saved search.
+  if (filter.value) filterLinks();
+  return { nav, filter };
 }
 
 function buildLevelPanel(level, onLevelChange) {
@@ -215,6 +271,7 @@ function buildLevelPanel(level, onLevelChange) {
     const card = el(
       "button",
       {
+        id: "settings-level-choice-" + id,
         class: "choice-card" + (selected ? " is-selected" : ""),
         type: "button",
         attrs: {
@@ -246,7 +303,7 @@ function buildLevelPanel(level, onLevelChange) {
     group,
     el("p", {
       class: "hint",
-      text: "Saved in this browser only, so a phone can stay on Chat while a desktop shows everything.",
+      text: "Saved in this browser only. You can show fewer tools on your phone.",
     }),
   );
   return p.el;
@@ -263,6 +320,7 @@ function buildAppearancePanel(themeChoice, onThemeChange) {
   for (const opt of APPEARANCE_OPTIONS) {
     seg.append(
       el("button", {
+        id: "settings-appearance-choice-" + opt.id,
         class: "seg-btn",
         type: "button",
         text: opt.label,
@@ -2723,11 +2781,16 @@ export function renderSettings(
     harnessSettings = null,
   },
 ) {
+  const { nav, filter } = buildSettingsMap(
+    level,
+    phonePair && phonePair.available ? ["phone_pairing"] : [],
+    root.querySelector("#settings-map-filter"),
+  );
   clear(root);
 
   const page = el(
     "div",
-    { class: "view" },
+    { class: "view settings-view" },
     el(
       "div",
       { class: "page-head" },
@@ -2735,15 +2798,10 @@ export function renderSettings(
         "div",
         { class: "page-head-main" },
         el("h1", { class: "title", text: "Settings", tabindex: -1 }),
-        el("p", {
-          class: "lede",
-          text: "Appearance, connection details, and how Eva chooses models and agents.",
-        }),
       ),
+      filter,
     ),
-    buildSettingsMap(
-      phonePair && phonePair.available ? ["phone_pairing"] : [],
-    ),
+    nav,
     buildLevelPanel(level, onLevelChange),
     buildAppearancePanel(themeChoice, onThemeChange),
     buildConnectionPanel({ authEnforced, signedIn, onSignOut }),

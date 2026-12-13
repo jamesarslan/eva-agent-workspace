@@ -2,7 +2,7 @@
 
 Eva has a native iPhone app for chat, the approvals inbox, voice notes and an Ops area. This page shows how to connect it to the computer Eva runs on, in one step: run `eva phone` at the computer and scan the code with the phone.
 
-The iPhone app is not available yet: it is coming to TestFlight as a public beta in the coming weeks. It is not on the App Store, and there is no Android app. Until then, and on any phone, use the [web interface](web.md) in the browser; it works at phone width. The steps below are for a phone that has the app.
+This release includes the [mobile web interface](web.md). Open it on your phone to use [Today](today.md), Work and Build. The native iPhone app is distributed separately. The pairing steps below apply if the app is already installed.
 
 ## What you need
 

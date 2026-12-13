@@ -299,6 +299,7 @@ export function friendlyWorkerName(raw) {
   const clean = String(raw || "").trim();
   if (!clean) return "";
   const lower = clean.toLowerCase();
+  if (lower === "omp") return "OMP";
   if (lower === "agy" || lower.startsWith("agy/")) {
     return "Antigravity";
   }

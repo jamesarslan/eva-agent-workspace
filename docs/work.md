@@ -58,7 +58,7 @@ A project's last choice wins over the starting mode; when the level no longer al
 
 When the tool wants to do something its trust mode does not cover, the session shows **Needs you**.
 
-- **Web interface:** the request appears at the top of **Work** and in the session as a card. **Allow** runs it once, **Allow in session** also allows that tool for the rest of the session (steps that cannot be taken back still ask), and **Deny** refuses it. Questions from the tool show as cards you answer with a click or with the keyboard; a question with several fields shows as a short form.
+- In the web interface, the request appears at the top of **Work** and inside the session. **Approve** runs it once. **Approve for this session** also allows that tool for the rest of the session. Irreversible steps still ask. **Deny** refuses the request. You can answer a question with a click or the keyboard. Several questions appear together in a short form.
 - **Command line:**
 
   ```sh

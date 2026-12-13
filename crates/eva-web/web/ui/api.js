@@ -1061,10 +1061,10 @@ export function fetchUpdateStatus() {
 
 // --- Multi-question batches ---
 
-export function fetchQuestions(dotId = "", threadId = "") {
+export function fetchQuestions(dotId = "", threadId = null) {
   const params = new URLSearchParams();
   if (dotId && String(dotId).trim()) params.set("dot_id", String(dotId).trim());
-  if (threadId && String(threadId).trim()) params.set("thread_id", String(threadId).trim());
+  if (threadId != null) params.set("thread_id", String(threadId).trim());
   const qs = params.toString();
   return request("/api/questions" + (qs ? "?" + qs : ""));
 }

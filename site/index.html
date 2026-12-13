@@ -7,7 +7,7 @@
   <meta name="referrer" content="no-referrer">
   <meta name="color-scheme" content="light dark">
   <title>Eva — Run AI coding agents on your own computer</title>
-  <meta name="description" content="A self-hosted workspace for coding agents. Follow live sessions, review changes and run project checks. Try the interactive demo or install Eva for free.">
+  <meta name="description" content="Run coding agents on your own machine. Review live requests, repeat project checks and schedule read-only follow-ups. Try Eva in your browser with sample data.">
   <meta name="robots" content="index, follow, max-image-preview:large">
   <link rel="canonical" href="https://jamesarslan.github.io/eva-agent-workspace/">
   <link rel="alternate" type="text/markdown" href="index.md" title="Eva in Markdown">
@@ -31,7 +31,7 @@
 </head>
 <body itemscope itemtype="https://schema.org/SoftwareApplication">
   <meta itemprop="name" content="Eva">
-  <meta itemprop="softwareVersion" content="0.16.0">
+  <meta itemprop="softwareVersion" content="0.17.0">
   <meta itemprop="operatingSystem" content="Linux, macOS, Windows">
   <meta itemprop="applicationCategory" content="DeveloperApplication">
   <link itemprop="url" href="https://jamesarslan.github.io/eva-agent-workspace/">
@@ -41,7 +41,7 @@
   <header class="wrap nav">
     <a class="brand" href="#top"><img width="36" height="36" alt="" src="assets/eva-app-dark.svg">Eva</a>
     <nav aria-label="Main">
-      <a href="#workflow">How it works</a><a href="#install">Install</a><a href="#docs">Docs</a>
+      <a href="#workflow">Workflow</a><a href="#install">Install</a><a href="guide/">Guide</a><a href="#docs">Docs</a>
     </nav>
     <div class="tools">
       <button id="theme" hidden aria-label="Switch theme" class="icon">
@@ -54,62 +54,158 @@
   <main id="main">
     <section class="wrap intro" aria-labelledby="headline">
       <div class="pitch">
-        <div class="eyebrow"><i></i> Open source &nbsp;/&nbsp; MIT</div>
+        <div class="eyebrow"><i></i> Open source &nbsp;/&nbsp; MIT license</div>
         <h1 id="headline">Your coding agents.<br><em>Your machine.</em></h1>
-        <p itemprop="description">Eva keeps your agents working when you close the tab. Follow their progress, step in with a question and review the tests from your laptop or phone.</p>
+        <p itemprop="description">Eva keeps AI agents working when you close the tab. Use your phone to review requests, steer a fix and see test results.</p>
         <div class="buttons">
-          <a class="button solid" href="#install">Get Eva <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg></a>
-          <a class="button" href="guide/">Read the guide <span aria-hidden="true">→</span></a>
+          <a class="button solid" href="#install">Install Eva <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg></a>
+          <a class="button" href="#workflow">Try the workflow <span aria-hidden="true">↓</span></a>
         </div>
-        <p class="meta">v0.16.0 &nbsp;·&nbsp; macOS, Linux, Windows &amp; Docker</p>
+        <p class="meta">macOS &nbsp;·&nbsp; Linux &nbsp;·&nbsp; Windows &nbsp;·&nbsp; Docker</p>
       </div>
-      <figure id="watch-factory" aria-labelledby="demo-title">
-        <figcaption><span class="lights" aria-hidden="true"><i></i><i></i><i></i></span><strong id="demo-title">Watch factory</strong><span>Source preview</span></figcaption>
-        <video playsinline muted width="800" height="408" preload="none" poster="assets/watch/floor.png" aria-label="Six pixel robots pass messages between desks. Dialogue follows the scene." aria-describedby="transcript">
-          <source src="assets/watch/floor.mp4" type="video/mp4">
-        </video>
-        <div class="exchange">
-          <div class="who"><span id="kind" aria-hidden="true">?</span> <b id="route">Builder → Tester</b> <span id="step">01 / 09</span></div>
-          <p id="quote">Can you make the missing day happen again?</p>
-        </div>
-        <div class="controls" hidden>
-          <button type="button" id="play" aria-label="Play demo"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M7 4v16l13-8Z"/></svg><svg viewBox="0 0 24 24" aria-hidden="true"><path stroke-width="4" d="M8 4v16M16 4v16"/></svg><span>Play demo</span></button>
-          <div class="ticks" role="group" aria-label="Jump to an exchange"></div>
-          <button type="button" class="icon" id="prev" aria-label="Previous exchange"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg></button>
-          <button type="button" class="icon" id="next" aria-label="Next exchange"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></button>
-        </div>
-        <details id="transcript">
-          <summary>Read the demo</summary>
-          <ol>
-            <li data-icon="?"><b>Builder → Tester</b> <span>Can you make the missing day happen again?</span></li>
-            <li data-icon="↩"><b>Tester → Builder</b> <span>Yes. Pick Friday in Stockholm, refresh, and it’s Thursday.</span></li>
-            <li data-icon="?"><b>Builder → Advisor</b> <span>Should I change how we store every date?</span></li>
-            <li data-icon="✦"><b>Advisor → Builder</b> <span>Keep it small. Save just the day in this filter.</span></li>
-            <li data-icon="?"><b>Builder → Design</b> <span>Does the narrow phone view keep Friday too?</span></li>
-            <li data-icon="↩"><b>Design → Builder</b> <span>It does now. The label still wraps on small screens.</span></li>
-            <li data-icon="✦"><b>Advisor → Tester</b> <span>Check month-end before we trust this. February is sneaky.</span></li>
-            <li data-icon="↩"><b>Tester → Advisor</b> <span>Six cases pass, including leap day. Saved searches are unchanged.</span></li>
-            <li data-icon="◆"><b>Advisor → Preview</b> <span>Keep the fix in preview. A person decides whether it ships.</span></li>
-          </ol>
-          <p>Scripted example. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/web.md#watch-factory">Watch factory</a> is available in the source build after v0.16.0.</p>
-        </details>
-      </figure>
+      <div class="stage">
+        <figure id="watch-factory" aria-labelledby="demo-title">
+          <figcaption>
+            <svg class="bot" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 1h4v3h-1v2h7v3h2v8h-2v3h-5v2H9v-2H4v-3H2V9h2V6h7V4h-1ZM6 10v6h12v-6Zm2 1h2v4H8Zm6 0h2v4h-2Z" fill-rule="evenodd"/></svg>
+            <strong id="demo-title">Watch factory</strong><span>Scripted demo &nbsp;·&nbsp; 27s</span>
+          </figcaption>
+          <video controls playsinline muted width="800" height="408" preload="none" poster="assets/watch/floor.png" aria-label="Silent animation of six pixel robots passing messages between desks. The dialogue appears below." aria-describedby="transcript">
+            <source src="assets/watch/floor.mp4" type="video/mp4">
+          </video>
+          <div class="exchange" hidden>
+            <div class="who"><span id="kind" aria-hidden="true">?</span> <b id="route">Builder → Tester</b> <span id="step">01 / 09</span></div>
+            <p id="quote">Can you make the missing day happen again?</p>
+          </div>
+          <div class="controls" hidden>
+            <button type="button" id="play" aria-label="Play demo"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M7 4v16l13-8Z"/></svg><svg viewBox="0 0 24 24" aria-hidden="true"><path stroke-width="4" d="M8 4v16M16 4v16"/></svg><span>Play demo</span></button>
+            <div class="ticks" role="group" aria-label="Jump to an exchange"></div>
+            <button type="button" class="icon" id="prev" aria-label="Previous exchange"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg></button>
+            <button type="button" class="icon" id="next" aria-label="Next exchange"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></button>
+          </div>
+          <div class="demo-foot">
+            <details id="transcript">
+              <summary>Transcript</summary>
+              <ol>
+                <li data-icon="?"><b>Builder → Tester</b> <span>Can you make the missing day happen again?</span></li>
+                <li data-icon="↩"><b>Tester → Builder</b> <span>Yes. Pick Friday in Stockholm, refresh, and it’s Thursday.</span></li>
+                <li data-icon="?"><b>Builder → Advisor</b> <span>Should I change how we store every date?</span></li>
+                <li data-icon="✦"><b>Advisor → Builder</b> <span>Keep it small. Save just the day in this filter.</span></li>
+                <li data-icon="?"><b>Builder → Design</b> <span>Does the narrow phone view keep Friday too?</span></li>
+                <li data-icon="↩"><b>Design → Builder</b> <span>It does now. The label still wraps on small screens.</span></li>
+                <li data-icon="✦"><b>Advisor → Tester</b> <span>Check month-end before we trust this. February is sneaky.</span></li>
+                <li data-icon="↩"><b>Tester → Advisor</b> <span>Six cases pass, including leap day. Saved searches are unchanged.</span></li>
+                <li data-icon="◆"><b>Advisor → Preview</b> <span>Keep the fix in preview. A person decides whether it ships.</span></li>
+              </ol>
+              <p>This example uses fictional agents. In Eva, type <code>/watch-factory</code> in Chat, then choose Demo or follow a project in Live. <a href="guide/#watch">Try it in Eva →</a></p>
+            </details>
+            <a class="more" href="guide/#watch">Try it in Eva →</a>
+          </div>
+        </figure>
+      </div>
     </section>
-    <section id="workflow" class="wrap section">
-      <div class="eyebrow" id="use-cases"><i></i> How it works</div>
-      <h2>One bug, from report to review.</h2>
-      <div class="steps">
-        <article><span>01 / Chat</span><h3>Describe the problem.</h3><p>“I pick Friday, but after a refresh I see Thursday.” Ask an agent where the app turns a date into a timestamp.</p></article>
-        <article><span>02 / Work</span><h3>Follow the fix.</h3><p>Open the project in Work. Ask the agent to reproduce the bug. Queue a leap day check or interrupt the run if it heads in the wrong direction.</p></article>
-        <article id="factory"><span>03 / Build</span><h3>Keep the test.</h3><p>Save a repeatable check for the project. Build can run the change in its own Git worktree so you can inspect the branch and test results together.</p></article>
+    <section id="workflow" class="wrap section" aria-labelledby="tour-title">
+      <div class="eyebrow" id="use-cases"><i></i> Interactive walkthrough</div>
+      <div class="tour-heading">
+        <h2 id="tour-title">Where did Friday go?</h2>
+        <p>Try each step with sample data. The walkthrough runs no commands.</p>
+      </div>
+      <div class="tour">
+        <div class="tabs" role="group" aria-label="Walkthrough steps">
+          <a href="#work"><span>01</span> Work</a>
+          <a href="#factory"><span>02</span> Build</a>
+          <a href="#routines"><span>03</span> Routines</a>
+          <a href="#today"><span>04</span> Today</a>
+        </div>
+
+        <div class="example split" id="work">
+          <div>
+            <h3>Decide what runs.</h3>
+            <p>“I pick Friday, but after a refresh I see Thursday.” Start in Chat, then open the project in Work. Your agent wants to run a test to reproduce the bug.</p>
+            <p>Try approving or denying the sample command. You can also queue a follow-up or interrupt a running turn.</p>
+            <a class="more" href="guide/#work">Start your first session →</a>
+          </div>
+          <div class="sample">
+            <div class="sample-bar"><span>demo-repo</span><strong>Sample request</strong></div>
+            <div class="sample-body">
+              <strong>Run the date filter test?</strong>
+              <pre><code>cargo test date_filter</code></pre>
+              <div id="decision" class="buttons" hidden>
+                <button class="button solid" type="button" data-choice="allow">Approve once</button>
+                <button class="button" type="button" data-choice="deny">Deny</button>
+                <button class="more" type="button" data-choice="reset" hidden>Try again ↺</button>
+              </div>
+              <p id="decision-result" role="status">In this example, the agent asks before running the test.</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="example split" id="factory">
+          <div>
+            <h3>Keep the test for the next fix.</h3>
+            <p>The bug came from converting a calendar day into a timestamp. Save the date test in Build so the next run checks that Friday stays Friday.</p>
+            <p>Review the changes in a separate Git worktree. If proof checking is on, open the Proof ledger to see what each check covered.</p>
+            <a class="more" href="guide/#checks">Save a project check →</a>
+          </div>
+          <div class="sample">
+            <div class="sample-bar"><span>demo-repo</span><strong>Example results</strong></div>
+            <details open>
+              <summary>Calendar dates <span>Passed</span></summary>
+              <p><code>cargo test date_filter</code> passed all six cases, including leap day and month-end.</p>
+            </details>
+            <details>
+              <summary>Phone layout <span>Unproven</span></summary>
+              <p>The test checks the saved day. It can’t catch a label wrapping on a small screen. Check the narrow view before merging.</p>
+            </details>
+          </div>
+        </div>
+
+        <div class="example split" id="routines">
+          <div>
+            <h3>Follow up automatically.</h3>
+            <p>Ask Eva for a short note after a Workbench run, or schedule a regular review. Pick a trigger to see the command you’d use.</p>
+            <p>Routines can read and answer. They can’t run shell commands or change files. Each routine keeps its answers in one chat thread.</p>
+            <a class="more" href="guide/#routines">Create a routine →</a>
+          </div>
+          <div class="sample">
+            <div class="sample-bar"><span>demo-repo</span><strong>Routine preview</strong></div>
+            <div class="sample-body">
+              <label id="trigger" hidden>When
+                <select>
+                  <option value="When a run fails, summarize the task and suggest one next step">After a run fails</option>
+                  <option value="Whenever a run succeeds, draft a release note from the task">After a run succeeds</option>
+                  <option value="Every weekday at 9, summarize open tasks in demo-repo">Weekdays at 09:00</option>
+                </select>
+              </label>
+              <pre class="copyable"><code id="routine-command" aria-live="polite">eva routines add "When a run fails, summarize the task and suggest one next step"</code></pre>
+              <p>Eva asks you to review the draft before saving it.</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="example split" id="today">
+          <div>
+            <h3>See what needs you.</h3>
+            <p>Open Today to find waiting requests, active sessions and recent runs. Go to a session to answer a question or review a command.</p>
+            <p>At a terminal, run <code>eva today</code> for a summary.</p>
+            <a class="more" href="guide/#today">Open Today in Eva →</a>
+          </div>
+          <div class="sample">
+            <div class="sample-bar"><span>demo-repo</span><strong>Revisit an example</strong></div>
+            <div class="revisit">
+              <a href="#work">Review the test command <span>Work →</span></a>
+              <a href="#factory">Check the evidence <span>Build →</span></a>
+              <a href="#routines">Draft a follow-up <span>Routines →</span></a>
+            </div>
+          </div>
+        </div>
       </div>
     </section>
     <section id="install" class="band">
       <div class="wrap split">
         <div>
-          <div class="eyebrow"><i></i> Install &nbsp;/&nbsp; v0.16.0</div>
-          <h2>Start on the computer that holds your code.</h2>
-          <p>Download a release, unpack it and open a terminal in the folder. The installer checks the included file hashes.</p>
+          <div class="eyebrow"><i></i> Install Eva</div>
+          <h2>Start where your code lives.</h2>
+          <p>Choose your platform and verify the download. The guide takes you from an empty folder to your first session.</p>
           <a class="more" href="guide/">Installation and first run →</a>
         </div>
         <div class="panel">
@@ -119,9 +215,9 @@
             <a href="guide/#linux">Linux <span>x86_64 or ARM64</span></a>
             <a href="guide/#windows">Windows <span>x86_64</span></a>
             <a href="guide/#docker">Docker <span>Container image</span></a>
-            <a href="guide/#source">From source <span>Includes Watch factory</span></a>
+            <a href="guide/#source">From source <span>Git and stable Rust</span></a>
           </div>
-          <div class="panel-foot"><a href="https://github.com/jamesarslan/eva-agent-workspace/releases/latest">All downloads ↗</a><a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.16.0/SHA256SUMS">Checksums ↗</a></div>
+          <div class="panel-foot"><a href="https://github.com/jamesarslan/eva-agent-workspace/releases/latest">All downloads ↗</a><a href="https://github.com/jamesarslan/eva-agent-workspace/releases/latest/download/SHA256SUMS">Checksums ↗</a></div>
         </div>
       </div>
     </section>
@@ -133,19 +229,21 @@
       <div class="questions">
         <details id="models" open><summary>Which agents can I use?</summary>
           <p>Work supports Oh My Pi (OMP), Microsoft FreeHand, Claude Code and Codex. Sign in with each tool on the machine where it runs. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/work.md">Work sessions</a></p></details>
+        <details id="live"><summary>How do I see my own agents on the factory floor?</summary>
+          <p>Enter <code>/watch-factory</code> in Chat and choose Live. Pick a project to see Work sessions and staged runs. Some outside agents show only their process details. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/web.md#watch-factory">Watch factory</a></p></details>
         <details id="local-model"><summary>Can I keep a project local?</summary>
           <p>Eva stores conversations and run history on your computer. A cloud agent can send context to its provider. For local inference, connect a local model and check which tools have network access. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/local-models.md">Local models</a></p></details>
         <details id="safety"><summary>When does Eva ask for approval?</summary>
           <p id="approvals">Safe mode asks before the build starts. Balanced pauses for steps it identifies as risky. Turbo lets workers act with your account’s permissions. Project sandboxing is optional on Linux and macOS. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/safety.md">Safety levels</a></p></details>
         <details id="phone"><summary>Can I check a run from my phone?</summary>
-          <p id="from-phone">Yes. Open the web interface in your phone browser over a trusted connection and sign in. The native app is in private testing. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/phone.md">Phone setup</a></p></details>
+          <p id="from-phone">Yes. Eva listens only on its own computer by default. Set up a trusted connection, then open Eva in your phone browser and sign in. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/server.md#step-by-step">Connect a browser</a></p></details>
         <details id="machines"><summary>Can I use a second computer?</summary>
           <p>Connect a machine you control over SSH. Eva is designed for one owner. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/machines.md">Machine setup</a></p></details>
       </div>
     </section>
   </main>
   <footer class="wrap"><a class="brand" href="#top"><img src="assets/eva-app-dark.svg" width="32" height="32" alt="">Eva</a>
-    <a href="index.md">Markdown</a><a href="llms.txt">llms.txt</a><a href="sitemap.xml">Sitemap</a><a href="https://github.com/jamesarslan/eva-agent-workspace">GitHub ↗</a>
+    <a href="guide/">Guide</a><a href="index.md">Markdown</a><a href="llms.txt">llms.txt</a><a href="sitemap.xml">Sitemap</a><a href="https://github.com/jamesarslan/eva-agent-workspace">GitHub ↗</a>
   </footer>
 </body>
 </html>

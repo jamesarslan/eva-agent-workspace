@@ -132,6 +132,13 @@ impl SigninServer {
 
 fn wait_script_for_shot(shot: &DocShot) -> String {
     let setup_and_check = match shot.file {
+        "today.png" => r##"
+            await waitForState(() => {
+              const page = document.querySelector('.today[aria-busy="false"]');
+              return page && page.querySelector(".td-queue .td-row") &&
+                page.querySelector(".td-feed .td-row") && page.textContent.includes("Sample data");
+            }, "sample requests and activity");
+        "##,
         "signin.png" => r##"
             await waitForState(() => {
               const v = document.getElementById("signin-view");

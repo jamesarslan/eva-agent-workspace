@@ -22,9 +22,12 @@ This index lists every documentation page in `docs/`. For an overview of the rep
 
 ## Using Eva
 
+- [Today](today.md) brings requests, live work, local runs, checks and routines together in one view. Use `eva today` in a terminal.
+- [Worked recipes](recipes.md) cover a bug report, meeting notes and a release decision. [Template gallery](templates.md) explains how to customize them.
+
 - [Web interface](web.md) — every view (including multi-agent Chat, Freeform mode, inline images, and Web Terminal), with desktop and phone-width screenshots.
 - [Run Eva on a server, control it from your laptop](server.md) — `eva setup --server` in one command, `eva connect` and a one-time link for the browser on another computer, pasting the code when the link does not open, Eva in Docker, and what the link is and is not.
-- [Connect the iPhone app](phone.md) — the app is not available yet (it is coming to TestFlight as a public beta); `eva phone` and a code to scan, the ways a phone can reach the computer (same Wi-Fi, VPN, public https, SSH tunnel), a headless server over SSH, and troubleshooting.
+- [Connect the iPhone app](phone.md) covers pairing a separately distributed app with `eva phone`, network choices and troubleshooting. The [mobile web interface](web.md) ships in this release.
 - [Checking Eva on Windows](windows-validation.md) — what CI proves there, what to check by hand, and one known gap.
 - [Projects](projects.md) — folders that chats belong to: adding them, which folders are allowed, what a chat in a project does, switching off and removing.
 - [Work sessions](work.md) — a coding tool working live in a project: Work versus Chat and Build, starting a session, presets, trust modes and the safety level, approvals and questions, send, queue, steer and interrupt, what happens when Eva restarts, the project sandbox, and limits.

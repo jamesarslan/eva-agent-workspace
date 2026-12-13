@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use eva_templates::{
     bundled_templates, check_file, check_str, evaluate_needs, extract_placeholders, fill_template,
     get_template, list_template_entries, list_templates, load_templates_with_warnings,
-    next_command, user_templates_dir, EnvironmentCheck, NeedKind, TemplateError, TemplateKind,
-    TemplateLevel, TemplateNeeds, TemplateSource,
+    next_command, user_templates_dir, EnvironmentCheck, NeedKind, TemplateAction, TemplateError,
+    TemplateKind, TemplateLevel, TemplateNeeds, TemplateSource,
 };
 
 struct TempDir(PathBuf);
@@ -114,8 +114,12 @@ fn three_lists_have_expected_counts_levels_and_needs() {
     assert!(works.len() >= 6, "expected >= 6 work templates");
     assert!(factories.len() >= 6, "expected >= 6 factory templates");
 
-    assert!(chats.iter().all(|t| t.template.level == TemplateLevel::Chat));
-    assert!(works.iter().all(|t| t.template.level == TemplateLevel::Work));
+    assert!(chats
+        .iter()
+        .all(|t| t.template.level == TemplateLevel::Chat));
+    assert!(works
+        .iter()
+        .all(|t| t.template.level == TemplateLevel::Work));
     assert!(works.iter().all(|t| !t.template.needs.is_empty()));
     assert!(factories
         .iter()
@@ -196,9 +200,9 @@ question = "Which topic?"
     let overridden = get_template(Some(&home.0), "explain-new").expect("override found");
     assert_eq!(overridden.source, TemplateSource::UserOverridesBuiltIn);
     assert_eq!(overridden.template.title, "My custom explainer");
-    assert!(loaded.iter().any(|item| {
-        item.template.id == "explain-new" && item.source.overrides_built_in()
-    }));
+    assert!(loaded
+        .iter()
+        .any(|item| { item.template.id == "explain-new" && item.source.overrides_built_in() }));
 }
 
 #[test]
@@ -206,7 +210,8 @@ fn check_reports_exact_line_of_first_mistake() {
     let home = TempDir::new("check");
 
     // Syntax error on line 4.
-    let bad_syntax = "id = \"bad\"\ntitle = \"Bad\"\ndescription = \"One line\"\nkind = [unclosed\n";
+    let bad_syntax =
+        "id = \"bad\"\ntitle = \"Bad\"\ndescription = \"One line\"\nkind = [unclosed\n";
     let res = check_str(bad_syntax);
     assert!(!res.ok);
     let issue = res.issue.expect("syntax issue");
@@ -280,6 +285,102 @@ fn fill_template_handles_set_values_defaults_and_missing_blanks() {
     let filled = fill_template(&tpl, &vals).expect("filled both");
     assert!(filled.words.contains("literal {length} braces"));
     assert!(filled.words.contains("two sentences"));
+}
+
+#[test]
+fn empty_answers_follow_the_same_rules_as_skipping_a_question() {
+    let recipe = get_template(None, "meeting-notes").unwrap().template;
+    let mut answers = BTreeMap::from([
+        ("recording".to_string(), " \n\t".to_string()),
+        ("meeting_title".to_string(), String::new()),
+    ]);
+    assert_eq!(
+        fill_template(&recipe, &answers),
+        Err(TemplateError::MissingBlanks(vec!["recording".into()]))
+    );
+
+    answers.insert("recording".into(), "team sync.wav".into());
+    let filled = fill_template(&recipe, &answers).unwrap();
+    assert_eq!(filled.values["meeting_title"], "Team sync");
+    assert_eq!(filled.action, TemplateAction::Run);
+    assert_eq!(recipe.needs.packs, ["recording-notes"]);
+    assert!(recipe.needs.tool_model);
+}
+
+#[test]
+fn pasted_notes_and_release_results_stay_in_chat_and_keep_the_original_text() {
+    let notes = "  [09:14] Design will review on Friday.\n[09:15] ¿Quién confirma?";
+    let evidence = "build 7: unit passed\nbuild 8: {candidate} skipped  ";
+    for (id, fields, source) in [
+        ("meeting-actions", vec![("notes", notes)], notes),
+        (
+            "release-evidence",
+            vec![("candidate", "build 8"), ("evidence", evidence)],
+            evidence,
+        ),
+    ] {
+        let recipe = get_template(None, id).unwrap().template;
+        assert!(recipe.needs.is_empty(), "{id}");
+        let expected = fields.iter().map(|(name, _)| name.to_string()).collect();
+        assert_eq!(
+            fill_template(&recipe, &BTreeMap::new()),
+            Err(TemplateError::MissingBlanks(expected)),
+            "{id}"
+        );
+        let answers = fields
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        let filled = fill_template(&recipe, &answers).unwrap();
+        assert_eq!(filled.action, TemplateAction::Chat);
+        assert_eq!(next_command(&filled, &FakeEnv::default()), "eva chat");
+        assert!(filled.words.contains(source), "{id}");
+        assert!(filled.words.contains("Do not use tools"), "{id}");
+    }
+}
+
+#[test]
+fn bug_report_needs_an_expected_result_and_a_saved_factory_in_a_code_folder() {
+    let recipe = get_template(None, "bug-to-regression").unwrap().template;
+    let mut answers = BTreeMap::from([("report".into(), "Empty input prints {expected}".into())]);
+    assert_eq!(
+        fill_template(&recipe, &answers),
+        Err(TemplateError::MissingBlanks(vec!["expected".into()]))
+    );
+    answers.insert("expected".into(), "Show a blank line".into());
+    let filled = fill_template(&recipe, &answers).unwrap();
+    assert_eq!(filled.action, TemplateAction::Factory);
+    assert!(filled.words.contains("Empty input prints {expected}"));
+    assert!(filled.words.contains("Show a blank line"));
+    assert!(filled.words.contains("approval before edits"));
+    assert!(filled.words.contains("rerun the same test unchanged"));
+
+    let env = FakeEnv {
+        code_folder: true,
+        factories: vec!["demo-app".into()],
+        ..FakeEnv::default()
+    };
+    let needs = evaluate_needs(&recipe.needs, &env);
+    assert!(recipe.needs.code_folder && recipe.needs.factory);
+    assert!(needs.iter().all(|need| need.met));
+    let command = next_command(&filled, &env);
+    assert!(command.starts_with("eva factory run demo-app \""));
+    assert!(command.contains("Show a blank line"));
+}
+
+#[test]
+fn documented_custom_template_passes_validation_and_uses_its_default() {
+    let example = include_str!("../../../docs/templates.md")
+        .split_once("```toml")
+        .and_then(|(_, rest)| rest.split_once("```"))
+        .expect("TOML example in the gallery guide")
+        .0;
+    let handoff = eva_templates::parse_and_validate(example).unwrap();
+    assert_eq!(handoff.id, "handoff");
+    let answers = BTreeMap::from([("notes".into(), "Review {audience}".into())]);
+    let filled = fill_template(&handoff, &answers).unwrap();
+    assert!(filled.words.contains("the next shift"));
+    assert!(filled.words.contains("Review {audience}"));
 }
 
 #[test]

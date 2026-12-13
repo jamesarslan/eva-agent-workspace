@@ -833,6 +833,43 @@ impl EvaDb {
         Ok(updated)
     }
 
+    /// Keep a single snapshot of all pending cards. Only tool approvals need
+    /// a thread address. Never load a tool's arguments, command or card body.
+    pub fn pending_approval_summary(&self) -> Result<(u64, Vec<serde_json::Value>), String> {
+        let conn = self.conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT CASE WHEN kind = 'harness_tool' THEN source_dot END AS dot,
+                        CASE WHEN kind = 'harness_tool' AND json_valid(action_payload_json)
+                             THEN json_extract(action_payload_json, '$.thread_id') END AS thread,
+                        COUNT(*)
+                 FROM approvals WHERE status = 'pending'
+                 GROUP BY dot, thread ORDER BY dot, thread",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, String>(1).ok(),
+                    row.get::<_, u64>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut total = 0;
+        let mut threads = Vec::new();
+        for row in rows {
+            let (dot, thread, count) = row.map_err(|e| e.to_string())?;
+            total += count;
+            if let (Some(dot_id), Some(thread_id)) = (dot, thread) {
+                threads.push(serde_json::json!({
+                    "dot_id": dot_id, "thread_id": thread_id, "count": count
+                }));
+            }
+        }
+        Ok((total, threads))
+    }
+
     pub fn list_approvals(&self, limit: usize) -> Result<Vec<ApprovalCard>, String> {
         let conn = self.conn()?;
         let mut stmt = conn

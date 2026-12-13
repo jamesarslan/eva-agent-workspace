@@ -25,25 +25,23 @@ Opening a link from `eva connect` shows the same page with one button, **Connect
 
 ![Sign-in page](images/signin.png)
 
-## Three spaces: Chat, Work, and Build
+## Today
 
-The left sidebar always shows three primary spaces (and on phones, the bottom bar shows `Chat`, `Work`, `Build`, and `More`):
+Choose **Today** in the sidebar or bottom bar to see requests and active sessions. **Start here** makes it the first page in this browser. Check **Proofs** to open a result or choose **Play demo** for a sample run without a worker. See [Today](today.md) for a walkthrough.
 
-- **Chat (`#/chat`)**: lean everyday conversation with or without a project, using a single-row composer (`[Project ▾] [Agent ▾] [Open in Work →] [Send/Stop]`) and server-side turn cancellation (`POST /api/dots/{id}/stop`).
-- **Work (`#/work`)**: persistent daemon-owned interactive coding sessions across your projects, with a live **Needs you** badge and queue/steer/interrupt controls.
-- **Build (`#/factories`)**: repeatable, proof-checked software factories with an interactive server folder picker and a **Proof Ledger**.
+![Today in the local preview](images/today.png)
+
+## Three spaces
+
+- **Chat** (`#/chat`) for questions, notes and drafts.
+- **Work** (`#/work`) for persistent [coding sessions](work.md) you can steer, interrupt and return to.
+- **Build** (`#/factories`) for repeatable jobs, their checks and the proof ledger.
 
 ## Chat
 
-The Chat view has a left sidebar for picking a specialist agent (**Eva**, **Forge**, **Dispatch**, **Scout**, or **Sentinel** — each given a tailored role prompt dynamically without overwriting your saved custom instructions), starting a **New chat**, switching between **Earlier chats**, and opening **Bring a chat along**. An empty chat shows the live readiness strip (**Models**, **Connected Agents**, **Plugins**, **Web Terminal**) and four clickable starter flows (*Render a 3D scene*, *Plan with choices*, *Run a Freeform task*, and *Inspect connected plugins*).
+Choose a conversation or start a new one. Use the controls under the message to pick a project and agent, send a message or stop a reply. **Open in Work** takes you to the workspace for a longer coding session. Choose **Settings** to change the default agent or mode.
 
-Directly above the Chat composer sits an always-visible control strip with three controls:
-
-- **Mode (`Chat` | `Freeform` | `Plan` | `Build`)**: **Chat** for conversation and quick help, **Freeform** for lightweight all-batteries-included autonomous execution (explores, uses tools and plugins decisively, tracks a checklist, asks only for meaningful choices, and drives to a verified conclusion), **Plan** for read-only planning and clarifying questions, and **Build** for full editing and Workbench handoff. Clicking a mode pill persists it immediately.
-- **Connected agent picker**: switch live between **Eva Native**, **FreeHand**, **Oh-My-Pi (OMP)**, **Claude Code**, **Codex CLI**, and **Antigravity** (whichever are installed on the server). Green readiness dots show which agents are ready to answer; if a selected CLI agent still needs sign-in, a one-click link opens the **Web Terminal** at its sign-in preset.
-- **Start run…**: opens an inline `wb new`-style quick-run launcher right above the composer (pre-filled with your current draft if non-empty), offering `explain-loop`, `sdlc`, and `direct` workflows, connected agent and local-model profiles, and allowed run folders. Launching with no project selected automatically provisions a valid Git scratch workspace at `<EVA_HOME>/workspaces/scratch`.
-
-Pending run approvals appear inline at the top with a summary and **Approve** / **Decline** buttons. When a harness chat turn asks to run a command or use an unapproved plugin tool, an inline approval card appears inside the chat (see [Safety](safety.md)). Repeatable tools (plugin calls, concrete non-shell commands such as `cargo`, file writes/edits, and sending files) also show **Allow for this chat**, which approves that tool type for the rest of the current chat thread only; when any session allowance is active, a compact chip in Chat lets you review and reset it in one click. When a card asks to start a Workbench run, it also has a **Folder** and an **Agent** choice, set to what Eva picked: change either before **Approve**, and the run starts there with that agent. The server checks both and refuses a folder runs may not start in or an agent that is not installed, in plain words, without deciding anything. Under **Antigravity only** the agent cannot be changed and the card says so (see [Who does the work](who-does-the-work.md#changing-the-folder-or-the-agent-before-you-approve)). When an answer comes from a read-only backup model or another lane, a plain-language note appears under the answer explaining what happened. It follows your system appearance by default and supports light and dark themes.
+Pending run approvals appear inline at the top with a summary and **Approve** / **Deny** buttons. When a harness chat turn asks to run a command or use an unapproved plugin tool, an inline approval card appears inside the chat (see [Safety](safety.md)). Repeatable tools (plugin calls, concrete non-shell commands such as `cargo`, file writes/edits, and sending files) also show **Allow for this chat**, which approves that tool type for the rest of the current chat thread only; when any session allowance is active, a compact chip in Chat lets you review and reset it in one click. When a card asks to start a Workbench run, it also has a **Folder** and an **Agent** choice, set to what Eva picked: change either before **Approve**, and the run starts there with that agent. The server checks both and refuses a folder runs may not start in or an agent that is not installed, in plain words, without deciding anything. Under **Antigravity only** the agent cannot be changed and the card says so (see [Who does the work](who-does-the-work.md#changing-the-folder-or-the-agent-before-you-approve)). When an answer comes from a read-only backup model or another lane, a plain-language note appears under the answer explaining what happened. It follows your system appearance by default and supports light and dark themes.
 
 ### Interactive questions and inline images
 
@@ -60,7 +58,7 @@ When the daemon supports projects, the chat history is grouped by project: one f
 
 ### Phone layout
 
-On narrow screens and phones (shown below at 390 by 844), the left navigation rail switches to a bottom navigation bar (`Chat`, `Work`, `Build`, and `More`), and the agent and thread list moves into the top-left **Chats** button.
+On narrow screens and phones (shown below at 390 by 844), the left navigation rail switches to a bottom navigation bar (`Today`, `Chat`, `Work`, `Build` and `More`), and the agent and thread list moves into the top-left **Chats** button.
 
 ![Chat view at phone width (390 by 844)](images/chat-phone.png)
 
@@ -132,13 +130,11 @@ In **Build** (`#/factories`), open **Setup** to inspect a factory’s folder, wo
 
 ## Templates
 
-The Templates view (`#/templates`) is a starter prompt and recipe gallery grouped by level:
+Find a [template](templates.md) in `#/templates` or open a link such as `#/templates/bug-to-regression`. Fill in the required inputs and preview the result. Editing an input clears the preview. The next step depends on the template and your setup. **Review in Runs** fills in the new run form for a supported job, so you can check the folder, worker and prompt before launching. Try the [worked recipes](recipes.md).
 
-- **Chat starters**: ready-to-use prompts you can fill in and send straight to Chat.
-- **Work recipes**: repeatable tasks that use your packs, plugins, and tools.
-- **Factory jobs**: structured code jobs built for a guarded or autonomous factory.
+![Template gallery in the sample preview](images/templates.png)
 
-Each template shows whether its prerequisites are ready or lists what still needs setup before running.
+The preview includes five extra examples for older demo links. A fresh installation has 23 built-in templates.
 
 ## Coding Sessions
 
@@ -205,10 +201,11 @@ The Plugins view displays available service plugins grouped by purpose (such as 
 The Settings view lets you switch between System, Light, and Dark appearance, inspect the server address and sign-in state, change the order Eva tries her models in, and choose who does the work for new runs.
 
 - **Quick Jump (`Ctrl+K` / `Cmd+K`)**: jump directly to any view or settings section from the keyboard without hunting through menus.
-- **Mode Switcher (`Chat` / `Work` / `Build`)**: choose how much of the interface Eva shows — **Chat** for everyday conversation and templates, **Work** to add packs, plugins, routines, factories, machines, the model order and who does the work, or **Build** to add raw paths and folder details.
+- Use **Find a shortcut** to search the visible settings by name or description. Escape clears a search.
+- **How much to show** controls which tools appear. **Essentials** keeps the three spaces, Today and the most common tools. **All tools** adds runs, machines, routines and other controls. **Everything** also shows raw paths and folder details. Your selection has no effect on the computer’s safety level.
 - **Chat harness, FreeHand connections, and connected agents**: choose the default chat agent (`Eva Native`, `FreeHand`, `OMP`, `Claude Code`, `Codex CLI`, `Antigravity`, or `classic`) and default chat mode (`Chat`, `Freeform`, `Plan`, `Build`). Under **FreeHand connections**, switch atomically between configured connections (such as **Google Vertex AI** and **OpenAI / ChatGPT**) without editing config files — stale provider fields are cleared automatically so Vertex settings never bleed into ChatGPT. When using ChatGPT on a remote server where `~/.freehand/auth.json` is absent, Settings offers a **Remote ChatGPT sign-in** helper to open the Web Terminal preset and paste the `http://127.0.0.1:<port>/auth/callback?...` URL back to `POST /api/local/freehand/callback-relay` without exposing tokens. Below it, **Connected agents** lists every detected agent (including run-only **Pi**) with installed/ready chips and sign-in links.
-- **Models Eva uses, in order** (Work and Build): every model Eva can answer with, in the order she tries them, with the one that **Answers first** at the top and whether each is ready. When the server lists `model_order`, each model has **Use first**, **Move up**, **Move down**, **Leave out** and **Bring back**; a change applies from the next message without a restart, and a reply that is already being written keeps the models it started with. After a change the panel says it came from an app and offers **Back to the order in the file**. A model switched off in Eva's settings file cannot be used first from here; its row shows the `eva lanes on <id>` command to run at the computer, followed by a restart. Eva refuses to leave every model out. Older servers show the same list read-only, with a line saying the order is changed with `eva lanes move` at the computer and a restart.
-- **Who does the work for new runs** (Work and Build): **Eva chooses** or **Antigravity only**, then the agents installed on the server (with the Antigravity version when it is installed). When the server lists `run_route_first_pick`, you can choose **Eva's first pick** among the installed agents, and go back to the settings file's pick with **Use the settings file's first pick**. Under **Antigravity only** the first pick is kept but not used. When the server refuses a change, the panel shows the server's own sentence under **Not changed**.
+- **Models Eva uses, in order** (All tools and Everything): every model Eva can answer with, in the order she tries them, with the one that **Answers first** at the top and whether each is ready. When the server lists `model_order`, each model has **Use first**, **Move up**, **Move down**, **Leave out** and **Bring back**; a change applies from the next message without a restart, and a reply that is already being written keeps the models it started with. After a change the panel says it came from an app and offers **Back to the order in the file**. A model switched off in Eva's settings file cannot be used first from here; its row shows the `eva lanes on <id>` command to run at the computer, followed by a restart. Eva refuses to leave every model out. Older servers show the same list read-only, with a line saying the order is changed with `eva lanes move` at the computer and a restart.
+- **Who does the work for new runs** (All tools and Everything): **Eva chooses** or **Antigravity only**, then the agents installed on the server (with the Antigravity version when it is installed). When the server lists `run_route_first_pick`, you can choose **Eva's first pick** among the installed agents, and go back to the settings file's pick with **Use the settings file's first pick**. Under **Antigravity only** the first pick is kept but not used. When the server refuses a change, the panel shows the server's own sentence under **Not changed**.
 - **Phone**: right after the connection panel. **Show a code** makes a one-time code for the iPhone app and shows it with the addresses the phone will try, a countdown, notes on reaching this computer, **Cancel**, and the last phone that connected (or the last browser, when a browser connected last with a code from `eva connect`). Shown when the daemon lists `phone_pairing`. See [Connect the iPhone app](phone.md).
 - **Maintenance & Updates**: surfaces local version and platform details, install mode (`bundle`, `cargo`, or `source`), data and `eva.toml` paths, and rollback/update hints (`eva update --check`, with `*.previous` binary backups kept by `install.sh` / `install.ps1`).
 

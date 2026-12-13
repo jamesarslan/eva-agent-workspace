@@ -26,11 +26,19 @@
     <link rel="stylesheet" href="/css/terminal.css" />
     <link rel="stylesheet" href="/css/work.css" />
     <link rel="stylesheet" href="/css/watch.css" />
+    <link rel="stylesheet" href="/css/today.css" />
   </head>
   <body>
     <a class="btn skip-link" id="skip-link" href="#main-content">Skip to main content</a>
 
     <svg class="sprite" aria-hidden="true" focusable="false">
+      <symbol id="i-today" viewBox="0 0 24 24">
+        <rect x="3" y="4.5" width="18" height="16.5" rx="3" />
+        <path d="M7.5 2.5v4m9-4v4M3 9.5h18m-13 6 2.5 2.5 5.5-5.5" />
+      </symbol>
+      <symbol id="i-forward" viewBox="0 0 24 24">
+        <path d="M4 12h16m-7-7 7 7-7 7" />
+      </symbol>
       <symbol id="i-chat" viewBox="0 0 24 24">
         <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
       </symbol>
@@ -194,6 +202,11 @@
       </div>
 
       <nav id="rail-nav" aria-label="Sections">
+        <a class="nav" id="nav-today" href="#/today" data-route="today" data-level="chat" aria-keyshortcuts="g t">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-today"></use></svg>
+          <span class="nav-label">Today</span>
+          <kbd aria-hidden="true">G T</kbd>
+        </a>
         <div class="nav-group-label nav-spaces-label" id="rail-spaces-label">Spaces</div>
         <a class="nav nav-space" id="nav-chat" href="#/" data-route="chat" data-space="chat" aria-keyshortcuts="g c" aria-describedby="nav-chat-desc">
           <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-chat"></use></svg>
@@ -425,9 +438,9 @@
     </div>
 
     <nav id="bottom-bar" aria-label="Mobile navigation">
-      <a class="bar-item" id="bar-first-steps" href="#/first-steps" data-route="first-steps" data-level="chat" hidden>
-        <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-first-steps"></use></svg>
-        <span>First steps</span>
+      <a class="bar-item" id="bar-today" href="#/today" data-route="today" data-level="chat">
+        <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-today"></use></svg>
+        <span>Today</span>
       </a>
       <a class="bar-item" id="bar-chat" href="#/" data-route="chat" data-space="chat">
         <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-chat"></use></svg>

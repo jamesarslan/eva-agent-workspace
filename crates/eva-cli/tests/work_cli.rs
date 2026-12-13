@@ -485,6 +485,51 @@ fn handle_connection(
     }
 
     match (method.as_str(), path.as_str()) {
+        ("GET", "/api/today") => write_json_response(
+            &mut stream,
+            200,
+            "OK",
+            &json!({
+                "pending": 2,
+                "question_threads": [
+                    {"dot_id": CANARY_OAUTH_CODE, "thread_id": CANARY_OAUTH_STATE, "count": 2},
+                    {"dot_id": CANARY_OAUTH_STATE, "thread_id": CANARY_OAUTH_CODE, "count": 1}
+                ],
+                "needs_you": [
+                    {"kind": "question", "session_id": CANARY_OAUTH_CODE},
+                    {"kind": "approval", "session_id": CANARY_OAUTH_CODE}
+                ],
+                "sessions": [
+                    {"status": "needs_you", "live": true, "project_name": CANARY_OAUTH_STATE},
+                    {"status": "idle", "live": true},
+                    {"status": "interrupted", "live": false}
+                ],
+                "runs": [
+                    {"state": "running", "stage": CANARY_OAUTH_CODE},
+                    {"state": "waiting", "id": CANARY_OAUTH_STATE},
+                    {"state": "done"}
+                ],
+                "runs_age_seconds": 7,
+                "custom_routines_enabled": true
+            }),
+        ),
+        ("GET", "/api/today/details") => write_json_response(
+            &mut stream,
+            200,
+            "OK",
+            &json!({
+                "proofs": [
+                    {"status": "verified", "candidate_sha": CANARY_OAUTH_CODE},
+                    {"status": "unproven", "stage": CANARY_OAUTH_STATE},
+                    {"status": "failed"}
+                ],
+                "custom_routines_enabled": true,
+                "routines": [
+                    {"enabled": true, "name": CANARY_OAUTH_CODE, "next_run_at": "2026-12-10T09:00:00+01:00"},
+                    {"enabled": false, "last_run": {"outcome": "failed", "summary": CANARY_OAUTH_STATE}}
+                ]
+            }),
+        ),
         ("GET", "/api/local/projects") => {
             let projects = state.lock().unwrap().projects.clone();
             write_json_response(
@@ -663,19 +708,87 @@ fn help_lists_work_session_and_preset_commands() {
     let help = run_eva(&["--help"], &scratch);
     assert!(help.status.success());
     let stdout = String::from_utf8_lossy(&help.stdout);
-    for cmd in ["work", "session", "preset", "project", "freehand"] {
+    for cmd in ["today", "work", "session", "preset", "project", "freehand"] {
         assert!(stdout.contains(cmd), "missing `{cmd}` in help:\n{stdout}");
     }
 
     let help_all = run_eva(&["help", "all"], &scratch);
     assert!(help_all.status.success());
     let all_stdout = String::from_utf8_lossy(&help_all.stdout);
-    for cmd in ["work", "session", "preset"] {
+    for cmd in ["today", "work", "session", "preset"] {
         assert!(
             all_stdout.contains(cmd),
             "missing `{cmd}` in `eva help all`:\n{all_stdout}"
         );
     }
+}
+
+#[test]
+fn today_refuses_a_different_install_before_requesting_data() {
+    let scratch = ScratchDir::new("today-other");
+    let daemon = MockDaemon::start(scratch.home(), CANARY_TOKEN.into());
+    scratch.configure_daemon(daemon.port, CANARY_TOKEN);
+
+    let out = run_eva(&["today", "--json"], &scratch);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stderr.is_empty());
+    let error: Value = serde_json::from_slice(&out.stdout).expect("one JSON document");
+    assert!(error["error"].as_str().unwrap().contains("Another copy"));
+    assert!(!error.to_string().contains(&scratch.path.display().to_string()));
+    assert!(daemon.requests().is_empty());
+}
+
+#[test]
+fn today_reads_only_summary_routes_and_keeps_private_content_out_of_both_formats() {
+    let scratch = ScratchDir::new("today");
+    let daemon = MockDaemon::start(scratch.eva_home(), CANARY_TOKEN.into());
+    scratch.configure_daemon(daemon.port, CANARY_TOKEN);
+
+    let plain = run_eva(&["today"], &scratch);
+    assert!(plain.status.success());
+    assert!(plain.stderr.is_empty());
+    let text = String::from_utf8(plain.stdout).unwrap();
+    assert!(text.contains("1 question, 1 approval"), "{text}");
+    assert!(text.contains("1 waiting, 1 idle"), "{text}");
+    assert!(text.contains("1 waiting, 1 running, 1 done"), "{text}");
+    assert!(text.contains("1 failed, 1 unproven, 1 verified"), "{text}");
+    assert!(text.contains("1 of 2 enabled"), "{text}");
+    assert!(text.contains("eva work"), "{text}");
+
+    let out = run_eva(&["--json", "today"], &scratch);
+    assert!(out.status.success());
+    assert!(out.stderr.is_empty());
+    let doc: Value = serde_json::from_slice(&out.stdout).expect("one JSON document");
+    assert_eq!(doc["chat_questions"], 3);
+    assert_eq!(doc["pending_approvals"], 2);
+    assert_eq!(doc["work_requests"], json!({"questions": 1, "approvals": 1}));
+    assert_eq!(doc["runs_age_seconds"], 7);
+    assert_eq!(doc["runs"]["failed"], 0);
+    assert_eq!(doc["proofs"]["failed"], 1);
+    assert_eq!(doc["routines"]["next_run_at"], "2026-12-10T09:00:00+01:00");
+    assert_eq!(doc["next_commands"], json!(["eva open", "eva work", "eva routines list"]));
+
+    let requests = daemon.requests();
+    let routes = ["/api/today", "/api/today/details"];
+    assert_eq!(requests.len(), 2 * routes.len());
+    for (req, route) in requests.iter().zip(routes.iter().cycle()) {
+        assert_eq!(req.path, *route);
+        assert_eq!(req.method, "GET");
+        assert!(req.body.is_none());
+        assert!(req.auth.as_deref() == Some(&format!("Bearer {CANARY_TOKEN}")));
+    }
+}
+
+#[test]
+fn today_stops_immediately_if_the_daemon_denies_access() {
+    let scratch = ScratchDir::new("today-denied");
+    let daemon = MockDaemon::start(scratch.eva_home(), "different".into());
+    scratch.configure_daemon(daemon.port, CANARY_TOKEN);
+    let out = run_eva(&["today", "--json"], &scratch);
+    assert_eq!(out.status.code(), Some(1));
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(doc["error"].as_str().unwrap().contains("denied access"));
+    assert_eq!(daemon.requests().len(), 1);
 }
 
 #[test]

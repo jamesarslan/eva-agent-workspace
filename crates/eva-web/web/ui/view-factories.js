@@ -1936,7 +1936,7 @@ function buildProofCard(entry) {
     "details",
     {
       class: "proof-card is-" + info.status,
-      attrs: { "data-proof-status": info.status, "data-run-id": runId },
+      attrs: { "data-proof-id": entry.id, "data-proof-status": info.status, "data-run-id": runId },
     },
     el("summary", { class: "proof-toggle" },
       head,

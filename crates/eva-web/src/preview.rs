@@ -13,6 +13,7 @@ use crate::{asset, CSP};
 
 mod build;
 mod projects;
+mod templates;
 mod work;
 
 const FIXTURE_JSON: &str = include_str!("../testdata/runs.json");
@@ -230,6 +231,20 @@ impl PreviewModelOrder {
 }
 
 impl PreviewState {
+    fn pending_tools(&self) -> impl Iterator<Item = (&str, String, &str)> {
+        self.approvals.iter().filter_map(|card| {
+            if card["status"] != "pending" || card["kind"] != "harness_tool" {
+                return None;
+            }
+            let payload: Value = serde_json::from_str(card["action_payload_json"].as_str()?).ok()?;
+            Some((
+                card["source_dot"].as_str()?,
+                payload["thread_id"].as_str()?.to_owned(),
+                card["id"].as_str()?,
+            ))
+        })
+    }
+
     fn initial(scenario: PreviewScenario) -> Self {
         let mut pack_states = std::collections::HashMap::new();
         match scenario {
@@ -784,7 +799,7 @@ impl PreviewState {
             pending_questions: vec![json!({
                 "id": "qb-preview-1",
                 "dot_id": "eva",
-                "thread_id": "th-plan-demo",
+                "thread_id": "th-morning",
                 "title": "Clarify release scope",
                 "intro": "Answer these before starting the build.",
                 "questions": [
@@ -1142,6 +1157,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         features.push("session_tool_allows");
         features.push("projects");
         features.push("work_sessions");
+        features.push("today");
         features.push("chat_stop");
         features.push("freehand_connection_switch");
         features.push("freehand_callback_relay");
@@ -1161,6 +1177,51 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
     }
 
     // --- Runs & Overview ---
+    if path == "/api/today" && is_get {
+        let (sessions, needs_you) = ctx.work.lock().unwrap_or_else(|e| e.into_inner()).today();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = st.approvals.iter().filter(|a| a["status"] == "pending").count();
+        let mut tool_counts = std::collections::BTreeMap::new();
+        for (dot, thread, _) in st.pending_tools() {
+            *tool_counts.entry((dot, thread)).or_insert(0) += 1;
+        }
+        let tools: Vec<_> = tool_counts.into_iter().map(|((dot, thread), count)| {
+            json!({"dot_id":dot, "thread_id":thread, "count":count})
+        }).collect();
+        let mut threads = std::collections::BTreeMap::new();
+        for b in &st.pending_questions {
+            let key = (b["dot_id"].as_str().unwrap_or("eva"), b["thread_id"].as_str().unwrap_or(""));
+            *threads.entry(key).or_insert(0) += b["questions"].as_array().map_or(0, Vec::len);
+        }
+        let questions: Vec<_> = threads.into_iter().map(|((dot, thread), count)| {
+            json!({"dot_id":dot, "thread_id":thread, "count":count})
+        }).collect();
+        let runs: Vec<Value> = preview_runs(&ctx.fixture, &st).iter()
+            .filter(|r| r["machine"].is_null())
+            .map(|r| json!({"id": r["id"], "state": r["state"], "stage": r["stage"]["id"]}))
+            .collect();
+        return write_json(
+            &mut stream,
+            "200 OK",
+            &json!({
+                "preview": true, "pending": pending, "runs": runs, "runs_age_seconds": 0,
+                "question_threads": questions, "approval_threads": tools,
+                "sessions": sessions, "needs_you": needs_you, "custom_routines_enabled": true
+            }),
+            head_only,
+        );
+    }
+    if path == "/api/today/details" && is_get {
+        let proofs = ctx.build.lock().unwrap_or_else(|e| e.into_inner()).today_proofs();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        let routines: Vec<_> = st.routines.iter().map(|r| json!({
+            "id":r["id"], "name":r["name"], "enabled":r["enabled"], "next_run_at":r["next_run_at"],
+            "last_run": r["last_run"].as_object().map(|o| json!({"outcome":o.get("outcome")}))
+        })).collect();
+        return write_json(&mut stream, "200 OK", &json!({
+            "proofs": proofs, "routines": routines, "custom_routines_enabled": true
+        }), head_only);
+    }
     if path == "/api/runs" && is_get {
         let (machines, runs): (Vec<String>, Vec<Value>) = {
             let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1489,14 +1550,19 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                 }
                 ("GET" | "HEAD", "activity") => {
                     let thread_id = query_param(query, "thread_id").unwrap_or_default();
+                    let state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let activity = state.pending_tools()
+                        .find(|(dot, thread, _)| *dot == dot_id && *thread == thread_id)
+                        .map(|(_, _, id)| json!({"state": "approval", "approval_id": id}));
+                    drop(state);
                     return write_json(
                         &mut stream,
                         "200 OK",
                         &json!({
                             "dot_id": dot_id,
                             "thread_id": thread_id,
-                            "running": false,
-                            "activity": null
+                            "running": activity.is_some(),
+                            "activity": activity
                         }),
                         head_only,
                     );
@@ -2754,7 +2820,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                     }
                 }
                 if let Some(t) = &thread_filter {
-                    if !t.is_empty() && b["thread_id"].as_str() != Some(t.as_str()) {
+                    if b["thread_id"].as_str().unwrap_or_default() != t {
                         return false;
                     }
                 }
@@ -3152,175 +3218,10 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         );
     }
 
-    // --- Templates gallery (/api/local/templates...) ---
-    if path == "/api/local/templates" && is_get {
-        let level_filter = query_param(query, "level").map(|s| s.trim().to_lowercase());
-        if let Some(lvl) = &level_filter {
-            if !matches!(lvl.as_str(), "chat" | "work" | "build") {
-                return write_json(
-                    &mut stream,
-                    "400 Bad Request",
-                    &json!({ "error": format!("Invalid level filter: {lvl}") }),
-                    head_only,
-                );
-            }
-        }
-        let kind_filter = query_param(query, "kind").map(|s| s.trim().to_lowercase());
-        if let Some(k) = &kind_filter {
-            if !matches!(k.as_str(), "chat" | "work" | "factory") {
-                return write_json(
-                    &mut stream,
-                    "400 Bad Request",
-                    &json!({ "error": format!("Invalid kind filter: {k}") }),
-                    head_only,
-                );
-            }
-        }
-        let ready_filter = match query_param(query, "ready").as_deref() {
-            None => None,
-            Some("true") => Some(true),
-            Some("false") => Some(false),
-            Some(other) => {
-                return write_json(
-                    &mut stream,
-                    "400 Bad Request",
-                    &json!({ "error": format!("Invalid ready filter: {other}") }),
-                    head_only,
-                );
-            }
-        };
-        let items: Vec<Value> = preview_templates()
-            .into_iter()
-            .filter(|t| {
-                if let Some(lvl) = &level_filter {
-                    if t["level"].as_str() != Some(lvl.as_str()) {
-                        return false;
-                    }
-                }
-                if let Some(k) = &kind_filter {
-                    if t["kind"].as_str() != Some(k.as_str()) {
-                        return false;
-                    }
-                }
-                if let Some(r) = ready_filter {
-                    if t["ready"].as_bool() != Some(r) {
-                        return false;
-                    }
-                }
-                true
-            })
-            .map(|t| {
-                json!({
-                    "id": t["id"],
-                    "title": t["title"],
-                    "summary": t["summary"],
-                    "level": t["level"],
-                    "kind": t["kind"],
-                    "source": t["source"],
-                    "overrides_built_in": t["overrides_built_in"],
-                    "needs": t["needs"],
-                    "needs_status": t["needs_status"],
-                    "ready": t["ready"],
-                    "inputs": t["inputs"],
-                })
-            })
-            .collect();
-        return write_json(
-            &mut stream,
-            "200 OK",
-            &json!({ "templates": items }),
-            head_only,
-        );
-    }
-
-    if let Some(rest) = path.strip_prefix("/api/local/templates/") {
-        if let Some(raw_id) = rest.strip_suffix("/render") {
-            if method == "POST" {
-                let id = percent_decode(raw_id);
-                let Some(tpl) = preview_templates()
-                    .into_iter()
-                    .find(|t| t["id"].as_str() == Some(id.as_str()))
-                else {
-                    return write_json(
-                        &mut stream,
-                        "404 Not Found",
-                        &json!({ "error": format!("Template not found: {id}") }),
-                        false,
-                    );
-                };
-                let parsed: Value =
-                    serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
-                let values_obj = parsed["values"].as_object();
-                let mut missing_inputs: Vec<String> = Vec::new();
-                let mut rendered = tpl["prompt"].as_str().unwrap_or("").to_string();
-                if let Some(inputs) = tpl["inputs"].as_array() {
-                    for inp in inputs {
-                        let name = inp["name"].as_str().unwrap_or("");
-                        let required = inp["required"].as_bool().unwrap_or(false);
-                        let provided = values_obj
-                            .and_then(|m| m.get(name))
-                            .and_then(|v| v.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty());
-                        let default_val = inp["default"]
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty());
-                        let final_val = provided.or(default_val);
-                        if let Some(val) = final_val {
-                            rendered = rendered.replace(&format!("{{{name}}}"), val);
-                        } else if required {
-                            missing_inputs.push(name.to_string());
-                        } else {
-                            rendered = rendered.replace(&format!("{{{name}}}"), "");
-                        }
-                    }
-                }
-                if !missing_inputs.is_empty() {
-                    return write_json(
-                        &mut stream,
-                        "400 Bad Request",
-                        &json!({
-                            "error": format!("Missing required input(s): {}", missing_inputs.join(", ")),
-                            "code": "missing_inputs",
-                            "id": id,
-                            "missing_inputs": missing_inputs,
-                        }),
-                        false,
-                    );
-                }
-                return write_json(
-                    &mut stream,
-                    "200 OK",
-                    &json!({
-                        "id": tpl["id"],
-                        "title": tpl["title"],
-                        "kind": tpl["kind"],
-                        "level": tpl["level"],
-                        "rendered": rendered,
-                        "missing_inputs": [],
-                        "needs_status": tpl["needs_status"],
-                        "missing_needs": tpl["missing_needs"],
-                        "ready": tpl["ready"],
-                    }),
-                    false,
-                );
-            }
-        } else if !rest.contains('/') && is_get {
-            let id = percent_decode(rest);
-            let Some(tpl) = preview_templates()
-                .into_iter()
-                .find(|t| t["id"].as_str() == Some(id.as_str()))
-            else {
-                return write_json(
-                    &mut stream,
-                    "404 Not Found",
-                    &json!({ "error": format!("Template not found: {id}") }),
-                    head_only,
-                );
-            };
-            return write_json(&mut stream, "200 OK", &tpl, head_only);
-        }
+    // The preview can only list, inspect and render prompts.
+    if path == "/api/local/templates" || path.starts_with("/api/local/templates/") {
+        let (status, data) = templates::response(ctx, method, path, query, &req_body);
+        return write_json(&mut stream, status, &data, head_only);
     }
 
     // --- Makers (/api/local/makers...) ---
@@ -7826,210 +7727,6 @@ fn write_response(
     stream.flush()?;
     let _ = stream.shutdown(std::net::Shutdown::Write);
     Ok(())
-}
-
-fn preview_templates() -> Vec<Value> {
-    vec![
-        json!({
-            "id": "explain-topic",
-            "title": "Explain a topic plainly",
-            "summary": "Break a concept down in plain words with one small example.",
-            "level": "chat",
-            "kind": "chat",
-            "action": "chat",
-            "source": "built_in",
-            "overrides_built_in": false,
-            "prompt": "Explain {topic} in plain words with one small example.",
-            "body": "Explain {topic} in plain words with one small example.",
-            "inputs": [
-                {
-                    "name": "topic",
-                    "question": "What topic do you want explained?",
-                    "required": true
-                }
-            ],
-            "needs": {
-                "packs": [],
-                "plugins": [],
-                "code_folder": false,
-                "factory": false,
-                "tool_model": false
-            },
-            "needs_status": [],
-            "missing_needs": [],
-            "ready": true
-        }),
-        json!({
-            "id": "summarize-notes",
-            "title": "Summarize meeting notes",
-            "summary": "Turn rough notes into key decisions and clear next steps.",
-            "level": "chat",
-            "kind": "chat",
-            "action": "chat",
-            "source": "built_in",
-            "overrides_built_in": false,
-            "prompt": "Summarize these notes in a {tone} tone and list the next steps:\n\n{notes}",
-            "body": "Summarize these notes in a {tone} tone and list the next steps:\n\n{notes}",
-            "inputs": [
-                {
-                    "name": "notes",
-                    "question": "Paste the notes to summarize",
-                    "required": true
-                },
-                {
-                    "name": "tone",
-                    "question": "Preferred tone",
-                    "required": false,
-                    "default": "plain and brief"
-                }
-            ],
-            "needs": {
-                "packs": [],
-                "plugins": [],
-                "code_folder": false,
-                "factory": false,
-                "tool_model": false
-            },
-            "needs_status": [],
-            "missing_needs": [],
-            "ready": true
-        }),
-        json!({
-            "id": "daily-digest",
-            "title": "Daily project digest",
-            "summary": "Collect recent changes and open tasks into a short morning brief.",
-            "level": "work",
-            "kind": "work",
-            "action": "work",
-            "source": "built_in",
-            "overrides_built_in": false,
-            "prompt": "Prepare a short daily digest focused on {focus}.",
-            "body": "Prepare a short daily digest focused on {focus}.",
-            "inputs": [
-                {
-                    "name": "focus",
-                    "question": "Which project or area should the digest cover?",
-                    "required": true
-                }
-            ],
-            "needs": {
-                "packs": ["starter-pack"],
-                "plugins": [],
-                "code_folder": false,
-                "factory": false,
-                "tool_model": false
-            },
-            "needs_status": [
-                { "kind": "pack", "name": "starter-pack", "label": "Pack: starter-pack", "met": true }
-            ],
-            "missing_needs": [],
-            "ready": true
-        }),
-        json!({
-            "id": "inbox-triage",
-            "title": "Inbox triage helper",
-            "summary": "Sort recent messages into urgent replies, reading, and archive.",
-            "level": "work",
-            "kind": "work",
-            "action": "work",
-            "source": "built_in",
-            "overrides_built_in": false,
-            "prompt": "Triage unread messages in {mailbox} and group them by urgency.",
-            "body": "Triage unread messages in {mailbox} and group them by urgency.",
-            "inputs": [
-                {
-                    "name": "mailbox",
-                    "question": "Which mailbox should be checked?",
-                    "required": true,
-                    "default": "Primary"
-                }
-            ],
-            "needs": {
-                "packs": [],
-                "plugins": ["mail-bridge"],
-                "code_folder": false,
-                "factory": false,
-                "tool_model": true
-            },
-            "needs_status": [
-                { "kind": "plugin", "name": "mail-bridge", "label": "Plugin: mail-bridge", "met": false, "reason": "Not connected yet" }
-            ],
-            "missing_needs": [
-                { "kind": "plugin", "name": "mail-bridge", "label": "Plugin: mail-bridge", "reason": "Not connected yet" }
-            ],
-            "ready": false
-        }),
-        json!({
-            "id": "fix-failing-test",
-            "title": "Fix a failing test",
-            "summary": "Reproduce a failing test in a code factory and propose a minimal fix.",
-            "level": "work",
-            "kind": "factory",
-            "action": "factory",
-            "source": "built_in",
-            "overrides_built_in": false,
-            "prompt": "In {repo}, reproduce and fix the failing test {test_name}, then run the check suite.",
-            "body": "In {repo}, reproduce and fix the failing test {test_name}, then run the check suite.",
-            "inputs": [
-                {
-                    "name": "repo",
-                    "question": "Which repository folder?",
-                    "required": true,
-                    "default": "demo-repo"
-                },
-                {
-                    "name": "test_name",
-                    "question": "Which test is failing?",
-                    "required": true
-                }
-            ],
-            "needs": {
-                "packs": [],
-                "plugins": [],
-                "code_folder": true,
-                "factory": true,
-                "tool_model": true
-            },
-            "needs_status": [
-                { "kind": "factory", "label": "Code factory", "met": true }
-            ],
-            "missing_needs": [],
-            "ready": true
-        }),
-        json!({
-            "id": "release-check",
-            "title": "Release readiness check",
-            "summary": "Verify changelog entries, version bumps, and tests before tagging a release.",
-            "level": "build",
-            "kind": "factory",
-            "action": "factory",
-            "source": "built_in",
-            "overrides_built_in": false,
-            "prompt": "Run the release checklist for version {version} and report any blockers.",
-            "body": "Run the release checklist for version {version} and report any blockers.",
-            "inputs": [
-                {
-                    "name": "version",
-                    "question": "Target release version",
-                    "required": true
-                }
-            ],
-            "needs": {
-                "packs": [],
-                "plugins": [],
-                "code_folder": true,
-                "factory": true,
-                "tool_model": true
-            },
-            "needs_status": [
-                { "kind": "factory", "label": "Code factory", "met": false, "reason": "Create a factory first" }
-            ],
-            "missing_needs": [
-                { "kind": "factory", "label": "Code factory", "reason": "Create a factory first" }
-            ],
-            "ready": false
-        }),
-    ]
 }
 
 #[cfg(test)]

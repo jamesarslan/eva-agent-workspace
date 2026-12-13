@@ -26,8 +26,7 @@
   display: block;
   font-size: var(--text-xs);
   font-weight: var(--weight-strong);
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
+  letter-spacing: 0.015em;
   color: var(--text-muted);
 }
 
@@ -62,7 +61,7 @@
 .chat-agent-item.is-active {
   background: var(--accent-soft);
   color: var(--accent-soft-text);
-  border-color: var(--border-strong);
+  border-color: transparent;
 }
 
 .chat-agent-item-head {
@@ -383,9 +382,9 @@
 }
 
 .chat-empty-title {
-  font-size: var(--text-xl);
+  font-size: var(--text-2xl);
   font-weight: var(--weight-strong);
-  letter-spacing: -0.02em;
+  letter-spacing: -0.04em;
   color: var(--text);
 }
 
@@ -395,18 +394,21 @@
 }
 
 .chat-prompts {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: var(--space-3);
-  max-width: 620px;
+  display: grid;
+  gap: var(--space-4);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 184px), 1fr));
+  width: min(100%, 442px);
+  margin-top: var(--space-4);
 }
 
 .chat-prompt-btn {
   display: inline-flex;
   align-items: center;
+  justify-content: flex-start;
+  min-height: 46px;
+  gap: var(--space-4);
   padding: 9px 14px;
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   background: var(--surface);
   color: var(--text);
@@ -420,7 +422,10 @@
 .chat-prompt-btn:hover {
   background: var(--surface-hover);
   border-color: var(--accent);
+  text-decoration: none;
 }
+
+.chat-prompt-btn .icon { color: var(--link); }
 
 /* Messages */
 .chat-msg {
