@@ -12,7 +12,7 @@ eva plugins
 
 (`eva plugins list` prints the same list.)
 
-Browse the built-in catalogue of `33` services, or filter it by a word:
+Browse the 35 services in the built-in catalogue or filter them by keyword.
 
 ```sh
 eva plugins catalogue
@@ -87,7 +87,11 @@ eva plugins disable work freehand
 
 ## Managing plugins in the web interface
 
-In **Plugins** (`#/plugins`), when the daemon advertises `plugin_crud`, you can add a new account for any catalogue service, edit non-secret fields or update credentials, run **Test** to check readiness, inspect and toggle allowed tools per account, and remove accounts without leaving the browser.
+Open **Plugins**, choose a service and fill in the account details. Under **Available in**, select the engines that may use this account. **Eva Native** applies to interactive chats and respects the agent settings in `eva.toml`. Accounts from earlier releases keep their existing access until you change it. Routines and terminal commands select their accounts separately.
+
+The **read-only mode** switch appears when the service supports it. For example, Google Workspace can hide tools that make changes. Playwright has no such switch. Tool approvals are a separate choice. Eva asks by default, and you can explicitly let it run all tools that the plugin labels read-only. Those labels come from the plugin and can be wrong.
+
+Choose **Save & Connect** to save the account and load its tools. A local plugin may download its server on first use. If the list fails to load, check the instructions for that plugin and select **Retry loading tools**. Under **Tool permissions**, turn on **May run without asking** only for tools you trust, then choose **Save**. **Test connection** checks the account and server without changing those permissions.
 
 ## Using plugins in `eva chat` and `eva run`
 
@@ -108,9 +112,9 @@ Any plugin tool not in the account's saved allowlist (and not passed with `--all
 
 ## Using plugins in `eva-d` chat
 
-In daemon harness mode (`chat_engine = "harness"`), each agent's plugin access is controlled by `[agents.<id>].plugins` in `<EVA_HOME>/eva.toml`:
+In daemon harness mode (`chat_engine = "harness"`), `[agents.<id>].plugins` in `<EVA_HOME>/eva.toml` controls which accounts an agent can use. Turning off **Eva Native** for a saved account removes it from interactive chats even when this setting allows it.
 
-- `plugins = ["all"]` — attach all saved plugin accounts.
+- `plugins = ["all"]` — attach all enabled plugin accounts.
 - `plugins = ["acct-1", "acct-2"]` — attach only the listed account IDs.
 - `plugins = []` — attach no plugins.
 
@@ -131,15 +135,59 @@ plugins = ["github-work"]
 
 When an agent calls a plugin tool that is not on the account's allowlist, the chat pauses and shows an inline approval card. Calling `use_plugin_tool` in Eva Native automatically loads the plugin account if it has not been loaded yet in that turn, and remembers an approved plugin tool for the rest of the turn. On the approval card, you can click **Approve** for that step or **Allow for this chat** to let that plugin tool run without re-prompting for the rest of the current chat thread (new chats still ask). See [Safety](safety.md#allowing-a-tool-for-one-chat).
 
+## Free web search
+
+In **Plugins**, choose **Free web search (Exa)** under **Search**. Select the agents you want to use, choose **Save & Connect**, and review `web_search_exa` under **Tool permissions**. This optional plugin needs no API key, sign-in or local software.
+
+To add the same plugin from a terminal and check the available tools, run
+
+```sh
+eva plugins add free-search web
+eva plugins tools free-search-web
+```
+
+Eva sends each query to [Exa](https://github.com/exa-labs/exa-mcp-server) at `https://mcp.exa.ai/mcp?tools=web_search_exa`. Keep private details out of queries and treat results as untrusted web content. Exa may limit free searches. The separate `exa` plugin still supports an optional API key and a broader set of tools.
+
+## Browser tests for a local app
+
+Start your app, then open **Plugins → Browser → Eva Browser Tests (built-in Rust)**.
+Enter its local address, such as `http://127.0.0.1:3000`. Choose **Eva** and save.
+The plugin needs Chrome, Chromium or Edge. It starts the browser with a new profile for
+each check, so existing tabs, cookies and sign-ins stay separate.
+
+In Eva Native Chat, ask Eva to check the text on `/about` or to take a phone screenshot
+of `/`. The tools accept a path on the configured app. `browser_check` reports the title,
+visible text, whether expected text appeared and whether the page overflows horizontally.
+`browser_screenshot` also returns a PNG. The app can run scripts and make requests, so
+only connect a development server you trust. These tools use normal tool approvals.
+For interactive, multi-step flows, select Playwright instead.
+
 ## Blender
 
 The `blender` service starts the MCP server that Blender Lab publishes ([documentation](https://www.blender.org/lab/mcp-server/), release `v1.0.3`, GPL-3.0-or-later). Use it to make and render 3D scenes, export models such as `.glb`, inspect `.blend` files, and look up the Blender Python API and the Blender manual.
 
-You need Blender 5.1 or newer and uv. There is no account and no key. Eva starts the server with `uvx --from git+https://projects.blender.org/lab/blender_mcp.git@v1.0.3#subdirectory=mcp blender-mcp`; the first start fetches it from projects.blender.org. If that first start takes longer than Eva waits for a plugin to start (15 seconds), run the same command once in a terminal, stop it with Ctrl+C when it waits for input, and try again: uv keeps the server for later starts. If `blender` is not on your `PATH`, give the path of the Blender program when you add the account (it is passed to the server as `BLENDER_PATH`):
+Install Blender 5.1 or newer and uv on the computer running Eva. Check that `uvx --version` works in a terminal. Restart Eva if you just installed uv. No sign-in or key is needed.
+
+In **Plugins → Blender**, leave the program field blank to use `blender` on your `PATH`. On Windows you can also paste the folder containing `blender.exe` or the full path from File Explorer. Eva removes surrounding quotes and adds `blender.exe` to a folder path, including a folder saved by an earlier release. On macOS or Linux use the full executable path. Eva passes this value to the server as `BLENDER_PATH`.
+
+In PowerShell, quote the whole field so spaces stay in the path.
+
+```powershell
+eva plugins add blender studio --field 'blender_path=C:\Program Files\Blender Foundation\Blender 5.3'
+eva plugins tools blender-studio
+```
+
+On macOS, use the executable inside the app.
 
 ```sh
 eva plugins add blender studio --field blender_path=/Applications/Blender.app/Contents/MacOS/Blender
 eva plugins tools blender-studio
+```
+
+**Tool permissions** lists the tools offered by Blender Lab's server. You can load this list with Blender closed. The first launch fetches the server from projects.blender.org. If that download times out, run the following command once in a terminal to populate the uv cache. Press Ctrl+C when it starts waiting for input, then try loading the tools again.
+
+```sh
+uvx --from 'git+https://projects.blender.org/lab/blender_mcp.git@v1.0.3#subdirectory=mcp' blender-mcp
 ```
 
 It works on a server with no screen. Tools whose names end in `_for_cli` (such as `execute_blender_code_for_cli` and `get_blendfile_summary_datablocks_for_cli`) start `blender --background` themselves for each call, and `search_api_docs`, `search_manual_docs` and `get_python_api_docs` need no Blender at all. The other tools (such as `execute_blender_code`, `get_objects_summary`, `render_viewport_to_path`, the screenshot tools and the `jump_to_*` tools) work with a Blender that is already running with Blender Lab's MCP add-on turned on, by default on `localhost` port `9876`. Without a screen, start one with `blender --background --online-mode --command blender_mcp --host 127.0.0.1 --port 9876` (Blender 5.3+ requires `--online-mode` for the add-on's socket check).
@@ -165,8 +213,8 @@ Each entry in the catalogue uses one of three transports:
 
 | Kind | Count | How Eva reaches it | What it needs on this computer |
 |---|---|---|---|
-| Hosted over HTTPS (`http`) | 9 | Streamable HTTP (`eva-mcp`) to the provider's hosted MCP endpoint (for example `github`, `linear`, `stripe`, `cloudflare`, `context7`, `exa`, `firecrawl-cloud`, `huggingface`, `vapi`). | Network access and the service's account key if required. No local runtime needed. |
-| Local program over `stdio` | 23 | Starts a local subprocess and speaks MCP over standard input/output. | The required command on `PATH`: `npx` (Node.js) for 13 services, `uvx` (uv / Python) for 6 services, or `python` for 4 built-in local scripts. |
+| Hosted over HTTPS (`http`) | 10 | Streamable HTTP (`eva-mcp`) to the provider's endpoint, including `free-search` and `exa`. | Network access and the service's account key if required. No local runtime needed. |
+| Local program over `stdio` | 24 | Starts a local subprocess and speaks MCP over standard input/output. | 13 services use `npx` (Node.js), 6 use `uvx` (uv), 4 use `python`, and `eva-browser` uses Eva with Chrome, Chromium or Edge. |
 | Not a tool server (`none`) | 1 | Used by mail triggers rather than MCP (`imap`). | An IMAP account and key. |
 
 Before starting a `stdio` plugin, Eva checks `PATH` for the required local program and returns a clear error if it is not installed.

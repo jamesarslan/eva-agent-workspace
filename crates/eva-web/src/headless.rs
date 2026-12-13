@@ -250,6 +250,8 @@ fn kill_process_tree(root_pid: u32, child: &mut Option<Child>) {
     {
         let _ = Command::new("taskkill")
             .args(["/F", "/T", "/PID", &root_pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .status();
         if let Some(c) = child.as_mut() {
             let _ = c.kill();
@@ -431,19 +433,38 @@ pub struct CdpSession {
 impl CdpSession {
     /// Launch headless Chromium with `--remote-debugging-port=0` and attach to its page target.
     pub fn launch(browser_bin: &str, deadline: Instant) -> Result<Self, String> {
-        let profile_dir = unique_browser_profile_dir("cdp");
+        Self::launch_profile(browser_bin, deadline, false)
+    }
+
+    /// Start a disposable browser with Chromium's sandbox intact for the local test tool.
+    pub fn launch_isolated(browser_bin: &str, deadline: Instant) -> Result<Self, String> {
+        Self::launch_profile(browser_bin, deadline, true)
+    }
+
+    fn launch_profile(browser_bin: &str, deadline: Instant, isolated: bool) -> Result<Self, String> {
+        let profile_dir = unique_browser_profile_dir(if isolated { "browser" } else { "cdp" });
+        if isolated {
+            // Never reopen an old profile after a crash or a reused process id.
+            std::fs::create_dir(&profile_dir)
+                .map_err(|err| format!("Could not create an empty browser profile: {err}"))?;
+        }
         let user_data_arg = format!("--user-data-dir={}", profile_dir.display());
-        let args = [
+        let mut args = vec![
             user_data_arg.as_str(),
             "--headless=new",
             "--disable-gpu",
-            "--no-sandbox",
             "--hide-scrollbars",
             "--disable-dev-shm-usage",
             "--remote-debugging-port=0",
             "--window-size=1280,800",
-            "about:blank",
         ];
+        if isolated {
+            args.extend(["--no-first-run", "--no-default-browser-check",
+                "--disable-background-networking", "--disable-extensions", "--disable-sync"]);
+        } else {
+            args.push("--no-sandbox");
+        }
+        args.push("about:blank");
         let mut guard = HeadlessBrowserGuard::spawn(browser_bin, &args, profile_dir)
             .map_err(|err| format!("failed to spawn headless browser: {err}"))?;
 

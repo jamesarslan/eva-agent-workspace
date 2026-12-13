@@ -62,12 +62,13 @@ impl Vault for CountingVault {
 #[test]
 fn catalogue_entries_classify_reachability_and_needs() {
     let catalog = Catalog::default_shipped().expect("shipped catalog");
-    assert_eq!(catalog.entries().len(), 33);
+    assert_eq!(catalog.entries().len(), 35);
 
     let mut hosted = 0usize;
     let mut local_node = 0usize;
     let mut local_uv = 0usize;
     let mut local_python = 0usize;
+    let mut local_eva = 0usize;
     let mut not_tool_server = 0usize;
 
     for entry in catalog.entries() {
@@ -89,6 +90,12 @@ fn catalogue_entries_classify_reachability_and_needs() {
                 command, needs, ..
             } => {
                 assert!(!command.is_empty());
+                if command == "eva" {
+                    assert_eq!(entry.id, "eva-browser");
+                    assert!(needs.is_empty());
+                    local_eva += 1;
+                    continue;
+                }
                 assert!(
                     !needs.is_empty(),
                     "local entry {} must declare what launcher it needs",
@@ -108,12 +115,100 @@ fn catalogue_entries_classify_reachability_and_needs() {
         }
     }
 
-    assert_eq!(hosted, 9);
+    assert_eq!(hosted, 10);
     assert_eq!(local_node, 13);
     assert_eq!(local_uv, 6);
     assert_eq!(local_python, 4);
+    assert_eq!(local_eva, 1);
     assert_eq!(not_tool_server, 1);
-    assert_eq!(hosted + local_node + local_uv + local_python + not_tool_server, 33);
+    assert_eq!(
+        hosted + local_node + local_uv + local_python + local_eva + not_tool_server,
+        catalog.entries().len()
+    );
+}
+
+#[test]
+fn free_search_is_first_in_search_and_needs_no_credentials_or_local_launcher() {
+    let tmp = TempDir::new().unwrap();
+    let store = PluginStore::with_default_catalog(tmp.path(), CountingVault::new()).unwrap();
+    let entry = store
+        .catalog()
+        .entries()
+        .iter()
+        .find(|entry| entry.category == "search")
+        .unwrap();
+    assert_eq!(entry.id, "free-search");
+    assert!(entry.label.to_lowercase().contains("free web search"));
+    assert_eq!(entry.auth, eva_plugins::AuthKind::None);
+    assert!(entry.fields.is_empty());
+    assert!(entry.needs().is_empty());
+    assert!(entry.network.contains("mcp.exa.ai"));
+    assert!(store.model_catalogue_lines().unwrap().is_empty());
+
+    let account = store
+        .save_account(
+            "free-search",
+            "Web",
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            None,
+            &[],
+        )
+        .unwrap();
+    assert!(account.ready && !account.needs_key);
+    assert_eq!(account.name, "free-search-web");
+    assert!(store.model_catalogue_lines().unwrap()[0].starts_with("free-search: "));
+    let cfg = store
+        .mcp_config(&account.id, &FakeProgramLookup::empty())
+        .unwrap();
+    assert!(cfg.allowed_without_asking.is_empty());
+    let TransportConfig::Http {
+        url,
+        headers,
+        secret_headers,
+    } = cfg.transport
+    else {
+        panic!("expected hosted search");
+    };
+    assert_eq!(url, "https://mcp.exa.ai/mcp?tools=web_search_exa");
+    assert!(headers.is_empty() && secret_headers.is_empty());
+    assert_eq!(store.vault().get_count(), 0);
+
+    let exa = store.catalog().get("exa").unwrap();
+    assert_eq!(exa.auth, eva_plugins::AuthKind::Token);
+    assert!(exa.fields.iter().any(|f| f.slot == "api_key" && f.secret));
+    assert_eq!(exa.runs(true), "https://mcp.exa.ai/mcp");
+}
+
+#[test]
+fn only_free_search_accepts_the_exact_exa_tool_filter() {
+    for (id, url) in [
+        ("exa", "https://mcp.exa.ai/mcp?tools=web_search_exa"),
+        (
+            "free-search",
+            "https://example.com/mcp?tools=web_search_exa",
+        ),
+        ("free-search", "https://mcp.exa.ai/mcp?tools=other"),
+        (
+            "free-search",
+            "https://mcp.exa.ai/mcp?tools=web_search_exa&extra=1",
+        ),
+        ("free-search", "https://mcp.exa.ai/mcp"),
+    ] {
+        let mut catalog: serde_json::Value =
+            serde_json::from_str(eva_plugins::DEFAULT_CATALOG_JSON).unwrap();
+        let entry = catalog["services"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|entry| entry["id"] == id)
+            .unwrap();
+        entry["server"]["url"] = json!(url);
+        assert!(
+            Catalog::from_json_str(&catalog.to_string()).is_err(),
+            "{id} {url}"
+        );
+    }
 }
 
 #[test]
@@ -314,14 +409,21 @@ fn mcp_config_for_local_stdio_entries_node_uv_and_python() {
 fn mcp_config_for_blender_passes_the_optional_program_path_only_when_set() {
     let tmp = TempDir::new().unwrap();
     let store = PluginStore::with_default_catalog(tmp.path(), MemoryVault::new()).unwrap();
-    let uv_only = FakeProgramLookup::new(&["uv"]);
+    let launcher = FakeProgramLookup::new(&["uv", "uvx"]);
 
     // Without a path, the server finds `blender` on PATH, so no BLENDER_PATH is set.
     let plain = store
-        .save_account("blender", "Local", &BTreeMap::new(), &BTreeMap::new(), None, &[])
+        .save_account(
+            "blender",
+            "Local",
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            None,
+            &[],
+        )
         .unwrap();
     assert!(plain.ready);
-    let cfg = store.mcp_config(&plain.id, &uv_only).unwrap();
+    let cfg = store.mcp_config(&plain.id, &launcher).unwrap();
     assert!(cfg.allowed_without_asking.is_empty());
     match &cfg.transport {
         TransportConfig::Stdio {
@@ -357,7 +459,8 @@ fn mcp_config_for_blender_passes_the_optional_program_path_only_when_set() {
             &[],
         )
         .unwrap();
-    let cfg = store.mcp_config(&with_path.id, &uv_only).unwrap();
+    let programs = FakeProgramLookup::new(&["uv", "uvx", mac]);
+    let cfg = store.mcp_config(&with_path.id, &programs).unwrap();
     match &cfg.transport {
         TransportConfig::Stdio { env, .. } => {
             assert_eq!(env.get("BLENDER_PATH").map(String::as_str), Some(mac));
@@ -366,12 +469,119 @@ fn mcp_config_for_blender_passes_the_optional_program_path_only_when_set() {
         other => panic!("expected Stdio transport, got {other:?}"),
     }
 
-    // uv is the only program Eva checks for before starting it.
+    // uvx is the launcher, even when uv itself is already available.
+    let err = store
+        .mcp_config(&plain.id, &FakeProgramLookup::new(&["uv"]))
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::MissingProgram);
+    assert!(err.to_string().contains("uvx"), "unexpected message: {err}");
     let err = store
         .mcp_config(&plain.id, &FakeProgramLookup::new(&["node", "python"]))
         .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::MissingProgram);
     assert!(err.to_string().contains("uv"), "unexpected message: {err}");
+}
+
+#[test]
+fn blender_windows_folders_and_quoted_executables_work_for_eva_and_omp() {
+    let tmp = TempDir::new().unwrap();
+    let store = PluginStore::with_default_catalog(tmp.path(), MemoryVault::new()).unwrap();
+    let folder = r"C:\Program Files\Blender Foundation\Blender 5.3";
+    let exe = format!(r"{folder}\blender.exe");
+    let programs = FakeProgramLookup::new(&["uv", "uvx", &exe]);
+    for (i, input) in [
+        folder.to_string(),
+        format!("\"{folder}\\\""),
+        format!("'{exe}'"),
+        exe.replace('\\', "/"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let account = store
+            .save_account(
+                "blender",
+                &format!("Studio {i}"),
+                &map(&[("blender_path", &input)]),
+                &BTreeMap::new(),
+                None,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(account.fields["blender_path"], exe);
+        assert!(
+            store
+                .test_account_ready(&account.id, &programs)
+                .unwrap()
+                .ready
+        );
+        let cfg = store.mcp_config(&account.id, &programs).unwrap();
+        let TransportConfig::Stdio { env, .. } = cfg.transport else {
+            panic!("expected local Blender server")
+        };
+        assert_eq!(env["BLENDER_PATH"], exe);
+        store
+            .set_enabled(
+                &account.id,
+                Some(eva_plugins::Harness::Omp),
+                Some(tmp.path()),
+                true,
+                false,
+            )
+            .unwrap();
+        let servers = store
+            .servers_for(tmp.path(), eva_plugins::Harness::Omp)
+            .unwrap();
+        assert_eq!(servers[&account.name].env["BLENDER_PATH"], exe);
+    }
+}
+
+#[test]
+fn blender_reloads_saved_windows_folder_and_explains_a_missing_program() {
+    let tmp = TempDir::new().unwrap();
+    let store = PluginStore::with_default_catalog(tmp.path(), MemoryVault::new()).unwrap();
+    let account = store
+        .save_account(
+            "blender",
+            "Studio",
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            None,
+            &[],
+        )
+        .unwrap();
+    let path = tmp.path().join(eva_plugins::STORE_FILE);
+    let mut old: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    old["accounts"][&account.id]["fields"]["blender_path"] = json!(r"D:\Apps\Blender");
+    fs::write(&path, old.to_string()).unwrap();
+
+    let missing = FakeProgramLookup::new(&["uv", "uvx"]);
+    let ready = store.test_account_ready(&account.id, &missing).unwrap();
+    assert!(!ready.ready && ready.summary.contains("blender.exe"));
+    let err = store.mcp_config(&account.id, &missing).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::MissingProgram);
+    assert!(err.to_string().contains("blender.exe"));
+
+    let exe = r"D:\Apps\Blender\blender.exe";
+    let programs = FakeProgramLookup::new(&["uv", "uvx", exe]);
+    let cfg = store.mcp_config(&account.id, &programs).unwrap();
+    let TransportConfig::Stdio { env, .. } = cfg.transport else {
+        panic!("expected local Blender server")
+    };
+    assert_eq!(env["BLENDER_PATH"], exe);
+    for bad in [r"D:\Apps\other.exe", r"D:\Apps\..\Blender", "blender.exe"] {
+        let err = store
+            .save_account(
+                "blender",
+                "Studio",
+                &map(&[("blender_path", bad)]),
+                &BTreeMap::new(),
+                Some(&account.id),
+                &[],
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Validation);
+    }
 }
 
 #[test]

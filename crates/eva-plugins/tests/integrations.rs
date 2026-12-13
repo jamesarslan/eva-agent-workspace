@@ -123,8 +123,12 @@ fn catalog_shipped_is_complete_and_pinned() {
             let Some(ServerTemplate::Stdio { command, args, .. }) = &svc.entry.server else {
                 panic!("expected stdio server for {}", svc.entry.id);
             };
-            assert!(["npx", "uvx", "docker", "python"].contains(&command.as_str()));
-            if command == "python" {
+            assert!(["npx", "uvx", "docker", "python", "eva"].contains(&command.as_str()));
+            if command == "eva" {
+                assert_eq!(svc.entry.id, "eva-browser");
+                assert_eq!(svc.entry.version, "builtin");
+                assert_eq!(args, &["mcp", "browser"]);
+            } else if command == "python" {
                 assert_eq!(svc.entry.version, "builtin");
                 assert!(args[0].starts_with("native_plugins/") && args[0].ends_with(".py"));
             } else {

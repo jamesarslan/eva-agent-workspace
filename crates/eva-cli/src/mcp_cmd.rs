@@ -36,6 +36,8 @@ use crate::eva_data_dir;
 
 #[derive(Subcommand)]
 pub(crate) enum McpAction {
+    /// Serve browser checks for a local web app in an isolated Chromium profile.
+    Browser,
     /// Serve Eva workspace tools and connected plugins over MCP stdio.
     Serve(McpServeArgs),
 }
@@ -1335,6 +1337,7 @@ impl EvaMcpServer {
 pub(crate) fn run_mcp(action: McpAction) -> io::Result<ExitCode> {
     match action {
         McpAction::Serve(args) => run_mcp_serve(args),
+        McpAction::Browser => crate::browser_mcp::serve(),
     }
 }
 
@@ -1360,7 +1363,7 @@ fn run_mcp_serve(args: McpServeArgs) -> io::Result<ExitCode> {
     }
 }
 
-fn tool_def(
+pub(crate) fn tool_def(
     name: &str,
     description: &str,
     input_schema: Value,

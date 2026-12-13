@@ -15,6 +15,7 @@ mod lanes_cmd;
 mod level_cmd;
 mod look_cmd;
 mod machines_cmd;
+mod browser_mcp;
 mod mcp_cmd;
 mod models_cmd;
 mod open_cmd;

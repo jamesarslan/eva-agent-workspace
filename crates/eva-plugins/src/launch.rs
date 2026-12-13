@@ -383,7 +383,7 @@ fn build_server_spec(
             if let Some(opt_args) = option.and_then(|o| o.args.as_ref()) {
                 raw_args.extend(opt_args.iter().cloned());
             }
-            let cmd = command.clone();
+            let cmd = crate::catalog::bundled_command(command);
             if cmd == "python"
                 && raw_args.first().is_some_and(|a| is_native_script(a))
             {
