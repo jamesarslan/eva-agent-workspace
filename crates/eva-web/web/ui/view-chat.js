@@ -10,6 +10,7 @@ import {
   isHeldBack,
   needsAttention,
 } from "./dom.js";
+import { modelConnectionPicker } from "./model-connections.js";
 import {
   buildQuestionBatchCard,
   chip,
@@ -3054,6 +3055,11 @@ export function renderChat(
     // Chat mode, engine selector, multi-questions, live todo strip & quick run composer
     chatMode = "chat",
     chatEngine = "",
+    chatAccounts = null,
+    chatConnection = "",
+    chatReviewProject = null,
+    onChangeChatConnection = null,
+    onChangeReviewProject = null,
     harnessSettings = null,
     pluginsData = null,
     onChangeChatMode = null,
@@ -3382,8 +3388,8 @@ export function renderChat(
       keydown: (ev) => {
         if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
           ev.preventDefault();
-          if (!streaming && ev.target.value.trim()) {
-            onSend(ev.target.value);
+          if (!streaming && !actionBtn.disabled && ev.target.value.trim()) {
+            onSend(ev.target.value, projectSelect.value);
           }
         }
       },
@@ -3421,10 +3427,10 @@ export function renderChat(
         class: "btn sm primary",
         type: "submit",
         id: "chat-send-btn",
-        text: "Send",
+        text: chatConnection ? "Review in Work" : "Send",
       });
 
-  // Lean composer: textarea + one compact footer row ([Project ▾] [Agent ▾] [Open in Work →] [Send/Stop]).
+  // The account picker is available only when this agent and daemon support it.
   const rawEngine = String(
     chatEngine ||
       (harnessSettings && typeof harnessSettings.chat_engine === "string"
@@ -3437,9 +3443,10 @@ export function renderChat(
   const activeEngine = agents.some((a) => a.id === rawEngine) ? rawEngine : agents[0].id;
   const selectedAgent = agents.find((a) => a.id === activeEngine) || agents[0];
 
+  const selectedProject = chatConnection ? chatReviewProject ?? activeProjectId : activeProjectId;
   const allProjects = Array.isArray(projects) ? projects : [];
   const projectOptions = allProjects.filter(
-    (p) => p && p.id && (p.shown !== false || p.id === activeProjectId),
+    (p) => p && p.id && (p.shown !== false || p.id === selectedProject),
   );
   const projectSelect = el(
     "select",
@@ -3451,7 +3458,9 @@ export function renderChat(
       on: {
         change: (ev) => {
           const nextId = ev.target.value || "";
-          if (newDraft || !activeThreadObj) {
+          if (chatConnection) {
+            onChangeReviewProject(nextId);
+          } else if (newDraft || !activeThreadObj) {
             if (onPickNewChatProject) onPickNewChatProject(nextId);
           } else if (onPickThreadProject) {
             onPickThreadProject(activeThreadObj, nextId);
@@ -3459,12 +3468,12 @@ export function renderChat(
         },
       },
     },
-    el("option", { value: "", text: "No project", selected: !activeProjectId }),
+    el("option", { value: "", text: chatConnection ? "Choose project" : "No project", selected: !selectedProject }),
     projectOptions.map((p) =>
       el("option", {
         value: p.id,
         text: p.name || p.folder || p.id,
-        selected: p.id === activeProjectId,
+        selected: p.id === selectedProject,
       }),
     ),
   );
@@ -3485,12 +3494,27 @@ export function renderChat(
     agents.map((eng) =>
       el("option", {
         value: eng.id,
-        text: eng.kind === "cli" && !eng.ready ? eng.label + " (sign-in)" : eng.label,
+        text: eng.kind === "cli" && !eng.ready && !chatConnection ? eng.label + " (sign-in)" : eng.label,
         selected: eng.id === activeEngine,
       }),
     ),
+    ["omp", "freehand"].filter((id) =>
+      chatAccounts?.connection_support?.[id]?.supported === false && !agents.some((eng) => eng.id === id),
+    ).map((id) => el("option", {
+      value: id, disabled: true,
+      text: ENGINE_FALLBACK_LABELS[id] + " · " + (chatAccounts.connection_support[id].detail || "Unavailable"),
+    })),
   );
 
+  const picker = modelConnectionPicker({
+    report: chatAccounts, harness: activeEngine, value: chatConnection, chat: true,
+    locked: Boolean(streaming), onChange: (value) => onChangeChatConnection(value, projectSelect.value),
+  });
+  if (chatConnection && !streaming) {
+    actionBtn.disabled = picker.blocked || !projectSelect.value;
+    actionBtn.setAttribute("aria-describedby", picker.hint.id);
+    if (!projectSelect.value) picker.hint.prepend("Choose a project first. ");
+  }
   const fh = harnessSettings && harnessSettings.freehand ? harnessSettings.freehand : null;
   const freehandMissing = Boolean(activeEngine === "freehand" && fh && fh.available === false);
   const selectedCliNeedsSignIn = Boolean(
@@ -3537,15 +3561,16 @@ export function renderChat(
 
   const footer = el(
     "div",
-    { class: "chat-composer-footer", id: "chat-composer-footer" },
+    { class: "chat-composer-footer" + (chatConnection ? " is-review" : ""), id: "chat-composer-footer" },
     el(
       "div",
       { class: "chat-composer-controls" },
       projectSelect,
       engineSelect,
-      signInNote,
+      picker.select,
+      chatConnection ? null : signInNote,
     ),
-    el("div", { class: "chat-composer-actions" }, openWorkLink, actionBtn),
+    el("div", { class: "chat-composer-actions" }, chatConnection ? null : openWorkLink, actionBtn),
   );
 
   const form = el(
@@ -3556,17 +3581,18 @@ export function renderChat(
       on: {
         submit: (ev) => {
           ev.preventDefault();
-          if (!streaming && input.value.trim()) {
-            onSend(input.value);
+          if (!streaming && !actionBtn.disabled && input.value.trim()) {
+            onSend(input.value, projectSelect.value);
           }
         },
       },
     },
     input,
     footer,
+    picker.hint,
   );
 
-  const noModelBar = buildNoModelBar(lanesData, lanesUnavailable);
+  const noModelBar = chatConnection ? null : buildNoModelBar(lanesData, lanesUnavailable);
 
   view.append(
     el(

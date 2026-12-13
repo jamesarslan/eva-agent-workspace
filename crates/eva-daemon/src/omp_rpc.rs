@@ -1888,7 +1888,26 @@ impl OmpRpcClient {
     /// The event channel closes when OMP closes its output. A frame that cannot be decoded
     /// kills the child (the stream can no longer be trusted); see [`OmpRpcClient::wait_exit`].
     pub async fn spawn_command(
+        std_cmd: std::process::Command,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<NormalizedEvent>), String> {
+        Self::spawn_inner(std_cmd, None).await
+    }
+
+    /// Keep connection-specific diagnostics out of persisted events, even
+    /// when the child fails before completing the handshake.
+    pub(crate) async fn spawn_connected_command(
+        std_cmd: std::process::Command,
+        base: &str,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<NormalizedEvent>), String> {
+        if crate::model_connections::omp::relay_segment(base).is_none() {
+            return Err("Invalid OMP connection address.".into());
+        }
+        Self::spawn_inner(std_cmd, Some(base.to_owned())).await
+    }
+
+    async fn spawn_inner(
         mut std_cmd: std::process::Command,
+        connection: Option<String>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<NormalizedEvent>), String> {
         std_cmd
             .stdin(Stdio::piped())
@@ -1920,11 +1939,15 @@ impl OmpRpcClient {
         let stderr_tail: Arc<StdMutex<VecDeque<String>>> = Arc::new(StdMutex::new(VecDeque::new()));
         let protocol_error: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
 
+        let connected = connection.is_some();
         let stderr_task = stderr.map(|err_pipe| {
             let tail = Arc::clone(&stderr_tail);
             tokio::spawn(async move {
                 let mut lines = BufReader::new(err_pipe).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
+                    if connected {
+                        continue;
+                    }
                     let line: String = line.chars().take(400).collect();
                     if let Ok(mut buf) = tail.lock() {
                         if buf.len() >= STDERR_TAIL_LINES {
@@ -1963,7 +1986,15 @@ impl OmpRpcClient {
                             let Ok(raw) = serde_json::from_str::<Value>(trimmed) else {
                                 continue;
                             };
-                            let frame = match decoder.push(raw) {
+                            let decoded = decoder.push(raw).and_then(|mut frame| {
+                                if let (Some(base), Some(value)) =
+                                    (connection.as_deref(), frame.as_mut())
+                                {
+                                    crate::model_connections::omp::guard_frame(value, base)?;
+                                }
+                                Ok(frame)
+                            });
+                            let frame = match decoded {
                                 Ok(Some(f)) => f,
                                 Ok(None) => continue,
                                 Err(err) => {
@@ -2210,6 +2241,16 @@ impl OmpRpcClient {
 
     pub async fn get_state(&self) -> Result<Value, String> {
         self.request(cmd_get_state).await
+    }
+
+    pub(crate) async fn get_available_models(&self) -> Result<Value, String> {
+        self.request(|id| json!({"id": id, "type": "get_available_models"}))
+            .await
+    }
+
+    pub(crate) async fn get_model_picker(&self) -> Result<Value, String> {
+        self.request(|id| json!({"id": id, "type": "get_model_picker", "limit": 2}))
+            .await
     }
 
     #[allow(dead_code)]

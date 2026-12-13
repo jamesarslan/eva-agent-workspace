@@ -1407,3 +1407,54 @@ button.pick-row.is-selected .choice-radio {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* Named model connections */
+.model-account-intro,
+.model-account-form > p {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+.model-account-row { padding-inline: 0; }
+.model-account-name,
+.model-account-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.model-account-name { margin-bottom: var(--space-1); }
+.model-account-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-5);
+  overflow-wrap: anywhere;
+}
+.model-account-form .model-account-actions { justify-content: flex-end; }
+.model-account-form .field-error { color: var(--danger-text); }
+.model-account-form .field-error:empty { display: none; }
+.model-account-form input { width: 100%; }
+#model-accounts .notice { margin-top: var(--space-4); }
+#model-accounts[aria-busy="true"] .btn { opacity: 0.6; }
+.model-connection-hint { overflow-wrap: anywhere; }
+.model-connection-hint.is-blocked { color: var(--warn-text); }
+.chat-composer .model-connection-hint {
+  margin-top: 0;
+  font-size: var(--text-xs);
+}
+
+@media (max-width: 720px) {
+  .model-account-row { grid-template-columns: auto minmax(0, 1fr); gap: var(--space-3); }
+  .model-account-row .model-account-actions { grid-column: 1 / -1; }
+  .model-account-dialog .btn,
+  #model-accounts .btn { min-height: 44px; }
+  .model-account-dialog .dialog-head { flex-wrap: wrap; }
+}
+
+@media (max-width: 350px) {
+  #model-accounts { padding-inline: var(--space-5); }
+  #model-accounts .panel-head { gap: var(--space-2); }
+  #model-accounts .panel-count { display: none; }
+}

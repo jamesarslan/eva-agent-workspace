@@ -1,0 +1,766 @@
+//! Explicit model connections. Only an OpenRouter API key and the free router are
+//! supported here. No vendor CLI profiles and no implicit provider substitution.
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Json, Response};
+use axum::routing::{delete, get, post};
+use axum::Router;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use eva_plugins::{SystemVault, Vault, VAULT_SERVICE};
+use rusqlite::{params, OptionalExtension};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::config::{EvaConfig, LaneConfig};
+use crate::db::EvaDb;
+use crate::router::ModelPurpose;
+use crate::work_sessions::{HarnessKind, TrustMode};
+use eva_worklevel::WorkLevel;
+
+use crate::work_sessions_api::check_owner;
+
+pub(crate) mod freehand;
+pub(crate) mod omp;
+mod relay;
+pub(crate) use relay::Bridge;
+pub const MODEL: &str = "openrouter/free";
+const ENDPOINT: &str = "https://openrouter.ai/api/v1";
+const EXPIRES: Duration = Duration::from_secs(600);
+const MAX_PENDING: usize = 8;
+const MISSING: &str =
+    "This model connection is unavailable. Reconnect in Models or choose another account.";
+const STORAGE: &str = "Could not update model connections. Nothing was switched.";
+const VAULT: &str = "Cannot open the system credential vault. Unlock it and try again.";
+const LOGIN: &str = "Sign-in expired or cancelled. Start again from Models.";
+const BUSY: &str = "This account changed. Check it in Models and resume the session.";
+const DUPLICATE: &str =
+    "There is already an account with this name. Reconnect it or choose a new name.";
+const BAD_INPUT: &str = "Check the account details and try again.";
+const PROVIDER: &str = "OpenRouter did not respond. Check the connection and try again.";
+const AUTH: &str = "OpenRouter rejected this sign-in. Reconnect in Models.";
+const LIMITED: &str = "OpenRouter reached a limit. Try again later or choose another account.";
+type Result<T> = std::result::Result<T, &'static str>;
+
+/// Never translate a saved preset into a different agent profile, grant more
+/// permissions or remove a project sandbox to make a connection fit.
+pub fn compatible(
+    harness: HarnessKind,
+    preset: &str,
+    advisor: bool,
+    sandbox: bool,
+    trust: TrustMode,
+    level: WorkLevel,
+) -> Result<()> {
+    if sandbox {
+        return Err("This project requires a sandbox. Keep Agent default for this project.");
+    }
+    if advisor || !matches!(preset, "" | "default") {
+        return Err("This model connection requires the default preset with Advisor off. Choose Agent default to keep your preset.");
+    }
+    if trust.required_work_level() > level {
+        return Err("The session exceeds the current safety level. Start a new session.");
+    }
+    match harness{
+        HarnessKind::Omp=>{
+            let (ok,reason)=omp::support();
+            if ok {Ok(())}else{Err(reason)}
+        }
+        HarnessKind::Freehand if !cfg!(unix)=>Err("Run Eva and FreeHand together in Linux or WSL."),
+        HarnessKind::Freehand if trust==TrustMode::ExperiencedEngineer && level==WorkLevel::Turbo=>Ok(()),
+        HarnessKind::Freehand=>Err("FreeHand cannot ask before running commands. Use an agent with approval support at this safety level."),
+        _=>Err("Choose OMP or FreeHand to use a model connection.")
+    }
+}
+
+// The verifier exists in daemon memory for one attempt only. The supported
+// no-callback flow works for a browser and daemon on different computers.
+struct Pending {
+    who: String,
+    target: Target,
+    verifier: String,
+    at: Instant,
+}
+enum Target {
+    New(String),
+    Existing(String, i64),
+}
+
+// Only accept one action at a time. A stale reconnect form must never
+// double as an add, and a cancelled login can contain no credentials.
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Input {
+    Add { label: String, api_key: String },
+    Reconnect { api_key: String },
+    Existing { id: String },
+    New { label: String },
+    Complete { request_id: String, code: String },
+    Cancel { request_id: String },
+    Empty {},
+}
+
+/// Held only in memory. An independently updated CLI lane has no database
+/// generation, so bind its content as well as its name for the live process.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Revision {
+    generation: i64,
+    digest: [u8; 32],
+}
+
+// The per-process loopback address is never part of a user-facing event.
+// Mask the full address and also a path segment quoted on its own.
+fn scrub(frame: &mut Value, base: &str) -> std::result::Result<(), String> {
+    fn visit(value: &mut Value, base: &str, segment: &str) {
+        match value {
+            Value::String(s) if s.contains(segment) => {
+                *s = s.replace(base, "[private]").replace(segment, "[private]")
+            }
+            Value::Array(a) => a.iter_mut().for_each(|v| visit(v, base, segment)),
+            Value::Object(o) => o.retain(|key, v| {
+                visit(v, base, segment);
+                !key.contains(segment)
+            }),
+            _ => {}
+        }
+    }
+    let segment =
+        omp::relay_segment(base).ok_or("Eva could not verify the local model connection.")?;
+    visit(frame, base, segment);
+    Ok(())
+}
+
+fn opaque() -> Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::getrandom(&mut bytes).map_err(|_| STORAGE)?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
+fn account_name(label: &str) -> Result<String> {
+    let name = label.trim();
+    if name.is_empty()
+        || name.chars().count() > 48
+        || name.chars().any(char::is_control)
+        || name.to_ascii_lowercase().starts_with("sk-")
+        || name.to_ascii_lowercase().contains("sk-or-")
+        || name.to_ascii_lowercase().starts_with("bearer ")
+        || name.contains("://")
+        || name
+            .chars()
+            .any(|c| matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+    {
+        return Err("Give this account a short name, such as Personal.");
+    }
+    Ok(name.to_owned())
+}
+
+fn key_valid(key: &str) -> bool {
+    (8..=1024).contains(&key.len()) && key.bytes().all(|c| c.is_ascii_graphic())
+}
+
+fn challenge(verifier: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+}
+
+pub fn init(conn: &rusqlite::Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS model_connections (
+            id TEXT PRIMARY KEY, label TEXT NOT NULL UNIQUE COLLATE NOCASE,
+            generation INTEGER NOT NULL DEFAULT 1
+        );",
+    )
+    .map_err(|_| STORAGE)
+}
+
+trait Provider: Send + Sync {
+    fn check(&self, key: &str) -> Result<()>;
+    fn exchange(&self, code: &str, verifier: &str) -> Result<String>;
+    fn chat(&self, key: &str, body: Value) -> Result<ureq::Response>;
+}
+struct OpenRouter;
+
+fn accept(res: std::result::Result<ureq::Response, ureq::Error>) -> Result<ureq::Response> {
+    match res {
+        Ok(r) if r.status() == 200 => Ok(r),
+        Err(ureq::Error::Status(401 | 403, _)) => Err(AUTH),
+        Err(ureq::Error::Status(402 | 429, _)) => Err(LIMITED),
+        _ => Err(PROVIDER),
+    }
+}
+fn read_json(r: ureq::Response) -> Result<Value> {
+    serde_json::from_reader(r.into_reader().take(65536)).map_err(|_| PROVIDER)
+}
+fn client(timeout: u64) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .redirects(0)
+        .https_only(true)
+        .timeout_connect(Duration::from_secs(7))
+        .timeout(Duration::from_secs(timeout))
+        .build()
+}
+impl Provider for OpenRouter {
+    fn check(&self, key: &str) -> Result<()> {
+        let reply = read_json(accept(
+            client(12)
+                .get(&format!("{ENDPOINT}/key"))
+                .set("Authorization", &format!("Bearer {key}"))
+                .call(),
+        )?)?;
+        if !reply["data"].is_object() {
+            return Err(PROVIDER);
+        }
+        if let Some(t) = reply["data"]["expires_at"].as_str() {
+            if chrono::DateTime::parse_from_rfc3339(t).map_or(true, |v| v <= chrono::Utc::now()) {
+                return Err(AUTH);
+            }
+        }
+        Ok(())
+    }
+    fn exchange(&self, code: &str, verifier: &str) -> Result<String> {
+        let reply = read_json(accept(
+            client(15).post(&format!("{ENDPOINT}/auth/keys")).send_json(
+                json!({"code":code,"code_verifier":verifier,"code_challenge_method":"S256"}),
+            ),
+        )?)?;
+        reply["key"]
+            .as_str()
+            .filter(|k| key_valid(k))
+            .map(str::to_owned)
+            .ok_or(AUTH)
+    }
+    fn chat(&self, key: &str, body: Value) -> Result<ureq::Response> {
+        accept(
+            client(120)
+                .post(&format!("{ENDPOINT}/chat/completions"))
+                .set("Authorization", &format!("Bearer {key}"))
+                .send_json(body),
+        )
+    }
+}
+
+/// Each data directory owns its own opaque system-vault slots. The metadata
+/// table only stores names, immutable IDs and a revision for reconnect races.
+pub struct Accounts {
+    cfg: Arc<EvaConfig>,
+    db: EvaDb,
+    vault: Arc<dyn Vault + Send + Sync>,
+    provider: Arc<dyn Provider>,
+    pending: Mutex<HashMap<String, Pending>>,
+    // Serialize key reads and writes. Remember unreadable slots until the next
+    // explicit check. Listing accounts must never open the OS credential UI.
+    unavailable: Mutex<HashSet<String>>,
+}
+
+fn slot(id: &str) -> String {
+    format!("model-connection:{id}")
+}
+fn managed_id(id: &str) -> bool {
+    id.strip_prefix("mc_")
+        .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+fn eligible_lane(l: &LaneConfig) -> bool {
+    !l.id.is_empty()
+        && l.id.len() <= 96
+        && l.id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+        && l.kind.eq_ignore_ascii_case("openai")
+        && l.enabled
+        && !l.read_only
+        && (l.purposes.is_empty() || l.purposes.contains(&ModelPurpose::Reasoning))
+        && l.base_url.trim_end_matches('/') == ENDPOINT
+        && l.model == MODEL
+        && l.api_key.is_empty()
+        && l.api_key_env.is_empty()
+        && l.api_key_vault == format!("lane:{}", l.id)
+}
+fn configured(cfg: &EvaConfig, name: &str) -> bool {
+    let mut matching = cfg.lanes.iter().filter(|v| v.id == name);
+    matching.next().is_some_and(eligible_lane) && matching.next().is_none()
+}
+fn metadata(id: &str, label: &str, managed: bool, ready: bool) -> Value {
+    json!({"id":id,"label":label,"model":MODEL,"provider":"OpenRouter","billing":"OpenRouter Free · API",
+    "ready":ready,"managed":managed,"detail":if ready {
+        "Account saved. Choose Check to verify it with OpenRouter."
+    } else if managed {
+        "Check this account in Models. Unlock the system vault or reconnect if needed."
+    } else {
+        "Check this connection in Models or review its settings in the CLI."
+    }})
+}
+
+// SQLite's NOCASE handles ASCII only. Do the same Unicode comparison in
+// the preflight and inside the immediate transaction to cover late sign-ins.
+fn unique_name(conn: &rusqlite::Connection, name: &str) -> Result<()> {
+    let folded = name.to_lowercase();
+    let mut list = conn
+        .prepare("SELECT label FROM model_connections")
+        .map_err(|_| STORAGE)?;
+    let names = list
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|_| STORAGE)?;
+    for item in names {
+        if item.map_err(|_| STORAGE)?.to_lowercase() == folded {
+            return Err(DUPLICATE);
+        }
+    }
+    Ok(())
+}
+
+impl Accounts {
+    pub fn new(cfg: Arc<EvaConfig>, db: EvaDb) -> Self {
+        Self {
+            cfg,
+            db,
+            vault: Arc::new(SystemVault::new()),
+            provider: Arc::new(OpenRouter),
+            pending: Mutex::default(),
+            unavailable: Mutex::default(),
+        }
+    }
+
+    fn generation(&self, id: &str) -> Result<i64> {
+        if !managed_id(id) {
+            return Err(MISSING);
+        }
+        self.db
+            .open_conn()
+            .map_err(|_| STORAGE)?
+            .query_row(
+                "SELECT generation FROM model_connections WHERE id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| STORAGE)?
+            .ok_or(MISSING)
+    }
+    fn target(&self, label: &str, id: &str) -> Result<Target> {
+        if id.is_empty() {
+            let name = account_name(label)?;
+            let conn = self.db.open_conn().map_err(|_| STORAGE)?;
+            unique_name(&conn, &name)?;
+            Ok(Target::New(name))
+        } else if label.is_empty() {
+            Ok(Target::Existing(id.to_owned(), self.generation(id)?))
+        } else {
+            Err(BAD_INPUT)
+        }
+    }
+
+    #[cfg(test)]
+    fn secret(&self, id: &str) -> Result<String> {
+        self.current(id).map(|(key, _)| key)
+    }
+    fn lane_settings(&self) -> Result<EvaConfig> {
+        let p = self.db.data_dir().join("eva.toml");
+        let raw = std::fs::read_to_string(&p).map_err(|_| MISSING)?;
+        crate::config::load_config_from_str_checked(&p, &raw)
+            .map(|v| v.config)
+            .map_err(|_| MISSING)
+    }
+    fn current(&self, id: &str) -> Result<(String, Revision)> {
+        let mut unavailable = self.unavailable.lock().map_err(|_| STORAGE)?;
+        let (slot, generation) = if let Some(name) = id.strip_prefix("lane:") {
+            // Read only the original CLI lane. A changed destination or model,
+            // a disabled lane or duplicate ID must never use a cached key.
+            if !configured(&self.cfg, name) || !configured(&self.lane_settings()?, name) {
+                return Err(MISSING);
+            }
+            (id.to_owned(), 0)
+        } else {
+            (slot(id), self.generation(id)?)
+        };
+        let key = match self.vault.get(VAULT_SERVICE, &slot) {
+            Ok(Some(key)) if key_valid(&key) => {
+                unavailable.remove(id);
+                key
+            }
+            result => {
+                unavailable.insert(id.to_owned());
+                return Err(if result.is_err() { VAULT } else { MISSING });
+            }
+        };
+        let revision = Revision {
+            generation,
+            digest: Sha256::digest(key.as_bytes()).into(),
+        };
+        Ok((key, revision))
+    }
+    fn key_for(&self, id: &str, expected: Revision) -> Result<String> {
+        let (key, revision) = self.current(id)?;
+        if revision != expected {
+            return Err(BUSY);
+        }
+        Ok(key)
+    }
+    fn check(&self, id: &str, expected: Option<Revision>) -> Result<Revision> {
+        let (key, revision) = self.current(id)?;
+        if expected.is_some_and(|r| r != revision) {
+            return Err(BUSY);
+        }
+        self.provider.check(&key)?;
+        self.key_for(id, revision)?;
+        Ok(revision)
+    }
+    pub async fn verify(
+        self: &Arc<Self>,
+        id: &str,
+        expected: Option<Revision>,
+    ) -> Result<Revision> {
+        let accounts = self.clone();
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || accounts.check(&id, expected))
+            .await
+            .map_err(|_| PROVIDER)?
+    }
+    fn save(&self, target: Target, key: &str) -> Result<String> {
+        if !key_valid(key) {
+            return Err("Enter the OpenRouter API key in the key field.");
+        }
+        if matches!(&target, Target::New(label) if label.contains(key)) {
+            return Err(BAD_INPUT);
+        }
+        self.provider.check(key)?;
+        let mut unavailable = self.unavailable.lock().map_err(|_| STORAGE)?;
+        let mut conn = self.db.open_conn().map_err(|_| STORAGE)?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| STORAGE)?;
+        let id = match target {
+            Target::New(label) => {
+                unique_name(&tx, &label)?;
+                let id = format!("mc_{}", Uuid::new_v4().simple());
+                tx.execute(
+                    "INSERT INTO model_connections(id,label) VALUES(?1,?2)",
+                    params![id, label],
+                )
+                .map_err(|_| BUSY)?;
+                id
+            }
+            Target::Existing(id, expected) => {
+                let changed = tx.execute(
+                    "UPDATE model_connections SET generation=generation+1 WHERE id=?1 AND generation=?2",
+                    params![id, expected],
+                ).map_err(|_| STORAGE)?;
+                if changed != 1 {
+                    return Err(BUSY);
+                }
+                id
+            }
+        };
+        let name = slot(&id);
+        let old = self.vault.get(VAULT_SERVICE, &name).map_err(|_| VAULT)?;
+        self.vault
+            .put(VAULT_SERVICE, &name, key)
+            .map_err(|_| VAULT)?;
+        if tx.commit().is_err() {
+            let undo = if let Some(value) = old {
+                self.vault.put(VAULT_SERVICE, &name, &value)
+            } else {
+                self.vault.delete(VAULT_SERVICE, &name)
+            };
+            return Err(if undo.is_ok() {
+                STORAGE
+            } else {
+                "Account update failed. Check this account in Models before using it."
+            });
+        }
+        unavailable.remove(&id);
+        Ok(id)
+    }
+    fn remove(&self, id: &str) -> Result<()> {
+        let mut unavailable = self.unavailable.lock().map_err(|_| STORAGE)?;
+        self.generation(id)?;
+        let mut conn = self.db.open_conn().map_err(|_| STORAGE)?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| STORAGE)?;
+        if tx
+            .execute("DELETE FROM model_connections WHERE id=?1", [id])
+            .map_err(|_| STORAGE)?
+            != 1
+        {
+            return Err(MISSING);
+        }
+        let name = slot(id);
+        if self.vault.has(VAULT_SERVICE, &name).map_err(|_| VAULT)? {
+            self.vault.delete(VAULT_SERVICE, &name).map_err(|_| VAULT)?;
+        }
+        tx.commit().map_err(|_| STORAGE)?;
+        unavailable.remove(id);
+        Ok(())
+    }
+
+    fn report(&self) -> Result<Value> {
+        // Even Vault::has can read a password on some systems. This is a
+        // snapshot of configured accounts, never an authorization decision.
+        let unavailable = self.unavailable.lock().map_err(|_| STORAGE)?.clone();
+        let conn = self.db.open_conn().map_err(|_| STORAGE)?;
+        let mut stmt = conn
+            .prepare("SELECT id,label FROM model_connections ORDER BY label COLLATE NOCASE")
+            .map_err(|_| STORAGE)?;
+        let mut entries = Vec::new();
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|_| STORAGE)?;
+        for row in rows {
+            let (id, label) = row.map_err(|_| STORAGE)?;
+            if managed_id(&id) {
+                let ready = !unavailable.contains(&id);
+                entries.push(metadata(&id, &label, true, ready));
+            }
+        }
+        let mut fresh = None;
+        for lane in self.cfg.lanes.iter().filter(|v| eligible_lane(v)) {
+            let id = format!("lane:{}", lane.id);
+            let name = if lane.label.is_empty() {
+                &lane.id
+            } else {
+                &lane.label
+            };
+            let disk = fresh.get_or_insert_with(|| self.lane_settings());
+            let ready = configured(&self.cfg, &lane.id)
+                && disk.as_ref().is_ok_and(|cfg| configured(cfg, &lane.id))
+                && !unavailable.contains(&id);
+            entries.push(metadata(&id, name, false, ready));
+        }
+        let (omp, omp_reason) = match omp::resolve_bin(&crate::route::BinEnv::from_process(), None)
+        {
+            Ok(_) => omp::support(),
+            Err(reason) => (false, reason),
+        };
+        let available = crate::freehand_chat::resolve_freehand_bin(&self.cfg.freehand).is_some();
+        let turbo =
+            eva_worklevel::current_level(&self.db.data_dir()) == eva_worklevel::WorkLevel::Turbo;
+        let fh = cfg!(unix) && available && turbo;
+        let freehand_reason = if !cfg!(unix) {
+            "Run Eva and FreeHand together in Linux or WSL."
+        } else if !available {
+            "Install FreeHand on the computer running Eva."
+        } else if !turbo {
+            "FreeHand runs commands without approval. Use an agent with approval support at this safety level."
+        } else {
+            "Uses a separate FreeHand session. FreeHand runs commands without asking for approval."
+        };
+        Ok(json!({"model_connections":entries,"connection_support":{
+            "omp":{"supported":omp,"detail":omp_reason},
+            "freehand":{"supported":fh,"detail":freehand_reason}
+        }}))
+    }
+    pub async fn describe(self: &Arc<Self>) -> Result<Value> {
+        let me = self.clone();
+        tokio::task::spawn_blocking(move || me.report())
+            .await
+            .map_err(|_| STORAGE)?
+    }
+    fn begin(&self, who: &str, target: Target) -> Result<Value> {
+        let mut all = self.pending.lock().map_err(|_| STORAGE)?;
+        all.retain(|_, p| p.at.elapsed() < EXPIRES);
+        if all.len() >= MAX_PENDING {
+            return Err("Finish or cancel a pending sign-in before starting another.");
+        }
+        let verifier = opaque()?;
+        let url = format!(
+            "https://openrouter.ai/auth?code_challenge={}&code_challenge_method=S256",
+            challenge(&verifier)
+        );
+        let id = Uuid::new_v4().simple().to_string();
+        all.insert(
+            id.clone(),
+            Pending {
+                who: who.into(),
+                target,
+                verifier,
+                at: Instant::now(),
+            },
+        );
+        Ok(json!({"request_id":id,"url":url,"expires_in":EXPIRES.as_secs()}))
+    }
+    fn take(&self, who: &str, id: &str) -> Result<Pending> {
+        let mut all = self.pending.lock().map_err(|_| STORAGE)?;
+        all.retain(|_, p| p.at.elapsed() < EXPIRES);
+        if !all.get(id).is_some_and(|p| p.who == who) {
+            return Err(LOGIN);
+        }
+        all.remove(id).ok_or(LOGIN)
+    }
+    fn change(&self, who: &str, action: Action, bytes: &[u8]) -> Result<Value> {
+        let input = if bytes.is_empty() {
+            Input::Empty {}
+        } else {
+            if bytes.iter().find(|c| !c.is_ascii_whitespace()) != Some(&b'{') {
+                return Err(BAD_INPUT);
+            }
+            serde_json::from_slice(bytes).map_err(|_| BAD_INPUT)?
+        };
+        let (event, id) = match (action, input) {
+            (Action::Add, Input::Add { label, api_key }) => {
+                let target = self.target(&label, "")?;
+                ("model_connection_added", self.save(target, api_key.trim())?)
+            }
+            (Action::Reconnect(id), Input::Reconnect { api_key }) => {
+                let target = self.target("", &id)?;
+                (
+                    "model_connection_reconnected",
+                    self.save(target, api_key.trim())?,
+                )
+            }
+            (Action::Remove(id), Input::Empty {}) => {
+                self.remove(&id)?;
+                ("model_connection_removed", id)
+            }
+            (Action::Check(id), Input::Empty {}) => {
+                self.check(&id, None)?;
+                return Ok(
+                    json!({"ok":true,"detail":"OpenRouter accepted this API key. Model availability can change."}),
+                );
+            }
+            (Action::Authorize, Input::Existing { id }) => {
+                return self.begin(who, self.target("", &id)?)
+            }
+            (Action::Authorize, Input::New { label }) => {
+                return self.begin(who, self.target(&label, "")?)
+            }
+            (Action::Cancel, Input::Cancel { request_id }) => {
+                self.take(who, &request_id)?;
+                return Ok(json!({"ok":true}));
+            }
+            (Action::Complete, Input::Complete { request_id, code }) => {
+                let code = code.trim();
+                if code.is_empty()
+                    || code.len() > 2048
+                    || code.contains("://")
+                    || !code.bytes().all(|b| b.is_ascii_graphic())
+                {
+                    return Err(BAD_INPUT);
+                }
+                let pending = self.take(who, &request_id)?;
+                let key = self.provider.exchange(code, &pending.verifier)?;
+                let update = matches!(&pending.target, Target::Existing(..));
+                (
+                    if update {
+                        "model_connection_reconnected"
+                    } else {
+                        "model_connection_added"
+                    },
+                    self.save(pending.target, &key)?,
+                )
+            }
+            _ => return Err(BAD_INPUT),
+        };
+        self.db.append_audit(who, event, &format!("id={id}"));
+        Ok(json!({"ok":true,"id":id}))
+    }
+}
+
+enum Action {
+    Add,
+    Authorize,
+    Complete,
+    Cancel,
+    Reconnect(String),
+    Check(String),
+    Remove(String),
+}
+fn response(result: Result<Value>) -> Response {
+    let (status, value) = match result {
+        Ok(v) => (StatusCode::OK, v),
+        Err(message) => {
+            let (s, c) = match message {
+                LOGIN => (StatusCode::GONE, "authorization_expired"),
+                AUTH => (StatusCode::UNPROCESSABLE_ENTITY, "reconnect_required"),
+                MISSING => (StatusCode::CONFLICT, "model_unavailable"),
+                LIMITED => (StatusCode::TOO_MANY_REQUESTS, "model_limited"),
+                VAULT | STORAGE => (StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable"),
+                PROVIDER => (StatusCode::BAD_GATEWAY, "provider_unavailable"),
+                BUSY => (StatusCode::CONFLICT, "account_changed"),
+                _ => (StatusCode::BAD_REQUEST, "invalid_connection"),
+            };
+            (s, json!({"error":message,"code":c}))
+        }
+    };
+    (status, [("cache-control", "no-store")], Json(value)).into_response()
+}
+fn forbidden(mut r: Response) -> Response {
+    r.headers_mut().insert(
+        "cache-control",
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    r
+}
+async fn list(State(s): State<Arc<Accounts>>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_owner(&s.cfg, &headers) {
+        return forbidden(r);
+    }
+    response(s.describe().await)
+}
+async fn act(s: Arc<Accounts>, headers: HeaderMap, bytes: Bytes, a: Action) -> Response {
+    let who = match check_owner(&s.cfg, &headers) {
+        Ok(actor) => actor.to_ascii_lowercase(),
+        Err(r) => return forbidden(r),
+    };
+    if !bytes.is_empty()
+        && !headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| {
+                s.split(';')
+                    .next()
+                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("application/json"))
+            })
+    {
+        return response(Err(BAD_INPUT));
+    }
+    response(
+        tokio::task::spawn_blocking(move || s.change(&who, a, &bytes))
+            .await
+            .unwrap_or(Err(STORAGE)),
+    )
+}
+
+pub fn routes<S: Clone + Send + Sync + 'static>(s: Arc<Accounts>) -> Router<S> {
+    let inner = Router::new()
+        .route(
+            "/authorize",
+            post(|State(s), h, b| act(s, h, b, Action::Authorize)),
+        )
+        .route(
+            "/complete",
+            post(|State(s), h, b| act(s, h, b, Action::Complete)),
+        )
+        .route(
+            "/cancel",
+            post(|State(s), h, b| act(s, h, b, Action::Cancel)),
+        )
+        .route(
+            "/{id}/reconnect",
+            post(|State(s), h, Path(id), b| act(s, h, b, Action::Reconnect(id))),
+        )
+        .route(
+            "/{id}/check",
+            post(|State(s), h, Path(id), b| act(s, h, b, Action::Check(id))),
+        )
+        .route(
+            "/{id}",
+            delete(|State(s), h, Path(id), b| act(s, h, b, Action::Remove(id))),
+        );
+    Router::new()
+        .route(
+            "/api/local/model-connections",
+            get(list).post(|State(s), h, b| act(s, h, b, Action::Add)),
+        )
+        .nest("/api/local/model-connections", inner)
+        .layer(DefaultBodyLimit::max(8192))
+        .with_state(s)
+}
+
+#[cfg(test)]
+mod tests;

@@ -194,6 +194,7 @@ export async function request(
     signal = undefined,
     skipAuth = false,
     suppressUnauthorized = false,
+    redirect = "follow",
   } = {},
 ) {
   const hasBody = body !== undefined;
@@ -205,6 +206,7 @@ export async function request(
     response = await fetch(path, {
       method,
       headers,
+      redirect,
       body: hasBody ? JSON.stringify(body) : undefined,
       signal,
       credentials: "same-origin",
@@ -1235,6 +1237,34 @@ export async function triggerArtifactDownload(artifactUrl, filename = "download"
 export function fetchLocalPresets({ signal } = {}) {
   return request("/api/local/presets", { signal });
 }
+
+const connectionPath = "/api/local/model-connections";
+
+export function fetchModelConnections({ signal } = {}) {
+  return request(connectionPath, { signal });
+}
+
+// Credentials go only in request bodies to Eva. Never follow a redirect with one.
+function connectionPost(suffix, body) {
+  return request(connectionPath + suffix, { method: "POST", body, redirect: "error" });
+}
+
+export const addModelConnection = (label, apiKey) => connectionPost("", { label, api_key: apiKey });
+export const reconnectModelConnection = (id, apiKey) =>
+  connectionPost("/" + encodeURIComponent(id) + "/reconnect", { api_key: apiKey });
+export const checkModelConnection = (id) => connectionPost("/" + encodeURIComponent(id) + "/check", {});
+export const removeModelConnection = (id) =>
+  request(connectionPath + "/" + encodeURIComponent(id), { method: "DELETE", redirect: "error" });
+export async function authorizeModelConnection(target) {
+  const revision = sessionRevision;
+  const result = await connectionPost("/authorize", target);
+  // A response from a previous sign-in cannot be completed or cancelled
+  // under the new account. The daemon expires unclaimed requests.
+  return revision === sessionRevision ? result : null;
+}
+export const completeModelConnection = (requestId, code) =>
+  connectionPost("/complete", { request_id: requestId, code });
+export const cancelModelConnection = (requestId) => connectionPost("/cancel", { request_id: requestId });
 
 export function fetchWorkSessions({ signal, activity = false } = {}) {
   return request("/api/local/work-sessions" + (activity ? "?activity=true" : ""), { signal });

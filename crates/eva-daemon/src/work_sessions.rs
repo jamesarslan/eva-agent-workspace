@@ -32,6 +32,7 @@ use uuid::Uuid;
 use crate::config::EvaConfig;
 use crate::db::{now_iso, EvaDb};
 use crate::freehand_chat::resolve_cli_bin;
+use crate::model_connections::{self, Accounts, Bridge};
 use crate::omp_rpc::{
     build_omp_rpc_args, pick_approval_option, todo_event_from_state, AskAnswer,
     ExtensionUiResponse, FormField, NormalizedEvent, OmpLaunchOptions, OmpRpcClient,
@@ -305,6 +306,8 @@ pub struct WorkSession {
     pub cwd: String,
     pub harness: String,
     pub preset: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model_connection: String,
     pub trust_mode: String,
     pub advisor: bool,
     pub worktree: bool,
@@ -347,6 +350,8 @@ pub struct WorkSessionProfile {
     pub project_id: String,
     pub harness: String,
     pub preset: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model_connection: String,
     pub trust_mode: String,
     pub advisor: bool,
     pub worktree: bool,
@@ -467,6 +472,9 @@ pub struct CreateWorkSessionRequest {
     pub harness: Option<String>,
     #[serde(default)]
     pub preset: Option<String>,
+    /// Omit to use the project's choice for the same agent. "" explicitly clears it.
+    #[serde(default)]
+    pub model_connection: Option<String>,
     #[serde(default, alias = "trust")]
     pub trust_mode: Option<String>,
     #[serde(default)]
@@ -605,6 +613,25 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
         );",
     )
     .map_err(|e| format!("SQLite work_sessions schema failed: {e}"))?;
+    for table in ["work_sessions", "work_session_profiles"] {
+        let has_column: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name='model_connection')",
+                [table],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if !has_column {
+            conn.execute(
+                &format!(
+                    "ALTER TABLE {table} ADD COLUMN model_connection TEXT NOT NULL DEFAULT ''"
+                ),
+                [],
+            )
+            .map_err(|e| format!("Could not add project model connection: {e}"))?;
+        }
+    }
+    model_connections::init(conn)?;
     Ok(())
 }
 
@@ -915,6 +942,7 @@ fn row_to_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkSession> {
         created_at: r.get(15)?,
         updated_at: r.get(16)?,
         ended_at: r.get(17)?,
+        model_connection: r.get(18)?,
         capabilities: caps,
         live: false,
         resumable: false,
@@ -962,7 +990,7 @@ fn not_resumable_reason(s: &WorkSession) -> String {
 
 const SESSION_SELECT: &str = "SELECT id, project_id, project_name, cwd, harness, preset, trust_mode,
         advisor, worktree, sandbox_enabled, sandbox_backend, status, harness_session_id,
-        title, last_error, created_at, updated_at, ended_at
+        title, last_error, created_at, updated_at, ended_at, model_connection
     FROM work_sessions";
 
 pub fn db_list_sessions(db: &EvaDb, limit: usize) -> Result<Vec<WorkSession>, String> {
@@ -1093,7 +1121,7 @@ fn db_has_prior_turns(db: &EvaDb, session_id: &str) -> bool {
 pub fn db_get_profile(db: &EvaDb, project_id: &str) -> Result<Option<WorkSessionProfile>, String> {
     let conn = db.open_conn()?;
     conn.query_row(
-        "SELECT project_id, harness, preset, trust_mode, advisor, worktree, updated_at
+        "SELECT project_id, harness, preset, trust_mode, advisor, worktree, updated_at, model_connection
          FROM work_session_profiles WHERE project_id = ?1",
         params![project_id],
         |r| {
@@ -1105,6 +1133,7 @@ pub fn db_get_profile(db: &EvaDb, project_id: &str) -> Result<Option<WorkSession
                 advisor: r.get::<_, i64>(4)? != 0,
                 worktree: r.get::<_, i64>(5)? != 0,
                 updated_at: r.get(6)?,
+                model_connection: r.get(7)?,
             })
         },
     )
@@ -1116,7 +1145,7 @@ pub fn db_list_profiles(db: &EvaDb) -> Result<HashMap<String, WorkSessionProfile
     let conn = db.open_conn()?;
     let mut stmt = conn
         .prepare(
-            "SELECT project_id, harness, preset, trust_mode, advisor, worktree, updated_at
+            "SELECT project_id, harness, preset, trust_mode, advisor, worktree, updated_at, model_connection
              FROM work_session_profiles",
         )
         .map_err(|e| e.to_string())?;
@@ -1130,6 +1159,7 @@ pub fn db_list_profiles(db: &EvaDb) -> Result<HashMap<String, WorkSessionProfile
                 advisor: r.get::<_, i64>(4)? != 0,
                 worktree: r.get::<_, i64>(5)? != 0,
                 updated_at: r.get(6)?,
+                model_connection: r.get(7)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -1144,8 +1174,8 @@ fn db_save_profile(db: &EvaDb, profile: &WorkSessionProfile) -> Result<(), Strin
     let conn = db.open_conn()?;
     conn.execute(
         "INSERT OR REPLACE INTO work_session_profiles
-            (project_id, harness, preset, trust_mode, advisor, worktree, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            (project_id, harness, preset, trust_mode, advisor, worktree, updated_at, model_connection)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             profile.project_id,
             profile.harness,
@@ -1154,6 +1184,7 @@ fn db_save_profile(db: &EvaDb, profile: &WorkSessionProfile) -> Result<(), Strin
             i64::from(profile.advisor),
             i64::from(profile.worktree),
             profile.updated_at,
+            profile.model_connection,
         ],
     )
     .map_err(|e| e.to_string())?;
@@ -1195,6 +1226,8 @@ pub struct LiveWorkSession {
     pub cwd: PathBuf,
     pub harness: HarnessKind,
     pub preset: String,
+    pub model_connection: String,
+    bridge: std::sync::OnceLock<Bridge>,
     pub trust_mode: TrustMode,
     pub advisor: bool,
     pub worktree: bool,
@@ -1744,6 +1777,7 @@ pub fn inspect_git_status(folder: &Path) -> (Option<String>, Option<bool>) {
 
 /// Persistent daemon manager for interactive Work Sessions across all harnesses.
 pub struct WorkSessionManager {
+    pub(crate) accounts: Arc<Accounts>,
     cfg: Arc<EvaConfig>,
     db: EvaDb,
     live: StdMutex<HashMap<String, Arc<LiveWorkSession>>>,
@@ -1756,6 +1790,7 @@ pub struct WorkSessionManager {
 impl WorkSessionManager {
     pub fn new(cfg: Arc<EvaConfig>, db: EvaDb) -> Self {
         Self {
+            accounts: Arc::new(Accounts::new(Arc::clone(&cfg), db.clone())),
             cfg,
             db,
             live: StdMutex::new(HashMap::new()),
@@ -1812,6 +1847,9 @@ impl WorkSessionManager {
         exit_code: Option<i32>,
         stderr: &[String],
     ) {
+        if let Some(b) = live.bridge.get() {
+            b.close();
+        }
         *live.driver.lock().await = None;
         live.mark_failed(reason, exit_code, stderr);
         self.remove_live(live);
@@ -1837,6 +1875,8 @@ impl WorkSessionManager {
             cwd: PathBuf::from(&row.cwd),
             harness,
             preset: row.preset.clone(),
+            model_connection: row.model_connection.clone(),
+            bridge: std::sync::OnceLock::new(),
             trust_mode,
             advisor: row.advisor,
             worktree: row.worktree,
@@ -2165,6 +2205,48 @@ impl WorkSessionManager {
             .or_else(|| saved_profile.as_ref().map(|p| p.worktree))
             .unwrap_or(false);
 
+        let model_connection = req
+            .model_connection
+            .clone()
+            .or_else(|| {
+                saved_profile
+                    .as_ref()
+                    .filter(|p| p.harness == harness.as_str())
+                    .map(|p| p.model_connection.clone())
+            })
+            .unwrap_or_default();
+        let revision = if !model_connection.is_empty() {
+            if req
+                .prompt
+                .as_deref()
+                .is_some_and(|s| s.trim_start().starts_with('/'))
+            {
+                return Err(WorkSessionError::bad_request("model_command", "Use a plain message for a pinned connection. Run slash commands with Agent default."));
+            }
+            if req.resume_session_id.is_some() {
+                return Err(WorkSessionError::bad_request(
+                    "model_session",
+                    "Use Resume on the original Eva session.",
+                ));
+            }
+            model_connections::compatible(
+                harness,
+                &preset,
+                advisor,
+                sandbox_enabled,
+                trust_mode,
+                work_level,
+            )
+            .map_err(|m| WorkSessionError::bad_request("model_incompatible", m))?;
+            Some(
+                self.accounts
+                    .verify(&model_connection, None)
+                    .await
+                    .map_err(|m| WorkSessionError::conflict("model_unavailable", m))?,
+            )
+        } else {
+            None
+        };
         let id = format!("ws_{}", &Uuid::new_v4().simple().to_string()[..10]);
         let effective_cwd = if worktree {
             create_git_worktree(&base_cwd, &self.db.data_dir(), &id)
@@ -2219,8 +2301,8 @@ impl WorkSessionManager {
                 "INSERT INTO work_sessions
                     (id, project_id, project_name, cwd, harness, preset, trust_mode, advisor, worktree,
                      sandbox_enabled, sandbox_backend, status, harness_session_id, title, last_error,
-                     created_at, updated_at, ended_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'starting', ?12, ?13, NULL, ?14, ?14, NULL)",
+                     created_at, updated_at, ended_at,model_connection)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'starting', ?12, ?13, NULL, ?14, ?14, NULL, ?15)",
                 params![
                     id,
                     project_id,
@@ -2236,6 +2318,7 @@ impl WorkSessionManager {
                     initial_hsid,
                     title,
                     now,
+                    model_connection,
                 ],
             )
             .map_err(|e| WorkSessionError::Internal(format!("Failed saving work session: {e}")))?;
@@ -2269,7 +2352,7 @@ impl WorkSessionManager {
         // Start harness driver.
         self.insert_live(&live);
         if let Err(err) = self
-            .start_driver(&live, req.resume_session_id.as_deref(), false)
+            .start_driver(&live, req.resume_session_id.as_deref(), false, revision)
             .await
         {
             live.mark_failed(&err, None, &[]);
@@ -2277,21 +2360,6 @@ impl WorkSessionManager {
             return Err(WorkSessionError::conflict("driver_start_failed", err));
         }
 
-        // A failed launch must not replace the project's last working profile.
-        if let Some(ref pid) = project_id {
-            let _ = db_save_profile(
-                &self.db,
-                &WorkSessionProfile {
-                    project_id: pid.clone(),
-                    harness: harness.as_str().to_string(),
-                    preset: preset.clone(),
-                    trust_mode: trust_mode.as_str().to_string(),
-                    advisor,
-                    worktree,
-                    updated_at: now,
-                },
-            );
-        }
         live.set_status_text("idle", Some("Session ready"), None);
         live.append_event(
             "status",
@@ -2316,6 +2384,23 @@ impl WorkSessionManager {
             let _ = self
                 .send_input(actor, &id, "send", prompt, None)
                 .await?;
+        }
+
+        // A failed launch must not replace the project's last working profile.
+        if let Some(ref pid) = project_id.filter(|_| live.is_live()) {
+            let _ = db_save_profile(
+                &self.db,
+                &WorkSessionProfile {
+                    project_id: pid.clone(),
+                    harness: harness.as_str().to_string(),
+                    preset: preset.clone(),
+                    model_connection: model_connection.clone(),
+                    trust_mode: trust_mode.as_str().to_string(),
+                    advisor,
+                    worktree,
+                    updated_at: now,
+                },
+            );
         }
 
         self.get_session(&id)
@@ -2378,7 +2463,7 @@ impl WorkSessionManager {
         let live = self.build_live(&row)?;
         live.set_status_text("starting", Some("Resuming the session"), None);
         self.insert_live(&live);
-        if let Err(err) = self.start_driver(&live, None, true).await {
+        if let Err(err) = self.start_driver(&live, None, true, None).await {
             live.mark_failed(&err, None, &[]);
             self.remove_live(&live);
             return Err(WorkSessionError::conflict("driver_start_failed", err));
@@ -2399,6 +2484,7 @@ impl WorkSessionManager {
         live: &Arc<LiveWorkSession>,
         resume_session_id: Option<&str>,
         resuming: bool,
+        verified: Option<model_connections::Revision>,
     ) -> Result<(), String> {
         let work_level = self.current_work_level();
         let env = BinEnv::from_process();
@@ -2408,24 +2494,75 @@ impl WorkSessionManager {
             .ok()
             .and_then(|g| g.harness_session_id.clone());
         let prior_turns = resuming && db_has_prior_turns(&self.db, &live.id);
+        let mut bridge = if live.model_connection.is_empty() {
+            None
+        } else {
+            model_connections::compatible(
+                live.harness,
+                &live.preset,
+                live.advisor,
+                live.sandbox_enabled,
+                live.trust_mode,
+                work_level,
+            )?;
+            let revision = match verified {
+                Some(r) => r,
+                None => self.accounts.verify(&live.model_connection, None).await?,
+            };
+            let b = Bridge::start_verified(
+                Arc::clone(&self.accounts),
+                &live.model_connection,
+                &live.id,
+                live.harness,
+                revision,
+            )
+            .await?;
+            let project = live
+                .cwd
+                .canonicalize()
+                .map_err(|_| "The project folder is unavailable.")?;
+            if b.home.starts_with(&project) || project.starts_with(&b.home) {
+                return Err(
+                    "Choose a project folder separate from Eva's private session files.".into(),
+                );
+            }
+            if !live.is_live() {
+                return Err("This session stopped before the agent was ready.".into());
+            }
+            Some(b)
+        };
 
         match live.harness {
             HarnessKind::Omp => {
-                let bin = self.harness_bin(&env, "omp").ok_or_else(|| {
-                    "OMP CLI (`omp`) is not installed on this computer.".to_string()
-                })?;
+                let bin = if bridge.is_some() {
+                    let injected = self
+                        .bin_overrides
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get("omp").cloned());
+                    model_connections::omp::resolve_bin(&env, injected)?
+                } else {
+                    self.harness_bin(&env, "omp").ok_or_else(|| {
+                        "OMP CLI (`omp`) is not installed on this computer.".to_string()
+                    })?
+                };
                 let opts = OmpLaunchOptions {
                     cwd: live.cwd.clone(),
-                    preset: (!live.preset.is_empty()).then(|| live.preset.clone()),
+                    preset: (!live.preset.is_empty() && bridge.is_none())
+                        .then(|| live.preset.clone()),
                     advisor: live.advisor,
                     // Always run OMP in `always-ask` so Eva's Policy Engine governs and audits every tool approval!
                     approval_mode: "always-ask".to_string(),
                     // `--session-id <stored id>` reopens the session, or starts one under it.
-                    session_id: if resume_session_id.is_none() { hsid } else { None },
+                    session_id: if resume_session_id.is_none() {
+                        hsid.clone()
+                    } else {
+                        None
+                    },
                     resume_session_id: resume_session_id.map(str::to_string),
                 };
                 let args = build_omp_rpc_args(&opts);
-                let cmd = build_sandboxed_command(
+                let mut cmd = build_sandboxed_command(
                     &bin,
                     &args,
                     &live.cwd,
@@ -2433,8 +2570,42 @@ impl WorkSessionManager {
                     "omp",
                     work_level,
                 )?;
-                let (client, ev_rx) = OmpRpcClient::spawn_command(cmd).await?;
+                let (client, ev_rx) = if let Some(b) = bridge.as_mut() {
+                    b.run = Some(model_connections::omp::prepare(
+                        &mut cmd,
+                        &b.home,
+                        &b.base,
+                        &live.cwd,
+                        &live.preset,
+                        live.advisor,
+                    )?);
+                    OmpRpcClient::spawn_connected_command(cmd, &b.base).await?
+                } else {
+                    OmpRpcClient::spawn_command(cmd).await?
+                };
                 let client = Arc::new(client);
+                let initial_state = if let Some(b) = bridge {
+                    let state =
+                        match model_connections::omp::verify(&client, &b.base, hsid.as_deref())
+                            .await
+                        {
+                            Ok(state) => state,
+                            Err(e) => {
+                                client.kill().await;
+                                return Err(e);
+                            }
+                        };
+                    if prior_turns && state["messageCount"].as_u64().unwrap_or(0) == 0 {
+                        client.kill().await;
+                        return Err("The original OMP conversation could not be verified. No prompt was sent.".into());
+                    }
+                    live.bridge
+                        .set(b)
+                        .map_err(|_| "This model connection is already in use.")?;
+                    Some(state)
+                } else {
+                    client.get_state().await.ok()
+                };
                 live.append_event(
                     "status",
                     json!({
@@ -2445,7 +2616,7 @@ impl WorkSessionManager {
                 );
 
                 // Fetch initial state (e.g. sessionId and todoPhases on resume).
-                if let Ok(state_data) = client.get_state().await {
+                if let Some(state_data) = initial_state {
                     if let Some(sid) = state_data.get("sessionId").and_then(Value::as_str) {
                         if !sid.is_empty() {
                             live.set_harness_session_id(sid.to_string());
@@ -2472,7 +2643,14 @@ impl WorkSessionManager {
                     }
                 }
 
-                *live.driver.lock().await = Some(DriverControl::Omp(Arc::clone(&client)));
+                {
+                    let mut driver = live.driver.lock().await;
+                    if !live.is_live() {
+                        client.kill().await;
+                        return Err("This session ended before OMP was ready.".into());
+                    }
+                    *driver = Some(DriverControl::Omp(Arc::clone(&client)));
+                }
                 self.spawn_omp_event_pump(Arc::clone(live), client, ev_rx);
                 Ok(())
             }
@@ -2489,6 +2667,11 @@ impl WorkSessionManager {
                 } else {
                     resume_session_id.map(str::to_string)
                 };
+                if let Some(b) = bridge {
+                    live.bridge
+                        .set(b)
+                        .map_err(|_| "This model connection is already in use.")?;
+                }
                 self.start_freehand_persistent_driver(live, bin, load_id.as_deref())
                     .await
             }
@@ -2529,6 +2712,13 @@ impl WorkSessionManager {
         let mgr = Arc::clone(self);
         tokio::spawn(async move {
             while let Some(ev) = ev_rx.recv().await {
+                if let Some(reason) = live.bridge.get().and_then(Bridge::reason) {
+                    if live.status() != "ended" {
+                        client.kill().await;
+                        mgr.handle_harness_exit(&live, reason, None, &[]).await;
+                    }
+                    return;
+                }
                 match ev.kind.as_str() {
                     "approval_request" => {
                         let req_id = ev
@@ -2803,6 +2993,9 @@ impl WorkSessionManager {
                         // The turn_end row compacts this step's streamed text first.
                         live.append_event("turn_end", ev.payload);
                         if terminal {
+                            if let Some(bridge) = live.bridge.get() {
+                                bridge.disable();
+                            }
                             if let Ok(mut g) = live.inner.lock() {
                                 g.running_turn = false;
                             }
@@ -2821,6 +3014,12 @@ impl WorkSessionManager {
                 return;
             }
             let reason = match exit.protocol_error.as_deref() {
+                _ if live.bridge.get().and_then(Bridge::reason).is_some() => live
+                    .bridge
+                    .get()
+                    .and_then(Bridge::reason)
+                    .unwrap_or("Connection paused.")
+                    .to_owned(),
                 Some(err) => format!("Eva could not read the agent's output and stopped it: {err}"),
                 None => describe_exit("omp", exit.status, &exit.stderr),
             };
@@ -2845,6 +3044,15 @@ impl WorkSessionManager {
             "freehand",
             work_level,
         )?;
+        if let Some(b) = live.bridge.get() {
+            model_connections::freehand::prepare(
+                &mut std_cmd,
+                &b.home,
+                &b.base,
+                &live.cwd,
+                resume_session_id,
+            )?;
+        }
         std_cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -2880,6 +3088,14 @@ impl WorkSessionManager {
         });
         write_ndjson_async(&mut stdin, &init_req).await?;
         let init_resp = read_acp_response(&mut reader, 1, None).await?;
+        if live.bridge.get().is_some()
+            && (init_resp["jsonrpc"] != "2.0"
+                || init_resp.get("error").is_some()
+                || init_resp["result"]["protocolVersion"] != 1
+                || init_resp["result"]["agentInfo"]["name"] != "freehand")
+        {
+            return Err("FreeHand could not confirm the ACP session.".into());
+        }
         if let Some(err) = init_resp.get("error") {
             let _ = child.kill().await;
             return Err(err
@@ -2905,12 +3121,20 @@ impl WorkSessionManager {
             });
             if write_ndjson_async(&mut stdin, &load_req).await.is_ok() {
                 if let Ok(resp) = read_acp_response(&mut reader, req_id, None).await {
-                    if resp.get("error").is_none() {
+                    if resp.get("error").is_none()
+                        && (live.bridge.get().is_none()
+                            || model_connections::freehand::loaded(&resp, prev))
+                    {
                         sid = Some(prev.to_string());
                     }
                 }
             }
             load_failed = sid.is_none();
+            if load_failed && live.bridge.get().is_some() {
+                return Err(
+                    "FreeHand could not reopen this conversation. No prompt was sent.".into(),
+                );
+            }
         }
 
         if sid.is_none() {
@@ -2924,6 +3148,14 @@ impl WorkSessionManager {
             });
             write_ndjson_async(&mut stdin, &new_req).await?;
             let resp = read_acp_response(&mut reader, req_id, None).await?;
+            if live.bridge.get().is_some()
+                && (resp.get("error").is_some() || resp["jsonrpc"] != "2.0")
+            {
+                return Err(
+                    "FreeHand could not start this private conversation. No prompt was sent."
+                        .into(),
+                );
+            }
             if let Some(err) = resp.get("error") {
                 let _ = child.kill().await;
                 return Err(err
@@ -2943,6 +3175,9 @@ impl WorkSessionManager {
             let _ = child.kill().await;
             return Err("FreeHand ACP did not return a sessionId.".to_string());
         };
+        if let Some(b) = live.bridge.get() {
+            model_connections::freehand::verify(&b.home, &b.base, &live.cwd, &acp_sid)?;
+        }
         live.set_harness_session_id(acp_sid.clone());
         if load_failed {
             live.append_event(
@@ -2957,11 +3192,17 @@ impl WorkSessionManager {
         let wake = Arc::new(Notify::new());
         let (interrupt_tx, mut interrupt_rx) = mpsc::unbounded_channel::<()>();
         let (stop_tx, mut stop_rx) = mpsc::unbounded_channel::<()>();
-        *live.driver.lock().await = Some(DriverControl::Queued {
-            wake: Arc::clone(&wake),
-            interrupt_tx,
-            stop_tx,
-        });
+        {
+            let mut driver = live.driver.lock().await;
+            if !live.is_live() {
+                return Err("This session ended before FreeHand was ready.".into());
+            }
+            *driver = Some(DriverControl::Queued {
+                wake: Arc::clone(&wake),
+                interrupt_tx,
+                stop_tx,
+            });
+        }
 
         let session = Arc::clone(live);
         let mgr = Arc::clone(self);
@@ -2990,6 +3231,44 @@ impl WorkSessionManager {
 
                 let req_id = next_rpc_id;
                 next_rpc_id += 1;
+                if let Some(b) = session.bridge.get() {
+                    let ticket = b.ticket();
+                    let checked = async {
+                        model_connections::compatible(
+                            session.harness,
+                            &session.preset,
+                            session.advisor,
+                            session.sandbox_enabled,
+                            session.trust_mode,
+                            mgr.current_work_level(),
+                        )?;
+                        b.check_for(ticket).await?;
+                        model_connections::freehand::verify(
+                            &b.home,
+                            &b.base,
+                            &session.cwd,
+                            &acp_sid,
+                        )?;
+                        b.enable_for(ticket)?;
+                        Ok::<(), String>(())
+                    }
+                    .await;
+                    if stop_rx.try_recv().is_ok() || !session.is_live() {
+                        b.close();
+                        break;
+                    }
+                    if !b.current(ticket) || interrupt_rx.try_recv().is_ok() {
+                        b.disable();
+                        session.append_event("turn_end", json!({"status":"cancelled"}));
+                        session.set_status("idle", None);
+                        continue;
+                    }
+                    if let Err(e) = checked {
+                        b.close();
+                        failure = Some(e);
+                        break;
+                    }
+                }
                 let prompt_req = json!({
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -3018,10 +3297,25 @@ impl WorkSessionManager {
                                     break;
                                 }
                                 Ok(_) => {
-                                    let Ok(v) = serde_json::from_str::<Value>(line.trim()) else { continue };
+                                    let Ok(mut v) = serde_json::from_str::<Value>(line.trim()) else { continue };
+                                    if let Some(b) = session.bridge.get() {
+                                        if let Some(reason) = b.reason() {
+                                            failure = Some(reason.to_owned());
+                                            break;
+                                        }
+                                        if !model_connections::freehand::check_update(&mut v, &b.base, &acp_sid) {
+                                            failure = Some("FreeHand could not confirm this conversation. Resume to try again.".into());
+                                            stop_loop = true;
+                                            break;
+                                        }
+                                    }
                                     if v.get("id").and_then(Value::as_i64) == Some(req_id) {
                                         if let Some(err) = v.get("error") {
-                                            let msg = err.get("message").and_then(Value::as_str).unwrap_or("FreeHand turn failed");
+                                            let msg = if session.bridge.get().is_some() {
+                                                "FreeHand could not complete this turn. Check the account in Models."
+                                            } else {
+                                                err.get("message").and_then(Value::as_str).unwrap_or("FreeHand turn failed")
+                                            };
                                             session.append_event("error", json!({ "message": msg }));
                                             session.append_event("turn_end", json!({ "status": "error" }));
                                         } else {
@@ -3057,10 +3351,20 @@ impl WorkSessionManager {
                         }
                     }
                 }
+                if let Some(b) = session.bridge.get() {
+                    b.disable();
+                    if let Some(e) = b.reason() {
+                        failure = Some(e.to_string());
+                        break;
+                    }
+                }
                 if stop_loop {
                     break;
                 }
                 session.set_status("idle", None);
+            }
+            if let Some(b) = session.bridge.get() {
+                b.close();
             }
             let status = if failure.is_some() {
                 // Give a crashing process a moment to finish writing stderr and exit.
@@ -3079,6 +3383,10 @@ impl WorkSessionManager {
                 let _ = tokio::time::timeout(Duration::from_millis(500), h).await;
             }
             match failure {
+                Some(e) if session.bridge.get().is_some() && session.status() != "ended" => {
+                    mgr.handle_harness_exit(&session, &e, status.and_then(|s| s.code()), &[])
+                        .await;
+                }
                 Some(_) if session.status() != "ended" => {
                     let lines = stderr_lines(&stderr_tail, 5);
                     let reason = describe_exit("FreeHand", status, &lines);
@@ -3426,6 +3734,9 @@ impl WorkSessionManager {
             Some(l) => l,
             None => self.resume_for_input(actor, id).await?,
         };
+        if !live.model_connection.is_empty() && msg.starts_with('/') {
+            return Err(WorkSessionError::bad_request("model_command", "Use a plain message for a pinned connection. Run slash commands with Agent default."));
+        }
         let sub_id = submission_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -3452,15 +3763,81 @@ impl WorkSessionManager {
             }
         }
 
-        live.append_event(
-            "user_message",
-            json!({
-                "mode": norm_mode,
-                "message": msg,
-                "submission_id": sub_id,
-                "actor": actor,
-            }),
-        );
+        let admission = live.bridge.get().map(|b| (b, b.ticket()));
+        if let Some((b, ticket)) = admission {
+            let checked = async {
+                model_connections::compatible(
+                    live.harness,
+                    &live.preset,
+                    live.advisor,
+                    live.sandbox_enabled,
+                    live.trust_mode,
+                    self.current_work_level(),
+                )?;
+                b.check_for(ticket).await?;
+                match driver_guard.as_ref() {
+                    Some(DriverControl::Omp(client)) => {
+                        let hsid = live
+                            .inner
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.harness_session_id.clone());
+                        if let Err(e) =
+                            model_connections::omp::verify(client, &b.base, hsid.as_deref()).await
+                        {
+                            client.kill().await;
+                            return Err(e);
+                        }
+                        b.enable_for(ticket)?;
+                    }
+                    Some(DriverControl::Queued { .. }) if live.harness == HarnessKind::Freehand => {
+                    }
+                    _ => return Err("The connected agent stopped. Resume the session.".to_string()),
+                }
+                Ok::<(), String>(())
+            }
+            .await;
+            if !b.current(ticket) || !live.is_live() {
+                return Err(WorkSessionError::conflict(
+                    "input_cancelled",
+                    "The session stopped before the message was sent.",
+                ));
+            }
+            if let Err(reason) = checked {
+                b.close();
+                if let Some(DriverControl::Omp(client)) = driver_guard.as_ref() {
+                    client.kill().await;
+                }
+                if let Some(DriverControl::Queued { stop_tx, .. }) = driver_guard.as_ref() {
+                    let _ = stop_tx.send(());
+                }
+                drop(driver_guard);
+                if live.status() != "ended" {
+                    self.handle_harness_exit(&live, &reason, None, &[]).await;
+                }
+                return Err(WorkSessionError::conflict("model_unavailable", reason));
+            }
+        }
+        {
+            // Serialize final admission with End. A cancelled preflight must
+            // not append a message or become a future queued prompt.
+            let g = live.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if !status_is_live(&g.status) || admission.is_some_and(|(b, t)| !b.current(t)) {
+                return Err(WorkSessionError::conflict(
+                    "input_cancelled",
+                    "The session stopped before the message was sent.",
+                ));
+            }
+            live.append_event(
+                "user_message",
+                json!({
+                    "mode": norm_mode,
+                    "message": msg,
+                    "submission_id": sub_id,
+                    "actor": actor,
+                }),
+            );
+        }
 
         let delivered: Result<(), WorkSessionError> = match driver_guard.as_ref() {
             Some(DriverControl::Omp(client)) => deliver_omp(&live, client, norm_mode, msg).await,
@@ -3611,6 +3988,10 @@ impl WorkSessionManager {
             WorkSessionError::not_found("There is no live work session with that id.")
         })?;
         let running = live.running_turn();
+        // Invalidate a pending preflight without waiting behind the sender.
+        if let Some(b) = live.bridge.get() {
+            b.disable();
+        }
         let sent = match live.driver.lock().await.as_ref() {
             Some(DriverControl::Omp(client)) => {
                 // OMP ignores an abort while idle, and its own background work may be running.
@@ -3805,6 +4186,9 @@ impl WorkSessionManager {
             // Mark it ended before stopping the harness, so the harness exit is never mistaken
             // for a failure.
             live.set_status_text("ended", Some("Session ended"), None);
+            if let Some(b) = live.bridge.get() {
+                b.close();
+            }
             live.append_event(
                 "status",
                 json!({ "state": "ended", "text": "Session ended" }),
@@ -3897,6 +4281,9 @@ impl WorkSessionManager {
             .map(|mut m| m.drain().map(|(_, v)| v).collect())
             .unwrap_or_default();
         for s in sessions {
+            if let Some(b) = s.bridge.get() {
+                b.close();
+            }
             match s.driver.lock().await.take() {
                 Some(DriverControl::Omp(client)) => client.kill().await,
                 Some(DriverControl::Queued { stop_tx, .. }) => {
@@ -3933,6 +4320,9 @@ async fn deliver_omp(
             // OMP answers `{ "agentInvoked": false }` for a command it handled itself; it sends no
             // prompt_result then. A normal prompt returns no data.
             if data.get("agentInvoked").and_then(Value::as_bool) == Some(false) {
+                if let Some(b) = live.bridge.get() {
+                    b.disable();
+                }
                 if let Ok(mut g) = live.inner.lock() {
                     g.running_turn = false;
                 }
@@ -3948,6 +4338,9 @@ async fn deliver_omp(
             Ok(())
         }
         Err(e) => {
+            if let Some(b) = live.bridge.get() {
+                b.disable();
+            }
             if let Ok(mut g) = live.inner.lock() {
                 g.running_turn = false;
             }

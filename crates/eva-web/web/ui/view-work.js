@@ -4,12 +4,14 @@ import { handoff, relayCard } from "./watch-sources.js";
 import { announce, clear, el, formatDateTime, shortRunTitle } from "./dom.js";
 import { chip, commandBox, empty, icon, kv, mark, notice, skeleton } from "./components.js";
 import { renderMarkdown } from "./markdown.js";
+import { hasModelConnections, manageAccountsLink, modelConnectionInfo, modelConnectionPicker } from "./model-connections.js";
 import {
   answerWorkSessionQuestion,
   createWorkSession,
   decideWorkSessionApproval,
   endWorkSession,
   fetchLocalPresets,
+  fetchModelConnections,
   fetchWorkSession,
   fetchWorkSessionHistory,
   fetchWorkSessions,
@@ -263,6 +265,7 @@ function profileSummary(profile) {
   if (!profile || typeof profile !== "object") return "";
   const parts = [harnessLabel(profile.harness)];
   if (profile.preset) parts.push(workPresetLabel(profile));
+  if (profile.model_connection) parts.push(modelConnectionInfo(state.presets, profile.harness, profile.model_connection).label);
   parts.push(trustLabel(profile.trust_mode));
   return parts.join(" · ");
 }
@@ -404,6 +407,7 @@ function stopStreamOnly() {
 }
 
 function teardownRuntime() {
+  state.startingProjectId = "";
   state.hubSlots?.narrow.removeEventListener("change", adaptWorkPreview);
   state.hubSlots?.request?.abort();
   document.removeEventListener("visibilitychange", handleWorkVisibility);
@@ -413,6 +417,9 @@ function teardownRuntime() {
 }
 
 function resetSessionState(sessionId) {
+  // Going to Models and back keeps only this session's unsent draft, in
+  // memory. Never carry it to another conversation or replay a send in flight.
+  const sameDraft = !state.composerBusy && (state.sessionId || state.session?.id) === sessionId;
   state.sessionId = sessionId;
   state.session = null;
   state.sessionLoading = true;
@@ -439,8 +446,10 @@ function resetSessionState(sessionId) {
   state.focusedCardIds = new Set();
   state.composerBusy = false;
   state.composerError = "";
-  state.composerDraft = "";
-  state.pendingSubmissionId = "";
+  if (!sameDraft) {
+    state.composerDraft = "";
+    state.pendingSubmissionId = "";
+  }
   state.headerActionBusy = "";
   state.headerError = "";
   state.resumeBusy = false;
@@ -487,11 +496,19 @@ function scrollToBottom() {
 // Hub view (#/work and #/work/p/:project)
 // ---------------------------------------------------------------------------
 
-// Hand off a prompt within this tab. The URL carries only the project ID.
+// Hand off a prompt within this tab. Chat also keeps the project and account off the URL.
 // The user still reviews the project, agent, permissions and prompt before launch.
 let preparedLaunch = null;
-export function prepareWorkLaunch(projectId, prompt) {
-  preparedLaunch = { projectId: String(projectId || ""), prompt: String(prompt || "") };
+let pausedLauncher = null;
+export function prepareWorkLaunch(projectId, prompt, choice = null) {
+  preparedLaunch = { projectId: String(projectId || ""), prompt: String(prompt || ""), choice };
+}
+
+export function discardWorkLaunch() {
+  preparedLaunch = null;
+  pausedLauncher = null;
+  state.composerDraft = "";
+  state.pendingSubmissionId = "";
 }
 
 function watchLink(projectId) {
@@ -714,6 +731,7 @@ function sessionPreview(slots, s) {
   };
   fact("Agent", harnessLabel(s.harness));
   if (s.preset && s.preset !== "default") fact("Preset", workPresetLabel(s));
+  if (s.model_connection) fact("Connection", modelConnectionInfo(state.presets, s.harness, s.model_connection).label);
   fact("Changes", s.sandbox_enabled ? "Sandboxed" : s.worktree ? "Host · worktree" : "Host");
   if (queue) fact("Queued", plural(queue, "message", "messages"));
   if (requests.length) fact("Waiting", plural(requests.length, "request", "requests"));
@@ -825,6 +843,10 @@ function buildProjectCard(project, sessions, filterId) {
   if (project.last_profile?.harness === "eva") {
     nativeAccess = String(project.last_profile.preset || "").startsWith("lane:") ? NATIVE_DIRECT_ACCESS : NATIVE_AUTO_ACCESS;
     metaBits.push(el("span", { text: "Eva Native · " + nativeAccess }));
+  } else if (project.last_profile?.model_connection) {
+    const profile = project.last_profile;
+    const info = modelConnectionInfo(state.presets, profile.harness, profile.model_connection);
+    metaBits.push(el("span", { class: "work-project-account", text: harnessLabel(profile.harness) + " · " + info.label }));
   }
   const split = el(
     "div",
@@ -1242,7 +1264,19 @@ async function loadHubData({ silent = false, activity = false } = {}) {
     if (launch && !state.openDialog) {
       state.hubSlots.launch = null;
       if (orderedProjects().some((p) => !launch.projectId || p.id === launch.projectId)) {
-        openLauncherDialog(launch.projectId, launch.prompt);
+        openLauncherDialog(launch.projectId, launch.prompt, launch.choice, launch.options);
+      } else if (launch.choice?.fromSession || launch.options) {
+        state.hubBanner = {
+          kind: "warn", title: "Project unavailable",
+          text: "The original project is unavailable. No new session was started.",
+        };
+        renderHubIntoSlots();
+      } else if (launch.choice) {
+        state.hubBanner = {
+          kind: "warn", title: "Choose a project in Chat",
+          text: "The selected project is unavailable for Work. Your draft is still in Chat.",
+        };
+        renderHubIntoSlots();
       }
     }
   } catch (err) {
@@ -1261,6 +1295,20 @@ async function loadHubData({ silent = false, activity = false } = {}) {
   }
 }
 
+// A named connection isolates model selection. Never make a project's existing
+// preset, sandbox, Advisor or trust settings disappear to make a pin fit.
+function connectionConflict(project, { harness, preset, advisor, trust_mode }) {
+  if (project?.sandbox_enabled) return "This project requires a sandbox. Choose Agent default to keep using it.";
+  if (harness === "freehand" && currentWorkLevel() !== "turbo") {
+    return "A FreeHand connection requires Turbo on this computer. Choose Agent default instead.";
+  }
+  const changes = [];
+  if (preset && preset !== "default") changes.push("select the Default preset");
+  if (advisor) changes.push("turn off Advisor");
+  if (harness === "freehand" && trust_mode !== "experienced_engineer") changes.push("select Experienced engineer");
+  return changes.length ? "Please " + changes.join(" and ") + " or use Agent default." : "";
+}
+
 async function handleQuickStart(project) {
   if (!project || state.startingProjectId) return;
   const slots = state.hubSlots;
@@ -1268,9 +1316,30 @@ async function handleQuickStart(project) {
   state.hubBanner = null;
   renderHubIntoSlots();
   try {
-    const res = await createWorkSession({ project_id: project.id });
+    const payload = { project_id: project.id };
+    const profile = project.last_profile;
+    if (hasModelConnections(state.presets)) payload.model_connection = "";
+    if (profile?.model_connection) {
+      const report = await fetchModelConnections().catch(() => null);
+      if (state.hubSlots !== slots || state.mode !== "hub") return;
+      if (state.openDialog) {
+        state.startingProjectId = "";
+        renderHubIntoSlots();
+        return;
+      }
+      if (modelConnectionInfo(report, profile.harness, profile.model_connection).blocked ||
+          connectionConflict(project, profile)) {
+        state.startingProjectId = "";
+        renderHubIntoSlots();
+        openLauncherDialog(project.id);
+        return;
+      }
+      payload.harness = profile.harness;
+      payload.model_connection = profile.model_connection;
+    }
+    const res = await createWorkSession(payload);
+    if (state.hubSlots !== slots || state.mode !== "hub") return;
     state.startingProjectId = "";
-    if (state.hubSlots !== slots) return;
     if (res && res.session && res.session.id) {
       announce("Started a session in " + project.name);
       navigateTo("#/work/s/" + encodeURIComponent(res.session.id));
@@ -1278,8 +1347,8 @@ async function handleQuickStart(project) {
       await loadHubData({ silent: true });
     }
   } catch (err) {
+    if (state.hubSlots !== slots || state.mode !== "hub") return;
     state.startingProjectId = "";
-    if (state.hubSlots !== slots) return;
     const code = err && err.code ? err.code : "";
     state.hubBanner = {
       kind: "danger",
@@ -1319,7 +1388,7 @@ function mountDialog(dialog) {
   }
 }
 
-function openLauncherDialog(initialProjectId = "", initialPrompt = "") {
+function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = null, options = null) {
   const projects = orderedProjects();
   let selectedProjectId =
     initialProjectId && projects.some((p) => p.id === initialProjectId)
@@ -1329,12 +1398,15 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "") {
         : "";
   const findProject = () => projects.find((p) => p.id === selectedProjectId) || null;
   const initProj = findProject();
-  const initProf = initProj && initProj.last_profile ? initProj.last_profile : null;
+  const initProf = options || choice?.sourceProfile || initProj?.last_profile;
 
   const defaultHarness = () => state.presets?.preferred_harness === "eva" ? "eva" : "omp";
-  let selectedHarness = String(initProf?.harness || defaultHarness()).toLowerCase();
-  let modelTouched = false;
-  let selectedPreset = initProf && initProf.preset ? String(initProf.preset) : "";
+  let selectedHarness = String(options?.harness || choice?.harness || initProf?.harness || defaultHarness()).toLowerCase();
+  let modelTouched = Boolean(options || choice);
+  let selectedPreset = initProf?.harness === selectedHarness ? String(initProf.preset || "") : "";
+  let connection = options?.model_connection ?? choice?.model_connection ?? initProf?.model_connection ?? "";
+  let connectionReport = state.presets;
+  let refreshing = true;
   let savedTrust = initProf && initProf.trust_mode ? String(initProf.trust_mode).toLowerCase() : "";
   let selectedTrust = defaultTrust(savedTrust);
   let trustTouched = false;
@@ -1355,15 +1427,17 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "") {
     "select",
     {
       id: "work-launch-project",
+      disabled: Boolean(choice?.fromSession),
       on: {
         change: (ev) => {
           selectedProjectId = ev.target.value;
           const p = findProject();
           // A different folder must never inherit a one-off agent or trust override.
           const profile = p?.last_profile || {};
-          modelTouched = false;
-          selectedHarness = String(profile.harness || defaultHarness()).toLowerCase();
-          selectedPreset = String(profile.preset || "");
+          modelTouched = Boolean(choice);
+          selectedHarness = String(choice?.harness || profile.harness || defaultHarness()).toLowerCase();
+          selectedPreset = profile.harness === selectedHarness ? String(profile.preset || "") : "";
+          connection = choice?.model_connection ?? profile.model_connection ?? "";
           savedTrust = String(profile.trust_mode || "").toLowerCase();
           advisorCheck.checked = advisor = Boolean(profile.advisor);
           worktreeCheck.checked = worktree = profile.worktree ?? Boolean(p?.active_sessions);
@@ -1393,9 +1467,11 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "") {
       attrs: { "data-harness": h.id, "aria-pressed": selectedHarness === h.id ? "true" : "false" },
       on: {
         click: () => {
+          if (selectedHarness === h.id) return;
           modelTouched = true;
           selectedHarness = h.id;
-          selectedPreset = "";
+          const profile = findProject()?.last_profile;
+          selectedPreset = profile?.harness === selectedHarness ? String(profile.preset || "") : "";
           syncHarnessButtons();
           syncPresets();
         },
@@ -1434,18 +1510,79 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "") {
         modelTouched = true;
         selectedPreset = ev.target.value;
         syncPresetDetail();
+        syncConnection();
       },
     },
   });
   const presetHint = el("span", {
     class: "hint work-preset-uses", id: "work-launch-preset-uses", attrs: { "aria-live": "polite" },
   });
+  const connectionField = el("div", { class: "field" });
+  const connectionHint = el("div", { class: "work-connection-summary" });
+
+  async function refreshConnections() {
+    if (refreshing) return;
+    refreshing = true;
+    syncConnection();
+    const report = await fetchModelConnections().catch(() => null);
+    if (state.openDialog !== dialog || !dialog.open || submitting) return;
+    connectionReport = report;
+    refreshing = false;
+    syncConnection();
+  }
+
+  function conflict() {
+    return connection && connectionConflict(findProject(), {
+      harness: selectedHarness, preset: selectedPreset, advisor, trust_mode: selectedTrust,
+    });
+  }
+
+  function syncConnection() {
+    const picker = modelConnectionPicker({
+      report: connectionReport, harness: selectedHarness, value: connection, conflict: conflict(),
+      onChange: (value) => {
+        connection = value;
+        modelTouched = true;
+        syncPresets();
+      },
+    });
+    const focused = connectionField.contains(document.activeElement);
+    connectionField.hidden = !picker.visible;
+    connectionField.replaceChildren();
+    connectionHint.replaceChildren();
+    if (picker.visible) {
+      if (picker.blocked) {
+        picker.hint.append(" ", el("button", {
+          type: "button", class: "btn quiet sm", disabled: refreshing,
+          text: refreshing ? "Refreshing…" : "Refresh", on: { click: refreshConnections },
+        }));
+      }
+      connectionField.append(
+        el("label", { class: "field-label", htmlFor: picker.select.id, text: "Model connection" }),
+        picker.select,
+      );
+      connectionHint.append(picker.hint);
+      picker.hint.querySelector("a").addEventListener("click", (ev) => {
+        if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey || submitting) return;
+        pausedLauncher = {
+          routeKey: state.routeKey, launch: state.launch, projectId: selectedProjectId,
+          prompt: promptInput.value, choice,
+          options: {
+            harness: selectedHarness, preset: selectedPreset, model_connection: connection,
+            trust_mode: selectedTrust, advisor, worktree,
+          },
+        };
+      });
+      if (focused) picker.select.focus({ preventScroll: true });
+    }
+    submitBtn.disabled = submitting || picker.blocked || Boolean(connection && (refreshing || conflict()));
+  }
 
   function syncPresetDetail() {
     const list = presetsForHarness(selectedHarness);
     const cur = list.find((p) => p.name === selectedPreset) || list[0] || null;
-    let line = cur ? presetUsesLine(cur) : "";
-    if (selectedHarness === "eva" && cur?.ready !== false) {
+    let line = !connection && cur ? presetUsesLine(cur) : "";
+    if (!connection && selectedHarness === "eva" && cur?.ready !== false) {
       const access = selectedPreset.startsWith("lane:")
         ? "Text replies only, one message at a time."
         : "Work trust modes don’t limit a command-line tool’s own access.";
@@ -1458,6 +1595,14 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "") {
   function syncPresets() {
     clear(presetSelect);
     const list = presetsForHarness(selectedHarness);
+    if (connection && (selectedHarness === "omp" || selectedHarness === "freehand")) {
+      if (!selectedPreset) selectedPreset = "default";
+      if (!list.some((p) => p.name === "default")) list.unshift({ name: "default", label: "Default" });
+      if (!list.some((p) => p.name === selectedPreset)) {
+        list.push({ name: selectedPreset, label: selectedPreset, ready: false });
+      }
+    }
+    syncConnection();
     if (selectedHarness === "eva" && selectedPreset.startsWith("lane:") && !list.some((p) => p.name === selectedPreset)) {
       // Never silently switch a saved or explicitly chosen model to another provider.
       presetSelect.append(el("option", {
@@ -1479,11 +1624,11 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "") {
       selectedPreset = preferred ? preferred.name : list[0].name;
     }
     for (const p of list) {
-      const name = p.label || p.name;
+      const name = connection && p.name === "default" ? "Default" : p.label || p.name;
       presetSelect.append(
         el("option", {
           value: p.name,
-          text: p.ready === false ? name + " (not ready)" : name,
+          text: p.ready === false && !(connection && p.name === "default") ? name + " (not ready)" : name,
           selected: p.name === selectedPreset,
         }),
       );
@@ -1558,6 +1703,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "") {
       const row = input.closest(".work-trust-option");
       if (row) row.classList.toggle("is-selected", input.checked);
     }
+    syncConnection();
   }
 
   const warningsSlot = el("div", { class: "work-launcher-warnings" });
@@ -1596,7 +1742,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "") {
     type: "checkbox",
     id: "work-launch-advisor",
     checked: advisor,
-    on: { change: (ev) => { advisor = Boolean(ev.target.checked); } },
+    on: { change: (ev) => { advisor = Boolean(ev.target.checked); syncConnection(); } },
   });
   const worktreeCheck = el("input", {
     type: "checkbox",
@@ -1637,7 +1783,8 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "") {
       on: {
         submit: async (ev) => {
           ev.preventDefault();
-          if (submitting) return;
+          if (submitting || submitBtn.disabled || conflict() ||
+              modelConnectionInfo(connectionReport, selectedHarness, connection).blocked) return;
           const p = findProject();
           if (!p) {
             clear(errorSlot);
@@ -1645,6 +1792,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "") {
             return;
           }
           submitting = true;
+          form.inert = true;
           submitBtn.disabled = true;
           submitBtn.textContent = "Starting…";
           clear(errorSlot);
@@ -1659,18 +1807,30 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "") {
             };
             const promptText = promptInput.value.trim();
             if (promptText) payload.prompt = promptText;
+            if (connection || hasModelConnections(connectionReport) || p.last_profile?.model_connection) {
+              payload.model_connection = connection;
+            }
+            if (connection) {
+              connectionReport = await fetchModelConnections().catch(() => null);
+              if (state.openDialog !== dialog || !dialog.open) return;
+              const info = modelConnectionInfo(connectionReport, selectedHarness, connection);
+              if (info.blocked) throw new Error(info.reason);
+            }
             const res = await createWorkSession(payload);
             if (state.openDialog !== dialog) return;
             dialog.close();
             if (res && res.session && res.session.id) {
+              choice?.onStarted?.(promptText);
               announce("Started a session in " + p.name);
               navigateTo("#/work/s/" + encodeURIComponent(res.session.id));
             } else {
               loadHubData({ silent: true });
             }
           } catch (err) {
+            if (state.openDialog !== dialog) return;
             submitting = false;
-            submitBtn.disabled = false;
+            form.inert = false;
+            syncConnection();
             submitBtn.textContent = "Start session";
             clear(errorSlot);
             const box = notice("danger", (err && err.message) || "Could not start the session.");
@@ -1700,10 +1860,14 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "") {
     el("div", { class: "field" }, el("span", { class: "field-label", text: "Agent" }), harnessGroup, harnessHint),
     el(
       "div",
-      { class: "field" },
-      el("label", { class: "field-label", htmlFor: "work-launch-preset", text: "Model preset" }),
-      presetSelect,
+      { class: "work-model-fields" },
+      el("div", { class: "field" },
+        el("label", { class: "field-label", htmlFor: "work-launch-preset", text: "Model preset" }),
+        presetSelect,
+      ),
+      connectionField,
       presetHint,
+      connectionHint,
     ),
     el(
       "div",
@@ -1751,7 +1915,10 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "") {
     el(
       "div",
       { class: "dialog-head" },
-      el("h2", { class: "dialog-title", id: "work-launcher-title", text: "Start a Work session" }),
+      el("h2", {
+        class: "dialog-title", id: "work-launcher-title",
+        text: choice?.fromSession ? "Review a new session" : "Start a Work session",
+      }),
       el("button", { class: "btn quiet sm", type: "button", text: "Close", on: { click: () => dialog.close() } }),
     ),
     el("div", { class: "dialog-body" }, form),
@@ -1769,22 +1936,28 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "") {
   // Ask again each time: the safety level may have changed at the computer since the page loaded.
   fetchLocalPresets()
     .then((res) => {
-      if (!res) return;
+      if (state.openDialog !== dialog || !dialog.open || submitting) return;
+      refreshing = false;
+      connectionReport = res;
+      if (!res) return syncConnection();
       state.presets = res;
-      if (dialog.open && !submitting) {
-        if (!modelTouched && !findProject()?.last_profile?.harness) {
-          selectedHarness = defaultHarness();
-          selectedPreset = "";
-          syncHarnessButtons();
-        }
-        syncPresets();
-        if (!trustTouched) selectedTrust = defaultTrust(savedTrust);
-        buildTrustOptions();
-        syncTrust();
-        syncProjectWarnings();
+      if (!modelTouched && !findProject()?.last_profile?.harness) {
+        selectedHarness = defaultHarness();
+        selectedPreset = "";
+        syncHarnessButtons();
       }
+      syncPresets();
+      if (!trustTouched && !connection) selectedTrust = defaultTrust(savedTrust);
+      buildTrustOptions();
+      syncTrust();
+      syncProjectWarnings();
     })
-    .catch(() => {});
+    .catch(() => {
+      if (state.openDialog !== dialog || submitting) return;
+      refreshing = false;
+      connectionReport = null;
+      syncConnection();
+    });
 }
 
 function openProjectOptionsDialog(project) {
@@ -1977,6 +2150,7 @@ function mountSessionShell(host) {
   const composerInput = el("textarea", {
     id: "work-composer-input",
     class: "work-composer-input",
+    value: state.composerDraft,
     rows: 2,
     placeholder: "Message the agent…",
     attrs: { "aria-label": "Message to the agent" },
@@ -3080,6 +3254,7 @@ function renderSessionHeader() {
     }
     bits.push(el("span", { text: harnessLabel(s.harness) }));
     if (s.preset) bits.push(el("span", { text: workPresetLabel(s) }));
+    if (s.model_connection) bits.push(manageAccountsLink(sessionConnection().label));
     bits.push(el("span", { text: trustLabel(s.trust_mode) }));
     bits.push(el("span", { text: s.sandbox_enabled ? "Sandboxed" : "Host" }));
     bits.push(watchLink(s.project_id));
@@ -3107,6 +3282,31 @@ function renderSessionHeader() {
   syncDrawerState();
 }
 
+function sessionConnection() {
+  const slots = state.sessionSlots;
+  const session = state.session;
+  const info = modelConnectionInfo(slots?.connections, session?.harness, session?.model_connection);
+  if (info.blocked && slots?.connections === undefined) {
+    info.label = "Checking account…";
+    info.reason = "";
+  }
+  return info;
+}
+
+// Re-read metadata before sending or resuming. Never switch to a different
+// account if this one has been removed in another tab.
+async function refreshSessionConnection(slots) {
+  const request = {};
+  slots.connectionRequest = request;
+  const report = await fetchModelConnections().catch(() => null);
+  if (state.sessionSlots !== slots || state.mode !== "session" || slots.connectionRequest !== request) return false;
+  slots.connections = report;
+  renderSessionHeader();
+  renderSidePane();
+  syncComposerButtons();
+  return true;
+}
+
 function renderSessionBanner() {
   const slots = state.sessionSlots;
   if (!slots) return;
@@ -3114,6 +3314,36 @@ function renderSessionBanner() {
   const s = state.session;
   if (!s) return;
   const key = statusInfo(s.status).key;
+  const info = sessionConnection();
+  if (info.blocked && info.reason && key !== "ended") {
+    const canReview = Boolean(s.project_id && !state.composerBusy && !state.resumeBusy);
+    const next = canReview ? " A new session starts with just your unsent draft in this project." : "";
+    slots.bannerSlot.append(notice("warn", info.reason + next, {
+      title: "Model connection unavailable",
+      actions: [
+        manageAccountsLink(),
+        el("button", {
+          class: "btn sm", type: "button", text: "Refresh",
+          on: { click: () => refreshSessionConnection(slots) },
+        }),
+        canReview ? el("button", {
+          class: "btn sm", type: "button", text: "Review new session",
+          attrs: { "data-connection-review": "true" },
+          on: { click: () => {
+            if (state.sessionSlots !== slots || state.composerBusy || state.resumeBusy) return;
+            prepareWorkLaunch(s.project_id, slots.composerInput.value, {
+              fromSession: true,
+              sourceProfile: {
+                harness: s.harness, preset: s.preset, model_connection: s.model_connection,
+                trust_mode: s.trust_mode, advisor: s.advisor, worktree: s.worktree,
+              },
+            });
+            navigateTo("#/work?launch=review");
+          } },
+        }) : null,
+      ],
+    }));
+  }
   if (key !== "interrupted" && key !== "failed") return;
   const resumable = isResumable(s);
   const actions = [];
@@ -3122,7 +3352,7 @@ function renderSessionBanner() {
       el("button", {
         class: "btn sm primary",
         type: "button",
-        disabled: state.resumeBusy || state.composerBusy,
+        disabled: info.blocked || state.resumeBusy || state.composerBusy,
         text: state.resumeBusy || (state.composerBusy && !isLiveSession(s)) ? "Resuming…" : "Resume",
         attrs: { "data-session-resume": "true" },
         on: { click: () => handleResumeSession() },
@@ -3131,6 +3361,7 @@ function renderSessionBanner() {
   }
   let text;
   let title = "";
+  if (s.model_connection && !info.blocked) actions.push(manageAccountsLink("Manage connection"));
   if (key === "interrupted") {
     text = resumable
       ? "Eva restarted while this session was open. Resume to continue where it left off."
@@ -3836,11 +4067,12 @@ function syncComposerButtons() {
 
   slots.sendBtn.textContent = state.composerBusy ? (resumable ? "Resuming…" : "Sending…") : busy ? "Queue" : "Send";
   slots.sendBtn.className = "btn sm" + (pendingHoldsPrimary ? "" : " primary");
-  slots.sendBtn.disabled = closed || state.composerBusy || state.resumeBusy || !hasText || (busy && !canQueue);
+  const blocked = sessionConnection().blocked;
+  slots.sendBtn.disabled = blocked || closed || state.composerBusy || state.resumeBusy || !hasText || (busy && !canQueue);
   slots.steerBtn.textContent = freehand ? "Interrupt & send" : "Steer";
 
   slots.steerBtn.hidden = !busy;
-  slots.steerBtn.disabled = closed || state.composerBusy || !canSteer || !hasText;
+  slots.steerBtn.disabled = blocked || closed || state.composerBusy || !canSteer || !hasText;
   if (!canSteer && s) {
     const reason = harnessLabel(s.harness) + " cannot change course in the middle of a turn.";
     slots.steerBtn.title = reason;
@@ -4006,6 +4238,7 @@ function renderSidePane() {
         ["Folder", el("span", { class: "mono", text: s.cwd || "—" })],
         ["Agent", harnessLabel(s.harness)],
         ["Preset", workPresetLabel(s) || "Default"],
+        ...(s.model_connection ? [["Model connection", sessionConnection().label]] : []),
         ["Trust", trustLabel(s.trust_mode)],
         ["Sandbox", sandboxText],
         ["Advisor", s.advisor ? "On" : "Off"],
@@ -4409,6 +4642,7 @@ async function loadSessionData(sessionId, { quiet = false } = {}) {
     state.sessionLoading = false;
     state.sessionError = "";
     applyDetail(detail, { replaceEvents: true });
+    if (state.session?.model_connection) refreshSessionConnection(slots);
     renderSessionAll({ forcePending: true });
     if (!state.scrolledInitially) {
       state.scrolledInitially = true;
@@ -4475,6 +4709,7 @@ async function handleComposerSubmit(mode) {
   if (!text) return;
   const s = state.session;
   const resuming = isResumable(s);
+  if (sessionConnection().blocked) return;
   if (!isLiveSession(s) && !resuming) return;
   if (mode === "steer" && (!s.capabilities?.steer || !isSessionBusyStatus(s.status))) return;
   if (mode === "queue" && s.capabilities?.queue === false) {
@@ -4491,6 +4726,10 @@ async function handleComposerSubmit(mode) {
   if (resuming) renderSessionBanner();
 
   try {
+    if (s.model_connection) {
+      if (!await refreshSessionConnection(slots)) throw new Error("The connection changed. Review it before sending.");
+      if (sessionConnection().blocked) throw new Error("Check the model connection before sending.");
+    }
     const res = await sendWorkSessionInput(state.sessionId, {
       mode: resuming ? "send" : mode,
       message: text,
@@ -4529,11 +4768,16 @@ async function handleComposerSubmit(mode) {
 async function handleResumeSession() {
   const slots = state.sessionSlots;
   if (!state.session || state.resumeBusy || state.composerBusy || !isResumable(state.session)) return;
+  if (sessionConnection().blocked) return;
   state.resumeBusy = true;
   state.resumeError = "";
   renderSessionBanner();
   syncComposerButtons();
   try {
+    if (state.session.model_connection) {
+      if (!await refreshSessionConnection(slots)) throw new Error("The connection changed. Review it before resuming.");
+      if (sessionConnection().blocked) throw new Error("Check the model connection before resuming.");
+    }
     await resumeWorkSession(state.sessionId);
     if (state.sessionSlots !== slots) return;
     state.resumeBusy = false;
@@ -4712,7 +4956,7 @@ export function renderWork(host, ctx = {}) {
   const nextMode = nextSessionId ? "session" : "hub";
   const nextRouteKey = nextSessionId ? "session:" + nextSessionId : nextProjectId ? "project:" + nextProjectId : "hub";
 
-  const launch = nextMode === "hub" && params.launch === "1";
+  const launch = nextMode === "hub" && (params.launch === "1" || params.launch === "review");
   const alreadyMounted = state.routeKey === nextRouteKey && state.launch === launch && Boolean(state.root) && host.contains(state.root);
 
   if (alreadyMounted) {
@@ -4732,16 +4976,27 @@ export function renderWork(host, ctx = {}) {
 
   if (nextMode === "hub") {
     state.sessionId = "";
+    // A session just started in this tab may have changed a project's
+    // saved account. Only mount launch controls from this visit's read.
+    state.hub = null;
+    state.presets = null;
     state.hubBanner = null;
     mountHubShell(host);
-    if (launch) {
+    if (pausedLauncher?.routeKey === nextRouteKey && pausedLauncher.launch === launch && !preparedLaunch) {
+      state.hubSlots.launch = pausedLauncher;
+    } else if (params.launch === "review" && preparedLaunch?.choice) {
+      state.hubSlots.launch = preparedLaunch;
+    } else if (params.launch === "review") {
+      state.hubBanner = { kind: "warn", title: "Draft unavailable", text: "Return to Chat to review this draft again." };
+    } else if (launch) {
       const prompt = preparedLaunch?.projectId === nextProjectId ? preparedLaunch.prompt : "";
       state.hubSlots.launch = { projectId: nextProjectId, prompt };
     }
     preparedLaunch = null;
-    renderHubIntoSlots();
-    loadHubData({ silent: Boolean(state.hub) });
+    pausedLauncher = null;
+    loadHubData();
   } else {
+    pausedLauncher = null;
     resetSessionState(nextSessionId);
     mountSessionShell(host);
     loadSessionData(nextSessionId);
@@ -4750,6 +5005,7 @@ export function renderWork(host, ctx = {}) {
 }
 
 export function stopWork() {
+  if (location.hash !== "#/models") pausedLauncher = null;
   teardownRuntime();
   state.root = null;
   state.routeKey = "";

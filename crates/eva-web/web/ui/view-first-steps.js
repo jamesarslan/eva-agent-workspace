@@ -361,7 +361,7 @@ function openRouterGuide() {
   return el(
     "details",
     { id: "first-steps-openrouter" },
-    el("summary", { text: "Use OpenRouter Free without a local model" }),
+    el("summary", { text: "Use OpenRouter Free without a local model (Eva Native)" }),
     el("div", { class: "first-step-body" },
       el("p", {
         class: "first-step-meta",
@@ -442,6 +442,7 @@ export function renderFirstSteps(
     onOpenWorkLevel,
     harnessSettings = null,
     harnessSaving = false,
+    modelConnectionsAvailable = false,
     onSelectChatEngine = null,
     plugins = null,
     onPickStarterFlow = null,
@@ -588,6 +589,13 @@ export function renderFirstSteps(
   const modelBody = [buildEngineChoices(harnessSettings, harnessSaving, onSelectChatEngine)];
   if (steps.model.summary) {
     modelBody.push(el("p", { class: "first-step-line", text: steps.model.summary }));
+  }
+  if (modelConnectionsAvailable === true) {
+    modelBody.push(el("p", { class: "first-step-meta" },
+      "For OpenRouter Free with OMP or FreeHand, open ",
+      el("a", { class: "link", id: "first-step-model-accounts", href: "#/models", text: "Models" }),
+      " and choose Add account. Select the account when starting a session in Work.",
+    ));
   }
   for (const finding of steps.model.findings) {
     modelBody.push(el("p", { class: "first-step-meta", text: finding }));

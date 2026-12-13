@@ -1201,6 +1201,7 @@ name = "eva-runtime"
 version = "0.17.1"
 dependencies = [
  "axum",
+ "base64",
  "chrono",
  "eva-catalog",
  "eva-engines",
@@ -1224,10 +1225,12 @@ dependencies = [
  "eva-webtools",
  "eva-worklevel",
  "futures-util",
+ "getrandom 0.2.17",
  "libc",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "toml",
  "ureq",

@@ -31,6 +31,7 @@ mod makers_api;
 mod mcp_api;
 mod mcp_server_api;
 mod memory;
+mod model_connections;
 mod model_order;
 mod notes;
 mod notes_ai;
@@ -414,6 +415,7 @@ fn health_features(local_socket: bool, cfg: &EvaConfig) -> Vec<&'static str> {
     f.push("plugin_crud");
     f.push("session_tool_allows");
     f.push("work_sessions");
+    f.push("model_connections");
     f.push("chat_stop");
     f.push("freehand_connection_switch");
     f.push("freehand_callback_relay");
@@ -10997,6 +10999,7 @@ for raw in sys.stdin:
                 .unwrap();
             let feats = health["features"].as_array().unwrap();
             assert!(feats.iter().any(|f| f == "work_sessions"));
+            assert!(feats.iter().any(|f| f == "model_connections"));
             assert!(feats.iter().any(|f| f == "chat_stop"));
 
             // Authenticated presets + work-sessions hub return 200.
