@@ -14,16 +14,16 @@ use crate::catalog::{
     Catalog, FieldSpec, Harness, ServiceEntry, ServiceReach, Transport,
 };
 use crate::launch::SecretString;
-use crate::mcp::{PathLookup, ProgramLookup};
+use crate::mcp::{missing_program_hint, PathLookup, ProgramLookup};
 use crate::vault::{
     delete_secret, get_secret, has_secret, put_secret, vault_account_key, ChainedVault, Vault,
     VaultError,
 };
 use crate::{Error, MAX_ACCOUNTS, MAX_STORE, STORE_FILE, VAULT_SERVICE};
 
-const BAD_FOLDER: &str = "Choose an existing project folder.";
+const BAD_FOLDER: &str = "Choose an existing project folder on the computer running Eva.";
 const RELATIVE_FOLDER: &str =
-    "Enter the full path of the project folder, starting from the drive or root.";
+    "Enter the full path to the project folder on the computer running Eva.";
 
 /// Per-harness and per-project enable switches stored for an account.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,13 +107,13 @@ pub(crate) fn check_blender_program(
         let expanded = crate::expand_local_path(value, &|k| std::env::var(k).ok(), None);
         if !expanded.is_some_and(|path| programs.exists(&path)) {
             return Err(Error::missing_program(
-                "Eva could not find Blender at the saved path. On the computer running Eva, choose the folder containing blender.exe on Windows or enter the full path to the Blender program. Leave it blank to use PATH.",
+                "Eva cannot run Blender at the saved path. Check the computer running Eva. On Windows choose blender.exe or its folder. On Linux or macOS choose the executable.",
             ));
         }
     }
     if !programs.exists("uvx") {
         return Err(Error::missing_program(
-            "The Blender tool server needs uvx. Install uv on the computer running Eva, check that uvx --version works, then restart Eva.",
+            "The Blender plugin needs uvx on the computer running Eva. Install uv there and check that uvx --version works on Eva's PATH.",
         ));
     }
     Ok(())
@@ -731,19 +731,13 @@ impl<V: Vault> PluginStore<V> {
             if needs.is_empty() {
                 if !programs.exists(&command) {
                     missing_programs.push(command.clone());
-                    issues.push(format!(
-                        "{} needs {} installed on this computer before it can start.",
-                        entry.label, command
-                    ));
+                    issues.push(missing_program_hint(&entry.label, &command));
                 }
             } else {
                 for req in needs {
                     if !programs.exists(&req) {
                         missing_programs.push(req.clone());
-                        issues.push(format!(
-                            "{} needs {} installed on this computer before it can start.",
-                            entry.label, req
-                        ));
+                        issues.push(missing_program_hint(&entry.label, &req));
                     }
                 }
             }
@@ -758,6 +752,11 @@ impl<V: Vault> PluginStore<V> {
                 format!(
                     "{} ({}) credentials and settings are ready.",
                     entry.label, record.name
+                )
+            } else if entry.transport == Transport::Stdio {
+                format!(
+                    "{} passed setup checks without starting the plugin.",
+                    entry.label
                 )
             } else {
                 format!("{} ({}) is ready to connect.", entry.label, record.name)
@@ -1449,7 +1448,7 @@ fn clean_fields(
                 && !normalized.to_ascii_lowercase().ends_with(r"\blender.exe")
             {
                 return Err(Error::validation(
-                    "Choose blender.exe or the Windows folder that contains it.",
+                    "Choose blender.exe or its Windows folder on the computer running Eva.",
                 ));
             }
         } else {

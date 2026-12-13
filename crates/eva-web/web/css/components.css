@@ -1385,3 +1385,73 @@ progress::-moz-progress-bar {
 .first-steps-view .starter-grid {
   max-width: 100%;
 }
+
+/* Local settings guide */
+.settings-view .page-head-main { min-width: max-content; }
+#settings-guide-open { flex: none; }
+.dialog.settings-guide { width: min(94vw, 510px); }
+.settings-guide .dialog-head { flex-wrap: wrap; gap: var(--space-2); }
+.settings-guide .dialog-title { flex: 1 1 auto; }
+.guide-entry {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--space-3);
+}
+.guide-entry input { width: 100%; min-width: 0; }
+.guide-examples { margin-top: var(--space-5); }
+.guide-suggestions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.guide-suggestions:empty,
+.guide-more:not([open]) .guide-suggestions { display: none; }
+.guide-suggestions:not(:empty) + .guide-more { margin-top: var(--space-5); }
+.guide-more .disclosure-summary { padding-inline: 0; gap: var(--space-3); }
+.guide-more .disclosure-desc { white-space: nowrap; }
+.guide-more:not([open]) { margin-bottom: calc(-1 * var(--space-4)); }
+#guide-result {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-3);
+  padding: var(--space-5);
+  margin-top: var(--space-5);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface-control);
+  overflow-wrap: anywhere;
+}
+#guide-result:empty { display: none; }
+#guide-result > p,
+#guide-result > h3,
+.guide-comparison,
+.guide-comparison dd { margin: 0; }
+#guide-result > h3 { font-size: var(--text-base); }
+#guide-result > p,
+.guide-comparison dt { color: var(--text-muted); font-size: var(--text-sm); }
+.guide-comparison {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  width: 100%;
+  gap: var(--space-4);
+}
+.guide-comparison dd { font-weight: var(--weight-strong); }
+.guide-comparison > div + div {
+  padding-inline-start: var(--space-4);
+  border-inline-start: 1px solid var(--border-strong);
+}
+@media (max-width: 640px) {
+  .settings-view #settings-map-filter { width: 100%; }
+  .first-steps-view .first-steps-hero-actions { flex-wrap: wrap; }
+  .settings-guide .btn,
+  .guide-more .disclosure-summary,
+  #settings-guide-open { min-height: 44px; }
+  .guide-entry input { font-size: max(16px, var(--text-base)); }
+}
+@media (max-width: 400px) {
+  .guide-entry { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 350px) {
+  .settings-guide .dialog-title { flex-basis: 100%; }
+  .settings-guide .dialog-head { justify-content: space-between; }
+}

@@ -44,11 +44,12 @@
       <div class="eyebrow"><i></i> In this guide</div>
       <a href="#install"><span>01</span> Install Eva</a>
       <a href="#setup"><span>02</span> Start the service</a>
-      <a href="#watch"><span>03</span> Watch factory</a>
-      <a href="#work"><span>04</span> First session</a>
-      <a href="#checks"><span>05</span> Project checks</a>
-      <a href="#routines"><span>06</span> Routines</a>
-      <a href="#today"><span>07</span> Today</a>
+      <a href="#starters"><span>03</span> Settings &amp; templates</a>
+      <a href="#watch"><span>04</span> Watch factory</a>
+      <a href="#work"><span>05</span> First session</a>
+      <a href="#checks"><span>06</span> Project checks</a>
+      <a href="#routines"><span>07</span> Routines</a>
+      <a href="#today"><span>08</span> Today</a>
     </nav>
     <article class="article">
       <section id="install">
@@ -77,14 +78,19 @@ cd eva-0.17.1-linux-*/
             <a class="more" href="#setup">Start the service →</a>
           </details>
           <details name="platform" id="windows">
-            <summary>Windows <span>x86_64</span></summary>
+            <summary>Windows <span>x64 · PowerShell</span></summary>
             <p>Save the <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.17.1/eva-0.17.1-windows-x86_64.zip">Windows x64 ZIP</a> in an empty folder. Open PowerShell there as a regular user.</p>
             <pre class="copyable"><code>(Get-FileHash .\eva-0.17.1-windows-x86_64.zip -Algorithm SHA256).Hash</code></pre>
             <p>Compare the hash with your filename in <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.17.1/SHA256SUMS">SHA256SUMS</a>, ignoring uppercase and lowercase. These builds are unsigned. Only continue if the hashes match.</p>
             <pre class="copyable"><code>Expand-Archive .\eva-0.17.1-windows-x86_64.zip .
 Set-Location .\eva-0.17.1-windows-x86_64
-.\install.ps1</code></pre>
-            <a class="more" href="#setup">Start the service →</a>
+.\install.ps1 -DryRun</code></pre>
+            <p>Check where Eva will go, then install it for your Windows account.</p>
+            <pre class="copyable"><code>.\install.ps1</code></pre>
+            <p>Use the exact setup command if the installer prints one. For the default folder, this works immediately without changing PATH.</p>
+            <pre class="copyable"><code>&amp; "$env:LOCALAPPDATA\Programs\Eva\eva.exe" setup</code></pre>
+            <p>Choose <strong>Safe</strong> and follow the startup and sign-in instructions. If Task Scheduler denies access, follow the <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/first-steps.md#3-start-the-daemon">manual startup steps</a>. Keep the first window open and use a second for other commands. For a desktop launcher, run <code>eva shortcut</code> using the same executable.</p>
+            <a class="more" href="#starters">After sign-in →</a>
           </details>
           <details name="platform" id="docker">
             <summary>Docker <span>Linux AMD64 or ARM64</span></summary>
@@ -109,7 +115,7 @@ cargo build --workspace --locked</code></pre>
       </section>
       <section id="setup">
         <h2>Start the service</h2>
-        <p>After a native install, follow the installer’s PATH instructions and reopen your terminal. Preview the setup first.</p>
+        <p>Already signed in on <a href="#windows">Windows</a> or with <a href="#docker">Docker</a>? <a href="#starters">Continue to the first examples</a>. Otherwise, follow the installer’s PATH instructions, reopen your terminal and preview setup.</p>
         <pre class="copyable"><code>eva setup --dry-run</code></pre>
         <p>Run setup and choose <strong>Safe</strong>. Check that the background service is running.</p>
         <pre class="copyable"><code>eva setup
@@ -118,6 +124,25 @@ eva service status</code></pre>
         <pre class="copyable"><code>eva open
 eva setup token --copy</code></pre>
         <p>Need help? Try <code>eva doctor</code> or see <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/setup-and-service.md">setup and service</a>.</p>
+      </section>
+      <section id="starters">
+        <div class="eyebrow"><i></i> Coming in 0.18.0</div>
+        <h2>Settings and starter templates</h2>
+        <p>Open <strong>Settings guide</strong> in First steps or Settings, or type either request in Chat. Review the proposed start page, then apply the change or close the guide.</p>
+        <pre class="copyable request"><code>/settings Open Today first</code></pre>
+        <pre class="copyable request"><code lang="sv">/inställningar Öppna Idag först</code></pre>
+        <p>The guide works in your browser without a model. Permissions stay the same. <a href="../#settings">Try the sample</a> or <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/guide.md">see more settings</a>.</p>
+        <h3>Choose a starting prompt</h3>
+        <p>In <strong>Templates</strong>, try one of these prompts. Each asks for a reply in the language you use. Follow a link to read the full prompt.</p>
+        <ul>
+          <li><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/crates/eva-templates/templates/project-first-check.toml">Find a first check</a> for a project, including the folder, tools and expected result.</li>
+          <li><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/crates/eva-templates/templates/compare-evidence.toml">Compare two sources</a> and identify what could explain conflicting results.</li>
+          <li><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/crates/eva-templates/templates/cleanup-review.toml">Review cleanup candidates</a> to see what depends on each file and what to keep.</li>
+          <li><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/crates/eva-templates/templates/draft-skill.toml">Draft a skill</a> from two examples of the same task.</li>
+        </ul>
+        <p>For a preview in a terminal, use <code>--print</code>. This fills in the prompt without starting a task.</p>
+        <pre class="copyable"><code>eva templates use project-first-check --set 'goal=Find the smallest local test' --print</code></pre>
+        <p>Remove private details and review the tool’s permissions before sending a prompt. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/templates.md#a-first-run-in-english-or-swedish">Follow a first run in English or Swedish →</a></p>
       </section>
       <section id="watch">
         <h2>Try Watch factory</h2>

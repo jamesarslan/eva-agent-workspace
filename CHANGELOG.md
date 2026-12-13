@@ -12,6 +12,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Work can use a specific Eva Native model such as OpenRouter Free for text prompts. The launcher explains how to use project tools in Chat.
 - Plugins offers optional free web search through Exa and a Rust browser tool for testing a local web app in a fresh Chromium profile.
 - Plugin accounts now have **Select all** and **Clear all** controls for the current tool list. Review the selection and press **Save** to change which tools can run without asking.
+- The [settings guide](docs/guide.md) previews appearance, start page and sidebar changes in English or Swedish. Type `/settings` or `/inställningar` in Chat, even before you choose a model.
+- [Four starter templates](docs/templates.md#a-first-run-in-english-or-swedish) help you check a new project, review cleanup candidates, compare evidence or draft a skill from examples.
 
 ### Fixed
 

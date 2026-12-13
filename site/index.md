@@ -8,6 +8,8 @@ Eva lets one owner run AI coding tools from a browser. The background service, `
 
 ## Try it in a browser
 
+The upcoming 0.18.0 update adds a [settings guide](https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/guide.md) in English and Swedish. [Try the example](https://jamesarslan.github.io/eva-agent-workspace/#settings) with `/settings Open Today first` or `/settings Öppna Idag först`. The guide previews browser preferences without a model. [Four starter templates](https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/templates.md#a-first-run-in-english-or-swedish) help you find a first check, compare evidence, review cleanup candidates or draft a skill.
+
 [Watch factory](https://jamesarslan.github.io/eva-agent-workspace/#watch-factory) tells a fictional story. A tester reproduces a date bug. The Advisor suggests storing only the date. The tester checks leap day and the change waits for a person to decide. The [interactive walkthrough](https://jamesarslan.github.io/eva-agent-workspace/#workflow) uses sample data. It runs no project commands.
 
 In Eva, enter `/watch-factory` in Chat. Use Demo to follow the example or Live to see project sessions, staged runs and supported external agents. OMP can share explicit replies and Advisor notes. Some processes show only metadata. Direct input to an outside agent requires a verified dedicated tmux pane. [Watch factory details](https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/web.md#watch-factory).

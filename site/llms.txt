@@ -12,6 +12,7 @@
 
 ## Workflow references on main
 
+- [Settings guide](https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/guide.md) and [starter templates](https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/templates.md#a-first-run-in-english-or-swedish) are part of the upcoming 0.18.0 update. [Try a start page change](https://jamesarslan.github.io/eva-agent-workspace/#settings) with `/settings` in English or Swedish.
 - [Today](https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/today.md) covers the overview at `#/today` and the read-only `eva today` summary.
 - [Worked recipes](https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/recipes.md) walks through meeting actions, a regression test and release evidence.
 - [Build](https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/web.md#factories) describes repeatable checks and the proof ledger.

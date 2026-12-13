@@ -166,6 +166,7 @@ import {
   runFolderChoices,
 } from "./view-runs.js";
 import { phoneCountdownText, renderSettings } from "./view-settings.js";
+import { closeSettingsGuide, isSettingsCommand, showSettingsGuide } from "./settings-guide.js";
 import { renderTemplates } from "./view-templates.js";
 import { renderSessions } from "./view-sessions.js";
 import { renderWatch, stopWatch } from "./view-watch.js";
@@ -694,7 +695,7 @@ const state = {
   workSessionsCache: [],
 };
 
-function applyTheme(choice) {
+function applyTheme(choice, { alreadySaved = false } = {}) {
   const valid = THEME_CYCLE.includes(choice) ? choice : "system";
   let dark = false;
   try {
@@ -705,11 +706,7 @@ function applyTheme(choice) {
   const root = document.documentElement;
   root.dataset.themeChoice = valid;
   root.dataset.theme = valid === "system" ? (dark ? "dark" : "light") : valid;
-  try {
-    localStorage.setItem("eva.theme", valid);
-  } catch (_err) {
-    // Ignore storage errors.
-  }
+  if (!alreadySaved) writeStorage("eva.theme", valid);
   const text = THEME_LABELS[valid];
   const railLabel = $("theme-toggle-label");
   const moreLabel = $("more-theme-label");
@@ -725,6 +722,40 @@ function cycleTheme() {
   const idx = THEME_CYCLE.indexOf(current);
   const next = THEME_CYCLE[(idx + 1) % THEME_CYCLE.length];
   applyTheme(next);
+}
+
+function openSettingsGuide(request = "") {
+  const allowed = { theme: THEME_CYCLE, level: ["chat", "work"], start: ["today", "chat"] };
+  showSettingsGuide(request, {
+    read: (kind) => {
+      let stored;
+      try {
+        stored = localStorage.getItem("eva." + kind);
+      } catch {
+        return null;
+      }
+      if (kind === "theme") return { current: document.documentElement.dataset.themeChoice || "system", stored };
+      if (kind === "level") return { current: state.level, stored };
+      return { current: stored === "today" ? "today" : "chat", stored };
+    },
+    save: (kind, value) => {
+      if (!allowed[kind]?.includes(value)) return false;
+      // The guide promises a saved change. Verify the one requested write
+      // before changing the live theme or sidebar, even in a restricted tab.
+      const key = "eva." + kind;
+      const next = kind === "start" && value === "chat" ? null : value;
+      try {
+        if (next === null) localStorage.removeItem(key);
+        else localStorage.setItem(key, next);
+        if (localStorage.getItem(key) !== next) return false;
+      } catch {
+        return false;
+      }
+      if (kind === "theme") applyTheme(value, { alreadySaved: true });
+      if (kind === "level") setLevel(value, { alreadySaved: true });
+      return true;
+    },
+  });
 }
 
 function syncNavigationForLevel() {
@@ -826,7 +857,7 @@ async function refreshWorkNeedsYou() {
   }
 }
 
-function setLevel(nextLevel, { persist = true, rerender = true } = {}) {
+function setLevel(nextLevel, { persist = true, rerender = true, alreadySaved = false } = {}) {
   const valid = normalizeLevel(nextLevel);
   const changed = state.level !== valid;
   state.level = valid;
@@ -835,7 +866,7 @@ function setLevel(nextLevel, { persist = true, rerender = true } = {}) {
   if (persist) {
     state.levelExplicit = true;
     root.dataset.levelExplicit = "1";
-    writeStorage(LEVEL_STORAGE_KEY, valid);
+    if (!alreadySaved) writeStorage(LEVEL_STORAGE_KEY, valid);
   }
   syncNavigationForLevel();
   if (rerender && !state.needsSignIn) {
@@ -1119,6 +1150,7 @@ async function connectPendingPairCode() {
 }
 
 function showSignIn(message = "") {
+  closeSettingsGuide();
   stopConnectionAccounts();
   discardWorkLaunch();
   stopWork();
@@ -2215,6 +2247,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
     updatePageChrome("First steps", "First steps");
     renderFirstSteps(host, {
       modelConnectionsAvailable: healthHasFeature("model_connections"),
+      onSettingsGuide: openSettingsGuide,
       loading: state.firstStepsLoading,
       error: state.firstStepsError || state.harnessSaveError,
       hardware: state.hardware,
@@ -3078,6 +3111,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
   } else if (name === "settings") {
     updatePageChrome("Settings", "Settings");
     renderSettings(host, {
+      onSettingsGuide: openSettingsGuide,
       level: state.level,
       themeChoice: document.documentElement.dataset.themeChoice || "system",
       authEnforced: state.authEnforced,
@@ -4035,6 +4069,17 @@ async function loadChatAccounts() {
 async function sendChatMessage(rawText, project = state.chatReviewProject ?? activeChatProjectId(), continuing = false) {
   const text = String(rawText || "").trim();
   if (!text || state.chatStreaming || state.needsSignIn) return;
+  // Handle local commands before any Chat activity or Work handoff.
+  if (isSettingsCommand(text)) {
+    state.chatDraft = "";
+    const input = $("chat-input");
+    if (input) {
+      input.value = "";
+      input.dispatchEvent(new Event("input"));
+    }
+    openSettingsGuide(text);
+    return;
+  }
   // A named account runs via a new Work session. Never send a turn on the
   // Chat engine, create a thread or forward the existing conversation.
   if (state.chatConnection) {
@@ -5944,7 +5989,7 @@ function toggleChatQuickRun() {
     return;
   }
   const draftText = String(state.chatDraft || "").trim();
-  if (draftText) {
+  if (draftText && !isSettingsCommand(draftText)) {
     qr.task = draftText;
   }
   const workflows = quickRunWorkflowChoices(state.harnessData);
@@ -8344,9 +8389,11 @@ async function handleFirstStepsLiveCheck() {
 }
 
 function handleRouteChange({ moveFocus = true } = {}) {
+  closeSettingsGuide();
   state.route = parseHash(window.location.hash);
   state.chatAccountsRequest?.abort();
   state.chatAccounts = null;
+  if (state.route.name === "plugins" && state.route.params.tab === "kits") state.pluginsTab = "kits";
   if (state.route.name === "templates" && state.route.params.id !== state.templateSelectedId) clearTemplateDetail();
   if (state.route.name !== "settings") stopPhonePairTimers();
   if (state.needsSignIn) return;

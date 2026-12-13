@@ -13,6 +13,28 @@ eva templates use meeting-actions --set 'notes=The editor will review the draft.
 once per answer or let Eva ask for one line at a time. Blank answers use a
 default if available. Eva reports any unanswered required questions.
 
+## A first run in English or Swedish
+
+In Chat, enter `/settings Teach Eva a task` or `/inställningar Lär Eva en rutin` and open **Draft a skill**. Bring two short, redacted examples. Eva asks the model to find the repeated steps, draft a reusable skill and suggest a test. Read the result and try it with made-up data before installing anything.
+
+| What you want to do | Template | What to bring |
+|---|---|---|
+| Learn a new codebase | [project-first-check](../crates/eva-templates/templates/project-first-check.toml) | A project folder and the check you want to find |
+| Find files you can rebuild | [cleanup-review](../crates/eva-templates/templates/cleanup-review.toml) | A folder and candidate paths. The review asks to leave all files in place. |
+| Compare competing claims | [compare-evidence](../crates/eva-templates/templates/compare-evidence.toml) | A question and two short observations |
+| Describe a repeatable task | [draft-skill](../crates/eva-templates/templates/draft-skill.toml) | Two examples that show the changing inputs and the expected result |
+
+These commands only print prompts. You can try them before choosing a model.
+
+```sh
+eva templates use project-first-check --print --set 'goal=Vilket test kan jag köra lokalt?'
+eva templates use cleanup-review --print --set 'targets=build/ and generated/'
+eva templates use compare-evidence --print --set 'question=Is the new import faster?' --set 'first=50 rows in 3 ms' --set 'second=500 rows in 20 ms'
+eva templates use draft-skill --print --set 'examples=Måndag. Sortera rader efter år och markera tomma årtal. Fredag. Sortera fler rader efter år och markera tomma årtal.'
+```
+
+The templates ask for a reply in the language of your input. The quality of the reply depends on the selected model. Review the filled text and any proposed commands before running them.
+
 ## What happens when you use a template
 
 `--print` previews the filled words. With `--json`, Eva returns the filled

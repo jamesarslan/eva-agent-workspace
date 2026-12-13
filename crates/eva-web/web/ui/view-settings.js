@@ -17,6 +17,7 @@ import {
   workLevelTitle,
 } from "./components.js";
 import { isLevelVisible, LEVELS, LEVEL_META, normalizeLevel } from "./router.js";
+import { settingsGuideButton } from "./settings-guide.js";
 const APPEARANCE_OPTIONS = [
   { id: "system", label: "System" },
   { id: "light", label: "Light" },
@@ -2749,6 +2750,7 @@ function buildMaintenancePanel({ loading, data, unavailable, health }) {
 export function renderSettings(
   root,
   {
+    onSettingsGuide,
     level = "build",
     themeChoice = "system",
     authEnforced = false,
@@ -2799,6 +2801,7 @@ export function renderSettings(
         { class: "page-head-main" },
         el("h1", { class: "title", text: "Settings", tabindex: -1 }),
       ),
+      settingsGuideButton(onSettingsGuide),
       filter,
     ),
     nav,

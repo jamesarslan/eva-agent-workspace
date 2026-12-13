@@ -340,6 +340,95 @@ fn pasted_notes_and_release_results_stay_in_chat_and_keep_the_original_text() {
 }
 
 #[test]
+fn project_first_check_and_cleanup_need_only_a_code_folder_and_tool_model() {
+    let ready = FakeEnv {
+        code_folder: true,
+        tool_model: true,
+        ..FakeEnv::default()
+    };
+    let (work, _) = list_template_entries(None, &ready, Some(TemplateKind::Work), None);
+    for (id, field, input) in [
+        (
+            "project-first-check",
+            "goal",
+            "Vilket test kan jag köra lokalt?",
+        ),
+        ("cleanup-review", "targets", "build/\nrapport {targets}.txt"),
+    ] {
+        let row = work.iter().find(|r| r.template.id == id).unwrap();
+        assert_eq!(row.source, TemplateSource::BuiltIn);
+        assert!(row.ready, "{id}");
+        let recipe = &row.template;
+        assert_eq!(
+            recipe.needs,
+            TemplateNeeds {
+                code_folder: true,
+                tool_model: true,
+                ..TemplateNeeds::default()
+            }
+        );
+        let answers = BTreeMap::from([(field.into(), input.into())]);
+        let filled = fill_template(recipe, &answers).unwrap();
+        assert_eq!(filled.action, TemplateAction::Run);
+        assert!(filled.words.contains(input), "{id}");
+        assert!(filled.words.contains("confirmation before"), "{id}");
+        assert!(next_command(&filled, &ready).starts_with("eva run \""));
+    }
+
+    let first = get_template(None, "project-first-check").unwrap().template;
+    let default = fill_template(&first, &BTreeMap::new()).unwrap();
+    assert_eq!(default.values["goal"], "Find the smallest local test");
+    let cleanup = get_template(None, "cleanup-review").unwrap().template;
+    assert_eq!(
+        fill_template(&cleanup, &BTreeMap::new()),
+        Err(TemplateError::MissingBlanks(vec!["targets".into()]))
+    );
+}
+
+#[test]
+fn skill_and_evidence_drafts_keep_pasted_examples_in_chat() {
+    let env = FakeEnv::default();
+    let (chat, _) = list_template_entries(None, &env, Some(TemplateKind::Chat), None);
+    for (id, fields) in [
+        (
+            "draft-skill",
+            vec![(
+                "examples",
+                "A. Ordna rader efter år.\nB. Sortera nya rader efter år.",
+            )],
+        ),
+        (
+            "compare-evidence",
+            vec![
+                ("question", "Är ändringen snabbare?"),
+                ("first", "Build 1, 50 rows, {second} = 3 ms"),
+                ("second", "Build 2, 500 rows, 20 ms"),
+            ],
+        ),
+    ] {
+        let row = chat.iter().find(|r| r.template.id == id).unwrap();
+        assert_eq!(row.source, TemplateSource::BuiltIn);
+        assert!(row.ready && row.needs_status.is_empty(), "{id}");
+        let mut answers = BTreeMap::new();
+        for (i, &(key, text)) in fields.iter().enumerate() {
+            let missing = fields[i..].iter().map(|(key, _)| key.to_string()).collect();
+            assert_eq!(
+                fill_template(&row.template, &answers),
+                Err(TemplateError::MissingBlanks(missing))
+            );
+            answers.insert(key.to_string(), text.to_string());
+        }
+        let filled = fill_template(&row.template, &answers).unwrap();
+        assert_eq!(filled.action, TemplateAction::Chat);
+        assert_eq!(next_command(&filled, &env), "eva chat");
+        assert!(filled.words.contains("Do not use tools"), "{id}");
+        for (_, text) in fields {
+            assert_eq!(filled.words.matches(text).count(), 1, "{id}");
+        }
+    }
+}
+
+#[test]
 fn bug_report_needs_an_expected_result_and_a_saved_factory_in_a_code_folder() {
     let recipe = get_template(None, "bug-to-regression").unwrap().template;
     let mut answers = BTreeMap::from([("report".into(), "Empty input prints {expected}".into())]);

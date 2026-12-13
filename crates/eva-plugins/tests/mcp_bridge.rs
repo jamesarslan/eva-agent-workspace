@@ -967,3 +967,89 @@ fn model_catalogue_lines_omit_account_names_addresses_non_servers_and_never_read
     let imap_entry = store.catalog().get("imap").unwrap();
     assert!(model_catalogue_line(imap_entry).is_none());
 }
+
+#[test]
+fn local_plugin_setup_identifies_the_host_and_preserves_program_paths() {
+    let tmp = TempDir::new().unwrap();
+    let store = PluginStore::with_default_catalog(tmp.path(), MemoryVault::new()).unwrap();
+    let blender = store.catalog().get("blender").unwrap();
+    let steps = blender.setup.join(" ");
+    assert!(blender.fields[0].help.contains("computer running Eva"));
+    // Eva Native includes up to five setup steps and 900 bytes in tool errors.
+    assert!(blender.setup.len() <= 5 && steps.len() <= 900);
+    for hint in [
+        "running Eva",
+        "localhost:9876",
+        "_for_cli",
+        "blender_mcp",
+        "add-on",
+    ] {
+        assert!(steps.contains(hint), "missing setup hint {hint}");
+    }
+    for (account, path) in [
+        (
+            "Windows",
+            r"C:\Program Files\Blender Foundation\Blender 5.3\blender.exe",
+        ),
+        ("Linux", "/usr/bin/blender"),
+        ("macOS", "/Applications/Blender.app/Contents/MacOS/Blender"),
+    ] {
+        assert!(steps.contains(path), "missing example for {account}");
+        let saved = store
+            .save_account(
+                "blender",
+                account,
+                &map(&[("blender_path", path)]),
+                &BTreeMap::new(),
+                None,
+                &[],
+            )
+            .unwrap();
+        let programs = FakeProgramLookup::new(&["uv", "uvx", path]);
+        let setup = store.test_account_ready(&saved.id, &programs).unwrap();
+        assert!(setup.ready && setup.summary.contains("without starting"));
+        let config = store.mcp_config(&saved.id, &programs).unwrap();
+        let TransportConfig::Stdio { env, .. } = config.transport else {
+            panic!("expected local Blender server");
+        };
+        assert_eq!(env["BLENDER_PATH"], path);
+        assert!(config.allowed_without_asking.is_empty());
+    }
+    let browser = store.catalog().get("workbench-browser").unwrap();
+    let help = &browser.fields[0].help;
+    assert!(help.contains("localhost") && help.contains("running Eva"));
+    let built_in = store.catalog().get("eva-browser").unwrap();
+    assert!(built_in.fields[0].help.contains("computer running Eva"));
+    let saved = store
+        .save_account("eva-browser", "Demo", &map(&[]), &map(&[]), None, &[])
+        .unwrap();
+    let missing = store
+        .mcp_config(&saved.id, &FakeProgramLookup::empty())
+        .unwrap_err();
+    assert_eq!(missing.kind(), ErrorKind::MissingProgram);
+    assert!(missing.message().contains("Eva CLI") && !missing.message().contains("PATH"));
+}
+
+#[test]
+fn missing_launcher_points_to_the_same_host_in_setup_and_connection_errors() {
+    let tmp = TempDir::new().unwrap();
+    let store = PluginStore::with_default_catalog(tmp.path(), MemoryVault::new()).unwrap();
+    let none = FakeProgramLookup::empty();
+    for (service, program, launcher) in [
+        ("kubernetes", "node", "npx"),
+        ("blender", "uv", "uvx"),
+        ("workbench-workboard", "python", "python"),
+    ] {
+        let saved = store
+            .save_account(service, "Demo", &map(&[]), &map(&[]), None, &[])
+            .unwrap();
+        let check = store.test_account_ready(&saved.id, &none).unwrap();
+        assert!(!check.ready);
+        assert_eq!(check.missing_programs, [program]);
+        let err = store.mcp_config(&saved.id, &none).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingProgram);
+        assert_eq!(err.message(), check.summary);
+        assert!(check.summary.contains("computer running Eva"));
+        assert!(check.summary.contains("PATH") && check.summary.contains(launcher));
+    }
+}
