@@ -21,6 +21,39 @@ enum StdoutEvent {
     Error(String),
 }
 
+// On Windows npm usually ships npx.cmd, while Command::new("npx") looks for
+// npx.exe. Run npm's entry point with its own Node, keeping all arguments
+// separate and avoiding a trip through cmd.exe or PowerShell.
+#[cfg(any(windows, test))]
+fn windows_plugin_command(
+    command: &str,
+    dirs: impl IntoIterator<Item = std::path::PathBuf>,
+    is_file: impl Fn(&Path) -> bool,
+) -> Result<Command, McpError> {
+    if !command.eq_ignore_ascii_case("npx") {
+        return Ok(Command::new(command));
+    }
+    for dir in dirs {
+        if !dir.is_absolute() {
+            continue;
+        }
+        let native = dir.join("npx.exe");
+        if is_file(&native) {
+            return Ok(Command::new(native));
+        }
+        let node = dir.join("node.exe");
+        let cli = dir.join("node_modules/npm/bin/npx-cli.js");
+        if is_file(&dir.join("npx.cmd")) && is_file(&node) && is_file(&cli) {
+            let mut cmd = Command::new(node);
+            cmd.arg(cli);
+            return Ok(cmd);
+        }
+    }
+    Err(McpError::Transport(
+        "Eva could not find npx. Install Node.js with npm, check that npx --version works, then restart Eva.".to_string(),
+    ))
+}
+
 /// Subprocess transport speaking newline-delimited JSON-RPC 2.0 on stdin/stdout.
 pub(crate) struct StdioTransport {
     stdin: Mutex<Option<ChildStdin>>,
@@ -65,6 +98,14 @@ impl StdioTransport {
         max_stderr_bytes: usize,
         shutdown_timeout: Duration,
     ) -> Result<Self, McpError> {
+        #[cfg(windows)]
+        let mut cmd = if working_dir.is_none() {
+            let paths = env_map.get("PATH").map(String::as_str).unwrap_or_default();
+            windows_plugin_command(command, std::env::split_paths(paths), Path::is_file)?
+        } else {
+            Command::new(command)
+        };
+        #[cfg(not(windows))]
         let mut cmd = Command::new(command);
         if let Some(dir) = working_dir {
             cmd.current_dir(dir);
@@ -316,5 +357,48 @@ fn append_bounded(buf: &mut String, addition: &str, max_bytes: usize) {
             cut += 1;
         }
         buf.drain(..cut);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_npx_uses_the_matching_node_and_keeps_each_argument_literal() {
+        let root = std::env::temp_dir();
+        let other = root.join("other");
+        let npm = root.join("Node tools & npm");
+        let node = npm.join("node.exe");
+        let cli = npm.join("node_modules/npm/bin/npx-cli.js");
+        let files = [
+            other.join("node.exe"),
+            npm.join("npx.cmd"),
+            node.clone(),
+            cli.clone(),
+        ];
+        let mut cmd = windows_plugin_command("npx", [other, npm], |path| {
+            files.iter().any(|file| file == path)
+        })
+        .unwrap();
+        cmd.args(["-y", "demo-package", "one & two"]);
+        assert_eq!(cmd.get_program(), node.as_os_str());
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args[0], cli.as_os_str());
+        assert_eq!(args[1..], ["-y", "demo-package", "one & two"]);
+    }
+
+    #[test]
+    fn windows_npx_keeps_native_launchers_and_rejects_an_incomplete_shim() {
+        let root = std::env::temp_dir();
+        let native = root.join("npx.exe");
+        let cmd = windows_plugin_command("npx", [root.clone()], |p| p == native).unwrap();
+        assert_eq!(cmd.get_program(), native.as_os_str());
+        assert_eq!(cmd.get_args().count(), 0);
+        let shim = root.join("npx.cmd");
+        let err = windows_plugin_command("npx", [root], |p| p == shim).unwrap_err();
+        assert!(err.to_string().contains("Node.js with npm"));
+        let cmd = windows_plugin_command("uvx", [], |_| panic!("unexpected lookup")).unwrap();
+        assert_eq!(cmd.get_program(), "uvx");
     }
 }

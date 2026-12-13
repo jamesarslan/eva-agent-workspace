@@ -4019,12 +4019,12 @@ fn plugin_tools_switches_save_and_errors_in_headless_browser() {
       "GitHub tools loaded",
     );
     const allowReadBtn = Array.from(document.querySelectorAll('.plugin-tools-box[data-plugin-tools-account="a1b2c3d4e5f60001"] button'))
-      .find((b) => b.textContent.trim() === "Allow all that only read");
-    if (!allowReadBtn) issues.push("missing 'Allow all that only read' button");
+      .find((b) => b.textContent.trim() === "Allow tools marked read-only");
+    if (!allowReadBtn) issues.push("missing 'Allow tools marked read-only' button");
     allowReadBtn?.click();
     await waitForState(
       () => document.getElementById("plugin-tool-a1b2c3d4e5f60001-list_issues")?.checked === true,
-      "Allow all that only read checked list_issues",
+      "Allow tools marked read-only checked list_issues",
     );
     const saveToolsBtn = Array.from(document.querySelectorAll('.plugin-tools-box[data-plugin-tools-account="a1b2c3d4e5f60001"] button'))
       .find((b) => b.textContent.trim() === "Save");
@@ -4067,6 +4067,206 @@ fn plugin_tools_switches_save_and_errors_in_headless_browser() {
         "/plugin-tools-e2e-driver.js",
         driver_js,
         "plugin-tools-e2e-result",
+        &[("1280,800", false), ("390,844", true)],
+        9000,
+    );
+}
+
+#[test]
+fn plugin_hidden_approvals_need_confirmation_before_replacement() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+    let driver_js = r##"
+    const id = "a1b2c3d4e5f60001";
+    const account = () => document.querySelector('[data-plugin-tools-account="' + id + '"]');
+    const review = () => account()?.querySelector("[data-review-hidden-tools]");
+    const calls = [];
+    const originalFetch = window.fetch;
+    // The preview account allows read_pr, but this list omits that tool.
+    window.fetch = async (url, opts) => {
+      if (String(url).endsWith("/plugins/" + id + "/tools")) {
+        if (opts?.method === "POST") calls.push(JSON.parse(opts.body).allowed);
+        const tools = [{ name: calls.length ? "replacement" : "visible", allowed: false }];
+        return Response.json({ reachable: true, tools });
+      }
+      return originalFetch(url, opts);
+    };
+    const summary = await waitForState(
+      () => document.querySelector('[data-plugin-id="github"] > summary'), "account disclosure");
+    summary.click();
+    const tool = await waitForState(() => account()?.querySelector('input[role="switch"]'), "visible tool");
+    tool.click();
+    const save = () => account().querySelector(".plugin-tools-actions .primary").click();
+    save();
+    if (!review()?.textContent.includes("read_pr") || calls.length) {
+      issues.push("saving did not first identify the hidden grant");
+    } else {
+      review().querySelector("button").click();
+      if (review() || calls.length || !account().querySelector('input[role="switch"]').checked) {
+        issues.push("cancel changed the selection or issued a request");
+      }
+      save();
+      review().querySelector(".danger").click();
+      await waitForState(() => account()?.textContent.includes("Saved tool permissions."), "confirmed save");
+      if (JSON.stringify(calls) !== '[["visible"]]') issues.push("saved more than the chosen tool");
+      // The response now omits the newly saved grant. A second save must
+      // review it and must not keep reporting the former grant.
+      save();
+      if (!review()?.textContent.includes("visible") || review().textContent.includes("read_pr") ||
+          calls.length !== 1) issues.push("subsequent review lost the latest grant list");
+    }
+    window.fetch = originalFetch;
+    if (document.documentElement.scrollWidth > window.innerWidth + 1) issues.push("horizontal overflow");
+"##;
+    run_headless_driver(
+        browser_bin,
+        "#/plugins",
+        "/plugin-hidden-driver.js",
+        driver_js,
+        "plugin-hidden-result",
+        &[("1280,800", false), ("390,844", true)],
+        9000,
+    );
+}
+
+#[test]
+fn plugin_account_engines_and_tools_refresh_in_headless_browser() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+
+    let driver_js = r##"
+    const byId = (id) => document.getElementById(id);
+    const open = async (id) => {
+      const summary = await waitForState(
+        () => document.querySelector('[data-plugin-id="' + id + '"] > summary'),
+        id + " disclosure",
+      );
+      summary.click();
+    };
+    const gh = "a1b2c3d4e5f60001";
+    const ghTool = () => byId("plugin-tool-" + gh + "-create_issue");
+    const eva = (id) => byId("acc-h-" + id + "-eva");
+    await open("github");
+    await waitForState(ghTool, "initial tool list");
+    document.querySelector('[data-plugin-edit-account="' + gh + '"]').click();
+    const edit = document.querySelector('[data-plugin-account-form="' + gh + '"]');
+    if (!edit.querySelector("#plugin-form-" + gh + "-ro")?.checked ||
+        !edit.textContent.includes("Read-only mode limits")) {
+      issues.push("missing server read-only explanation");
+    }
+    if (!eva(gh)?.disabled) issues.push("inline picker conflicts with the open edit form");
+    byId("plugin-form-" + gh + "-h-eva").click();
+    edit.querySelector("button[type=submit]").click();
+    await waitForState(
+      () => eva(gh) && !eva(gh).disabled && !eva(gh).checked && ghTool(),
+      "edited account reloaded its tools and kept Eva off",
+    );
+    if (!byId("plugin-tool-" + gh + "-read_pr")?.checked || ghTool().checked) {
+      issues.push("editing an account changed its saved permissions");
+    }
+    eva(gh).click();
+    await waitForState(() => eva(gh)?.checked && !eva(gh).disabled, "inline Eva toggle saved");
+    ghTool().click();
+
+    // Saving a second service must not clear the first account's open list or draft.
+    await open("calendar");
+    const add = await waitForState(
+      () => document.querySelector('[data-plugin-account-form="calendar"]'),
+      "new account form",
+    );
+    if (byId("plugin-form-calendar-ro") || !add.textContent.includes("no read-only mode")) {
+      issues.push("unsupported read-only mode was offered");
+    }
+    const bulkApproval = add.querySelector("#plugin-form-calendar-allow-ro");
+    if (!bulkApproval || !add.textContent.includes("tools marked read-only without asking")) {
+      issues.push("bulk approval checkbox or explanation missing");
+    } else if (bulkApproval.checked) {
+      issues.push("bulk approval was preselected");
+    }
+    byId("plugin-form-calendar-h-eva").click();
+    byId("plugin-form-calendar-h-freehand").click();
+    add.querySelector("button[type=submit]").click();
+    const retry = await waitForState(
+      () => document.querySelector('[data-plugin-id="calendar"] [data-plugin-retry-tools]'),
+      "created account loaded tools and showed retry after a failed probe",
+    );
+    const id = retry.dataset.pluginRetryTools;
+    if (eva(id).checked || byId("acc-h-" + id + "-freehand").checked) {
+      issues.push("empty engine selection reverted to defaults");
+    }
+    if (!ghTool()?.checked || !eva(gh)?.checked) issues.push("unrelated account lost state");
+    const originalFetch = window.fetch;
+    const saved = [];
+    const names = ["list_events", "get_event", "create_event", "update_event", "delete_event"];
+    const description = "Read events from a calendar. ".repeat(20) + "End of manual.";
+    window.fetch = async (url, opts) => {
+      if (String(url).endsWith("/plugins/" + id + "/tools")) {
+        if (opts?.method === "POST") saved.push(JSON.parse(opts.body).allowed);
+        // A new tool appears during the refresh after the first save.
+        const current = saved.length ? [...names, "new_tool"] : names;
+        const tools = current.map((name, i) => ({
+          name, reads_only: i < 2, summary: i === 0 ? description : "Short help.",
+          allowed: saved.at(-1)?.includes(name) || false,
+        }));
+        return Response.json({ reachable: true, tools });
+      }
+      return originalFetch(url, opts);
+    };
+    retry.click();
+    await waitForState(() => byId("plugin-tool-" + id + "-list_events"), "retry loaded tools");
+    const box = () => document.querySelector('[data-plugin-tools-account="' + id + '"]');
+    const checked = () => box().querySelectorAll('input[role="switch"]:checked').length;
+    const select = (mode) => box().querySelector('[data-plugin-tools-select="' + mode + '"]').click();
+    const buttons = () => box().querySelectorAll(".plugin-tools-actions");
+    const save = async (index, count) => {
+      buttons()[index].querySelector(".primary").click();
+      await waitForState(() => saved.length === count && box().textContent.includes("Saved tool permissions."),
+        "bulk permission save " + count);
+    };
+    const help = box().querySelector("details.plugin-tool-summary");
+    if (!help || help.open || !help.querySelector("summary")?.getAttribute("aria-label") ||
+        box().innerText.includes("End of manual.")) {
+      issues.push("long tool description should start collapsed");
+    }
+    help.querySelector("summary").click();
+    if (!help.open || !box().innerText.includes("End of manual.")) issues.push("full help inaccessible");
+    if (buttons().length !== 2 || !box().textContent.includes("change or delete data")) {
+      issues.push("long lists need bulk controls at both ends and a write warning");
+    }
+    select("all");
+    byId("plugin-tool-" + id + "-delete_event").click();
+    if (checked() !== 4 || saved.length) issues.push("bulk selection must stay editable until Save");
+    select("none");
+    if (checked() || saved.length) issues.push("Clear all should only change the draft");
+    select("read-only");
+    if (checked() !== 2 || saved.length) issues.push("read-only action included a write tool");
+    select("all");
+    await save(1, 1);
+    if (JSON.stringify(saved[0]) !== JSON.stringify(names) || checked() !== names.length ||
+        byId("plugin-tool-" + id + "-new_tool")?.checked !== false) {
+      issues.push("Save must grant only the names shown when Select all was clicked");
+    }
+    select("none");
+    await save(0, 2);
+    if (saved[1].length || checked() || !ghTool()?.checked) {
+      issues.push("clearing saved permissions affected another account");
+    }
+    window.fetch = originalFetch;
+    if (document.documentElement.scrollWidth > window.innerWidth + 1) {
+      issues.push("horizontal overflow in account settings");
+    }
+"##;
+
+    run_headless_driver(
+        browser_bin,
+        "#/plugins",
+        "/plugin-account-driver.js",
+        driver_js,
+        "plugin-account-result",
         &[("1280,800", false), ("390,844", true)],
         9000,
     );

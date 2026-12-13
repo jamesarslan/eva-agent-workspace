@@ -165,6 +165,17 @@ fn map_plugin_err(e: eva_plugins::Error) -> eva_local::LocalError {
     }
 }
 
+fn set_plugin_probe_timeouts(cfg: &mut eva_mcp::PluginConfig) {
+    // On first use, a local launcher such as npx or uvx may need to install
+    // the server before it can answer initialize. Keep a bound on each step.
+    cfg.timeouts.initialize = match &cfg.transport {
+        eva_mcp::TransportConfig::Stdio { .. } => Duration::from_secs(35),
+        eva_mcp::TransportConfig::Http { .. } => Duration::from_secs(10),
+    };
+    cfg.timeouts.list_tools = Duration::from_secs(10);
+    cfg.timeouts.shutdown = Duration::from_secs(3);
+}
+
 /// Probe one plugin account's tools using an injected [`eva_plugins::PluginStore`] and
 /// [`eva_plugins::ProgramLookup`], closing the MCP server immediately after listing tools.
 pub fn probe_plugin_tools_with_store<V: eva_plugins::Vault>(
@@ -192,10 +203,7 @@ pub fn probe_plugin_tools_with_store<V: eva_plugins::Vault>(
         }
     };
 
-    // Keep HTTP probe responsive with a bounded time limit.
-    cfg.timeouts.initialize = cfg.timeouts.initialize.min(Duration::from_secs(10));
-    cfg.timeouts.list_tools = cfg.timeouts.list_tools.min(Duration::from_secs(10));
-    cfg.timeouts.shutdown = cfg.timeouts.shutdown.min(Duration::from_secs(3));
+    set_plugin_probe_timeouts(&mut cfg);
 
     let client = match eva_mcp::McpClient::connect(&cfg) {
         Ok(c) => c,
@@ -300,21 +308,18 @@ fn apply_harnesses<V: eva_plugins::Vault>(
     desired: &[String],
 ) -> Result<(), eva_local::LocalError> {
     let mut target_set = BTreeSet::new();
+    let mut eva = false;
     for raw in desired {
         let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("eva") {
-            continue;
+        if trimmed.eq_ignore_ascii_case("eva") {
+            eva = true;
+        } else if !trimmed.is_empty() {
+            target_set.insert(eva_plugins::Harness::parse(trimmed).map_err(map_plugin_err)?);
         }
-        let h = eva_plugins::Harness::parse(trimmed).map_err(map_plugin_err)?;
-        target_set.insert(h);
     }
-    for h in eva_plugins::Harness::ALL {
-        let want = target_set.contains(&h);
-        store
-            .set_harness_enabled(account_id, h, want)
-            .map_err(map_plugin_err)?;
-    }
-    Ok(())
+    store
+        .set_account_engines(account_id, eva, &target_set)
+        .map_err(map_plugin_err)
 }
 
 /// Create a plugin account in `data_dir` (storing secrets strictly in [`eva_plugins::ChainedVault`]).
@@ -347,9 +352,7 @@ pub fn create_plugin_account_in_dir(
 
     if input.allow_read_only_tools == Some(true) {
         if let Ok(mut cfg) = store.mcp_config_system(&created.id) {
-            cfg.timeouts.initialize = cfg.timeouts.initialize.min(Duration::from_secs(8));
-            cfg.timeouts.list_tools = cfg.timeouts.list_tools.min(Duration::from_secs(8));
-            cfg.timeouts.shutdown = cfg.timeouts.shutdown.min(Duration::from_secs(3));
+            set_plugin_probe_timeouts(&mut cfg);
             if let Ok(client) = eva_mcp::McpClient::connect(&cfg) {
                 if let Ok(defs) = client.list_tools() {
                     let ro_names = eva_plugins::read_only_tool_names(&defs);
@@ -1250,7 +1253,19 @@ async fn api_plugins(
     let fresh = q.is_fresh();
     let provider = Arc::clone(&s.provider);
     match tokio::task::spawn_blocking(move || provider.plugins(fresh)).await {
-        Ok(Ok(report)) => Json(report).into_response(),
+        Ok(Ok(mut report)) => {
+            let policy = s
+                .cfg
+                .plugins_for_agent("eva", crate::policy::CapabilityLevel::Orchestrator);
+            for account in report.plugins.iter_mut().flat_map(|p| &mut p.accounts) {
+                account.eva_allowed_by_config = Some(match &policy {
+                    crate::config::PluginSelection::All => true,
+                    crate::config::PluginSelection::Accounts(ids) => ids.contains(&account.id),
+                    crate::config::PluginSelection::None => false,
+                });
+            }
+            Json(report).into_response()
+        }
         Ok(Err(e)) => local_err(e),
         Err(_) => err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -4202,12 +4217,9 @@ api_key_vault = "lane:present"
             let account_id = created["account"]["id"].as_str().unwrap().to_string();
             assert_eq!(account_id.len(), 16);
             assert_eq!(created["account"]["label"], "Demo Work");
-            assert!(
-                created["account"]["enabled_harnesses"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|v| v == "freehand")
+            assert_eq!(
+                created["account"]["enabled_harnesses"],
+                json!(["eva", "freehand"])
             );
 
             // Secret must NEVER appear in integrations.json or API response.
@@ -4231,6 +4243,11 @@ api_key_vault = "lane:present"
                 .unwrap();
             assert_eq!(gh_after["added"], true);
             assert_eq!(gh_after["account_id"], account_id);
+            assert_eq!(
+                gh_after["accounts"][0]["enabled_harnesses"],
+                json!(["eva", "freehand"])
+            );
+            assert_eq!(gh_after["accounts"][0]["eva_allowed_by_config"], true);
 
             // Lookup via service slug ("github") on /tools does NOT 404 (find_account_any fix).
             let tools_by_slug = ureq::get(&format!("{base}/api/local/plugins/github/tools"))
@@ -4239,6 +4256,16 @@ api_key_vault = "lane:present"
             assert_eq!(tools_by_slug.status(), 200);
             let tools_json: Value = tools_by_slug.into_json().unwrap();
             assert_eq!(tools_json["account_id"], account_id);
+
+            // An empty selection turns all engines off. A later update can opt in again.
+            let disabled: Value =
+                ureq::put(&format!("{base}/api/local/plugins/accounts/{account_id}"))
+                    .send_json(json!({ "enabled_harnesses": [] }))
+                    .unwrap()
+                    .into_json()
+                    .unwrap();
+            assert_eq!(disabled["account"]["enabled_harnesses"], json!([]));
+            assert_eq!(disabled["account"]["read_only"], true);
 
             // Update account via PUT /api/local/plugins/accounts/{id}.
             let updated: Value =
@@ -4260,6 +4287,7 @@ api_key_vault = "lane:present"
                 .iter()
                 .filter_map(Value::as_str)
                 .collect();
+            assert!(harnesses.contains(&"eva"));
             assert!(harnesses.contains(&"freehand"));
             assert!(harnesses.contains(&"claude"));
 

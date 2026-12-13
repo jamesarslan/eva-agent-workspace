@@ -221,6 +221,7 @@ impl<V: Vault> PluginStore<V> {
                 env,
                 needs,
             } => {
+                let command = crate::catalog::bundled_command(&command);
                 if needs.is_empty() {
                     if !programs.exists(&command) {
                         return Err(Error::missing_program(format!(
@@ -238,6 +239,8 @@ impl<V: Vault> PluginStore<V> {
                         }
                     }
                 }
+
+                crate::store::check_blender_program(record, programs)?;
 
                 if command == "python"
                     && args.first().is_some_and(|a| is_native_script(a))

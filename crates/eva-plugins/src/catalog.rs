@@ -586,6 +586,18 @@ pub(crate) fn is_header_name(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
+/// The plugin may run from a project folder with an unrelated Eva on PATH.
+/// Use only the companion CLI installed beside this executable.
+pub(crate) fn bundled_command(command: &str) -> String {
+    if command != "eva" {
+        return command.to_owned();
+    }
+    let exe = format!("eva{}", std::env::consts::EXE_SUFFIX);
+    std::env::current_exe()
+        .map(|path| path.with_file_name(exe).to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
 pub(crate) fn is_native_script(s: &str) -> bool {
     let Some(rest) = s.strip_prefix("native_plugins/") else {
         return false;
@@ -880,7 +892,11 @@ fn check_server(
             .get("command")
             .and_then(Value::as_str)
             .ok_or_else(Error::bad_catalog)?;
-        need(PROGRAMS.contains(&command) || is_abs_command(command))?;
+        if command == "eva" {
+            need(obj.get("args") == Some(&serde_json::json!(["mcp", "browser"])))?;
+        } else {
+            need(PROGRAMS.contains(&command) || is_abs_command(command))?;
+        }
         let args = match obj.get("args") {
             Some(v) => v.as_array().ok_or_else(Error::bad_catalog)?.as_slice(),
             None => &[],
@@ -930,7 +946,12 @@ fn check_server(
             .get("url")
             .and_then(Value::as_str)
             .ok_or_else(Error::bad_catalog)?;
-        need(url_ok(url))?;
+        // Only this preset may use a fixed query to limit Exa to web search.
+        if entry.get("id").and_then(Value::as_str) == Some("free-search") {
+            need(url == "https://mcp.exa.ai/mcp?tools=web_search_exa")?;
+        } else {
+            need(url_ok(url))?;
+        }
         if let Some(values) = obj.get("headers") {
             let map = values.as_object().ok_or_else(Error::bad_catalog)?;
             need(map.len() <= 8)?;

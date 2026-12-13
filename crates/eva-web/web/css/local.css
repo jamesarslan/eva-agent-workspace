@@ -293,6 +293,23 @@
   font-size: var(--text-sm);
   color: var(--text-muted);
   line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.plugin-tool-summary summary {
+  cursor: pointer;
+}
+
+.plugin-tool-summary[open] .plugin-tool-preview {
+  display: none;
+}
+
+.plugin-tool-expand {
+  text-decoration: underline;
+}
+
+.plugin-tool-summary > div {
+  white-space: pre-wrap;
 }
 
 .plugin-tool-switch {

@@ -5,11 +5,22 @@ All notable changes to Eva are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+### Added
+
+- Work can use a specific Eva Native model such as OpenRouter Free for text prompts. The launcher explains how to use project tools in Chat.
+- Plugins offers optional free web search through Exa and a Rust browser tool for testing a local web app in a fresh Chromium profile.
+- Plugin accounts now have **Select all** and **Clear all** controls for the current tool list. Review the selection and press **Save** to change which tools can run without asking.
+
 ### Fixed
 
 - The Windows installer and setup now print copyable PowerShell commands for the selected installation. Setup explains how to start Eva when sign-in registration fails and reports the safety level in effect. A desktop shortcut keeps its data folder and leaves another copy's shortcut alone.
 - First steps offers installed chat assistants such as OMP, shows how to set up OpenRouter Free, and gives commands with actual model names. An installed assistant can take a first question without an Eva Native model.
 - Add project shows the home folder Eva browses and accepts Windows paths copied from File Explorer with or without quotes.
+- Plugins keeps the selected assistants, explains which services can enforce read-only mode and gives a retry when tools fail to load. New accounts ask before running tools unless you grant permission.
+- Windows can start Playwright through npm and find Blender from a pasted installation folder. OMP failures during a turn are visible in Work.
+- Editing an older plugin account preserves its FreeHand chat choice. Eva warns before saving a list that would remove hidden tool approvals.
+- On Mac, temporary browsers for local checks use an in-memory test keychain to avoid prompting for personal keychain access.
 
 ## [0.17.1] - 2026-12-13
 

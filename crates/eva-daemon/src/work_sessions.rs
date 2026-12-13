@@ -38,6 +38,30 @@ use crate::omp_rpc::{
 };
 use crate::projects::{self, Project};
 use crate::route::BinEnv;
+use crate::router::{Lane, LaneKind, ModelPurpose};
+
+/// Only direct model providers belong in Eva's Work selector. A CLI has its
+/// own session driver, sign-in and approval rules.
+pub(crate) fn eva_work_lanes(cfg: &EvaConfig) -> impl Iterator<Item = Lane> {
+    cfg.ready_lanes().into_iter().filter(|lane| {
+        lane.enabled
+            && lane.matches_purpose(ModelPurpose::Reasoning)
+            && !lane.id.trim().is_empty()
+            && !matches!(lane.kind, LaneKind::Cli { .. })
+    })
+}
+
+/// A named model must never quietly route the user's prompt to another provider.
+/// Older sessions used the "local" preset to follow Eva's normal model order.
+fn work_lanes_for_preset(cfg: &EvaConfig, preset: &str) -> Result<Vec<Lane>, String> {
+    let Some(id) = preset.strip_prefix("lane:") else {
+        return Ok(cfg.ready_lanes());
+    };
+    eva_work_lanes(cfg)
+        .find(|lane| lane.id == id)
+        .map(|lane| vec![lane])
+        .ok_or_else(|| format!("Eva model '{id}' is unavailable. Choose a ready model in Work."))
+}
 
 const BROADCAST_CAPACITY: usize = 512;
 /// Lines of a harness's stderr kept for `last_error` and the failure event.
@@ -2104,8 +2128,18 @@ impl WorkSessionManager {
             .as_deref()
             .map(str::trim)
             .map(str::to_string)
-            .or_else(|| saved_profile.as_ref().map(|p| p.preset.clone()))
+            .or_else(|| {
+                saved_profile
+                    .as_ref()
+                    .filter(|p| p.harness == harness.as_str())
+                    .map(|p| p.preset.clone())
+            })
             .unwrap_or_default();
+
+        if harness == HarnessKind::Eva && preset.starts_with("lane:") {
+            work_lanes_for_preset(&self.cfg, &preset)
+                .map_err(|msg| WorkSessionError::bad_request("model_unavailable", msg))?;
+        }
 
         let trust_mode = match req.trust_mode.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => TrustMode::parse(raw)
@@ -2164,22 +2198,7 @@ impl WorkSessionManager {
             })
             .unwrap_or_else(|| format!("{} ({})", project_name, harness.as_str()));
 
-        // Persist last-used profile per project.
         let now = now_iso();
-        if let Some(ref pid) = project_id {
-            let _ = db_save_profile(
-                &self.db,
-                &WorkSessionProfile {
-                    project_id: pid.clone(),
-                    harness: harness.as_str().to_string(),
-                    preset: preset.clone(),
-                    trust_mode: trust_mode.as_str().to_string(),
-                    advisor,
-                    worktree,
-                    updated_at: now.clone(),
-                },
-            );
-        }
 
         // Pre-allocate harness session UUID for harnesses that accept `--session-id`.
         let initial_hsid = req
@@ -2258,6 +2277,21 @@ impl WorkSessionManager {
             return Err(WorkSessionError::conflict("driver_start_failed", err));
         }
 
+        // A failed launch must not replace the project's last working profile.
+        if let Some(ref pid) = project_id {
+            let _ = db_save_profile(
+                &self.db,
+                &WorkSessionProfile {
+                    project_id: pid.clone(),
+                    harness: harness.as_str().to_string(),
+                    preset: preset.clone(),
+                    trust_mode: trust_mode.as_str().to_string(),
+                    advisor,
+                    worktree,
+                    updated_at: now,
+                },
+            );
+        }
         live.set_status_text("idle", Some("Session ready"), None);
         live.append_event(
             "status",
@@ -2477,6 +2511,9 @@ impl WorkSessionManager {
                 Ok(())
             }
             HarnessKind::Eva => {
+                if resuming && live.preset.starts_with("lane:") {
+                    work_lanes_for_preset(&self.cfg, &live.preset)?;
+                }
                 self.start_eva_fallback_driver(live).await;
                 Ok(())
             }
@@ -3289,15 +3326,17 @@ impl WorkSessionManager {
                     json!({ "state": "running", "text": "Answering via Eva built-in lane" }),
                 );
 
-                let lanes = cfg.ready_lanes();
+                // Recheck because models may have been switched off mid-session.
+                let lanes = work_lanes_for_preset(&cfg, &session.preset);
+                let pinned = session.preset.starts_with("lane:");
                 let prompt = queued.message.clone();
                 let cwd_display = session.cwd.display().to_string();
-                let sys = format!(
-                    "You are Eva working in {}. Answer clearly and concisely in plain English.",
-                    cwd_display
-                );
+                // This driver only sends the current message. Avoid including the
+                // owner's absolute workspace path in requests to a remote model.
+                let sys = "You are Eva. Answer clearly and concisely. You only have the current message, with no file or tool access.";
 
                 let reply_fut = tokio::task::spawn_blocking(move || {
+                    let lanes = lanes?;
                     if lanes.is_empty() {
                         Ok((
                             format!("Received in {}: {}", cwd_display, prompt),
@@ -3308,12 +3347,17 @@ impl WorkSessionManager {
                             &lanes,
                             "eva",
                             crate::router::ModelPurpose::Reasoning,
-                            &sys,
+                            sys,
                             &[],
                             &prompt,
                             &crate::router::no_progress,
                             crate::router::DEFAULT_MAX_OUTPUT_TOKENS,
                         );
+                        if pinned && (reply.content.trim().is_empty()
+                            || (reply.tier_used == "offline" && reply.model_used == "offline-router"))
+                        {
+                            return Err("The selected Eva model did not answer. Check the connection in Settings or try again.".to_string());
+                        }
                         Ok::<(String, String), String>((reply.content, reply.model_used))
                     }
                 });
@@ -5363,6 +5407,54 @@ done
         assert_eq!(mgr.get_session(&sid).unwrap().status, "ended");
         assert_eq!(status_trail(&db, &sid).last().unwrap(), "ended");
         assert_eq!(status_trail(&db, &sid).iter().filter(|s| *s == "ended").count(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn eva_work_pins_one_provider_and_preserves_it_after_an_unsuccessful_launch() {
+        let home = TestHome::new("eva-preset");
+        let (_, db, project_id) = test_manager(&home);
+        let mut cfg: EvaConfig = toml::from_str(r#"
+            [[lanes]]
+            id = "local"
+            kind = "openai"
+            base_url = "http://127.0.0.1:8080/v1"
+            model = "local-model"
+            [[lanes]]
+            id = "free"
+            kind = "openai"
+            base_url = "https://example.com/v1"
+            model = "openrouter/free"
+        "#).unwrap();
+        let lanes = work_lanes_for_preset(&cfg, "lane:free").unwrap();
+        assert_eq!(lanes.len(), 1);
+        assert_eq!(lanes[0].id, "free");
+        let mgr = Arc::new(WorkSessionManager::new(Arc::new(cfg.clone()), db.clone()));
+        let create = CreateWorkSessionRequest {
+            project_id: Some(project_id.clone()),
+            harness: Some("eva".into()),
+            preset: Some("lane:free".into()),
+            trust_mode: Some("strict".into()),
+            ..Default::default()
+        };
+        let session = mgr.create_session("owner", create).await.unwrap();
+        assert_eq!(session.preset, "lane:free");
+        mgr.end_session("owner", &session.id).await.unwrap();
+        mgr.set_test_bin("omp", home.0.join("missing-omp"));
+        assert!(mgr.create_session("owner", omp_request(&project_id, None)).await.is_err());
+        let saved = db_get_profile(&db, &project_id).unwrap().unwrap();
+        assert_eq!(saved.harness, "eva");
+        assert_eq!(saved.preset, "lane:free");
+
+        // Even with a ready local model, a removed or disabled choice must fail closed.
+        cfg.lanes[1].enabled = false;
+        assert!(work_lanes_for_preset(&cfg, "lane:free").is_err());
+        cfg.lanes.pop();
+        let mgr = Arc::new(WorkSessionManager::new(Arc::new(cfg), db));
+        let request = CreateWorkSessionRequest { project_id: Some(project_id), ..Default::default() };
+        assert!(matches!(
+            mgr.create_session("owner", request).await,
+            Err(WorkSessionError::BadRequest { code: "model_unavailable", .. })
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

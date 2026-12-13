@@ -967,6 +967,7 @@ dependencies = [
  "eva-sessions",
  "eva-setup",
  "eva-templates",
+ "eva-web",
  "eva-webtools",
  "eva-worklevel",
  "serde",
@@ -974,6 +975,7 @@ dependencies = [
  "toml",
  "toml_edit 0.22.27",
  "ureq",
+ "url",
  "zip",
 ]
 

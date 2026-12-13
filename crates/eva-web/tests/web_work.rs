@@ -1159,6 +1159,37 @@ fn work_hub_projects_launcher_and_options_in_headless_browser() {
       issues.push("preset line should say what the preset uses: " + textOf("#work-launch-preset-uses"));
     }
     if (launchDlg.querySelector("[data-work-ceiling-hint]")) issues.push("the old ceiling hint should be gone");
+    // The saved OMP preset wins above. Switching to Eva must pick its active
+    // connection, even with no previous Eva sessions and the auto preset first.
+    launchDlg.querySelector('[data-harness="eva"]')?.click();
+    if (launchDlg.querySelector("#work-launch-preset")?.value !== "lane:free" ||
+        !textOf("#work-launch-preset-uses").includes("openrouter/free")) {
+      issues.push("Eva Native should use its active connection");
+    }
+    const nativeHint = textOf("#work-harness-hint");
+    if (!nativeHint.includes("direct provider") || !nativeHint.includes("no agent tools") ||
+        !nativeHint.includes("command-line tool") || !nativeHint.includes("configured arguments and access") ||
+        !launchDlg.querySelector('#work-harness-hint a[href="#/"]')) {
+      issues.push("Eva Native should distinguish direct replies and automatic routing before choosing a preset");
+    }
+    const nativePreset = launchDlg.querySelector("#work-launch-preset");
+    const chooseNative = (preset) => {
+      nativePreset.value = preset;
+      nativePreset.dispatchEvent(new Event("change", { bubbles: true }));
+      if (nativePreset.value !== preset || trustInputs().find((i) => i.checked)?.value !== checkedTrust) {
+        issues.push("selecting a native preset changed the selection or trust");
+      }
+    };
+    chooseNative("local");
+    if (!textOf("#work-launch-preset-uses").includes("Work trust") ||
+        textOf("#work-launch-preset-uses").includes("Text replies only")) {
+      issues.push("automatic routing should explain the limit of Work trust modes");
+    }
+    chooseNative("lane:free");
+    if (!textOf("#work-launch-preset-uses").includes("Text replies only") ||
+        !textOf("#work-launch-preset-uses").includes("openrouter/free")) {
+      issues.push("a pinned provider should explain direct replies");
+    }
     launchDlg.querySelector('[data-harness="freehand"]')?.click();
     await waitForState(
       () => {
@@ -1242,9 +1273,26 @@ fn work_hub_projects_launcher_and_options_in_headless_browser() {
       body: JSON.stringify({ level: "balanced" }),
     });
 
-    // Quick start with the sandbox missing: a plain banner.
+    // Both kinds of saved native presets are clear before the next quick start.
+    for (const [project_id, preset] of [["p_notes", "local"], ["p_web", "lane:free"]]) {
+      await fetch("/api/local/work-sessions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ project_id, harness: "eva", preset, trust_mode: "strict" }),
+      });
+    }
     window.location.hash = "#/work";
-    await waitForState(() => document.querySelector('[data-work-start="p_api"]'), "back on the hub");
+    await waitForState(
+      () => document.querySelector('[data-work-start="p_api"]') &&
+        document.querySelector('[data-work-start="p_notes"]')?.getAttribute("aria-label")?.includes("Eva Native"),
+      "back on the hub with the updated profiles",
+    );
+    for (const [id, hint] of [["p_notes", "configured arguments and access"], ["p_web", "no agent tools"]]) {
+      const start = document.querySelector('[data-work-start="' + id + '"]');
+      if (!start?.getAttribute("aria-label")?.includes(hint) ||
+          !start.closest(".work-project-row").innerText.includes(hint)) issues.push("missing saved preset hint for " + id);
+    }
+    // Quick start with the sandbox missing: a plain banner.
     await fetch("/api/preview/work/sandbox", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1734,6 +1782,14 @@ fn work_zero_horizontal_overflow_across_viewports_and_themes() {
     document.querySelector('[data-work-launcher="p_notes"]')?.click();
     await waitForState(() => document.querySelector('dialog[data-work-dialog="launcher"][open]'), "launcher open");
     checkOverflow("launcher");
+    document.querySelector('[data-harness="eva"]')?.click();
+    const nativePreset = document.querySelector("#work-launch-preset");
+    nativePreset.value = "local";
+    nativePreset.dispatchEvent(new Event("change"));
+    const nativeHint = document.querySelector("#work-harness-hint");
+    if (!nativeHint.innerText.includes("configured arguments and access") ||
+        nativeHint.scrollWidth > nativeHint.clientWidth + 1) issues.push("native routing hint missing or clipped");
+    checkOverflow("native launcher");
     document.querySelector('dialog[data-work-dialog="launcher"][open]')?.close();
 
     for (const id of ["ws_demo1", "ws_work1", "ws_int1"]) {

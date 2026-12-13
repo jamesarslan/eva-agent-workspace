@@ -1,6 +1,6 @@
 # Work sessions
 
-A Work session is a coding tool working in one of your projects while Eva watches it. Eva starts the tool (Oh-My-Pi, called omp below, by default), keeps it running on the computer Eva runs on, saves everything it does, and asks you before it does anything you did not allow. You can close the browser, open it again on your phone, or reattach from a terminal: the session keeps going.
+A Work session runs on the computer hosting Eva. Eva starts the tool (Oh-My-Pi by default), records the session and shows the requests the tool sends for approval. You can close the browser, open it again on your phone or reattach from a terminal while the session keeps going.
 
 ## Chat, Work and Build
 
@@ -42,11 +42,20 @@ You need a [project](projects.md) first: the folder the tool works in.
 
 ### Presets
 
-A preset picks the models omp uses. Eva reads the preset names from omp's own settings (`modelPresets` in `~/.omp/agent/config.yml`); it does not keep a list of its own, and it never reads the sign-in details in that folder. `eva preset list` shows the presets omp has, the FreeHand connections, and whether the sandbox can run on this computer. To add or change a preset, change omp's settings.
+The **Agent** selection controls which models appear. Open the arrow next to **Start** to
+change a project's last choice.
+
+- **Eva Native** lists ready model connections from Eva's settings, including OpenRouter Free when configured. The web launcher prefers the active native model for a new project when Eva Native is the Chat engine.
+  - **A specific provider** receives just the current message, with no agent tools or conversation history. If that connection fails, Eva reports the problem without trying another provider.
+  - **Follow Eva’s model order** lets Eva try the next connection if one fails. A command-line tool can be first or a fallback. It runs with its configured arguments and access. Work trust modes do not restrict what that tool can do on its own. Check the order in Settings before you start.
+- **OMP** lists the presets from `modelPresets` in `~/.omp/agent/config.yml`. Change these in OMP. `eva preset list` shows OMP presets, FreeHand connections and sandbox availability.
+
+For project files and plugin tools such as Blender, open the project in **Chat** and
+select **Eva Native** there. For persistent coding work, choose a connected coding agent.
 
 ## Trust modes
 
-The trust mode decides which of the tool's requests Eva answers for you and which wait for you.
+For requests a tool sends to Eva, the trust mode decides which Eva answers for you and which wait for you.
 
 | Trust mode | Runs without asking | Asks you |
 |---|---|---|

@@ -577,6 +577,33 @@
       "triggers": false
     },
     {
+      "id": "free-search",
+      "label": "Free web search (Exa)",
+      "category": "search",
+      "publisher": "Exa",
+      "summary": "Search the public web with Exa without signing in, adding an API key or installing software.",
+      "transport": "http",
+      "auth": "none",
+      "server": {
+        "url": "https://mcp.exa.ai/mcp?tools=web_search_exa",
+        "headers": {}
+      },
+      "fields": [],
+      "setup": [
+        "Choose which agents may search. Each query goes to Exa, so leave private information out of searches.",
+        "Choose Save & Connect, then review web_search_exa under Tool permissions."
+      ],
+      "scopes_note": "This connection requests only the web_search_exa tool. Exa may limit the number of free searches.",
+      "read_only_option": null,
+      "docs_url": "https://github.com/exa-labs/exa-mcp-server",
+      "licence": "Hosted service, server source MIT",
+      "version": "hosted",
+      "requires": [],
+      "network": "mcp.exa.ai receives your search terms.",
+      "warning": "Treat search results as untrusted web content.",
+      "triggers": false
+    },
+    {
       "id": "brave-search",
       "label": "Brave Search",
       "category": "search",
@@ -863,6 +890,37 @@
       "triggers": false
     },
     {
+      "id": "eva-browser",
+      "label": "Eva Browser Tests (built-in Rust)",
+      "category": "browser",
+      "publisher": "Eva",
+      "summary": "Check a local web app's title, visible text and layout or take a screenshot using a fresh headless browser for each test.",
+      "transport": "stdio",
+      "auth": "none",
+      "server": {
+        "command": "eva",
+        "args": ["mcp", "browser"],
+        "env": {"EVA_BROWSER_ORIGIN": "{origin}"}
+      },
+      "fields": [
+        {"slot": "origin", "label": "Local app address", "secret": false, "required": true, "kind": "url",
+         "default": "http://127.0.0.1:3000", "help": "Enter the address of the local test server, including its port. Use localhost or 127.0.0.1.", "placeholder": "http://127.0.0.1:3000"}
+      ],
+      "setup": [
+        "Install Chrome, Chromium or Edge and start your local web app.",
+        "Enter the app address. Save and test the connection, then ask Eva to check a page or capture a screenshot."
+      ],
+      "scopes_note": "Each test starts with an empty browser profile and opens a path on the configured local app.",
+      "read_only_option": null,
+      "docs_url": "https://developer.chrome.com/docs/chromium/headless",
+      "licence": "MIT",
+      "version": "builtin",
+      "requires": [],
+      "network": "The app can load resources and make requests as it would in a browser.",
+      "warning": "Only use a trusted development server. Opening a page runs its scripts.",
+      "triggers": false
+    },
+    {
       "id": "playwright",
       "label": "Playwright browser",
       "category": "browser",
@@ -929,15 +987,15 @@
         "env": {"BLENDER_PATH": "{blender_path}"}
       },
       "fields": [
-        {"slot": "blender_path", "label": "Blender program", "secret": false, "required": false, "kind": "path",
-         "help": "Leave empty to use blender on your PATH. On a Mac it is /Applications/Blender.app/Contents/MacOS/Blender.", "placeholder": "/Applications/Blender.app/Contents/MacOS/Blender"}
+        {"slot": "blender_path", "label": "Blender program or Windows install folder", "secret": false, "required": false, "kind": "path",
+         "help": "On Windows, paste the folder containing blender.exe or the full path to blender.exe. On macOS or Linux, enter the executable path. Leave blank to use blender on PATH.", "placeholder": "C:\\Program Files\\Blender Foundation\\Blender 5.3"}
       ],
       "setup": [
-        "Install Blender 5.1 or newer, and install uv, which starts the server.",
-        "If blender is not on your PATH, enter the full path of the Blender program here.",
-        "Tools whose names end in _for_cli start Blender in the background themselves, so they work without a screen, also on a server. The documentation search tools need no Blender at all.",
-        "The other tools work with a Blender that is already running with Blender Lab's MCP add-on turned on. Without a screen, start it with blender --background file.blend --command blender_mcp.",
-        "The first start fetches the server from projects.blender.org, so it is slower than later starts."
+        "Install Blender 5.1 or newer and uv on the computer running Eva. Check that uvx --version works in a terminal. Restart Eva if you just installed uv.",
+        "On Windows, open the Blender installation folder in File Explorer and copy its address. Eva adds blender.exe for you. On a Mac, use /Applications/Blender.app/Contents/MacOS/Blender.",
+        "Save the plugin and open Tool permissions. The first connection downloads Blender Lab's server from projects.blender.org. If it times out, try again after the download finishes.",
+        "You can list tools without opening Blender. Tools ending in _for_cli start Blender in the background. Documentation searches need no Blender program.",
+        "For live scene tools, open Blender and turn on Blender Lab's MCP add-on. If you run Blender without a screen, use blender --background --online-mode --command blender_mcp --host 127.0.0.1 --port 9876."
       ],
       "scopes_note": "No account or key. Blender runs with your own rights on this computer.",
       "read_only_option": {"note": "The server has no read-only switch. Let only the documentation and summary tools run without asking; keep the code and render tools asking."},
@@ -1000,7 +1058,7 @@
     },
     {
       "id": "workbench-browser",
-      "label": "Workbench Browser Control (built-in)",
+      "label": "Workbench Browser Control (external script)",
       "category": "browser",
       "publisher": "Agent Workbench",
       "summary": "Inspect pages, take screenshots and open web addresses in a local Chrome browser.",
@@ -1018,6 +1076,7 @@
          "default": "http://127.0.0.1:9222", "help": "Loopback Chrome remote debugging address (127.0.0.1 or localhost only).", "placeholder": "http://127.0.0.1:9222"}
       ],
       "setup": [
+        "Requires a separate Workbench Python script. For local app tests use Eva Browser Tests, included with Eva.",
         "Start Chrome or Chromium with --remote-debugging-port=9222 bound to 127.0.0.1.",
         "Keep the loopback URL at http://127.0.0.1:9222 or enter your chosen local port."
       ],

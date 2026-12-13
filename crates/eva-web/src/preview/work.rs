@@ -1133,17 +1133,30 @@ fn presets_json(sandbox: Value, level: &str) -> Value {
     presets.push(json!({
         "id": "eva:local",
         "name": "local",
-        "label": "Eva Built-in",
+        "label": "Follow Eva’s model order",
         "harness": "eva",
         "source": "builtin",
         "provider": "eva",
         "auth_kind": "local",
         "ready": true,
         "active": false,
-        "detail": "Always available using Eva's configured model lanes.",
+        "detail": "Eva can try the next model in Settings if the first one cannot answer.",
+    }));
+    presets.push(json!({
+        "id": "eva:lane:free",
+        "name": "lane:free",
+        "label": "OpenRouter Free (openrouter/free)",
+        "harness": "eva",
+        "source": "eva_lane",
+        "provider": "eva",
+        "model": "openrouter/free",
+        "ready": true,
+        "active": true,
+        "detail": "Uses openrouter/free for this session. Eva will only use this connection.",
     }));
     json!({
         "checked_at": "2026-12-08T09:40:00Z",
+        "preferred_harness": "eva",
         "sandbox": sandbox,
         "trust_modes": trust_modes_json(level),
         "omp": {

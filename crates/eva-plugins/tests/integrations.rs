@@ -123,8 +123,12 @@ fn catalog_shipped_is_complete_and_pinned() {
             let Some(ServerTemplate::Stdio { command, args, .. }) = &svc.entry.server else {
                 panic!("expected stdio server for {}", svc.entry.id);
             };
-            assert!(["npx", "uvx", "docker", "python"].contains(&command.as_str()));
-            if command == "python" {
+            assert!(["npx", "uvx", "docker", "python", "eva"].contains(&command.as_str()));
+            if command == "eva" {
+                assert_eq!(svc.entry.id, "eva-browser");
+                assert_eq!(svc.entry.version, "builtin");
+                assert_eq!(args, &["mcp", "browser"]);
+            } else if command == "python" {
                 assert_eq!(svc.entry.version, "builtin");
                 assert!(args[0].starts_with("native_plugins/") && args[0].ends_with(".py"));
             } else {
@@ -1261,6 +1265,33 @@ fn find_account_any_resolves_id_name_and_unique_service() {
         store.find_account_any("   ").unwrap_err().kind(),
         ErrorKind::NoAccount
     );
+}
+
+#[test]
+fn cli_disable_does_not_restore_freehand_when_the_last_harness_is_removed() {
+    let (_dir, _data, store) = make_store();
+    let id = "0123456789abcdef";
+    for (choices, before, disable) in [
+        (json!({}), true, Harness::Freehand),
+        (json!({"freehand": true}), true, Harness::Freehand),
+        (json!({"freehand": false}), false, Harness::Freehand),
+        (json!({"omp": true}), false, Harness::Omp),
+    ] {
+        let legacy = json!({"version":1, "accounts":{(id):{
+            "id":id, "name":"playwright-demo", "label":"Demo", "service":"playwright",
+            "enabled":{"harnesses":choices, "projects":{}}
+        }}});
+        fs::write(store.store_path(), legacy.to_string()).unwrap();
+        assert_eq!(store.account(id).unwrap().enabled.freehand_chat_enabled(), before);
+        store.set_harness_enabled(id, disable, false).unwrap();
+        let disabled = store.account(id).unwrap();
+        assert!(!disabled.enabled.freehand_chat_enabled());
+        assert_eq!(disabled.enabled.eva, Some(true));
+        store.set_harness_enabled(id, Harness::Freehand, true).unwrap();
+        let selected = store.account(id).unwrap();
+        assert!(selected.enabled.freehand_chat_enabled());
+        assert!(!selected.enabled.freehand_chat_only);
+    }
 }
 
 #[test]

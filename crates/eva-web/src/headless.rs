@@ -250,6 +250,8 @@ fn kill_process_tree(root_pid: u32, child: &mut Option<Child>) {
     {
         let _ = Command::new("taskkill")
             .args(["/F", "/T", "/PID", &root_pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .status();
         if let Some(c) = child.as_mut() {
             let _ = c.kill();
@@ -257,6 +259,21 @@ fn kill_process_tree(root_pid: u32, child: &mut Option<Child>) {
         }
     }
     *child = None;
+}
+
+// A disposable user data directory alone still lets Chrome ask macOS for
+// persistent keychain storage. These switches are for disposable profiles
+// only, never for a browser opened by the user.
+fn scratch_browser_args(mac: bool) -> &'static [&'static str] {
+    const ARGS: &[&str] = &[
+        "--use-mock-keychain",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-background-networking",
+        "--disable-extensions",
+        "--disable-sync",
+    ];
+    if mac { ARGS } else { &ARGS[1..] }
 }
 
 /// Guard that owns a headless-browser (or stand-in) process and its temporary profile folder.
@@ -399,6 +416,7 @@ impl HeadlessTestBudget {
         let mut full_args: Vec<&str> = Vec::with_capacity(args.len() + 2);
         full_args.push(&user_data_arg);
         full_args.push("--disable-dev-shm-usage");
+        full_args.extend_from_slice(scratch_browser_args(cfg!(target_os = "macos")));
         full_args.extend_from_slice(args);
 
         let guard = HeadlessBrowserGuard::spawn(browser_bin, &full_args, profile_dir)
@@ -431,19 +449,36 @@ pub struct CdpSession {
 impl CdpSession {
     /// Launch headless Chromium with `--remote-debugging-port=0` and attach to its page target.
     pub fn launch(browser_bin: &str, deadline: Instant) -> Result<Self, String> {
-        let profile_dir = unique_browser_profile_dir("cdp");
+        Self::launch_profile(browser_bin, deadline, false)
+    }
+
+    /// Start a disposable browser with Chromium's sandbox intact for the local test tool.
+    pub fn launch_isolated(browser_bin: &str, deadline: Instant) -> Result<Self, String> {
+        Self::launch_profile(browser_bin, deadline, true)
+    }
+
+    fn launch_profile(browser_bin: &str, deadline: Instant, isolated: bool) -> Result<Self, String> {
+        let profile_dir = unique_browser_profile_dir(if isolated { "browser" } else { "cdp" });
+        if isolated {
+            // Never reopen an old profile after a crash or a reused process id.
+            std::fs::create_dir(&profile_dir)
+                .map_err(|err| format!("Could not create an empty browser profile: {err}"))?;
+        }
         let user_data_arg = format!("--user-data-dir={}", profile_dir.display());
-        let args = [
+        let mut args = vec![
             user_data_arg.as_str(),
             "--headless=new",
             "--disable-gpu",
-            "--no-sandbox",
             "--hide-scrollbars",
             "--disable-dev-shm-usage",
             "--remote-debugging-port=0",
             "--window-size=1280,800",
-            "about:blank",
         ];
+        args.extend_from_slice(scratch_browser_args(cfg!(target_os = "macos")));
+        if !isolated && cfg!(target_os = "linux") {
+            args.push("--no-sandbox");
+        }
+        args.push("about:blank");
         let mut guard = HeadlessBrowserGuard::spawn(browser_bin, &args, profile_dir)
             .map_err(|err| format!("failed to spawn headless browser: {err}"))?;
 
@@ -1116,6 +1151,17 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         let _ = TcpStream::connect(addr);
         let _ = join.join();
+    }
+
+    #[test]
+    fn disposable_mac_browsers_use_an_in_memory_keychain() {
+        for mac in [false, true] {
+            let args = scratch_browser_args(mac);
+            assert_eq!(args.contains(&"--use-mock-keychain"), mac);
+            assert!(args.contains(&"--disable-sync"));
+            assert!(args.contains(&"--disable-background-networking"));
+            assert!(!args.contains(&"--no-sandbox"));
+        }
     }
 
     #[test]

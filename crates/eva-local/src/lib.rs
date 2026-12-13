@@ -601,6 +601,12 @@ pub struct LocalPluginAccount {
     pub fields: BTreeMap<String, String>,
     #[serde(default)]
     pub enabled_harnesses: Vec<String>,
+    /// Inherited FreeHand chat access does not enable project delivery.
+    #[serde(default)]
+    pub freehand_chat_only: bool,
+    /// Filled by the daemon when the main assistant's plugin policy is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eva_allowed_by_config: Option<bool>,
     #[serde(default)]
     pub enabled_projects: Vec<String>,
 }
@@ -623,6 +629,10 @@ pub struct LocalPlugin {
     pub fields: Vec<LocalPluginField>,
     #[serde(default)]
     pub setup_steps: Vec<String>,
+    #[serde(default)]
+    pub read_only_enforced: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only_note: Option<String>,
     #[serde(default)]
     pub transport: String,
 }
@@ -1535,12 +1545,18 @@ pub fn plugins_with_vault<V: eva_plugins::Vault>(
             } else {
                 PluginKeyState::Ready
             };
-            let enabled_harnesses: Vec<String> = acct
-                .enabled
-                .harnesses
-                .iter()
-                .filter_map(|(k, &on)| if on { Some(k.clone()) } else { None })
-                .collect();
+            let mut enabled_harnesses = Vec::new();
+            if acct.enabled.eva.unwrap_or(true) {
+                enabled_harnesses.push("eva".to_string());
+            }
+            if acct.enabled.freehand_chat_enabled() {
+                enabled_harnesses.push("freehand".to_string());
+            }
+            for (name, &on) in &acct.enabled.harnesses {
+                if on && name != "freehand" {
+                    enabled_harnesses.push(name.clone());
+                }
+            }
             let enabled_projects: Vec<String> = acct
                 .enabled
                 .projects
@@ -1558,6 +1574,8 @@ pub fn plugins_with_vault<V: eva_plugins::Vault>(
                 allowed_tools: acct.allowed_tools,
                 fields: acct.fields,
                 enabled_harnesses,
+                freehand_chat_only: acct.enabled.freehand_chat_only,
+                eva_allowed_by_config: None,
                 enabled_projects,
             });
         }
@@ -1592,6 +1610,10 @@ pub fn plugins_with_vault<V: eva_plugins::Vault>(
             accounts,
             fields: catalog_fields,
             setup_steps,
+            read_only_enforced: entry.is_some_and(|e| e.read_only_enforced()),
+            read_only_note: entry
+                .and_then(|e| e.read_only_option.as_ref())
+                .and_then(|opt| opt.note.clone()),
             transport,
         });
     }
@@ -2810,6 +2832,51 @@ mod tests {
     }
 
     #[test]
+    fn legacy_freehand_chat_round_trips_without_granting_project_access() {
+        use eva_plugins::{Harness, MemoryVault, PluginStore, RowStatus};
+        let tmp = TempDir::new("legacy-plugin-chat");
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let store = PluginStore::with_default_catalog(&data, MemoryVault::new()).unwrap();
+        let id = "0123456789abcdef";
+        let old = serde_json::json!({"version":1,"accounts":{(id):{
+            "id":id,"name":"playwright-demo","label":"Demo","service":"playwright",
+            "enabled":{"harnesses":{},"projects":{}},"allowed_tools":["read_page"]
+        }}});
+        std::fs::write(store.store_path(), old.to_string()).unwrap();
+        let account = || {
+            plugins_with_vault(&data, MemoryVault::new())
+                .unwrap()
+                .plugins
+                .into_iter()
+                .flat_map(|p| p.accounts)
+                .find(|a| a.id == id)
+                .unwrap()
+        };
+        assert_eq!(account().enabled_harnesses, ["eva", "freehand"]);
+        assert!(account().freehand_chat_only);
+        store.set_enabled(id, None, Some(tmp.path()), true, false).unwrap();
+        let project_access = || {
+            let rows = store.rows(tmp.path(), Harness::Freehand, &Default::default()).unwrap();
+            assert_eq!(rows.len(), 1);
+            rows[0].status.clone()
+        };
+        assert_eq!(project_access(), RowStatus::Off);
+        store.set_account_engines(id, true, &[Harness::Freehand].into()).unwrap();
+        assert_eq!(account().enabled_harnesses, ["eva", "freehand"]);
+        assert_eq!(project_access(), RowStatus::Off);
+        store.set_account_engines(id, false, &[Harness::Freehand, Harness::Omp].into()).unwrap();
+        assert_eq!(account().enabled_harnesses, ["freehand", "omp"]);
+        assert_eq!(project_access(), RowStatus::Off);
+        store.set_harness_enabled(id, Harness::Freehand, false).unwrap();
+        assert_eq!(account().enabled_harnesses, ["omp"]);
+        store.set_harness_enabled(id, Harness::Omp, false).unwrap();
+        assert!(account().enabled_harnesses.is_empty());
+        assert!(!account().freehand_chat_only);
+        assert_eq!(account().allowed_tools, ["read_page"]);
+    }
+
+    #[test]
     fn plugins_report_exposes_account_details_catalog_metadata_and_cache_invalidation() {
         let tmp = TempDir::new("plugins-meta");
         let data = tmp.path().join("data");
@@ -2881,6 +2948,19 @@ mod tests {
             .plugins_with_vault(&data, SharedMemoryVault(std::sync::Arc::clone(&shared)), false)
             .unwrap();
         let gitlab_after = after.plugins.iter().find(|p| p.id == "gitlab").unwrap();
+        let google = after
+            .plugins
+            .iter()
+            .find(|p| p.id == "google-workspace")
+            .unwrap();
+        assert!(google.read_only_enforced);
+        assert!(google
+            .read_only_note
+            .as_deref()
+            .unwrap()
+            .contains("--read-only"));
+        let playwright = after.plugins.iter().find(|p| p.id == "playwright").unwrap();
+        assert!(!playwright.read_only_enforced);
         assert!(gitlab_after.added);
         assert_eq!(gitlab_after.account_id.as_deref(), Some(saved.id.as_str()));
         assert_eq!(gitlab_after.accounts.len(), 1);
@@ -2895,7 +2975,7 @@ mod tests {
             acct.fields.get("api_url").map(String::as_str),
             Some("https://gitlab.example.com/api/v4")
         );
-        assert_eq!(acct.enabled_harnesses, vec!["freehand"]);
+        assert_eq!(acct.enabled_harnesses, vec!["eva", "freehand"]);
         assert_eq!(acct.enabled_projects.len(), 1);
 
         let json = serde_json::to_string(&after).unwrap();

@@ -300,6 +300,21 @@ fn wait_script_for_shot(shot: &DocShot) -> String {
               const h1 = document.querySelector("#main-content h1");
               return Boolean(h1 && h1.textContent.trim() === "Plugins" && document.querySelector("details.disclosure-row"));
             }, "Plugins view");
+            const github = document.querySelector('[data-plugin-id="github"]');
+            if (!github.open) github.querySelector("summary").click();
+            await waitForState(() => document.querySelector('[data-plugin-id="github"] .plugin-tool-row'),
+              "Example account permissions");
+            // The sample tool list includes a write action. Show it on a writable demo account.
+            const edit = document.querySelector('[data-plugin-id="github"] [data-plugin-edit-account]');
+            const account = edit.dataset.pluginEditAccount;
+            edit.click();
+            const form = document.querySelector('[data-plugin-account-form="' + account + '"]');
+            const readOnly = document.getElementById("plugin-form-" + account + "-ro");
+            if (readOnly.checked) readOnly.click();
+            form.requestSubmit();
+            await waitForState(() => !document.querySelector('[data-plugin-account-form="' + account + '"]')
+              && document.querySelector('[data-plugin-id="github"] .plugin-tool-row'), "Updated demo account");
+            document.querySelector('[data-plugin-id="github"]').scrollIntoView({block: "start"});
         "##,
         "settings.png" => r##"
             await waitForState(() => {

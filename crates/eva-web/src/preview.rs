@@ -2989,7 +2989,6 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                     .filter_map(|v| v.as_str().map(str::to_string))
                     .collect()
             })
-            .filter(|v: &Vec<String>| !v.is_empty())
             .unwrap_or_else(|| vec!["eva".to_string(), "freehand".to_string()]);
         let slug_name = format!(
             "{service}-{}",
@@ -5465,6 +5464,7 @@ fn local_plugins_json(checked_at: &str, accounts: &[Value]) -> Value {
                 "accounts": matching,
                 "fields": fields,
                 "setup_steps": setup_steps,
+                "read_only_enforced": matches!(id, "github" | "linear" | "slack" | "gmail"),
                 "transport": transport
             });
             if let Some(aid) = account_id {

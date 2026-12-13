@@ -250,6 +250,32 @@ const BASE_ENV_KEYS: &[&str] = &[
     "TERM",
 ];
 
+// Windows runtimes need the system directory, executable lookup and writable
+// per-user cache and temp folders. Keep other host settings out of the child.
+const WINDOWS_ENV_KEYS: &[&str] = &[
+    "SYSTEMROOT",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "COMSPEC",
+    "PATHEXT",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "TEMP",
+    "TMP",
+];
+
+fn subprocess_base_env(
+    windows: bool,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> BTreeMap<String, String> {
+    let extra = if windows { WINDOWS_ENV_KEYS } else { &[] };
+    BASE_ENV_KEYS
+        .iter()
+        .chain(extra)
+        .filter_map(|&key| lookup(key).map(|value| (key.to_string(), value)))
+        .collect()
+}
+
 /// Build the exact environment passed to a stdio plugin subprocess.
 ///
 /// Starts from an empty environment, copies only the minimal base variables that exist
@@ -258,12 +284,7 @@ pub(crate) fn build_subprocess_env(
     env: &BTreeMap<String, String>,
     secret_env: &BTreeMap<String, SecretValue>,
 ) -> BTreeMap<String, String> {
-    let mut result = BTreeMap::new();
-    for key in BASE_ENV_KEYS {
-        if let Ok(val) = std::env::var(key) {
-            result.insert((*key).to_string(), val);
-        }
-    }
+    let mut result = subprocess_base_env(cfg!(windows), |key| std::env::var(key).ok());
     for (k, v) in env {
         result.insert(k.clone(), v.clone());
     }
@@ -276,6 +297,33 @@ pub(crate) fn build_subprocess_env(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stdio_passes_only_the_windows_runtime_paths_on_windows() {
+        let lookup = |key: &str| Some(format!("mock-{key}"));
+        let windows = subprocess_base_env(true, lookup);
+        let unix = subprocess_base_env(false, lookup);
+        for key in [
+            "SYSTEMROOT",
+            "PROGRAMFILES",
+            "PROGRAMFILES(X86)",
+            "COMSPEC",
+            "PATHEXT",
+            "LOCALAPPDATA",
+            "APPDATA",
+            "TEMP",
+            "TMP",
+        ] {
+            assert_eq!(windows[key], format!("mock-{key}"));
+            assert!(!unix.contains_key(key));
+        }
+        for env in [&windows, &unix] {
+            assert_eq!(env["PATH"], "mock-PATH");
+            assert!(!env.contains_key("EVA_TOKEN"));
+            assert!(!env.contains_key("PYTHONPATH"));
+            assert!(!env.contains_key("UV_INDEX_URL"));
+        }
+    }
 
     #[test]
     fn secret_value_debug_is_redacted() {

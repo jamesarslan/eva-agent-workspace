@@ -28,8 +28,22 @@ const RELATIVE_FOLDER: &str =
 /// Per-harness and per-project enable switches stored for an account.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountEnabled {
+    /// Eva Native chat is independent of the external harness launch targets.
+    /// Older accounts had no engine picker for Eva and were available by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eva: Option<bool>,
+    /// Old accounts without any engine choices were available in FreeHand
+    /// chat. That never granted delivery to a separate project launch.
+    #[serde(default)]
+    pub freehand_chat_only: bool,
     pub harnesses: BTreeMap<String, bool>,
     pub projects: BTreeMap<String, bool>,
+}
+
+impl AccountEnabled {
+    pub fn freehand_chat_enabled(&self) -> bool {
+        self.freehand_chat_only || self.harnesses.get(Harness::Freehand.id()) == Some(&true)
+    }
 }
 
 /// Last connection-test metadata stored on disk (never contains secrets).
@@ -59,6 +73,50 @@ pub struct AccountRecord {
     pub allowed_tools: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tested: Option<TestedInfo>,
+}
+
+// Explorer's Copy as path includes quotes. Blender Lab expects BLENDER_PATH to
+// name a program, even when the user selected an installation directory.
+fn blender_program_path(raw: &str) -> String {
+    let value = raw.trim();
+    let value = ['"', '\'']
+        .into_iter()
+        .find_map(|q| value.strip_prefix(q)?.strip_suffix(q))
+        .unwrap_or(value);
+    if value.as_bytes().get(1) != Some(&b':') && !value.starts_with('%') {
+        return value.to_string();
+    }
+
+    let path = value.replace('/', "\\");
+    let folder = path.trim_end_matches('\\');
+    let name = folder.rsplit('\\').next().unwrap_or_default();
+    if name.to_ascii_lowercase().ends_with(".exe") || !crate::is_local_path(folder) {
+        return folder.to_string();
+    }
+    format!(r"{folder}\blender.exe")
+}
+
+pub(crate) fn check_blender_program(
+    record: &AccountRecord,
+    programs: &dyn ProgramLookup,
+) -> Result<(), Error> {
+    if record.service != "blender" {
+        return Ok(());
+    }
+    if let Some(value) = record.fields.get("blender_path").filter(|v| !v.is_empty()) {
+        let expanded = crate::expand_local_path(value, &|k| std::env::var(k).ok(), None);
+        if !expanded.is_some_and(|path| programs.exists(&path)) {
+            return Err(Error::missing_program(
+                "Eva could not find Blender at the saved path. On the computer running Eva, choose the folder containing blender.exe on Windows or enter the full path to the Blender program. Leave it blank to use PATH.",
+            ));
+        }
+    }
+    if !programs.exists("uvx") {
+        return Err(Error::missing_program(
+            "The Blender tool server needs uvx. Install uv on the computer running Eva, check that uvx --version works, then restart Eva.",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -359,7 +417,10 @@ impl<V: Vault> PluginStore<V> {
                     has: BTreeMap::new(),
                     created: now_utc(),
                     updated: String::new(),
-                    enabled: AccountEnabled::default(),
+                    enabled: AccountEnabled {
+                        eva: Some(true),
+                        ..AccountEnabled::default()
+                    },
                     read_only: entry.read_only_enforced(),
                     allowed_tools: Vec::new(),
                     tested: None,
@@ -519,6 +580,11 @@ impl<V: Vault> PluginStore<V> {
             .get_mut(account_id)
             .ok_or_else(Error::no_account)?;
         if let Some(h) = harness {
+            // An empty map after a CLI disable is an explicit choice.
+            record.enabled.eva.get_or_insert(true);
+            if h == Harness::Freehand {
+                record.enabled.freehand_chat_only = false;
+            }
             if on {
                 record.enabled.harnesses.insert(h.id().to_string(), true);
             } else {
@@ -546,6 +612,32 @@ impl<V: Vault> PluginStore<V> {
     ) -> Result<AccountView, Error> {
         let resolved = self.find_account_any(account_id)?;
         self.set_enabled(&resolved.id, Some(harness), None, enabled, false)
+    }
+
+    /// Replace the engine selection in one write, preserving any project settings.
+    pub fn set_account_engines(
+        &self,
+        account_id: &str,
+        eva: bool,
+        harnesses: &BTreeSet<Harness>,
+    ) -> Result<(), Error> {
+        let mut store = self.load_store()?;
+        let record = store
+            .accounts
+            .get_mut(account_id)
+            .ok_or_else(Error::no_account)?;
+        record.enabled.eva = Some(eva);
+        // A web form round-trips the effective chat choices, including the
+        // legacy default. Do not turn that default into a new project grant.
+        let chat_only = record.enabled.freehand_chat_only && harnesses.contains(&Harness::Freehand);
+        record.enabled.freehand_chat_only = chat_only;
+        record.enabled.harnesses = harnesses
+            .iter()
+            .filter(|&&h| !(chat_only && h == Harness::Freehand))
+            .map(|h| (h.id().to_string(), true))
+            .collect();
+        record.updated = now_utc();
+        self.write_store_atomic(&store)
     }
 
     /// Record the result of a live connection/tool-list test on an account.
@@ -635,6 +727,7 @@ impl<V: Vault> PluginStore<V> {
         }
 
         if let ServiceReach::Local { command, needs, .. } = entry.reach(record.read_only) {
+            let command = crate::catalog::bundled_command(&command);
             if needs.is_empty() {
                 if !programs.exists(&command) {
                     missing_programs.push(command.clone());
@@ -656,6 +749,9 @@ impl<V: Vault> PluginStore<V> {
             }
         }
 
+        if let Err(err) = check_blender_program(record, programs) {
+            issues.push(err.to_string());
+        }
         let ready = issues.is_empty();
         let summary = if ready {
             if entry.transport == Transport::None {
@@ -1121,7 +1217,13 @@ fn parse_record(raw: &Value, ident: &str) -> Option<AccountRecord> {
         for (k, v) in fobj {
             if is_slot(k) {
                 if let Some(s) = v.as_str() {
-                    fields.insert(k.clone(), s.to_string());
+                    // Older accounts may already have the Windows folder saved.
+                    let value = if service == "blender" && k == "blender_path" {
+                        blender_program_path(s)
+                    } else {
+                        s.to_string()
+                    };
+                    fields.insert(k.clone(), value);
                 }
             }
         }
@@ -1129,7 +1231,21 @@ fn parse_record(raw: &Value, ident: &str) -> Option<AccountRecord> {
 
     let harness_ids: Vec<&str> = Harness::ALL.iter().map(|h| h.id()).collect();
     let enabled_obj = obj.get("enabled").and_then(Value::as_object);
+    // Inspect the original map before parse_bool_map drops false entries.
+    // A previous explicit "off" must not become an inherited "on".
+    let legacy_chat = enabled_obj.is_none_or(|settings| {
+        !settings.contains_key("eva")
+            && settings
+                .get("harnesses")
+                .is_none_or(|v| v.as_object().is_some_and(|m| m.is_empty()))
+    });
     let enabled = AccountEnabled {
+        eva: enabled_obj
+            .and_then(|e| e.get("eva"))
+            .and_then(Value::as_bool),
+        freehand_chat_only: enabled_obj
+            .and_then(|e| e.get("freehand_chat_only"))
+            .map_or(legacy_chat, |v| v.as_bool() == Some(true)),
         harnesses: parse_bool_map(
             enabled_obj.and_then(|e| e.get("harnesses")),
             Some(&harness_ids),
@@ -1326,13 +1442,26 @@ fn clean_fields(
             fields.remove(slot);
             continue;
         }
-        if !field_ok(field.kind, value) {
+        let normalized;
+        if entry.id == "blender" && slot == "blender_path" {
+            normalized = blender_program_path(value);
+            if normalized.contains('\\')
+                && !normalized.to_ascii_lowercase().ends_with(r"\blender.exe")
+            {
+                return Err(Error::validation(
+                    "Choose blender.exe or the Windows folder that contains it.",
+                ));
+            }
+        } else {
+            normalized = value.to_string();
+        }
+        if !field_ok(field.kind, &normalized) {
             return Err(Error::validation(format!(
                 "The {} is not valid. {}",
                 field.label, field.help
             )));
         }
-        fields.insert(slot.clone(), value.to_string());
+        fields.insert(slot.clone(), normalized);
     }
     for field in &entry.fields {
         if field.secret {
