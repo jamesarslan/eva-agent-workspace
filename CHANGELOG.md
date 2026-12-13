@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-13
+
+Choose your coding agent and account separately. Try `/settings Open Today first` in Chat to preview a change before connecting a model.
+
 ### Added
 
 - Choose a named OpenRouter Free account with OMP or FreeHand in Work, or review a Chat draft there. Add, check, reconnect and remove accounts under Models. Use `eva work connections` to see them in a terminal. See [the one-file walkthrough](docs/model-connections.md).
@@ -24,6 +28,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Windows can start Playwright through npm and find Blender from a pasted installation folder. OMP failures during a turn are visible in Work.
 - Editing an older plugin account preserves its FreeHand chat choice. Eva warns before saving a list that would remove hidden tool approvals.
 - On Mac, temporary browsers for local checks use an in-memory test keychain to avoid prompting for personal keychain access.
+- You can clear a saved optional plugin path, including a Blender installation folder. Saving an unrelated field leaves the path unchanged. Long paths wrap on narrow screens.
 
 ## [0.17.1] - 2026-12-13
 

@@ -165,6 +165,8 @@ The This computer view summarizes local CPU, memory, and GPU hardware along with
 
 ## Models
 
+Use **Model connections → Add account** to set up OpenRouter Free for OMP or FreeHand. Choose the [named account](model-connections.md) in Work, or select it in Chat to review a draft before starting work. The account and the coding agent are separate choices.
+
 The Models view shows which local model Eva recommends for this computer's memory and backend, along with the estimated memory usage and context window. Below the recommendation, it lists catalog models and whether each file is already on disk. At Work and Build, **Who answers** has a **Change the order** link that opens the model order in Settings when the server can change it.
 
 ![Models view](images/models.png)
