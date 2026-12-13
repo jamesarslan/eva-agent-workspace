@@ -271,6 +271,13 @@ const ASSETS: &[(&str, Asset)] = &[
         },
     ),
     (
+        "ui/settings-guide.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/settings-guide.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
         "ui/view-settings.js",
         Asset {
             bytes: include_bytes!("../web/ui/view-settings.js"),

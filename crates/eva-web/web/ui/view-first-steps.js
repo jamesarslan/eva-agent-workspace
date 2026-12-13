@@ -4,6 +4,7 @@ import { clear, el } from "./dom.js";
 import { chip, commandBox, mark, notice, panel, skeleton } from "./components.js";
 import { parseDoctorFix } from "./view-computer.js";
 import { buildReadinessStrip, buildStarterCards } from "./view-chat.js";
+import { settingsGuideButton } from "./settings-guide.js";
 
 export const STARTER_QUESTION = "What can you help me with on this computer?";
 
@@ -424,6 +425,7 @@ function buildQuickEngineCard({ harnessSettings = null }) {
 export function renderFirstSteps(
   root,
   {
+    onSettingsGuide,
     loading = false,
     error = "",
     hardware = null,
@@ -479,6 +481,7 @@ export function renderFirstSteps(
     el(
       "div",
       { class: "first-steps-hero-actions" },
+      settingsGuideButton(onSettingsGuide),
       el("button", {
         class: "btn sm quiet",
         id: "first-steps-skip",

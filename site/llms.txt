@@ -6,12 +6,14 @@
 
 - [Overview](https://jamesarslan.github.io/eva-agent-workspace/index.md) explains the workflow, version boundaries and permissions.
 - [Install and run Eva](https://jamesarslan.github.io/eva-agent-workspace/guide/) covers macOS, Linux, Windows, Docker and source builds.
-- [Current release](https://github.com/jamesarslan/eva-agent-workspace/releases/latest) has the downloads and SHA256SUMS. The install guide covers v0.17.1.
-- [Released documentation](https://github.com/jamesarslan/eva-agent-workspace/tree/v0.17.1/docs) applies to that version.
+- [Current release](https://github.com/jamesarslan/eva-agent-workspace/releases/latest) has the downloads and SHA256SUMS. The install guide covers v0.18.0.
+- [Released documentation](https://github.com/jamesarslan/eva-agent-workspace/tree/v0.18.0/docs) applies to that version.
 - [Development source](https://github.com/jamesarslan/eva-agent-workspace) includes newer changes. Check the changelog before describing a feature as released.
 
 ## Workflow references on main
 
+- [Model connections](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.18.0/docs/model-connections.md) explains how to keep the agent’s sign-in or select an OpenRouter Free account for OMP or FreeHand.
+- [Settings guide](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.18.0/docs/guide.md) and [starter templates](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.18.0/docs/templates.md#a-first-run-in-english-or-swedish) let you preview changes before connecting a model. [Try a start page change](https://jamesarslan.github.io/eva-agent-workspace/#settings) with `/settings` in English or Swedish.
 - [Today](https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/today.md) covers the overview at `#/today` and the read-only `eva today` summary.
 - [Worked recipes](https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/recipes.md) walks through meeting actions, a regression test and release evidence.
 - [Build](https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/web.md#factories) describes repeatable checks and the proof ledger.

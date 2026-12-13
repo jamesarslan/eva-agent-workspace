@@ -20,7 +20,7 @@ struct Browser {
 }
 
 fn local_app(input: &str) -> Result<Url, String> {
-    let bad = "Enter the local test server address, for example http://127.0.0.1:3000.";
+    let bad = "Use the app address on the computer running Eva, for example http://localhost:3000. Supply the page path separately.";
     let url = Url::parse(input).map_err(|_| bad.to_string())?;
     if !matches!(url.scheme(), "http" | "https")
         || !matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
@@ -130,7 +130,7 @@ impl Browser {
             "render the local page",
         )?;
         if summary["origin"].as_str() != Some(self.origin.origin().ascii_serialization().as_str()) {
-            return Err("The app left its configured origin. No page content was returned.".into());
+            return Err("The page did not open at the configured address. Check the app and port on the computer running Eva and any redirects. No page content was returned.".into());
         }
         let text = summary["text"].as_str().unwrap_or_default();
         let found = args
@@ -214,7 +214,7 @@ pub(crate) fn serve() -> io::Result<ExitCode> {
     let origin = local_app(&std::env::var("EVA_BROWSER_ORIGIN").unwrap_or_default())
         .map_err(io::Error::other)?;
     let executable = installed_browser().ok_or_else(|| {
-        io::Error::other("Install Chrome, Chromium or Edge to use Eva Browser Tests.")
+        io::Error::other("Eva could not find Chrome, Chromium or Edge on the computer running Eva. Check Program Files on Windows, /Applications on macOS or Eva's PATH on Linux.")
     })?;
     let server = Browser { origin, executable };
     serve_stdio(&server, io::stdin().lock(), io::stdout().lock()).map_err(io::Error::other)?;
@@ -268,7 +268,8 @@ mod tests {
             "http://localhost:0",
             "http://localhost?x",
         ] {
-            assert!(local_app(bad).is_err(), "{bad}");
+            let hint = local_app(bad).unwrap_err();
+            assert!(hint.contains("computer running Eva") && hint.contains("localhost"));
         }
         let base = local_app("http://127.0.0.1:3000").unwrap();
         for bad in [

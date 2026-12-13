@@ -4132,6 +4132,92 @@ fn plugin_hidden_approvals_need_confirmation_before_replacement() {
 }
 
 #[test]
+fn plugin_account_optional_fields_clear_only_on_explicit_edits_in_headless_browser() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("skipping plugin edit check: no headless browser installed");
+        return;
+    };
+    let driver = r##"
+    const search = await waitForState(() => document.getElementById("plugins-search-input"), "plugins");
+    const root = search.closest(".view").parentElement;
+    const { renderPlugins } = await import("/ui/view-plugins.js");
+    const path = "/Applications/Blender.app/Contents/MacOS/Blender";
+    const id = "a1b2c3d4e5f60008";
+    const account = {
+      id, label: "Studio", ready: true, fields: { blender_path: path, region: "west", mode: "demo" },
+      enabled_harnesses: ["omp"], read_only: true, allowed_tools: ["inspect"],
+    };
+    const plugin = {
+      id: "blender", label: "Blender", added: true, accounts: [account], setup_steps: ["Example " + path],
+      fields: [
+        { key: "blender_path", label: "Program", help: "Example " + path },
+        { key: "region", label: "Region" }, { key: "empty", label: "Optional" },
+        { key: "mode", label: "Mode", required: true }, { key: "key", label: "Key", secret: true },
+      ],
+    };
+    let submitted;
+    const drafts = {};
+    const render = () => renderPlugins(root, {
+      pluginsData: { plugins: [plugin] }, expandedPluginIds: new Set(["blender"]),
+      pluginFormOpenIds: new Set(["blender"]), pluginEditAccountId: id, pluginFormDrafts: drafts,
+      onChangeAccountDraft: (key, state) => { drafts[key] = state; },
+      onSubmitAccountForm: (_, body) => { submitted = body; },
+    });
+    const type = (key, value, target = id) => {
+      const field = document.getElementById("plugin-form-" + target + "-f-" + key);
+      field.value = value;
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    const save = (target = id) => {
+      submitted = null;
+      root.querySelector('[data-plugin-save-account="' + target + '"]').click();
+      return submitted;
+    };
+    render();
+    const paths = root.querySelectorAll(".plugin-setup-steps, .plugin-setup-grid .hint");
+    if (paths.length !== 3) issues.push("missing long path instructions or field hints");
+    for (const el of paths) {
+      if (!el.clientWidth || el.scrollWidth > el.clientWidth + 1 || el.getBoundingClientRect().right > innerWidth + 1) {
+        issues.push("long path overflow in " + el.className);
+      }
+    }
+    type("mode", "demo", "blender");
+    if (Object.hasOwn(save("blender").fields, "blender_path")) issues.push("empty field sent on create");
+    if (save().fields.blender_path !== path) issues.push("unchanged path lost");
+    type("blender_path", "   ");
+    type("empty", " ");
+    type("key", " ");
+    // A refresh can populate a field that was empty when the draft was made.
+    // The draft must not clear the new value.
+    account.fields.empty = "arrived later";
+    render();
+    const cleared = save();
+    if (cleared.fields.blender_path !== "" || cleared.fields.region !== "west" ||
+        Object.hasOwn(cleared.fields, "empty") || Object.keys(cleared.secrets).length ||
+        !cleared.read_only || cleared.enabled_harnesses.join() !== "omp" || cleared.allow_read_only_tools) {
+      issues.push("clear should affect only the saved optional field");
+    }
+    type("blender_path", "  /usr/bin/blender  ");
+    if (save().fields.blender_path !== "/usr/bin/blender") issues.push("replacement lost after clear");
+    type("region", "");
+    if (save().fields.region !== "") issues.push("optional text did not clear");
+    type("key", "  demo replacement  ");
+    if (save().secrets.key !== "demo replacement") issues.push("explicit replacement lost");
+    type("mode", " ");
+    if (!save()._validationError) issues.push("blank required field accepted");
+"##;
+    run_headless_driver(
+        browser_bin,
+        "#/plugins",
+        "/plugin-fields-driver.js",
+        driver,
+        "plugin-fields-result",
+        &[("375,812", true), ("1280,800", false)],
+        6000,
+    );
+}
+
+#[test]
 fn plugin_account_engines_and_tools_refresh_in_headless_browser() {
     let Some(browser_bin) = find_headless_browser() else {
         eprintln!("skipping headless browser test: no chromium/chrome found on PATH");

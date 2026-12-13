@@ -15,6 +15,24 @@ use crate::store::{find_account, AccountRecord, PluginStore};
 use crate::vault::{get_secret, Vault};
 use crate::Error;
 
+/// Keep setup checks and connection failures consistent for remote viewers.
+pub(crate) fn missing_program_hint(service: &str, program: &str) -> String {
+    // The bundled command resolves beside Eva and never falls back to PATH.
+    if program.is_empty() || Path::new(program).is_absolute() {
+        return format!(
+            "{service} needs the Eva CLI. Check that it is installed beside eva-d on the computer running Eva."
+        );
+    }
+    let tools = match program {
+        "node" => "node and npx",
+        "uv" => "uv and uvx",
+        other => other,
+    };
+    format!(
+        "{service} needs {program} installed on the computer running Eva. Check Eva's PATH for {tools}."
+    )
+}
+
 /// Checks whether a local program needed by a plugin (e.g. `node`, `uv`, `python`) is installed.
 pub trait ProgramLookup {
     /// Return `true` if `program` is available to run on this computer.
@@ -224,17 +242,17 @@ impl<V: Vault> PluginStore<V> {
                 let command = crate::catalog::bundled_command(&command);
                 if needs.is_empty() {
                     if !programs.exists(&command) {
-                        return Err(Error::missing_program(format!(
-                            "{} needs {} installed on this computer before it can start.",
-                            entry.label, command
+                        return Err(Error::missing_program(missing_program_hint(
+                            &entry.label,
+                            &command,
                         )));
                     }
                 } else {
                     for req in &needs {
                         if !programs.exists(req) {
-                            return Err(Error::missing_program(format!(
-                                "{} needs {} installed on this computer before it can start.",
-                                entry.label, req
+                            return Err(Error::missing_program(missing_program_hint(
+                                &entry.label,
+                                req,
                             )));
                         }
                     }

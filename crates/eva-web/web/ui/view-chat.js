@@ -11,6 +11,7 @@ import {
   needsAttention,
 } from "./dom.js";
 import { modelConnectionPicker } from "./model-connections.js";
+import { isSettingsCommand } from "./settings-guide.js";
 import {
   buildQuestionBatchCard,
   chip,
@@ -3384,6 +3385,7 @@ export function renderChat(
       input: (ev) => {
         autoResizeTextarea(ev.target);
         onDraftChange(ev.target.value);
+        syncLocalCommand();
       },
       keydown: (ev) => {
         if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
@@ -3511,10 +3513,18 @@ export function renderChat(
     locked: Boolean(streaming), onChange: (value) => onChangeChatConnection(value, projectSelect.value),
   });
   if (chatConnection && !streaming) {
-    actionBtn.disabled = picker.blocked || !projectSelect.value;
-    actionBtn.setAttribute("aria-describedby", picker.hint.id);
     if (!projectSelect.value) picker.hint.prepend("Choose a project first. ");
   }
+
+  function syncLocalCommand() {
+    if (streaming) return;
+    const local = isSettingsCommand(input.value);
+    actionBtn.disabled = !local && Boolean(chatConnection && (picker.blocked || !projectSelect.value));
+    actionBtn.textContent = local ? "Settings guide" : chatConnection ? "Review in Work" : "Send";
+    if (local) actionBtn.removeAttribute("aria-describedby");
+    else if (chatConnection) actionBtn.setAttribute("aria-describedby", picker.hint.id);
+  }
+  syncLocalCommand();
   const fh = harnessSettings && harnessSettings.freehand ? harnessSettings.freehand : null;
   const freehandMissing = Boolean(activeEngine === "freehand" && fh && fh.available === false);
   const selectedCliNeedsSignIn = Boolean(

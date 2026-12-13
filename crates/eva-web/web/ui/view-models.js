@@ -432,7 +432,7 @@ export function renderModels(
         el("h1", { class: "title", text: "Models", tabindex: -1 }),
         el("p", {
           class: "lede",
-          text: "See how Eva answers and which local models fit this computer.",
+          text: "Manage model connections and see which local models fit this computer.",
         }),
       ),
     ),

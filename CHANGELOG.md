@@ -6,12 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-13
+
+Choose your coding agent and account separately. Try `/settings Open Today first` in Chat to preview a change before connecting a model.
+
 ### Added
 
 - Choose a named OpenRouter Free account with OMP or FreeHand in Work, or review a Chat draft there. Add, check, reconnect and remove accounts under Models. Use `eva work connections` to see them in a terminal. See [the one-file walkthrough](docs/model-connections.md).
 - Work can use a specific Eva Native model such as OpenRouter Free for text prompts. The launcher explains how to use project tools in Chat.
 - Plugins offers optional free web search through Exa and a Rust browser tool for testing a local web app in a fresh Chromium profile.
 - Plugin accounts now have **Select all** and **Clear all** controls for the current tool list. Review the selection and press **Save** to change which tools can run without asking.
+- The [settings guide](docs/guide.md) previews appearance, start page and sidebar changes in English or Swedish. Type `/settings` or `/inställningar` in Chat, even before you choose a model.
+- [Four starter templates](docs/templates.md#a-first-run-in-english-or-swedish) help you check a new project, review cleanup candidates, compare evidence or draft a skill from examples.
 
 ### Fixed
 
@@ -22,6 +28,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Windows can start Playwright through npm and find Blender from a pasted installation folder. OMP failures during a turn are visible in Work.
 - Editing an older plugin account preserves its FreeHand chat choice. Eva warns before saving a list that would remove hidden tool approvals.
 - On Mac, temporary browsers for local checks use an in-memory test keychain to avoid prompting for personal keychain access.
+- You can clear a saved optional plugin path, including a Blender installation folder. Saving an unrelated field leaves the path unchanged. Long paths wrap on narrow screens.
+- On a new installation, First steps waits if you have already started typing in Chat. A slow model check can no longer close a settings preview.
 
 ## [0.17.1] - 2026-12-13
 

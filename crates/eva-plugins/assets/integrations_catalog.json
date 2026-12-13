@@ -273,9 +273,9 @@
          "help": "Only with your own app registration.", "placeholder": ""}
       ],
       "setup": [
-        "Open a terminal and run the sign-in command shown here.",
+        "Run the sign-in command in a terminal on the computer running Eva.",
         "Open the address it prints, enter the code, and sign in with the Microsoft account the agent should use.",
-        "The server keeps its own sign-in on this computer, so nothing is pasted here."
+        "The plugin saves its sign-in there. Nothing needs to be pasted into Eva."
       ],
       "scopes_note": "The server asks only for the Graph permissions its enabled tools need.",
       "read_only_option": {"args": ["--read-only"], "note": "Starts the server with --read-only, which offers only tools that read."},
@@ -308,7 +308,7 @@
          "help": "Only with your own app registration.", "placeholder": ""}
       ],
       "setup": [
-        "Open a terminal and run the sign-in command shown here.",
+        "Run the sign-in command in a terminal on the computer running Eva.",
         "Open the address it prints, enter the code, and sign in with your work or school account.",
         "Some Teams permissions need an administrator's consent in your organisation."
       ],
@@ -497,12 +497,12 @@
       },
       "fields": [
         {"slot": "profile", "label": "AWS profile", "secret": false, "required": true, "kind": "text", "default": "default",
-         "help": "A profile name from your AWS configuration.", "placeholder": "default"},
+         "help": "A profile available to the account running Eva.", "placeholder": "default"},
         {"slot": "region", "label": "Region", "secret": false, "required": true, "kind": "text", "default": "us-east-1",
          "help": "The region commands use unless they name another.", "placeholder": "us-east-1"}
       ],
       "setup": [
-        "Install the AWS CLI and sign in with aws configure sso, or aws configure, so a named profile exists on this computer.",
+        "On the computer running Eva, install the AWS CLI and create a named profile with aws configure sso or aws configure.",
         "Enter that profile name and your default region here. No key is pasted into Workbench."
       ],
       "scopes_note": "The IAM permissions of the profile are the limit AWS enforces.",
@@ -530,11 +530,11 @@
       },
       "fields": [
         {"slot": "kubeconfig", "label": "Kubeconfig file", "secret": false, "required": false, "kind": "path",
-         "help": "Leave empty to use your default kubeconfig.", "placeholder": "~/.kube/config"}
+         "help": "Use a path on the computer running Eva. Leave blank for that account's default kubeconfig.", "placeholder": "~/.kube/config"}
       ],
       "setup": [
         "Make a kubeconfig whose account has only the rights the agent needs, such as the view role for reading.",
-        "Enter the path of that file here, or leave it empty to use your default kubeconfig."
+        "Make sure the account running Eva can read that file."
       ],
       "scopes_note": "Kubernetes RBAC on the kubeconfig's account is the limit the cluster enforces.",
       "read_only_option": {"note": "Use a kubeconfig whose account has the view role only; the server's own read-only setting is a guardrail, not a limit."},
@@ -842,7 +842,7 @@
         {"slot": "api_key", "label": "API key", "secret": true, "required": true, "kind": "text",
          "help": "An ElevenLabs API key.", "placeholder": ""},
         {"slot": "base_path", "label": "Folder for audio files", "secret": false, "required": false, "kind": "path",
-         "help": "Where the server reads and writes audio; leave empty for its default, the Desktop folder.", "placeholder": "~/Music/agent"}
+         "help": "Use a folder on the computer running Eva. The default is the Desktop folder there.", "placeholder": "~/Music/agent"}
       ],
       "setup": [
         "Sign in at elevenlabs.io, open your profile's API keys page, and create a key.",
@@ -904,11 +904,11 @@
       },
       "fields": [
         {"slot": "origin", "label": "Local app address", "secret": false, "required": true, "kind": "url",
-         "default": "http://127.0.0.1:3000", "help": "Enter the address of the local test server, including its port. Use localhost or 127.0.0.1.", "placeholder": "http://127.0.0.1:3000"}
+         "default": "http://127.0.0.1:3000", "help": "Use localhost or 127.0.0.1 on the computer running Eva. Include the port and leave out the page path, for example http://localhost:3000.", "placeholder": "http://127.0.0.1:3000"}
       ],
       "setup": [
-        "Install Chrome, Chromium or Edge and start your local web app.",
-        "Enter the app address. Save and test the connection, then ask Eva to check a page or capture a screenshot."
+        "Install Chrome, Chromium or Edge and start the web app on the computer running Eva, even if you open Eva elsewhere.",
+        "Save and test the connection. Ask Eva to check a page or take a screenshot. If the page fails to load, check the app and port on that computer."
       ],
       "scopes_note": "Each test starts with an empty browser profile and opens a path on the configured local app.",
       "read_only_option": null,
@@ -934,7 +934,7 @@
       },
       "fields": [],
       "setup": [
-        "Install Node.js. The first start downloads a browser."
+        "Install Node.js on the computer running Eva. Playwright runs a separate browser there."
       ],
       "scopes_note": "",
       "read_only_option": null,
@@ -961,7 +961,7 @@
       },
       "fields": [],
       "setup": [
-        "Install Node.js and Google Chrome."
+        "Install Node.js and Google Chrome on the computer running Eva. The plugin controls Chrome there."
       ],
       "scopes_note": "",
       "read_only_option": null,
@@ -988,23 +988,23 @@
       },
       "fields": [
         {"slot": "blender_path", "label": "Blender program or Windows install folder", "secret": false, "required": false, "kind": "path",
-         "help": "On Windows, paste the folder containing blender.exe or the full path to blender.exe. On macOS or Linux, enter the executable path. Leave blank to use blender on PATH.", "placeholder": "C:\\Program Files\\Blender Foundation\\Blender 5.3"}
+         "help": "Use the Blender program on the computer running Eva. On Windows you can also paste the folder containing blender.exe. Leave blank if blender is on Eva's PATH.", "placeholder": "Full path to Blender"}
       ],
       "setup": [
-        "Install Blender 5.1 or newer and uv on the computer running Eva. Check that uvx --version works in a terminal. Restart Eva if you just installed uv.",
-        "On Windows, open the Blender installation folder in File Explorer and copy its address. Eva adds blender.exe for you. On a Mac, use /Applications/Blender.app/Contents/MacOS/Blender.",
-        "Save the plugin and open Tool permissions. The first connection downloads Blender Lab's server from projects.blender.org. If it times out, try again after the download finishes.",
-        "You can list tools without opening Blender. Tools ending in _for_cli start Blender in the background. Documentation searches need no Blender program.",
-        "For live scene tools, open Blender and turn on Blender Lab's MCP add-on. If you run Blender without a screen, use blender --background --online-mode --command blender_mcp --host 127.0.0.1 --port 9876."
+        "Set up the plugin on the computer running Eva, even if you open Eva elsewhere. Install uv there and Blender 5.1 or newer for scene tools.",
+        "Example paths are C:\\Program Files\\Blender Foundation\\Blender 5.3\\blender.exe on Windows, /usr/bin/blender on Linux and /Applications/Blender.app/Contents/MacOS/Blender on macOS.",
+        "Save and open Tool permissions. If the first download times out, check uvx --version on that computer and try again.",
+        "Documentation search works without Blender. Tools ending in _for_cli start Blender in the background without the add-on.",
+        "If live tools cannot reach localhost:9876, open Blender on the computer running Eva and enable Blender Lab's MCP add-on. Without a display, run blender --background --online-mode --command blender_mcp --host 127.0.0.1 --port 9876."
       ],
-      "scopes_note": "No account or key. Blender runs with your own rights on this computer.",
+      "scopes_note": "No account or key. Blender runs with the permissions of the account that starts it.",
       "read_only_option": {"note": "The server has no read-only switch. Let only the documentation and summary tools run without asking; keep the code and render tools asking."},
       "docs_url": "https://www.blender.org/lab/mcp-server/",
       "licence": "GPL-3.0-or-later",
       "version": "v1.0.3",
       "requires": ["uv"],
-      "network": "projects.blender.org when uv first fetches the server. The live tools reach a running Blender on this computer.",
-      "warning": "Its code tools run any Python inside Blender with your rights, so they can read, change or delete your files.",
+      "network": "uv downloads the server from projects.blender.org. Live tools connect to Blender on localhost:9876 by default.",
+      "warning": "Code tools can run arbitrary Python in Blender and read, change or delete files on the computer running it.",
       "triggers": false
     },
     {
@@ -1073,12 +1073,12 @@
       },
       "fields": [
         {"slot": "cdp_url", "label": "DevTools loopback URL", "secret": false, "required": true, "kind": "url",
-         "default": "http://127.0.0.1:9222", "help": "Loopback Chrome remote debugging address (127.0.0.1 or localhost only).", "placeholder": "http://127.0.0.1:9222"}
+         "default": "http://127.0.0.1:9222", "help": "Use the DevTools port on the computer running Eva. Both localhost and 127.0.0.1 refer to that computer, even when you view Eva remotely.", "placeholder": "http://127.0.0.1:9222"}
       ],
       "setup": [
         "Requires a separate Workbench Python script. For local app tests use Eva Browser Tests, included with Eva.",
-        "Start Chrome or Chromium with --remote-debugging-port=9222 bound to 127.0.0.1.",
-        "Keep the loopback URL at http://127.0.0.1:9222 or enter your chosen local port."
+        "On the computer running Eva, start Chrome or Chromium with a separate test profile and --remote-debugging-port=9222 bound to 127.0.0.1.",
+        "If the connection fails, check the browser's debugging port there. Keep the address on localhost or 127.0.0.1."
       ],
       "scopes_note": "Refuses non-loopback DevTools endpoints and blocks file:// or javascript:// navigation.",
       "read_only_option": {"env": {"AW_BROWSER_READ_ONLY": "1"}, "note": "Read-only mode allows listing tabs, reading text and screenshots, and blocks navigation."},
@@ -1086,7 +1086,7 @@
       "licence": "MIT",
       "version": "builtin",
       "requires": ["python"],
-      "network": "Connects only to your local browser on 127.0.0.1.",
+      "network": "Connects to a browser on the computer running Eva over loopback.",
       "warning": "Can read open tabs in the attached Chrome instance.",
       "triggers": false
     },
@@ -1107,13 +1107,13 @@
       },
       "fields": [
         {"slot": "db_path", "label": "Database file (optional)", "secret": false, "required": false, "kind": "path",
-         "help": "Leave empty to use Workbench's default local SQLite database.", "placeholder": ""}
+         "help": "Use a path on the computer running Eva. Leave blank to use Workbench's default SQLite database there.", "placeholder": ""}
       ],
       "setup": [
         "Add the account with no credentials required.",
         "Optionally choose a custom path for the local SQLite database file, or leave it empty for the default."
       ],
-      "scopes_note": "All job state stays local on this computer in SQLite.",
+      "scopes_note": "Job state stays in SQLite on the computer running Eva.",
       "read_only_option": {"env": {"AW_WORKBOARD_READ_ONLY": "1"}, "note": "Read-only mode lets agents inspect queued and dead-letter items without modifying them."},
       "docs_url": "https://github.com/jamesarslan/local-agent-workbench",
       "licence": "MIT",
@@ -1140,10 +1140,10 @@
       },
       "fields": [
         {"slot": "config_path", "label": "Hook config file (optional)", "secret": false, "required": false, "kind": "path",
-         "help": "Leave empty to use Workbench's default notify-hooks.json in your data folder.", "placeholder": ""}
+         "help": "Use a path on the computer running Eva. Leave blank for notify-hooks.json in Workbench's data folder there.", "placeholder": ""}
       ],
       "setup": [
-        "Add the account to let agents send desktop notifications or configure local sound hooks.",
+        "Notifications and sound hooks run on the computer running Eva, even when you view Eva remotely.",
         "No audio files ship with Workbench; point any event hook to your own local .wav or .mp3 file."
       ],
       "scopes_note": "Runs only local OS notification commands without a shell.",

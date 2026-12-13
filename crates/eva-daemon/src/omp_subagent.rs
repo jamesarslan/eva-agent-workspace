@@ -2185,12 +2185,20 @@ Send a message",
     #[cfg(unix)]
     #[test]
     fn parallel_fanout_isolates_failure_and_timeout_and_reports_in_order() {
+        // Waiting a fixed time in SRC_OK races the OS scheduler on a busy runner.
+        // Make its result depend on the collector reporting both earlier jobs.
+        // A serial implementation would now time out on its very first task.
         let (bin, log) = fake_omp_bin(&format!(
-            "p=$(cat); case \"$p\" in *SRC_OK*) sleep 0.4; echo '{}';; *SRC_FAIL*) echo '{}';; *SRC_SLOW*) sleep 30;; esac",
+            r#"p=$(cat)
+case "$p" in
+    *SRC_OK*) until test -f "$0.ready"; do sleep 0.02; done; echo '{}';;
+    *SRC_FAIL*) echo '{}';;
+    *SRC_SLOW*) sleep 30;;
+esac"#,
             ok_end("- slack item"),
             err_end("boom")
         ));
-        let mut policy = test_policy(1000, 1000, 0, 200);
+        let mut policy = test_policy(3000, 3000, 0, 200);
         policy.announce_give_up = false;
         let omp = |p: &str| SourceJob::Omp { prompt: p.to_string(), policy };
         let tasks = vec![
@@ -2200,9 +2208,21 @@ Send a message",
             SourceTask { name: "Workbench".into(), job: SourceJob::Local(Box::new(|| Ok("wb snapshot".to_string()))) },
         ];
         let seen = Seen::default();
+        let ready = bin.with_extension("sh.ready");
+        let progress = |stage: &str, text: &str, model: Option<&str>| {
+            sink(&seen)(stage, text, model);
+            let events = seen.borrow();
+            if events.len() == 3
+                && events.iter().any(|(_, line)| line.starts_with("Gmail unavailable after "))
+                && events.iter().any(|(_, line)| line.starts_with("Workbench done · "))
+            {
+                std::fs::write(&ready, b"ready").unwrap();
+            }
+        };
         let t = Instant::now();
-        let out = run_parallel_sources(&cfg_with_omp(&bin), "", tasks, None, &sink(&seen));
+        let out = run_parallel_sources(&cfg_with_omp(&bin), "", tasks, None, &progress);
         let took = t.elapsed();
+        let _ = std::fs::remove_file(ready);
         assert_eq!(out.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["Slack", "Gmail", "Gleap", "Workbench"]);
         assert_eq!(out[0].result.as_deref(), Ok("- slack item"));
         assert_eq!(out[0].model.as_deref(), Some("omp-fast/gemini-4-hydrogen"));

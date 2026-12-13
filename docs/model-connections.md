@@ -9,11 +9,13 @@ Use this when you want OMP or FreeHand to do the work and OpenRouter Free to ans
 3. Choose **Sign in with OpenRouter**, approve it on the provider's page and paste the one-time code into **Authorization code** within ten minutes. Alternatively, enter an OpenRouter API key in the key field. Keep both out of Chat.
 4. Choose **Check**. This verifies the key. It doesn't send a prompt or guarantee that a free model is available.
 5. In **Work → Start session**, choose that project, **OMP**, its default preset, **Studio** and **Ask for everything**. Leave Advisor off. Enter `Read example.txt and quote the first sentence.` Review the settings and start.
-6. In the session, check the requested file before approving the read. Compare the reply with the sentence you wrote. Change the task, press **Stop**, or come back to this session later.
+6. Compare the reply with the sentence you wrote. The read can run without a prompt. To try approvals, ask OMP to copy the sentence into a new file. Review the path and proposed change, then choose **Approve** or **Deny**.
 
 You can also begin in **Chat**. Select the coding agent, account and project. Choose **Review in Work**. Eva brings your draft to the launcher. Only starting the session sends it. Existing Chat history stays in Chat. Use plain messages in a connected session. For an agent's own slash commands, choose **Agent default** in a new session.
 
 ## What runs where
+
+![An example Work session with OMP, the Default preset and the Studio account](images/work-connection.png)
 
 | Choice | What to expect |
 | --- | --- |
@@ -33,6 +35,7 @@ Eva asks [OpenRouter Free](https://openrouter.ai/docs/guides/routing/routers/fre
 ## If a session pauses
 
 - **Saved** means the account is configured. Listing accounts leaves the system vault closed. Choose **Check** to verify the key. If the vault is locked, unlock it and check again. Eva verifies the account before sending work.
+- Older versions of Eva cannot honor a named connection. Before downgrading, finish connected sessions and back up your data. Use a matching version of Eva to resume them.
 - **Reconnect** updates the same named connection. Review which account you are authorizing, then resume the original session. Eva checks the connection and verifies the conversation before sending new input.
 - **Choose another account** opens a new session for review. The previous conversation stays on its original connection. **Cancel** leaves it there.
 - **Remove** forgets a managed connection in Eva. It doesn't delete conversations or revoke the provider's key. A new account with the same name has a different identity.

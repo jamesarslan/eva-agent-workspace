@@ -83,8 +83,10 @@ Choose one way for Eva to answer:
 
 - **Use a pack**: list packs with `eva packs`, preview one with `eva packs plan <id>`, and install it with `eva packs setup <id>`.
 - **Use a local model**: start a local model server with `eva serve`.
-- **Use a model service**. Under **Who answers in Chat**, expand **Use OpenRouter Free without a local model**. OpenRouter sends prompts to external providers. Create a key in [OpenRouter settings](https://openrouter.ai/settings/keys). On the computer running Eva, run `eva lanes add openrouter-free --service openrouter --model openrouter/free --key-from-vault`. If Eva is outside PATH, replace `eva` with the executable path printed by the installer. Enter the key at the hidden prompt. Restart Eva so it loads the new model, then send a test question.
+- **Use a model service**. Under **Who answers in Chat**, expand **Use OpenRouter Free without a local model (Eva Native)**. OpenRouter sends prompts to external providers. Create a key in [OpenRouter settings](https://openrouter.ai/settings/keys). On the computer running Eva, run `eva lanes add openrouter-free --service openrouter --model openrouter/free --key-from-vault`. If Eva is outside PATH, replace `eva` with the executable path printed by the installer. Enter the key at the hidden prompt. Restart Eva so it loads the new model, then send a test question.
 - **Use Microsoft FreeHand or a connected CLI agent**: if `freehand`, `omp`, `claude`, `codex`, or `agy` is installed on this computer, pick it right above the Chat composer. For FreeHand, run `eva freehand setup` to install Eva's skills, slash commands, safety hook, and MCP tools, or sign in through the built-in **Web Terminal** (`#/terminal`, for example with the `freehand-login-vertex` or `freehand-login-chatgpt` preset).
+
+For a project session with OMP or FreeHand, keep **Agent default** to use the tool’s own sign-in. To choose a separate OpenRouter Free account, open **Models → Model connections → Add account** and [try one file in Work](model-connections.md). This uses the provider’s API and sends prompts and tool results to external providers. You can try the [settings guide](guide.md) without any account.
 
 ## 7. Say hello
 

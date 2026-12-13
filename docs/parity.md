@@ -8,6 +8,8 @@ The test `parity_doc_matches_workspace_tests` (`crates/xtask/tests/parity.rs`) r
 
 | Ability | Verdict | Proof or notes |
 | --- | --- | --- |
+| Review settings in English and Swedish before connecting a model | kept | `eva-web::settings_guide_reviews_in_english_and_swedish_without_a_model` |
+| Preview a first project check, cleanup review, comparison or skill draft | kept | `eva-templates::project_first_check_and_cleanup_need_only_a_code_folder_and_tool_model`, `eva-templates::skill_and_evidence_drafts_keep_pasted_examples_in_chat` |
 | Daily overview, read-only CLI and review links | kept | `eva-daemon::today_counts_pending_cards_without_returning_or_preparing_them`, `eva-daemon::today_details_limit_proofs_and_do_not_return_prompts_or_commands`, `eva-cli::today_reads_only_summary_routes_and_keeps_private_content_out_of_both_formats`, `eva-web::today_opens_the_right_review_without_launching_work_in_headless_browser` |
 | Turn a report into a guarded draft with template preview | kept | `eva-templates::bug_report_needs_an_expected_result_and_a_saved_factory_in_a_code_folder`, `eva-web::recipe_links_open_and_preview_without_starting_a_job` |
 | Every web route answers as before | kept | `eva-daemon::legacy_and_phone_routes_serve_expected_fields` |

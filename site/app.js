@@ -160,6 +160,46 @@
       });
     }
 
+    // This review only changes the sample. It has no connection to Eva or its preferences.
+    const preference = byId("preference");
+    if (preference) {
+      const languages = preference.querySelector(".languages");
+      const actions = preference.querySelector(".buttons");
+      const status = preference.querySelector("[role=status]");
+      const labels = Array.from(preference.querySelectorAll("[data-sv]"), node =>
+        [node, node.textContent, node.dataset.sv]);
+      const messages = {
+        reset: [status.textContent, "Bara exemplet ändras. Inget sparas."],
+        apply: ["The example now opens Today first.", "I exemplet öppnas nu Idag först."],
+        keep: ["The example still opens Chat first.", "I exemplet öppnas fortfarande Chatt först."]
+      };
+      function review(language, action) {
+        const sv = language === "sv";
+        preference.lang = language;
+        preference.dataset.result = action;
+        for (const button of languages.children) button.setAttribute("aria-pressed", button.lang === language);
+        for (const [node, english, swedish] of labels) node.textContent = sv ? swedish : english;
+        if (action === "apply") {
+          const [before, after] = preference.querySelectorAll("dt");
+          before.textContent = sv ? "Tidigare" : "Before";
+          after.textContent = sv ? "Öppnas först" : "Opens first";
+        }
+        const choosing = action === "reset";
+        for (const button of actions.children) button.hidden = button.dataset.action === "reset" ? choosing : !choosing;
+        status.textContent = messages[action][sv ? 1 : 0];
+      }
+      languages.addEventListener("click", event => {
+        if (event.target.matches("button")) review(event.target.lang, preference.dataset.result);
+      });
+      actions.addEventListener("click", event => {
+        if (!event.target.dataset.action) return;
+        review(preference.lang, event.target.dataset.action);
+        actions.querySelector("button:not([hidden])").focus();
+      });
+      review("en", "reset");
+      languages.hidden = actions.hidden = false;
+    }
+
     const player = byId("watch-factory");
     if (!player) return;
     const film = player.querySelector("video");

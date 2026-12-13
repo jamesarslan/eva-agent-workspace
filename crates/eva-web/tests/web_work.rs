@@ -2013,6 +2013,16 @@ fn model_connections_review_chat_draft_and_guard_work_launch_in_headless_browser
     choose(chat, cliId);
     await ready('#chat-composer-project option[value="p_notes"]');
     choose("#chat-composer-project", "");
+    input("#chat-input", "/inställningar Lägg till ett modellkonto");
+    expect(shows("#chat-send-btn", "Settings guide") && !query("#chat-send-btn").disabled,
+      "local guide works without a target for the named account");
+    enter("#chat-input");
+    const guide = await ready("dialog.settings-guide[open]");
+    expect(guide.lang === "sv" && query("#guide-result a")?.hash === "#/models" && location.hash === "#/",
+      "Swedish setup opens a local preview before any handoff");
+    guide.dispatchEvent(new Event("cancel", { cancelable: true }));
+    expect(!query("dialog.settings-guide[open]") && !chatSends && !creates.length && query(chat)?.value === cliId,
+      "guide keeps the existing selection private and intact");
     input("#chat-input", text);
     enter("#chat-input");
     expect(query("#chat-send-btn").disabled && !chatSends && !creates.length && location.hash === "#/",

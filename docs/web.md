@@ -137,7 +137,7 @@ Find a [template](templates.md) in `#/templates` or open a link such as `#/templ
 
 ![Template gallery in the sample preview](images/templates.png)
 
-The preview includes five extra examples for older demo links. A fresh installation has 23 built-in templates.
+The preview includes five extra examples for older demo links. A fresh installation has 27 built-in templates. [Try the four starter tasks](templates.md#a-first-run-in-english-or-swedish).
 
 ## Coding Sessions
 
@@ -164,6 +164,8 @@ The This computer view summarizes local CPU, memory, and GPU hardware along with
 ![This computer view](images/computer.png)
 
 ## Models
+
+Use **Model connections → Add account** to set up OpenRouter Free for OMP or FreeHand. Choose the [named account](model-connections.md) in Work, or select it in Chat to review a draft before starting work. The account and the coding agent are separate choices.
 
 The Models view shows which local model Eva recommends for this computer's memory and backend, along with the estimated memory usage and context window. Below the recommendation, it lists catalog models and whether each file is already on disk. At Work and Build, **Who answers** has a **Change the order** link that opens the model order in Settings when the server can change it.
 
@@ -200,6 +202,8 @@ The Plugins view displays available service plugins grouped by purpose (such as 
 ![Plugins view](images/plugins.png)
 
 ## Settings
+
+Choose **Settings guide** in Settings or First steps. In Chat, try `/settings Show fewer tools` or `/inställningar Visa färre verktyg`. The [guide](guide.md) shows a change before you decide. It runs in the browser without a model.
 
 The Settings view lets you switch between System, Light, and Dark appearance, inspect the server address and sign-in state, change the order Eva tries her models in, and choose who does the work for new runs.
 

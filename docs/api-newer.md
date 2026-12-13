@@ -21,7 +21,7 @@ Response (`200 OK`):
 ```json
 {
   "service": "eva-d",
-  "version": "0.17.1",
+  "version": "0.18.0",
   "status": "ok",
   "features": [
     "chat_stream",
@@ -59,7 +59,13 @@ Response (`200 OK`):
     "terminal",
     "mcp_server",
     "plugin_crud",
-    "session_tool_allows"
+    "session_tool_allows",
+    "work_sessions",
+    "model_connections",
+    "chat_stop",
+    "freehand_connection_switch",
+    "freehand_callback_relay",
+    "proofs"
   ],
   "templates": true,
   "sessions": true,
