@@ -5,7 +5,6 @@ All notable changes to Eva are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
-
 ### Fixed
 
 - The Windows installer and setup now print copyable PowerShell commands for the selected installation. Setup explains how to start Eva when sign-in registration fails and reports the safety level in effect. A desktop shortcut keeps its data folder and leaves another copy's shortcut alone.
