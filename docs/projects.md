@@ -19,10 +19,23 @@ You can add a project in three places.
 
 The name defaults to the folder's own name. Each folder can be one project only; adding it again says which project it already is.
 
+### Adding a folder on Windows
+
+Open **Chat → Add project** and check the home folder shown under **Choose a folder**.
+You can browse from there or right-click a folder in File Explorer, choose **Copy as path**,
+and paste it into the dialog. For example, `"C:\Users\demo\dev\My project"` works with or
+without the quotes when Eva's home is `C:\Users\demo`.
+
+The folder picker browses the computer running Eva. If you connect from another computer,
+choose a folder on Eva's computer. On Windows, both the web page and the command line
+require a folder inside that home folder.
+
+![Add project with a Windows home folder and File Explorer instructions](images/add-project-windows.png)
+
 ### Which folders can be projects
 
 - From the web interface and the phone app, only folders **inside your home folder**. Links are followed first, so a link inside your home folder that points somewhere else is refused. Hidden folders (names starting with a dot) are not listed and cannot be added from there.
-- From `eva project add` on the computer itself, any folder. The command talks to Eva over its local socket, which only your user account can open, so being able to run it is the proof that you are at the computer.
+- On systems with Eva's local Unix socket, `eva project add` can also add folders outside your home when it connects through that socket. Only your account can open the socket.
 - Never your home folder itself, the top of a disk, Eva's own data folder, a folder inside it, or a folder that contains it. This keeps Eva's sign-in token and other private files out of reach of a chat's file tools.
 
 The folder picker lists folder names only, never files, and shows at most 500 folders per level.

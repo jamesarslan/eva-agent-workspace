@@ -690,8 +690,13 @@ fn routines_daemon_not_answering_gives_one_sentence_with_start_command() {
     let out = run_eva(&["routines"], &scratch);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let setup = if cfg!(windows) {
+        format!("& {} setup", eva_machines::win_quote(env!("CARGO_BIN_EXE_eva")).unwrap())
+    } else {
+        "eva setup".to_string()
+    };
     assert!(
-        stderr.contains("eva-d") && stderr.contains("eva setup"),
+        stderr.contains("eva-d") && stderr.contains(&setup),
         "expected manual `eva-d` and `eva setup` hint without a unit: {stderr}"
     );
     assert!(

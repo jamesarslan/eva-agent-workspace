@@ -147,7 +147,7 @@ import {
   parseProtectedPaths,
   renderFactories,
 } from "./view-factories.js";
-import { evaluateFirstSteps, hasAnsweringLane, renderFirstSteps } from "./view-first-steps.js";
+import { evaluateFirstSteps, hasAnsweringLane, renderFirstSteps, selectedChatTool } from "./view-first-steps.js";
 import { renderMachines } from "./view-machines.js";
 import { renderModels } from "./view-models.js";
 import { renderPacks } from "./view-packs.js";
@@ -2195,7 +2195,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
     updatePageChrome("First steps", "First steps");
     renderFirstSteps(host, {
       loading: state.firstStepsLoading,
-      error: state.firstStepsError,
+      error: state.firstStepsError || state.harnessSaveError,
       hardware: state.hardware,
       doctor: state.doctor,
       servers: state.servers,
@@ -3689,7 +3689,8 @@ async function loadChatData({ silent = false, refreshOverview = false } = {}) {
         !state.firstStepsSkipped &&
         !state.lanesUnavailable &&
         state.lanesData &&
-        !hasAnsweringLane(state.lanesData)
+        !hasAnsweringLane(state.lanesData) &&
+        !selectedChatTool(state.harnessData)?.ready
       ) {
         state.chatLoading = false;
         window.location.hash = "#/first-steps";
@@ -6052,6 +6053,8 @@ function handlePickStarterFlow(flow, { fromFirstSteps = false } = {}) {
 async function handleQuickSwitchChatEngine(engine) {
   const clean = String(engine || "").trim().toLowerCase();
   if (!isAllowedChatEngine(clean)) return;
+  const previous = state.chatEngine;
+  state.harnessSaveError = "";
   state.chatEngine = clean;
   if (state.harnessDraft) {
     state.harnessDraft = { ...state.harnessDraft, chat_engine: clean };
@@ -6068,10 +6071,16 @@ async function handleQuickSwitchChatEngine(engine) {
     });
     if (updated && typeof updated === "object" && state.chatEngine === clean) {
       applyHarnessSettingsResponse(updated);
+      if (state.route.name === "first-steps") updateFirstStepsNavVisibility();
     }
     announce("Switched chat agent to " + chatEngineLabel(clean) + ".");
   } catch (err) {
     if (err && err.unauthorized) return;
+    if (state.chatEngine === clean) {
+      state.chatEngine = previous;
+      if (state.harnessDraft) state.harnessDraft.chat_engine = previous;
+      state.harnessSaveError = err?.message || "Could not switch assistants. Try again.";
+    }
     if (err && err.status === 404) {
       state.harnessUnavailable = true;
     }
@@ -7978,6 +7987,7 @@ function restoreSettingsFocus(host, kept) {
 
 function updateFirstStepsNavVisibility() {
   const { allDone } = evaluateFirstSteps({
+    harnessSettings: state.harnessData,
     hardware: state.hardware,
     doctor: state.doctor,
     servers: state.servers,
@@ -8077,6 +8087,7 @@ async function loadFirstSteps({ fresh = false, silent = false } = {}) {
 
     state.firstStepsError = anyOk ? "" : firstErr || "Could not check setup status.";
     const evalRes = evaluateFirstSteps({
+      harnessSettings: state.harnessData,
       hardware: state.hardware,
       doctor: state.doctor,
       servers: state.servers,
@@ -8164,6 +8175,7 @@ async function handleFirstStepsLiveCheck() {
         ? modelsRes.value.models
         : [];
     const evalRes = evaluateFirstSteps({
+      harnessSettings: state.harnessData,
       hardware: state.hardware,
       doctor: state.doctor,
       servers: state.servers,

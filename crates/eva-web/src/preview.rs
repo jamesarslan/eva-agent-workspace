@@ -2714,7 +2714,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
     if path == "/api/settings/harness" && is_get {
         let fh_fields = ctx.build.lock().unwrap_or_else(|e| e.into_inner()).freehand_settings_fields();
         let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-        let out = with_freehand_fields(preview_harness_settings_json(&st), fh_fields);
+        let out = with_freehand_fields(preview_harness_settings_json(&st, ctx.scenario), fh_fields);
         return write_json(&mut stream, "200 OK", &out, head_only);
     }
 
@@ -2778,7 +2778,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                 st.freehand_switch_on_limit = on;
             }
         }
-        let out = preview_harness_settings_json(&st);
+        let out = preview_harness_settings_json(&st, ctx.scenario);
         drop(st);
         let fh_fields = ctx.build.lock().unwrap_or_else(|e| e.into_inner()).freehand_settings_fields();
         return write_json(&mut stream, "200 OK", &with_freehand_fields(out, fh_fields), false);
@@ -5099,7 +5099,7 @@ fn with_freehand_fields(mut out: Value, fields: Value) -> Value {
     out
 }
 
-fn preview_harness_settings_json(st: &PreviewState) -> Value {
+fn preview_harness_settings_json(st: &PreviewState, scenario: PreviewScenario) -> Value {
     let vertex_configured = st.freehand_provider == "vertex";
     let freehand_ready = st.freehand_provider == "openai-chat" || vertex_configured;
     let agy_available = st.route_agy_installed;
@@ -5113,7 +5113,7 @@ fn preview_harness_settings_json(st: &PreviewState) -> Value {
     } else {
         "freehand-login-chatgpt"
     };
-    json!({
+    let mut settings = json!({
         "chat_engine": st.chat_engine,
         "chat_mode": st.chat_mode,
         "available_agents": [
@@ -5265,7 +5265,18 @@ fn preview_harness_settings_json(st: &PreviewState) -> Value {
                 "reachable": true
             }
         ]
-    })
+    });
+    // Keep First steps in sync with the tools reported by the demo doctor.
+    if matches!(scenario, PreviewScenario::NothingSetUp | PreviewScenario::ModelFoundNoLane) {
+        if let Some(agents) = settings["available_agents"].as_array_mut() {
+            agents.retain(|a| {
+                a["id"] == "harness" || (scenario == PreviewScenario::ModelFoundNoLane && a["id"] == "omp")
+            });
+        }
+        settings["freehand"]["available"] = json!(false);
+        settings["freehand"]["status_line"] = json!("FreeHand is not installed.");
+    }
+    settings
 }
 
 fn find_preview_plugin_account_idx(accounts: &[Value], query: &str) -> Option<usize> {

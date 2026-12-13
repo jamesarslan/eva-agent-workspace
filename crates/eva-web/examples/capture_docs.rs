@@ -36,10 +36,22 @@ const FIRST_STEPS_PHONE_SHOT: DocShot = DocShot {
     verify_logo_and_no_error: false,
 };
 
+const WINDOWS_PROJECT_SHOT: DocShot = DocShot {
+    file: "add-project-windows.png",
+    view: Some("chat"),
+    route: "#/",
+    dark: false,
+    width: 864,
+    height: 680,
+    require_signin: false,
+    verify_logo_and_no_error: false,
+};
+
 fn all_doc_shots() -> Vec<&'static DocShot> {
     DOC_SHOTS
         .iter()
         .chain(std::iter::once(&FIRST_STEPS_PHONE_SHOT))
+        .chain(std::iter::once(&WINDOWS_PROJECT_SHOT))
         .collect()
 }
 
@@ -158,10 +170,29 @@ fn wait_script_for_shot(shot: &DocShot) -> String {
                 h1 &&
                 h1.textContent.trim() === "First steps" &&
                 cards.length === 5 &&
+                document.querySelector('[data-first-steps-engine="omp"]') &&
                 modelCard &&
                 modelCard.dataset.state === "todo"
               );
             }, "First steps view in fresh state");
+        "##,
+        "add-project-windows.png" => r##"
+            await waitForState(() => document.getElementById("chat-input"), "Chat view ready");
+            const { openAddProjectDialog } = await import("/ui/view-projects.js");
+            const home = "C:\\Users\\demo";
+            const folders = ["Desktop", "dev", "Documents", "Downloads"].map(name => ({
+              name, path: home + "\\" + name, is_project: false, is_repo: false
+            }));
+            const original = window.fetch;
+            window.fetch = (input, init) => new URL(input.url || input, location.href).pathname === "/api/local/folders"
+              ? Promise.resolve(Response.json({ path: home, parent: null, folders, truncated: false }))
+              : original.call(window, input, init);
+            try {
+              openAddProjectDialog({});
+              await waitForState(() => document.getElementById("proj-paste-tip"), "Explorer copy guidance");
+            } finally {
+              window.fetch = original;
+            }
         "##,
         "chat-light.png" | "chat-phone.png" => r##"
             await waitForState(() => {
@@ -410,7 +441,7 @@ fn run_capture(browser: &str, out_dir: PathBuf, only: Option<&str>) -> Result<()
 
     let fresh_preview_handle = if need_fresh_preview {
         let preview =
-            PreviewServer::bind_with_scenario("127.0.0.1:0", PreviewScenario::NothingSetUp)
+            PreviewServer::bind_with_scenario("127.0.0.1:0", PreviewScenario::ModelFoundNoLane)
                 .map_err(|err| format!("bind fresh preview server failed: {err}"))?;
         let handle = preview.spawn();
         wait_for_http_ready(handle.addr(), "/", DEFAULT_SERVER_READY_TIMEOUT)?;
@@ -593,5 +624,6 @@ mod tests {
         }
         assert!(names.contains("first-steps.png"));
         assert!(names.contains("first-steps-phone.png"));
+        assert!(names.contains("add-project-windows.png"));
     }
 }
