@@ -4,6 +4,7 @@ const TOKEN_KEY = "eva.session.token";
 
 let unauthorizedHandler = null;
 let connectionHandler = null;
+let sessionRevision = 0;
 
 export function getToken() {
   try {
@@ -20,6 +21,7 @@ export function getToken() {
 }
 
 export function setToken(token, { remember = false } = {}) {
+  sessionRevision++;
   const clean = String(token || "").trim();
   if (!clean) {
     try {
@@ -77,6 +79,16 @@ export function onConnectionChange(fn) {
 
 function reportConnection(state, label) {
   if (connectionHandler) connectionHandler({ state, label });
+}
+
+// Reject every 401 locally. Only ask for sign-in if it belongs to the
+// current session. A remembered login can also change in another tab.
+function rejectUnauthorized(revision, headers, notify = true) {
+  if (revision === sessionRevision && headers.Authorization === buildHeaders().Authorization) {
+    reportConnection("warn", "Sign in needed");
+    if (notify && unauthorizedHandler) unauthorizedHandler();
+  }
+  throw new ApiError(plainErrorMessage(401, null), { status: 401, unauthorized: true });
 }
 
 function plainErrorMessage(status, body) {
@@ -185,6 +197,7 @@ export async function request(
   } = {},
 ) {
   const hasBody = body !== undefined;
+  const revision = sessionRevision;
   const headers = buildHeaders({ skipAuth, extra: extraHeaders, hasBody });
 
   let response;
@@ -213,11 +226,7 @@ export async function request(
     }
   }
 
-  if (response.status === 401) {
-    reportConnection("warn", "Sign in needed");
-    if (unauthorizedHandler && !skipAuth && !suppressUnauthorized) unauthorizedHandler();
-    throw new ApiError(plainErrorMessage(401, data), { status: 401, unauthorized: true });
-  }
+  if (response.status === 401) rejectUnauthorized(revision, headers, !skipAuth && !suppressUnauthorized);
 
   if (!response.ok) {
     if (response.status >= 500) {
@@ -434,6 +443,7 @@ export async function streamChat(
   { onActivity, onStatus, onChunk, onQuestions, onTodo, signal } = {},
 ) {
   const base = "/api/dots/" + encodeURIComponent(dotId);
+  const revision = sessionRevision;
   const headers = buildHeaders({ accept: "text/event-stream", hasBody: true });
   const reqBody = { message, thread_id, notices: "separate" };
   if (chat_mode && typeof chat_mode === "string") reqBody.chat_mode = chat_mode;
@@ -455,11 +465,7 @@ export async function streamChat(
     throw new ApiError("Could not reach Eva. Check that the service is running.");
   }
 
-  if (response.status === 401) {
-    reportConnection("warn", "Sign in needed");
-    if (unauthorizedHandler) unauthorizedHandler();
-    throw new ApiError(plainErrorMessage(401, null), { status: 401, unauthorized: true });
-  }
+  if (response.status === 401) rejectUnauthorized(revision, headers);
 
   // Fallback to non-streaming POST /api/dots/{id}/chat if streaming is unavailable.
   if (response.status === 404 || response.status === 405) {
@@ -1165,6 +1171,7 @@ export async function fetchArtifactDataUrl(artifactUrl) {
   }
 
   const job = (async () => {
+    const revision = sessionRevision;
     const headers = buildHeaders({ accept: "*/*", hasBody: false });
     let response;
     try {
@@ -1177,11 +1184,7 @@ export async function fetchArtifactDataUrl(artifactUrl) {
     } catch (_err) {
       throw new ApiError("Could not reach Eva to load this file.");
     }
-    if (response.status === 401) {
-      reportConnection("warn", "Sign in needed");
-      if (unauthorizedHandler) unauthorizedHandler();
-      throw new ApiError(plainErrorMessage(401, null), { status: 401, unauthorized: true });
-    }
+    if (response.status === 401) rejectUnauthorized(revision, headers);
     if (!response.ok) {
       throw new ApiError("Could not load this file.", { status: response.status });
     }
@@ -1348,6 +1351,7 @@ export async function streamWorkSessionEvents(
 ) {
   const qs = "?after=" + encodeURIComponent(String(Math.max(0, Number(after) || 0)));
   const url = "/api/local/work-sessions/" + encodeURIComponent(id) + "/events" + qs;
+  const revision = sessionRevision;
   const headers = buildHeaders({
     accept: "text/event-stream",
     extra: after > 0 ? { "Last-Event-ID": String(after) } : null,
@@ -1368,11 +1372,7 @@ export async function streamWorkSessionEvents(
     throw new ApiError("Could not reach Eva. Check that the service is running.");
   }
 
-  if (response.status === 401) {
-    reportConnection("warn", "Sign in needed");
-    if (unauthorizedHandler) unauthorizedHandler();
-    throw new ApiError(plainErrorMessage(401, null), { status: 401, unauthorized: true });
-  }
+  if (response.status === 401) rejectUnauthorized(revision, headers);
 
   if (!response.ok) {
     let errBody = null;

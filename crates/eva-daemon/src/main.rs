@@ -6294,21 +6294,31 @@ for raw in sys.stdin:
                 )
                 .unwrap();
             let mut reader = BufReader::new(resp.into_reader());
-            let mut line = String::new();
-            while reader.read_line(&mut line).unwrap_or(0) > 0 {
-                if line.contains("Waiting for your approval") {
-                    // Disconnect mid-wait!
-                    break;
+            // The status frame has the same wording but precedes the database write.
+            // Disconnect mid-wait once the recorder publishes the approval snapshot.
+            let mut frame = String::new();
+            while reader.read_line(&mut frame).unwrap() > 0 {
+                if !frame.ends_with("\n\n") {
+                    continue;
                 }
-                line.clear();
+                for (event, data) in sse_frames(&frame) {
+                    if event == "activity" && data["state"] == "approval" {
+                        assert_eq!(data["step"], "Waiting for your approval");
+                        assert_eq!(data["running"], true);
+                        return data;
+                    }
+                }
+                frame.clear();
             }
+            panic!("stream ended before the approval activity arrived");
         });
-        dc_client.await.unwrap();
+        let streamed = dc_client.await.unwrap();
 
         // Give the server a brief moment to notice the dropped SSE client, then check /activity.
         tokio::time::sleep(Duration::from_millis(80)).await;
         let dc_card = wait_for_pending_harness_card(&base, &mut ready).await;
         let dc_id = dc_card["id"].as_str().unwrap().to_string();
+        assert_eq!(streamed["approval_id"], dc_id);
 
         let act: Value = tokio::task::spawn_blocking({
             let b = base.clone();

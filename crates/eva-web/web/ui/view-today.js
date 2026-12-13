@@ -181,7 +181,7 @@ function starters() {
       group("actions", link("Open live", "#/watch-factory"), link("Play demo", "#/watch-factory?demo=1"))));
 }
 
-function mount(page, { onOpenThread, onRequests, onPending, onSessions, pinned, onPin }) {
+function mount(page, { onOpenThread, onRequests, onPending, onRuns, onSessions, pinned, onPin }) {
   const status = line("Checking…", "td-status");
   const pin = el("button", { class: "btn sm quiet td-pin", type: "button", text: "Start here",
     attrs: { "aria-pressed": pinned, title: "Open Today first in this browser" },
@@ -325,6 +325,7 @@ function mount(page, { onOpenThread, onRequests, onPending, onSessions, pinned, 
         const s = summary(data);
         onRequests(s.requests?.length ?? 0);
         onPending(s.pending ?? 0);
+        onRuns(s.runs);
         onSessions(s.sessions || []);
         paint();
       }

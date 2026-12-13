@@ -12559,12 +12559,13 @@ fn today_opens_the_right_review_without_launching_work_in_headless_browser() {
     const ready = () => $('.today[aria-busy="false"] .td-queue .td-row');
     const original = window.fetch;
     const calls = [];
-    let fake, pending;
+    let fake, pending, ledger;
     window.fetch = (input, init = {}) => {
       const url = new URL(input.url || input, location.href);
       const method = String(init.method || input.method || "GET").toUpperCase();
       if (url.pathname.startsWith("/api/")) calls.push(method + " " + url.pathname);
       if (url.pathname === "/api/today" && fake) return fake(init);
+      if (url.pathname === "/api/local/proofs" && ledger) return ledger();
       return original.call(window, input, init);
     };
     const reply = (v, status=200) => Promise.resolve(new Response(JSON.stringify(v), {
@@ -12610,6 +12611,17 @@ fn today_opens_the_right_review_without_launching_work_in_headless_browser() {
       check(proofUrl?.startsWith("#/factories?focus=proofs&proof="), "missing proof target");
       location.hash = proofUrl;
       await waitForState(() => $('.proof-card[open][data-proof-id="proof-demo-verified"]'), "proof opened");
+      // Build can still have yesterday's proof list when a new result arrives.
+      // Delay its replacement so the old ledger cannot satisfy the new link.
+      location.hash = "#/today";
+      await waitForState(ready, "back to Today with a cached ledger");
+      let finish;
+      ledger = () => new Promise(resolve => { finish = resolve; });
+      location.hash = "#/factories?focus=proofs&proof=new-result";
+      await waitForState(() => finish, "refreshing the ledger");
+      finish(reply({ proofs: [{ id: "new-result", run_id: "new-run", status: "verified" }] }));
+      await waitForState(() => $('.proof-card[open][data-proof-id="new-result"]'), "new proof opened");
+      ledger = null;
       location.hash = "#/today";
       await waitForState(ready, "returned to Today");
       $(".td-queue button").click();
@@ -12642,6 +12654,12 @@ fn today_opens_the_right_review_without_launching_work_in_headless_browser() {
       fake = () => reply(empty);
       await refresh();
       check($(".td-queue").textContent.includes("Nothing needs"), "empty state");
+      fake = () => reply({ ...empty, runs: [{id:"review", state:"waiting"}] });
+      await refresh();
+      check($("#nav-runs-badge").textContent === "1", "missing waiting run count");
+      fake = () => reply({ ...empty, runs: [{id:"review", state:"done"}] });
+      await refresh();
+      check($("#nav-runs-badge").hidden, "stale run count");
       choose("Routines");
       check($(".td-feed").textContent.includes("switched off"), "disabled schedule");
       await waitForState(() => $('.today[aria-busy="false"]'), "finished details");
@@ -12666,6 +12684,44 @@ fn today_opens_the_right_review_without_launching_work_in_headless_browser() {
       await waitForState(() => $("#template-input-notes"), "recipe after pending refresh");
       check(pending.aborted && !$(".today"), "request outlived page");
       check(location.hash === "#/templates/meeting-actions", "stale navigation");
+      fake = null;
+      location.hash = "#/today";
+      await waitForState(ready, "before expiry");
+      $("#cmd-palette-btn").click();
+      check($("#cmd-palette").open && !$("#nav-work-badge").hidden, "missing active session");
+      calls.length = 0;
+      fake = () => reply({error:"sign in"}, 401);
+      $("#refresh-btn").click();
+      await waitForState(() => !$("#signin-view").hidden, "sign in after expiry");
+      check(!$("dialog[open]") && document.activeElement === $("#signin-token"), "blocked sign-in");
+      check(!$("#cmd-palette-list").textContent, "retained quick jump entries");
+      for (const id of ["nav-runs", "nav-work", "nav-chat", "bar-work"]) {
+        const badge = $("#" + id + "-badge");
+        check(badge.hidden && !badge.textContent, "stale badge " + id);
+      }
+      check(calls.every(path => path.startsWith("GET ")), "sent a command after expiry");
+      // Older requests can return 401 after another sign-in has succeeded.
+      // Each request must fail, but the new session must stay signed in.
+      const api = await import("/ui/api.js");
+      const delayed = [];
+      window.fetch = () => new Promise(resolve => delayed.push(() => resolve(reply({}, 401))));
+      const denied = Promise.allSettled([
+        api.request("/api/today"),
+        api.streamChat("eva", {message:"check"}),
+        api.streamWorkSessionEvents("sample"),
+        api.fetchArtifactDataUrl("/api/files/artifact?path=sample"),
+      ]);
+      check(delayed.length === 4, "did not intercept all requests");
+      window.fetch = wrapped;
+      fake = null;
+      $("#signin-token").value = "sample-session-for-preview";
+      $("#signin-submit").click();
+      await waitForState(ready, "signed in again");
+      delayed.forEach(finish => finish());
+      const results = await denied;
+      check(results.every(r => r.status === "rejected" && r.reason.unauthorized), "accepted a rejected response");
+      check($("#signin-view").hidden && ready() && api.hasToken(), "late response ended a newer session");
+      api.clearToken();
     } finally {
       window.fetch = original;
       localStorage.removeItem("eva.start");

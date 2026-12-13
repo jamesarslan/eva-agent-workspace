@@ -2098,7 +2098,7 @@ function buildProofLedgerPanel(props, previous) {
     const card = buildProofCard(item);
     const status = card.dataset.proofStatus;
     counts.set(status, (counts.get(status) || 0) + 1);
-    card.open = previous.expanded.has(card.dataset.runId);
+    card.open = previous.expanded.has(card.dataset.proofId || card.dataset.runId);
     list.append(card);
   }
   const filters = el("div", {
@@ -2224,7 +2224,7 @@ export function renderFactories(host, props) {
   // Preserve open records and filters on data refresh, without persistent
   // storage or carrying choices between workspaces.
   const previous = {
-    expanded: new Set(Array.from(host.querySelectorAll(".proof-card[open]"), (card) => card.dataset.runId)),
+    expanded: new Set(Array.from(host.querySelectorAll(".proof-card[open]"), (card) => card.dataset.proofId || card.dataset.runId)),
     status: host.querySelector('[data-proof-filter][aria-pressed="true"]')?.dataset.proofFilter,
     setup: new Set(Array.from(host.querySelectorAll(".factory-settings[open]"), (item) => item.parentElement.dataset.factoryName)),
   };

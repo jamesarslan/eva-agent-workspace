@@ -766,7 +766,7 @@ function syncNavigationForLevel() {
 // "Needs you" count of Work sessions (questions and approvals waiting), on the Work tab and
 // in the mobile bar. Asked only from daemons that offer Work sessions.
 function setWorkNeedsYouCount(count) {
-  const n = Math.max(0, Number(count) || 0);
+  const n = state.needsSignIn ? 0 : Math.max(0, Number(count) || 0);
   state.workNeedsYou = n;
   const label = n === 1 ? "1 Work request" : n + " Work requests";
   for (const id of ["nav-work-badge", "bar-work-badge"]) {
@@ -897,10 +897,14 @@ function updateSignOutVisibility() {
 }
 
 function updateAttentionBadge() {
+  // An older Runs request may finish after Today has its own snapshot.
+  if (state.route.name !== "today") showRunsBadge(state.runsData?.runs);
+}
+
+function showRunsBadge(runs) {
   const badge = $("nav-runs-badge");
   if (!badge) return;
-  const runs = Array.isArray(state.runsData && state.runsData.runs) ? state.runsData.runs : [];
-  const count = runs.filter(needsAttention).length;
+  const count = !state.needsSignIn && Array.isArray(runs) ? runs.filter(needsAttention).length : 0;
   badge.hidden = count === 0;
   badge.textContent = count > 0 ? String(count) : "";
   if (count > 0) {
@@ -930,6 +934,7 @@ function updateChatBadge() {
 }
 
 function showChatBadge(pending) {
+  if (state.needsSignIn) pending = 0;
   const badge = $("nav-chat-badge");
   if (!badge) return;
   badge.hidden = pending === 0;
@@ -2344,6 +2349,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       },
       onRequests: setWorkNeedsYouCount,
       onPending: showChatBadge,
+      onRuns: showRunsBadge,
       onSessions: (sessions) => { state.workSessionsCache = sessions; },
       pinned: readStorage("eva.start") === "today",
       onPin: (pin) => {
@@ -3112,7 +3118,10 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
     if (ledger && (state.proofsData || state.proofsUnavailable || state.proofsError)) {
       const card = params.proof && [...ledger.querySelectorAll("details[data-proof-id]")]
         .find(item => item.dataset.proofId === params.proof);
-      if (card) card.open = true;
+      if (card) {
+        if (card.hidden) ledger.querySelector('[data-proof-filter="all"]')?.click();
+        card.open = true;
+      }
       const target = card ? card.querySelector("summary") : ledger;
       target.tabIndex = card ? 0 : -1;
       target.focus({ preventScroll: true });
@@ -3929,10 +3938,10 @@ async function loadChatData({ silent = false, refreshOverview = false } = {}) {
   }
 }
 
-function stopChatStream() {
+function stopChatStream({ notify = true } = {}) {
   const dotId = state.chatDotId || "eva";
   const threadId = state.chatThreadId || "";
-  if (state.chatStreaming && healthHasFeature("chat_stop")) {
+  if (notify && state.chatStreaming && healthHasFeature("chat_stop")) {
     stopChat(dotId, threadId).catch(() => {});
   }
   if (state.chatAbort) {
@@ -5192,20 +5201,23 @@ function defaultFactoryNameFromFolder(folder) {
   return seg.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "my-factory";
 }
 
+let proofsSeq = 0;
 async function loadProofs({ silent = false } = {}) {
   if (state.needsSignIn) return;
+  const seq = ++proofsSeq;
+  state.proofsLoading = true;
   if (!silent) {
-    state.proofsLoading = true;
     state.proofsError = "";
     if (state.route.name === "factories") renderCurrentRoute();
   }
   try {
     const data = await fetchLocalProofs();
+    if (seq !== proofsSeq) return;
     state.proofsUnavailable = false;
     state.proofsData = data || { proofs: [] };
     state.proofsError = "";
   } catch (err) {
-    if (err && err.unauthorized) return;
+    if (seq !== proofsSeq || err?.unauthorized) return;
     if (err && err.status === 404) {
       state.proofsUnavailable = true;
       state.proofsData = null;
@@ -5214,8 +5226,10 @@ async function loadProofs({ silent = false } = {}) {
       state.proofsError = (err && err.message) || "Could not load proof records.";
     }
   } finally {
-    state.proofsLoading = false;
-    if (!state.needsSignIn && state.route.name === "factories") renderCurrentRoute();
+    if (seq === proofsSeq) {
+      state.proofsLoading = false;
+      if (!state.needsSignIn && state.route.name === "factories") renderCurrentRoute();
+    }
   }
 }
 
@@ -8191,6 +8205,9 @@ function handleRouteChange({ moveFocus = true } = {}) {
   if (state.route.name === "templates" && state.route.params.id !== state.templateSelectedId) clearTemplateDetail();
   if (state.route.name !== "settings") stopPhonePairTimers();
   if (state.needsSignIn) return;
+  // The first Build render can contain a previous ledger. Follow a deep link
+  // only once the request for this visit settles, even on a silent refresh.
+  if (state.route.name === "factories" && state.route.params.focus === "proofs") state.proofsLoading = true;
   renderCurrentRoute({ moveFocus });
 
   if (state.route.name === "first-steps") {
@@ -8286,8 +8303,7 @@ function wireShellControls() {
     // page keeps its own sentence about the code or token just tried, and a sign-in still
     // under way keeps its token.
     if (state.needsSignIn) return;
-    clearToken();
-    showSignIn("Your session token was not accepted. Sign in again.");
+    performSignOut({ expired: true });
   });
 
   $("theme-toggle").addEventListener("click", cycleTheme);
@@ -8591,11 +8607,12 @@ function openPairLink() {
   return false;
 }
 
-function performSignOut() {
+function performSignOut({ expired = false } = {}) {
+  state.needsSignIn = true;
   stopWatch();
   stopToday();
   clearTemplateDetail();
-  stopChatStream();
+  stopChatStream({ notify: !expired });
   stopWork();
   setWorkNeedsYouCount(0);
   state.workSessionsCache = [];
@@ -8603,6 +8620,8 @@ function performSignOut() {
   clearArtifactCache();
   clearToken();
   state.runsData = null;
+  showRunsBadge([]);
+  state.projects = null;
   state.detailRun = null;
   state.expandedRunTasks = {};
   state.newRun = newRunDefaults();
@@ -8629,6 +8648,11 @@ function performSignOut() {
   state.routineActionErrorsById = {};
   state.factoriesData = null;
   state.factoriesError = "";
+  proofsSeq++;
+  state.proofsLoading = false;
+  state.proofsUnavailable = false;
+  state.proofsData = null;
+  state.proofsError = "";
   state.factoriesActionErrorsByName = {};
   resetFactoryWizard(false);
   state.factoryGraphName = "";
@@ -8762,7 +8786,11 @@ function performSignOut() {
   closeBringChatDialog({ restoreFocus: false });
   closeShowMoreDialog({ restoreFocus: false });
   closeCommandPalette({ restoreFocus: false });
-  showSignIn();
+  paletteFiltered = [];
+  $("cmd-palette-input").value = "";
+  clear($("cmd-palette-list"));
+  clear($("main-content"));
+  showSignIn(expired ? "Your session token was not accepted. Sign in again." : "");
 }
 
 function startPolling() {
