@@ -112,7 +112,7 @@ A folder is a project. Add it once with `eva project add <folder>` (or `--sandbo
 
 ## What it does
 
-- **[Work sessions](docs/work.md)** keep OMP, FreeHand, Claude Code and Codex working on the host. Read live output, queue a follow-up or review an approval. Available controls depend on the tool.
+- **[Work sessions](docs/work.md)** keep OMP, FreeHand, Claude Code and Codex working on the host. Preview the current task and queue from your project list. Open a session to steer it or review a request. Available controls depend on the tool.
 - **[Repeatable runs](docs/web.md)** start with `eva look <folder>`. Save a recipe and at least one check using `eva factory new`. Review the branch and its evidence before merging.
 - **[Web Terminal](docs/web.md)** gives the signed-in owner a terminal on the host when enabled. Outside agents can be previewed only when Eva can verify their pane.
 - **[Tools](docs/plugins.md)** connect through MCP. [Routines](docs/routines.md) run saved requests by hand, on a schedule or after a run. [Packs](docs/packs.md) add optional capabilities.

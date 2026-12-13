@@ -1252,12 +1252,30 @@ fn hub_json(st: &WorkPreview, projects: &ProjectsPreview, level: &str) -> Value 
         .collect();
     let mut sessions: Vec<&MockSession> = st.sessions.iter().collect();
     sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    let mut progress = serde_json::Map::new();
+    for s in &sessions {
+        if !matches!(s.status.as_str(), "running" | "needs_you") || s.todos.is_empty() {
+            continue;
+        }
+        let done = s.todos.iter().filter(|t| t["status"] == "completed").count();
+        let current = s
+            .todos
+            .iter()
+            .find(|t| t["status"] == "in_progress")
+            .map(|t| &t["title"]);
+        progress.insert(
+            s.id.clone(),
+            json!({ "done": done, "total": s.todos.len(), "current": current }),
+        );
+    }
     let sessions: Vec<Value> = sessions.iter().map(|s| s.to_json()).collect();
     json!({
         "checked_at": "2026-12-08T10:45:00Z",
         "needs_you": needs,
         "projects": project_list,
         "sessions": sessions,
+        "has_more": false,
+        "progress": progress,
         "sandbox": st.sandbox_json(),
         "work_level": work_level_json(level),
     })
@@ -1730,7 +1748,14 @@ pub(crate) fn handle(
             let pp = projects.lock().unwrap_or_else(|e| e.into_inner());
             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
             st.tick();
-            let out = hub_json(&st, &pp, work_level);
+            let mut out = hub_json(&st, &pp, work_level);
+            if query_param(query, "activity").as_deref() == Some("true") {
+                if let Some(snapshot) = out.as_object_mut() {
+                    snapshot.retain(|key, _| {
+                        matches!(key.as_str(), "checked_at" | "needs_you" | "sessions" | "progress" | "has_more")
+                    });
+                }
+            }
             drop(st);
             drop(pp);
             write_json(stream, "200 OK", &out, head_only)?;

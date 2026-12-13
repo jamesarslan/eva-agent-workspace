@@ -159,6 +159,22 @@
   color: var(--text-muted);
 }
 
+.rail-system > summary { list-style: none; }
+.rail-system > summary::-webkit-details-marker,
+.rail-system.single > summary { display: none; }
+.rail-system summary .rail-chevron { width: 14px; transform: rotate(-90deg); }
+.rail-system[open] .rail-chevron { transform: none; }
+.rail-system:not([open]):has([aria-current="page"]) summary {
+  color: var(--accent-soft-text);
+  background: var(--accent-soft);
+}
+@media (min-width: 1031px) {
+  .rail-system:not(.single) > a.nav { padding-inline-start: var(--space-8); }
+}
+@media (max-width: 1030px) {
+  .rail-system .rail-chevron { display: none; }
+}
+
 .nav-count {
   flex: none;
   min-width: 20px;

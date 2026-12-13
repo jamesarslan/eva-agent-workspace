@@ -183,6 +183,8 @@ export function syncNavCurrent(routeName) {
   const key = navKeyForRoute(routeName);
   for (const node of document.querySelectorAll("[data-route]")) {
     if (node.dataset.route === key) {
+      const group = node.closest("details.rail-system");
+      if (group && !node.hasAttribute("aria-current")) group.open = true;
       node.setAttribute("aria-current", "page");
     } else {
       node.removeAttribute("aria-current");

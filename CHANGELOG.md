@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.17.1] - 2026-12-13
+
+Open [Work](docs/work.md) to check what each agent is doing. Sessions with a live agent appear first. Select the preview beside a session to see its current task, queue and any requests. On a phone the preview opens under the session.
+
+### Changed
+
+- Ended sessions fold under each project. Search includes current tasks. Requests remain visible while you filter.
+- The project list refreshes session activity while visible. Automatic updates skip Git checks and preset discovery. Use **Refresh** to update project details.
+- **System tools** groups models, plugins, packs and computers in the expanded sidebar. Terminal and Settings stay one click away.
+
+### Fixed
+
+- Interrupted and failed sessions no longer count as active. When a tool can resume a conversation, the preview links to the session where you can resume it.
+
 ## [0.17.0] - 2026-12-13
 
 Open **Today** to see where work has paused. Follow a question back to its chat, review a plan or check the evidence on a specific revision. Enter `/today` in Chat or run `eva today` in a terminal.

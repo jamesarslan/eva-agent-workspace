@@ -526,6 +526,20 @@ fn preview_work_api_follows_the_work_contract() {
     assert_eq!(status_of("ws_int1"), ("interrupted".to_string(), false, true));
     assert_eq!(status_of("ws_fail1"), ("failed".to_string(), false, true));
     assert_eq!(status_of("ws_demo3"), ("ended".to_string(), false, false));
+    let progress = &hub["progress"]["ws_work1"];
+    assert_eq!(progress["done"], 2);
+    assert_eq!(progress["total"], 3);
+    assert_eq!(progress["current"], "Commit the fix");
+    assert!(hub["progress"].get("ws_int1").is_none());
+    let (status, _, body) = http_get(addr, "/api/local/work-sessions?activity=true");
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let activity = json_of(&body, "work activity");
+    assert_eq!(activity.as_object().unwrap().len(), 5);
+    for key in ["sessions", "needs_you", "progress", "has_more"] {
+        assert_eq!(activity[key], hub[key], "{key}");
+    }
+    assert_eq!(activity["has_more"], false);
+    assert!(activity.get("projects").is_none());
     let updated: Vec<&str> = sessions.iter().filter_map(|s| s["updated_at"].as_str()).collect();
     let mut sorted = updated.clone();
     sorted.sort_by(|a, b| b.cmp(a));
@@ -985,6 +999,72 @@ fn work_hub_projects_launcher_and_options_in_headless_browser() {
       issues.push("a project without sessions should say so");
     }
 
+    // The preview reads the existing snapshot. Never launch, resume or act on a request here.
+    const peek = document.querySelector(".work-inspection");
+    const choosePreview = (id) => document.querySelector('[data-preview-session="' + id + '"]')?.click();
+    const currentPreview = () => document.querySelector(".work-peek-open")?.getAttribute("href");
+    if (peek?.hidden || currentPreview() !== "#/work/s/ws_work1" ||
+        !peek?.textContent.includes("Commit the fix") || peek.querySelector("progress")?.value !== 2 ||
+        peek.querySelector("progress")?.max !== 3) issues.push("running session task preview missing");
+    choosePreview("ws_demo1");
+    if (!peek?.textContent.includes("2 requests") || currentPreview() !== "#/work/s/ws_demo1" ||
+        peek?.querySelector("button")) issues.push("requests need review in the original session");
+    choosePreview("ws_int1");
+    if (!peek?.textContent.includes("Open to resume") || currentPreview() !== "#/work/s/ws_int1" ||
+        peek?.querySelector("progress")) issues.push("interrupted session reused an active task");
+    const ended = document.querySelector('[data-history-for="p_notes"]');
+    if (!ended || ended.parentElement.open) issues.push("ended history should begin folded");
+    const expanded = new Promise((resolve) => ended?.parentElement.addEventListener("toggle", resolve, { once: true }));
+    ended?.click();
+    await expanded;
+    choosePreview("ws_demo3");
+    if (!peek?.textContent.includes("Read session") || currentPreview() !== "#/work/s/ws_demo3") {
+      issues.push("ended sessions should be read-only");
+    }
+    ended?.click();
+    await waitForState(() => currentPreview() === "#/work/s/ws_work1", "preview leaves closed history");
+    choosePreview("ws_work1");
+    if (!peek?.hidden || currentPreview()) issues.push("the current preview should close on a second click");
+    choosePreview("ws_int1");
+    if (window.location.hash !== "#/work") issues.push("preview navigated away from Work");
+
+    // The timer only requests activity. A timestamp-only update must not reset focus or history.
+    const { refreshWorkActivity } = await import("/ui/view-work.js");
+    const realFetch = window.fetch;
+    const mockData = await realFetch("/api/local/work-sessions?activity=true").then((response) => response.json());
+    const changes = [];
+    window.fetch = async (input, init) => {
+      const url = new URL(input.url || input, window.location.href);
+      if (url.pathname === "/api/local/presets" || url.pathname === "/api/local/work-sessions") {
+        changes.push(url.search);
+        if (url.search === "?activity=true") return Response.json(mockData);
+      }
+      return realFetch(input, init);
+    };
+    try {
+      const before = document.querySelector('[data-preview-session="ws_int1"]');
+      before?.focus();
+      mockData.checked_at = "2026-12-08T10:45:10Z";
+      refreshWorkActivity();
+      refreshWorkActivity();
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      if (document.activeElement !== before || changes.join() !== "?activity=true") {
+        issues.push("activity refresh reset focus or repeated a full request");
+      }
+      const row = mockData.sessions.find((s) => s.id === "ws_work1");
+      row.queue_len = 2;
+      mockData.progress.ws_work1.current = "Run the checks";
+      refreshWorkActivity();
+      await waitForState(() => textOf(".work-session-row").includes("2 queued"), "queue updated");
+      if (document.activeElement?.dataset.previewSession !== "ws_int1" ||
+          currentPreview() !== "#/work/s/ws_int1") issues.push("an update changed the selected session");
+      choosePreview("ws_work1");
+      if (!peek?.textContent.includes("Run the checks") || !peek?.textContent.includes("2 messages")) {
+        issues.push("preview failed to update reported progress and queue");
+      }
+      if (changes.length !== 2 || changes.some((q) => q !== "?activity=true")) issues.push("unexpected activity calls");
+    } finally { window.fetch = realFetch; }
+
     const apiRow = textOf('[data-project-id="p_api"]');
     for (const expected of ["Sandboxed", "release/1.4", "1 active session"]) {
       if (!apiRow.includes(expected)) issues.push("example-api row missing " + expected);
@@ -1005,6 +1085,7 @@ fn work_hub_projects_launcher_and_options_in_headless_browser() {
       issues.push("session filters or search missing");
     } else {
       working.click();
+      if (currentPreview() !== "#/work/s/ws_work1") issues.push("preview did not follow the filter");
       if (shownIds() !== "ws_work1" || compact.value !== "working" || working.getAttribute("aria-pressed") !== "true") {
         issues.push("working filter should only show the running session");
       }
@@ -1013,6 +1094,7 @@ fn work_hub_projects_launcher_and_options_in_headless_browser() {
       }
       lookup.value = "EXAMPLE-API";
       lookup.dispatchEvent(new Event("input"));
+      if (currentPreview() || !peek.hidden) issues.push("empty search left the old session preview visible");
       if (shownIds() || !textOf(".work-groups-slot").includes("Clear filters")) {
         issues.push("no matches should offer to clear the filters");
       }
@@ -1636,6 +1718,15 @@ fn work_zero_horizontal_overflow_across_viewports_and_themes() {
     );
     checkOverflow("hub");
     if (window.innerWidth < 720) {
+      const preview = document.querySelector(".work-inspection");
+      const button = document.querySelector('[data-preview-session="ws_work1"]');
+      if (!preview?.hidden) issues.push("phone preview should start closed");
+      button?.click();
+      if (preview?.hidden || button?.closest(".work-session-line")?.nextElementSibling !== preview ||
+          !preview?.textContent.includes("Commit the fix")) issues.push("phone preview missing below selected session");
+      checkOverflow("phone preview");
+      button?.click();
+      if (!preview?.hidden || button?.getAttribute("aria-pressed") !== "false") issues.push("phone preview did not close");
       const rect = document.querySelector('[data-work-start="p_api"]')?.getBoundingClientRect();
       if (!rect || rect.height < 43) issues.push("mobile touch target too small: " + (rect ? rect.height : 0));
     }

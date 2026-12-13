@@ -6909,6 +6909,10 @@ fn three_levels_chat_work_build_in_headless_browser() {
       issues.push("NothingSetUp should not persist implicit level");
     }
     const chatRoutes = visibleRoutes("#rail-nav a[data-route]");
+    if (document.getElementById("nav-models")?.getBoundingClientRect().height < 1 ||
+        document.querySelector("#rail-system summary")?.getBoundingClientRect().height > 0) {
+      issues.push("Essentials should expose Models directly");
+    }
     if (chatRoutes.join(",") !== "today,chat,work,factories,first-steps,watch-factory,templates,models,settings") {
       issues.push("NothingSetUp sidebar routes expected today,chat,work,factories,first-steps,watch-factory,templates,models,settings, got " + chatRoutes.join(","));
     }
@@ -6970,6 +6974,13 @@ fn three_levels_chat_work_build_in_headless_browser() {
     if (headings.join(",") !== "Spaces,Tools & System") {
       issues.push("AllDone headings expected Spaces,Tools & System, got " + headings.join(","));
     }
+    const system = document.getElementById("rail-system");
+    if (!system || system.open || system.contains(document.getElementById("nav-terminal"))) {
+      issues.push("system tools should start folded and leave Terminal directly available");
+    }
+    window.location.hash = "#/models";
+    await waitForState(() => document.getElementById("nav-models")?.getAttribute("aria-current") === "page", "models route");
+    if (!system?.open) issues.push("a direct route should reveal its system tool");
 "##;
 
     run_headless_driver_for_scenario(

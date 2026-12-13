@@ -73,7 +73,7 @@
   flex: 1 0 auto; padding-block: 6px; border-top: 3px solid var(--border); color: var(--text-muted);
 }
 .wf-stages span[data-state=done] { border-color: #15a887; color: var(--ok-text); }
-.wf-stages span:is([data-state=active],[data-state=running]) { border-color: var(--accent); color: var(--accent); font-weight: 650; }
+.wf-stages span:is([data-state=active],[data-state=running]) { border-color: var(--accent); color: var(--accent-soft-text); font-weight: 650; }
 .wf-stages span:is([data-state=waiting],[data-state=failed]) { border-color: #d78a29; color: var(--warn-text); font-weight: 650; }
 .wf-lines { max-height: 220px; overflow-y: auto; font-size: 13px; }
 .wf-lines pre { margin: 0; white-space: pre-wrap; padding: 12px; border-radius: 8px; background: #161d28; color: #dfeaf1; font: 12px/1.5 var(--font-mono); }
