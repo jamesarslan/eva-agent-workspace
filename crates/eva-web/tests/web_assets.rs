@@ -826,6 +826,68 @@ fn projects_view_is_embedded_safe_and_in_plain_words() {
 }
 
 #[test]
+fn add_project_uses_the_server_home_for_pasted_paths_in_headless_browser() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("Skipping Add project check: no headless browser installed");
+        return;
+    };
+    let driver = r##"
+    await waitForState(() => document.getElementById("chat-input"), "Chat loaded");
+    const { openAddProjectDialog } = await import("/ui/view-projects.js");
+    const original = window.fetch;
+    let home, submitted;
+    window.fetch = async (input, init = {}) => {
+      const path = new URL(input.url || input, location.href).pathname;
+      if (path === "/api/local/folders") {
+        return Response.json({ path: home, parent: null, folders: [], truncated: false });
+      }
+      if (path === "/api/local/projects" && init.method === "POST") {
+        submitted = JSON.parse(init.body).folder;
+        return Response.json({ project: { name: "demo", folder: submitted } });
+      }
+      return original.call(window, input, init);
+    };
+    try {
+      const drive = "D:\\Users\\demo";
+      const folder = drive + "\\dev\\My project";
+      for (const [root, pasted, expected] of [
+        [drive, ' "' + folder + '" ', folder],
+        [drive, folder, folder],
+        ["/home/user", '"draft notes"', '"draft notes"'],
+      ]) {
+        home = root;
+        submitted = null;
+        openAddProjectDialog({});
+        const dlg = document.getElementById("project-dialog");
+        await waitForState(() => dlg.querySelector('.proj-folder-list[aria-busy="false"]'), "Server home loaded");
+        const input = dlg.querySelector("#proj-paste");
+        const sample = home + (home === drive ? "\\dev\\web-app" : "/dev/web-app");
+        if (input.placeholder !== sample || !dlg.textContent.includes(home)) issues.push("Wrong folder hint for " + home);
+        if (dlg.textContent.includes("Copy as path") !== (home === drive)) issues.push("Wrong Explorer tip for " + home);
+        const body = dlg.querySelector(".dialog-body");
+        if (body.scrollWidth > body.clientWidth + 1) issues.push("Add project overflows at " + window.innerWidth);
+        input.value = pasted;
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        input.form.requestSubmit();
+        await waitForState(() => !dlg.open, "Project added");
+        if (submitted !== expected) issues.push("Expected " + expected + ", got " + submitted);
+      }
+    } finally {
+      window.fetch = original;
+    }
+"##;
+    run_headless_driver(
+        browser_bin,
+        "#/chat",
+        "/add-project-path-driver.js",
+        driver,
+        "add-project-path-result",
+        &[("1280,800", false), ("390,844", true)],
+        6000,
+    );
+}
+
+#[test]
 fn preview_serves_machines_plugins_kits_and_sessions() {
     let server = PreviewServer::bind("127.0.0.1:0").expect("bind loopback preview");
     let handle = server.spawn();
@@ -6601,8 +6663,9 @@ fn first_steps_three_states_skip_settings_and_responsive_in_headless_browser() {
       if (!router.open || !code?.closest(".cmd-box")?.querySelector('button[aria-label="Copy command: ' + command + '"]')) {
         issues.push("OpenRouter setup should reveal the copyable vault command");
       }
-      if (!router.querySelector('a[href="https://openrouter.ai/settings/keys"]')) {
-        issues.push("OpenRouter setup should link to the provider's key settings");
+      if (!router.textContent.includes("Settings → API Keys") || !router.textContent.includes("hidden prompt") ||
+          router.querySelector("input, textarea")) {
+        issues.push("OpenRouter setup should explain where to create a key and keep entry in the hidden CLI prompt");
       }
       if (document.documentElement.scrollWidth > window.innerWidth + 1) {
         issues.push("Expanded OpenRouter setup overflows at " + window.innerWidth);

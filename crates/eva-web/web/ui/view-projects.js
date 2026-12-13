@@ -661,10 +661,16 @@ function renderAdd() {
     body.append(el("h3", { class: "proj-section-title", text: "Folders Eva already knows" }), list);
   }
 
-  body.append(
-    el("h3", { class: "proj-section-title", text: "Choose a folder" }),
-    ...addBrowser.render({ disabled: Boolean(addState.busy) }),
-  );
+  // The browser may be on a different computer. Use the home folder returned by Eva.
+  const home = addBrowser.state.homePath;
+  const windows = /^[A-Za-z]:[\\/]/.test(home) || home.startsWith("\\\\");
+  body.append(el("h3", { class: "proj-section-title", text: "Choose a folder" }));
+  if (home) {
+    body.append(
+      el("p", { class: "proj-folder-line" }, "The folder must be inside ", el("code", { text: home }), "."),
+    );
+  }
+  body.append(...addBrowser.render({ disabled: Boolean(addState.busy) }));
   const listing = addBrowser.state.listing;
   if (listing) {
     const atHome = !listing.parent;
@@ -692,12 +698,21 @@ function renderAdd() {
     type: "text",
     id: "proj-paste",
     value: addState.paste,
-    placeholder: "/home/user/dev/web-app",
-    attrs: { autocomplete: "off", spellcheck: "false" },
+    placeholder: home ? home.replace(/[\\/]$/, "") + (windows ? "\\dev\\web-app" : "/dev/web-app") : "Folder path",
+    attrs: { autocomplete: "off", spellcheck: "false", "aria-describedby": windows ? "proj-paste-tip" : null },
     on: { input: (ev) => (addState.paste = ev.target.value) },
   });
+  body.append(el("h3", { class: "proj-section-title", text: "Or paste a folder path" }));
+  if (windows) {
+    body.append(
+      el("p", {
+        id: "proj-paste-tip",
+        class: "proj-folder-line",
+        text: "In File Explorer, right-click the folder and choose Copy as path. Paste it here with or without quotes.",
+      }),
+    );
+  }
   body.append(
-    el("h3", { class: "proj-section-title", text: "Or paste a folder path" }),
     el(
       "form",
       {
@@ -705,7 +720,8 @@ function renderAdd() {
         on: {
           submit: (ev) => {
             ev.preventDefault();
-            const value = String(addState.paste || "").trim();
+            const pasted = addState.paste.trim();
+            const value = windows ? pasted.replace(/^"((?:[A-Za-z]:[\\/]|\\\\)[^"]*)"$/, "$1") : pasted;
             if (value) addFolder(value, value);
           },
         },

@@ -83,7 +83,7 @@ Choose one way for Eva to answer:
 
 - **Use a pack**: list packs with `eva packs`, preview one with `eva packs plan <id>`, and install it with `eva packs setup <id>`.
 - **Use a local model**: start a local model server with `eva serve`.
-- **Use a model service**. Under **Who answers in Chat**, expand **Use OpenRouter Free without a local model** for the key link and command. OpenRouter sends prompts to external providers. Run `eva lanes add openrouter-free --service openrouter --model openrouter/free --key-from-vault` on the computer running Eva. Enter the key at the hidden prompt. Restart Eva so it loads the new model, then send a test question.
+- **Use a model service**. Under **Who answers in Chat**, expand **Use OpenRouter Free without a local model**. OpenRouter sends prompts to external providers. Create a key in [OpenRouter settings](https://openrouter.ai/settings/keys). On the computer running Eva, run `eva lanes add openrouter-free --service openrouter --model openrouter/free --key-from-vault`. If Eva is outside PATH, replace `eva` with the executable path printed by the installer. Enter the key at the hidden prompt. Restart Eva so it loads the new model, then send a test question.
 - **Use Microsoft FreeHand or a connected CLI agent**: if `freehand`, `omp`, `claude`, `codex`, or `agy` is installed on this computer, pick it right above the Chat composer. For FreeHand, run `eva freehand setup` to install Eva's skills, slash commands, safety hook, and MCP tools, or sign in through the built-in **Web Terminal** (`#/terminal`, for example with the `freehand-login-vertex` or `freehand-login-chatgpt` preset).
 
 ## 7. Say hello
@@ -127,7 +127,7 @@ $env:EVA_HOME = "$HOME\eva-test\data"
 & "$HOME\eva-test\bin\eva.exe" setup token --copy
 ```
 
-Open the desktop shortcut and paste the sign-in token. If another launcher owns **Eva**, the new shortcut includes its port, for example **Eva (4311)**. The shortcut remembers this copy's data folder. Separate data folders keep Eva's own chats and machines apart. The Sessions view can still discover history from other tools installed under the same Windows account.
+Open the desktop shortcut and paste the sign-in token. If another launcher owns **Eva**, the new shortcut includes its data folder name, for example **Eva (data)**. After changing the port, run the shortcut command again to update the same link. Separate data folders keep Eva's own chats and machines apart. The Sessions view can still discover history from other tools installed under the same Windows account.
 
 ### Linux and macOS
 

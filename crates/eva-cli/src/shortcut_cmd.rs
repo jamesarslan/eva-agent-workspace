@@ -219,9 +219,14 @@ fn windows_shortcut_path(
     host: &dyn ShortcutHost,
     primary: &Path,
     launcher: &Path,
-    port: u16,
 ) -> Result<PathBuf, String> {
-    let alternate = primary.with_file_name(format!("Eva ({port}).lnk"));
+    // Keep the link discoverable for updates and removal after a port change.
+    let profile = launcher
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .unwrap_or("profile");
+    let alternate = primary.with_file_name(format!("Eva ({profile}).lnk"));
     let mut available = None;
     // Prefer this profile's existing shortcut, even if the primary name became free.
     for path in [primary, alternate.as_path()] {
@@ -235,7 +240,7 @@ fn windows_shortcut_path(
         }
     }
     available.ok_or_else(|| {
-        format!("Eva.lnk and Eva ({port}).lnk belong to other launchers. Rename one and try again.")
+        format!("Eva.lnk and Eva ({profile}).lnk belong to other launchers. Rename one and try again.")
     })
 }
 
@@ -334,14 +339,14 @@ pub(crate) fn run_shortcut_with_host(
         Ok(b) => b,
         Err(msg) => return emit_error(&msg, json, 1),
     };
-    let (_connect_host, port, url) = match resolve_app_address(&bind) {
+    let (_, _, url) = match resolve_app_address(&bind) {
         Ok(parts) => parts,
         Err(msg) => return emit_error(&msg, json, 1),
     };
 
     let (mut shortcut_path, launcher_path) = shortcut_paths(platform, &home, &data_dir);
     if let Some(launcher) = &launcher_path {
-        shortcut_path = match windows_shortcut_path(host, &shortcut_path, launcher, port) {
+        shortcut_path = match windows_shortcut_path(host, &shortcut_path, launcher) {
             Ok(path) => path,
             Err(msg) => return emit_error(&msg, json, 1),
         };
@@ -856,7 +861,7 @@ mod tests {
             data_dir: root.join("new"),
         };
         let primary = host.home.join("Desktop/Eva.lnk");
-        let fallback = primary.with_file_name("Eva (4311).lnk");
+        let fallback = primary.with_file_name("Eva (new).lnk");
         let launcher = host.data_dir.join("Eva-launcher.vbs");
         fs::create_dir_all(primary.parent().unwrap()).unwrap();
         fs::create_dir_all(&host.data_dir).unwrap();
@@ -875,7 +880,14 @@ mod tests {
         run(true, false);
         assert!(!fallback.exists() && !launcher.exists());
         run(false, false);
+        fs::write(
+            host.data_dir.join("eva.toml"),
+            "[server]\nbind = '127.0.0.1:4312'\n",
+        )
+        .unwrap();
         run(false, false);
+        assert!(fs::read_to_string(&launcher).unwrap().contains("127.0.0.1:4312"));
+        assert_eq!(fs::read_dir(primary.parent().unwrap()).unwrap().count(), 2);
         assert!(host.windows_lnk_matches(&fallback, &launcher).unwrap());
         assert_eq!(fs::read_to_string(&primary).unwrap(), "other launcher");
 
@@ -887,7 +899,7 @@ mod tests {
 
         fs::write(&primary, "other launcher").unwrap();
         fs::write(&fallback, "another launcher").unwrap();
-        assert!(windows_shortcut_path(&host, &primary, &launcher, 4311).is_err());
+        assert!(windows_shortcut_path(&host, &primary, &launcher).is_err());
         let _ = fs::remove_dir_all(&root);
     }
 }
