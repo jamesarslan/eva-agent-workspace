@@ -452,7 +452,7 @@ function buildConnectedAccountCard({
   onSubmitAccountForm,
   onToggleAccountTools,
   onToggleTool,
-  onAllowReadOnly,
+  onSelectTools,
   onSaveTools,
   onToggleHarness,
   onRequestDeleteAccount,
@@ -653,7 +653,7 @@ function buildConnectedAccountCard({
         savedMessage: savedToolsMsg,
         saveError: saveToolsErr,
         onToggleTool,
-        onAllowReadOnly,
+        onSelectTools,
         onSaveTools,
         onRetry: () => onToggleAccountTools && onToggleAccountTools(accId, true),
       }),
@@ -661,6 +661,22 @@ function buildConnectedAccountCard({
   }
 
   return card;
+}
+
+function pluginToolSummary(tool) {
+  const text = tool.summary?.trim();
+  if (!text) return null;
+  if (text.length <= 180) return el("span", { class: "plugin-tool-summary", text });
+  const preview = text.slice(0, 140).replace(/\s+\S*$/, "").trim() || text.slice(0, 140);
+  return el(
+    "details",
+    { class: "plugin-tool-summary" },
+    el("summary", { attrs: { "aria-label": "Full description for " + (tool.title || tool.name) } },
+      el("span", { class: "plugin-tool-preview", text: preview + "… " }),
+      el("span", { class: "plugin-tool-expand", text: "Full description" }),
+    ),
+    el("div", { text }),
+  );
 }
 
 function buildPluginToolsSection({
@@ -672,7 +688,7 @@ function buildPluginToolsSection({
   savedMessage,
   saveError,
   onToggleTool,
-  onAllowReadOnly,
+  onSelectTools,
   onSaveTools,
   onRetry,
 }) {
@@ -725,10 +741,42 @@ function buildPluginToolsSection({
     ? draftAllowed
     : new Set(tools.filter((t) => t && t.allowed).map((t) => t.name));
 
+  const hasReadOnly = tools.some((tool) => tool?.reads_only);
+  const dirty = tools.some((tool) => tool?.name && Boolean(tool.allowed) !== allowedSet.has(tool.name));
+  const actions = () => {
+    const select = (selection, text) => el("button", {
+      class: "btn sm",
+      type: "button",
+      disabled: Boolean(saving),
+      attrs: { "data-plugin-tools-select": selection },
+      text,
+      on: { click: () => onSelectTools(accountId, selection) },
+    });
+    return el(
+      "div",
+      { class: "plugin-tools-actions" },
+      select("all", "Select all"),
+      hasReadOnly ? select("read-only", "Allow tools marked read-only") : null,
+      select("none", "Clear all"),
+      el("button", {
+        class: "btn sm primary",
+        type: "button",
+        disabled: Boolean(saving),
+        text: saving ? "Saving…" : "Save",
+        on: { click: () => onSaveTools(accountId) },
+      }),
+      el("span", {
+        class: "hint",
+        text: allowedSet.size + " of " + tools.length + " selected" + (dirty ? " · Unsaved changes" : ""),
+      }),
+    );
+  };
   wrap.append(el("p", {
     class: "hint",
-    text: "Eva asks before running unchecked tools unless you already approved them for this chat. Read-only labels come from the plugin.",
-  }));
+    text: "After you save, Eva can run selected tools without asking. Select all can include tools that change or delete data. Only the listed tools on this account are affected. Read-only labels come from the plugin.",
+  }), actions());
+  if (saveError) wrap.append(notice("danger", saveError));
+  else if (savedMessage) wrap.append(notice("ok", savedMessage));
   const list = el("ul", { class: "plugin-tools-list" });
   for (const tool of tools) {
     if (!tool || !tool.name) continue;
@@ -747,7 +795,7 @@ function buildPluginToolsSection({
             el("span", { class: "plugin-tool-title", text: tool.title || tool.name }),
             tool.reads_only ? chip("Read only") : null,
           ),
-          tool.summary ? el("span", { class: "plugin-tool-summary", text: tool.summary }) : null,
+          pluginToolSummary(tool),
         ),
         el(
           "label",
@@ -758,7 +806,11 @@ function buildPluginToolsSection({
             class: "plugin-tool-switch-input",
             checked: isAllowed,
             disabled: Boolean(saving),
-            attrs: { role: "switch", "aria-checked": String(isAllowed) },
+            attrs: {
+              role: "switch",
+              "aria-checked": String(isAllowed),
+              "aria-label": (tool.title || tool.name) + " may run without asking",
+            },
             on: {
               change: (ev) => onToggleTool(accountId, tool.name, ev.target.checked),
             },
@@ -771,36 +823,12 @@ function buildPluginToolsSection({
   }
 
   wrap.append(list);
-
-  if (saveError) {
-    wrap.append(notice("danger", saveError));
-  } else if (savedMessage) {
-    wrap.append(notice("ok", savedMessage));
+  if (tools.length > 4) {
+    wrap.append(actions());
+    if (saveError || savedMessage) {
+      wrap.append(el("span", { class: "hint", text: saveError || savedMessage }));
+    }
   }
-
-  const hasReadOnly = tools.some((t) => t && t.reads_only);
-  wrap.append(
-    el(
-      "div",
-      { class: "plugin-tools-actions" },
-      hasReadOnly
-        ? el("button", {
-            class: "btn sm",
-            type: "button",
-            disabled: Boolean(saving),
-            text: "Allow tools marked read-only",
-            on: { click: () => onAllowReadOnly(accountId) },
-          })
-        : null,
-      el("button", {
-        class: "btn sm primary",
-        type: "button",
-        disabled: Boolean(saving),
-        text: saving ? "Saving…" : "Save",
-        on: { click: () => onSaveTools(accountId) },
-      }),
-    ),
-  );
 
   return wrap;
 }
@@ -830,7 +858,7 @@ function buildPluginsSection({
   pluginAccountActionErrors = {},
   onTogglePlugin,
   onTogglePluginTool,
-  onAllowReadOnlyPluginTools,
+  onSelectPluginTools,
   onSavePluginTools,
   onSearchChange,
   onOpenAddAccount,
@@ -967,7 +995,7 @@ function buildPluginsSection({
                 onSubmitAccountForm,
                 onToggleAccountTools,
                 onToggleTool: onTogglePluginTool,
-                onAllowReadOnly: onAllowReadOnlyPluginTools,
+                onSelectTools: onSelectPluginTools,
                 onSaveTools: onSavePluginTools,
                 onToggleHarness: onToggleAccountHarness,
                 onRequestDeleteAccount,
@@ -1560,7 +1588,7 @@ export function renderPlugins(
     pluginAccountActionErrors = {},
     onTogglePlugin,
     onTogglePluginTool,
-    onAllowReadOnlyPluginTools,
+    onSelectPluginTools,
     onSavePluginTools,
     onOpenAddAccount,
     onCloseAccountForm,
@@ -1715,7 +1743,7 @@ export function renderPlugins(
         pluginAccountActionErrors,
         onTogglePlugin,
         onTogglePluginTool,
-        onAllowReadOnlyPluginTools,
+        onSelectPluginTools,
         onSavePluginTools,
         onSearchChange,
         onOpenAddAccount,

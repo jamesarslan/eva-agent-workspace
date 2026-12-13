@@ -2927,7 +2927,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       },
       onTogglePluginTool: (accountId, toolName, allowed) =>
         handleTogglePluginTool(accountId, toolName, allowed),
-      onAllowReadOnlyPluginTools: (accountId) => handleAllowReadOnlyPluginTools(accountId),
+      onSelectPluginTools: handleSelectPluginTools,
       onSavePluginTools: (accountId) => handleSavePluginTools(accountId),
       onOpenAddAccount: (plugin) => handleOpenAddPluginAccount(plugin),
       onCloseAccountForm: (formKey) => handleClosePluginAccountForm(formKey),
@@ -7271,26 +7271,30 @@ async function loadPluginTools(accountId) {
 }
 
 function handleTogglePluginTool(accountId, toolName, allowed) {
-  if (!accountId || !toolName) return;
+  if (!accountId || !toolName || state.pluginToolsSaving[accountId]) return;
   const prev = state.pluginToolDrafts[accountId];
   const next = new Set(prev instanceof Set ? prev : []);
   if (allowed) next.add(toolName);
   else next.delete(toolName);
-  state.pluginToolDrafts = { ...state.pluginToolDrafts, [accountId]: next };
-  state.pluginToolsSaved = { ...state.pluginToolsSaved, [accountId]: "" };
-  state.pluginToolsSaveErrors = { ...state.pluginToolsSaveErrors, [accountId]: "" };
-  if (state.route.name === "plugins") renderCurrentRoute();
+  setPluginToolDraft(accountId, next);
 }
 
-function handleAllowReadOnlyPluginTools(accountId) {
-  const entry = state.pluginToolsByAccount[accountId];
-  const tools = entry && entry.data && Array.isArray(entry.data.tools) ? entry.data.tools : [];
-  if (!tools.length) return;
-  const prev = state.pluginToolDrafts[accountId];
-  const next = new Set(prev instanceof Set ? prev : []);
-  for (const t of tools) {
-    if (t && t.reads_only && t.name) next.add(t.name);
+function handleSelectPluginTools(accountId, selection) {
+  const tools = state.pluginToolsByAccount[accountId]?.data?.tools;
+  if (!Array.isArray(tools) || !tools.length || state.pluginToolsSaving[accountId]) return;
+  // Only names from this account's current list. New tools never inherit bulk approval.
+  const next = new Set();
+  for (const tool of tools) {
+    if (!tool?.name) continue;
+    if (selection === "all" || (selection === "read-only" &&
+        (tool.reads_only || state.pluginToolDrafts[accountId]?.has(tool.name)))) {
+      next.add(tool.name);
+    }
   }
+  setPluginToolDraft(accountId, next);
+}
+
+function setPluginToolDraft(accountId, next) {
   state.pluginToolDrafts = { ...state.pluginToolDrafts, [accountId]: next };
   state.pluginToolsSaved = { ...state.pluginToolsSaved, [accountId]: "" };
   state.pluginToolsSaveErrors = { ...state.pluginToolsSaveErrors, [accountId]: "" };

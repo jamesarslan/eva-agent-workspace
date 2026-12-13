@@ -10,6 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Work can use a specific Eva Native model such as OpenRouter Free for text prompts. The launcher explains how to use project tools in Chat.
 - Plugins offers optional free web search through Exa and a Rust browser tool for testing a local web app in a fresh Chromium profile.
+- Plugin accounts now have **Select all** and **Clear all** controls for the current tool list. Review the selection and press **Save** to change which tools can run without asking.
 
 ### Fixed
 

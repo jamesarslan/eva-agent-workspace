@@ -93,6 +93,14 @@ The **read-only mode** switch appears when the service supports it. For example,
 
 Choose **Save & Connect** to save the account and load its tools. A local plugin may download its server on first use. If the list fails to load, check the instructions for that plugin and select **Retry loading tools**. Under **Tool permissions**, turn on **May run without asking** only for tools you trust, then choose **Save**. **Test connection** checks the account and server without changing those permissions.
 
+For a long list, choose **Select all** to include every tool currently shown for that
+account, including tools that can change or delete data. Review the selection and press
+**Save**. Those tools can run without asking, subject to the agent's other permissions.
+Tools added later still need approval. **Clear all** followed by **Save** removes these
+account grants. To replace a mixed selection with read-only tools, choose **Clear all**,
+then **Allow tools marked read-only**, then **Save**. Expand **Full description** for
+the complete text supplied by a tool.
+
 ![Assistant selection and individual tool permissions for a demo plugin](images/plugins.png)
 
 ## Using plugins in `eva chat` and `eva run`

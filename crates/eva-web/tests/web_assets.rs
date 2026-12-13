@@ -4141,14 +4141,61 @@ fn plugin_account_engines_and_tools_refresh_in_headless_browser() {
     }
     if (!ghTool()?.checked || !eva(gh)?.checked) issues.push("unrelated account lost state");
     const originalFetch = window.fetch;
+    const saved = [];
+    const names = ["list_events", "get_event", "create_event", "update_event", "delete_event"];
+    const description = "Read events from a calendar. ".repeat(20) + "End of manual.";
     window.fetch = async (url, opts) => {
       if (String(url).endsWith("/plugins/" + id + "/tools")) {
-        return Response.json({ reachable: true, tools: [{ name: "list_events", allowed: false }] });
+        if (opts?.method === "POST") saved.push(JSON.parse(opts.body).allowed);
+        // A new tool appears during the refresh after the first save.
+        const current = saved.length ? [...names, "new_tool"] : names;
+        const tools = current.map((name, i) => ({
+          name, reads_only: i < 2, summary: i === 0 ? description : "Short help.",
+          allowed: saved.at(-1)?.includes(name) || false,
+        }));
+        return Response.json({ reachable: true, tools });
       }
       return originalFetch(url, opts);
     };
     retry.click();
     await waitForState(() => byId("plugin-tool-" + id + "-list_events"), "retry loaded tools");
+    const box = () => document.querySelector('[data-plugin-tools-account="' + id + '"]');
+    const checked = () => box().querySelectorAll('input[role="switch"]:checked').length;
+    const select = (mode) => box().querySelector('[data-plugin-tools-select="' + mode + '"]').click();
+    const buttons = () => box().querySelectorAll(".plugin-tools-actions");
+    const save = async (index, count) => {
+      buttons()[index].querySelector(".primary").click();
+      await waitForState(() => saved.length === count && box().textContent.includes("Saved tool permissions."),
+        "bulk permission save " + count);
+    };
+    const help = box().querySelector("details.plugin-tool-summary");
+    if (!help || help.open || !help.querySelector("summary")?.getAttribute("aria-label") ||
+        box().innerText.includes("End of manual.")) {
+      issues.push("long tool description should start collapsed");
+    }
+    help.querySelector("summary").click();
+    if (!help.open || !box().innerText.includes("End of manual.")) issues.push("full help inaccessible");
+    if (buttons().length !== 2 || !box().textContent.includes("change or delete data")) {
+      issues.push("long lists need bulk controls at both ends and a write warning");
+    }
+    select("all");
+    byId("plugin-tool-" + id + "-delete_event").click();
+    if (checked() !== 4 || saved.length) issues.push("bulk selection must stay editable until Save");
+    select("none");
+    if (checked() || saved.length) issues.push("Clear all should only change the draft");
+    select("read-only");
+    if (checked() !== 2 || saved.length) issues.push("read-only action included a write tool");
+    select("all");
+    await save(1, 1);
+    if (JSON.stringify(saved[0]) !== JSON.stringify(names) || checked() !== names.length ||
+        byId("plugin-tool-" + id + "-new_tool")?.checked !== false) {
+      issues.push("Save must grant only the names shown when Select all was clicked");
+    }
+    select("none");
+    await save(0, 2);
+    if (saved[1].length || checked() || !ghTool()?.checked) {
+      issues.push("clearing saved permissions affected another account");
+    }
     window.fetch = originalFetch;
     if (document.documentElement.scrollWidth > window.innerWidth + 1) {
       issues.push("horizontal overflow in account settings");
