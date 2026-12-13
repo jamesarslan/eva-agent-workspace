@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-## [0.18.0] - 2026-12-13
+## [0.18.1] - 2026-12-13
 
 Choose your coding agent and account separately. Try `/settings Open Today first` in Chat to preview a change before connecting a model.
 
@@ -21,6 +21,7 @@ Choose your coding agent and account separately. Try `/settings Open Today first
 
 ### Fixed
 
+- Work now saves a fast reply as a complete message even when Eva is saving project settings at the same time.
 - The Windows installer and setup now print copyable PowerShell commands for the selected installation. Setup explains how to start Eva when sign-in registration fails and reports the safety level in effect. A desktop shortcut keeps its data folder and leaves another copy's shortcut alone.
 - First steps offers installed chat assistants such as OMP, shows how to set up OpenRouter Free, and gives commands with actual model names. An installed assistant can take a first question without an Eva Native model.
 - Add project shows the home folder Eva browses and accepts Windows paths copied from File Explorer with or without quotes.
@@ -30,6 +31,10 @@ Choose your coding agent and account separately. Try `/settings Open Today first
 - On Mac, temporary browsers for local checks use an in-memory test keychain to avoid prompting for personal keychain access.
 - You can clear a saved optional plugin path, including a Blender installation folder. Saving an unrelated field leaves the path unchanged. Long paths wrap on narrow screens.
 - On a new installation, First steps waits if you have already started typing in Chat. A slow model check can no longer close a settings preview.
+
+## [0.18.0] - 2026-12-13
+
+The release check caught a race while saving replies. This tag has no published downloads. Use 0.18.1 or later.
 
 ## [0.17.1] - 2026-12-13
 

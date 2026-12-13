@@ -988,5 +988,5 @@ eva version
 Example output:
 
 ```text
-eva 0.18.0
+eva 0.18.1
 ```
