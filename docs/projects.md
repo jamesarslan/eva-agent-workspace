@@ -30,6 +30,8 @@ The folder picker browses the computer running Eva. If you connect from another 
 choose a folder on Eva's computer. On Windows, both the web page and the command line
 require a folder inside that home folder.
 
+![Add project with a Windows home folder and File Explorer instructions](images/add-project-windows.png)
+
 ### Which folders can be projects
 
 - From the web interface and the phone app, only folders **inside your home folder**. Links are followed first, so a link inside your home folder that points somewhere else is refused. Hidden folders (names starting with a dot) are not listed and cannot be added from there.
