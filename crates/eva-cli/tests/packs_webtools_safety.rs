@@ -275,8 +275,15 @@ fn setup_offers_packs_and_applies_pack_flag() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
+    let packs = if cfg!(windows) {
+        let home = eva_machines::win_quote(&scratch.eva_home().to_string_lossy()).unwrap();
+        let exe = eva_machines::win_quote(env!("CARGO_BIN_EXE_eva")).unwrap();
+        format!("$env:EVA_HOME={home}; & {exe} packs")
+    } else {
+        "eva packs".to_string()
+    };
     assert!(
-        stdout.contains("Next: choose what to use Eva for with `eva packs`"),
+        stdout.contains(&format!("Next: choose what to use Eva for with `{packs}`")),
         "missing packs closing line:\n{stdout}"
     );
     assert!(

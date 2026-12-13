@@ -187,6 +187,26 @@ impl Drop for FakeHealthDaemon {
     }
 }
 
+fn expected_start_hint(data_dir: &Path) -> String {
+    if !cfg!(windows) {
+        return "start it with `eva-d`, or run `eva setup` to have it start with this computer."
+            .into();
+    }
+    let exe = Path::new(env!("CARGO_BIN_EXE_eva"));
+    let sibling = exe.with_file_name("eva-d.exe");
+    let daemon = if sibling.is_file() {
+        sibling.as_path()
+    } else {
+        Path::new("eva-d.exe")
+    };
+    let quote = |p: &Path| eva_machines::win_quote(&p.to_string_lossy()).unwrap();
+    let prefix = format!("$env:EVA_HOME={}; ", quote(data_dir));
+    format!(
+        "start it in a separate PowerShell window with `{prefix}& {}`, or run `{prefix}& {} setup` to have it start with this computer.",
+        quote(daemon), quote(exe)
+    )
+}
+
 #[test]
 fn not_answering_hint_without_unit_covers_home_and_path_variants() {
     let scratch = ScratchDir::new("hint-no-unit");
@@ -201,7 +221,7 @@ fn not_answering_hint_without_unit_covers_home_and_path_variants() {
     let empty_bin = scratch.path.join("bin-empty");
     fs::create_dir_all(&empty_bin).unwrap();
 
-    let daemon_bin_name = if cfg!(windows) { "eva-d.exe" } else { "eva-d" };
+    let hint = expected_start_hint(&default_dir);
     // 1. Default home + eva-d on PATH
     let mut cmd = eva_command_with_home(&["routines"], &scratch, None);
     cmd.env("PATH", &with_eva_d_bin);
@@ -210,9 +230,7 @@ fn not_answering_hint_without_unit_covers_home_and_path_variants() {
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
     assert_eq!(
         stderr,
-        format!(
-            "Eva's daemon is not answering at http://127.0.0.1:{unused_port}; start it with `{daemon_bin_name}`, or run `eva setup` to have it start with this computer."
-        )
+        format!("Eva's daemon is not answering at http://127.0.0.1:{unused_port}; {hint}")
     );
 
     // 2. Non-default EVA_HOME + eva-d on PATH
@@ -221,18 +239,25 @@ fn not_answering_hint_without_unit_covers_home_and_path_variants() {
     let out = run_eva_cmd(&mut cmd);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    assert!(
-        stderr.contains("EVA_HOME=") && stderr.contains(&custom_dir.display().to_string()),
-        "expected EVA_HOME prefix in stderr:\n{stderr}"
-    );
-    assert!(
-        stderr.contains(&format!("{daemon_bin_name}`")),
-        "expected bare {daemon_bin_name} when on PATH:\n{stderr}"
-    );
-    assert!(
-        stderr.contains("or run `eva setup` to have it start with this computer."),
-        "stderr:\n{stderr}"
-    );
+    if cfg!(windows) {
+        assert!(
+            stderr.ends_with(&expected_start_hint(&custom_dir)),
+            "{stderr}"
+        );
+    } else {
+        assert!(
+            stderr.contains("EVA_HOME=") && stderr.contains(&custom_dir.display().to_string()),
+            "expected EVA_HOME prefix in stderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("eva-d`"),
+            "expected bare eva-d on PATH:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("or run `eva setup` to have it start with this computer."),
+            "stderr:\n{stderr}"
+        );
+    }
 
     // 3. Non-default EVA_HOME + eva-d NOT on PATH
     let mut cmd = eva_command_with_home(&["routines"], &scratch, Some(&custom_dir));
@@ -240,14 +265,21 @@ fn not_answering_hint_without_unit_covers_home_and_path_variants() {
     let out = run_eva_cmd(&mut cmd);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    assert!(
-        stderr.contains("EVA_HOME=") && stderr.contains(&custom_dir.display().to_string()),
-        "expected EVA_HOME prefix in stderr:\n{stderr}"
-    );
-    assert!(
-        stderr.contains("or run `eva setup` to have it start with this computer."),
-        "stderr:\n{stderr}"
-    );
+    if cfg!(windows) {
+        assert!(
+            stderr.ends_with(&expected_start_hint(&custom_dir)),
+            "{stderr}"
+        );
+    } else {
+        assert!(
+            stderr.contains("EVA_HOME=") && stderr.contains(&custom_dir.display().to_string()),
+            "expected EVA_HOME prefix in stderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("or run `eva setup` to have it start with this computer."),
+            "stderr:\n{stderr}"
+        );
+    }
     // When eva-d exists as a sibling of the test eva binary, its full path must be printed.
     if let Some(sibling) = Path::new(env!("CARGO_BIN_EXE_eva"))
         .parent()
@@ -255,7 +287,11 @@ fn not_answering_hint_without_unit_covers_home_and_path_variants() {
         .filter(|p| p.is_file())
     {
         assert!(
-            stderr.contains(&sibling.display().to_string()),
+            stderr.contains(&if cfg!(windows) {
+                eva_machines::win_quote(&sibling.to_string_lossy()).unwrap()
+            } else {
+                sibling.display().to_string()
+            }),
             "expected full eva-d path {} when not on PATH:\n{stderr}",
             sibling.display()
         );
@@ -269,9 +305,7 @@ fn not_answering_hint_without_unit_covers_home_and_path_variants() {
     let open_err = String::from_utf8_lossy(&open_out.stderr).trim().to_string();
     assert_eq!(
         open_err,
-        format!(
-            "Eva's daemon is not answering at http://127.0.0.1:{unused_port}/app/; start it with `{daemon_bin_name}`, or run `eva setup` to have it start with this computer."
-        )
+        format!("Eva's daemon is not answering at http://127.0.0.1:{unused_port}/app/; {hint}")
     );
 }
 
@@ -327,10 +361,8 @@ fn service_start_without_unit_explains_manual_start_and_setup() {
     let out = run_eva_cmd(&mut cmd);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    let daemon_bin_name = if cfg!(windows) { "eva-d.exe" } else { "eva-d" };
-    let expected_msg = format!(
-        "No start-up unit is registered for this install; start it with `{daemon_bin_name}`, or run `eva setup` to have it start with this computer."
-    );
+    let hint = expected_start_hint(&default_dir);
+    let expected_msg = format!("No start-up unit is registered for this install; {hint}");
     assert_eq!(stderr, expected_msg);
 
     let mut json_cmd = eva_command_with_home(&["service", "start", "--json"], &scratch, None);

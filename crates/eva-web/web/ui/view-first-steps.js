@@ -49,6 +49,19 @@ export function hasAnsweringLane(lanesData) {
   return list.some((lane) => lane && lane.enabled !== false && lane.reachable === true);
 }
 
+// Installed tools use their own model settings. An Eva Native model cannot
+// establish whether the currently selected tool can take a conversation.
+export function selectedChatTool(settings) {
+  const active = settings?.chat_engine;
+  if (!active || active === "harness" || active === "classic") return null;
+  const tools = Array.isArray(settings.available_agents) ? settings.available_agents : [];
+  const tool = tools.find((a) => a && a.id === active);
+  return {
+    name: tool?.label || active,
+    ready: Boolean(tool?.supports_chat && tool.available && tool.ready),
+  };
+}
+
 function pickSuggestedPack(packs) {
   if (!Array.isArray(packs) || !packs.length) return null;
   const byStatus = (want) =>
@@ -63,6 +76,7 @@ export function evaluateFirstSteps({
   lanes = null,
   lanesUnavailable = false,
   packs = null,
+  harnessSettings = null,
 } = {}) {
   // 1. This computer
   const hw = hardware && hardware.hardware ? hardware.hardware : null;
@@ -100,7 +114,13 @@ export function evaluateFirstSteps({
   const modelFindings = [];
   const modelCommands = [];
 
-  if (lanesList) {
+  const selectedTool = selectedChatTool(harnessSettings);
+  if (selectedTool) {
+    modelState = selectedTool.ready ? "done" : "todo";
+    modelSummary = selectedTool.ready
+      ? selectedTool.name + " uses its own model settings. Try a question in Chat to check the connection."
+      : selectedTool.name + " needs setup. Check its sign-in in Settings or choose another assistant.";
+  } else if (lanesList) {
     if (answeringLane) {
       modelState = "done";
       modelSummary = "Answering via " + (answeringLane.label || answeringLane.id || "configured model") + ".";
@@ -118,21 +138,28 @@ export function evaluateFirstSteps({
         modelFindings.push("Cloud sign-in found: Google sign-in is working.");
       }
 
-      if (endpoints.length > 0 || cloudSignInOk) {
-        modelSummary = "No model is turned on and answering yet.";
-        modelCommands.push({
-          hint: "Turn on a model:",
-          command: "eva lanes on <name>",
-        });
+      // Only offer commands for configured names that are safe to paste as a
+      // single argument in both PowerShell and POSIX shells.
+      const disabled = lanesList.filter((l) =>
+        l?.enabled === false && typeof l.id === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(l.id),
+      );
+      if (endpoints.length > 0 || cloudSignInOk || lanesList.some((l) => l && l.enabled !== false)) {
+        modelSummary = "Connect a model to Eva Native or choose an installed assistant.";
+        for (const lane of disabled) {
+          modelCommands.push({
+            hint: "Enable " + (lane.label || lane.id) + " and restart Eva.",
+            command: "eva lanes on " + lane.id,
+          });
+        }
       } else {
-        modelSummary = "No model is answering, and no local server or working cloud sign-in was found.";
+        modelSummary = "Eva Native needs a model. Choose a service or start a local server.";
         modelCommands.push({
-          hint: "Start a local model server on this computer:",
+          hint: "Start a local server with a downloaded model.",
           command: "eva serve",
         });
         if (cloudSignInFix.command) {
           modelCommands.push({
-            hint: cloudSignInFix.sentence || "Or sign in to a cloud account:",
+            hint: cloudSignInFix.sentence || "Sign in to a cloud account.",
             command: cloudSignInFix.command,
           });
         }
@@ -186,6 +213,7 @@ export function evaluateFirstSteps({
       findings: modelFindings,
       commands: modelCommands,
       answeringLane,
+      selectedTool,
     },
     agents: {
       id: "agents",
@@ -308,43 +336,56 @@ function buildWorkLevelStepBody(workLevel, onOpenWorkLevel) {
   ];
 }
 
-function buildQuickEngineCard({ harnessSettings = null, engineSaving = false, onSelectChatEngine = null }) {
-  const activeEngine =
-    (harnessSettings && typeof harnessSettings.chat_engine === "string" && harnessSettings.chat_engine) ||
-    "harness";
+function buildEngineChoices(harnessSettings, engineSaving, onSelectChatEngine) {
+  const active = harnessSettings?.chat_engine || "harness";
+  const available = Array.isArray(harnessSettings?.available_agents) ? harnessSettings.available_agents : [];
+  const choices = [
+    { id: "harness", label: "Eva Native" },
+    ...available.filter((a) => a?.id && a.id !== "harness" && a.id !== "classic" && a.available && a.supports_chat),
+  ];
+  return el(
+    "div",
+    { class: "first-steps-engine-choices", attrs: { role: "group", "aria-label": "Who answers in Chat" } },
+    choices.map((agent) => el("button", {
+      class: "btn sm" + (active === agent.id ? " primary" : ""),
+      type: "button",
+      disabled: Boolean(engineSaving || !onSelectChatEngine),
+      text: agent.label || agent.id,
+      attrs: { "data-first-steps-engine": agent.id, "aria-pressed": String(active === agent.id) },
+      on: { click: () => { if (active !== agent.id) onSelectChatEngine(agent.id); } },
+    })),
+  );
+}
+
+function openRouterGuide() {
+  return el(
+    "details",
+    { id: "first-steps-openrouter" },
+    el("summary", { text: "Use OpenRouter Free without a local model" }),
+    el("div", { class: "first-step-body" },
+      el("p", {
+        class: "first-step-meta",
+        text: "OpenRouter routes your prompts to external providers. In your OpenRouter account, open Settings → API Keys and create a key. Run this command in the terminal you used for setup.",
+      }),
+      commandBox("eva lanes add openrouter-free --service openrouter --model openrouter/free --key-from-vault"),
+      el("p", { class: "first-step-meta",
+        text: "Paste the key only at the hidden prompt. Eva saves it in your system credential vault. Restart Eva, then try a question in Chat.",
+      }),
+    ),
+  );
+}
+
+function buildQuickEngineCard({ harnessSettings = null }) {
   const fh = harnessSettings && harnessSettings.freehand ? harnessSettings.freehand : null;
 
-  const p = panel("Assistant engine & quick setup", { id: "first-steps-engine-panel" });
+  const p = panel("FreeHand and plugins", { id: "first-steps-engine-panel" });
   const content = el(
     "div",
     { class: "first-steps-engine-card" },
     el("p", {
       class: "first-step-line",
-      text: "Choose how Eva runs your conversations, sign in from the built-in Web Terminal, or connect your plugins.",
+      text: "Sign in to FreeHand from the built-in terminal or connect plugins.",
     }),
-    el(
-      "div",
-      {
-        class: "first-steps-engine-choices",
-        attrs: { role: "group", "aria-label": "Choose assistant engine" },
-      },
-      el("button", {
-        class: "btn sm" + (activeEngine === "harness" ? " primary" : ""),
-        type: "button",
-        disabled: Boolean(engineSaving),
-        text: activeEngine === "harness" ? "Eva Native (Active)" : "Use Eva Native",
-        attrs: { "data-first-steps-engine": "harness", "aria-pressed": String(activeEngine === "harness") },
-        on: { click: () => onSelectChatEngine && onSelectChatEngine("harness") },
-      }),
-      el("button", {
-        class: "btn sm" + (activeEngine === "freehand" ? " primary" : ""),
-        type: "button",
-        disabled: Boolean(engineSaving),
-        text: activeEngine === "freehand" ? "FreeHand (Active)" : "Use FreeHand",
-        attrs: { "data-first-steps-engine": "freehand", "aria-pressed": String(activeEngine === "freehand") },
-        on: { click: () => onSelectChatEngine && onSelectChatEngine("freehand") },
-      }),
-    ),
     fh && fh.status_line
       ? el("p", { class: "first-step-meta", text: fh.status_line })
       : null,
@@ -415,6 +456,7 @@ export function renderFirstSteps(
     lanes,
     lanesUnavailable,
     packs,
+    harnessSettings,
   });
   const { steps, allDone, modelDone } = evalResult;
 
@@ -543,12 +585,16 @@ export function renderFirstSteps(
   );
 
   // Step 2 body: A model
-  const modelBody = [];
+  const modelBody = [buildEngineChoices(harnessSettings, harnessSaving, onSelectChatEngine)];
   if (steps.model.summary) {
     modelBody.push(el("p", { class: "first-step-line", text: steps.model.summary }));
   }
   for (const finding of steps.model.findings) {
     modelBody.push(el("p", { class: "first-step-meta", text: finding }));
+  }
+  if (steps.model.state === "todo" && !steps.model.selectedTool && Array.isArray(lanes?.lanes) &&
+      !lanes.lanes.some((l) => l?.id === "openrouter-free" || l?.host === "openrouter.ai")) {
+    modelBody.push(openRouterGuide());
   }
   for (const cmd of steps.model.commands) {
     modelBody.push(commandBox(cmd.command, { hint: cmd.hint }));
@@ -672,7 +718,7 @@ export function renderFirstSteps(
     el("p", {
       class: "first-step-line",
       text: modelDone
-        ? "A model is answering. Start a conversation with a ready-made question."
+        ? "Try a starter question in Chat. You can edit it before sending."
         : "Finish the model step above to enable your first question.",
     }),
     el(
@@ -682,7 +728,7 @@ export function renderFirstSteps(
         class: "btn primary",
         id: "first-steps-ask-btn",
         type: "button",
-        disabled: !modelDone,
+        disabled: !modelDone || harnessSaving,
         text: "Ask your first question",
         on: { click: () => onAskFirstQuestion && onAskFirstQuestion(STARTER_QUESTION) },
       }),
@@ -713,7 +759,7 @@ export function renderFirstSteps(
     buildStepCard({
       number: nextNumber(),
       id: "model",
-      title: "A model",
+      title: "Who answers in Chat",
       stepState: steps.model.state,
       bodyNodes: modelBody,
     }),
@@ -774,11 +820,7 @@ export function renderFirstSteps(
   page.append(starterPanel.el);
 
   page.append(
-    buildQuickEngineCard({
-      harnessSettings,
-      engineSaving: harnessSaving,
-      onSelectChatEngine,
-    }),
+    buildQuickEngineCard({ harnessSettings }),
   );
   root.append(page);
   return evalResult;

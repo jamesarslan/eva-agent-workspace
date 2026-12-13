@@ -555,7 +555,14 @@ mod tests {
         assert!(matches!(err, DaemonError::NotRunning(_)), "got: {err:?}");
         let msg = err.user_message();
         assert!(msg.contains("eva-d"), "msg: {msg}");
-        assert!(msg.contains("eva setup"), "msg: {msg}");
+        #[cfg(windows)]
+        let setup = format!(
+            "& {} setup",
+            eva_machines::win_quote(&std::env::current_exe().unwrap().display().to_string()).unwrap()
+        );
+        #[cfg(not(windows))]
+        let setup = "eva setup".to_string();
+        assert!(msg.contains(&setup), "msg: {msg}");
         assert!(!msg.contains('\n'), "expected one sentence, got: {msg}");
     }
 

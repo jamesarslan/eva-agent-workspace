@@ -230,6 +230,16 @@ if ($DryRun) {
     Write-Host "Recorded installed files in $ManifestPath"
 }
 
+# A relative -BinDir must still work when the user pastes the command in another folder.
+$BinDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BinDir)
+$escapedBinDir = [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($BinDir)
+if ($DryRun) {
+    Write-Host '[dry-run] No files were changed. After a real install, run this in PowerShell:'
+} else {
+    Write-Host 'Done. To set up this copy of Eva, run this in PowerShell:'
+}
+Write-Host "  & '$escapedBinDir\eva.exe' setup"
+
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
 $pathParts = @()
 if (-not [string]::IsNullOrWhiteSpace($userPath)) {
@@ -246,13 +256,9 @@ foreach ($part in $pathParts) {
 
 if ($onPath) {
     Write-Host "$BinDir is already on your user PATH."
+} elseif ($BinDir.Contains(';')) {
+    Write-Host 'This folder contains a semicolon, so Windows cannot add it as a single PATH entry. Use the full path above.'
 } else {
-    Write-Host "$BinDir is not on your user PATH. Run this one line in PowerShell to add it for your user account:"
-    Write-Host "  [Environment]::SetEnvironmentVariable('Path', `"$BinDir;`" + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')"
-}
-
-if ($DryRun) {
-    Write-Host '[dry-run] No files were changed. After a real install, run: eva setup'
-} else {
-    Write-Host 'Done. Next, run: eva setup'
+    Write-Host 'Optional: to use the short command eva in new terminals, add this folder to your user PATH:'
+    Write-Host "  [Environment]::SetEnvironmentVariable('Path', '$escapedBinDir;' + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')"
 }

@@ -32,24 +32,17 @@ use crate::service_cmd::{
 };
 use crate::{emit_error, out_line, print_json, Style};
 
-fn shell_quote(platform: Platform, value: &str) -> String {
+pub(crate) fn shell_quote(platform: Platform, value: &str) -> String {
     match platform {
-        Platform::Windows => {
-            if !value.is_empty()
-                && !value
-                    .chars()
-                    .any(|c| c.is_whitespace() || matches!(c, '\'' | '"' | ';' | '&' | '$'))
-            {
-                value.to_string()
-            } else {
-                format!("'{}'", value.replace('\'', "''"))
-            }
-        }
+        // Even a plain path on the right of a PowerShell assignment needs quotes.
+        Platform::Windows => eva_machines::win_quote(value)
+            .unwrap_or_else(|_| "'<invalid Windows path>'".to_string()),
         Platform::Linux | Platform::MacOs => {
             if !value.is_empty()
-                && value
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | ':' | '~' | '+'))
+                && value.chars().all(|c| {
+                    c.is_ascii_alphanumeric()
+                        || matches!(c, '/' | '.' | '_' | '-' | ':' | '~' | '+')
+                })
             {
                 value.to_string()
             } else {
@@ -63,7 +56,7 @@ fn is_custom_data_dir(home_dir: &Path, data_dir: &Path) -> bool {
     !eva_setup::paths_match(data_dir, &home_dir.join(".eva-runtime"))
 }
 
-fn manual_start_command(
+pub(crate) fn manual_start_command(
     platform: Platform,
     home_dir: &Path,
     data_dir: &Path,
@@ -71,23 +64,17 @@ fn manual_start_command(
 ) -> String {
     let bin_str = daemon_bin.display().to_string();
     let bin_q = shell_quote(platform, &bin_str);
-    let custom_home = is_custom_data_dir(home_dir, data_dir);
     match platform {
         Platform::Windows => {
-            let run_bin = if bin_q.starts_with('\'') {
-                format!("& {bin_q}")
-            } else {
-                bin_q
-            };
-            if custom_home {
-                let home_q = shell_quote(platform, &data_dir.display().to_string());
-                format!("$env:EVA_HOME={home_q}; {run_bin}")
-            } else {
-                run_bin
-            }
+            // A second window can inherit another EVA_HOME or start in another folder.
+            // Resolve relative paths here, even when the data folder does not exist yet.
+            #[cfg(windows)]
+            let data_dir = std::path::absolute(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+            let home_q = shell_quote(platform, &data_dir.display().to_string());
+            format!("$env:EVA_HOME={home_q}; & {bin_q}")
         }
         Platform::Linux | Platform::MacOs => {
-            if custom_home {
+            if is_custom_data_dir(home_dir, data_dir) {
                 let home_q = shell_quote(platform, &data_dir.display().to_string());
                 format!("EVA_HOME={home_q} {bin_q}")
             } else {
@@ -97,15 +84,31 @@ fn manual_start_command(
     }
 }
 
+/// A new PowerShell window may have a different PATH and no EVA_HOME.
+pub(crate) fn eva_cli_command(
+    platform: Platform,
+    home_dir: &Path,
+    data_dir: &Path,
+    args: &str,
+) -> String {
+    if platform == Platform::Windows {
+        let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("eva.exe"));
+        let command = manual_start_command(platform, home_dir, data_dir, &exe);
+        format!("{command} {args}")
+    } else {
+        format!("eva {args}")
+    }
+}
+
 fn register_autostart_command(platform: Platform, home_dir: &Path, data_dir: &Path) -> String {
+    if platform == Platform::Windows {
+        return eva_cli_command(platform, home_dir, data_dir, "setup");
+    }
     if !is_custom_data_dir(home_dir, data_dir) {
         return "eva setup".to_string();
     }
     let home_q = shell_quote(platform, &data_dir.display().to_string());
-    match platform {
-        Platform::Windows => format!("$env:EVA_HOME={home_q}; eva setup"),
-        Platform::Linux | Platform::MacOs => format!("EVA_HOME={home_q} eva setup"),
-    }
+    format!("EVA_HOME={home_q} eva setup")
 }
 
 fn next_commands_for(
@@ -115,15 +118,18 @@ fn next_commands_for(
     data_dir: &Path,
     daemon_bin: &Path,
 ) -> Vec<String> {
-    if autostart_registered {
-        vec!["eva open".to_string(), "eva doctor".to_string()]
-    } else {
-        vec![
-            manual_start_command(platform, home_dir, data_dir, daemon_bin),
-            "eva open".to_string(),
-            "eva doctor".to_string(),
-        ]
+    let cli = |args| eva_cli_command(platform, home_dir, data_dir, args);
+    let mut commands = Vec::new();
+    if !autostart_registered {
+        commands.push(manual_start_command(
+            platform, home_dir, data_dir, daemon_bin,
+        ));
+    } else if platform == Platform::Windows {
+        // Registering a task for the next sign-in does not start it now.
+        commands.push(cli("service start"));
     }
+    commands.extend([cli("open"), cli("doctor")]);
+    commands
 }
 
 fn autostart_was_registered(report: &ApplyReport) -> bool {
@@ -778,10 +784,11 @@ fn run_install_with<R: BufRead>(
         if let Err(msg) = attach_managed_server_vault_key(data_dir) {
             return emit_error(&msg, json, 1);
         }
-        if let Err(e) = eva_worklevel::set(data_dir, work_level, SetFrom::Setup) {
-            return emit_error(&e.to_string(), json, 1);
-        }
     }
+    let active_level = match setup_work_level(data_dir, work_level, &report) {
+        Ok(level) => level,
+        Err(msg) => return emit_error(&msg, json, 1),
+    };
     let attention: Vec<DoctorRow> = report.attention_rows().into_iter().cloned().collect();
     let autostart_registered = autostart_was_registered(&report);
     let next_commands = next_commands_for(
@@ -840,7 +847,7 @@ fn run_install_with<R: BufRead>(
             attention,
             token_path: token_path.display().to_string(),
             next_commands,
-            work_level: work_level.as_str(),
+            work_level: active_level.as_str(),
             chat_engine: chat_engine.as_str(),
             server: server_json,
         })?;
@@ -871,15 +878,21 @@ fn run_install_with<R: BufRead>(
         out_line(&style.red(&format!("Pack setup failed: {err}")))?;
     }
 
+    let cli = |args| eva_cli_command(host.platform(), &host.home_dir(), data_dir, args);
     out_line("")?;
     out_line(&format!(
-        "Sign-in token: stored at {} (never printed; run `eva setup token --copy` to copy it).",
-        token_path.display()
+        "Sign-in token: stored at {} (never printed; run `{}` to copy it).",
+        token_path.display(),
+        cli("setup token --copy")
     ))?;
+    if !report.all_ok() {
+        out_line("A setup step failed, so Eva left your safety level unchanged.")?;
+    }
     out_line(&format!(
-        "Safety level: {} — {} Change it later with `eva level`.",
-        work_level.title(),
-        work_level.tagline()
+        "Safety level: {} — {} Change it later with `{}`.",
+        active_level.title(),
+        active_level.tagline(),
+        cli("level")
     ))?;
 
     out_line("")?;
@@ -896,19 +909,32 @@ fn run_install_with<R: BufRead>(
     }
 
     out_line("")?;
-    if autostart_registered {
+    let windows = host.platform() == Platform::Windows;
+    if windows && autostart_registered {
+        out_line("Eva is registered to start at sign-in. To start and open it now, run these commands in PowerShell:")?;
+    } else if autostart_registered {
         out_line("Eva's background service is running. Next commands to try:")?;
+    } else if windows {
+        out_line("Eva was not registered to start at sign-in. Start it in PowerShell:")?;
     } else {
         out_line("Eva's background service was not registered to start automatically. Start it by hand, then open Eva:")?;
     }
-    for cmd in &next_commands {
+    for (index, cmd) in next_commands.iter().enumerate() {
+        if windows && !autostart_registered && index == 1 {
+            out_line(SECOND_POWERSHELL)?;
+        }
         out_line(&format!("  {cmd}"))?;
     }
     if !autostart_registered {
         let register_cmd = register_autostart_command(host.platform(), &host.home_dir(), data_dir);
-        out_line(&format!("To register the start-up unit later, run: {register_cmd}"))?;
+        out_line(&format!(
+            "To register the start-up unit later, run: {register_cmd}"
+        ))?;
     }
-    out_line("Next: choose what to use Eva for with `eva packs`")?;
+    out_line(&format!(
+        "Next: choose what to use Eva for with `{}`",
+        cli("packs")
+    ))?;
 
     if let (Some(ask), Some(sp)) = (server, server_plan.as_ref()) {
         if ok {
@@ -924,6 +950,8 @@ fn run_install_with<R: BufRead>(
         ExitCode::from(1)
     })
 }
+
+const SECOND_POWERSHELL: &str = "Keep this window open. In a second PowerShell window, run:";
 
 /// Said when Eva itself started `eva setup --server` (a worker, a chat command, a check).
 const SERVER_STARTED_BY_EVA: &str = "Putting Eva on the network and handing out a sign-in link needs a person at this computer. Open a terminal yourself and run: eva setup --server";
@@ -982,6 +1010,8 @@ struct ServerPlan {
     will_restart: bool,
     /// The command that starts Eva by hand.
     manual_start: String,
+    /// The command to get a link from the same install, even in a new terminal.
+    connect: String,
 }
 
 impl ServerPlan {
@@ -1003,7 +1033,7 @@ impl ServerPlan {
         if !restarted {
             commands.push(self.manual_start.clone());
         }
-        commands.push("eva connect".to_string());
+        commands.push(self.connect.clone());
         commands
     }
 
@@ -1114,6 +1144,7 @@ fn plan_server(
         bind: format!("0.0.0.0:{port}"),
         will_restart: will_install || is_autostart_registered_for(host, data_dir),
         manual_start: manual_start_command(host.platform(), &host.home_dir(), data_dir, daemon_bin),
+        connect: eva_cli_command(host.platform(), &host.home_dir(), data_dir, "connect"),
     })
 }
 
@@ -1188,7 +1219,10 @@ fn finish_server(
                 out,
                 "No start-up unit is registered for this install, so Eva was not restarted. Start it by hand (stop it first if it is running), then ask for the one-time link:"
             )?;
-            for command in &report.next_commands {
+            for (index, command) in report.next_commands.iter().enumerate() {
+                if host.platform() == Platform::Windows && index == 1 {
+                    writeln!(out, "{SECOND_POWERSHELL}")?;
+                }
                 writeln!(out, "  {command}")?;
             }
         }
@@ -1203,11 +1237,16 @@ fn finish_server(
             }
         }
         Err(msg) => {
-            report.next_commands =
-                vec!["eva service restart".to_string(), "eva connect".to_string()];
+            let restart = eva_cli_command(
+                host.platform(),
+                &host.home_dir(),
+                data_dir,
+                "service restart",
+            );
+            report.next_commands = vec![restart.clone(), plan.connect.clone()];
             let code = stop(
                 &mut report,
-                format!("Could not restart Eva's service: {msg} When Eva runs again (`eva service restart`), ask for the one-time link with `eva connect`."),
+                format!("Could not restart Eva's service: {msg} When Eva runs again (`{restart}`), ask for the one-time link with `{}`.", plan.connect),
                 1,
             )?;
             return Ok((report, code));
@@ -1232,13 +1271,15 @@ fn finish_server(
             DaemonIdentity::NotRunning(_) => {}
         }
         if waited >= SERVER_ANSWER_WAITS {
-            report.next_commands = vec!["eva service logs".to_string(), "eva connect".to_string()];
+            let logs = eva_cli_command(host.platform(), &host.home_dir(), data_dir, "service logs");
+            report.next_commands = vec![logs.clone(), plan.connect.clone()];
             let code = stop(
                 &mut report,
                 format!(
-                    "Eva was restarted but did not answer on port {} within {} seconds. Look at its log with `eva service logs`; when Eva answers, ask for the one-time link with `eva connect`.",
+                    "Eva was restarted but did not answer on port {} within {} seconds. Look at its log with `{logs}`; when Eva answers, ask for the one-time link with `{}`.",
                     plan.port,
-                    SERVER_ANSWER_EVERY.as_secs() * u64::from(SERVER_ANSWER_WAITS)
+                    SERVER_ANSWER_EVERY.as_secs() * u64::from(SERVER_ANSWER_WAITS),
+                    plan.connect
                 ),
                 1,
             )?;
@@ -1247,7 +1288,7 @@ fn finish_server(
         if !answer_pause.pause(SERVER_ANSWER_EVERY) {
             let code = stop(
                 &mut report,
-                "Stopped waiting for Eva to answer. When it does, ask for the one-time link with `eva connect`.".to_string(),
+                format!("Stopped waiting for Eva to answer. When it does, ask for the one-time link with `{}`.", plan.connect),
                 130,
             )?;
             return Ok((report, code));
@@ -1529,6 +1570,19 @@ fn confirm_prompt<R: BufRead>(
 
 /// The sentence used when `--yes --level turbo` is asked for.
 pub(crate) const SETUP_TURBO_WITH_YES: &str = "Setup does not switch on Turbo with --yes. Run setup with a lower level, then run `eva level turbo` at this computer and type the confirmation.";
+
+/// A failed setup step leaves the previous level in force, even after a confirmed choice.
+fn setup_work_level(
+    data_dir: &Path,
+    requested: WorkLevel,
+    report: &ApplyReport,
+) -> Result<WorkLevel, String> {
+    if !report.all_ok() {
+        return Ok(eva_worklevel::current_level(data_dir));
+    }
+    eva_worklevel::set(data_dir, requested, SetFrom::Setup).map_err(|e| e.to_string())?;
+    Ok(requested)
+}
 
 /// Decide the safety level setup sets: `--level` if given; otherwise a question at a terminal; with
 /// `--yes`, `--json`, `--dry-run` or no terminal, the level already chosen on this computer, or
@@ -1888,6 +1942,35 @@ mod tests {
     }
 
     #[test]
+    fn failed_task_registration_keeps_and_reports_the_previous_level() {
+        let dir = TempDir::new("level-after-failure");
+        let report = ApplyReport {
+            results: vec![eva_setup::StepResult {
+                id: StepId::AutoStart,
+                description: "Register the sign-in task.".into(),
+                outcome: StepOutcome::Failed,
+                detail: "Access is denied.".into(),
+                doctor_rows: None,
+            }],
+        };
+        let selected = WorkLevel::Turbo;
+        assert_eq!(
+            setup_work_level(&dir.0, selected, &report).unwrap(),
+            WorkLevel::Safe
+        );
+        assert!(!eva_worklevel::level_path(&dir.0).exists());
+
+        eva_worklevel::set(&dir.0, WorkLevel::Balanced, SetFrom::Setup).unwrap();
+        let before = eva_worklevel::history(&dir.0, 5);
+        assert_eq!(
+            setup_work_level(&dir.0, selected, &report).unwrap(),
+            WorkLevel::Balanced
+        );
+        assert_eq!(eva_worklevel::current_level(&dir.0), WorkLevel::Balanced);
+        assert_eq!(eva_worklevel::history(&dir.0, 5), before);
+    }
+
+    #[test]
     fn setup_sets_the_work_level_and_never_turbo_with_yes() {
         let host = FakeHost::new("work-level");
         let data_dir = host.home.join(".eva-runtime");
@@ -2059,15 +2142,32 @@ y
         );
 
         let win_home = Path::new(r"C:\Users\demo");
-        let win_custom = Path::new(r"C:\Users\demo\my eva");
+        let win_custom = Path::new(r"C:\Users\demo\.eva");
         let win_bin = Path::new(r"C:\Users\demo\AppData\Local\Programs\Eva\eva-d.exe");
+        let cli = shell_quote(
+            Platform::Windows,
+            &env::current_exe().unwrap().to_string_lossy(),
+        );
+        let prefix = format!(r"$env:EVA_HOME='C:\Users\demo\.eva'; & {cli}");
         assert_eq!(
             next_commands_for(false, Platform::Windows, win_home, win_custom, win_bin),
             vec![
-                r"$env:EVA_HOME='C:\Users\demo\my eva'; C:\Users\demo\AppData\Local\Programs\Eva\eva-d.exe",
-                "eva open",
-                "eva doctor"
+                r"$env:EVA_HOME='C:\Users\demo\.eva'; & 'C:\Users\demo\AppData\Local\Programs\Eva\eva-d.exe'".to_string(),
+                format!("{prefix} open"),
+                format!("{prefix} doctor"),
             ]
+        );
+        assert_eq!(
+            next_commands_for(true, Platform::Windows, win_home, win_custom, win_bin),
+            vec![
+                format!("{prefix} service start"),
+                format!("{prefix} open"),
+                format!("{prefix} doctor")
+            ]
+        );
+        assert_eq!(
+            register_autostart_command(Platform::Windows, win_home, win_custom),
+            format!("{prefix} setup")
         );
 
         let style = Style { color: false };
@@ -2075,6 +2175,45 @@ y
         assert!(left_out.contains("[left out]"), "line was: {left_out}");
         let note = format_step_result(5, StepOutcome::Note, "No local model server.", &style);
         assert!(note.contains("[note]"), "line was: {note}");
+    }
+
+    #[test]
+    fn powershell_start_quotes_paths_and_escapes_straight_and_curly_apostrophes() {
+        let home = Path::new(r"C:\Users\demo");
+        let bin = Path::new(r"C:\Apps & Tools\Eva's (local)\eva-d.exe");
+        let custom = Path::new(r"C:\Data\Demo’s $cache; 'files'");
+        assert_eq!(
+            manual_start_command(Platform::Windows, home, custom, bin),
+            r"$env:EVA_HOME='C:\Data\Demo’’s $cache; ''files'''; & 'C:\Apps & Tools\Eva''s (local)\eva-d.exe'"
+        );
+        let default_dir = home.join(".eva-runtime");
+        assert_eq!(
+            manual_start_command(Platform::Windows, home, &default_dir, bin),
+            format!(
+                r"$env:EVA_HOME='{}'; & 'C:\Apps & Tools\Eva''s (local)\eva-d.exe'",
+                default_dir.display()
+            )
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_commands_pin_a_relative_home_to_the_setup_directory() {
+        let relative = Path::new("demo's workspace").join("eva data");
+        let resolved = env::current_dir().unwrap().join(&relative);
+        let quoted = eva_machines::win_quote(&resolved.to_string_lossy()).unwrap();
+        let prefix = format!("$env:EVA_HOME={quoted}; & ");
+        let home = Path::new(r"C:\Users\demo");
+        let bin = Path::new(r"C:\Program Files\Eva\eva-d.exe");
+        for registered in [true, false] {
+            let commands = next_commands_for(registered, Platform::Windows, home, &relative, bin);
+            assert!(
+                commands.iter().all(|cmd| cmd.starts_with(&prefix)),
+                "{commands:?}"
+            );
+        }
+        let retry = register_autostart_command(Platform::Windows, home, &relative);
+        assert!(retry.starts_with(&prefix), "{retry}");
     }
 
     // ---- `eva setup --server` -------------------------------------------------------------

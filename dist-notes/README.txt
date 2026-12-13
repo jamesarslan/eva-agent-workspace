@@ -2,7 +2,7 @@ Quick install (unpack, enter the folder, and run the installer):
   Linux/macOS: tar -xzf eva-<version>-<os>-<arch>.tar.gz && cd eva-<version>-<os>-<arch> && ./install.sh
   Windows:     Expand-Archive eva-<version>-windows-x86_64.zip . ; cd eva-<version>-windows-x86_64 ; .\install.ps1
 This verifies SHA256SUMS, copies eva, eva-d, wb, and eva-evals to your user bin folder, and keeps replaced files as *.previous.
-It never uses root, downloads nothing, and leaves your data folder alone. When it finishes, run: eva setup
+It never uses root, downloads nothing, and leaves your data folder alone. Run eva setup using the exact command the installer prints.
 
 Eva is a personal assistant that runs on your own computer: a background service (eva-d), a command-line tool (eva), a web interface, a workbench runner (wb), and an evaluation runner (eva-evals). Configuration stays in plain files in your data folder, and nothing is uploaded unless you configure a remote model, machine, or service.
 
@@ -16,11 +16,13 @@ First five minutes after unpacking:
 2. Install the binaries into your personal bin folder (add --dry-run or -DryRun to preview first; use --bin-dir/-BinDir or --uninstall/-Uninstall as needed):
      Linux/macOS: ./install.sh
      Windows:     .\install.ps1
-   If the script says the folder is not on your PATH yet, run the line it prints and open a new terminal.
+   On Windows you can run the exact setup command printed by the installer immediately. Adding the folder to PATH is optional.
+   If you already have Eva and want a clean trial, see "Installing beside another Eva" below before running setup.
 3. Preview and run first-time setup (creates your owner-only data folder, writes eva.toml, generates a sign-in token, and registers a per-user start-up unit):
      eva setup --dry-run
      eva setup
-   (Pass --no-autostart if you prefer to start eva-d yourself.)
+   Pass --no-autostart if you prefer to start eva-d yourself. Setup keeps existing files in EVA_HOME.
+   On Windows, follow the PowerShell commands printed by setup for the remaining steps.
 4. Check that the background service is running:
      eva service status
    (If it is not running yet, start it with: eva service start. If you passed --no-autostart, start eva-d by hand using the exact command line printed by eva setup.)
@@ -42,7 +44,13 @@ Data folder location:
 Installing beside another Eva:
   To install a second copy of Eva without disturbing an existing one, pick a separate bin folder and a separate EVA_HOME data folder, and skip registering a second start-up unit:
     ./install.sh --bin-dir ~/eva-test/bin
-    EVA_HOME=~/eva-test/data ~/eva-test/bin/eva setup --no-autostart --port 4311
+    EVA_HOME=~/eva-test/data ~/eva-test/bin/eva setup --no-autostart
+  Windows PowerShell, from the unpacked folder:
+    $env:EVA_HOME = "$HOME\eva-test\data"
+    .\install.ps1 -BinDir "$HOME\eva-test\bin"
+    & "$HOME\eva-test\bin\eva.exe" setup --no-autostart
+    & "$HOME\eva-test\bin\eva.exe" shortcut
+  Leave the original Eva running during setup so the new copy picks a free port. If both are stopped, assign a different loopback port to the new copy in eva.toml before creating its shortcut.
   When you later uninstall that second copy, pass the same --bin-dir and EVA_HOME so the uninstaller checks the right data folder and leaves the other Eva alone:
     EVA_HOME=~/eva-test/data ./install.sh --bin-dir ~/eva-test/bin --uninstall
 

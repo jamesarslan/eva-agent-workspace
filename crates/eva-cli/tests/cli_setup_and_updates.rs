@@ -57,6 +57,16 @@ fn eva_bin() -> &'static str {
     env!("CARGO_BIN_EXE_eva")
 }
 
+fn expected_cli(scratch: &ScratchDir, args: &str) -> String {
+    if cfg!(windows) {
+        let home = eva_machines::win_quote(&scratch.eva_home().to_string_lossy()).unwrap();
+        let exe = eva_machines::win_quote(eva_bin()).unwrap();
+        format!("$env:EVA_HOME={home}; & {exe} {args}")
+    } else {
+        format!("eva {args}")
+    }
+}
+
 fn eva_cmd(args: &[&str], scratch: &ScratchDir) -> Command {
     let mut cmd = Command::new(eva_bin());
     cmd.args(args)
@@ -378,16 +388,40 @@ fn setup_dry_run_apply_token_copy_and_remove_second_prompt() {
         !applied_stdout.contains("eva service start"),
         "closing list must not suggest `eva service start` under --no-autostart:\n{applied_stdout}"
     );
+    let open = expected_cli(&scratch, "open");
+    let doctor = expected_cli(&scratch, "doctor");
     assert!(
         applied_stdout.contains("EVA_HOME=")
             && applied_stdout.contains("eva-d")
-            && applied_stdout.contains("eva open")
-            && applied_stdout.contains("eva doctor")
+            && applied_stdout.contains(&open)
+            && applied_stdout.contains(&doctor)
             && applied_stdout.contains("To register the start-up unit later, run:"),
         "expected manual eva-d start command with EVA_HOME, eva open, eva doctor, and later-registration hint:\n{applied_stdout}"
     );
-    let start_pos = applied_stdout.find("EVA_HOME=").unwrap();
-    let open_pos = applied_stdout.find("eva open").unwrap();
+    let start_pos = if cfg!(windows) {
+        applied_stdout.find("eva-d.exe'").unwrap()
+    } else {
+        applied_stdout.find("EVA_HOME=").unwrap()
+    };
+    let open_pos = applied_stdout.find(&open).unwrap();
+    if cfg!(windows) {
+        let split = applied_stdout.find("second PowerShell window").unwrap();
+        assert!(start_pos < split && split < open_pos, "{applied_stdout}");
+        let setup = expected_cli(&scratch, "setup");
+        assert!(
+            applied_stdout.contains(&format!(
+                "To register the start-up unit later, run: {setup}"
+            )),
+            "{applied_stdout}"
+        );
+        for args in ["setup token --copy", "level", "packs"] {
+            let cmd = expected_cli(&scratch, args);
+            assert!(
+                applied_stdout.contains(&format!("`{cmd}`")),
+                "{applied_stdout}"
+            );
+        }
+    }
     assert!(
         start_pos < open_pos,
         "expected manual start command before `eva open`:\n{applied_stdout}"
@@ -415,6 +449,9 @@ fn setup_dry_run_apply_token_copy_and_remove_second_prompt() {
             .all(|v| v.as_str() != Some("eva service start")),
         "next_commands must not include eva service start: {next_cmds:?}"
     );
+
+    assert_eq!(next_cmds[1], open);
+    assert_eq!(next_cmds[2], doctor);
 
     // 3. `eva setup token --copy` with platform fake clipboard tool and with empty PATH.
     {
@@ -1127,7 +1164,8 @@ fn setup_server_plans_binds_and_names_the_next_step_without_a_start_up_unit() {
         .expect("next_commands");
     assert_eq!(next.len(), 2, "{next:?}");
     assert!(next[0].as_str().unwrap().contains("eva-d"), "{next:?}");
-    assert_eq!(next[1], "eva connect");
+    let connect = expected_cli(&scratch, "connect");
+    assert_eq!(next[1], connect);
     assert!(
         !cfg_path.exists(),
         "a dry run with --json writes nothing either"
@@ -1188,7 +1226,10 @@ fn setup_server_plans_binds_and_names_the_next_step_without_a_start_up_unit() {
         tail.contains("so Eva was not restarted. Start it by hand"),
         "{tail}"
     );
-    assert!(tail.trim_end().ends_with("eva connect"), "{tail}");
+    assert!(tail.trim_end().ends_with(&connect), "{tail}");
+    if cfg!(windows) {
+        assert!(tail.contains("second PowerShell window"), "{tail}");
+    }
     assert!(
         !tail.contains("#pair="),
         "no link without a running Eva:\n{tail}"
@@ -1213,7 +1254,7 @@ fn setup_server_plans_binds_and_names_the_next_step_without_a_start_up_unit() {
     assert_eq!(again_doc["server"]["bind"], bind.as_str());
     assert_eq!(again_doc["server"]["applied"], true);
     assert_eq!(again_doc["server"]["restarted"], false);
-    assert_eq!(again_doc["server"]["next_commands"][1], "eva connect");
+    assert_eq!(again_doc["server"]["next_commands"][1], connect);
     assert!(again_doc["server"].get("problem").is_none());
     assert!(!again_text.contains(token), "never the token");
     assert_eq!(
