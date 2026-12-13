@@ -25,7 +25,13 @@ Eva runs coding agents on your computer. Close the tab while a test runs, pick u
 | [Work](docs/work.md) | Start a session in the project. Ask the agent to reproduce the error, then queue a leap day check. |
 | [Build](docs/web.md) | Save the check for the next run. Inspect the test result and the change in its own Git worktree. |
 
-**New on main** · Enter `/watch-factory` in Chat. Pick a project to see staged runs, live sessions and supported agents started outside Eva. [Replay an exchange](docs/web.md#watch-factory) to see who sent a message or raised a concern. The [browser demo](https://jamesarslan.github.io/eva-agent-workspace/#watch-factory) uses sample data. Watch factory arrived after the 0.16.0 release.
+## What needs you?
+
+Open [Today](docs/today.md) or type `eva today` in a terminal. Follow a question back to its chat, review a paused run or see which revision passed its checks. Choose **Start here** to open Today first in this browser.
+
+![Today with sample requests, live sessions and task shortcuts](docs/images/today.png)
+
+Try a [bug report, meeting recap or release check](docs/recipes.md) with one of the [23 built-in templates](docs/templates.md). To follow work as it happens, type `/watch-factory` in Chat. [Play the sample](https://jamesarslan.github.io/eva-agent-workspace/#watch-factory) without installing Eva.
 
 ## Quick start
 

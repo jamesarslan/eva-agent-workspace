@@ -34,11 +34,15 @@ function kindMeta(kind) {
 }
 
 function templateLevel(tpl) {
+  // The Build level describes the job. The All tools view includes factory jobs.
+  if (tpl && tpl.kind === "factory") return kindMeta(tpl.kind).minLevel;
   if (tpl && tpl.level) return normalizeLevel(tpl.level);
   const k = String((tpl && tpl.kind) || "chat").toLowerCase();
   if (k === "chat") return "chat";
   return "work";
 }
+
+const MULTILINE_FIELDS = new Set(["notes", "text", "tasks", "report", "expected", "evidence", "symptom", "feature"]);
 
 function formatMissingNeedPlain(item) {
   if (!item) return "";
@@ -157,6 +161,7 @@ function buildDetailPanel({
   onSendToChat,
   onCopyPrompt,
   onOpenInFactories,
+  onDraftRun,
 }) {
   if (!selectedId) return null;
 
@@ -310,10 +315,12 @@ function buildDetailPanel({
         input.question || name,
         input.required ? el("span", { class: "template-field-req", text: "(required)" }) : null,
       );
-      const fieldInput = el("input", {
+      const multiline = MULTILINE_FIELDS.has(name);
+      const fieldInput = el(multiline ? "textarea" : "input", {
         id: inputId,
         name,
-        type: "text",
+        type: multiline ? undefined : "text",
+        rows: multiline ? 4 : undefined,
         value: currentVal,
         placeholder: input.default ? String(input.default) : "",
         attrs: {
@@ -321,7 +328,12 @@ function buildDetailPanel({
           required: input.required ? "" : null,
         },
         on: {
-          input: (ev) => onInputChange && onInputChange(name, ev.target.value),
+          input: (ev) => {
+            // Invalidate the preview without rebuilding the form and losing the caret.
+            box.querySelector("#template-rendered-box")?.remove();
+            form.querySelector('[role="alert"]')?.remove();
+            if (onInputChange) onInputChange(name, ev.target.value);
+          },
         },
       });
       form.append(el("div", { class: "template-field" }, label, fieldInput));
@@ -355,7 +367,7 @@ function buildDetailPanel({
 
   box.append(form);
 
-  if (rendered && typeof rendered.rendered === "string") {
+  if (rendered && rendered.id === detail.id && typeof rendered.rendered === "string") {
     const actionButtons = [
       el("button", {
         class: "btn primary",
@@ -373,13 +385,19 @@ function buildDetailPanel({
       }),
     ];
     if (meta.key === "factory") {
+      const canDraft = typeof onDraftRun === "function";
       actionButtons.push(
         el("button", {
           class: "btn",
           type: "button",
           id: "template-open-factories-btn",
-          text: "Open in Factories",
-          on: { click: () => onOpenInFactories && onOpenInFactories(rendered) },
+          text: canDraft ? "Review in Runs" : "Open in Factories",
+          on: {
+            click: () => {
+              if (canDraft) onDraftRun(rendered.rendered);
+              else if (onOpenInFactories) onOpenInFactories(rendered);
+            },
+          },
         }),
       );
     }
@@ -429,6 +447,7 @@ export function renderTemplates(
     onSendToChat,
     onCopyPrompt,
     onOpenInFactories,
+    onDraftRun,
     onOpenShowMore,
   },
 ) {
@@ -453,7 +472,7 @@ export function renderTemplates(
         el("h1", { class: "title", text: "Templates", tabindex: -1 }),
         el("p", {
           class: "lede",
-          text: "Pick a ready-made starter, fill in a few details, and send it straight to Chat or a factory.",
+          text: "Choose a template, fill in the details and review the prompt before using it.",
         }),
       ),
     ),
@@ -548,6 +567,7 @@ export function renderTemplates(
     onSendToChat,
     onCopyPrompt,
     onOpenInFactories,
+    onDraftRun,
   });
   if (detailNode) {
     page.append(detailNode);

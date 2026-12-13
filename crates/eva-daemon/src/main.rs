@@ -56,6 +56,7 @@ mod telegram;
 mod templates_api;
 mod terminal_api;
 mod tg_format;
+mod today;
 mod wb_plugin;
 mod watch;
 mod work_level_api;
@@ -99,6 +100,8 @@ struct CachedSystemHealth {
     models: Vec<EndpointHealth>,
     skills: Vec<DiscoveredSkill>,
     workbench: Value,
+    #[serde(skip)]
+    refreshed_at: Option<std::time::Instant>,
 }
 
 #[derive(Clone)]
@@ -368,6 +371,7 @@ fn health_features(local_socket: bool, cfg: &EvaConfig) -> Vec<&'static str> {
         "chat_stream",
         "bearer_auth",
         "approvals_list",
+        "today",
         "turn_activity",
         "recordings",
         "approval_execution",
@@ -1795,6 +1799,7 @@ async fn main() {
         models: Vec::new(),
         skills: Vec::new(),
         workbench: json!({ "instances": [] }),
+        refreshed_at: None,
     }));
 
     // 1. Background non-blocking health/model/wb cache refresher (keeps UI loads < 10ms!)
@@ -1808,6 +1813,7 @@ async fn main() {
                     models: router::probe_all_for_config(&c),
                     skills: agent::discover_skills(&c.connectors.skills_dirs),
                     workbench: wb_plugin::fetch_wb_status(&c.workbench),
+                    refreshed_at: Some(std::time::Instant::now()),
                 })
                 .await;
                 if let Ok(val) = fresh {
@@ -2005,6 +2011,8 @@ fn build_router(state: AppState) -> Router {
         )
         .route("/api/spaces", post(api_save_space))
         .route("/api/approvals", get(api_list_approvals))
+        .route("/api/today", get(today::snapshot))
+        .route("/api/today/details", get(today::details))
         .merge(approvals_exec::routes(Arc::clone(&state.cfg), state.db.clone()))
         .merge(
             routines::routes(Arc::clone(&state.cfg), state.db.clone()).route_layer(
@@ -2288,6 +2296,9 @@ mod tests {
                 call("GET", "/api/approvals?status=all", Some("t0k"), None),
                 call("GET", "/api/approvals?status=bogus", Some("t0k"), None),
                 call("GET", "/api/overview", None, None),
+                call("GET", "/api/today", None, None),
+                call("GET", "/api/today", Some("t0k"), None),
+                call("GET", "/api/today/details", None, None),
                 call("POST", "/api/dots/scout/chat/stream", None, Some(r#"{"message":"hi"}"#)),
                 call("POST", "/api/dots/scout/chat/stream", Some("t0k"), Some(r#"{"message":"  "}"#)),
             ]
@@ -2295,7 +2306,7 @@ mod tests {
         .await
         .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(statuses, [200, 200, 401, 401, 200, 200, 400, 401, 401, 400]);
+        assert_eq!(statuses, [200, 200, 401, 401, 200, 200, 400, 401, 401, 200, 401, 401, 400]);
     }
 
     /// The safety level on the main router: health feature, the route itself, agent capability
@@ -2453,6 +2464,85 @@ mod tests {
         assert_eq!(results[6].0, 401);
         assert_eq!(results[7].0, 401);
         assert_eq!(results[8].0, 429);
+    }
+
+    #[tokio::test]
+    async fn today_counts_pending_cards_without_returning_or_preparing_them() {
+        let dir = std::env::temp_dir().join(format!("eva-today-{}", uuid::Uuid::new_v4().simple()));
+        let mut st = offline_state(&dir);
+        Arc::make_mut(&mut st.cfg).server.cf_access_allowed_emails = vec!["owner@example.com".into()];
+        let denied = today::snapshot(State(st.clone()), HeaderMap::new()).await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        let denied = today::details(State(st.clone()), HeaderMap::new()).await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        let mut headers = HeaderMap::new();
+        headers.insert("cf-access-authenticated-user-email", "owner@example.com".parse().unwrap());
+        let conn = st.db.open_conn().unwrap();
+        conn.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 202)
+             INSERT INTO approvals (id,dedupe_key,source_dot,kind,title,body,action_payload_json,status,created_at)
+             SELECT i,i,'demo','action','omit title','omit body','{}',
+                    CASE WHEN i = 1 THEN 'expired' ELSE 'pending' END,'2026-01-01' FROM n;"
+        ).unwrap();
+        for _ in 0..2 {
+            let res = today::snapshot(State(st.clone()), headers.clone()).await;
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(res.headers()["cache-control"], "no-store");
+            let body = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+            let value: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(value["pending"], 201);
+            assert_eq!(value["approval_threads"], json!([]));
+            assert_eq!(value["sessions"], json!([]));
+            assert_eq!(value["needs_you"], json!([]));
+            assert!(value["runs"].is_null());
+            assert!(!value.to_string().contains("omit"));
+        }
+        let payload = r#"{"thread_id":"earlier","tool":"omit","detail":"omit this command"}"#;
+        for _ in 0..2 {
+            st.db.create_harness_approval("scout", "omit", "omit", payload).unwrap();
+        }
+        st.db.create_harness_approval("eva", "omit", "omit", r#"{"thread_id":""}"#).unwrap();
+        st.db.create_harness_approval("eva", "omit", "omit", "malformed").unwrap();
+        let res = today::snapshot(State(st.clone()), headers).await;
+        let body = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["pending"], 205);
+        assert_eq!(value["approval_threads"], json!([
+            {"dot_id":"eva", "thread_id":"", "count":1},
+            {"dot_id":"scout", "thread_id":"earlier", "count":2}
+        ]));
+        assert!(!value.to_string().contains("omit"));
+        drop(conn);
+        drop(st);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn today_details_limit_proofs_and_do_not_return_prompts_or_commands() {
+        let dir = std::env::temp_dir().join(format!("eva-today-{}", uuid::Uuid::new_v4().simple()));
+        let mut st = offline_state(&dir);
+        let conn = st.db.open_conn().unwrap();
+        conn.execute_batch(
+            r#"WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 21)
+               INSERT INTO proofs (id,status,candidate_sha,summary,proof_json,created_at)
+               SELECT i,'unproven','a1234567','omit summary','{"command":"omit command"}',
+                      printf('2026-01-%02dT10:00:00Z', i) FROM n;
+               INSERT INTO custom_routines (id,name,prompt,agent,schedule_kind,thread_id,created_at,updated_at)
+               VALUES ('r1','Daily recap','omit prompt','eva','manual','omit thread','2026-01-01','2026-01-01');"#
+        ).unwrap();
+        Arc::make_mut(&mut st.cfg).routines.custom_enabled = true;
+        let v = today::read_details(&st, &dir.join("artifacts"));
+        assert_eq!(v["proofs"].as_array().unwrap().len(), 20);
+        assert_eq!(v["proofs"][0]["id"], "21");
+        assert_eq!(v["routines"][0]["name"], "Daily recap");
+        assert!(!v.to_string().contains("omit"));
+        Arc::make_mut(&mut st.cfg).routines.custom_enabled = false;
+        let v = today::read_details(&st, &dir.join("artifacts"));
+        assert_eq!(v["custom_routines_enabled"], false);
+        assert!(v["routines"].is_null());
+        drop(conn);
+        drop(st);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn offline_state(dir: &std::path::Path) -> AppState {
@@ -6204,21 +6294,31 @@ for raw in sys.stdin:
                 )
                 .unwrap();
             let mut reader = BufReader::new(resp.into_reader());
-            let mut line = String::new();
-            while reader.read_line(&mut line).unwrap_or(0) > 0 {
-                if line.contains("Waiting for your approval") {
-                    // Disconnect mid-wait!
-                    break;
+            // The status frame has the same wording but precedes the database write.
+            // Disconnect mid-wait once the recorder publishes the approval snapshot.
+            let mut frame = String::new();
+            while reader.read_line(&mut frame).unwrap() > 0 {
+                if !frame.ends_with("\n\n") {
+                    continue;
                 }
-                line.clear();
+                for (event, data) in sse_frames(&frame) {
+                    if event == "activity" && data["state"] == "approval" {
+                        assert_eq!(data["step"], "Waiting for your approval");
+                        assert_eq!(data["running"], true);
+                        return data;
+                    }
+                }
+                frame.clear();
             }
+            panic!("stream ended before the approval activity arrived");
         });
-        dc_client.await.unwrap();
+        let streamed = dc_client.await.unwrap();
 
         // Give the server a brief moment to notice the dropped SSE client, then check /activity.
         tokio::time::sleep(Duration::from_millis(80)).await;
         let dc_card = wait_for_pending_harness_card(&base, &mut ready).await;
         let dc_id = dc_card["id"].as_str().unwrap().to_string();
+        assert_eq!(streamed["approval_id"], dc_id);
 
         let act: Value = tokio::task::spawn_blocking({
             let b = base.clone();

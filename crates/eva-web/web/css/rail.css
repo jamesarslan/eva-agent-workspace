@@ -2,16 +2,29 @@
 
 #rail-nav {
   display: grid;
-  gap: var(--space-1);
+  gap: 1px;
   margin: var(--space-7) 0;
 }
+
+#nav-today {
+  min-height: var(--row-h);
+  margin-bottom: var(--space-4);
+  font-size: var(--text-lg);
+  font-weight: var(--weight-strong);
+}
+
+#nav-today kbd {
+  font: var(--text-xs) var(--font-mono);
+  color: inherit;
+}
+
+#nav-today .icon { width: 18px; height: 18px; }
 
 .nav-group-label {
   padding: var(--space-4) var(--space-4) var(--space-1);
   font-size: var(--text-xs);
-  font-weight: var(--weight-strong);
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
+  font-weight: var(--weight-medium);
+  letter-spacing: 0.015em;
   color: var(--text-faint);
 }
 
@@ -67,10 +80,10 @@
   content: "";
   position: absolute;
   left: 0;
-  top: var(--space-3);
-  bottom: var(--space-3);
+  top: var(--space-5);
+  bottom: var(--space-5);
   width: 3px;
-  border-radius: 0 var(--radius-xs) var(--radius-xs) 0;
+  border-radius: var(--radius-pill);
   background: var(--accent);
 }
 
@@ -164,6 +177,7 @@
 }
 
 @media (max-width: 1030px) {
+  #nav-today kbd { display: none; }
   .nav-group-label {
     display: none;
   }
@@ -175,7 +189,7 @@
     padding: 0;
   }
 
-  .nav-label,
+  #rail .nav-label,
   .nav-space-text,
   .nav-space-desc,
   .nav-badge {

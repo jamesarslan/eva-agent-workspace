@@ -131,6 +131,13 @@ const ASSETS: &[(&str, Asset)] = &[
         },
     ),
     (
+        "css/today.css",
+        Asset {
+            bytes: include_bytes!("../web/css/today.css"),
+            content_type: "text/css; charset=utf-8",
+        },
+    ),
+    (
         "css/watch.css",
         Asset {
             bytes: include_bytes!("../web/css/watch.css"),
@@ -302,6 +309,13 @@ const ASSETS: &[(&str, Asset)] = &[
         "ui/factory-floor.js",
         Asset {
             bytes: include_bytes!("../web/ui/factory-floor.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/view-today.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/view-today.js"),
             content_type: "application/javascript; charset=utf-8",
         },
     ),

@@ -225,6 +225,18 @@ impl QuestionBroker {
         }
     }
 
+    /// One destination per chat, with no question text or proposed answers.
+    pub fn pending_threads(&self) -> Vec<serde_json::Value> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut counts = std::collections::BTreeMap::new();
+        for entry in guard.pending.values() {
+            *counts.entry((&entry.dot_id, &entry.thread_id)).or_insert(0) += entry.batch.questions.len();
+        }
+        counts.into_iter().map(|((dot, thread), count)| {
+            json!({"dot_id": dot, "thread_id": thread, "count": count})
+        }).collect()
+    }
+
     /// List pending question batches, optionally filtered by `dot_id` and/or `thread_id`,
     /// ordered oldest-first so multi-step prompts appear in deterministic order.
     pub fn list_pending(
@@ -572,6 +584,7 @@ mod tests {
         let (b1, w1) = broker.register("eva", "t1", sample_batch("same-id", "First"));
         let (b2, w2) = broker.register("eva", "t1", sample_batch("same-id", "Second"));
         assert_ne!(b1.id, b2.id, "duplicate batch IDs must be disambiguated");
+        assert_eq!(broker.pending_threads(), vec![json!({"dot_id":"eva","thread_id":"t1","count":2})]);
 
         let pending = broker.list_pending(Some("eva"), Some("t1"));
         assert_eq!(pending.len(), 2);
@@ -594,6 +607,7 @@ mod tests {
         assert_eq!(r2.batch_id, b2.id);
         assert_eq!(r2.answers[0].selected, vec!["b"]);
         assert_eq!(broker.list_pending(Some("eva"), Some("t1")).len(), 1);
+        assert_eq!(broker.pending_threads(), vec![json!({"dot_id":"eva","thread_id":"t1","count":1})]);
 
         broker
             .answer(

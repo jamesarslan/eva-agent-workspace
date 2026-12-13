@@ -21,12 +21,13 @@ Response (`200 OK`):
 ```json
 {
   "service": "eva-d",
-  "version": "0.16.0",
+  "version": "0.17.0",
   "status": "ok",
   "features": [
     "chat_stream",
     "bearer_auth",
     "approvals_list",
+    "today",
     "turn_activity",
     "recordings",
     "approval_execution",
@@ -97,6 +98,33 @@ Newer feature flags:
 - `session_tool_allows` — thread-scoped **Allow for this chat** approvals (`allow_session: true` on `POST /api/approvals/{id}/decide`) and `GET`/`DELETE /api/dots/{dot_id}/session-allows`. See [Session-scoped tool approvals](#session-scoped-tool-approvals).
 
 ---
+
+## Today
+
+The `today` feature advertises two read-only views. Use the same authentication and access checks as the other protected routes. Successful responses have `Cache-Control: no-store`. Keep them private. Even summary fields can identify a project.
+
+### `GET /api/today`
+
+| Key | Contents |
+| --- | --- |
+| `pending` | Count of pending approval cards across all pages. |
+| `approval_threads` | Tool approvals grouped by `dot_id` and `thread_id` with a `count`. These cards are part of `pending` and must be reviewed in the matching conversation. |
+| `question_threads` | Outstanding chat questions grouped by `dot_id` and `thread_id`, with a `count` of questions. |
+| `sessions` | Up to 50 Work sessions with `id`, `status`, `live`, `project_name` and `harness`. |
+| `needs_you` | Work requests with `session_id` and `kind` (question or approval). A request can refer to a session outside the first 50. |
+| `runs`, `runs_age_seconds` | Cached local jobs with `id`, `state` and `stage`, plus the age of the check in seconds when known. A failed, missing or older-than-90-second check makes `runs` null. |
+| `custom_routines_enabled` | Whether the daemon allows custom routines. |
+
+This request reads the current state without preparing approval plans, running Git or starting a worker. A waiting run can have an approval card. Do not sum those counts.
+
+### `GET /api/today/details`
+
+Fetch this when displaying checks or schedules. The object contains `custom_routines_enabled` and two lists.
+
+- `proofs` holds up to 20 recent summaries with `id`, `status`, `candidate_sha`, `stage` and `created_at`.
+- `routines` includes `id`, `name`, `enabled`, `next_run_at` and the last run's `outcome` when available. `last_run` can be null. Disabled custom routines return a null list.
+
+Both routes use null for an unavailable source and an empty array for a successful read with no rows. A failed background read of the whole response returns HTTP 503. Neither route returns prompt text, proof bodies or command output. See [Today](today.md) and [the CLI](commands.md#eva-today).
 
 ## Safety level
 

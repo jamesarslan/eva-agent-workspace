@@ -33,7 +33,7 @@
   padding: 0 var(--space-5);
   font-size: var(--text-xl);
   font-weight: var(--weight-strong);
-  letter-spacing: -0.03em;
+  letter-spacing: -0.046em;
   line-height: 1;
   color: var(--text);
 }
@@ -80,14 +80,15 @@
   gap: var(--space-4);
   padding: 0 var(--page-pad);
   border-bottom: 1px solid var(--border);
-  background: var(--surface);
+  background: var(--bg);
   position: relative;
   z-index: var(--z-header);
   min-width: 0;
 }
 
 #header-title {
-  font-size: var(--text-base);
+  font-size: var(--text-lg);
+  letter-spacing: -.025em;
   font-weight: var(--weight-strong);
   color: var(--text);
   white-space: nowrap;
@@ -632,7 +633,4 @@
     padding: var(--space-2) var(--space-1);
   }
 
-  #bar-first-steps {
-    flex-grow: 1.3;
-  }
 }

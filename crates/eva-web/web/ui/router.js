@@ -43,7 +43,7 @@ export const LEVEL_META = {
   chat: {
     id: "chat",
     label: "Essentials",
-    description: "The three spaces plus Templates, Models, and Settings.",
+    description: "Today, the three spaces, Watch factory, Templates, Models and Settings.",
     next: "work",
     nextTitle: "Show more tools?",
     nextExplanation:
@@ -69,6 +69,7 @@ export const LEVEL_META = {
 };
 
 export const ROUTE_MIN_LEVEL = {
+  today: "chat",
   "first-steps": "chat",
   chat: "chat",
   work: "chat",
@@ -166,7 +167,7 @@ export function parseHash(rawHash) {
     }
     return { name: "templates", params: queryParams };
   }
-  const known = new Set(["first-steps", "chat", "templates", "sessions", "routines", "computer", "models", "packs", "machines", "plugins", "settings", "terminal"]);
+  const known = new Set(["today", "first-steps", "chat", "templates", "sessions", "routines", "computer", "models", "packs", "machines", "plugins", "settings", "terminal"]);
   if (known.has(parts[0])) {
     return { name: parts[0], params: queryParams };
   }

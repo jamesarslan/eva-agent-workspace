@@ -890,6 +890,17 @@ pub(crate) struct WorkPreview {
 }
 
 impl WorkPreview {
+    pub(super) fn today(&self) -> (Vec<Value>, Vec<Value>) {
+        let sessions = self.sessions.iter().map(|s| json!({
+            "id": s.id, "status": s.status, "live": s.live(),
+            "project_name": s.project_name, "harness": s.harness
+        })).collect();
+        let requests = self.sessions.iter().filter(|s| s.live())
+            .flat_map(|s| s.needs_you())
+            .map(|r| json!({"session_id":r["session_id"],"kind":r["kind"]})).collect();
+        (sessions, requests)
+    }
+
     pub fn new(scenario: PreviewScenario) -> Self {
         let (sessions, profiles) = if scenario == PreviewScenario::NothingSetUp {
             (Vec::new(), Vec::new())

@@ -6,13 +6,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-13
+
+Open **Today** to see where work has paused. Follow a question back to its chat, review a plan or check the evidence on a specific revision. Enter `/today` in Chat or run `eva today` in a terminal.
+
 ### Added
 
+- [Today](docs/today.md) brings together pending requests, live sessions, recent local runs, proof records and custom routines. Choose **Start here** to open it by default in this browser.
+- [Three worked recipes](docs/recipes.md) turn meeting notes into actions, reproduce a reported bug with a regression test and check a release candidate. **Review in Runs** opens an editable draft with the plan review selected.
 - [Watch factory](docs/web.md#watch-factory) groups Work, staged runs, outside agents and saved sessions by project. Try a simulated exchange, replay recorded advisor notes and peer messages, or review a terminal handoff.
 
 ### Changed
 
 - [Work](docs/web.md#work) keeps questions and approvals visible while you search or filter sessions. In [Build](docs/web.md#factories), filter proofs by result and expand a record to see the checks.
+- Chat shortcuts open the relevant view without calling a model. Search Settings by name or description. The site includes a sample review and a setup guide.
+- The [CLI](docs/commands.md#eva-today) and web app use compact read-only summaries. The web app fetches proof and schedule details only when you open those sections of Today.
+
+### Fixed
+
+- Blank template answers use the default or identify a missing required value. Editing an answer clears the old preview. Links open the selected recipe in both the working app and sample preview.
+- The default chat requests only its own questions. Empty history groups no longer appear as incomplete lists to screen readers.
 
 ## [0.16.0] - 2026-12-12
 

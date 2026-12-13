@@ -51,7 +51,8 @@ pub fn extract_placeholders(words: &str) -> Vec<String> {
 
 /// Fill a template's blanks using `provided` values and each blank's optional default.
 ///
-/// Returns `TemplateError::MissingBlanks` if any blank has neither a provided value nor a default.
+/// Empty or whitespace-only answers use the default, just like pressing Enter in the CLI.
+/// Returns `TemplateError::MissingBlanks` for unanswered blanks without a default.
 pub fn fill_template(
     template: &Template,
     provided: &BTreeMap<String, String>,
@@ -60,7 +61,7 @@ pub fn fill_template(
     let mut missing = Vec::new();
 
     for blank in &template.blanks {
-        if let Some(val) = provided.get(&blank.name) {
+        if let Some(val) = provided.get(&blank.name).filter(|v| !v.trim().is_empty()) {
             values.insert(blank.name.clone(), val.clone());
         } else if let Some(default) = &blank.default {
             values.insert(blank.name.clone(), default.clone());

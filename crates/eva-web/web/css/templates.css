@@ -264,6 +264,11 @@
   font-size: var(--text-base);
 }
 
+.template-field textarea {
+  resize: vertical;
+  line-height: 1.5;
+}
+
 .template-field input:focus,
 .template-field textarea:focus {
   outline: 2px solid var(--focus);
@@ -297,7 +302,7 @@
   font-size: var(--text-base);
   line-height: 1.55;
   white-space: pre-wrap;
-  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .template-actions {
@@ -309,13 +314,58 @@
 
 /* Settings Map */
 
+.settings-view > .page-head {
+  align-items: center;
+  margin-bottom: var(--space-5);
+}
+
+.settings-view .title {
+  margin: 0;
+}
+
+#settings-map-filter {
+  width: min(58%, 280px);
+  background: var(--surface);
+}
+
+#settings-map-filter::placeholder {
+  color: var(--text-faint);
+}
+
+.settings-view > .panel {
+  scroll-margin-block-start: var(--space-6);
+}
+
+.settings-view > .panel:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
 .settings-map {
   display: grid;
-  gap: var(--space-5);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 400px), 1fr));
+  align-items: start;
+  gap: var(--space-6) var(--space-8);
+  margin-bottom: var(--space-7);
+  padding: var(--space-6);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  background: var(--surface);
+}
+
+.settings-map-status {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: var(--text-md);
+}
+
+.settings-map-group.is-empty {
+  display: none;
 }
 
 .settings-map-group {
   display: grid;
+  min-width: 0;
   gap: var(--space-3);
 }
 
@@ -325,6 +375,8 @@
   align-items: baseline;
   justify-content: space-between;
   gap: var(--space-2);
+  padding: 0 var(--space-4) var(--space-4);
+  border-bottom: 1px solid var(--border);
 }
 
 .settings-map-group-title {
@@ -342,48 +394,137 @@
 
 .settings-map-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
-  gap: var(--space-3);
+  grid-template-columns: repeat(auto-fit, minmax(min(45%, 184px), 1fr));
+  gap: var(--space-1) var(--space-4);
 }
 
 .settings-map-card {
   display: grid;
-  align-content: start;
-  gap: var(--space-1);
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--space-1) var(--space-3);
+  align-items: center;
+  min-height: var(--control-h);
   padding: var(--space-4);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  background: var(--surface);
-  color: var(--text);
+  border-radius: var(--radius-sm);
+  color: var(--link);
   text-decoration: none;
-  transition: border-color 120ms ease, background-color 120ms ease;
 }
 
-.settings-map-card:hover {
-  border-color: var(--accent);
-  background: var(--surface-hover);
+.settings-map-card::after {
+  content: "";
+  width: 6px;
+  height: 6px;
+  grid-column: 2;
+  grid-row: 1;
+  border: solid var(--text-faint);
+  border-width: 1.5px 1.5px 0 0;
+  transform: rotate(45deg);
+}
+
+.settings-map-card:hover,
+.settings-map-card:focus-visible {
+  background: var(--accent-soft);
+  color: var(--accent-soft-text);
   text-decoration: none;
 }
 
 .settings-map-card-title {
-  font-size: var(--text-base);
-  font-weight: var(--weight-strong);
-  color: var(--text);
+  font-size: var(--text-md);
+  font-weight: var(--weight-medium);
+  overflow-wrap: anywhere;
 }
 
 .settings-map-card-desc {
+  display: none;
+  grid-column: 1 / -1;
   font-size: var(--text-sm);
   color: var(--text-muted);
   line-height: 1.4;
 }
 
+.settings-map.is-filtered .settings-map-card-desc {
+  display: block;
+}
+
+@media (min-width: 960px) {
+  #settings-level-panel .choice-list {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  #settings-level-panel .choice-card {
+    align-content: start;
+  }
+}
+
 @media (max-width: 640px) {
-  .templates-grid,
-  .settings-map-grid {
-    grid-template-columns: 1fr;
+  .templates-grid {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .template-detail {
-    padding: var(--space-4);
+    padding: var(--space-5);
+    gap: var(--space-5);
+  }
+
+  .template-detail-head {
+    flex-wrap: nowrap;
+    gap: var(--space-4);
+  }
+
+  .template-detail-head > button {
+    flex: none;
+    min-height: var(--control-h);
+  }
+
+  .templates-view:has(.template-detail) .templates-head .lede,
+  .template-detail ~ .templates-section .templates-section-desc,
+  .template-detail ~ .templates-section .template-card-summary,
+  .template-detail ~ .templates-section .template-card-badges {
+    display: none;
+  }
+
+  /* Keep related starters close. Explicit tab choices still show the requested group. */
+  .templates-view:not(:has(.templates-tabs)) .template-detail ~ .templates-section:not(:has(.selected)),
+  .templates-tabs:has([data-templates-tab="all"][aria-pressed="true"]) ~ .template-detail ~ .templates-section:not(:has(.selected)) {
+    display: none;
+  }
+
+  .templates-view:has(.template-detail) .templates-head {
+    margin-bottom: 0;
+  }
+
+  .template-detail ~ .templates-section .template-card {
+    min-height: var(--row-h);
+    align-content: center;
+  }
+
+  .settings-map {
+    padding: var(--space-5) var(--space-4);
+    gap: var(--space-5);
+    margin-bottom: var(--space-5);
+  }
+
+  .settings-map-grid {
+    gap: 0 var(--space-2);
+  }
+
+  .settings-map-card {
+    min-height: var(--row-h);
+  }
+
+  .settings-map.is-filtered .settings-map-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  #settings-map-filter,
+  .template-field input,
+  .template-field textarea {
+    font-size: max(16px, var(--text-base));
+  }
+}
+
+@media (max-width: 360px) {
+  .settings-map-group-sub {
+    display: none;
   }
 }

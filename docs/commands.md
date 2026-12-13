@@ -11,6 +11,7 @@ Usage: eva [OPTIONS] <COMMAND>
 
 Chat (start here):
   chat        Start an interactive chat with Eva
+  today       Check pending requests, live sessions, recent runs, proofs, and routines
   setup       Set up Eva on this computer, remove it, or copy the sign-in token
   open        Open Eva's web interface in your default browser
   phone       Connect the iPhone app to this computer
@@ -20,6 +21,9 @@ Chat (start here):
   templates   Browse starter templates for chat, work, and code factories
 
 More (work and automation):
+  work        See active work sessions and start a new one in a project
+  session     Inspect, attach to, steer, or answer a live work session
+  preset      List ready model presets and coding tool setups
   packs       List, inspect, plan, set up, or remove use-case packs
   plugins     List plugin services and manage saved accounts
   freehand    Set up or check Microsoft FreeHand skills, safety hooks, and Eva tools
@@ -603,6 +607,30 @@ The `name:` line is the name to type in the commands above.
 
 ## Agents and chats
 
+### `eva today`
+
+Check what needs a decision and what is running on this computer. Today reads from the local Eva daemon. It never answers a question, grants permission, starts work or runs the commands it suggests.
+
+```sh
+eva today
+eva today --json
+```
+
+The summary omits names, paths, prompts, logs and question text. Use `eva open` to review chat, approvals, runs and proofs, or `eva work` for pending Work requests.
+
+After checking the daemon, the CLI reads two compact summaries with `GET /api/today` and `GET /api/today/details`. It adds up question counts across threads. If a summary is incomplete, the CLI keeps the available counts. It reads the older question, proof and custom routine lists only when `GET /api/today` returns HTTP 404.
+
+| JSON fields | What they tell you |
+|---|---|
+| `chat_questions`, `pending_approvals`, `work_requests` | Individual chat questions, approval cards and requests in Work sessions. A waiting run can also have an approval card, so adding the counts can count one decision twice. |
+| `live_sessions` | Live sessions by status from the daemon's list of up to 50 sessions. |
+| `runs`, `runs_age_seconds` | Recent local runs by status and the age of the daemon's Workbench snapshot. |
+| `proofs` | Results from the latest 20 proof records. Finishing a run alone does not establish that its changes were verified. |
+| `custom_routines_enabled`, `routines` | The daemon's setting, routine counts and the earliest scheduled time among enabled routines. If the scheduler status is unknown, the counts reflect saved settings and `next_run_at` is `null`. A problem means the last run failed, was interrupted or was missed. |
+| `next_commands` | Suggested commands for a closer look. |
+
+An unreadable section shows `unavailable` (`null` in JSON). A count of `0` means Eva checked and found none. When `custom_routines_enabled` is `false`, Today shows `off`. A partial summary exits with code `0`. If Eva denies access, cannot be reached or returns no usable sections, the command exits with code `1` and prints a single JSON error when requested.
+
 ### `eva run`
 
 Run a single task using Eva's harness inside a workspace folder. Set `EVA_ENDPOINT_KEY` if the model server requires an API key.
@@ -937,5 +965,5 @@ eva version
 Example output:
 
 ```text
-eva 0.15.0
+eva 0.17.0
 ```

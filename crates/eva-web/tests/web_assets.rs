@@ -6079,6 +6079,7 @@ fn parse_sidebar_views(index_html: &str) -> Vec<String> {
 
 fn preview_endpoints_for_view(view: &str) -> Option<&'static [&'static str]> {
     match view {
+        "today" => Some(&["/api/today", "/api/today/details"]),
         "first-steps" => Some(&[
             "/api/local/hardware",
             "/api/local/doctor",
@@ -6112,6 +6113,8 @@ fn preview_endpoints_for_view(view: &str) -> Option<&'static [&'static str]> {
 
 fn preview_json_is_non_empty(path: &str, v: &Value) -> bool {
     match path {
+        "/api/today" => v["preview"] == true && v["pending"].as_u64().is_some_and(|n| n > 0),
+        "/api/today/details" => v["proofs"].as_array().is_some_and(|a| !a.is_empty()),
         "/api/overview" => v["dots"].as_array().is_some_and(|a| !a.is_empty()),
         "/api/dots/eva/threads" => v["threads"].as_array().is_some_and(|a| !a.is_empty()),
         "/api/dots/eva/messages?thread_id=th-morning" => {
@@ -6906,8 +6909,8 @@ fn three_levels_chat_work_build_in_headless_browser() {
       issues.push("NothingSetUp should not persist implicit level");
     }
     const chatRoutes = visibleRoutes("#rail-nav a[data-route]");
-    if (chatRoutes.join(",") !== "chat,work,factories,first-steps,watch-factory,templates,models,settings") {
-      issues.push("NothingSetUp sidebar routes expected chat,work,factories,first-steps,watch-factory,templates,models,settings, got " + chatRoutes.join(","));
+    if (chatRoutes.join(",") !== "today,chat,work,factories,first-steps,watch-factory,templates,models,settings") {
+      issues.push("NothingSetUp sidebar routes expected today,chat,work,factories,first-steps,watch-factory,templates,models,settings, got " + chatRoutes.join(","));
     }
     const headingsAtChat = visibleHeadings();
     if (headingsAtChat.join(",") !== "Tools & System") {
@@ -6957,7 +6960,7 @@ fn three_levels_chat_work_build_in_headless_browser() {
     const routes = Array.from(document.querySelectorAll("#rail-nav a[data-route]"))
       .filter((el) => !el.hidden)
       .map((el) => el.dataset.route);
-    const expected = "chat,work,factories,watch-factory,runs,sessions,routines,templates,packs,plugins,models,machines,computer,terminal,settings";
+    const expected = "today,chat,work,factories,watch-factory,runs,sessions,routines,templates,packs,plugins,models,machines,computer,terminal,settings";
     if (routes.join(",") !== expected) {
       issues.push("AllDone sidebar routes expected " + expected + ", got " + routes.join(","));
     }
@@ -11706,6 +11709,17 @@ fn preview_serves_session_allow_approval_and_endpoints() {
     assert_eq!(payload["session_allow_key"], "cmd:cargo");
     assert_eq!(payload["session_allow_label"], "cargo commands");
 
+    // Today links to the conversation that owns this request, without copying the command.
+    let (_, _, body) = http_get(addr, "/api/today");
+    let today: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(today["approval_threads"], serde_json::json!([
+        {"dot_id": "eva", "thread_id": "th-main", "count": 1}
+    ]));
+    assert!(!body.contains("cmd:cargo"));
+    let (_, _, body) = http_get(addr, "/api/dots/eva/activity?thread_id=th-main");
+    let activity: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(activity["activity"]["approval_id"], card["id"]);
+
     // Decide with allow_session: true.
     let (d_status, _, d_body) = http_post(
         addr,
@@ -11721,6 +11735,9 @@ fn preview_serves_session_allow_approval_and_endpoints() {
     assert_eq!(decided["card"]["status"], "approved");
 
     assert!(turn.join().unwrap().0.starts_with("HTTP/1.1 200"));
+    let (_, _, body) = http_get(addr, "/api/today");
+    let today: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(today["approval_threads"], serde_json::json!([]));
 
     // GET session-allows for th-main lists cmd:cargo, while another thread stays empty.
     let (g_status, _, g_body) = http_get(addr, "/api/dots/eva/session-allows?thread_id=th-main");
@@ -12247,6 +12264,7 @@ fn csp_and_anti_slop_craft_rules() {
         "css/work.css",
         "css/factories.css",
         "css/projects.css",
+        "css/today.css",
     ] {
         let css = std::str::from_utf8(eva_web::asset(css_path).expect(css_path).bytes)
             .expect("utf-8 css");
@@ -12526,5 +12544,197 @@ fn watch_factory_demo_steers_only_example_sessions_in_headless_browser() {
         "watch-factory-demo-result",
         &[("1280,800", false), ("375,667", true)],
         20000,
+    );
+}
+
+#[test]
+fn today_opens_the_right_review_without_launching_work_in_headless_browser() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("Skipping the Today browser test: no test browser installed");
+        return;
+    };
+    let driver = r##"
+    const $ = sel => document.querySelector(sel);
+    const check = (v, msg) => { if (!v) issues.push(msg); };
+    const ready = () => $('.today[aria-busy="false"] .td-queue .td-row');
+    const original = window.fetch;
+    const calls = [];
+    let fake, pending, ledger;
+    window.fetch = (input, init = {}) => {
+      const url = new URL(input.url || input, location.href);
+      const method = String(init.method || input.method || "GET").toUpperCase();
+      if (url.pathname.startsWith("/api/")) calls.push(method + " " + url.pathname);
+      if (url.pathname === "/api/today" && fake) return fake(init);
+      if (url.pathname === "/api/local/proofs" && ledger) return ledger();
+      return original.call(window, input, init);
+    };
+    const reply = (v, status=200) => Promise.resolve(new Response(JSON.stringify(v), {
+      status, headers: { "Content-Type": "application/json" }
+    }));
+    const refresh = async () => {
+      $("#refresh-btn").click();
+      await waitForState(() => $('.today[aria-busy="false"]'), "refresh finished");
+    };
+    const choose = name => [...document.querySelectorAll(".td-tabs button")].find(b => b.textContent === name).click();
+    try {
+      await waitForState(ready, "requests");
+      check($("#nav-today").getAttribute("aria-current") === "page", "missing desktop selection");
+      check($("#bar-today").getAttribute("aria-current") === "page", "missing phone selection");
+      check($("#main-content").scrollWidth <= $("#main-content").clientWidth + 1, "overflow");
+      check($(".td-queue").textContent.includes("1 question · 1 approval"), "did not group Work requests");
+      check($(".td-queue").textContent.includes("2 questions"), "missing chat questions");
+      check($(".td-queue").textContent.includes("Plan review"), "missing waiting run");
+      check($(".td-queue a[href='#/work/s/ws_demo1']"), "wrong session link");
+      check($(".td-feed").textContent.includes("Working"), "missing active work");
+      check(!$(".today").textContent.includes("Which environment"), "raw question text in dashboard");
+      check($(".today a[href='#/templates/bug-to-regression']"), "missing bug recipe");
+      check($(".today a[href='#/watch-factory?demo=1']"), "missing demo");
+      $(".td-pin").click();
+      check(localStorage.getItem("eva.start") === "today", "start preference missing");
+      $(".td-pin").click();
+      check(localStorage.getItem("eva.start") === null, "could not restore Chat");
+      const first = $(".td-queue .td-row");
+      first.focus();
+      await refresh();
+      check(document.activeElement.dataset.item === first.dataset.item, "lost focus on refresh");
+      choose("Recent");
+      check($(".td-feed").textContent.includes("Failed"), "missing failed run");
+      check(!calls.some(s => s.includes("/today/details")), "read expensive details too early");
+      choose("Proofs");
+      await waitForState(() => $(".td-feed").textContent.includes("Unproven"), "proofs");
+      const proofUrl = $(".td-feed a")?.hash;
+      choose("Routines");
+      await waitForState(() => $(".td-feed").textContent.includes("Morning briefing"), "routine");
+      check(calls.filter(s => s.includes("/today/details")).length === 1, "duplicate details");
+      check(!calls.some(s => !s.startsWith("GET ") || /approvals|overview|work-sessions|\/runs|\/wb/.test(s)),
+        "side effects in overview " + JSON.stringify(calls));
+      check(proofUrl?.startsWith("#/factories?focus=proofs&proof="), "missing proof target");
+      location.hash = proofUrl;
+      await waitForState(() => $('.proof-card[open][data-proof-id="proof-demo-verified"]'), "proof opened");
+      // Build can still have yesterday's proof list when a new result arrives.
+      // Delay its replacement so the old ledger cannot satisfy the new link.
+      location.hash = "#/today";
+      await waitForState(ready, "back to Today with a cached ledger");
+      let finish;
+      ledger = () => new Promise(resolve => { finish = resolve; });
+      location.hash = "#/factories?focus=proofs&proof=new-result";
+      await waitForState(() => finish, "refreshing the ledger");
+      finish(reply({ proofs: [{ id: "new-result", run_id: "new-run", status: "verified" }] }));
+      await waitForState(() => $('.proof-card[open][data-proof-id="new-result"]'), "new proof opened");
+      ledger = null;
+      location.hash = "#/today";
+      await waitForState(ready, "returned to Today");
+      $(".td-queue button").click();
+      await waitForState(() => location.hash === "#/" && $("#main-content").textContent.includes("Which environment"), "chat question opened");
+      location.hash = "#/today";
+      await waitForState(ready, "returned from Chat");
+      const empty = { pending:0, needs_you:[], question_threads:[], sessions:[], runs:[], custom_routines_enabled:false };
+      fake = () => reply({ ...empty, pending:1, approval_threads:[{dot_id:"eva", thread_id:"outside-first-page", count:1}] });
+      await refresh();
+      check($(".td-queue").querySelectorAll(".td-row").length === 1, "counted a tool request twice");
+      check($(".td-queue button").textContent.includes("tool approval"), "wrong review action");
+      const wrapped = window.fetch;
+      window.fetch = (input, init = {}) => {
+        const url = new URL(input.url || input, location.href);
+        if (url.pathname === "/api/approvals") return reply({approvals:[
+          {id:"test-card", status:"pending", kind:"harness_tool", source_dot:"eva", title:"Check this tool",
+           action_payload_json: JSON.stringify({thread_id:"outside-first-page", tool:"run_command", detail:"cargo test"})}
+        ]});
+        if (url.pathname === "/api/dots/eva/activity" && url.searchParams.get("thread_id") === "outside-first-page") {
+          return reply({running:true, activity:{state:"approval", approval_id:"test-card"}});
+        }
+        return wrapped(input, init);
+      };
+      $(".td-queue button").click();
+      await waitForState(() => $('.chat-thread [data-approval-id="test-card"]'), "tool opened in its chat");
+      check(!$("#chat-approvals"), "tool approval shown as a general action");
+      window.fetch = wrapped;
+      location.hash = "#/today";
+      await waitForState(ready, "returned after reviewing a tool");
+      fake = () => reply(empty);
+      await refresh();
+      check($(".td-queue").textContent.includes("Nothing needs"), "empty state");
+      fake = () => reply({ ...empty, runs: [{id:"review", state:"waiting"}] });
+      await refresh();
+      check($("#nav-runs-badge").textContent === "1", "missing waiting run count");
+      fake = () => reply({ ...empty, runs: [{id:"review", state:"done"}] });
+      await refresh();
+      check($("#nav-runs-badge").hidden, "stale run count");
+      choose("Routines");
+      check($(".td-feed").textContent.includes("switched off"), "disabled schedule");
+      await waitForState(() => $('.today[aria-busy="false"]'), "finished details");
+      fake = () => reply({ ...empty, runs: null, sessions:[{id:"opaque/x", status:"running", live:true, project_name:"<i>demo</i>"}] });
+      choose("Live");
+      await refresh();
+      check($(".td-notice").textContent.includes("local runs"), "partial state");
+      check(!$(".td-queue").textContent.includes("Nothing needs"), "unavailable seen as clear");
+      check(!$(".td-feed i") && $(".td-feed").textContent.includes("<i>demo</i>"), "name parsed as markup");
+      check($(".td-feed a").hash === "#/work/s/opaque%2Fx", "unescaped id");
+      fake = () => reply({ error: "internal message" }, 503);
+      await refresh();
+      check($(".td-status").textContent === "Unavailable", "offline not noticed");
+      check(!$(".today").textContent.includes("internal message") && !$(".td-feed .td-row"), "leaked error or stale data");
+      fake = init => new Promise(resolve => {
+        pending = init.signal;
+        pending.addEventListener("abort", () => resolve(reply(empty)), {once:true});
+      });
+      $("#refresh-btn").click();
+      await waitForState(() => pending, "request in flight");
+      location.hash = "#/templates/meeting-actions";
+      await waitForState(() => $("#template-input-notes"), "recipe after pending refresh");
+      check(pending.aborted && !$(".today"), "request outlived page");
+      check(location.hash === "#/templates/meeting-actions", "stale navigation");
+      fake = null;
+      location.hash = "#/today";
+      await waitForState(ready, "before expiry");
+      $("#cmd-palette-btn").click();
+      check($("#cmd-palette").open && !$("#nav-work-badge").hidden, "missing active session");
+      calls.length = 0;
+      fake = () => reply({error:"sign in"}, 401);
+      $("#refresh-btn").click();
+      await waitForState(() => !$("#signin-view").hidden, "sign in after expiry");
+      check(!$("dialog[open]") && document.activeElement === $("#signin-token"), "blocked sign-in");
+      check(!$("#cmd-palette-list").textContent, "retained quick jump entries");
+      for (const id of ["nav-runs", "nav-work", "nav-chat", "bar-work"]) {
+        const badge = $("#" + id + "-badge");
+        check(badge.hidden && !badge.textContent, "stale badge " + id);
+      }
+      check(calls.every(path => path.startsWith("GET ")), "sent a command after expiry");
+      // Older requests can return 401 after another sign-in has succeeded.
+      // Each request must fail, but the new session must stay signed in.
+      const api = await import("/ui/api.js");
+      const delayed = [];
+      window.fetch = () => new Promise(resolve => delayed.push(() => resolve(reply({}, 401))));
+      const denied = Promise.allSettled([
+        api.request("/api/today"),
+        api.streamChat("eva", {message:"check"}),
+        api.streamWorkSessionEvents("sample"),
+        api.fetchArtifactDataUrl("/api/files/artifact?path=sample"),
+      ]);
+      check(delayed.length === 4, "did not intercept all requests");
+      window.fetch = wrapped;
+      fake = null;
+      $("#signin-token").value = "sample-session-for-preview";
+      $("#signin-submit").click();
+      await waitForState(ready, "signed in again");
+      delayed.forEach(finish => finish());
+      const results = await denied;
+      check(results.every(r => r.status === "rejected" && r.reason.unauthorized), "accepted a rejected response");
+      check($("#signin-view").hidden && ready() && api.hasToken(), "late response ended a newer session");
+      api.clearToken();
+    } finally {
+      window.fetch = original;
+      localStorage.removeItem("eva.start");
+    }
+    "##;
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::Default,
+        "#/today",
+        "/today-review.js",
+        driver,
+        "today-review-result",
+        &[("1280,900", false), ("390,844", true)],
+        5000,
     );
 }

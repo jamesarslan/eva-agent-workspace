@@ -33,6 +33,7 @@ mod settings_cmd;
 mod setup_cmd;
 mod shortcut_cmd;
 mod templates_cmd;
+mod today_cmd;
 mod update_cmd;
 mod work_cmd;
 
@@ -78,6 +79,10 @@ const COMMAND_GROUPS: &[HelpCommandGroup] = &[
             HelpCommandEntry {
                 name: "chat",
                 summary: "Start an interactive chat with Eva",
+            },
+            HelpCommandEntry {
+                name: "today",
+                summary: "Check pending requests, live sessions, recent runs, proofs, and routines",
             },
             HelpCommandEntry {
                 name: "setup",
@@ -252,6 +257,7 @@ const COMMAND_GROUPS: &[HelpCommandGroup] = &[
 const GROUPED_COMMANDS_HELP: &str = "\
 Chat (start here):
   chat        Start an interactive chat with Eva
+  today       Check pending requests, live sessions, recent runs, proofs, and routines
   setup       Set up Eva on this computer, remove it, or copy the sign-in token
   open        Open Eva's web interface in your default browser
   phone       Connect the iPhone app to this computer
@@ -526,6 +532,12 @@ enum Command {
         #[command(flatten)]
         common: HarnessCommonArgs,
     },
+
+    /// Check pending requests, live sessions, recent runs, proofs, and routines.
+    ///
+    /// Show counts and suggested commands from the local Eva daemon.
+    /// This read-only summary leaves all decisions to you.
+    Today,
 
     /// List, add, run, enable, disable, or remove scheduled routines.
     Routines {
@@ -1018,6 +1030,7 @@ fn run_main() -> io::Result<ExitCode> {
         ),
         Command::Run { task, common } => harness_cmd::run_task(&task, &common, cli.json, &style),
         Command::Chat { common } => harness_cmd::run_chat(&common, cli.json, &style),
+        Command::Today => today_cmd::run_today(cli.json, &style),
         Command::Routines { action } => routines_cmd::run_routines(action, cli.json, &style),
         Command::Work { action } => work_cmd::run_work(action, cli.json, &style),
         Command::Session { action } => work_cmd::run_session(action, cli.json, &style),

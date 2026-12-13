@@ -26,6 +26,16 @@ pub struct DocShot {
 
 pub const DOC_SHOTS: &[DocShot] = &[
     DocShot {
+        file: "today.png",
+        view: Some("today"),
+        route: "#/today",
+        dark: false,
+        width: DESKTOP_WIDTH,
+        height: DESKTOP_HEIGHT,
+        require_signin: false,
+        verify_logo_and_no_error: true,
+    },
+    DocShot {
         file: "first-steps.png",
         view: Some("first-steps"),
         route: "#/first-steps",

@@ -166,6 +166,7 @@ import { phoneCountdownText, renderSettings } from "./view-settings.js";
 import { renderTemplates } from "./view-templates.js";
 import { renderSessions } from "./view-sessions.js";
 import { renderWatch, stopWatch } from "./view-watch.js";
+import { renderToday, stopToday, refreshToday } from "./view-today.js";
 import { renderWork, stopWork } from "./view-work.js";
 import {
   AnsiScreenBuffer,
@@ -438,6 +439,7 @@ const state = {
   chatMessages: [],
   chatLoading: false,
   chatLoaded: false,
+  chatReview: null,
   chatError: "",
   chatDraft: "",
   chatStreaming: null,
@@ -739,8 +741,6 @@ function syncNavigationForLevel() {
   const bottomBar = $("bottom-bar");
   const barVisibleRoutes = new Set();
   if (bottomBar) {
-    const barFirstSteps = $("bar-first-steps");
-    if (barFirstSteps) barFirstSteps.hidden = current !== "chat" || state.firstStepsAllDone;
     for (const link of bottomBar.querySelectorAll("a[data-route]")) {
       if (!link.hidden) barVisibleRoutes.add(link.dataset.route);
     }
@@ -766,9 +766,9 @@ function syncNavigationForLevel() {
 // "Needs you" count of Work sessions (questions and approvals waiting), on the Work tab and
 // in the mobile bar. Asked only from daemons that offer Work sessions.
 function setWorkNeedsYouCount(count) {
-  const n = Math.max(0, Number(count) || 0);
+  const n = state.needsSignIn ? 0 : Math.max(0, Number(count) || 0);
   state.workNeedsYou = n;
-  const label = n === 1 ? "1 Work session needs you" : n + " Work sessions need you";
+  const label = n === 1 ? "1 Work request" : n + " Work requests";
   for (const id of ["nav-work-badge", "bar-work-badge"]) {
     const badge = $(id);
     if (!badge) continue;
@@ -784,18 +784,28 @@ function setWorkNeedsYouCount(count) {
   }
 }
 
+let refreshingBadges = false;
 async function refreshWorkNeedsYou() {
   if (state.needsSignIn || !healthHasFeature("work_sessions")) return;
-  if (state.route.name === "work") return; // The Work view reports its own count.
+  if (state.route.name === "today" || refreshingBadges) return;
+  const compact = healthHasFeature("today");
+  if (state.route.name === "work" && !compact) return;
+  refreshingBadges = true;
   try {
-    const data = await request("/api/local/work-sessions");
-    const items = data && Array.isArray(data.needs_you) ? data.needs_you : [];
+    const data = await request(compact ? "/api/today" : "/api/local/work-sessions");
+    if (state.needsSignIn || state.route.name === "today") return;
+    if (compact && state.route.name !== "chat" && Number.isSafeInteger(data?.pending)) {
+      showChatBadge(data.pending);
+    }
+    if (state.route.name === "work") return;
     if (data && Array.isArray(data.sessions)) {
       state.workSessionsCache = data.sessions;
     }
-    setWorkNeedsYouCount(items.length);
+    if (Array.isArray(data?.needs_you)) setWorkNeedsYouCount(data.needs_you.length);
   } catch (_err) {
     // Keep the last count; the Work view shows errors.
+  } finally {
+    refreshingBadges = false;
   }
 }
 
@@ -887,10 +897,14 @@ function updateSignOutVisibility() {
 }
 
 function updateAttentionBadge() {
+  // An older Runs request may finish after Today has its own snapshot.
+  if (state.route.name !== "today") showRunsBadge(state.runsData?.runs);
+}
+
+function showRunsBadge(runs) {
   const badge = $("nav-runs-badge");
   if (!badge) return;
-  const runs = Array.isArray(state.runsData && state.runsData.runs) ? state.runsData.runs : [];
-  const count = runs.filter(needsAttention).length;
+  const count = !state.needsSignIn && Array.isArray(runs) ? runs.filter(needsAttention).length : 0;
   badge.hidden = count === 0;
   badge.textContent = count > 0 ? String(count) : "";
   if (count > 0) {
@@ -916,9 +930,13 @@ function isActionablePendingApproval(card) {
 }
 
 function updateChatBadge() {
+  showChatBadge(state.approvals.filter(isActionablePendingApproval).length);
+}
+
+function showChatBadge(pending) {
+  if (state.needsSignIn) pending = 0;
   const badge = $("nav-chat-badge");
   if (!badge) return;
-  const pending = state.approvals.filter(isActionablePendingApproval).length;
   badge.hidden = pending === 0;
   badge.textContent = pending > 0 ? String(pending) : "";
   if (pending > 0) {
@@ -1085,6 +1103,8 @@ async function connectPendingPairCode() {
 
 function showSignIn(message = "") {
   stopWatch();
+  stopToday();
+  clearTemplateDetail();
   state.needsSignIn = true;
   $("main-content").hidden = true;
   $("signin-view").hidden = false;
@@ -1197,6 +1217,11 @@ function closeCommandPalette(opts) {
 
 function refreshCurrentView() {
   if (state.needsSignIn) return;
+  if (state.route.name === "today") {
+    refreshToday();
+    loadWorkLevel();
+    return;
+  }
   if (state.route.name !== "settings" && state.route.name !== "factories") loadWorkLevel();
   if (state.route.name === "first-steps") {
     loadFirstSteps({ fresh: true });
@@ -1217,7 +1242,7 @@ function refreshCurrentView() {
     renderCurrentRoute({ moveFocus: false });
   } else if (state.route.name === "templates") {
     loadTemplates();
-    if (state.templateSelectedId) openTemplateDetail(state.templateSelectedId);
+    if (state.templateSelectedId && !state.templateDetail) openTemplateDetail(state.templateSelectedId);
   } else if (state.route.name === "sessions") {
     loadSessions({ folder: state.sessionsFolder });
   } else if (state.route.name === "computer") {
@@ -1240,6 +1265,7 @@ function refreshCurrentView() {
 }
 
 const PALETTE_ITEMS = [
+  { id: "view-today", group: "Tool", label: "Today", hint: "Decisions, work and checks", href: "#/today", minLevel: "chat", keywords: "home daily attention dashboard approvals g t" },
   { id: "view-watch-factory", group: "Tool", label: "Watch factory", hint: "Live agents", href: "#/watch-factory", minLevel: "chat", keywords: "monitor tmux projects live runs demo" },
   { id: "view-chat", group: "Space", label: "Chat", hint: "Quick questions and small jobs", href: "#/", minLevel: "chat", keywords: "messages conversation g c" },
   { id: "view-work", group: "Space", label: "Work", hint: "Coding sessions in your projects", href: "#/work", minLevel: "chat", keywords: "sessions projects agents coding needs you g w" },
@@ -2148,6 +2174,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
   const { name, params } = state.route;
   if (name !== "terminal") detachTerminalObservers();
   if (name !== "work") stopWork();
+  if (name !== "today") stopToday();
   if (name !== "watch-factory") stopWatch();
   const keptSettingsFocus = name === "settings" ? settingsFocusKey(host) : null;
 
@@ -2309,6 +2336,27 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
     });
     const sheet = $("chat-threads-sheet");
     if (sheet && sheet.open) renderChatThreadsSheetBody();
+  } else if (name === "today") {
+    updatePageChrome("Today", "Today");
+    renderToday(host, {
+      onOpenThread: (dot, thread, kind) => {
+        if (state.chatStreaming) {
+          window.location.hash = "#/";
+          announce("Finish the current conversation before switching chats.");
+          return;
+        }
+        openChatThread(dot, thread || DEFAULT_THREAD_ID, kind);
+      },
+      onRequests: setWorkNeedsYouCount,
+      onPending: showChatBadge,
+      onRuns: showRunsBadge,
+      onSessions: (sessions) => { state.workSessionsCache = sessions; },
+      pinned: readStorage("eva.start") === "today",
+      onPin: (pin) => {
+        writeStorage("eva.start", pin ? "today" : "");
+        return readStorage("eva.start") === "today";
+      },
+    });
   } else if (name === "watch-factory") {
     updatePageChrome("Watch factory", "Watch factory");
     renderWatch(host, params || {}, {
@@ -2481,26 +2529,24 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
         state.templatesTab = tab;
         renderCurrentRoute();
       },
-      onSelectTemplate: (id) => openTemplateDetail(id),
+      onSelectTemplate: (id) => {
+        window.location.hash = "#/templates/" + encodeURIComponent(id);
+      },
       onCloseDetail: () => {
-        state.templateSelectedId = "";
-        state.templateDetail = null;
-        state.templateDetailError = "";
-        state.templateInputValues = {};
-        state.templateRenderError = "";
-        state.templateRendered = null;
-        state.templateCopied = false;
-        renderCurrentRoute();
+        window.location.hash = "#/templates";
       },
       onRetry: () => loadTemplates(),
       onRetryDetail: (id) => openTemplateDetail(id),
       onInputChange: (field, value) => {
         state.templateInputValues = { ...state.templateInputValues, [field]: value };
+        state.templateRendered = null;
+        state.templateCopied = false;
       },
       onSubmitRender: (id) => handleRenderTemplate(id),
       onSendToChat: (text) => handleSendTemplateToChat(text),
       onCopyPrompt: (text) => handleCopyTemplatePrompt(text),
       onOpenInFactories: () => handleOpenTemplateInFactories(),
+      onDraftRun: healthHasFeature("run_start") ? draftTemplateRun : null,
       onOpenShowMore: (opener) => openShowMoreDialog(opener),
     });
   } else if (name === "sessions") {
@@ -3066,6 +3112,33 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
     const nextSidebar = host.querySelector(".chat-sidebar");
     if (nextSidebar) nextSidebar.scrollTop = prevSidebarScroll;
   }
+  // Follow a Today link once, when its panel exists. Never steal focus again on refresh.
+  if (name === "factories" && params.focus === "proofs" && !state.proofsLoading && !state.factoriesLoading) {
+    const ledger = $("factory-proof-ledger");
+    if (ledger && (state.proofsData || state.proofsUnavailable || state.proofsError)) {
+      const card = params.proof && [...ledger.querySelectorAll("details[data-proof-id]")]
+        .find(item => item.dataset.proofId === params.proof);
+      if (card) {
+        if (card.hidden) ledger.querySelector('[data-proof-filter="all"]')?.click();
+        card.open = true;
+      }
+      const target = card ? card.querySelector("summary") : ledger;
+      target.tabIndex = card ? 0 : -1;
+      target.focus({ preventScroll: true });
+      target.scrollIntoView({ block: "start" });
+      delete params.focus;
+    }
+  }
+  if (name === "routines" && params.routine && !state.routinesLoading && state.routinesData) {
+    const card = [...host.querySelectorAll("[data-routine-id]")]
+      .find(item => item.dataset.routineId === params.routine);
+    if (card) {
+      const button = card.querySelector(".routine-row-toggle");
+      button?.focus({ preventScroll: true });
+      card.scrollIntoView({ block: "center" });
+      delete params.routine;
+    }
+  }
 }
 
 function focusById(id) {
@@ -3454,9 +3527,12 @@ async function refreshApprovalsBadge() {
   if (state.needsSignIn) return;
   try {
     const aprRes = await fetchApprovals("all");
+    if (state.needsSignIn || state.route.name === "today") return;
+    const previous = JSON.stringify(state.approvals);
     mergeApprovals(aprRes && aprRes.approvals);
-    if (state.route.name === "chat" && !state.chatStreaming) {
-      renderCurrentRoute();
+    // Keep an active editor and its undo history on ordinary background polls.
+    if (state.route.name === "chat" && !state.chatStreaming && previous !== JSON.stringify(state.approvals)) {
+      renderKeepingFocus();
     }
   } catch (_err) {
     // Ignore background badge refresh errors.
@@ -3540,6 +3616,8 @@ function startNewChat(projectId) {
 
 async function loadChatData({ silent = false, refreshOverview = false } = {}) {
   if (state.needsSignIn) return;
+  const review = state.chatReview;
+  state.chatReview = null;
   if (!silent) {
     state.chatLoading = true;
     state.chatError = "";
@@ -3554,7 +3632,7 @@ async function loadChatData({ silent = false, refreshOverview = false } = {}) {
         if (dots.length) {
           state.dots = dots;
           const enabled = dots.filter((d) => d && d.enabled !== false);
-          if (enabled.length && !enabled.some((d) => d.id === state.chatDotId)) {
+          if (!review && enabled.length && !enabled.some((d) => d.id === state.chatDotId)) {
             state.chatDotId = enabled[0].id;
             state.chatThreadId = "";
             state.chatNewDraft = false;
@@ -3566,6 +3644,9 @@ async function loadChatData({ silent = false, refreshOverview = false } = {}) {
       }
     }
 
+    if (review && state.dots.length && !state.dots.some(d => d.id === review.dot && d.enabled !== false)) {
+      throw new Error("This assistant is no longer available.");
+    }
     const [threadsRes, defaultMsgRes, aprRes, lanesSettled, projectsSettled] = await Promise.all([
       fetchThreads(state.chatDotId, { limit: THREADS_LIMIT }),
       fetchMessages(state.chatDotId, ""),
@@ -3595,7 +3676,7 @@ async function loadChatData({ silent = false, refreshOverview = false } = {}) {
     if (!state.firstStepsChecked && !state.needsSignIn) {
       state.firstStepsChecked = true;
       if (
-        state.route.name === "chat" &&
+        state.route.name === "chat" && !review && state.route.params.focus !== "approvals" &&
         !state.firstStepsSkipped &&
         !state.lanesUnavailable &&
         state.lanesData &&
@@ -3643,7 +3724,9 @@ async function loadChatData({ silent = false, refreshOverview = false } = {}) {
       serverMsgs = [];
     } else {
       const hasSelectedThread =
-        (state.chatThreadId === DEFAULT_THREAD_ID && state.chatHasDefaultMessages) ||
+        // A live request from the daemon can be older than the first page of history.
+        (review && review.dot === state.chatDotId && review.thread === state.chatThreadId) ||
+        state.chatThreadId === DEFAULT_THREAD_ID ||
         threads.some((t) => t.id === state.chatThreadId);
       if (!hasSelectedThread) {
         if (threads.length && threads[0].id) {
@@ -3839,14 +3922,26 @@ async function loadChatData({ silent = false, refreshOverview = false } = {}) {
     state.chatLoading = false;
     if (!state.needsSignIn && state.route.name === "chat") {
       renderCurrentRoute();
+      if (review?.kind === "tool" && review.dot === state.chatDotId && review.thread === state.chatThreadId) {
+        const card = document.querySelector('.chat-thread .approval-card[data-approval-status="pending"]');
+        if (card) card.scrollIntoView({ block: "nearest" });
+        else if (!state.chatError) {
+          const message = "No active tool request was found in this chat. Refresh Today to check again.";
+          document.querySelector(".chat-thread")?.append(notice("info", message));
+          announce(message);
+        }
+      } else if (state.route.params.focus === "approvals") {
+        if ($("chat-approvals")) scrollToApprovals();
+        else document.querySelector(".chat-thread .approval-card")?.scrollIntoView({ block: "nearest" });
+      }
     }
   }
 }
 
-function stopChatStream() {
+function stopChatStream({ notify = true } = {}) {
   const dotId = state.chatDotId || "eva";
   const threadId = state.chatThreadId || "";
-  if (state.chatStreaming && healthHasFeature("chat_stop")) {
+  if (notify && state.chatStreaming && healthHasFeature("chat_stop")) {
     stopChat(dotId, threadId).catch(() => {});
   }
   if (state.chatAbort) {
@@ -3858,9 +3953,9 @@ function stopChatStream() {
 async function sendChatMessage(rawText) {
   const text = String(rawText || "").trim();
   if (!text || state.chatStreaming || state.needsSignIn) return;
-  if (text === "/watch-factory") {
+  if (text === "/watch-factory" || text === "/today") {
     state.chatDraft = "";
-    window.location.hash = "#/watch-factory";
+    window.location.hash = "#" + text;
     return;
   }
 
@@ -4408,14 +4503,17 @@ async function handleDecideApproval(id, decision, note = "", overrides = null, o
   }
 }
 
-function openChatThread(agentId, threadId) {
+function openChatThread(agentId, threadId, reviewKind = "") {
   const targetDot = String(agentId || "eva").trim() || "eva";
   const targetThread = String(threadId || "").trim();
   stopChatStream();
   state.chatDotId = targetDot;
   state.chatThreadId = targetThread;
+  state.chatReview = reviewKind ? { kind: reviewKind, dot: targetDot, thread: targetThread } : null;
   state.chatNewDraft = false;
   state.chatLoaded = false;
+  state.activeTurnApprovalId = "";
+  state.chatPendingQuestions = [];
   state.chatMessages = [];
   sessionAllowsSeq += 1;
   state.chatSessionAllows = [];
@@ -4931,21 +5029,31 @@ async function loadTemplates({ silent = false } = {}) {
   }
 }
 
-async function openTemplateDetail(id) {
-  const cleanId = String(id || "").trim();
-  if (!cleanId || state.needsSignIn) return;
-  state.templateSelectedId = cleanId;
-  state.templateDetailLoading = true;
+let templateRevision = 0;
+function clearTemplateDetail() {
+  templateRevision += 1;
+  state.templateSelectedId = "";
+  state.templateDetailLoading = false;
+  state.templateRendering = false;
   state.templateDetailError = "";
   state.templateDetail = null;
   state.templateInputValues = {};
   state.templateRenderError = "";
   state.templateRendered = null;
   state.templateCopied = false;
+}
+
+async function openTemplateDetail(id) {
+  const cleanId = String(id || "").trim();
+  if (!cleanId || state.needsSignIn) return;
+  clearTemplateDetail();
+  const revision = templateRevision;
+  state.templateSelectedId = cleanId;
+  state.templateDetailLoading = true;
   if (state.route.name === "templates") renderCurrentRoute();
   try {
     const detail = await fetchLocalTemplate(cleanId);
-    if (state.templateSelectedId !== cleanId) return;
+    if (revision !== templateRevision) return;
     state.templateDetail = detail;
     const initialValues = {};
     if (detail && Array.isArray(detail.inputs)) {
@@ -4960,10 +5068,10 @@ async function openTemplateDetail(id) {
     state.templateDetailError = "";
   } catch (err) {
     if (err && err.unauthorized) return;
-    if (state.templateSelectedId !== cleanId) return;
+    if (revision !== templateRevision) return;
     state.templateDetailError = (err && err.message) || "Could not load template details.";
   } finally {
-    if (state.templateSelectedId === cleanId) {
+    if (revision === templateRevision) {
       state.templateDetailLoading = false;
       if (!state.needsSignIn && state.route.name === "templates") {
         renderCurrentRoute();
@@ -4974,24 +5082,28 @@ async function openTemplateDetail(id) {
 
 async function handleRenderTemplate(id) {
   const cleanId = String(id || state.templateSelectedId || "").trim();
-  if (!cleanId || state.templateRendering || state.needsSignIn) return;
+  if (!cleanId || cleanId !== state.templateSelectedId || state.templateRendering || state.needsSignIn) return;
+  const inputs = state.templateInputValues;
+  const revision = templateRevision;
   state.templateRendering = true;
   state.templateRenderError = "";
   state.templateCopied = false;
   if (state.route.name === "templates") renderCurrentRoute();
   try {
-    const res = await renderLocalTemplate(cleanId, state.templateInputValues || {});
+    const res = await renderLocalTemplate(cleanId, inputs);
+    if (revision !== templateRevision || state.templateInputValues !== inputs) return;
     state.templateRendered = res;
     state.templateRenderError = "";
     announce("Prompt ready.");
   } catch (err) {
     if (err && err.unauthorized) return;
+    if (revision !== templateRevision || state.templateInputValues !== inputs) return;
     state.templateRendered = null;
     state.templateRenderError = (err && err.message) || "Could not render this template.";
   } finally {
-    state.templateRendering = false;
-    if (!state.needsSignIn && state.route.name === "templates") {
-      renderCurrentRoute();
+    if (revision === templateRevision) {
+      state.templateRendering = false;
+      if (!state.needsSignIn && state.route.name === "templates") renderCurrentRoute();
     }
   }
 }
@@ -5037,6 +5149,18 @@ function handleOpenTemplateInFactories() {
   window.location.hash = "#/factories";
 }
 
+// Keep the prompt in memory. Start with a new folder choice and the review-first mode.
+function draftTemplateRun(text) {
+  if (!text || text !== state.templateRendered?.rendered || state.needsSignIn) return;
+  if (state.newRun.busy || state.newRun.task.trim()) {
+    state.templateRenderError = "There’s already a draft in Runs. Finish or clear it first, or copy this prompt.";
+    renderCurrentRoute();
+    return;
+  }
+  state.newRun = { ...newRunDefaults(), task: text, open: true };
+  window.location.hash = "#/runs";
+}
+
 // --- Code factories ---
 
 function resetFactoryWizard(open = false) {
@@ -5077,20 +5201,23 @@ function defaultFactoryNameFromFolder(folder) {
   return seg.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "my-factory";
 }
 
+let proofsSeq = 0;
 async function loadProofs({ silent = false } = {}) {
   if (state.needsSignIn) return;
+  const seq = ++proofsSeq;
+  state.proofsLoading = true;
   if (!silent) {
-    state.proofsLoading = true;
     state.proofsError = "";
     if (state.route.name === "factories") renderCurrentRoute();
   }
   try {
     const data = await fetchLocalProofs();
+    if (seq !== proofsSeq) return;
     state.proofsUnavailable = false;
     state.proofsData = data || { proofs: [] };
     state.proofsError = "";
   } catch (err) {
-    if (err && err.unauthorized) return;
+    if (seq !== proofsSeq || err?.unauthorized) return;
     if (err && err.status === 404) {
       state.proofsUnavailable = true;
       state.proofsData = null;
@@ -5099,8 +5226,10 @@ async function loadProofs({ silent = false } = {}) {
       state.proofsError = (err && err.message) || "Could not load proof records.";
     }
   } finally {
-    state.proofsLoading = false;
-    if (!state.needsSignIn && state.route.name === "factories") renderCurrentRoute();
+    if (seq === proofsSeq) {
+      state.proofsLoading = false;
+      if (!state.needsSignIn && state.route.name === "factories") renderCurrentRoute();
+    }
   }
 }
 
@@ -8073,8 +8202,12 @@ async function handleFirstStepsLiveCheck() {
 
 function handleRouteChange({ moveFocus = true } = {}) {
   state.route = parseHash(window.location.hash);
+  if (state.route.name === "templates" && state.route.params.id !== state.templateSelectedId) clearTemplateDetail();
   if (state.route.name !== "settings") stopPhonePairTimers();
   if (state.needsSignIn) return;
+  // The first Build render can contain a previous ledger. Follow a deep link
+  // only once the request for this visit settles, even on a silent refresh.
+  if (state.route.name === "factories" && state.route.params.focus === "proofs") state.proofsLoading = true;
   renderCurrentRoute({ moveFocus });
 
   if (state.route.name === "first-steps") {
@@ -8092,10 +8225,11 @@ function handleRouteChange({ moveFocus = true } = {}) {
     refreshWorkNeedsYou();
   } else if (state.route.name === "templates") {
     loadTemplates({ silent: Boolean(state.templatesData) });
-    if (state.route.params && state.route.params.id) {
+    if (state.route.params.id && !state.templateDetail && !state.templateDetailLoading) {
       openTemplateDetail(state.route.params.id);
     }
   } else if (state.route.name === "runs") {
+    if (state.newRun.open) loadNewRunChoices();
     loadRuns({ silent: Boolean(state.runsData && !state.runsData._fromOverview) });
   } else if (state.route.name === "run-detail") {
     loadRunDetail(state.route.params.id, {
@@ -8169,8 +8303,7 @@ function wireShellControls() {
     // page keeps its own sentence about the code or token just tried, and a sign-in still
     // under way keeps its token.
     if (state.needsSignIn) return;
-    clearToken();
-    showSignIn("Your session token was not accepted. Sign in again.");
+    performSignOut({ expired: true });
   });
 
   $("theme-toggle").addEventListener("click", cycleTheme);
@@ -8335,7 +8468,7 @@ function wireShellControls() {
     const key = String(event.key || "").toLowerCase();
     const now = Date.now();
     if (spaceChordAt && now - spaceChordAt < 1200) {
-      const target = { c: "#/", w: "#/work", b: "#/factories" }[key];
+      const target = { t: "#/today", c: "#/", w: "#/work", b: "#/factories" }[key];
       spaceChordAt = 0;
       if (target) {
         event.preventDefault();
@@ -8474,9 +8607,12 @@ function openPairLink() {
   return false;
 }
 
-function performSignOut() {
+function performSignOut({ expired = false } = {}) {
+  state.needsSignIn = true;
   stopWatch();
-  stopChatStream();
+  stopToday();
+  clearTemplateDetail();
+  stopChatStream({ notify: !expired });
   stopWork();
   setWorkNeedsYouCount(0);
   state.workSessionsCache = [];
@@ -8484,6 +8620,8 @@ function performSignOut() {
   clearArtifactCache();
   clearToken();
   state.runsData = null;
+  showRunsBadge([]);
+  state.projects = null;
   state.detailRun = null;
   state.expandedRunTasks = {};
   state.newRun = newRunDefaults();
@@ -8510,6 +8648,11 @@ function performSignOut() {
   state.routineActionErrorsById = {};
   state.factoriesData = null;
   state.factoriesError = "";
+  proofsSeq++;
+  state.proofsLoading = false;
+  state.proofsUnavailable = false;
+  state.proofsData = null;
+  state.proofsError = "";
   state.factoriesActionErrorsByName = {};
   resetFactoryWizard(false);
   state.factoryGraphName = "";
@@ -8527,6 +8670,7 @@ function performSignOut() {
   state.chatNewDraft = false;
   state.dots = [];
   state.chatLoaded = false;
+  state.chatReview = null;
   state.approvals = [];
   state.activeTurnApprovalId = "";
   state.decidingApprovalId = "";
@@ -8642,7 +8786,11 @@ function performSignOut() {
   closeBringChatDialog({ restoreFocus: false });
   closeShowMoreDialog({ restoreFocus: false });
   closeCommandPalette({ restoreFocus: false });
-  showSignIn();
+  paletteFiltered = [];
+  $("cmd-palette-input").value = "";
+  clear($("cmd-palette-list"));
+  clear($("main-content"));
+  showSignIn(expired ? "Your session token was not accepted. Sign in again." : "");
 }
 
 function startPolling() {
@@ -8651,12 +8799,9 @@ function startPolling() {
     if (document.hidden) return;
     checkHealthVersion();
     if (state.needsSignIn) return;
-    if (state.route.name === "chat") {
+    if (state.route.name === "today") return; // Owns one cancellable refresh while visible.
+    if (state.route.name === "chat" || state.route.name === "runs") {
       loadRuns({ silent: true });
-      refreshApprovalsBadge();
-    } else if (state.route.name === "runs") {
-      loadRuns({ silent: true });
-      refreshApprovalsBadge();
     } else if (state.route.name === "run-detail" && state.route.params.id) {
       loadRunDetail(state.route.params.id, { silent: true });
     } else if (state.route.name === "routines" && !state.routinesUnavailable) {
@@ -8669,10 +8814,10 @@ function startPolling() {
       if (hasRunning) {
         loadRoutines({ silent: true });
       }
-      refreshApprovalsBadge();
-    } else {
-      refreshApprovalsBadge();
     }
+    // Outside Chat only a count is needed. Avoid building cards or walking
+    // project folders in the background when the compact endpoint is available.
+    if (state.route.name === "chat" || !healthHasFeature("today")) refreshApprovalsBadge();
     refreshWorkNeedsYou();
   }, 10000);
 }
@@ -8695,6 +8840,9 @@ async function boot() {
   // First of all: a connect link's one-time code leaves the address before anything else reads it.
   const openedPairLink = takePairCodeFromHash();
   if (!openedPairLink) restoreBookmark();
+  if (!openedPairLink && !location.hash && readStorage("eva.start") === "today") {
+    history.replaceState(null, "", "#/today");
+  }
   // Installed clients can still receive a click from the root notification worker.
   if (navigator.serviceWorker) {
     navigator.serviceWorker.addEventListener("message", (event) => {

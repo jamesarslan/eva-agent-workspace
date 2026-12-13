@@ -1,7 +1,10 @@
 (() => {
   const root = document.documentElement;
   const system = matchMedia("(prefers-color-scheme: dark)");
-  const apply = dark => { root.dataset.theme = dark ? "dark" : "light"; };
+  const apply = dark => {
+    root.dataset.theme = dark ? "dark" : "light";
+    document.getElementById("theme")?.setAttribute("aria-label", dark ? "Use light theme" : "Use dark theme");
+  };
   let saved = null;
   try { saved = localStorage.getItem("eva-site-theme"); } catch { /* Local storage is optional. */ }
   apply(saved ? saved === "dark" : system.matches);
@@ -11,6 +14,7 @@
     const byId = id => document.getElementById(id);
     const toggle = byId("theme");
     if (toggle) {
+      apply(root.dataset.theme === "dark");
       toggle.hidden = false;
       toggle.addEventListener("click", () => {
         apply(root.dataset.theme !== "dark");
@@ -24,6 +28,137 @@
     }
     window.addEventListener("hashchange", reveal);
     reveal();
+
+    const contents = document.querySelector(".contents");
+    if (contents) {
+      const links = Array.from(contents.querySelectorAll("a"));
+      const sections = links.map(link => byId(link.hash.slice(1)));
+      let current;
+      const markSection = () => {
+        const atEnd = scrollY + innerHeight >= root.scrollHeight - 1;
+        let index = sections.findIndex(section => section.getBoundingClientRect().bottom > 64);
+        // The last sections can share the same scroll position on a tall screen.
+        if (atEnd) {
+          const linked = links.findIndex(link => link.hash === location.hash);
+          index = linked >= 0 && sections[linked].getBoundingClientRect().top >= 0 ? linked : links.length - 1;
+        }
+        const active = links[index];
+        if (active === current) return;
+        current?.removeAttribute("aria-current");
+        active?.setAttribute("aria-current", "location");
+        current = active;
+      };
+      for (const event of ["load", "resize", "scroll", "hashchange"]) {
+        window.addEventListener(event, markSection, {passive: true});
+      }
+      markSection();
+    }
+
+    // Keep commands as plain text. The guide still works without clipboard access.
+    if (navigator.clipboard?.writeText) {
+      document.querySelectorAll("pre.copyable").forEach(box => {
+        const code = box.querySelector("code");
+        const copy = document.createElement("button");
+        copy.className = "copy";
+        copy.textContent = "Copy";
+        copy.setAttribute("aria-live", "polite");
+        let reset;
+        copy.addEventListener("click", async () => {
+          try {
+            await navigator.clipboard.writeText(code.textContent);
+            copy.textContent = "Copied";
+          } catch {
+            window.getSelection()?.selectAllChildren(code);
+            copy.textContent = "Copy manually";
+          }
+          clearTimeout(reset);
+          reset = setTimeout(() => { copy.textContent = "Copy"; }, 2300);
+        });
+        box.append(copy);
+      });
+    }
+
+    const tabs = Array.from(document.querySelectorAll(".tabs a"));
+    if (tabs.length) {
+      const panels = tabs.map(tab => byId(tab.hash.slice(1)));
+      const select = (index, focus) => {
+        tabs.forEach((tab, i) => {
+          tab.tabIndex = i === index ? 0 : -1;
+          tab.setAttribute("aria-selected", i === index);
+          panels[i].hidden = i !== index;
+        });
+        if (focus) {
+          tabs[index].focus({preventScroll: true});
+          history.replaceState(null, "", tabs[index].hash);
+        }
+      };
+      const list = document.querySelector(".tabs");
+      list.setAttribute("role", "tablist");
+      tabs.forEach((tab, i) => {
+        tab.id = "tab-" + panels[i].id;
+        tab.setAttribute("role", "tab");
+        tab.setAttribute("aria-controls", panels[i].id);
+        panels[i].setAttribute("role", "tabpanel");
+        panels[i].setAttribute("aria-labelledby", tab.id);
+      });
+      list.addEventListener("keydown", event => {
+        const i = tabs.indexOf(event.target);
+        const keys = {
+          ArrowRight: (i + 1) % tabs.length, ArrowLeft: (i + tabs.length - 1) % tabs.length,
+          Home: 0, End: tabs.length - 1, " ": i
+        };
+        if (Object.hasOwn(keys, event.key)) {
+          event.preventDefault();
+          select(keys[event.key], true);
+        }
+      });
+      document.querySelector(".tour").addEventListener("click", event => {
+        const link = event.target.closest("a");
+        if (!link || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        const i = tabs.findIndex(tab => tab.href === link.href);
+        if (i < 0) return;
+        event.preventDefault();
+        select(i, true);
+        if (!list.contains(link)) list.scrollIntoView({block: "nearest"});
+      });
+      function showLinkedStep() {
+        const index = tabs.findIndex(tab => tab.hash === location.hash);
+        if (index >= 0) {
+          select(index, false);
+          panels[index].scrollIntoView();
+        }
+      }
+      select(0, false);
+      showLinkedStep();
+      window.addEventListener("hashchange", showLinkedStep);
+
+      // Simulated choices are local to the page and never call a service.
+      const decision = byId("decision");
+      const result = byId("decision-result");
+      const outcomes = {
+        allow: "The test ran once and failed. It expected Friday but got Thursday. The agent can now investigate the date conversion.",
+        deny: "The command didn’t run. Ask the agent to explain the test or suggest a smaller check.",
+        reset: result.textContent
+      };
+      decision.hidden = false;
+      decision.addEventListener("click", event => {
+        const choice = event.target.dataset.choice;
+        if (!choice) return;
+        for (const button of decision.children) {
+          const reset = button.dataset.choice === "reset";
+          button.hidden = reset ? choice === "reset" : choice !== "reset";
+        }
+        decision.querySelector("button:not([hidden])").focus();
+        result.textContent = outcomes[choice];
+      });
+      const trigger = byId("trigger");
+      trigger.hidden = false;
+      trigger.addEventListener("change", event => {
+        byId("routine-command").textContent = 'eva routines add "' + event.target.value + '"';
+        const copy = byId("routines").querySelector(".copy");
+        if (copy) copy.textContent = "Copy";
+      });
+    }
 
     const player = byId("watch-factory");
     if (!player) return;
@@ -62,6 +197,7 @@
       });
     }
     function seek(index) {
+      if (index < 0 || index >= steps.length) return;
       film.pause();
       render(index);
       // Pause on the handoff so both participants are easy to see.
@@ -91,6 +227,9 @@
     document.addEventListener("visibilitychange", () => { if (document.hidden) film.pause(); });
     render(0);
     updatePlay();
+    // Only replace the browser's controls once the interactive player is ready.
+    film.controls = false;
+    player.querySelector(".exchange").hidden = false;
     player.querySelector(".controls").hidden = false;
   });
 })();

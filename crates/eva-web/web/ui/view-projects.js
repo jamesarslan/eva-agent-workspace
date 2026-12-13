@@ -190,7 +190,7 @@ function buildGroup({
     class: "chat-threads-list",
     id: listId,
     hidden: folded,
-    attrs: { role: "list", "aria-label": "Chats in " + title },
+    attrs: { role: "group", "aria-label": "Chats in " + title },
   });
   if (items.length) {
     for (const item of items) list.append(renderItem(item));
