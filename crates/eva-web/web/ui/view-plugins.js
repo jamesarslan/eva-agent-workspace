@@ -139,7 +139,7 @@ function buildPluginAccountForm({
   };
 
   const form = el("form", {
-    class: "plugin-setup-form",
+    class: "plugin-setup-form wrap",
     attrs: {
       "data-plugin-account-form": isEdit ? existingAccount.id : plugin.id,
       novalidate: "",
@@ -167,7 +167,10 @@ function buildPluginAccountForm({
         }
         const cleanFields = {};
         for (const [k, v] of Object.entries(state.fields || {})) {
-          if (typeof v === "string" && v.trim()) cleanFields[k] = v.trim();
+          // Omitting a saved setting keeps it. Only an explicit edit can clear it.
+          if (typeof v === "string" && (v.trim() || state.clearedFields?.has(k))) {
+            cleanFields[k] = v.trim();
+          }
         }
         const cleanSecrets = {};
         for (const [k, v] of Object.entries(state.secrets || {})) {
@@ -257,6 +260,11 @@ function buildPluginAccountForm({
             state.secrets = { ...(state.secrets || {}), [field.key]: ev.target.value };
           } else {
             state.fields = { ...(state.fields || {}), [field.key]: ev.target.value };
+            if (!field.required && existingAccount?.fields?.[field.key]?.trim()) {
+              state.clearedFields ??= new Set();
+              if (ev.target.value.trim()) state.clearedFields.delete(field.key);
+              else state.clearedFields.add(field.key);
+            }
           }
           notify();
         },
