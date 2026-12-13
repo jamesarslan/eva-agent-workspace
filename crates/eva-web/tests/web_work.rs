@@ -1159,6 +1159,17 @@ fn work_hub_projects_launcher_and_options_in_headless_browser() {
       issues.push("preset line should say what the preset uses: " + textOf("#work-launch-preset-uses"));
     }
     if (launchDlg.querySelector("[data-work-ceiling-hint]")) issues.push("the old ceiling hint should be gone");
+    // The saved OMP preset wins above. Switching to Eva must pick its active
+    // connection, even with no previous Eva sessions and the auto preset first.
+    launchDlg.querySelector('[data-harness="eva"]')?.click();
+    if (launchDlg.querySelector("#work-launch-preset")?.value !== "lane:free" ||
+        !textOf("#work-launch-preset-uses").includes("openrouter/free")) {
+      issues.push("Eva Native should use its active connection");
+    }
+    if (!textOf("#work-harness-hint").includes("Text replies only") ||
+        !launchDlg.querySelector('#work-harness-hint a[href="#/"]')) {
+      issues.push("Eva Native should explain how to open Chat for tools");
+    }
     launchDlg.querySelector('[data-harness="freehand"]')?.click();
     await waitForState(
       () => {

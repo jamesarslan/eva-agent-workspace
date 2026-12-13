@@ -19,11 +19,11 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
-use crate::config::EvaConfig;
+use crate::config::{ChatEngine, EvaConfig};
 use crate::db::now_iso;
 use crate::projects;
 use crate::work_sessions::{
-    db_list_profiles, inspect_git_status, status_is_live, CreateWorkSessionRequest,
+    db_list_profiles, eva_work_lanes, inspect_git_status, status_is_live, CreateWorkSessionRequest,
     WorkSessionError, WorkSessionEvent, WorkSessionManager,
 };
 
@@ -154,6 +154,40 @@ fn map_err(err: WorkSessionError) -> Response {
     }
 }
 
+// Only send display metadata to the browser. A Lane also contains its resolved
+// credentials and provider address, neither of which belongs in a Work preset.
+fn eva_model_presets(cfg: &EvaConfig) -> Vec<eva_local::presets::HarnessPreset> {
+    use crate::router::LaneKind;
+    eva_work_lanes(cfg)
+        .enumerate()
+        .filter_map(|(index, lane)| {
+            let model = match &lane.kind {
+                LaneKind::OpenAi { model, .. } | LaneKind::Vertex { model, .. } => model,
+                LaneKind::Cli { .. } => return None,
+            };
+            let label = lane.display_label(&lane.id);
+            Some(eva_local::presets::HarnessPreset {
+                id: format!("eva:lane:{}", lane.id),
+                name: format!("lane:{}", lane.id),
+                label: if label == model.as_str() {
+                    label.to_string()
+                } else {
+                    format!("{label} ({model})")
+                },
+                harness: "eva".into(),
+                source: "eva_lane".into(),
+                provider: Some("eva".into()),
+                model: Some(model.clone()),
+                thinking_level: None,
+                auth_kind: None,
+                ready: true,
+                active: index == 0,
+                detail: format!("Uses {model} for this session. Eva will only use this connection."),
+            })
+        })
+        .collect()
+}
+
 /// `GET /api/local/presets`
 ///
 /// The harness report plus `trust_modes`: each trust mode with its label, a one-line
@@ -163,9 +197,19 @@ async fn api_presets(State(st): State<WorkSessionsApiState>, headers: HeaderMap)
         return r;
     }
     match tokio::task::spawn_blocking(eva_local::presets::discover_presets).await {
-        Ok(report) => {
+        Ok(mut report) => {
+            let native = eva_model_presets(&st.cfg);
+            let prefer_eva = !native.is_empty() && st.cfg.effective_chat_engine() == ChatEngine::Harness;
+            if let Some(auto) = report.presets.iter_mut().find(|p| p.id == "eva:local") {
+                auto.label = "Follow Eva’s model order".into();
+                auto.detail = "Eva can try the next model in Settings if the first one cannot answer.".into();
+            }
+            report.presets.extend(native);
             let mut body = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
             if let Some(obj) = body.as_object_mut() {
+                if prefer_eva {
+                    obj.insert("preferred_harness".to_string(), json!("eva"));
+                }
                 obj.insert(
                     "trust_modes".to_string(),
                     json!(crate::work_policy::trust_mode_options(st.manager.current_work_level())),
@@ -765,6 +809,55 @@ mod tests {
     use crate::work_sessions::{PendingApproval, PendingQuestion};
     use std::path::PathBuf;
     use uuid::Uuid;
+
+    #[test]
+    fn eva_work_presets_use_ready_models_in_the_owners_order_without_connection_details() {
+        let mut cfg: EvaConfig = toml::from_str(r#"
+            [[lanes]]
+            id = "tool"
+            kind = "openai"
+            purposes = ["fast_tool"]
+            [[lanes]]
+            id = "unavailable"
+            kind = "openai"
+            api_key_env = "EXAMPLE_UNSET"
+            [[lanes]]
+            id = "vendor"
+            kind = "cli"
+            bin = "example"
+            [[lanes]]
+            id = "local"
+            kind = "openai"
+            model = "local-model"
+            base_url = "http://127.0.0.1:8080/v1"
+            [[lanes]]
+            id = "free"
+            label = "OpenRouter Free"
+            kind = "openai"
+            model = "openrouter/free"
+            base_url = "https://example.com/v1"
+            api_key_env = "EXAMPLE_KEY"
+        "#).unwrap();
+        cfg.resolve_lane_keys_with(
+            |name| (name == "EXAMPLE_KEY").then(|| "example-test-value".into()),
+            &eva_plugins::MemoryVault::new(),
+        );
+        cfg.lane_choice.set(Some(crate::config::LaneChoice {
+            order: vec!["free".into()],
+            ..Default::default()
+        }));
+        let entries = eva_model_presets(&cfg);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "lane:free");
+        assert_eq!(entries[0].model.as_deref(), Some("openrouter/free"));
+        assert!(entries[0].active && entries[0].ready);
+        assert_eq!(entries[1].name, "lane:local");
+        assert!(!entries[1].active);
+        let report = serde_json::to_string(&entries).unwrap();
+        for private in ["example-test-value", "EXAMPLE_KEY", "example.com", "127.0.0.1"] {
+            assert!(!report.contains(private));
+        }
+    }
 
     struct TempDir(PathBuf);
     impl TempDir {

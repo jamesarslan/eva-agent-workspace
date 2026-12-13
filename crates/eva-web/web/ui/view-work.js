@@ -41,6 +41,7 @@ const COMMAND_PREVIEW_CHARS = 360;
 const OUTPUT_MAX_CHARS = 6000;
 
 const HARNESS_CHOICES = [
+  { id: "eva", label: "Eva Native" },
   { id: "omp", label: "OMP" },
   { id: "freehand", label: "FreeHand" },
   { id: "claude", label: "Claude Code" },
@@ -175,7 +176,7 @@ function harnessLabel(raw) {
     case "codex":
       return "Codex";
     case "eva":
-      return "Eva Built-in";
+      return "Eva Native";
     default:
       return raw ? String(raw) : "Agent";
   }
@@ -250,10 +251,16 @@ function sandboxBackendLine(sandbox) {
   return reason ? "The sandbox is not available: " + reason : "The sandbox is not available on this computer.";
 }
 
+function workPresetLabel(session) {
+  const preset = session.preset || "";
+  if (session.harness !== "eva") return preset;
+  return presetsForHarness("eva").find((p) => p.name === preset)?.label || preset.replace(/^lane:/, "");
+}
+
 function profileSummary(profile) {
   if (!profile || typeof profile !== "object") return "";
   const parts = [harnessLabel(profile.harness)];
-  if (profile.preset) parts.push(profile.preset);
+  if (profile.preset) parts.push(workPresetLabel(profile));
   parts.push(trustLabel(profile.trust_mode));
   return parts.join(" · ");
 }
@@ -329,7 +336,7 @@ function presetUsesLine(p) {
   }
   if (harness === "claude") return "Uses your Claude Code sign-in on this computer.";
   if (harness === "codex") return "Uses your Codex sign-in on this computer.";
-  if (harness === "eva") return "Uses Eva's own models.";
+  if (harness === "eva") return p.detail || "Uses Eva's own models.";
   return p.detail || "";
 }
 
@@ -704,7 +711,7 @@ function sessionPreview(slots, s) {
     if (value) details.append(el("div", {}, el("dt", { text: key }), el("dd", { text: value })));
   };
   fact("Agent", harnessLabel(s.harness));
-  if (s.preset && s.preset !== "default") fact("Preset", s.preset);
+  if (s.preset && s.preset !== "default") fact("Preset", workPresetLabel(s));
   fact("Changes", s.sandbox_enabled ? "Sandboxed" : s.worktree ? "Host · worktree" : "Host");
   if (queue) fact("Queued", plural(queue, "message", "messages"));
   if (requests.length) fact("Waiting", plural(requests.length, "request", "requests"));
@@ -1315,7 +1322,9 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "") {
   const initProj = findProject();
   const initProf = initProj && initProj.last_profile ? initProj.last_profile : null;
 
-  let selectedHarness = initProf && initProf.harness ? String(initProf.harness).toLowerCase() : "omp";
+  const defaultHarness = () => state.presets?.preferred_harness === "eva" ? "eva" : "omp";
+  let selectedHarness = String(initProf?.harness || defaultHarness()).toLowerCase();
+  let modelTouched = false;
   let selectedPreset = initProf && initProf.preset ? String(initProf.preset) : "";
   let savedTrust = initProf && initProf.trust_mode ? String(initProf.trust_mode).toLowerCase() : "";
   let selectedTrust = defaultTrust(savedTrust);
@@ -1343,7 +1352,8 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "") {
           const p = findProject();
           // A different folder must never inherit a one-off agent or trust override.
           const profile = p?.last_profile || {};
-          selectedHarness = String(profile.harness || "omp").toLowerCase();
+          modelTouched = false;
+          selectedHarness = String(profile.harness || defaultHarness()).toLowerCase();
           selectedPreset = String(profile.preset || "");
           savedTrust = String(profile.trust_mode || "").toLowerCase();
           advisorCheck.checked = advisor = Boolean(profile.advisor);
@@ -1366,9 +1376,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "") {
   });
   const harnessHint = el("span", { class: "hint", id: "work-harness-hint" });
   harnessGroup.setAttribute("aria-describedby", harnessHint.id);
-  const harnessList = HARNESS_CHOICES.slice();
-  if (projects.some((p) => p.last_profile?.harness === "eva")) harnessList.push({ id: "eva", label: "Eva Built-in" });
-  const harnessBtns = harnessList.map((h) => {
+  const harnessBtns = HARNESS_CHOICES.map((h) => {
     const btn = el("button", {
       class: "seg-btn",
       type: "button",
@@ -1376,6 +1384,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "") {
       attrs: { "data-harness": h.id, "aria-pressed": selectedHarness === h.id ? "true" : "false" },
       on: {
         click: () => {
+          modelTouched = true;
           selectedHarness = h.id;
           selectedPreset = "";
           syncHarnessButtons();
@@ -1388,11 +1397,20 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "") {
   });
 
   function syncHarnessButtons() {
+    advisorCheck.disabled = selectedHarness === "eva";
+    advisorCheck.checked = !advisorCheck.disabled && advisor;
     harnessHint.textContent = selectedHarness === "omp"
       ? "Queue a follow-up or steer the current turn."
       : selectedHarness === "freehand"
         ? "Queue a follow-up or interrupt the current turn to change direction."
         : "";
+    if (selectedHarness === "eva") {
+      harnessHint.append(
+        "Text replies only, one message at a time. For file edits and tools, ",
+        el("a", { href: "#/", text: "open Chat", on: { click: () => dialog.close() } }),
+        " and choose this project.",
+      );
+    }
     harnessHint.hidden = !harnessHint.textContent;
     for (const btn of harnessBtns) {
       btn.setAttribute("aria-pressed", btn.dataset.harness === selectedHarness ? "true" : "false");
@@ -1404,6 +1422,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "") {
     attrs: { "aria-describedby": "work-launch-preset-uses" },
     on: {
       change: (ev) => {
+        modelTouched = true;
         selectedPreset = ev.target.value;
         syncPresetDetail();
       },
@@ -1422,6 +1441,16 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "") {
   function syncPresets() {
     clear(presetSelect);
     const list = presetsForHarness(selectedHarness);
+    if (selectedHarness === "eva" && selectedPreset.startsWith("lane:") && !list.some((p) => p.name === selectedPreset)) {
+      // Never silently switch a saved or explicitly chosen model to another provider.
+      presetSelect.append(el("option", {
+        value: selectedPreset, selected: true, disabled: true, text: selectedPreset.slice(5) + " (unavailable)",
+      }));
+      for (const p of list) presetSelect.append(el("option", { value: p.name, text: p.label || p.name }));
+      presetHint.textContent = "Choose an available model before starting this session.";
+      presetHint.hidden = false;
+      return;
+    }
     if (!list.length) {
       presetSelect.append(el("option", { value: "default", text: "Default" }));
       selectedPreset = "default";
@@ -1608,7 +1637,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "") {
               harness: selectedHarness,
               preset: selectedPreset,
               trust_mode: selectedTrust,
-              advisor,
+              advisor: !advisorCheck.disabled && advisor,
               worktree,
             };
             const promptText = promptInput.value.trim();
@@ -1726,6 +1755,11 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "") {
       if (!res) return;
       state.presets = res;
       if (dialog.open && !submitting) {
+        if (!modelTouched && !findProject()?.last_profile?.harness) {
+          selectedHarness = defaultHarness();
+          selectedPreset = "";
+          syncHarnessButtons();
+        }
         syncPresets();
         if (!trustTouched) selectedTrust = defaultTrust(savedTrust);
         buildTrustOptions();
@@ -3028,7 +3062,7 @@ function renderSessionHeader() {
       bits.push(el("span", { text: s.project_name }));
     }
     bits.push(el("span", { text: harnessLabel(s.harness) }));
-    if (s.preset) bits.push(el("span", { text: s.preset }));
+    if (s.preset) bits.push(el("span", { text: workPresetLabel(s) }));
     bits.push(el("span", { text: trustLabel(s.trust_mode) }));
     bits.push(el("span", { text: s.sandbox_enabled ? "Sandboxed" : "Host" }));
     bits.push(watchLink(s.project_id));
@@ -3954,7 +3988,7 @@ function renderSidePane() {
         ["Project", s.project_name || "—"],
         ["Folder", el("span", { class: "mono", text: s.cwd || "—" })],
         ["Agent", harnessLabel(s.harness)],
-        ["Preset", s.preset || "Default"],
+        ["Preset", workPresetLabel(s) || "Default"],
         ["Trust", trustLabel(s.trust_mode)],
         ["Sandbox", sandboxText],
         ["Advisor", s.advisor ? "On" : "Off"],

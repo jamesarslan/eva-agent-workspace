@@ -1403,6 +1403,16 @@ pub fn translate_omp_frame(frame: &Value) -> Vec<NormalizedEvent> {
     let mut out = Vec::new();
 
     match frame_type {
+        // A provider can fail before OMP sends any streaming message_update.
+        // Do not surface the raw errorMessage: it can contain connection details.
+        "message_end" if frame["message"]["role"] == "assistant"
+            && frame["message"]["stopReason"] == "error" =>
+        {
+            out.push(NormalizedEvent::new(
+                "error",
+                json!({ "message": "OMP could not get a reply. Check the selected OMP preset and its model server, or start a new session with Eva Native." }),
+            ));
+        }
         "message_end" | "irc_message" => return display_cards(frame),
         "subagent_lifecycle" | "subagent_progress" => out.extend(helper_event(frame)),
         "message_update" => {
@@ -2279,6 +2289,25 @@ impl OmpRpcClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn omp_assistant_failure_is_visible_even_without_streamed_updates() {
+        let mut frame = json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant", "stopReason": "error",
+                "errorMessage": "omitted connection details", "content": []
+            }
+        });
+        let events = translate_omp_frame(&frame);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "error");
+        let message = events[0].payload["message"].as_str().unwrap();
+        assert!(message.contains("OMP preset"));
+        assert!(!message.contains("omitted"));
+        frame["message"]["stopReason"] = json!("stop");
+        assert!(translate_omp_frame(&frame).is_empty());
+    }
 
     #[test]
     fn omp_display_cards_only_surface_explicit_advice_and_peer_messages() {

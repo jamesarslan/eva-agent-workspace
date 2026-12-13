@@ -42,7 +42,15 @@ You need a [project](projects.md) first: the folder the tool works in.
 
 ### Presets
 
-A preset picks the models omp uses. Eva reads the preset names from omp's own settings (`modelPresets` in `~/.omp/agent/config.yml`); it does not keep a list of its own, and it never reads the sign-in details in that folder. `eva preset list` shows the presets omp has, the FreeHand connections, and whether the sandbox can run on this computer. To add or change a preset, change omp's settings.
+The **Agent** selection controls which models appear. Open the arrow next to **Start** to
+change a project's last choice.
+
+- **Eva Native** lists ready model connections from Eva's settings, including OpenRouter Free when configured. Select a specific model to keep that session on one provider, or select **Follow Eva’s model order** to allow fallback. The web launcher prefers the active native model for a new project when Eva Native is the Chat engine.
+- **OMP** lists the presets from `modelPresets` in `~/.omp/agent/config.yml`. Change these in OMP. `eva preset list` shows OMP presets, FreeHand connections and sandbox availability.
+
+In Work, Eva Native answers each message independently using only the text you send.
+For project files and plugin tools such as Blender, open the project in **Chat** and
+select **Eva Native** there. For persistent coding work, choose a connected coding agent.
 
 ## Trust modes
 
