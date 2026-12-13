@@ -45,10 +45,10 @@ const destinations = {
       "Öppna ett startpaket under Plugins för att se vilka färdigheter som ingår."],
   },
   account: {
-    href: "#/first-steps",
-    title: ["Set up a model", "Anslut en modell"],
-    detail: ["In First steps, choose an installed assistant or follow the OpenRouter Free instructions. Keep API keys out of this guide.",
-      "I First steps kan du välja en installerad assistent eller följa guiden för OpenRouter Free. Skriv inga API-nycklar här."],
+    href: "#/models",
+    title: ["Open model accounts", "Öppna modellkonton"],
+    detail: ["In Models, choose Add account to sign in to OpenRouter Free. Keep keys and codes out of this guide.",
+      "Öppna Models och välj Add account för att logga in på OpenRouter Free. Skriv inga nycklar eller koder här."],
   },
   setup: {
     href: "#/first-steps",

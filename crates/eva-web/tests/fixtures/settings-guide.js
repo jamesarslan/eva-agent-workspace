@@ -171,8 +171,9 @@
     await wait(() => query("#settings-guide-open"), "Settings entry");
     query("#settings-guide-open").click();
     preview("Lägg till ett modellkonto");
-    check(query("#guide-result a")?.hash === "#/first-steps" && location.hash === "#/settings" &&
-      result().includes("OpenRouter Free"), "link to review account setup");
+    check(query("#guide-result a")?.hash === "#/models" && location.hash === "#/settings" &&
+      result().includes("OpenRouter Free") && result().includes("Add account") && !query("#guide-apply"),
+      "link to review account setup without a change");
     preview("Help me get started");
     check(query("#guide-result a")?.hash === "#/first-steps" && !query("#guide-apply"), "setup shortcut");
     location.hash = "#/first-steps";

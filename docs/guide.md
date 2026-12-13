@@ -16,7 +16,7 @@ Open **First steps → Settings guide**, or type `/settings` in Chat. Choose **S
 | `/settings Show more tools` | `/inställningar Visa fler verktyg` | Show more links in the sidebar |
 | `/settings Teach Eva a task` | `/inställningar Lär Eva en rutin` | Open a [skill draft](templates.md#a-first-run-in-english-or-swedish) |
 | `/settings Browse skills` | `/inställningar Visa färdigheter` | Find starter kits under Plugins |
-| `/settings Set up OpenRouter` | `/inställningar Anslut en modell` | Review model setup |
+| `/settings Set up OpenRouter` | `/inställningar Anslut en modell` | Open [model accounts](model-connections.md) |
 
 ## What stays local
 
