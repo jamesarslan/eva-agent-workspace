@@ -806,7 +806,10 @@ fn is_delta_kind(kind: &str) -> bool {
 /// order; the other rows of the run are deleted. Delta rows only ever exist for the turn that is
 /// still streaming, because every turn end (and every move to a stopped status) compacts them.
 pub(crate) fn compact_text_deltas(conn: &Connection, session_id: &str) -> rusqlite::Result<usize> {
-    let tx = conn.unchecked_transaction()?;
+    // A fast reply can finish while another connection saves the project profile.
+    // Reserve the writer before reading so SQLite can wait for that save. A
+    // deferred read in WAL mode cannot upgrade an outdated snapshot to a write.
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let first: Option<i64> = tx.query_row(
         "SELECT MIN(seq) FROM work_session_events
          WHERE session_id = ?1 AND kind IN ('text_delta', 'thinking_delta')",
@@ -849,7 +852,8 @@ pub(crate) fn compact_text_deltas(conn: &Connection, session_id: &str) -> rusqli
         })?;
         let mut text_run: Option<Run> = None;
         let mut thinking_run: Option<Run> = None;
-        for (seq, kind, raw) in rows.flatten() {
+        for row in rows {
+            let (seq, kind, raw) = row?;
             if !is_delta_kind(&kind) {
                 close(&mut text_run, &mut done);
                 close(&mut thinking_run, &mut done);
@@ -5904,6 +5908,54 @@ done
             Err(WorkSessionError::Conflict { code, .. }) => assert_eq!(code, "session_ended"),
             other => panic!("expected session_ended, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn compaction_waits_for_a_concurrent_writer_before_reading_the_reply() {
+        use std::cell::RefCell;
+        use std::sync::mpsc;
+
+        // rusqlite requires a plain function for the busy handler. Only this
+        // connection's worker can signal the writer. No sleep picks the winner.
+        thread_local! {
+            static BARRIER: RefCell<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>> =
+                const { RefCell::new(None) };
+        }
+        fn wait_for_writer(_: i32) -> bool {
+            BARRIER.with(|slot| {
+                let Some((waiting, released)) = slot.take() else {
+                    return false;
+                };
+                waiting.send(()).is_ok() && released.recv_timeout(Duration::from_secs(5)).is_ok()
+            })
+        }
+
+        let home = TestHome::new("compact-while-writing");
+        let db = EvaDb::open(home.0.join("eva.db")).unwrap();
+        let writer = db.open_conn().unwrap();
+        let reader = db.open_conn().unwrap();
+        init_schema(&writer).unwrap();
+        db_append_event(&writer, "ws_w", "text_delta", &json!({ "delta": "quick " })).unwrap();
+        let tx = writer.unchecked_transaction().unwrap();
+        db_append_event(&tx, "ws_w", "text_delta", &json!({ "delta": "reply" })).unwrap();
+
+        let (waiting, blocked) = mpsc::channel();
+        let (commit, released) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            BARRIER.with(|slot| slot.replace(Some((waiting, released))));
+            reader.busy_handler(Some(wait_for_writer)).unwrap();
+            compact_text_deltas(&reader, "ws_w")
+        });
+        let waited = blocked.recv_timeout(Duration::from_secs(5));
+        tx.commit().unwrap();
+        let _ = commit.send(());
+        assert_eq!(worker.join().unwrap().unwrap(), 1);
+        waited.expect("the compactor did not wait for the other writer");
+        let events = db_list_events(&db, "ws_w", 0, 50).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].seq, 1);
+        assert_eq!(events[0].kind, "assistant_text");
+        assert_eq!(events[0].payload["text"], "quick reply");
     }
 
     #[test]
