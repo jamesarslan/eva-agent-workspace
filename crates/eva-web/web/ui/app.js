@@ -2317,6 +2317,9 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       onOpenBringChat: () => openBringChatDialog(),
       onDraftChange: (val) => {
         state.chatDraft = val;
+        // A late first-run check must not replace a draft or the local
+        // preview it opens. Keep First steps available on the next visit.
+        if (val.trim()) state.firstStepsChecked = true;
       },
       onSend: (text, project) => sendChatMessage(text, project),
       onStop: () => stopChatStream(),

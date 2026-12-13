@@ -29,6 +29,7 @@ Choose your coding agent and account separately. Try `/settings Open Today first
 - Editing an older plugin account preserves its FreeHand chat choice. Eva warns before saving a list that would remove hidden tool approvals.
 - On Mac, temporary browsers for local checks use an in-memory test keychain to avoid prompting for personal keychain access.
 - You can clear a saved optional plugin path, including a Blender installation folder. Saving an unrelated field leaves the path unchanged. Long paths wrap on narrow screens.
+- On a new installation, First steps waits if you have already started typing in Chat. A slow model check can no longer close a settings preview.
 
 ## [0.17.1] - 2026-12-13
 
