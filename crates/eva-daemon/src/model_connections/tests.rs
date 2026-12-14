@@ -74,6 +74,20 @@ impl Provider for Fixture {
         if mode == 4 {
             return Err(PROVIDER);
         }
+        if mode == 8 {
+            return accept(Err(upstream_failure(402, "")));
+        }
+        if mode == 9 {
+            return accept(Err(upstream_failure(429, "Retry-After: 61\r\n")));
+        }
+        if mode == 10 {
+            let frame = json!({"error":{"code":429,"message":MARKER}});
+            return Ok(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {frame}\n\n"
+            )
+            .parse()
+            .unwrap());
+        }
         if calls.len() == 1 && matches!(mode, 5..=7) {
             let (name, args) = if mode == 5 {
                 ("read", json!({"path":"example.txt"}))
@@ -336,10 +350,92 @@ async fn concurrent_accounts_stream_independently_and_reconnect_never_redirects_
     assert_eq!(fixture.calls(), 2);
 }
 
+fn upstream_failure(code: u16, headers: &str) -> ureq::Error {
+    let raw = format!("HTTP/1.1 {code} {MARKER}\r\n{headers}\r\n{MARKER}");
+    ureq::Error::Status(code, raw.parse().unwrap())
+}
+
+#[tokio::test]
+async fn provider_recovery_distinguishes_payment_rate_access_timeout_and_outage_without_echoes() {
+    for (upstream, status, code, message) in [
+        (401, 422, "reconnect_required", AUTH),
+        (403, 422, "provider_forbidden", ACCESS),
+        (402, 402, "payment_required", PAYMENT),
+        (429, 429, "model_limited", LIMITED),
+        (408, 504, "provider_timeout", TIMEOUT),
+        (504, 504, "provider_timeout", TIMEOUT),
+        (503, 502, "provider_unavailable", PROVIDER),
+    ] {
+        let header = format!("Retry-After: {MARKER}\r\n");
+        let reason = accept(Err(upstream_failure(upstream, &header))).unwrap_err();
+        assert_eq!(reason, message);
+        let reply = response(Err(reason));
+        assert_eq!(reply.status().as_u16(), status);
+        assert_eq!(reply.headers()["cache-control"], "no-store");
+        let body = axum::body::to_bytes(reply.into_body(), 512).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"error":message, "code":code})
+        );
+    }
+    for (kind, expected) in [
+        (std::io::ErrorKind::TimedOut, TIMEOUT),
+        (std::io::ErrorKind::ConnectionRefused, PROVIDER),
+    ] {
+        let error = std::io::Error::new(kind, MARKER);
+        assert_eq!(accept(Err(error.into())).unwrap_err(), expected);
+    }
+}
+
+#[tokio::test]
+async fn rate_hints_round_up_valid_delays_and_discard_ambiguous_values() {
+    for (seconds, hint) in RETRY_HINTS {
+        assert_eq!(retry_hint(&seconds.to_string(), 0), Some(*hint));
+    }
+    assert_eq!(
+        retry_hint("Thu, 01 Jan 1970 00:01:01 GMT", 0),
+        Some(rate_limit!("2 minutes"))
+    );
+    for ignored in [
+        "",
+        "-1",
+        "0",
+        "86401",
+        "30 s",
+        "1.5",
+        "Thu, 01 Jan 1970 00:00:00 GMT",
+        MARKER,
+    ] {
+        assert_eq!(retry_hint(ignored, 0), None);
+    }
+    for header in ["", "Retry-After: 10\r\nRetry-After: 60\r\n"] {
+        assert_eq!(
+            accept(Err(upstream_failure(429, header))).unwrap_err(),
+            LIMITED
+        );
+    }
+    let failure = upstream_failure(429, "Retry-After: 61\r\n");
+    let reply = response(Err(accept(Err(failure)).unwrap_err()));
+    assert_eq!(reply.status(), StatusCode::TOO_MANY_REQUESTS);
+    let body = axum::body::to_bytes(reply.into_body(), 512).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({"error":rate_limit!("2 minutes"), "code":"model_limited", "retry_after_seconds":120})
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provider_errors_latch_through_agent_retries_and_never_switch_routes() {
     let scratch = Scratch::new();
-    for (i, reason) in [(1, LIMITED), (2, AUTH), (3, relay::RESPONSE), (4, PROVIDER)] {
+    for (i, reason) in [
+        (1, LIMITED),
+        (2, AUTH),
+        (3, relay::RESPONSE),
+        (4, PROVIDER),
+        (8, PAYMENT),
+        (9, rate_limit!("2 minutes")),
+        (10, LIMITED),
+    ] {
         let (a, fixture) = scratch.accounts(i);
         let id = a
             .save(a.target(&format!("Demo{i}"), "").unwrap(), A)
@@ -351,6 +447,7 @@ async fn provider_errors_latch_through_agent_retries_and_never_switch_routes() {
         let url = format!("{}/chat/completions", b.base);
         let first = post_model(&url, message()).await;
         assert!(first.1.contains(reason));
+        assert!(!first.1.contains(MARKER));
         assert_eq!(post_model(&url, message()).await.0, 400);
         assert_eq!(b.reason(), Some(reason));
         assert!(b.enable().is_err());

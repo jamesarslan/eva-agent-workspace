@@ -1470,6 +1470,22 @@ pub fn run_parallel_sources_cancellable(
     progress: Progress,
     external: &AtomicBool,
 ) -> Vec<SourceOutcome> {
+    collect_sources(
+        cfg, core_memory_yaml, tasks, partial_deadline, progress, external,
+        #[cfg(all(test, unix))]
+        Default::default(),
+    )
+}
+
+fn collect_sources(
+    cfg: &EvaConfig,
+    core_memory_yaml: &str,
+    tasks: Vec<SourceTask>,
+    partial_deadline: Option<Duration>,
+    progress: Progress,
+    external: &AtomicBool,
+    #[cfg(all(test, unix))] mut start_gates: std::collections::BTreeMap<usize, mpsc::Receiver<()>>,
+) -> Vec<SourceOutcome> {
     if tasks.is_empty() {
         return Vec::new();
     }
@@ -1496,7 +1512,13 @@ pub fn run_parallel_sources_cancellable(
         let cfg = cfg.clone();
         let mem = core_memory_yaml.to_string();
         let cancel = cancels[i].clone();
+        #[cfg(all(test, unix))]
+        let start = start_gates.remove(&i);
         thread::spawn(move || {
+            #[cfg(all(test, unix))]
+            if let Some(start) = start {
+                start.recv_timeout(Duration::from_secs(8)).expect("source start gate was never released");
+            }
             let t0 = Instant::now();
             let hop_tx = tx.clone();
             let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || match task.job {
@@ -2185,15 +2207,15 @@ Send a message",
     #[cfg(unix)]
     #[test]
     fn parallel_fanout_isolates_failure_and_timeout_and_reports_in_order() {
-        // Waiting a fixed time in SRC_OK races the OS scheduler on a busy runner.
-        // Make its result depend on the collector reporting both earlier jobs.
-        // A serial implementation would now time out on its very first task.
+        // Wait for the collector before starting each dependent lane's clock.
+        // A serial worker would block on the first job. The slow fake really
+        // times out waiting for a writer that never opens the FIFO.
         let (bin, log) = fake_omp_bin(&format!(
             r#"p=$(cat)
 case "$p" in
-    *SRC_OK*) until test -f "$0.ready"; do sleep 0.02; done; echo '{}';;
+    *SRC_OK*) echo '{}';;
     *SRC_FAIL*) echo '{}';;
-    *SRC_SLOW*) sleep 30;;
+    *SRC_SLOW*) mkfifo "$0.hold" && read -r line < "$0.hold";;
 esac"#,
             ok_end("- slack item"),
             err_end("boom")
@@ -2208,21 +2230,27 @@ esac"#,
             SourceTask { name: "Workbench".into(), job: SourceJob::Local(Box::new(|| Ok("wb snapshot".to_string()))) },
         ];
         let seen = Seen::default();
-        let ready = bin.with_extension("sh.ready");
+        let (start_ok, ok) = mpsc::channel();
+        let (start_slow, slow) = mpsc::channel();
         let progress = |stage: &str, text: &str, model: Option<&str>| {
             sink(&seen)(stage, text, model);
             let events = seen.borrow();
-            if events.len() == 3
-                && events.iter().any(|(_, line)| line.starts_with("Gmail unavailable after "))
+            if text.starts_with("Slack done · ") {
+                start_slow.send(()).unwrap();
+            } else if events.iter().any(|(_, line)| line.starts_with("Gmail unavailable after "))
                 && events.iter().any(|(_, line)| line.starts_with("Workbench done · "))
+                && (text.starts_with("Gmail unavailable after ") || text.starts_with("Workbench done · "))
             {
-                std::fs::write(&ready, b"ready").unwrap();
+                start_ok.send(()).unwrap();
             }
         };
         let t = Instant::now();
-        let out = run_parallel_sources(&cfg_with_omp(&bin), "", tasks, None, &progress);
+        let out = collect_sources(
+            &cfg_with_omp(&bin), "", tasks, None, &progress, &NEVER_CANCELLED,
+            [(0, ok), (2, slow)].into(),
+        );
         let took = t.elapsed();
-        let _ = std::fs::remove_file(ready);
+        let _ = std::fs::remove_file(bin.with_extension("sh.hold"));
         assert_eq!(out.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["Slack", "Gmail", "Gleap", "Workbench"]);
         assert_eq!(out[0].result.as_deref(), Ok("- slack item"));
         assert_eq!(out[0].model.as_deref(), Some("omp-fast/gemini-4-hydrogen"));
@@ -2246,15 +2274,29 @@ esac"#,
     }
 
     #[cfg(unix)]
+    fn cancel_after_start(marker: PathBuf, cancel: Arc<AtomicBool>) -> thread::JoinHandle<()> {
+        // A busy runner can still be launching the test program after 300 ms.
+        // Cancel after the child has actually recorded its PID or first invocation.
+        thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if std::fs::read(&marker).is_ok_and(|bytes| bytes.ends_with(b"\n")) {
+                    cancel.store(true, Ordering::Relaxed);
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            cancel.store(true, Ordering::Relaxed);
+            panic!("test child did not report startup");
+        })
+    }
+
+    #[cfg(unix)]
     #[test]
     fn cancel_tears_down_a_running_omp_and_its_group_promptly() {
         let pids = pid_file();
         let cancel = Arc::new(AtomicBool::new(false));
-        let c2 = cancel.clone();
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(300));
-            c2.store(true, Ordering::Relaxed);
-        });
+        let trigger = cancel_after_start(pids.clone(), cancel.clone());
         let t = Instant::now();
         let out = run_omp_command_cancellable(
             fake_omp(&format!("sleep 1000 & echo $! > {}; echo '{{\"type\":\"message_update\"}}'; wait", pids.display())),
@@ -2262,6 +2304,7 @@ esac"#,
             Duration::from_secs(60),
             &cancel,
         );
+        trigger.join().unwrap();
         assert_eq!(out.unwrap_err(), CANCELLED_ERR);
         assert!(t.elapsed() < Duration::from_millis(300) + TERM_GRACE + Duration::from_secs(3), "took {:?}", t.elapsed());
         assert!(recorded_pid_is_gone(&pids), "group child left running after cancel");
@@ -2272,14 +2315,11 @@ esac"#,
     fn cancelled_lane_does_not_fail_over_to_another_preset() {
         let (bin, log) = fake_omp_bin("sleep 30");
         let cancel = Arc::new(AtomicBool::new(false));
-        let c2 = cancel.clone();
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(300));
-            c2.store(true, Ordering::Relaxed);
-        });
+        let trigger = cancel_after_start(log.clone(), cancel.clone());
         let seen = Seen::default();
         let err = run_tool_lane(bin.to_str().unwrap(), &lane_attempts(&EvaConfig::default(), true), "q", test_policy(20_000, 60_000, 1, 200), &sink(&seen), &cancel)
             .unwrap_err();
+        trigger.join().unwrap();
         assert_eq!(err, CANCELLED_ERR);
         assert_eq!(invocations(&log).len(), 1);
         assert!(seen.into_inner().is_empty(), "no failover status after a cancel");

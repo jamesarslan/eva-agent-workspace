@@ -21,11 +21,15 @@ const FOLDER: &str =
 const PROJECT: &str = "This folder has local environment or agent settings. Use a clean project folder or choose Agent default.";
 const WINDOWS_BINARY: &str = "This connection needs the standalone omp.exe. Install it or set WB_OMP_BIN to its full path, then restart Eva.";
 
+// Literal text only. Keep the tool boundary in the controlled agent's context
+// even after a resume, without passing a project path or account detail.
+const TOOL_GUIDANCE: &str = "You have only local read, write and edit tools. For live GitHub data, explain that this session has no GitHub plugin. Suggest Eva Native Chat with the approved plugin and ask for the account or repository if unclear. Never guess URI schemes, inspect unrelated files or invent results.";
+
 pub(crate) fn support() -> (bool, &'static str) {
     if cfg!(any(target_os = "macos", target_os = "linux", windows)) {
         (
             true,
-            "Uses OMP's built-in read, write and edit tools with approval.",
+            "OMP can only read, write and edit local files. Eva plugins, including GitHub, are unavailable here.",
         )
     } else {
         (
@@ -350,6 +354,8 @@ fn prepare_with(
         "--no-skills",
         "--no-rules",
         "--no-context-files",
+        "--append-system-prompt",
+        TOOL_GUIDANCE,
         "--model",
     ])
     .arg(format!("{PROVIDER}/{MODEL}"))
@@ -687,6 +693,15 @@ mod tests {
         let settings = fs::read_to_string(profile.join("config.yml")).unwrap();
         assert!(settings.contains("modelFallback: false"));
         assert!(settings.contains("read: prompt"));
+        let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+        assert!(args
+            .windows(3)
+            .any(|a| a == ["--no-tools", "--tools", "read,write,edit"]));
+        assert!(args.contains(&"--no-skills") && args.contains(&"--no-extensions"));
+        assert!(args
+            .windows(2)
+            .any(|a| a == ["--append-system-prompt", TOOL_GUIDANCE]));
+        assert!(TOOL_GUIDANCE.contains("no GitHub plugin"));
         assert!(cmd
             .get_args()
             .all(|arg| !arg.to_string_lossy().contains(&base)));

@@ -343,7 +343,13 @@ fn forward(
             .by_ref()
             .take(MAX_LINE)
             .read_line(&mut line)
-            .map_err(|_| RESPONSE)?;
+            .map_err(|e| {
+                if super::timed_out(e.kind()) {
+                    super::TIMEOUT
+                } else {
+                    RESPONSE
+                }
+            })?;
         route.check(epoch)?;
         if tx.is_closed() {
             return Ok(());
@@ -366,7 +372,11 @@ fn forward(
         } else {
             let frame: Value = serde_json::from_str(data).map_err(|_| RESPONSE)?;
             if frame.get("error").is_some_and(|v| !v.is_null()) {
-                return Err(RESPONSE);
+                return Err(frame["error"]["code"]
+                    .as_u64()
+                    .and_then(|code| u16::try_from(code).ok())
+                    .and_then(super::provider_error)
+                    .unwrap_or(RESPONSE));
             }
             let Some(choices) = frame["choices"].as_array() else {
                 return Err(RESPONSE);

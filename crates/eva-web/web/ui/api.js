@@ -143,6 +143,7 @@ export class ApiError extends Error {
       command = "",
       needs = "",
       serverError = "",
+      retryAfterSeconds = 0,
     } = {},
   ) {
     super(message);
@@ -158,6 +159,7 @@ export class ApiError extends Error {
     this.needs = needs;
     // The daemon's own sentence, kept even for a 5xx answer (the message above is then generic).
     this.serverError = serverError;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 
@@ -259,6 +261,8 @@ export async function request(
       command,
       needs,
       serverError,
+      retryAfterSeconds: Number.isInteger(data?.retry_after_seconds) && data.retry_after_seconds > 0 &&
+        data.retry_after_seconds <= 86400 ? data.retry_after_seconds : 0,
     });
   }
 

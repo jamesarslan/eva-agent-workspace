@@ -32,11 +32,23 @@ A connected session sends prompts, relevant conversation history and tool result
 
 Eva asks [OpenRouter Free](https://openrouter.ai/docs/guides/routing/routers/free-models-router) for `openrouter/free` with zero prompt, completion and request price limits. The underlying free model can change between requests. A busy service, unsupported tool or rate limit can stop a turn. Eva won't try another account or a paid fallback. Check [OpenRouter's sign-in guide](https://openrouter.ai/docs/guides/overview/auth/oauth) for the provider's authorization steps.
 
-## If a session pauses
+## Manage a connection
 
 - **Saved** means the account is configured. Listing accounts leaves the system vault closed. Choose **Check** to verify the key. If the vault is locked, unlock it and check again. Eva verifies the account before sending work.
 - Older versions of Eva cannot honor a named connection. Before downgrading, finish connected sessions and back up your data. Use a matching version of Eva to resume them.
 - **Reconnect** updates the same named connection. Review which account you are authorizing, then resume the original session. Eva checks the connection and verifies the conversation before sending new input.
-- **Choose another account** opens a new session for review. The previous conversation stays on its original connection. **Cancel** leaves it there.
 - **Remove** forgets a managed connection in Eva. It doesn't delete conversations or revoke the provider's key. A new account with the same name has a different identity.
-- If a connection says **CLI**, it comes from an eligible active OpenRouter Free lane stored in the system vault. Change it in the CLI. Keep the agent's own subscriptions in the agent.
+- If a connection says **CLI**, it comes from an eligible active OpenRouter Free lane stored in the system vault. Change it in the CLI.
+
+## When Work stops
+
+Read the last completed step before sending another prompt. **Resume** uses the same account. **Review new session** carries only your unsent draft and the launch settings into a new review. A new session starts without the old conversation.
+
+| What you see | Next step |
+|---|---|
+| Payment required (402) | Check the account's credits and spending limits with the provider. |
+| Rate limit (429) | Respect any suggested wait. A later request may still reach a limit. |
+| Sign-in rejected or access denied | Check the selected account in Models. A permission problem can require a change at the provider. |
+| Timeout or service unavailable | Check connectivity and completed work before deciding whether to retry. |
+
+Using an OpenRouter connection in Work does not attach Eva's plugin accounts. For a live repository lookup, open Eva Native Chat with the approved GitHub plugin. Name the repository and say whether you want the last push, commit or published release.
