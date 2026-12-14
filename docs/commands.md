@@ -632,6 +632,20 @@ After checking the daemon, the CLI reads two compact summaries with `GET /api/to
 
 An unreadable section shows `unavailable` (`null` in JSON). A count of `0` means Eva checked and found none. When `custom_routines_enabled` is `false`, Today shows `off`. A partial summary exits with code `0`. If Eva denies access, cannot be reached or returns no usable sections, the command exits with code `1` and prints a single JSON error when requested.
 
+### Answer a Workbench request
+
+Read `wb status RUN_ID --json`. For an input request or a plan review, use the full run ID and the exact `reply_revision` from the review.
+
+```sh
+wb reply "$run_id" --expected-reply-revision "$revision" -- "Keep the old names."
+```
+
+Put `-x` before `--` only when you want to proceed. A plain reply to a plan asks for a revision. Other workflows may continue work. If the revision is null, check the run on the host. A missing field means the worker predates this option.
+
+Background success confirms the worker took the request. Check `wb status` for its outcome. Exit 3 means the run changed or cannot accept a reply. Exit 4 means receipt is uncertain. Check the latest activity before trying again.
+
+A plain `wb reply` checks from the first lookup. It cannot tell which earlier version you reviewed. For completed, merged or stopped runs, a plain reply can start follow-up work. The web app only answers a waiting request.
+
 ### `eva run`
 
 Run a single task using Eva's harness inside a workspace folder. Set `EVA_ENDPOINT_KEY` if the model server requires an API key.

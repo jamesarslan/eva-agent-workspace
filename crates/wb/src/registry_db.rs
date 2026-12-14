@@ -73,6 +73,10 @@ pub struct InstanceRecord {
     pub diff_sha: String,
     pub started_at: f64,
     pub updated_at: f64,
+    /// Legacy text timestamps are displayed as seconds. Retain the exact SQLite value
+    /// privately for matching a reviewed version, including any fractional seconds.
+    #[serde(skip)]
+    pub(crate) updated_at_text: Option<String>,
     #[serde(default)]
     pub checkpoint_json: String,
     /// The PID namespace `pid` belongs to (`system::pid_namespace_id`), or empty when it was
@@ -224,6 +228,30 @@ impl RegistryDb {
         // it reads or writes, never this one, and the rows it inserts get the empty default.
         add_column_if_missing(&conn, "instances", "pid_ns", "TEXT DEFAULT ''")?;
         Ok(())
+    }
+
+    /// Compare and start in one SQLite statement. A deleted checkpoint must never be
+    /// reinserted, and two answers to the same question can have only one winner.
+    pub fn claim_reply(&self, before: &InstanceRecord, next: &InstanceRecord) -> Result<bool, String> {
+        if std::env::var("WB_DISABLE_GLOBAL_REGISTRY").as_deref() == Ok("1") {
+            return Err("Cannot confirm a reply while the run registry is disabled.".into());
+        }
+        let updated_at: &dyn rusqlite::ToSql = match &before.updated_at_text {
+            Some(original) => original,
+            None => &before.updated_at,
+        };
+        self.conn()?.execute(
+            "UPDATE instances SET pid=?1, pid_ns=?2, status=?3, stage_id=?4, stage_label=?5,
+                    progress_pct=?6, bubble=?7, updated_at=?8, checkpoint_json=?9
+             WHERE instance_id=?10 AND status=?11 AND stage_id=?12 AND updated_at=?13 AND checkpoint_json=?14",
+            params![
+                next.pid, next.pid_ns, next.status, next.stage_id, next.stage_label,
+                next.progress_pct, truncate_str(&next.bubble, BUBBLE_MAX_CHARS), now_unix(), next.checkpoint_json,
+                before.instance_id, before.status, before.stage_id, updated_at, before.checkpoint_json,
+            ],
+        )
+        .map(|count| count == 1)
+        .map_err(|e| format!("Could not record reply: {e}"))
     }
 
     pub fn upsert(&self, rec: &InstanceRecord) -> Result<(), String> {
@@ -951,6 +979,10 @@ fn row_to_instance(r: &rusqlite::Row<'_>) -> rusqlite::Result<InstanceRecord> {
         diff_sha: r.get(18)?,
         started_at: timestamp(r, 19)?,
         updated_at: timestamp(r, 20)?,
+        updated_at_text: match r.get_ref(20)? {
+            rusqlite::types::ValueRef::Text(_) => Some(r.get(20)?),
+            _ => None,
+        },
         checkpoint_json: r.get(21)?,
         pid_ns: r.get(22)?,
     })
@@ -1168,6 +1200,7 @@ mod tests {
             diff_sha: String::new(),
             started_at: old,
             updated_at: old,
+            updated_at_text: None,
             checkpoint_json: String::new(),
             pid_ns: pid_ns.into(),
         })
@@ -1180,6 +1213,39 @@ mod tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
+    }
+
+    #[test]
+    fn checked_reply_compares_the_checkpoint_at_the_write_boundary() {
+        let (path, db) = ns_temp_db("claim");
+        let id = "run-demo";
+        put_quiet_running_row(&path, &db, id, 11, "");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute("UPDATE instances SET status='awaiting_approval', checkpoint_json='first'", []).unwrap();
+        let before = db.get(id).unwrap().unwrap();
+        let mut next = before.clone();
+        next.status = "running".into();
+        next.claim_for_this_process();
+        // Both readers saw the same version. The checkpoint then changed under the same timestamp.
+        conn.execute("UPDATE instances SET checkpoint_json='second'", []).unwrap();
+        assert!(!db.claim_reply(&before, &next).unwrap());
+        let latest = db.get(id).unwrap().unwrap();
+        assert_eq!(latest.checkpoint_json, "second");
+        assert_eq!(latest.status, "awaiting_approval");
+        next.checkpoint_json = latest.checkpoint_json.clone();
+        conn.execute("UPDATE instances SET updated_at='2026-01-05T09:36:20.120Z'", []).unwrap();
+        let first = db.get(id).unwrap().unwrap();
+        conn.execute("UPDATE instances SET updated_at='2026-01-05T09:36:20.159Z'", []).unwrap();
+        assert!(!db.claim_reply(&first, &next).unwrap());
+        let latest = db.get(id).unwrap().unwrap();
+        assert!(db.claim_reply(&latest, &next).unwrap());
+        assert!(!db.claim_reply(&latest, &next).unwrap());
+        assert_eq!(db.get(id).unwrap().unwrap().pid, next.pid);
+        conn.execute("DELETE FROM instances", []).unwrap();
+        assert!(!db.claim_reply(&latest, &next).unwrap());
+        assert!(db.get(id).unwrap().is_none());
+        drop(conn);
+        remove_db(&path);
     }
 
     #[test]

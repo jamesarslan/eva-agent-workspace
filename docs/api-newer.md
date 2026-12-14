@@ -1754,7 +1754,7 @@ A run that accepts a reply carries what the agent wrote in `GET /api/runs/{id}`:
 
 `plan` is `null` if a run does not take a reply or has written nothing yet. The run list does not carry it.
 
-When `needs.separate_review` is true the decision requires a dedicated review even if the stage is absent. A replyable detail can include an opaque `reply_revision`. Read it again after a change. Older hosts may omit both fields.
+When `needs.separate_review` is true the decision requires a dedicated review even if the stage is absent. A detail with `reply_available: false` cannot take a reply. When available, keep the opaque `reply_revision` with the exact request shown to the user. Older hosts may omit these fields.
 
 ### `POST /api/runs/{id}/reply`
 
@@ -1767,11 +1767,13 @@ Content-Type: application/json
 ```
 
 - `text`: the reply, at most 8000 characters.
-- `expected_reply_revision` is optional for older clients. Send the value from the reviewed detail when available. A changed question returns HTTP 409 with `request_changed`. Refresh and ask the user to review before sending again. The host checks the revision before dispatch. The check and the worker command are separate operations.
+- `expected_reply_revision` is optional for older clients. Send the value from the reviewed detail when available. A changed question returns HTTP 409 with `request_changed`. Refresh and ask the user to review before sending again. Omitting the revision only protects the request from the host's fresh lookup.
 - `execute` defaults to `false`, which sends feedback. In an explain-loop plan review this requests another plan. In other workflows a reply may continue the work. Set `true` only to explicitly proceed.
 - `dot_id` (optional): the assistant whose capability is checked, as for `POST /api/wb/launch`. `eva` when left out.
 
-Eva looks the run up with `wb status <id> --json`, checks whether it currently accepts replies, and then runs `wb reply <id> -- <text>` (with `-x` before the `--` when `execute` is true). The arguments are passed one by one, never through a shell, and everything after `--` is text to `wb`, so a reply that starts with `-x` is not read as an option. A run that is not waiting is refused because `wb` treats a reply to a finished or stopped run as "do it now".
+Eva looks up the current request with `wb status <id> --json`. With a supporting worker it passes `--expected-reply-revision` to `wb reply`. The worker compares the saved checkpoint and starts the run in one database update. Only one reply can take the same waiting decision. A byte-for-byte restoration including the timestamp is indistinguishable from that decision. An older worker without `reply_revision` only supports the host's check before dispatch and can change between the check and the reply.
+
+Eva passes each argument separately, adding `-x` only for `execute: true`. A literal `-x` after `--` remains text. Eva never retries a refused command without its revision.
 
 Response (`200 OK`):
 
@@ -1789,9 +1791,11 @@ Response (`200 OK`):
 | `422` | `reply_too_long` | `text` has more than 8000 characters. |
 | `404` | `not_found` | There is no run with that id on this computer. |
 | `409` | `not_waiting` | Workbench did not report a current request for a reply, or the run needs a separate safety decision. |
+| `409` | `request_changed` | The reviewed request changed or is no longer available. |
+| `503` | `reply_unconfirmed` | The worker may have accepted the reply. Read the current run before deciding what to do. |
 | `503` | `wb_unavailable` | `wb` could not be started. |
 | `502` | `wb_failed` | `wb` refused the reply; `error` carries what it said. |
-| `504` | `wb_timeout` | `wb` did not answer in time; the reply may or may not have arrived. |
+| `504` | `wb_timeout` | `wb` did not answer in time. Check the run before replying again. |
 
 A reply that was sent writes the audit line `run_reply` (assistant, run, `execute`, number of characters; not the text). A reply that was refused because of the run (`not_found`, `not_waiting`) or by `wb` writes `run_reply_failed` with the code.
 

@@ -456,3 +456,220 @@ fn a_reply_does_not_approve_a_finding_that_waits_for_approval_after_the_build() 
     assert_eq!(status_word(&home, &run_id), "completed");
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn checked_reply_claims_a_reviewed_plan_only_once() {
+    let (root, repo, home) = init_git_repo("competing-replies");
+    let first = script(&root, "first.json", "Read the notes", &[]);
+    let v = start_run(&home, &repo, "Plan notes", "explain-loop", "default", &[], &first);
+    let id = v["run_id"].as_str().unwrap();
+    let before = status_json(&home, id);
+    let token = before["reply_revision"].as_str().unwrap();
+    assert_eq!(token.len(), 64);
+    let short = run_wb(&home, &["status", id, "--json", "--limit", "1"], None);
+    assert_eq!(serde_json::from_slice::<Value>(&short.stdout).unwrap()["reply_revision"], token);
+    let help = run_wb(&home, &["reply", "--help"], None);
+    assert!(text(&help).contains("--expected-reply-revision"));
+    assert!(!text(&help).contains("--report-claim"));
+    assert!(!text(&help).contains("--follow-up-revision"));
+
+    let next = script(&root, "next.json", "Revised plan", &[]);
+    let trace = root.join("calls.jsonl");
+    // Literal "-x" must survive both parsers as feedback, never become approval.
+    let send = || {
+        wb_cmd(&home, &["reply", id, "--expected-reply-revision", token, "--", "-x"], Some(&next))
+            .env("WB_REPLAY_CAPTURE", &trace)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn().unwrap()
+    };
+    let pair = [send(), send()];
+    let mut replies = pair.map(|child| child.wait_with_output().unwrap());
+    replies.sort_by_key(|r| r.status.code());
+    assert_eq!(replies[0].status.code(), Some(0), "{}", text(&replies[0]));
+    assert!(text(&replies[0]).contains("Reply accepted"));
+    assert_eq!(replies[1].status.code(), Some(3), "{}", text(&replies[1]));
+    assert!(text(&replies[1]).contains("request changed"));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let after = loop {
+        let s = status_json(&home, id);
+        if s["instance"]["status"] == "awaiting_approval" && s["plan_preview"] == "Revised plan" {
+            break s;
+        }
+        assert!(std::time::Instant::now() < deadline, "Worker did not pause after planning");
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    let renewed = after["reply_revision"].as_str().unwrap();
+    assert_ne!(renewed, token);
+    let execute = |revision: &str| run_wb(&home, &["reply", id, "-x", "--expected-reply-revision", revision, "--json", "--", "Build"], Some(&next));
+    assert_eq!(execute(token).status.code(), Some(3));
+    assert_eq!(status_json(&home, id)["reply_revision"], renewed);
+    let lines = fs::read_to_string(&trace).unwrap();
+    let one: Value = serde_json::from_str(&lines).expect("exactly one worker invocation");
+    assert_eq!(one["role"], "spec");
+    assert!(one["prompt"].as_str().unwrap().ends_with("-x"));
+    assert!(!build_was_started(&home, id));
+    let done = execute(renewed);
+    assert!(done.status.success(), "{}", text(&done));
+    assert_eq!(serde_json::from_slice::<Value>(&done.stdout).unwrap()["status"], "completed");
+    assert_eq!(status_json(&home, id).get("reply_revision"), Some(&Value::Null));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn checked_reply_never_acknowledges_a_rolled_back_claim_or_sends_work() {
+    let (root, repo, home) = init_git_repo("claim-rollback");
+    let first = script(&root, "first.json", "Read the notes", &[]);
+    let v = start_run(&home, &repo, "Plan notes", "explain-loop", "default", &[], &first);
+    let id = v["run_id"].as_str().unwrap();
+    let before = status_json(&home, id);
+    let token = before["reply_revision"].as_str().unwrap();
+    let trace = root.join("calls.jsonl");
+    let send = |target: &str| {
+        wb_cmd(&home, &["reply", target, "--expected-reply-revision", token, "-x", "--", "Build"], Some(&first))
+            .env("WB_REPLAY_CAPTURE", &trace)
+            .output().unwrap()
+    };
+    assert_eq!(send(&id[id.len() - 4..]).status.code(), Some(3), "a suffix is not the reviewed ID");
+    let conn = rusqlite::Connection::open(db_path(&home)).unwrap();
+    conn.execute_batch("CREATE TRIGGER refuse_update BEFORE UPDATE OF status ON instances
+                        BEGIN SELECT RAISE(ROLLBACK, 'synthetic write failure'); END;").unwrap();
+    let refused = send(id);
+    assert_eq!(refused.status.code(), Some(1), "{}", text(&refused));
+    assert!(!text(&refused).contains("Reply accepted"));
+    assert_eq!(status_json(&home, id)["instance"], before["instance"]);
+    conn.execute_batch("DROP TRIGGER refuse_update; UPDATE instances SET stage_id='guardrails';").unwrap();
+    assert_eq!(status_json(&home, id).get("reply_revision"), Some(&Value::Null));
+    assert_eq!(send(id).status.code(), Some(3));
+    conn.execute_batch("DELETE FROM instances;").unwrap();
+    assert_eq!(send(id).status.code(), Some(3));
+    assert!(!trace.exists());
+    drop(conn);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn checked_reply_a_lost_receipt_does_not_kill_an_accepted_worker() {
+    let (root, repo, home) = init_git_repo("lost-receipt");
+    let first = script(&root, "first.json", "Read the notes", &[]);
+    let v = start_run(&home, &repo, "Plan notes", "explain-loop", "default", &[], &first);
+    let id = v["run_id"].as_str().unwrap();
+    let before = status_json(&home, id);
+    let token = before["reply_revision"].as_str().unwrap();
+    let next = script(&root, "next.json", "Revised plan", &[]);
+    let args = ["reply", id, "--expected-reply-revision", token, "--fg", "--report-claim", "--", "Expand"];
+    let conn = rusqlite::Connection::open(db_path(&home)).unwrap();
+    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let mut child = wb_cmd(&home, &args, Some(&next)).stdout(Stdio::piped()).spawn().unwrap();
+    // Model a parent that disappeared before it could read the worker's receipt.
+    drop(child.stdout.take());
+    conn.execute_batch("COMMIT").unwrap();
+    drop(conn);
+    let status = child.wait().unwrap();
+    assert!(status.success(), "The worker exited with {status}");
+    assert_eq!(status_json(&home, id)["plan_preview"], "Revised plan");
+    assert_eq!(run_wb(&home, &["reply", id, "--expected-reply-revision", token, "--", "Expand"], Some(&next)).status.code(), Some(3));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn raw_reply_pins_the_selected_plan_and_refuses_active_or_paused_runs() {
+    let (root, repo, home) = init_git_repo("raw-reply");
+    let script = script(&root, "plan.json", "Read the notes", &[]);
+    let v = start_run(&home, &repo, "Plan notes", "explain-loop", "default", &[], &script);
+    let id = v["run_id"].as_str().unwrap();
+    let before = status_json(&home, id);
+    let token = before["reply_revision"].as_str().unwrap();
+    let trace = root.join("calls.jsonl");
+    let raw = |args: &[&str]| wb_cmd(&home, args, Some(&script)).env("WB_REPLAY_CAPTURE", &trace).output().unwrap();
+    let conn = rusqlite::Connection::open(db_path(&home)).unwrap();
+    for state in ["running", "queued", "paused"] {
+        conn.execute("UPDATE instances SET status=?1", [state]).unwrap();
+        assert_eq!(raw(&["reply", "1", "--", "Expand"]).status.code(), Some(3));
+        assert_eq!(raw(&["reply", id, "-x", "--fg", "--", "Start"]).status.code(), Some(3));
+        assert_eq!(status_word(&home, id), state);
+    }
+    assert!(!trace.exists());
+    conn.execute("UPDATE instances SET status='awaiting_approval'", []).unwrap();
+    drop(conn);
+    // Automatic pinning must preserve the caller's selection, and keep "-x" as feedback.
+    let ok = raw(&["reply", "1", "--", "-x"]);
+    assert!(ok.status.success() && text(&ok).contains("Reply accepted"), "{}", text(&ok));
+    let stale = raw(&["reply", id, "-x", "--expected-reply-revision", token, "--", "Start"]);
+    assert_eq!(stale.status.code(), Some(3));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while status_word(&home, id) == "running" {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert_eq!(status_word(&home, id), "awaiting_approval");
+    let one: Value = serde_json::from_str(&fs::read_to_string(&trace).unwrap()).expect("one worker call");
+    assert_eq!(one["role"], "spec");
+    assert!(one["prompt"].as_str().unwrap().ends_with("-x"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn checked_reply_keeps_exact_legacy_time_and_distinguishes_repeated_questions() {
+    let (root, repo, home) = init_git_repo("text-time");
+    let script = script(&root, "same.json", "Read the notes", &[]);
+    let v = start_run(&home, &repo, "Plan notes", "explain-loop", "default", &[], &script);
+    let id = v["run_id"].as_str().unwrap();
+    let conn = rusqlite::Connection::open(db_path(&home)).unwrap();
+    let stamp = |time| {
+        conn.execute("UPDATE instances SET updated_at=?1", [time]).unwrap();
+        status_json(&home, id)
+    };
+    let before = stamp("2026-01-05T09:36:20.120Z");
+    let after = stamp("2026-01-05T09:36:20.159Z");
+    assert_eq!(before["instance"]["updated_at"], after["instance"]["updated_at"]);
+    assert!(after["instance"]["updated_at"].is_number());
+    assert!(after["instance"].get("updated_at_text").is_none());
+    assert_ne!(before["reply_revision"], after["reply_revision"]);
+    let answer = |s: &Value| {
+        let version = s["reply_revision"].as_str().unwrap();
+        run_wb(&home, &["reply", id, "--expected-reply-revision", version, "--json", "--", "Repeat"], Some(&script))
+    };
+    assert_eq!(answer(&before).status.code(), Some(3));
+    let ok = answer(&after);
+    assert!(ok.status.success(), "{}", text(&ok));
+    let repeated = stamp("2026-01-05T09:36:20.159Z");
+    assert_eq!(after["plan_preview"], repeated["plan_preview"]);
+    assert_ne!(after["reply_revision"], repeated["reply_revision"]);
+    assert_eq!(answer(&after).status.code(), Some(3));
+    drop(conn);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn raw_reply_still_accepts_deliberate_follow_ups_on_stopped_and_completed_runs() {
+    let (root, repo, home) = init_git_repo("follow-up");
+    let plan = script(&root, "plan.json", "Read the notes", &[]);
+    let v = start_run(&home, &repo, "Plan notes", "explain-loop", "default", &[], &plan);
+    let id = v["run_id"].as_str().unwrap();
+    assert!(run_wb(&home, &["stop", id], None).status.success());
+    for state in ["stopped", "completed"] {
+        let current = status_json(&home, id);
+        assert_eq!(current["instance"]["status"], state);
+        assert_eq!(current.get("reply_revision"), Some(&Value::Null));
+        let build = root.join("build.json");
+        fs::write(&build, json!({"build":[{"content":"Updated", "write_files":{"notes.txt":state}}]}).to_string()).unwrap();
+        let suffix = &id[id.len() - 4..];
+        if state == "stopped" {
+            let reply = run_wb(&home, &["reply", suffix, "--json", "--", "Update the notes"], Some(&build));
+            assert!(reply.status.success(), "{}", text(&reply));
+            assert_eq!(serde_json::from_slice::<Value>(&reply.stdout).unwrap()["status"], "completed");
+        } else {
+            let reply = run_wb(&home, &["reply", suffix, "--", "Update the notes"], Some(&build));
+            assert!(reply.status.success() && text(&reply).contains("Reply accepted"), "{}", text(&reply));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while status_word(&home, id) == "running" {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            assert_eq!(status_word(&home, id), "completed");
+        }
+    }
+    let _ = fs::remove_dir_all(&root);
+}
