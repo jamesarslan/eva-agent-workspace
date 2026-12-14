@@ -3142,6 +3142,7 @@ export function renderChat(
     chatProfile = "",
     chatNeedsReview = false,
     chatProfileIssue = "",
+    chatProfileChecking = false,
     chatSendIssue = "",
     chatReviewProject = null,
     onChangeChatConnection = null,
@@ -3642,7 +3643,8 @@ export function renderChat(
     const select = el("select", {
       id, class: "chat-composer-select", disabled: Boolean(streaming || creatingThread),
       attrs: { "aria-label": "Account for this message", "aria-describedby": id + "-hint",
-        "aria-invalid": chatProfileIssue || picker.blocked ? "true" : null },
+        "aria-busy": chatProfileChecking ? "true" : null,
+        "aria-invalid": !chatProfileChecking && (chatProfileIssue || picker.blocked) ? "true" : null },
       on: { change: ev => {
         const choice = ev.target.value;
         if (choice === "manage") {
@@ -3656,7 +3658,8 @@ export function renderChat(
       value: "", selected: !chatConnection && !chatProfile, text: offerAgent ? "Choose an account…" : "Agent default",
     }));
     if (chatProfile && !selection) {
-      select.append(el("option", { value: chatProfile, selected: true, disabled: true, text: "Unavailable sign-in" }));
+      select.append(el("option", { value: chatProfile, selected: true, disabled: true,
+        text: chatProfileChecking ? "Checking sign-in…" : "Unavailable sign-in" }));
     }
     if (choices.length) {
       select.append(el("optgroup", { label: "Chat · Signed-in accounts" },
@@ -3683,9 +3686,10 @@ export function renderChat(
         chatNeedsReview ? "Review what this account will receive before sending" : "",
       ].filter(Boolean).join(" · ");
       picker.hint = note ? el("span", { id: id + "-hint",
-        class: "hint model-connection-hint" + (chatProfileIssue ? " is-blocked" : ""),
+        class: "hint model-connection-hint" + (chatProfileIssue && !chatProfileChecking ? " is-blocked" : ""),
         attrs: { "aria-live": "polite" } }, note, " ",
-        chatProfileIssue ? el("a", { class: "link", text: "Manage accounts", href: "#/models" }) : null) : null;
+        chatProfileIssue && !chatProfileChecking
+          ? el("a", { class: "link", text: "Manage accounts", href: "#/models" }) : null) : null;
     }
     if (!picker.hint) select.removeAttribute("aria-describedby");
   }

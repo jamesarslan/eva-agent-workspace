@@ -173,29 +173,52 @@ fn version_plain_and_json() {
     assert_eq!(doc["version"], env!("CARGO_PKG_VERSION"));
 }
 
+// Output tests need predictable results. Running every check also starts tools on
+// the host whose individual timeouts can add up to more than the CLI test budget.
+const DOCTOR_CASES: [(&str, &str, &str); 3] = [
+    ("", "ok", "Nothing is broken. All checks passed"),
+    (
+        "unknown_option = true",
+        "warn",
+        "Nothing is broken. 1 warning (",
+    ),
+    ("[broken", "fail", "Found 1 broken check ("),
+];
+
+fn doctor_settings(settings: &str, json: bool) -> Output {
+    let scratch = ScratchDir::new("doctor");
+    let mut cmd = eva_command(&["doctor", "settings-file"], &scratch);
+    fs::write(scratch.path.join("eva-home/eva.toml"), settings).expect("write settings");
+    if json {
+        cmd.arg("--json");
+    }
+    run_eva_cmd(&mut cmd)
+}
+
 #[test]
 fn doctor_json_has_expected_keys() {
-    let scratch = ScratchDir::new("doctor");
-    let out = run_eva(&["doctor", "--json"], &scratch);
+    for (settings, status, _) in DOCTOR_CASES {
+        assert_doctor_json(doctor_settings(settings, true), status);
+    }
+}
+
+fn assert_doctor_json(out: Output, status: &str) {
     let code = out.status.code().expect("exit code");
     assert!(code == 0 || code == 1, "unexpected exit code: {code}");
 
     let doc: Value = serde_json::from_slice(&out.stdout).expect("valid doctor JSON");
     let checks = doc["checks"].as_array().expect("checks array");
-    assert!(!checks.is_empty(), "expected at least one doctor check");
-    for row in checks {
-        assert!(row.get("id").and_then(Value::as_str).is_some());
-        assert!(row.get("title").and_then(Value::as_str).is_some());
-        assert!(row.get("status").and_then(Value::as_str).is_some());
-        assert!(row.get("detail").and_then(Value::as_str).is_some());
-        assert!(row.get("fix").and_then(Value::as_str).is_some());
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0]["id"], "settings-file");
+    assert_eq!(checks[0]["status"], status);
+    for key in ["title", "detail", "fix"] {
+        assert!(checks[0][key].is_string(), "missing or invalid {key}");
     }
 
     let counts = doc["counts"].as_object().expect("counts object");
-    assert!(counts.contains_key("ok"));
-    assert!(counts.contains_key("warn"));
-    assert!(counts.contains_key("fail"));
-    assert!(counts.contains_key("skip"));
+    for key in ["ok", "warn", "fail", "skip"] {
+        assert_eq!(counts[key], u64::from(key == status), "count for {key}");
+    }
 
     let fail_count = doc["counts"]["fail"].as_u64().expect("fail count");
     let ok = doc["ok"].as_bool().expect("ok bool");
@@ -236,20 +259,15 @@ fn endpoints_probes_canned_loopback_server() {
 
 #[test]
 fn doctor_verdict_has_no_plural_parens() {
-    let scratch = ScratchDir::new("doctor-plain");
-    let out = run_eva(&["doctor"], &scratch);
-    let code = out.status.code().expect("exit code");
-    assert!(code == 0 || code == 1, "unexpected exit code: {code}");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        !stdout.contains("(s)"),
-        "doctor output must not contain '(s)':\n{stdout}"
-    );
-    if code == 0 {
+    for (settings, status, verdict) in DOCTOR_CASES {
+        let out = doctor_settings(settings, false);
+        assert_eq!(out.status.code(), Some(i32::from(status == "fail")));
+        let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
-            stdout.contains("Nothing is broken."),
-            "expected 'Nothing is broken.' when no check failed:\n{stdout}"
+            !stdout.contains("(s)"),
+            "doctor output must not contain '(s)':\n{stdout}"
         );
+        assert!(stdout.contains(verdict), "expected {verdict:?}:\n{stdout}");
     }
 }
 

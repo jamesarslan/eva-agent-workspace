@@ -84,6 +84,9 @@
   let creates = 0;
   let reads = 0;
   let holdCreation = false;
+  let holdAccounts = false;
+  let failAccounts = false;
+  let releaseAccounts;
   let release;
   window.fetch = async (url, opts = {}) => {
     const u = new URL(url, location.href);
@@ -96,6 +99,8 @@
     if (path === "/api/local/lanes" && method === "GET") return json({ lanes: [] });
     if (path === "/api/local/model-connections" && method === "GET") {
       reads++;
+      if (holdAccounts) await new Promise(resolve => { releaseAccounts = resolve; });
+      if (failAccounts) return json({}, 503);
       // The first Chat request can beat a slower account list on a fresh install.
       if (reads === 1) await new Promise(resolve => setTimeout(resolve, 220));
       return json({
@@ -305,10 +310,30 @@
     choose(account(), freehand.id);
     check(send().textContent === "Send" && !creates && posts.length === 9, "sign-in kept Work review");
     profiles = [...signed.slice(0, -1), { ...freehand, chat_allowed: false }];
+    holdAccounts = true;
     await refresh();
-    await wait(() => account()?.selectedOptions[0]?.disabled && send()?.disabled, "did not apply the current safety level");
+    await wait(() => account()?.getAttribute("aria-busy") === "true" &&
+      account().selectedOptions[0]?.disabled && send()?.disabled, "did not wait for the account check");
+    check(account().value === freehand.id, "lost the pinned FreeHand account while checking");
+    check(account().getAttribute("aria-invalid") !== "true" &&
+      $("#chat-model-connection-hint")?.textContent.includes("Checking this sign-in") &&
+      !$("#chat-model-connection-hint a"), "reported an error during an unfinished check");
+    holdAccounts = false;
+    releaseAccounts();
+    await wait(() => account()?.value === freehand.id && account().selectedOptions[0]?.disabled &&
+      account().getAttribute("aria-busy") !== "true" && send()?.disabled &&
+      $("#chat-model-connection-hint")?.textContent.includes("FreeHand runs commands without asking"),
+      "did not apply the current safety level");
     check(document.body.innerText.includes("FreeHand runs commands without asking"), "missing safety guidance");
     profiles = signed;
+    failAccounts = true;
+    await refresh();
+    await wait(() => account()?.value === freehand.id && account().getAttribute("aria-invalid") === "true" &&
+      account().getAttribute("aria-busy") !== "true" && send()?.disabled &&
+      $("#chat-model-connection-hint")?.textContent.includes("Could not verify this sign-in"),
+      "a failed check must block the selected account");
+    check(!creates && posts.length === 9, "a failed check sent the draft");
+    failAccounts = false;
     await refresh();
     await wait(() => account()?.value === freehand.id && !send()?.disabled, "FreeHand did not recover");
     choose(engine(), "codex");

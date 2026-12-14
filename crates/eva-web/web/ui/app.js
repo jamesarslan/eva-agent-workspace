@@ -1157,6 +1157,7 @@ function showSignIn(message = "") {
   discardWorkLaunch();
   stopWork();
   state.chatAccountsRequest?.abort();
+  state.chatAccountsRequest = null;
   state.chatAccounts = null;
   state.chatConnection = "";
   state.chatTarget = null;
@@ -2395,6 +2396,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       chatProfile: destination.profile,
       chatNeedsReview: destination.review,
       chatProfileIssue: destination.issue,
+      chatProfileChecking: destination.checking,
       chatSendIssue: state.chatSendIssue,
       chatAccounts: state.chatAccounts,
       chatConnection: state.chatConnection,
@@ -4156,8 +4158,10 @@ async function loadChatAccounts() {
   const timeout = setTimeout(() => request.abort(), 8000);
   const report = await fetchModelConnections({ signal: request.signal }).catch(() => null)
     .finally(() => clearTimeout(timeout));
-  if (request.signal.aborted || state.needsSignIn || state.route.name !== "chat") return;
-  state.chatAccounts = report;
+  // Only the current request can finish the check, including on timeout.
+  if (state.chatAccountsRequest !== request || state.needsSignIn || state.route.name !== "chat") return;
+  state.chatAccountsRequest = null;
+  state.chatAccounts = request.signal.aborted ? null : report;
   renderKeepingFocus();
 }
 
@@ -6665,8 +6669,11 @@ function chatDestination() {
   const review = Boolean(guarded && rows.length &&
     (prev?.route_engine !== agent || (prev?.route_profile || "") !== profile));
   const row = profile && signIns(state.chatAccounts).find(r => r.agent === agent && r.id === profile);
+  const checking = Boolean(profile && !state.chatAccounts && state.chatAccountsRequest);
   let issue = "";
-  if (profile && checkedSignIn(row) && !chatSignIn(row)) {
+  if (checking) {
+    issue = "Checking this sign-in…";
+  } else if (profile && checkedSignIn(row) && !chatSignIn(row)) {
     issue = row.agent === "freehand"
       ? "FreeHand runs commands without asking. Choose another agent at this safety level."
       : "This agent is unavailable in Chat. Choose another agent.";
@@ -6675,7 +6682,7 @@ function chatDestination() {
       ? "This sign-in is unavailable. Choose another account."
       : "Could not verify this sign-in. Refresh or check Models.");
   }
-  return { agent, profile, review, guarded, issue, label: row?.label || "Agent default",
+  return { agent, profile, review, guarded, issue, checking, label: row?.label || "Agent default",
     sameAgent: prev?.route_engine === agent };
 }
 
@@ -8933,6 +8940,7 @@ function handleRouteChange({ moveFocus = true } = {}) {
   leavePendingChat();
   state.route = parseHash(window.location.hash);
   state.chatAccountsRequest?.abort();
+  state.chatAccountsRequest = null;
   state.chatAccounts = null;
   if (state.route.name === "plugins" && state.route.params.tab === "kits") state.pluginsTab = "kits";
   if (state.route.name === "templates" && state.route.params.id !== state.templateSelectedId) clearTemplateDetail();
