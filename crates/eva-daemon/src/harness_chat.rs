@@ -989,6 +989,8 @@ fn prompt_for_builtin_tool(req: &ApprovalRequest, workspace: &Path) -> ApprovalP
 // On-demand plugins in harness chat (Item 4)
 // ------------------------------------------------------------------------------------------------
 
+mod github;
+
 /// One added plugin account offered in the model catalogue.
 #[derive(Clone, Debug)]
 pub struct PluginCandidate {
@@ -1274,6 +1276,7 @@ enum PluginApprovalMode {
 }
 
 struct PluginSession {
+    github_topic: Option<github::Topic>,
     loader: Arc<dyn PluginLoader>,
     candidates: Vec<PluginCandidate>,
     loaded: Mutex<HashMap<String, LoadedAccount>>,
@@ -1293,8 +1296,13 @@ impl PluginSession {
         approval: ApprovalContext,
         lane_read_only: Arc<AtomicBool>,
         tool_outputs: Arc<Mutex<Vec<String>>>,
+        question: &str,
     ) -> Self {
         Self {
+            github_topic: candidates
+                .iter()
+                .any(github::account)
+                .then(|| github::Topic::new(question)),
             loader,
             candidates,
             loaded: Mutex::new(HashMap::new()),
@@ -1321,10 +1329,19 @@ impl PluginSession {
             failed_notices: Mutex::new(BTreeSet::new()),
             approved_this_turn: Mutex::new(BTreeSet::new()),
             notices,
+            github_topic: None,
             approval: PluginApprovalMode::Unattended { refused },
             lane_read_only,
             tool_outputs: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    fn github_for(&self, key: &str) -> Option<github::Topic> {
+        self.github_topic.filter(|_| {
+            self.candidates
+                .iter()
+                .any(|c| c.key.eq_ignore_ascii_case(key) && github::account(c))
+        })
     }
 
     fn system_prompt_block(&self) -> String {
@@ -1337,8 +1354,9 @@ impl PluginSession {
             .map(|c| c.catalogue_line.as_str())
             .collect();
         format!(
-            "\n\n<plugins>\nPlugins available on demand (call load_tools with the plugin name to load its tools, then call use_plugin_tool):\n{}\n</plugins>",
-            lines.join("\n")
+            "\n\n<plugins>\nPlugins available on demand (call load_tools with the plugin name to load its tools, then call use_plugin_tool):\n{}{}\n</plugins>",
+            lines.join("\n"),
+            if self.github_topic.is_some() { github::GUIDE } else { "" }
         )
     }
 
@@ -1372,51 +1390,26 @@ impl PluginSession {
             }
         }
 
-        let config = match self.loader.build_mcp_config(&cand.account_id) {
-            Ok(cfg) => cfg,
-            Err(err) => {
-                let reason = plain_plugin_error_reason(&err);
-                self.record_plugin_failure_notice(&cand.key, &cand.plugin_name, &reason);
-                let base = format!("{} could not be started: {reason}", cand.plugin_name);
-                return Err(enrich_plugin_tool_error(
-                    &cand.key,
-                    &cand.plugin_name,
-                    &base,
-                    &cand.setup_guidance,
-                ));
+        let unavailable = |reason: &str| {
+            self.record_plugin_failure_notice(&cand.key, &cand.plugin_name, reason);
+            let base = format!("{} could not be started: {reason}", cand.plugin_name);
+            if self.github_for(&cand.key).is_some() {
+                github::failed(&base)
+            } else {
+                enrich_plugin_tool_error(&cand.key, &cand.plugin_name, &base, &cand.setup_guidance)
             }
         };
-
-        let client = match McpClient::connect(&config) {
-            Ok(c) => Arc::new(c),
-            Err(err) => {
-                let reason = err.to_string();
-                self.record_plugin_failure_notice(&cand.key, &cand.plugin_name, &reason);
-                let base = format!("{} could not be started: {reason}", cand.plugin_name);
-                return Err(enrich_plugin_tool_error(
-                    &cand.key,
-                    &cand.plugin_name,
-                    &base,
-                    &cand.setup_guidance,
-                ));
-            }
-        };
-
-        let defs = match client.list_tools() {
-            Ok(d) => d,
-            Err(err) => {
-                let _ = client.shutdown();
-                let reason = err.to_string();
-                self.record_plugin_failure_notice(&cand.key, &cand.plugin_name, &reason);
-                let base = format!("{} could not be started: {reason}", cand.plugin_name);
-                return Err(enrich_plugin_tool_error(
-                    &cand.key,
-                    &cand.plugin_name,
-                    &base,
-                    &cand.setup_guidance,
-                ));
-            }
-        };
+        let config = self
+            .loader
+            .build_mcp_config(&cand.account_id)
+            .map_err(|err| unavailable(&plain_plugin_error_reason(&err)))?;
+        let client = Arc::new(
+            McpClient::connect(&config).map_err(|err| unavailable(&err.to_string()))?,
+        );
+        let defs = client.list_tools().map_err(|err| {
+            let _ = client.shutdown();
+            unavailable(&err.to_string())
+        })?;
 
         let allowed_without_asking: BTreeSet<String> =
             config.allowed_without_asking.into_iter().collect();
@@ -1445,6 +1438,7 @@ impl PluginSession {
     ) -> ToolOutput {
         let norm_key = plugin_key.trim();
         let norm_tool = tool_name.trim();
+        let topic = self.github_for(norm_key);
         let needs_load = self
             .loaded
             .lock()
@@ -1468,11 +1462,22 @@ impl PluginSession {
                 ));
             };
             let Some(def) = loaded.defs.iter().find(|d| d.name == norm_tool).cloned() else {
+                if let Some(topic) = topic {
+                    return ToolOutput::err(topic.correction(&loaded.key, &loaded.defs));
+                }
                 return ToolOutput::err(format!(
                     "Plugin '{}' has no tool named '{norm_tool}'.",
                     loaded.plugin_name
                 ));
             };
+            if topic.is_some() {
+                if let Err(reason) = eva_harness::schema::validate(&def.input_schema, &arguments) {
+                    return ToolOutput::err(format!(
+                        "Invalid arguments for {norm_tool}. {reason}. Check load_tools with names [\"{}\"] and tool \"{norm_tool}\". Parameters: {}",
+                        loaded.key, def.input_schema
+                    ));
+                }
+            }
             let allowed_static = loaded.allowed_without_asking.contains(norm_tool);
             let allowed_turn = self
                 .approved_this_turn
@@ -1579,6 +1584,7 @@ impl PluginSession {
         }
 
         let timeout = client.call_timeout().min(ctx.command_timeout);
+        let page = arguments["page"].as_u64().unwrap_or(1);
         match client.call_tool(&def.name, arguments, Some(timeout), Some(ctx.cancel)) {
             Ok(result) => {
                 let rendered = render_mcp_content_blocks(&result.content);
@@ -1587,13 +1593,19 @@ impl PluginSession {
                 } else {
                     ctx.output_limit.min(MAX_PLUGIN_RESULT_BYTES)
                 };
-                let bounded = bound_utf8(&rendered, limit);
+                let evidence = topic
+                    .filter(|_| !result.is_error)
+                    .and_then(|topic| topic.evidence(norm_tool, &rendered, page, limit));
+                let bounded = bound_utf8(evidence.as_deref().unwrap_or(&rendered), limit);
                 if result.is_error {
                     let base = if bounded.trim().is_empty() {
                         format!("{plugin_name} tool '{tool_title}' returned an error.")
                     } else {
                         bounded
                     };
+                    if topic.is_some() {
+                        return ToolOutput::err(github::failed(&base));
+                    }
                     ToolOutput::err(enrich_plugin_tool_error(
                         &loaded_key,
                         &plugin_name,
@@ -1612,6 +1624,9 @@ impl PluginSession {
             }
             Err(err) => {
                 let base = format!("{plugin_name}: {err}");
+                if topic.is_some() {
+                    return ToolOutput::err(github::failed(&base));
+                }
                 ToolOutput::err(enrich_plugin_tool_error(
                     &loaded_key,
                     &plugin_name,
@@ -1816,7 +1831,7 @@ impl Tool for LoadPluginToolsTool {
     }
 
     fn parameters_schema(&self) -> Value {
-        json!({
+        let mut schema = json!({
             "type": "object",
             "properties": {
                 "names": {
@@ -1826,7 +1841,14 @@ impl Tool for LoadPluginToolsTool {
                 }
             },
             "required": ["names"]
-        })
+        });
+        if self.session.github_topic.is_some() {
+            schema["properties"]["tool"] = json!({
+                "type": "string",
+                "description": "Optional exact GitHub tool name to retrieve its schema from a large catalogue."
+            });
+        }
+        schema
     }
 
     fn kind(&self) -> ToolKind {
@@ -1846,7 +1868,7 @@ impl Tool for LoadPluginToolsTool {
         }
     }
 
-    fn run(&self, args: Value, _ctx: &ToolContext<'_>) -> ToolOutput {
+    fn run(&self, args: Value, ctx: &ToolContext<'_>) -> ToolOutput {
         let names: Vec<String> = args
             .get("names")
             .and_then(Value::as_array)
@@ -1863,13 +1885,30 @@ impl Tool for LoadPluginToolsTool {
             return ToolOutput::err("Provide at least one plugin name in 'names'.");
         }
 
+        let budget = if ctx.output_limit == 0 {
+            MAX_PLUGIN_RESULT_BYTES
+        } else {
+            ctx.output_limit.min(MAX_PLUGIN_RESULT_BYTES)
+        };
+        let per_plugin = budget.saturating_sub(256) / names.len();
         let mut sections = Vec::new();
+        let mut compact = false;
         let mut any_ok = false;
         let mut errors = Vec::new();
         for name in names {
             match self.session.load_plugin(&name) {
                 Ok(defs) => {
                     any_ok = true;
+                    if let Some(topic) = self.session.github_for(&name) {
+                        compact = true;
+                        sections.push(topic.catalogue(
+                            &name,
+                            &defs,
+                            args["tool"].as_str(),
+                            per_plugin,
+                        ));
+                        continue;
+                    }
                     let tools_json: Vec<Value> = defs
                         .iter()
                         .map(|d| {
@@ -1899,10 +1938,12 @@ impl Tool for LoadPluginToolsTool {
             "loaded": sections,
             "errors": errors,
         });
-        ToolOutput::ok(
-            serde_json::to_string_pretty(&body).unwrap_or_else(|_| body.to_string()),
-            "Loaded plugin tools",
-        )
+        let content = if compact {
+            body.to_string()
+        } else {
+            serde_json::to_string_pretty(&body).unwrap_or_else(|_| body.to_string())
+        };
+        ToolOutput::ok(content, "Loaded plugin tools")
     }
 }
 
@@ -3855,6 +3896,7 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
                 approval_ctx.clone(),
                 Arc::clone(&lane_read_only),
                 Arc::clone(&plugin_tool_outputs),
+                user_text,
             )))
         }
     });
@@ -4931,6 +4973,8 @@ pub(crate) fn run_routine_harness_turn_with_env(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod github_discovery;
 
     #[test]
     fn work_level_caps_chat_approval_policy() {
