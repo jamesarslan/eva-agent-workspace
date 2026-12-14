@@ -2,8 +2,7 @@ name: Release
 
 # A tag `v<version>` builds the five release bundles and the container image, then publishes a
 # GitHub Release whose text is the matching CHANGELOG.md section plus install notes.
-# Run by hand (workflow_dispatch), it builds and checks everything as a dry run: no GitHub
-# Release is made, and the image is pushed only under a `sha-<commit>` tag, never `latest`.
+# A manual check builds the bundles and both native images without publishing to GHCR or Releases.
 
 on:
   push:
@@ -15,7 +14,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  # Serialize tag publication through alias promotion, including reruns of older tags.
+  group: release-${{ github.event_name }}
   cancel-in-progress: false
 
 env:
@@ -164,13 +164,14 @@ jobs:
 
   image:
     name: Image (${{ matrix.platform }})
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [prepare, checks]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     permissions:
       contents: read
       packages: write
-    strategy:
+    strategy: &native-images
       fail-fast: true
       matrix:
         include:
@@ -186,10 +187,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Docker Buildx
+      - &buildx
+        name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Log in to the GitHub Container Registry
+      - &registry-login
+        name: Log in to the GitHub Container Registry
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -224,6 +227,7 @@ jobs:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
           set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]] || exit 1
           mkdir -p "$RUNNER_TEMP/digests"
           touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
 
@@ -235,9 +239,36 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  verify-image:
+    name: Check image (${{ matrix.platform }})
+    if: github.event_name == 'workflow_dispatch'
+    needs: [prepare, checks]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy: *native-images
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - *buildx
+      - name: Build and verify the native image locally
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          docker buildx build --platform "$PLATFORM" --load --tag eva-check:local .
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' eva-check:local)" = "$PLATFORM"
+
   image-manifest:
-    name: Image (multi-arch tags)
-    needs: image
+    name: Image (version and commit)
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [prepare, image, assemble]
+    outputs:
+      digest: ${{ steps.manifest.outputs.digest }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
@@ -251,55 +282,68 @@ jobs:
           pattern: digests-*
           merge-multiple: true
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - *buildx
+      - *registry-login
 
-      - name: Log in to the GitHub Container Registry
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+      - &stable-order
+        name: Refuse to publish an older stable version
+        if: ${{ !contains(github.ref_name, '-') }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          published=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name')
+          newest=$(printf '%s\n' "$GITHUB_REF_NAME" "$published" | grep -Ex 'v[0-9]+[.][0-9]+[.][0-9]+' | sort -V | tail -n 1)
+          test "$newest" = "$GITHUB_REF_NAME"
 
-      # Version tags and `latest` only for a pushed `v*` tag (`latest` not for a pre-release
-      # such as v1.2.0-rc.1). A run by hand gets the `sha-<commit>` tag only.
-      - name: Image tags
-        id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        with:
-          images: ${{ env.IMAGE }}
-          flavor: |
-            latest=false
-          tags: |
-            type=semver,pattern={{version}},enable=${{ github.event_name == 'push' }}
-            type=semver,pattern={{major}}.{{minor}},enable=${{ github.event_name == 'push' }}
-            type=raw,value=latest,enable=${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
-            type=sha,prefix=sha-
-
-      - name: Create the multi-arch manifest with its tags
+      - name: Publish and check the versioned image
+        id: manifest
         shell: bash
         working-directory: ${{ runner.temp }}/digests
         env:
-          META_JSON: ${{ steps.meta.outputs.json }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          mapfile -t tag_args < <(jq -r '.tags[] | ("--tag", .)' <<< "$META_JSON")
-          if [ "${#tag_args[@]}" -eq 0 ]; then
-            echo "::error::No image tags were computed."
-            exit 1
-          fi
+          [[ "$VERSION" =~ ^[0-9]+[.][0-9]+[.][0-9]+(-[A-Za-z0-9_.-]+)?$ && "$GITHUB_REF_NAME" == "v$VERSION" ]] || exit 1
+          short="sha-${GITHUB_SHA:0:7}"
           sources=()
           for digest in *; do
+            [[ -f "$digest" && "$digest" =~ ^[a-f0-9]{64}$ ]] || exit 1
             sources+=("$IMAGE@sha256:$digest")
           done
           test "${#sources[@]}" -eq 2
-          docker buildx imagetools create "${tag_args[@]}" "${sources[@]}"
 
-      - name: Inspect the image
-        shell: bash
-        env:
-          TAG: ${{ steps.meta.outputs.version }}
-        run: docker buildx imagetools inspect "$IMAGE:$TAG"
+          # Reject collisions, including a previous partial attempt or a reused short commit.
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq "$GITHUB_REF_NAME" <<< "$releases"; then
+            echo "::error::This release already exists. Check its files before retrying."
+            exit 1
+          fi
+          case "$(gh api "repos/$GITHUB_REPOSITORY" --jq .owner.type)" in
+            User) scope=users ;;
+            Organization) scope=orgs ;;
+            *) exit 1 ;;
+          esac
+          gh api --paginate --slurp "$scope/$GITHUB_REPOSITORY_OWNER/packages/container/${GITHUB_REPOSITORY#*/}/versions?per_page=100" |
+            jq -e --arg version "$VERSION" --arg commit "$short" '
+              add | length > 0 and all(.[]; .metadata.container.tags |
+                type == "array" and index($version) == null and index($commit) == null)
+            ' >/dev/null || { echo "::error::Cannot confirm both fixed image tags are unused."; exit 1; }
+
+          docker buildx imagetools create --metadata-file "$RUNNER_TEMP/image.json" \
+            --tag "$IMAGE:$VERSION" --tag "$IMAGE:$short" "${sources[@]}"
+          digest=$(jq -er '."containerimage.descriptor".digest' "$RUNNER_TEMP/image.json")
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || exit 1
+          docker buildx imagetools inspect --raw "$IMAGE@$digest" |
+            jq -e '[.manifests[].platform | select(.os=="linux") | .architecture] | sort == ["amd64","arm64"]'
+          for tag in "$VERSION" "$short"; do
+            actual=$(docker buildx imagetools inspect "$IMAGE:$tag" | awk '/^Digest:/ {print $2}')
+            test "$actual" = "$digest"
+          done
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
   assemble:
     name: Checksums and release text
@@ -371,14 +415,47 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
-          extra=()
+          set --
           case "$VERSION" in
-            *-*) extra+=(--prerelease) ;;
+            *-*) set -- --prerelease ;;
           esac
           gh release create "$TAG" \
             --repo "$REPO" \
             --verify-tag \
             --title "Eva $VERSION" \
             --notes-file release-notes.md \
-            "${extra[@]}" \
+            "$@" \
             eva-*.tar.gz eva-*.zip eva-*.sha256 SHA256SUMS
+
+  promote:
+    name: Image (minor version and latest)
+    needs: [prepare, image-manifest, publish]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - *buildx
+      - *registry-login
+      - *stable-order
+      - name: Point stable tags at the published digest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          DIGEST: ${{ needs.image-manifest.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ && "$GITHUB_REF_NAME" == "v$VERSION" ]] || exit 1
+          actual=$(docker buildx imagetools inspect "$IMAGE:$VERSION" | awk '/^Digest:/ {print $2}')
+          test "$actual" = "$DIGEST"
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          test "$latest" = "$GITHUB_REF_NAME"
+          docker buildx imagetools create --prefer-index=false \
+            --tag "$IMAGE:${VERSION%.*}" --tag "$IMAGE:latest" "$IMAGE@$DIGEST"
+          for tag in "${VERSION%.*}" latest; do
+            actual=$(docker buildx imagetools inspect "$IMAGE:$tag" | awk '/^Digest:/ {print $2}')
+            test "$actual" = "$DIGEST"
+          done

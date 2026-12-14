@@ -40,9 +40,9 @@ eva open
 Expand-Archive eva-@VERSION@-windows-x86_64.zip .
 cd eva-@VERSION@-windows-x86_64
 .\install.ps1
-eva setup
-eva open
 ```
+
+On Windows, run the setup command printed by the installer. Then follow the start and open commands shown by setup.
 
 The install script checks the `SHA256SUMS` inside the bundle, copies `eva`, `eva-d`, `wb` and `eva-evals` into your own bin folder, never uses `sudo` and downloads nothing. The bundles are not code-signed or notarized; on macOS, `install.sh` clears the download quarantine mark on the copies it installs.
 
