@@ -888,6 +888,107 @@ fn add_project_uses_the_server_home_for_pasted_paths_in_headless_browser() {
 }
 
 #[test]
+fn add_project_rechecks_host_folders_and_recovers_in_headless_browser() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("Skipping project picker check: no headless browser installed");
+        return;
+    };
+    let driver = r##"
+    await waitForState(() => document.getElementById("chat-input"), "Chat loaded");
+    const { openAddProjectDialog } = await import("/ui/view-projects.js");
+    const $ = selector => document.querySelector("#project-dialog " + selector);
+    const check = (ok, why) => { if (!ok) issues.push(why); };
+    const home = "D:\\Users\\demo";
+    const docs = home + "\\Documents";
+    const name = "long-name".repeat(15);
+    const folder = docs + "\\" + name;
+    const posted = [], reads = [];
+    let release, restored = false;
+    const original = window.fetch;
+    window.fetch = async (input, init = {}) => {
+      const url = new URL(input.url || input, location.href);
+      if (url.pathname === "/api/local/folders") {
+        const path = url.searchParams.get("path") || "";
+        reads.push(path);
+        if (reads.length === 1) return new Promise(resolve => { release = resolve; });
+        if (reads.length === 2) {
+          return Response.json({ code: "forbidden", error: "Owner access required." }, { status: 403 });
+        }
+        if (path === home + "\\Desktop") {
+          return Response.json({ code: "folder_missing", error: "Folder moved." }, { status: 400 });
+        }
+        const names = path === folder ? [] : path === docs ? [name] :
+          restored ? ["Desktop", "Documents"] : ["AppData", "Desktop"];
+        return Response.json({ path: path || home, parent: path === folder ? docs : path === docs ? home : null,
+          folders: names.map(name => ({ name, path: (path || home) + "\\" + name })), truncated: false });
+      }
+      if (url.pathname === "/api/local/projects" && init.method === "POST") {
+        const value = JSON.parse(init.body).folder;
+        posted.push(value);
+        return value === folder ? Response.json({ project: { name, folder } }) :
+          Response.json({ code: "outside_home", error: "Run eva project add elsewhere." }, { status: 400 });
+      }
+      return original.call(window, input, init);
+    };
+    try {
+      openAddProjectDialog({});
+      const dlg = document.getElementById("project-dialog");
+      dlg.close();
+      openAddProjectDialog({ suggestions: [{ name: "AppData", folder: home + "\\AppData" }] });
+      await waitForState(() => $("[role=alert]"), "host access error");
+      check(!$("#proj-paste") && !$(".proj-suggest"), "offered a project without a host listing");
+      $("#proj-refresh").click();
+      await waitForState(() => $(".proj-documents-hint"), "Documents recovery");
+      release(Response.json({ path: "/home/demo/previous", parent: null, folders: [] }));
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      check(dlg.textContent.includes(home) && !dlg.textContent.includes("AppData") &&
+        !dlg.textContent.includes("previous") && dlg.textContent.includes("OneDrive"), "stale home or private suggestion");
+      check(reads.length === 3 && reads.every(path => !path), "probed an unlisted folder");
+      check(!$("#proj-add-here"), "offered to add the entire home folder");
+      const paste = $("#proj-paste");
+      paste.value = '"C:\\Other\\Example"';
+      paste.dispatchEvent(new Event("input", { bubbles: true }));
+      paste.form.requestSubmit();
+      await waitForState(() => $("[role=alert]"), "outside home");
+      check(!dlg.textContent.includes("eva project add") && $("#proj-paste").value === paste.value,
+        "lost pasted path or suggested an unsupported Windows route");
+      restored = true;
+      $("#proj-folder-0").click();
+      await waitForState(() => $("#proj-folder-1") && $("[role=alert]")?.textContent.includes("moved"), "recovered home");
+      check(!$(".proj-documents-hint") && $("#proj-paste").value === paste.value, "stale hint or draft loss");
+      const key = value => document.activeElement.dispatchEvent(new KeyboardEvent("keydown", {
+        key: value, bubbles: true, cancelable: true,
+      }));
+      key("ArrowDown");
+      key("Enter");
+      await waitForState(() => $("#proj-crumb-1"), "opened Documents");
+      check(document.activeElement.dataset.path === folder, "keyboard did not reach the first folder");
+      key("Enter");
+      await waitForState(() => $("#proj-crumb-2"), "opened project");
+      for (const selector of [".dialog-body", ".proj-crumbs", ".proj-add-row"]) {
+        const node = $(selector);
+        check(node.scrollWidth <= node.clientWidth + 1, selector + " overflow at " + innerWidth);
+      }
+      check(posted.length === 1 && posted[0] === "C:\\Other\\Example", "navigation added a project");
+      $("#proj-add-here").click();
+      await waitForState(() => !dlg.open, "project added");
+      check(posted.length === 2 && posted[1] === folder, "added the wrong folder");
+    } finally {
+      window.fetch = original;
+    }
+"##;
+    run_headless_driver(
+        browser_bin,
+        "#/chat",
+        "/add-project-host-driver.js",
+        driver,
+        "add-project-host-result",
+        &[("1280,800", false), ("375,740", true), ("320,640", false)],
+        6000,
+    );
+}
+
+#[test]
 fn preview_serves_machines_plugins_kits_and_sessions() {
     let server = PreviewServer::bind("127.0.0.1:0").expect("bind loopback preview");
     let handle = server.spawn();
@@ -3999,6 +4100,139 @@ fn packs_cards_plan_setup_stop_and_remove_in_headless_browser() {
         "packs-e2e-result",
         &[("1280,800", false), ("390,844", true)],
         12000,
+    );
+}
+
+#[test]
+fn plugin_settings_and_live_checks_stay_distinct_in_headless_browser() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+    let driver_js = r##"
+    await waitForState(() => document.querySelector("h1")?.textContent === "Machines", "Machines");
+    const id = "a1b2c3d4e5f60001";
+    const originalFetch = window.fetch;
+    const originalTimer = window.setTimeout;
+    const text = () => document.querySelector('[data-plugin-account-card="' + id + '"]')?.innerText || "";
+    const status = () => document.querySelector('[data-plugin-check="' + id + '"]')?.textContent || "";
+    const test = () => document.querySelector('[data-plugin-test-account="' + id + '"]').click();
+    const tools = () => document.querySelector('[data-plugin-tools-account="' + id + '"]');
+    const retry = () => document.querySelector('[data-plugin-retry-tools="' + id + '"]');
+    let deadline, late, listCalls = 0, checks = 0, catalogues = 0;
+    window.setTimeout = (fn, delay, ...args) => {
+      if (delay === 60000) deadline = fn;
+      return originalTimer(fn, delay, ...args);
+    };
+    // This transport ignores abort. Expire the real deadline without waiting a minute.
+    const hang = (options) => new Promise((resolve) => {
+      const expire = deadline;
+      late = (reply) => resolve(Response.json(reply));
+      originalTimer(() => {
+        expire();
+        if (!options.signal?.aborted) issues.push("request did not abort at the deadline");
+      }, 0);
+    });
+    window.fetch = (url, opts) => {
+      const path = new URL(url, location.href).pathname;
+      if (path === "/api/local/plugins" && ++catalogues === 1) return hang(opts);
+      if (path === "/api/local/plugins/" + id + "/tools") {
+        if (opts.method !== "GET") issues.push("a check saved permissions");
+        if (++listCalls === 1) return hang(opts);
+        if (listCalls === 2) return Response.json({ reachable: true });
+        return Response.json({ reachable: true, tools: [
+          { name: "read_item", allowed: false, summary: "Read a record.\nAdditional instructions." },
+        ]});
+      }
+      if (path === "/api/local/plugins/accounts/" + id + "/test") {
+        if (++checks === 1) return Response.json({ ready: true, ok: false, tools_count: 0, detail: "Server did not answer." });
+        if (checks === 2) return hang(opts);
+        if (checks === 4) return Response.json({ ready: true, ok: true, tools_count: 2 });
+        if (checks === 5) return Response.json({ ready: false, ok: false, detail: "Setup is incomplete." });
+        return Response.json({ ready: true, ok: true, tools_count: 1 });
+      }
+      return originalFetch(url, opts);
+    };
+    location.hash = "#/plugins";
+    const again = await waitForState(() => [...document.querySelectorAll("button")]
+      .find(b => b.textContent === "Try again" && document.body.innerText.includes("plugin list took too long")),
+      "catalogue timeout");
+    again.click();
+    const summary = await waitForState(() => document.querySelector('[data-plugin-id="github"] > summary'),
+      "fresh catalogue");
+    late({ plugins: [] });
+    await new Promise(resolve => originalTimer(resolve, 0));
+    if (!summary.isConnected) issues.push("late response replaced the catalogue");
+    summary.click();
+    await waitForState(() => retry() && text().includes("Timed out loading tools"), "tool timeout");
+    const lateTools = late;
+    retry().click();
+    await waitForState(() => retry() && text().includes("could not read the tool list"), "invalid list");
+    retry().click();
+    await waitForState(() => tools()?.querySelector("input[role=switch]"), "working list");
+    if (!status().includes("check passed") || !status().includes("1 tool") || text().includes("Additional instructions")) {
+      issues.push("missing last check or expanded tool description");
+    }
+    lateTools({ reachable: false, error: "Late failure." });
+    test();
+    await waitForState(() => text().includes("Server did not answer."), "settings ready but connection failed");
+    if (!text().includes("Configured") || !status().includes("check failed") ||
+        !text().includes("earlier check") || text().includes("Late failure.") || text().includes("0 tools")) {
+      issues.push("setup masked a connection failure or stale list");
+    }
+    test();
+    await waitForState(() => text().includes("connection check took too long"), "manual timeout");
+    test();
+    await waitForState(() => status().includes("check passed"), "recovered manual check");
+    late({ ready: true, ok: false, detail: "Late failure." });
+    await new Promise(resolve => originalTimer(resolve, 0));
+    if (!status().includes("check passed") || text().includes("Late failure.") || text().includes("earlier check") ||
+        listCalls !== 3 || checks !== 3 || tools().querySelector("input[role=switch]").checked) {
+      issues.push("retry allowed stale results, extra requests or approval changes");
+    }
+    test();
+    await waitForState(() => text().includes("tool count changed"), "list count changed");
+    test();
+    await waitForState(() => status().includes("Settings check failed"), "not configured");
+    if (text().includes("Configured") || !text().includes("Needs setup") || text().includes("tool count changed")) {
+      issues.push("new settings check did not replace an older result");
+    }
+    // A slow First steps catalogue must not replace the newer Plugins view.
+    let finishSetup;
+    window.fetch = async (url, opts) => {
+      const path = new URL(url, location.href).pathname;
+      if (/^\/api\/local\/(hardware|doctor|servers|lanes|packs)$/.test(path)) return Response.json({});
+      if (path !== "/api/local/plugins") return originalFetch(url, opts);
+      if (!finishSetup) return new Promise(resolve => { finishSetup = resolve; });
+      const current = await (await originalFetch(url, opts)).json();
+      current.plugins.find(p => p.id === "github").label = "Current catalogue";
+      return Response.json(current);
+    };
+    location.hash = "#/first-steps";
+    await waitForState(() => finishSetup, "delayed setup catalogue");
+    location.hash = "#/plugins";
+    const currentLabel = () => document.querySelector('[data-plugin-id="github"] > summary')
+      ?.textContent.includes("Current catalogue");
+    await waitForState(currentLabel, "current catalogue");
+    const older = Response.json({});
+    older.json = async () => ({ plugins: [] });
+    finishSetup(older);
+    await new Promise(resolve => originalTimer(resolve, 0));
+    const search = document.getElementById("plugins-search-input");
+    search.value = "Current";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    if (!currentLabel()) issues.push("late First steps result replaced the current catalogue");
+    window.fetch = originalFetch;
+    window.setTimeout = originalTimer;
+"##;
+    run_headless_driver(
+        browser_bin,
+        "#/machines",
+        "/plugin-readiness-driver.js",
+        driver_js,
+        "plugin-readiness-result",
+        &[("1280,800", false), ("390,844", true)],
+        9000,
     );
 }
 

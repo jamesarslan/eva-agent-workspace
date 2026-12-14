@@ -442,9 +442,7 @@ function buildConnectedAccountCard({
   savingTools,
   savedToolsMsg,
   saveToolsErr,
-  testing,
   testResult,
-  testError,
   editing,
   editDraft,
   editSaving,
@@ -468,8 +466,17 @@ function buildConnectedAccountCard({
   onConfirmDeleteAccount,
 }) {
   const accId = account.id;
-  const ready = Boolean(account.ready && !account.needs_key);
+  const ready = Boolean((testResult?.ready ?? account.ready) && !account.needs_key);
   const showTools = Boolean(toolsExpanded);
+  const testing = Boolean(testResult?.loading);
+  const checking = testing || toolsState?.loading;
+  const checkedAt = testResult?.checkedAt ?? toolsState?.checkedAt;
+  const listed = toolsState?.data?.reachable === true;
+  const passed = testResult ? testResult.ok : listed;
+  const settingsOnly = plugin.transport === "none" || testResult?.ready === false ||
+    (testResult && passed && testResult.tools_count == null);
+  const checkLabel = settingsOnly ? "Settings" : "Connection";
+  const setup = ready ? "Configured" : account.needs_key ? "Needs key" : "Needs setup";
   const busy = Boolean(testing || deleting || editSaving || togglingHarness);
 
   const card = el(
@@ -484,7 +491,7 @@ function buildConnectedAccountCard({
       el(
         "div",
         { class: "plugin-account-title-wrap" },
-        mark(ready ? "ok" : "warn"),
+        mark(!ready || (checkedAt && !passed) ? "warn" : "idle"),
         el("span", {
           class: "plugin-account-title",
           text: account.label || account.name || accId,
@@ -496,7 +503,7 @@ function buildConnectedAccountCard({
       el(
         "div",
         { class: "plugin-account-badges" },
-        chip(ready ? "Ready" : "Needs key", ready ? "ok" : "warn"),
+        chip(setup, ready ? "" : "warn"),
         account.read_only && plugin.read_only_enforced !== false ? chip("Read only") : null,
       ),
     ),
@@ -510,8 +517,8 @@ function buildConnectedAccountCard({
         el("button", {
           class: "btn sm",
           type: "button",
-          disabled: busy,
-          text: testing ? "Testing…" : "Test connection",
+          disabled: busy || Boolean(toolsState?.loading) || Boolean(savingTools),
+          text: testing ? "Checking…" : plugin.transport === "none" ? "Check settings" : "Test connection",
           attrs: { "data-plugin-test-account": accId },
           on: { click: () => onTestAccount && onTestAccount(accId) },
         }),
@@ -627,18 +634,22 @@ function buildConnectedAccountCard({
     card.append(notice("danger", actionError));
   }
 
-  if (testError) {
-    card.append(notice("danger", testError));
-  } else if (testResult) {
-    const toolText =
-      typeof testResult.tools_count === "number"
-        ? " · " +
-          (testResult.tools_count === 1 ? "1 tool" : testResult.tools_count + " tools")
-        : "";
-    const detail = testResult.detail || (testResult.ready ? "Connection ready." : "Needs setup.");
-    card.append(
-      notice(testResult.ready && testResult.ok !== false ? "ok" : "warn", detail + toolText),
-    );
+  if (!account._synthetic) {
+    const count = testResult ? testResult.tools_count : toolsState?.data?.tools?.length;
+    const summary = checking ? "Checking…" : !checkedAt ? "Not checked in this session" :
+      checkLabel + " check " + (passed ? "passed" : "failed") + " · " + new Date(checkedAt).toLocaleString();
+    const tools = passed && Number.isInteger(count) ? " · " + count + (count === 1 ? " tool" : " tools") : "";
+    card.append(el("p", {
+      class: "hint",
+      attrs: { role: "status", "data-plugin-check": accId },
+      text: summary + (checking ? "" : tools),
+    }));
+    if (testResult && !testing && !passed) {
+      card.append(notice("warn", (testResult.detail || "Could not check this plugin.") +
+        (listed && showTools ? " The tool list below is from an earlier check." : "")));
+    } else if (testResult && listed && showTools && Number.isInteger(count) && count !== toolsState.data.tools.length) {
+      card.append(notice("warn", "The tool count changed. Reload the page before editing permissions."));
+    }
   }
 
   if (editing) {
@@ -656,13 +667,14 @@ function buildConnectedAccountCard({
     );
   }
 
-  if (showTools) {
+  if (showTools && (!testing || listed)) {
     card.append(
       buildPluginToolsSection({
         accountId: accId,
         savedGrants: account.allowed_tools,
         pluginLabel: account.label || plugin.label || plugin.id,
-        toolsState,
+        // A later test can verify the connection without refreshing the switch list.
+        toolsState: testResult && !listed ? null : toolsState,
         draftAllowed,
         saving: savingTools,
         savedMessage: savedToolsMsg,
@@ -681,8 +693,9 @@ function buildConnectedAccountCard({
 function pluginToolSummary(tool) {
   const text = tool.summary?.trim();
   if (!text) return null;
-  if (text.length <= 180) return el("span", { class: "plugin-tool-summary", text });
-  const preview = text.slice(0, 140).replace(/\s+\S*$/, "").trim() || text.slice(0, 140);
+  if (text.length <= 120 && !text.includes("\n")) return el("span", { class: "plugin-tool-summary", text });
+  const firstLine = text.split("\n", 1)[0].trim();
+  const preview = firstLine.length <= 84 ? firstLine : firstLine.slice(0, 84).replace(/\s+\S*$/, "") || firstLine.slice(0, 84);
   return el(
     "details",
     { class: "plugin-tool-summary" },
@@ -890,9 +903,7 @@ function buildPluginsSection({
   pluginFormSavingKey = "",
   pluginFormErrors = {},
   pluginAccountNotice = "",
-  pluginTestingAccountId = "",
   pluginTestResults = {},
-  pluginTestErrors = {},
   pluginConfirmDeleteId = "",
   pluginDeletingAccountId = "",
   pluginTogglingHarnessId = "",
@@ -1018,9 +1029,7 @@ function buildPluginsSection({
                 savingTools: Boolean(pluginToolsSaving[acc.id]),
                 savedToolsMsg: pluginToolsSaved[acc.id] || "",
                 saveToolsErr: pluginToolsSaveErrors[acc.id] || "",
-                testing: pluginTestingAccountId === acc.id,
                 testResult: pluginTestResults[acc.id] || null,
-                testError: pluginTestErrors[acc.id] || "",
                 editing: pluginEditAccountId === acc.id,
                 editDraft: pluginFormDrafts["edit:" + acc.id] || null,
                 editSaving: pluginFormSavingKey === "edit:" + acc.id,
@@ -1620,9 +1629,7 @@ export function renderPlugins(
     pluginFormSavingKey = "",
     pluginFormErrors = {},
     pluginAccountNotice = "",
-    pluginTestingAccountId = "",
     pluginTestResults = {},
-    pluginTestErrors = {},
     pluginConfirmDeleteId = "",
     pluginDeletingAccountId = "",
     pluginTogglingHarnessId = "",
@@ -1775,9 +1782,7 @@ export function renderPlugins(
         pluginFormSavingKey,
         pluginFormErrors,
         pluginAccountNotice,
-        pluginTestingAccountId,
         pluginTestResults,
-        pluginTestErrors,
         pluginConfirmDeleteId,
         pluginDeletingAccountId,
         pluginTogglingHarnessId,

@@ -553,74 +553,84 @@ const WHY_TEXT = {
   agent: "An agent's folder",
 };
 
-const addState = {
-  suggestions: [],
-  error: "",
-  busy: "",
-  paste: "",
-  projectFolders: new Set(),
-  onAdded: null,
-};
-
-const addBrowser = createFolderBrowser({
-  idPrefix: "proj",
-  onChange: () => renderAdd(),
-  onUnauthorized: () => closeProjectDialog(),
-  getContainer: () => document.getElementById(DIALOG_ID + "-body"),
-});
-
-/**
- * Open the Add project dialog: folders Eva already knows first (one tap each), then a folder
- * picker, then a field for pasting a path.
- */
+/** Always ask this host for its home. A previous dialog can still have a request in flight. */
 export function openAddProjectDialog({ suggestions = [], projects = [], openerId = "", fallbackId = "", onAdded }) {
-  addState.suggestions = Array.isArray(suggestions) ? suggestions : [];
-  addState.projectFolders = new Set((Array.isArray(projects) ? projects : []).map((p) => p.folder));
-  addState.error = "";
-  addState.busy = "";
-  addState.paste = "";
-  addState.onAdded = onAdded;
-  openProjectDialog("Add a project", openerId, fallbackId);
-  renderAdd();
-  focusFirst(document.getElementById(DIALOG_ID + "-body"), ".proj-suggest button, .proj-folder-item, button");
-  addBrowser.load(addBrowser.state.listing && addBrowser.state.listing.path ? addBrowser.state.listing.path : "");
+  const body = el("div", { class: "proj-add-content" });
+  openProjectDialog("Add a project", openerId, fallbackId).replaceChildren(body);
+  const addState = {
+    body, onAdded,
+    suggestions: Array.isArray(suggestions) ? suggestions : [],
+    projectFolders: new Set((Array.isArray(projects) ? projects : []).map((p) => p.folder)),
+    error: "", busy: "", paste: "",
+    browser: createFolderBrowser({
+      onChange: () => {
+        if (addState.browser.state.loading) addState.error = "";
+        renderAdd(addState);
+      },
+      onUnauthorized: () => { if (body.closest("dialog[open]")) closeProjectDialog(); },
+      getContainer: () => body,
+    }),
+  };
+  addState.browser.load();
 }
 
-async function addFolder(folder, label) {
-  if (!folder || addState.busy) return;
+async function addFolder(addState, folder, label) {
+  if (!folder || addState.busy || !addState.body.closest("dialog[open]")) return;
   addState.busy = folder;
   addState.error = "";
-  renderAdd();
+  renderAdd(addState);
   try {
     const res = await addProject(folder);
+    if (!addState.body.closest("dialog[open]")) return;
     const project = res && res.project;
     addState.busy = "";
     closeProjectDialog();
     announce("Added the project " + (project ? project.name : label || folder) + ".");
     if (addState.onAdded) addState.onAdded(project || null);
   } catch (err) {
+    if (!addState.body.closest("dialog[open]")) return;
     addState.busy = "";
     if (err && err.unauthorized) {
       closeProjectDialog();
       return;
     }
-    addState.error = errorText(err, "Could not add that folder.");
-    renderAdd();
-    const alert = document.querySelector("#" + DIALOG_ID + " .proj-add-error");
-    if (alert) alert.scrollIntoView({ block: "nearest" });
+    addState.error = err?.code === "outside_home"
+      ? "Choose a folder inside the home shown here. A shortcut may point outside it."
+      : errorText(err, "Could not add that folder.");
+    renderAdd(addState);
+    const alert = addState.body.querySelector(".proj-add-error");
+    if (alert) {
+      alert.tabIndex = -1;
+      alert.focus();
+    }
   }
 }
 
-function renderAdd() {
-  const body = document.getElementById(DIALOG_ID + "-body");
-  if (!body) return;
+function renderAdd(addState) {
+  const { body, browser: addBrowser } = addState;
+  if (!body.closest("dialog[open]")) return;
+  const { listing, loading } = addBrowser.state;
+  const home = listing ? addBrowser.state.homePath : "";
+  const windows = /^[A-Za-z]:[\\/]/.test(home) || home.startsWith("\\\\");
+  const off = loading || Boolean(addState.busy);
+  const atHome = listing && listing.parent === null;
+  // Only surface locations returned by the host. Don't suggest a Windows
+  // profile's application data or guess paths for redirected folders.
+  const visible = (entry) => {
+    const path = entry.path || entry.folder || "";
+    if (!home || !path.startsWith(home)) return false;
+    const relative = path.slice(home.length);
+    if (!relative || (!/[\\/]$/.test(home) && !/^[\\/]/.test(relative))) return false;
+    if (atHome && windows && entry.name?.toLowerCase() === "appdata") return false;
+    return !windows || !/^[\\/]*appdata(?:[\\/]|$)/i.test(relative);
+  };
   const focusWasInside = Boolean(document.activeElement && body.contains(document.activeElement));
   const hadFocusId = focusWasInside ? document.activeElement.id : "";
   clear(body);
   body.append(
     el("p", {
       class: "muted proj-intro",
-      text: "A project is a folder on the computer Eva runs on. A chat in a project works in that folder.",
+      text: "Projects use folders on the computer running Eva, even when you connect from another device.",
     }),
   );
 
@@ -631,9 +641,10 @@ function renderAdd() {
     body.append(n);
   }
 
-  if (addState.suggestions.length) {
+  const suggestions = listing ? addState.suggestions.filter(visible) : [];
+  if (suggestions.length) {
     const list = el("div", { class: "proj-suggest-list", attrs: { role: "list" } });
-    addState.suggestions.forEach((s, index) => {
+    suggestions.forEach((s, index) => {
       const busy = addState.busy === s.folder;
       list.append(
         el(
@@ -650,10 +661,10 @@ function renderAdd() {
             class: "btn sm",
             type: "button",
             id: "proj-suggest-" + index,
-            disabled: Boolean(addState.busy),
+            disabled: off,
             text: busy ? "Adding…" : "Add",
             attrs: { "aria-label": "Add " + s.name + " as a project" },
-            on: { click: () => addFolder(s.folder, s.name) },
+            on: { click: () => addFolder(addState, s.folder, s.name) },
           }),
         ),
       );
@@ -661,35 +672,40 @@ function renderAdd() {
     body.append(el("h3", { class: "proj-section-title", text: "Folders Eva already knows" }), list);
   }
 
-  // The browser may be on a different computer. Use the home folder returned by Eva.
-  const home = addBrowser.state.homePath;
-  const windows = /^[A-Za-z]:[\\/]/.test(home) || home.startsWith("\\\\");
-  body.append(el("h3", { class: "proj-section-title", text: "Choose a folder" }));
-  if (home) {
-    body.append(
-      el("p", { class: "proj-folder-line" }, "The folder must be inside ", el("code", { text: home }), "."),
-    );
+  const refresh = el("button", {
+    class: "btn sm quiet", type: "button", id: "proj-refresh", disabled: off,
+    attrs: { "aria-label": loading ? "Opening folders" : "Refresh folders" },
+    on: { click: () => addBrowser.load(atHome ? "" : listing?.path, { focusList: true }) },
+  }, icon("refresh"), loading ? "Opening…" : "Refresh");
+  body.append(el("div", { class: "proj-browse-head" },
+    el("h3", { class: "proj-section-title", text: "Choose a folder" }), refresh,
+  ));
+  if (!listing) return;
+  body.append(el("p", { class: "proj-folder-line" },
+    "Projects must be inside ", el("code", { text: home }), ".",
+  ), ...addBrowser.render({ disabled: off, visible }));
+  if (atHome && windows && !listing.truncated && Array.isArray(listing.folders) &&
+      !listing.folders.some(f => f.name.toLowerCase() === "documents")) {
+    body.append(el("p", { class: "proj-folder-line proj-documents-hint" },
+      el("strong", { text: "Missing Documents? " }),
+      "Look in OneDrive in File Explorer. If this home folder looks unfamiliar, check which Windows account runs Eva.",
+    ));
   }
-  body.append(...addBrowser.render({ disabled: Boolean(addState.busy) }));
-  const listing = addBrowser.state.listing;
-  if (listing) {
-    const atHome = !listing.parent;
+  if (!atHome) {
     const here = addBrowser.currentLabel();
     const alreadyProject = addState.projectFolders.has(listing.path);
     const addHere = el("button", {
       class: "btn primary proj-add-here",
       type: "button",
       id: "proj-add-here",
-      disabled: atHome || addBrowser.state.loading || Boolean(addState.busy) || alreadyProject,
+      disabled: off || alreadyProject,
       text:
         addState.busy === listing.path
           ? "Adding…"
-          : atHome
-            ? "Open a folder to add it"
-            : alreadyProject
-              ? "“" + here + "” is already a project"
-              : "Add “" + here + "” as a project",
-      on: { click: () => addFolder(listing.path, here) },
+          : alreadyProject
+            ? "“" + here + "” is already a project"
+            : "Add “" + here + "” as a project",
+      on: { click: () => addFolder(addState, listing.path, here) },
     });
     body.append(el("div", { class: "proj-add-row" }, addHere));
   }
@@ -698,6 +714,7 @@ function renderAdd() {
     type: "text",
     id: "proj-paste",
     value: addState.paste,
+    disabled: off,
     placeholder: home ? home.replace(/[\\/]$/, "") + (windows ? "\\dev\\web-app" : "/dev/web-app") : "Folder path",
     attrs: { autocomplete: "off", spellcheck: "false", "aria-describedby": windows ? "proj-paste-tip" : null },
     on: { input: (ev) => (addState.paste = ev.target.value) },
@@ -708,7 +725,7 @@ function renderAdd() {
       el("p", {
         id: "proj-paste-tip",
         class: "proj-folder-line",
-        text: "In File Explorer, right-click the folder and choose Copy as path. Paste it here with or without quotes.",
+        text: "In File Explorer, right-click the folder and choose Copy as path. Quotes are optional.",
       }),
     );
   }
@@ -720,15 +737,16 @@ function renderAdd() {
         on: {
           submit: (ev) => {
             ev.preventDefault();
+            if (off) return;
             const pasted = addState.paste.trim();
             const value = windows ? pasted.replace(/^"((?:[A-Za-z]:[\\/]|\\\\)[^"]*)"$/, "$1") : pasted;
-            if (value) addFolder(value, value);
+            if (value) addFolder(addState, value, value);
           },
         },
       },
       el("label", { class: "sr-only", attrs: { for: "proj-paste" }, text: "Folder path" }),
       pasteInput,
-      el("button", { class: "btn", type: "submit", disabled: Boolean(addState.busy), text: "Add" }),
+      el("button", { class: "btn", type: "submit", disabled: off, text: "Add" }),
     ),
   );
 
@@ -737,7 +755,7 @@ function renderAdd() {
   if (again && !again.disabled) {
     again.focus();
   } else if (focusWasInside) {
-    focusFirst(body, ".proj-suggest button:not([disabled]), .proj-folder-item, .proj-crumb, input");
+    focusFirst(body, "button:not([disabled]), input:not([disabled])");
   }
 }
 

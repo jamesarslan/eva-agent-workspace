@@ -563,6 +563,7 @@ const state = {
   machineCheckErrors: {},
   // Plugins & Starter kits
   pluginsLoading: false,
+  pluginCatalogueRequest: null,
   kitsLoading: false,
   pluginsError: "",
   pluginsData: null,
@@ -583,9 +584,7 @@ const state = {
   pluginFormSavingKey: "",
   pluginFormErrors: {},
   pluginAccountNotice: "",
-  pluginTestingAccountId: "",
   pluginTestResults: {},
-  pluginTestErrors: {},
   pluginConfirmDeleteId: "",
   pluginDeletingAccountId: "",
   pluginTogglingHarnessId: "",
@@ -3025,9 +3024,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       pluginFormSavingKey: state.pluginFormSavingKey,
       pluginFormErrors: state.pluginFormErrors,
       pluginAccountNotice: state.pluginAccountNotice,
-      pluginTestingAccountId: state.pluginTestingAccountId,
       pluginTestResults: state.pluginTestResults,
-      pluginTestErrors: state.pluginTestErrors,
       pluginConfirmDeleteId: state.pluginConfirmDeleteId,
       pluginDeletingAccountId: state.pluginDeletingAccountId,
       pluginTogglingHarnessId: state.pluginTogglingHarnessId,
@@ -5035,13 +5032,7 @@ async function ensureRoutineFormLookups() {
     );
   }
   if (!state.pluginsData) {
-    tasks.push(
-      fetchLocalPlugins()
-        .then((report) => {
-          if (report) state.pluginsData = report;
-        })
-        .catch(() => {}),
-    );
+    tasks.push(loadPlugins({ silent: true }));
   }
   if (!tasks.length) return;
   await Promise.all(tasks);
@@ -6287,22 +6278,48 @@ function loadExpandedPluginTools() {
   }
 }
 
+// Bound both the response and its body, even if a transport ignores abort.
+async function pluginCheck(request, timeoutMessage) {
+  const controller = new AbortController();
+  let timer;
+  try {
+    const timeout = new Promise((_, reject) => {
+      timer = window.setTimeout(() => {
+        reject(new Error(timeoutMessage));
+        controller.abort();
+      }, 60000);
+    });
+    return await Promise.race([request(controller.signal), timeout]);
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 async function loadPlugins({ fresh = false, silent = false } = {}) {
   if (state.needsSignIn) return;
+  const pending = {};
+  state.pluginCatalogueRequest = pending;
   if (!silent) {
     state.pluginsLoading = true;
     state.pluginsError = "";
     if (state.route.name === "plugins") renderCurrentRoute();
   }
   try {
-    const pluginsReport = await fetchLocalPlugins({ fresh });
+    const pluginsReport = await pluginCheck(
+      (signal) => fetchLocalPlugins({ fresh, signal }),
+      "The plugin list took too long to load. Try again.",
+    );
+    if (state.pluginCatalogueRequest !== pending) return;
+    if (!Array.isArray(pluginsReport?.plugins)) throw new Error("Eva could not read the plugin list.");
     state.pluginsData = pluginsReport;
     state.pluginsError = "";
     loadExpandedPluginTools();
   } catch (err) {
-    if (err && err.unauthorized) return;
+    if (err?.unauthorized || state.pluginCatalogueRequest !== pending) return;
     state.pluginsError = err && err.message ? err.message : "Could not load plugins.";
   } finally {
+    if (state.pluginCatalogueRequest !== pending) return;
+    state.pluginCatalogueRequest = null;
     state.pluginsLoading = false;
     if (!state.needsSignIn && state.route.name === "plugins") {
       renderCurrentRoute();
@@ -6948,7 +6965,6 @@ async function handleSubmitPluginAccountForm(formKey, payload) {
     if (accountId) {
       delete state.pluginToolsByAccount[accountId];
       delete state.pluginTestResults[accountId];
-      delete state.pluginTestErrors[accountId];
     }
     announce(state.pluginAccountNotice);
     await loadPlugins({ fresh: true, silent: true });
@@ -6967,26 +6983,28 @@ async function handleSubmitPluginAccountForm(formKey, payload) {
 }
 
 async function handleTestPluginAccount(accountId) {
-  if (!accountId || state.pluginTestingAccountId || state.needsSignIn) return;
-  state.pluginTestingAccountId = accountId;
-  state.pluginTestErrors = { ...state.pluginTestErrors, [accountId]: "" };
+  if (!accountId || state.needsSignIn || state.pluginTestResults[accountId]?.loading ||
+      state.pluginToolsByAccount[accountId]?.loading) return;
+  const pending = { loading: true };
+  state.pluginTestResults[accountId] = pending;
   state.pluginAccountActionErrors = { ...state.pluginAccountActionErrors, [accountId]: "" };
   renderCurrentRoute();
   try {
-    const res = await testPluginAccount(accountId);
-    state.pluginTestResults = { ...state.pluginTestResults, [accountId]: res };
-    announce(res?.ok ? "Connection test passed." : "Connection test failed.");
+    const res = await pluginCheck(
+      (signal) => testPluginAccount(accountId, { signal }),
+      "The connection check took too long. Check the plugin setup and try again.",
+    );
+    if (state.pluginTestResults[accountId] !== pending) return;
+    const ok = res?.ok === true && res.ready === true;
+    state.pluginTestResults[accountId] = { ...res, ok, checkedAt: Date.now() };
+    announce(ok ? "Plugin check passed." : "Plugin check failed.");
   } catch (err) {
-    if (err && err.unauthorized) return;
-    state.pluginTestErrors = {
-      ...state.pluginTestErrors,
-      [accountId]: (err && err.message) || "Could not test this plugin account.",
+    if (err?.unauthorized || state.pluginTestResults[accountId] !== pending) return;
+    state.pluginTestResults[accountId] = {
+      ok: false, detail: err?.message || "Could not check this plugin.", checkedAt: Date.now(),
     };
   } finally {
-    state.pluginTestingAccountId = "";
-    if (!state.needsSignIn && state.route.name === "plugins") {
-      renderCurrentRoute();
-    }
+    if (!state.needsSignIn && state.route.name === "plugins") renderCurrentRoute();
   }
 }
 
@@ -7029,6 +7047,7 @@ async function handleDeletePluginAccount(accountId) {
     if (state.pluginEditAccountId === accountId) state.pluginEditAccountId = "";
     const nextTools = { ...state.pluginToolsByAccount };
     delete nextTools[accountId];
+    delete state.pluginTestResults[accountId];
     state.pluginToolsByAccount = nextTools;
     state.pluginAccountNotice = "Removed plugin account.";
     announce(state.pluginAccountNotice);
@@ -7920,6 +7939,7 @@ async function handleResumeSession(id, folder) {
 async function loadPluginTools(accountId) {
   if (!accountId || state.needsSignIn || state.pluginToolsByAccount[accountId]?.loading) return;
   const pending = { loading: true };
+  delete state.pluginTestResults[accountId];
   state.pluginToolsByAccount = {
     ...state.pluginToolsByAccount,
     [accountId]: pending,
@@ -7928,28 +7948,28 @@ async function loadPluginTools(accountId) {
   state.pluginToolsSaveErrors = { ...state.pluginToolsSaveErrors, [accountId]: "" };
   if (state.route.name === "plugins") renderCurrentRoute();
 
-  const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), 60000);
   try {
-    const report = await fetchLocalPluginTools(accountId, { signal: controller.signal });
+    const report = await pluginCheck(
+      (signal) => fetchLocalPluginTools(accountId, { signal }),
+      "Timed out loading tools. Check the plugin setup and try again.",
+    );
     // Saving, deleting or signing out invalidates any older in-flight probe.
     if (state.pluginToolsByAccount[accountId] !== pending) return;
-    if (controller.signal.aborted) throw new Error("Timed out loading tools.");
-    const tools = Array.isArray(report && report.tools) ? report.tools : [];
+    if (report?.reachable !== true || !Array.isArray(report.tools)) {
+      throw new Error(report?.error || "Eva could not read the tool list.");
+    }
+    const tools = report.tools;
     const allowedSet = new Set(tools.filter((t) => t && t.allowed).map((t) => t.name));
     state.pluginToolsByAccount = {
       ...state.pluginToolsByAccount,
-      [accountId]: { loading: false, unavailable: false, message: "", error: "", data: report },
+      [accountId]: { data: report, checkedAt: Date.now() },
     };
     state.pluginToolDrafts = { ...state.pluginToolDrafts, [accountId]: allowedSet };
   } catch (err) {
     if (err?.unauthorized || state.pluginToolsByAccount[accountId] !== pending) return;
-    const error = controller.signal.aborted
-      ? "Timed out loading tools. Check the plugin setup and try again."
-      : err?.message || "Could not load tools for this plugin.";
-    state.pluginToolsByAccount = { ...state.pluginToolsByAccount, [accountId]: { error } };
+    const error = err?.message || "Could not load tools for this plugin.";
+    state.pluginToolsByAccount[accountId] = { error, checkedAt: Date.now() };
   } finally {
-    window.clearTimeout(timer);
     if (!state.needsSignIn && state.route.name === "plugins") {
       renderCurrentRoute();
     }
@@ -8009,9 +8029,10 @@ async function handleSavePluginTools(accountId) {
     state.pluginToolDrafts = { ...state.pluginToolDrafts, [accountId]: nextSet };
     const existing = state.pluginToolsByAccount[accountId];
     if (existing?.data && Array.isArray(res?.tools)) {
+      delete state.pluginTestResults[accountId];
       state.pluginToolsByAccount = {
         ...state.pluginToolsByAccount,
-        [accountId]: { data: res },
+        [accountId]: { data: res, checkedAt: Date.now() },
       };
     } else if (existing && existing.data && Array.isArray(existing.data.tools)) {
       state.pluginToolsByAccount = {
@@ -8745,15 +8766,12 @@ async function loadFirstSteps({ fresh = false, silent = false } = {}) {
       fetchLocalServers({ fresh }),
       fetchLocalLanes({ fresh }),
       fetchLocalPacks(),
-      fetchLocalPlugins({ fresh }),
+      loadPlugins({ fresh, silent: true }),
     ]);
 
+    if (state.needsSignIn) return;
     for (const r of [hwRes, docRes, srvRes, lanesRes, packsRes, pluginsRes]) {
       if (r.status === "rejected" && r.reason && r.reason.unauthorized) return;
-    }
-
-    if (pluginsRes.status === "fulfilled" && pluginsRes.value) {
-      state.pluginsData = pluginsRes.value;
     }
 
     let anyOk = false;
@@ -9457,6 +9475,8 @@ function performSignOut({ expired = false } = {}) {
   state.machinesData = null;
   state.checkingMachines.clear();
   state.machineCheckErrors = {};
+  state.pluginCatalogueRequest = null;
+  state.pluginsLoading = false;
   state.pluginsData = null;
   state.kitsData = null;
   state.pluginsSearch = "";
@@ -9474,9 +9494,7 @@ function performSignOut({ expired = false } = {}) {
   state.pluginFormSavingKey = "";
   state.pluginFormErrors = {};
   state.pluginAccountNotice = "";
-  state.pluginTestingAccountId = "";
   state.pluginTestResults = {};
-  state.pluginTestErrors = {};
   state.pluginConfirmDeleteId = "";
   state.pluginDeletingAccountId = "";
   state.pluginTogglingHarnessId = "";
