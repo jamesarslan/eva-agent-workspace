@@ -116,9 +116,9 @@ The `today` feature advertises two read-only views. Use the same authentication 
 | `pending` | Count of pending approval cards across all pages. |
 | `approval_threads` | Tool approvals grouped by `dot_id` and `thread_id` with a `count`. These cards are part of `pending` and must be reviewed in the matching conversation. |
 | `question_threads` | Outstanding chat questions grouped by `dot_id` and `thread_id`, with a `count` of questions. |
-| `sessions` | Up to 50 Work sessions with `id`, `status`, `live`, `project_name` and `harness`. |
-| `needs_you` | Work requests with `session_id` and `kind` (question or approval). A request can refer to a session outside the first 50. |
-| `runs`, `runs_age_seconds` | Cached local jobs with `id`, `state` and `stage`, plus the age of the check in seconds when known. A failed, missing or older-than-90-second check makes `runs` null. |
+| `sessions` | Up to 50 Work sessions with `id`, `status`, `live`, `project_name` and `harness`. Newer snapshots include `updated_at`. |
+| `needs_you` | Work requests with `session_id` and `kind` (question or approval). Optional `harness` and `created_at` identify the worker and request time even outside the first 50 sessions. |
+| `runs`, `runs_age_seconds` | Cached local jobs with `id`, `state` and `stage`, plus the age of the check in seconds when known. Optional `status` distinguishes `queued`, `paused`, `needs_input`, `awaiting_approval` and `blocked`. Known worker names and update times appear as `harness` and `updated_at`. A failed, missing or older-than-90-second check makes `runs` null. |
 | `custom_routines_enabled` | Whether the daemon allows custom routines. |
 
 This request reads the current state without preparing approval plans, running Git or starting a worker. A waiting run can have an approval card. Do not sum those counts.

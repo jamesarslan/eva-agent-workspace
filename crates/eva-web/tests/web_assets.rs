@@ -12952,6 +12952,99 @@ fn watch_factory_demo_steers_only_example_sessions_in_headless_browser() {
 }
 
 #[test]
+fn today_routes_requests_and_waiting_runs_separately_in_headless_browser() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("Skipping the Today browser test: no test browser installed");
+        return;
+    };
+    let driver = r##"
+    const $ = sel => document.querySelector(sel);
+    const check = (v, msg) => { if (!v) issues.push(msg); };
+    const ago = minutes => new Date(Date.now() - minutes * 60000).toISOString();
+    const first = ago(18);
+    const empty = { pending: 0, approval_threads: [], needs_you: [], question_threads: [], sessions: [], runs: [] };
+    const waiting = [
+      { id: "paused", state: "waiting", status: "paused", stage: "build", harness: "omp", updated_at: ago(5) },
+      { id: "queued", state: "running", status: "queued", stage: "intake" },
+      { id: "older", state: "waiting", stage: "gate" },
+      { id: "another", state: "waiting", status: "paused" },
+    ];
+    let data = {
+      ...empty,
+      sessions: [{ id: "demo", project_name: "Notes", harness: "codex", status: "needs_you", live: true }],
+      needs_you: [
+        { session_id: "demo", kind: "question", created_at: ago(3) },
+        { session_id: "demo", kind: "approval", created_at: first },
+        { session_id: "outside/page", kind: "question", harness: "omp", created_at: "unknown" },
+      ],
+      runs: [
+        ...waiting,
+        { id: "answer", state: "waiting", status: "needs_input", stage: "build" },
+        { id: "approve", state: "waiting", status: "awaiting_approval", stage: "spec_review" },
+        { id: "active", state: "running", stage: "build", updated_at: ago(2) },
+        { id: "old", state: "failed", status: "blocked", updated_at: ago(32) },
+        { id: "latest", state: "done", updated_at: ago(1) },
+      ]
+    };
+    const original = window.fetch;
+    await waitForState(() => $('.today[aria-busy="false"]'), "first check");
+    window.fetch = (input, init = {}) => {
+      const path = new URL(input.url || input, location.href).pathname;
+      check((init.method || input.method || "GET") === "GET", "unexpected write");
+      check(!["/api/today/details","/api/runs","/api/approvals","/api/overview"].includes(path), "extra request");
+      return path === "/api/today" ? Promise.resolve(Response.json(data)) : original(input, init);
+    };
+    const refresh = async () => {
+      $("#refresh-btn").click();
+      await waitForState(() => $('.today[aria-busy="false"]'), "refreshed");
+    };
+    try {
+      await refresh();
+      check(document.querySelectorAll(".td-requests .td-row").length === 4, "miscounted request destinations");
+      const work = $('.td-requests [data-item="work-demo"]');
+      check(work.textContent.includes("Codex") && work.querySelector("time")?.dateTime === first, "lost oldest request");
+      const extra = $('.td-requests [href="#/work/s/outside%2Fpage"]');
+      check(extra?.textContent.includes("Answer") && !extra.querySelector("time"), "missing request outside session list");
+      check($('.td-requests [href="#/runs/answer"]').textContent.includes("Answer"), "input needs a reply");
+      check($('.td-requests [href="#/runs/approve"]').textContent.includes("Review"), "approval needs review");
+      check($(".td-waiting").textContent.includes("Paused") && $(".td-waiting").textContent.includes("Queued")
+        && $('.td-waiting [href="#/runs/older"]'), "misrouted waiting status");
+      check($(".td-feed a")?.hash === "#/runs/active" && document.querySelectorAll(".td-feed a").length === 1,
+        "inactive work reported as running");
+      const more = $(".td-waiting .td-expand");
+      more.focus();
+      more.click();
+      check(document.activeElement.getAttribute("aria-expanded") === "true", "lost keyboard expansion");
+      $('.td-waiting [href="#/runs/another"]').focus();
+      await refresh();
+      check(document.activeElement.hash === "#/runs/another", "lost focus on a waiting run");
+      const recent = $(".td-tabs button[data-issues]");
+      check(recent?.getAttribute("aria-label")?.includes("1 failed or blocked run"), "missing problem count");
+      recent.click();
+      check($(".td-feed a").hash === "#/runs/latest" && $(".td-feed").textContent.includes("Held back"), "history order");
+      check($("#main-content").scrollWidth <= $("#main-content").clientWidth + 1, "overflow");
+      data = { ...empty, runs: waiting };
+      await refresh();
+      check(!$(".td-tabs button[data-issues]") && !$(".td-requests .td-row"), "old decisions survived refresh");
+      data = { ...empty, runs: null };
+      await refresh();
+      check($(".td-waiting").hidden && !$(".today time") && $(".td-notice").textContent.includes("local runs"),
+        "stale waiting work after unavailable refresh");
+    } finally { window.fetch = original; }
+    "##;
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::Default,
+        "#/today",
+        "/today-triage.js",
+        driver,
+        "today-triage-result",
+        &[("1280,900", false), ("320,720", true)],
+        5000,
+    );
+}
+
+#[test]
 fn today_opens_the_right_review_without_launching_work_in_headless_browser() {
     let Some(browser_bin) = find_headless_browser() else {
         eprintln!("Skipping the Today browser test: no test browser installed");

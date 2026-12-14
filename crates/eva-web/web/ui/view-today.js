@@ -1,5 +1,5 @@
 // The page owns its timer, requests and visibility listener together.
-import { el, announce, friendlyWorkerName } from "./dom.js";
+import { el, announce, friendlyWorkerName, formatDateTime } from "./dom.js";
 import { icon } from "./components.js";
 import { request } from "./api.js";
 
@@ -44,7 +44,24 @@ const dateTime = value => {
   }) : "";
 };
 
-function row(key, mark, name, subtitle, action, target, tone = "quiet") {
+// Timing describes a recorded event, never a guess about a stalled worker.
+function timestamp(value) {
+  return isText(value) && /^\d{4}-\d{2}-\d{2}T/.test(value) ? Date.parse(value) : NaN;
+}
+function when(value, label = "Updated") {
+  const age = Math.floor((Date.now() - timestamp(value)) / 60000);
+  if (!Number.isFinite(age) || age < 0) return null;
+  const text = age < 1 ? "just now" : age < 60 ? age + "m ago"
+    : age < 1440 ? Math.floor(age / 60) + "h ago" : formatDateTime(value);
+  return el("time", { text: label + " " + text, attrs: { datetime: value, title: dateTime(value) } });
+}
+const context = (...parts) => parts.filter(Boolean).join(" · ");
+const worker = name => isText(name) ? friendlyWorkerName(name) : "";
+const runContext = r => context(worker(r.harness), "Run " + shortId(r.id));
+const direct = r => r.state === "waiting" && ["awaiting_approval", "needs_input"].includes(r.status);
+const queued = r => r.state === "running" && r.status === "queued";
+
+function row(key, mark, name, subtitle, action, target, tone = "quiet", time = null) {
   const props = { class: "td-row", attrs: { "data-item": key } };
   if (typeof target === "function") {
     props.type = "button";
@@ -54,7 +71,8 @@ function row(key, mark, name, subtitle, action, target, tone = "quiet") {
   }
   return el(props.href ? "a" : "button", props,
     el("span", { class: "td-icon" }, icon(mark)),
-    el("span", { class: "td-copy" }, line(name, "td-name"), subtitle && line(subtitle, "td-sub")),
+    el("span", { class: "td-copy" }, line(name, "td-name"),
+      subtitle && el("span", { class: "td-sub" }, line(subtitle), time)),
     action && tag(action, tone), icon("forward"));
 }
 
@@ -71,11 +89,14 @@ function summary(data) {
   if (!chats || !tools || pending == null) missing.push("Chat");
   if (!runs) missing.push("local runs");
   const live = (sessions || []).filter(s => s.live);
-  const projects = new Map(live.map(s => [s.id, s.project_name]));
+  const projects = new Map(live.map(s => [s.id, s]));
   const tasks = new Map();
   for (const r of requests || []) {
     const item = tasks.get(r.session_id) || { approval: 0, question: 0 };
     item[r.kind]++;
+    if (!item.harness) item.harness = worker(r.harness);
+    if (Number.isFinite(timestamp(r.created_at)) &&
+        (!item.oldest || timestamp(r.created_at) < timestamp(item.oldest))) item.oldest = r.created_at;
     tasks.set(r.session_id, item);
   }
   return { live, sessions, requests, chats, tools, runs, pending, projects, tasks, missing };
@@ -88,7 +109,8 @@ function decisions(s, onOpenThread) {
     items.push(row("approvals", "notice-approval", plural(s.pending - toolCount, "approval"), "Chat",
       "Review", "#/chat?focus=approvals", "attention"));
   }
-  const threadName = t => t.dot_id + (t.thread_id ? " · " + shortId(t.thread_id) : " · Default chat");
+  const threadName = t => context(t.dot_id === "eva" ? "Eva" : t.dot_id,
+    t.thread_id ? shortId(t.thread_id) : "Default chat");
   for (const t of s.tools || []) {
     if (!t.count) continue;
     items.push(row("tool-" + JSON.stringify([t.dot_id, t.thread_id]), "notice-approval",
@@ -97,8 +119,11 @@ function decisions(s, onOpenThread) {
   }
   for (const [id, counts] of s.tasks) {
     const text = ["question", "approval"].filter(k => counts[k]).map(k => plural(counts[k], k)).join(" · ");
-    items.push(row("work-" + id, "work", s.projects.get(id) || "Work session", text,
-      "Open", workLink(id), "attention"));
+    const session = s.projects.get(id);
+    const name = session?.project_name || "Work · " + shortId(id);
+    const source = counts.harness || worker(session?.harness);
+    items.push(row("work-" + id, "work", name, context(source, text),
+      counts.approval ? "Review" : "Answer", workLink(id), "attention", when(counts.oldest, "Asked")));
   }
   for (const q of s.chats || []) {
     if (!q.count) continue;
@@ -107,12 +132,21 @@ function decisions(s, onOpenThread) {
       "Answer", () => onOpenThread(q.dot_id, q.thread_id, "question"), "attention"));
   }
   for (const r of s.runs || []) {
-    if (r.state === "waiting") {
-      items.push(row("run-" + r.id, "factories", stageOf(r), "Run " + shortId(r.id),
-        "Review", runLink(r.id), "attention"));
-    }
+    if (!direct(r)) continue;
+    const prompt = r.status === "needs_input" ? "Input needed" : "Approval needed";
+    items.push(row("run-" + r.id, "factories", context(stageOf(r), prompt), runContext(r),
+      r.status === "needs_input" ? "Answer" : "Review", runLink(r.id), "attention", when(r.updated_at)));
   }
   return items;
+}
+
+// On older hosts “waiting” alone does not tell us who can move a run forward.
+function waitingRuns(s) {
+  return (s.runs || []).filter(r => queued(r) || (r.state === "waiting" && !direct(r))).map(r => {
+    const label = queued(r) ? "Queued" : r.status === "paused" ? "Paused" : "Waiting";
+    return row("run-" + r.id, "factories", stageOf(r), runContext(r), label, runLink(r.id),
+      "quiet", when(r.updated_at));
+  });
 }
 
 function activity(s) {
@@ -121,23 +155,26 @@ function activity(s) {
     const status = new Map([["starting", "Starting"], ["running", "Working"], ["idle", "Idle"],
       ["needs_you", "Needs you"]]).get(w.status);
     if (s.tasks.has(w.id)) continue;
-    items.push(row("live-" + w.id, "work", w.project_name || "Work session", friendlyWorkerName(w.harness) || w.harness || "Work",
-      status || "Live", workLink(w.id), w.status === "running" ? "ok" : "quiet"));
+    items.push(row("live-" + w.id, "work", w.project_name || "Work session", worker(w.harness) || "Work",
+      status || "Live", workLink(w.id), w.status === "running" ? "ok" : "quiet", when(w.updated_at)));
   }
   for (const r of s.runs || []) {
-    if (r.state === "running") {
-      items.push(row("live-run-" + r.id, "factories", stageOf(r), "Run " + shortId(r.id),
-        "Running", runLink(r.id), "ok"));
+    if (r.state === "running" && !queued(r)) {
+      items.push(row("live-run-" + r.id, "factories", stageOf(r), runContext(r),
+        "Running", runLink(r.id), "ok", when(r.updated_at)));
     }
   }
   return items;
 }
 
 function history(s) {
-  return (s.runs || []).filter(r => !["running", "waiting"].includes(r.state)).map(r => {
+  const past = (s.runs || []).filter(r => !["running", "waiting"].includes(r.state));
+  const order = r => timestamp(r.updated_at) || 0;
+  return past.sort((a, b) => order(b) - order(a)).map(r => {
     const label = new Map([["failed", "Failed"], ["done", "Finished"], ["stopped", "Stopped"]]).get(r.state);
-    return row("past-" + r.id, "runs", stageOf(r), "Run " + shortId(r.id),
-      label || "Unknown", runLink(r.id), r.state === "failed" ? "failed" : r.state === "done" ? "ok" : "quiet");
+    return row("past-" + r.id, "runs", stageOf(r), runContext(r),
+      r.status === "blocked" ? "Held back" : label || "Unknown", runLink(r.id),
+      r.state === "failed" ? "failed" : r.state === "done" ? "ok" : "quiet", when(r.updated_at));
   });
 }
 
@@ -193,11 +230,17 @@ function mount(page, { onOpenThread, onRequests, onPending, onRuns, onSessions, 
         : next ? "Today is now your start page." : "Chat is now your start page.");
     } } });
   const date = line("", "td-date");
-  const queue = group("queue");
+  const requests = el("div", { class: "td-requests", attrs: { role: "region", "aria-labelledby": "td-needs-title" } });
+  const waitingList = group("waiting-list");
+  const waitingTitle = el("h2", { id: "td-wait-title", text: "Waiting" });
+  const waitingCount = line("", "td-status");
+  const waitingGroup = el("section", { class: "td-waiting", attrs: { "aria-labelledby": "td-wait-title" } },
+    group("section", waitingTitle, waitingCount), waitingList);
+  const queue = group("queue", requests, waitingGroup);
   const notice = group("notice");
   notice.hidden = true;
   notice.setAttribute("role", "status");
-  const inbox = el("section", { class: "td-card td-needs", attrs: { "aria-labelledby": "td-needs-title" } },
+  const inbox = el("div", { class: "td-card td-needs" },
     group("section", el("h2", { id: "td-needs-title", text: "Needs you" }), status), notice, queue);
   const tabs = group("tabs");
   tabs.setAttribute("role", "group");
@@ -212,38 +255,41 @@ function mount(page, { onOpenThread, onRequests, onPending, onRuns, onSessions, 
     group("grid", group("primary", inbox, workspace), starters()));
 
   let dead = false, snapshot, details, checkedAt = 0, checkedDetails = 0;
-  let section = "Live", current = null, timer, queueOpen = false, feedOpen = false;
+  const expanded = new Set();
+  let section = "Live", current = null, timer;
+  let recent;
   const labels = ["Live", "Recent", "Proofs", "Routines"];
   for (const label of labels) {
     const button = el("button", { type: "button", text: label, attrs: { "aria-pressed": label === section },
       on: { click: () => {
         section = label;
-        feedOpen = false;
+        expanded.delete(feed);
         for (const node of tabs.children) node.setAttribute("aria-pressed", String(node === button));
         paint();
         if (section === "Proofs" || section === "Routines") refresh(false);
       } } });
+    if (label === "Recent") recent = button;
     tabs.append(button);
   }
 
-  function show(container, items, empty, isQueue) {
-    const open = isQueue ? queueOpen : feedOpen;
-    const max = isQueue ? 5 : 6;
+  function show(container, items, empty, max = 6) {
+    const open = expanded.has(container);
     const nodes = items.length ? items.slice(0, open ? items.length : max)
       : [el("p", { class: "td-empty", text: empty })];
     if (items.length > max) {
       nodes.push(el("button", { class: "td-expand", type: "button",
-        attrs: { "data-item": "more" }, text: open ? "Show fewer" : "Show " + (items.length - max) + " more",
+        attrs: { "data-item": "more", "aria-expanded": open },
+        text: open ? "Show fewer" : "Show " + (items.length - max) + " more",
         on: { click: () => {
-          if (isQueue) queueOpen = !open;
-          else feedOpen = !open;
+          if (open) expanded.delete(container);
+          else expanded.add(container);
           paint();
         } } }));
     }
     const focused = container.contains(document.activeElement) && document.activeElement?.dataset.item;
     container.replaceChildren(...nodes);
     if (focused) {
-      const fallback = isQueue ? pin : tabs.querySelector('[aria-pressed="true"]');
+      const fallback = container !== feed ? pin : tabs.querySelector('[aria-pressed="true"]');
       const target = Array.from(container.children).find(n => n.dataset.item === focused);
       (target || fallback).focus({ preventScroll: true });
     }
@@ -260,8 +306,24 @@ function mount(page, { onOpenThread, onRequests, onPending, onRuns, onSessions, 
       : "Unavailable · " + s.missing.join(", ");
     if (notice.textContent !== warning) notice.textContent = warning;
     notice.hidden = !warning;
-    show(queue, decisions(s, onOpenThread), loading ? "Looking for requests…"
-      : warning ? "No requests in the available sources." : "Nothing needs your attention.", true);
+    const issues = (s.runs || []).filter(r => r.state === "failed").length;
+    if (issues) {
+      recent.dataset.issues = plural(issues, "issue");
+      const label = "Recent · " + plural(issues, "failed or blocked run");
+      recent.setAttribute("aria-label", label);
+      recent.title = label;
+    } else {
+      delete recent.dataset.issues;
+      recent.removeAttribute("aria-label");
+      recent.removeAttribute("title");
+    }
+    const waitingRows = waitingRuns(s);
+    show(requests, decisions(s, onOpenThread), loading ? "Looking for requests…"
+      : warning ? "No requests in the available sources." : waitingRows.length
+        ? "No direct requests for you." : "Nothing needs your approval or an answer.", 5);
+    show(waitingList, waitingRows, "", 3);
+    waitingGroup.hidden = !waitingRows.length;
+    waitingCount.textContent = plural(waitingRows.length, "local run");
 
     const waiting = details === undefined ? "Checking…" : "Unavailable. Try Refresh.";
     let rows = [], empty, action, note;
@@ -270,7 +332,7 @@ function mount(page, { onOpenThread, onRequests, onPending, onRuns, onSessions, 
       empty = loading ? "Checking active work…" : !s.sessions || !s.runs ? "No other live work to show."
         : "No other sessions or runs are active.";
       action = link("Open Work", "#/work");
-      note = s.tasks.size || s.runs?.some(r => r.state === "waiting") ? "Other live work" : "Sessions and local runs";
+      note = s.tasks.size || waitingRows.length || s.runs?.some(direct) ? "Other live work" : "Sessions and local runs";
     } else if (section === "Recent") {
       rows = history(s);
       empty = loading ? "Checking runs…" : s.runs ? "No finished local runs." : "Local runs unavailable.";
@@ -290,7 +352,7 @@ function mount(page, { onOpenThread, onRequests, onPending, onRuns, onSessions, 
       action = link("Manage routines", "#/routines");
       note = "Custom schedules";
     }
-    show(feed, rows, empty, false);
+    show(feed, rows, empty);
     const restore = footer.contains(document.activeElement);
     footer.replaceChildren(line(note), action);
     if (restore) action.focus({ preventScroll: true });

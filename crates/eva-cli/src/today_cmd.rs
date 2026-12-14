@@ -126,6 +126,7 @@ fn runs(rows: &Value) -> Option<Runs> {
     for row in rows.as_array()? {
         match row["state"].as_str()? {
             "waiting" => counts.waiting += 1,
+            "running" if row["status"] == "queued" => counts.waiting += 1,
             "running" => counts.running += 1,
             "failed" => counts.failed += 1,
             "done" => counts.done += 1,
@@ -445,6 +446,18 @@ mod tests {
         fn get(&self, path: &str) -> Result<Value, DaemonError> {
             (self.0)(path)
         }
+    }
+
+    #[test]
+    fn explicit_queue_status_is_waiting_while_older_run_states_still_work() {
+        let counts = runs(&json!([
+            {"state":"running","status":"queued"},
+            {"state":"waiting","status":"paused"},
+            {"state":"waiting"},
+            {"state":"running"}
+        ]))
+        .unwrap();
+        assert_eq!((counts.waiting, counts.running), (3, 1));
     }
 
     #[test]
