@@ -362,13 +362,20 @@ Response (`200 OK`):
   "autonomous": false,
   "effective_level": "guarded",
   "recipe_revision": "4b9e8d77f9d83ebbef1802a7fdf94f92815401ad077e6448031106bd0801683f",
-  "active_runs": []
+  "active_runs": [],
+  "latest_result": {
+    "id": "run-1700000000000-1",
+    "status": "failed",
+    "finished_at": "2023-11-14T22:15:00Z"
+  }
 }
 ```
 
 `effective_level` and `level_note` work as in the list above. Use the returned `recipe_revision` unchanged. The 64-character lowercase SHA-256 covers the parsed recipe and computer safety level. Adding a run leaves it unchanged.
 
 Each entry in `active_runs` has the factory record `id`, `status` of `running`, UTC `started_at`, and `task_summary` of up to 100 characters from the first line. `worker` is the configured profile at launch when recorded. These records cannot prove a process is still alive. Their IDs are separate from Workbench instance IDs. An empty list means no recorded active runs. A null or absent field means the information is unavailable.
+
+`latest_result` gives the most recent factory command by completion time, even while other commands are active. It contains only the factory record ID, `status` (`finished` or `failed`) and UTC `finished_at`. An absent result means there is no reliable outcome to display. The record carries no Workbench ID, recipe revision, approval or proof verdict.
 
 ---
 

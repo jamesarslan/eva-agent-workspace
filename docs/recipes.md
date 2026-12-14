@@ -63,7 +63,22 @@ never reproduced the bug, ask for a smaller input before accepting a fix.
 
 The CLI and web app share the same run records when they use the same Eva home. An identical active task in the same factory returns its existing factory run ID. Extra spaces at either end do not make a new task. With `--json`, look for `task_in_progress` and `active_run_id` (exit 2). A different task can start if there is capacity. A preview uses no slot.
 
-After an interruption, check the worker and the original run before trying again. Eva keeps an unresolved record active and refuses to remove the factory. A factory record ID differs from a Workbench run ID.
+Use `eva factory runs demo-repo` to see which runs are marked active and how
+many starts count toward today's UTC limit. For one run, copy the inspection
+command from the conflict (`inspect_command` in JSON). It uses the factory
+run ID, which differs from the Workbench run ID. You can check it again after
+the worker finishes.
+
+Inspection only reads saved records. Exit 0 means the snapshot was read.
+Exit 1 means missing or unreadable records or no matching run. Exit 2 means
+invalid input. After an interruption, check the worker and its output before
+retrying. A saved record alone cannot tell you whether the worker stopped.
+Eva keeps unresolved runs active and blocks removal of the factory.
+
+In **Build → Tasks and runs**, copy the factory record ID from **Last recorded
+result**. Replace the sample ID in `eva factory runs demo-repo run-1700000000000-1`.
+To check a Workbench run, use `wb list` and give its own ID to `wb status`.
+A finished factory command can still leave a plan waiting for review.
 
 ## Check a release candidate
 

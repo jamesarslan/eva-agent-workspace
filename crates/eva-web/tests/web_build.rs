@@ -1088,3 +1088,61 @@ console.error = (...a) => { logs.push(a.map(String).join(" ")); origErr(...a); }
         "POST /api/local/freehand/callback-relay must succeed"
     );
 }
+
+#[test]
+fn run_details_distinguish_unknown_partial_and_estimated_usage() {
+    let Some(browser) = find_headless_browser() else {
+        eprintln!("Skipping run details test: no headless browser found");
+        return;
+    };
+    let mut session = launch_cdp_session(browser);
+    let handle = spawn_preview_ready(PreviewScenario::Default);
+    let url = format!("http://{}/#/runs/run-20261203-120550-6724", handle.addr());
+    for (width, height, dark) in [(1280, 800, false), (320, 740, true)] {
+        session
+            .open_and_wait(
+                &url,
+                width,
+                height,
+                dark,
+                r##"!!document.querySelector('.back-link[href="#/runs"]')"##,
+                "opened run",
+                DEFAULT_STATE_WAIT_TIMEOUT,
+            )
+            .expect("open fixture run");
+        let result = session.eval_promise(r#"
+(async () => {
+  const { renderRunDetail } = await import("/ui/view-runs.js");
+  const host = document.querySelector(".back-link[href='#/runs']").closest(".view").parentElement;
+  const read = label => Array.from(host.querySelectorAll(".kv dt"))
+    .find(dt => dt.textContent === label)?.nextElementSibling?.textContent;
+  function check(cost, tokens) {
+    if (read("Cost") !== cost || read("Tokens") !== tokens) {
+      throw new Error("Expected " + [cost, tokens] + ", got " + [read("Cost"), read("Tokens")]);
+    }
+    const panel = Array.from(host.querySelectorAll(".kv")).find(kv => kv.textContent.includes("Tokens"));
+    if (!panel?.parentElement.textContent.includes("provider")) throw new Error("missing billing context");
+    if (panel.scrollWidth > panel.clientWidth + 1) throw new Error("usage overflow");
+  }
+  check("$0.34 (estimate)", (21857).toLocaleString());
+  for (const [amount, counts, cost, tokens] of [
+    [0, { prompt: 0, completion: 0 }, "Unavailable", "Unavailable"],
+    [null, null, "Unavailable", "Unavailable"],
+    [0, { prompt: 10, completion: 5 }, "Unavailable", "15"],
+    [0.0003, { prompt: 21, completion: 0 }, "Under $0.01 (estimate)", "21 input · output unavailable"],
+    [0.0099, { completion: 12 }, "Under $0.01 (estimate)", "12 output · input unavailable"],
+    [0.01, undefined, "$0.01 (estimate)", "Unavailable"],
+    [-1, { prompt: -1, completion: 0.5 }, "Unavailable", "Unavailable"],
+    [Infinity, { prompt: Number.MAX_SAFE_INTEGER, completion: 1 }, "Unavailable", "Unavailable"],
+  ]) {
+    const run = { id: "demo", title: "Check usage", state: "done", cost_usd: amount, tokens: counts };
+    renderRunDetail(host, { run });
+    check(cost, tokens);
+  }
+  return "ok";
+})()
+"#, Instant::now() + DEFAULT_STATE_WAIT_TIMEOUT, "run usage cases").expect("evaluate usage");
+        assert_eq!(result, "ok");
+    }
+    handle.stop();
+}

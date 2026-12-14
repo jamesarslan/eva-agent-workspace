@@ -320,12 +320,12 @@ pub fn run_simultaneous_prove(
                 }
                 let cell = run_one_cell(&cfg_id, &case, py_bin, timeout_secs);
                 println!(
-                    "  {} {:18} x {:25} ({:.1}s | ${:.4} | {})",
+                    "  {} {:18} x {:25} ({:.1}s | {} | {})",
                     if cell.solved { "✓ SOLVED" } else { "x FAILED" },
                     cfg_id,
                     case.id,
                     cell.duration_s,
-                    cell.cost_usd,
+                    crate::estimate_label(cell.cost_usd),
                     cell.model_used
                 );
                 if let Some(ref d) = db {

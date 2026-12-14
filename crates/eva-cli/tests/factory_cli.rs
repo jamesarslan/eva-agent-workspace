@@ -966,6 +966,11 @@ fn cli_observes_an_active_claim_and_can_finish_an_independent_task() {
         let body: Value = serde_json::from_slice(&same.stdout).unwrap();
         assert_eq!(body["code"], "task_in_progress");
         assert_eq!(body["active_run_id"], id);
+        let inspect = format!("eva factory runs shared {id}");
+        assert_eq!(body["inspect_command"], inspect);
+        let text = s.run(&["factory", "run", "shared", "Check notes"], false, None);
+        assert_eq!(text.status.code(), Some(2));
+        assert!(stderr_str(&text).contains(&inspect));
         assert!(body["error"].as_str().unwrap().contains(&id));
         assert!(!stdout_str(&same).contains("FAKE_WB_CALLED"));
         let remove = s.run(&["factory", "remove", "shared", "--yes", "--json"], false, None);
@@ -973,6 +978,7 @@ fn cli_observes_an_active_claim_and_can_finish_an_independent_task() {
         let conflict: Value = serde_json::from_slice(&remove.stdout).unwrap();
         assert_eq!(conflict["code"], "factory_active");
         assert_eq!(conflict["active_run_id"], id);
+        assert_eq!(conflict["inspect_command"], inspect);
 
         let other = s.run(&["factory", "run", "shared", "Check dates"], false, None);
         assert!(other.status.success(), "{}", stderr_str(&other));
@@ -991,4 +997,199 @@ fn cli_observes_an_active_claim_and_can_finish_an_independent_task() {
     let final_rows = store.load_runs("shared").unwrap();
     assert_eq!(final_rows.runs.len(), 2);
     assert_eq!(final_rows.active_count(), 0);
+    let list = s.run(&["factory", "runs", "shared", "--json"], false, None);
+    assert!(list.status.success());
+    let snapshot: Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(snapshot["active_count"], 0);
+    assert!(snapshot["runs"].as_array().unwrap().is_empty());
+}
+
+fn inspection_fixture() -> (Scratch, eva_factory::FactoryStore) {
+    let s = Scratch::new("inspect");
+    let created = s.run(
+        &[
+            "factory",
+            "new",
+            "--folder",
+            s.repo.to_str().unwrap(),
+            "--name",
+            "demo",
+            "--check",
+            "echo ok",
+            "--runs-at-once",
+            "2",
+            "--runs-per-day",
+            "4",
+            "--trust-folder",
+            "--yes",
+        ],
+        false,
+        None,
+    );
+    assert!(created.status.success(), "{}", stderr_str(&created));
+    let store = eva_factory::FactoryStore::new(&s.eva_home);
+    (s, store)
+}
+
+#[test]
+fn factory_runs_preserves_interrupted_claim_and_tracks_late_finish() {
+    use chrono::{Duration, Utc};
+    use eva_factory::{CommandOutput, RunLedger, WorkLevel};
+
+    let (s, store) = inspection_fixture();
+    let recipe = store.load("demo").unwrap().0;
+    let path = store.runs_path("demo");
+    let mut ledger = RunLedger::default();
+    let old = ledger.start_run("hidden-task", Utc::now() - Duration::days(2));
+    ledger.runs[0].worker = Some("hidden-profile".into());
+    fs::write(&path, toml::to_string(&ledger).unwrap()).unwrap();
+
+    let read = |id: Option<&str>| {
+        let mut args = vec!["factory", "runs", "demo", "--json"];
+        args.extend(id);
+        let before = fs::read(&path).unwrap();
+        let out = s.run(&args, false, None);
+        assert!(out.status.success(), "{}", stdout_str(&out));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(out.stderr.is_empty());
+        for hidden in ["hidden-", "FAKE_WB_CALLED", "demo-repo", "eva-home"] {
+            assert!(!stdout_str(&out).contains(hidden));
+        }
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(result["runs_at_once"], 2);
+        assert_eq!(result["runs_per_day"], 4);
+        result
+    };
+
+    let mut live_id = String::new();
+    let mut reader = None;
+    store
+        .run_checked(&recipe, "hidden-live", WorkLevel::Turbo, false, || {
+            live_id = store.load_runs("demo").unwrap().runs[1].id.clone();
+            // A writer that stopped before replacement leaves the last full snapshot in charge.
+            let partial = path.with_extension("toml.101-123.tmp");
+            fs::write(&partial, "hidden-partial [").unwrap();
+            let snapshot = read(None);
+            assert_eq!(snapshot["active_count"], 2);
+            assert_eq!(snapshot["runs"][0]["id"], old);
+            assert_eq!(snapshot["runs"][1]["id"], live_id);
+            assert_eq!(snapshot["runs"][1]["status"], "running");
+            assert!(snapshot["runs"][1]["finished_at"].is_null());
+            let today = &snapshot["as_of"].as_str().unwrap()[..10];
+            let live_today = &snapshot["runs"][1]["started_at"].as_str().unwrap()[..10] == today;
+            assert_eq!(snapshot["started_today_utc"], usize::from(live_today));
+            assert_eq!(fs::read_to_string(partial).unwrap(), "hidden-partial [");
+            let text = s.run(&["factory", "runs", "demo", &live_id], false, None);
+            assert!(text.status.success());
+            let text = stdout_str(&text);
+            assert!(text.contains(&live_id) && text.contains("worker"));
+            assert!(!text.contains(&old) && !text.contains("hidden-"));
+
+            // Let this reader race the real completion write. Either complete snapshot is valid.
+            reader = Some(
+                s.eva_cmd(&["factory", "runs", "demo", &live_id, "--json"], false)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            );
+            Ok(CommandOutput {
+                success: true,
+                exit_code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+
+    let out = reader.unwrap().wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", stdout_str(&out));
+    let racing: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let row = &racing["runs"][0];
+    assert_eq!(row["id"], live_id);
+    match row["status"].as_str().unwrap() {
+        "running" => assert!(racing["active_count"] == 2 && row["finished_at"].is_null()),
+        "finished" => assert!(racing["active_count"] == 1 && row["finished_at"].is_string()),
+        status => panic!("unexpected status {status}"),
+    }
+
+    let later = read(Some(&live_id));
+    assert_eq!(later["active_count"], 1);
+    assert_eq!(later["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(later["runs"][0]["status"], "finished");
+    assert!(later["runs"][0]["finished_at"].is_string());
+    let remaining = read(None);
+    assert_eq!(remaining["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(remaining["runs"][0]["id"], old);
+    assert_eq!(store.load_runs("demo").unwrap().runs.len(), 2);
+}
+
+#[test]
+fn factory_runs_rejects_unknown_invalid_or_inconsistent_records_without_echo() {
+    use eva_factory::RunLedger;
+    let (s, store) = inspection_fixture();
+    let path = store.runs_path("demo");
+    let check = |args: &[&str], code| {
+        let original = fs::read(&path).ok();
+        let out = s.run(args, false, None);
+        assert_eq!(out.status.code(), Some(code));
+        let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(body["error"].is_string());
+        assert!(body.get("runs").is_none() && body.get("active_count").is_none());
+        assert!(body.get("inspect_command").is_none());
+        assert!(out.stderr.is_empty());
+        assert!(!stdout_str(&out).contains("hidden"));
+        assert!(!stdout_str(&out).contains("eva-home"));
+        assert_eq!(fs::read(&path).ok(), original);
+    };
+    let list = ["factory", "runs", "demo", "--json"];
+    check(&list, 1);
+    check(&["factory", "runs", "unknown", "--json"], 1);
+    check(&["factory", "runs", "../hidden", "--json"], 2);
+    for id in [
+        "../hidden",
+        "run-1-2;hidden",
+        "run-1-2\nhidden",
+        "run-0-0",
+        "run-1-02",
+        "run-+1-1",
+        "run-1--1",
+        "run-18446744073709551616-1",
+    ] {
+        check(&["factory", "runs", "demo", id, "--json"], 2);
+    }
+    fs::write(&path, "hidden [").unwrap();
+    check(&list, 1);
+    let mut ledger = RunLedger::default();
+    ledger.start_run("hidden", chrono::Utc::now());
+    let save = |l: &RunLedger| fs::write(&path, toml::to_string(l).unwrap()).unwrap();
+    save(&ledger);
+    check(&["factory", "runs", "demo", "run-1-1", "--json"], 1);
+    ledger.runs.push(ledger.runs[0].clone());
+    save(&ledger);
+    check(&list, 1);
+    ledger.runs.pop();
+    ledger.runs[0].finished_at = Some(chrono::Utc::now());
+    save(&ledger);
+    check(&list, 1);
+    ledger.runs[0].finished_at = None;
+    ledger.runs[0].id = "run-1-1;hidden".into();
+    save(&ledger);
+    check(&list, 1);
+    check(&["factory", "remove", "demo", "--yes", "--json"], 1);
+    let human = s.run(&["factory", "remove", "demo", "--yes"], false, None);
+    assert_eq!(human.status.code(), Some(1));
+    assert!(!stderr_str(&human).contains("hidden"));
+    assert!(!stderr_str(&human).contains("eva factory runs"));
+    ledger.runs[0].id = "run-1-1".into();
+    ledger.finish_run("run-1-1", false, chrono::Utc::now());
+    save(&ledger);
+    let out = s.run(&["factory", "runs", "demo", "run-1-1", "--json"], false, None);
+    assert!(out.status.success());
+    let snapshot: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(snapshot["runs"][0]["status"], "failed");
+    assert_eq!(snapshot["active_count"], 0);
+    fs::write(store.state_path("demo"), "hidden [").unwrap();
+    check(&list, 1);
 }

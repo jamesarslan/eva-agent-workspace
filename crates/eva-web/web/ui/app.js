@@ -6039,6 +6039,7 @@ function markFactoryChanged(run) {
   run.changed = true;
   run.result = null;
   run.active = null;
+  run.latest = null;
   run.conflict = "";
   run.error = "This factory changed. Review the current setup before starting.";
 }
@@ -6049,6 +6050,7 @@ async function refreshFactoryTasks(run) {
   run.checking = true;
   run.checkedAt = null;
   run.active = null;
+  run.latest = null;
   renderKeepingFocus();
   try {
     const data = await fetchLocalFactory(run.name);
@@ -6076,6 +6078,13 @@ async function refreshFactoryTasks(run) {
     if (Array.isArray(rows) && rows.every((r) =>
       r?.status === "running" && typeof r.id === "string" && r.id && typeof r.task_summary === "string"
     )) run.active = rows;
+    const latest = data.latest_result;
+    if (rev && run.active && ["finished", "failed"].includes(latest?.status) &&
+        typeof latest.id === "string" && /^run-\d{1,19}-[1-9]\d{0,18}$/.test(latest.id) &&
+        typeof latest.finished_at === "string" && Number.isFinite(Date.parse(latest.finished_at)) &&
+        !run.active.some((row) => row.id === latest.id)) {
+      run.latest = latest;
+    }
     return true;
   } catch {
     // An unavailable ledger is different from an empty one.

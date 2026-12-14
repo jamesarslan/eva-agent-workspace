@@ -625,9 +625,8 @@ struct ActiveRun {
     task_summary: String,
 }
 
-fn active_runs(store: &FactoryStore, name: &str) -> Option<Vec<ActiveRun>> {
-    let ledger = store.load_runs(name).ok()?;
-    Some(ledger.runs.into_iter()
+fn active_runs(ledger: eva_factory::RunLedger) -> Vec<ActiveRun> {
+    ledger.runs.into_iter()
         .filter(|run| run.status == eva_factory::RunStatus::Running)
         .map(|run| ActiveRun {
             id: run.id,
@@ -639,7 +638,40 @@ fn active_runs(store: &FactoryStore, name: &str) -> Option<Vec<ActiveRun>> {
             } else {
                 "Task details hidden".to_owned()
             },
-        }).collect())
+        }).collect()
+}
+
+// The factory command can finish while the Workbench run still needs review.
+// Keep its record separate from Workbench IDs, prompts, output and proof.
+#[derive(Serialize)]
+struct LatestResult {
+    id: String,
+    status: eva_factory::RunStatus,
+    finished_at: chrono::DateTime<Utc>,
+}
+
+fn latest_result(ledger: &eva_factory::RunLedger) -> Option<LatestResult> {
+    use eva_factory::RunStatus::Running;
+
+    // Concurrent commands can finish in a different order than they started.
+    let row = ledger.runs.iter().filter(|r| r.status != Running).max_by_key(|r| r.finished_at)?;
+    let end = row.finished_at?;
+    // Incomplete or ambiguous history must not promote an older outcome.
+    let valid_times = ledger.runs.iter().all(|r| match r.status {
+        Running => r.finished_at.is_none(),
+        _ => r.finished_at.is_some_and(|t| t >= r.started_at),
+    });
+    let matches = ledger.runs.iter().filter(|r| r.id == row.id || r.finished_at == Some(end));
+    if !valid_times || matches.count() != 1 {
+        return None;
+    }
+    // Only expose the generated record ID, never arbitrary saved text.
+    let prefix = format!("run-{}-", row.started_at.timestamp_millis());
+    let seq = row.id.strip_prefix(&prefix)?;
+    if seq.starts_with(['0', '+']) || seq.parse::<u64>().is_err() {
+        return None;
+    }
+    Some(LatestResult { id: row.id.clone(), status: row.status, finished_at: end })
 }
 
 #[derive(Serialize)]
@@ -648,6 +680,8 @@ struct FactoryInspection {
     detail: FactoryDetailResponse,
     recipe_revision: String,
     active_runs: Option<Vec<ActiveRun>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    latest_result: Option<LatestResult>,
 }
 
 async fn api_get_factory(
@@ -663,9 +697,11 @@ async fn api_get_factory(
         let store = FactoryStore::new(&eva_home);
         let (recipe, state) = store.load(&name)?;
         let work = work_level(&eva_home);
+        let ledger = store.load_runs(&name).ok();
         Ok::<_, FactoryError>(FactoryInspection {
             recipe_revision: recipe_revision(&recipe, work)?,
-            active_runs: active_runs(&store, &name),
+            latest_result: ledger.as_ref().and_then(latest_result),
+            active_runs: ledger.map(active_runs),
             detail: FactoryDetailResponse::new(recipe, state, work),
         })
     })
@@ -1758,6 +1794,30 @@ mod tests {
         .unwrap();
     }
 
+    #[test]
+    fn latest_factory_result_uses_completion_order_and_omits_ambiguous_history() {
+        let at = |s: i64| chrono::DateTime::from_timestamp(1_700_000_000 + s, 0).unwrap();
+        let mut ledger = eva_factory::RunLedger::default();
+        let first = ledger.start_run("Earlier start", at(0));
+        let next = ledger.start_run("Later start", at(1));
+        ledger.start_run("Still active", at(2));
+        assert!(latest_result(&ledger).is_none());
+        ledger.finish_run(&next, true, at(3));
+        assert_eq!(latest_result(&ledger).unwrap().id, next);
+        ledger.finish_run(&first, false, at(4));
+        let result = serde_json::to_value(latest_result(&ledger)).unwrap();
+        assert_eq!(result, json!({ "id": first, "status": "failed", "finished_at": at(4) }));
+        for invalid in [None, Some(at(-1)), Some(at(3))] {
+            ledger.runs[0].finished_at = invalid;
+            assert!(latest_result(&ledger).is_none());
+        }
+        ledger.runs[0].finished_at = Some(at(4));
+        ledger.runs[2].id = first;
+        assert!(latest_result(&ledger).is_none());
+        ledger.runs[0].id = "extra text".into();
+        assert!(latest_result(&ledger).is_none());
+    }
+
     #[tokio::test]
     async fn active_run_details_are_scoped_to_the_owner_and_current_claim() {
         let home = TempDir::new("claim-detail");
@@ -1781,6 +1841,7 @@ mod tests {
                 let (code, body) = http_req("GET", &format!("{denied}{path}"), None);
                 assert_eq!(code, 403);
                 assert!(body.get("active_runs").is_none());
+                assert!(body.get("latest_result").is_none());
                 let (code, body) = http_req("GET", &url, None);
                 assert_eq!(code, 200);
                 let row = &body["active_runs"][0];
@@ -1791,11 +1852,17 @@ mod tests {
                     success: true, exit_code: Some(0), stdout: String::new(), stderr: String::new()
                 })
             }).unwrap();
-            assert_eq!(http_req("GET", &url, None).1["active_runs"], json!([]));
+            let done = http_req("GET", &url, None).1;
+            assert_eq!(done["active_runs"], json!([]));
+            assert_eq!(done["latest_result"]["status"], "finished");
+            assert_eq!(done["latest_result"]["id"], store.load_runs("demo").unwrap().runs[0].id);
+            assert!(done["latest_result"].get("task_summary").is_none());
+            assert!(http_req("GET", &format!("{denied}{path}"), None).1.get("latest_result").is_none());
             fs::write(store.runs_path("demo"), "broken [").unwrap();
             let (code, body) = http_req("GET", &url, None);
             assert_eq!(code, 200);
             assert_eq!(body["active_runs"], Value::Null);
+            assert!(body.get("latest_result").is_none());
         }).await.unwrap();
     }
 

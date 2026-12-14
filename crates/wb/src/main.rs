@@ -1268,6 +1268,26 @@ fn instance_json(rec: &registry_db::InstanceRecord) -> serde_json::Value {
     v
 }
 
+// A zero registry value can mean that the worker supplied no price. Keep
+// machine outputs numeric and label human summaries as estimates.
+fn has_run_price(usd: f64) -> bool {
+    usd.is_finite() && usd > 0.0
+}
+
+fn estimate_label(usd: f64) -> String {
+    format!("Estimated cost {}", run_cost_text(usd))
+}
+
+fn run_cost_text(usd: f64) -> String {
+    if !has_run_price(usd) {
+        "unavailable".into()
+    } else if usd < 0.0001 {
+        "under $0.0001".into()
+    } else {
+        format!("${usd:.4}")
+    }
+}
+
 fn print_numbered_list(db: &RegistryDb, filter: &str, limit: usize, as_json: bool) {
     let reconciled = db.reconcile_stale_running();
     // Archived runs come last in `list`, so a page of other runs is never filled with them.
@@ -1316,8 +1336,8 @@ fn print_numbered_list(db: &RegistryDb, filter: &str, limit: usize, as_json: boo
         return;
     }
     println!(
-        "{:<4} {:<24} {:<9} {:<17} {:<5} {:<8} {}",
-        "#", "ID", "HARNESS", "STATUS", "PCT", "COST", "REPO & TASK"
+        "{:<4} {:<24} {:<9} {:<17} {:<5} {:<13} {}",
+        "#", "ID", "HARNESS", "STATUS", "PCT", "EST. COST", "REPO & TASK"
     );
     let mut awaiting_count = 0usize;
     for (i, r) in filtered.iter().enumerate() {
@@ -1337,13 +1357,13 @@ fn print_numbered_list(db: &RegistryDb, filter: &str, limit: usize, as_json: boo
         };
         let snippet: String = r.task.chars().take(54).collect();
         println!(
-            "{:<4} {:<24} {:<9} {:<17} {:>3}%  ${:<7.4} [{}] {}",
+            "{:<4} {:<24} {:<9} {:<17} {:>3}%  {:<13} [{}] {}",
             format!("[{}]", i + 1),
             r.instance_id,
             r.harness,
             status_tag,
             r.progress_pct,
-            r.cost_usd,
+            run_cost_text(r.cost_usd),
             r.repo,
             snippet
         );
@@ -1455,19 +1475,20 @@ fn interactive_attach(target: Option<String>) -> Result<(), String> {
 
         println!("\n================================================================");
         println!(
-            "  {}  |  {}  |  {}  |  [{}]  |  ${:.4}",
+            "  {}  |  {}  |  {}  |  [{}]  |  Estimated cost {}",
             rec.instance_id,
             rec.harness,
             rec.status.to_uppercase(),
             rec.repo,
-            rec.cost_usd
+            run_cost_text(rec.cost_usd)
         );
         if !rec.branch.is_empty() {
             println!("  Branch: {}", rec.branch);
         }
+        let tokens = |n: i64| if n > 0 { n.to_string() } else { "unavailable".into() };
         println!(
             "  Tokens: {} in / {} out  |  Stage: {} ({}%)",
-            rec.prompt_tokens, rec.completion_tokens, rec.stage_label, rec.progress_pct
+            tokens(rec.prompt_tokens), tokens(rec.completion_tokens), rec.stage_label, rec.progress_pct
         );
         println!("  Task  : {}", rec.task);
         println!("================================================================");
@@ -1575,12 +1596,12 @@ fn interactive_attach(target: Option<String>) -> Result<(), String> {
                 println!("Approving `{run_id}` and executing build + verification gates...");
                 let done = resume_run(&run_id, true, false, note_opt.as_deref())?;
                 println!(
-                    "\n[{}] {} | branch={} | diff_sha={} | ${:.4} | {:.1}s\n  {}",
+                    "\n[{}] {} | branch={} | diff_sha={} | Estimated cost {} | {:.1}s\n  {}",
                     done.status.to_uppercase(),
                     done.run_id,
                     done.branch,
                     done.diff_sha,
-                    done.cost_usd,
+                    run_cost_text(done.cost_usd),
                     done.duration_s,
                     done.summary
                 );
@@ -1718,17 +1739,17 @@ fn run_interactive_wizard(initial_repo: Option<PathBuf>) -> Result<(), String> {
     // (profile_id, label, local_url, model_override)
     let mut choices: Vec<(String, String, String, String)> = Vec::new();
     if has_cli("omp") {
-        choices.push(("omp-claude".into(), "Oh-My-Pi -> Anthropic Claude subscription (auto-failover -> Codex -> Gemini Vertex)".into(), String::new(), String::new()));
-        choices.push(("omp-codex".into(), "Oh-My-Pi -> OpenAI Codex subscription (`codex-sol`, auto-failover -> Gemini -> Claude)".into(), String::new(), String::new()));
-        choices.push(("omp-gemini".into(), "Oh-My-Pi -> Google Vertex Gemini (`gemini-vertex`, auto-failover -> Antigravity CLI (Gemini subscription) -> Codex -> Claude)".into(), String::new(), String::new()));
+        choices.push(("omp-claude".into(), "Oh-My-Pi -> Anthropic Claude (auto-failover -> Codex -> Gemini Vertex)".into(), String::new(), String::new()));
+        choices.push(("omp-codex".into(), "Oh-My-Pi -> OpenAI Codex (`codex-sol`, auto-failover -> Gemini -> Claude)".into(), String::new(), String::new()));
+        choices.push(("omp-gemini".into(), "Oh-My-Pi -> Google Vertex Gemini (`gemini-vertex`, auto-failover -> Antigravity CLI -> Codex -> Claude)".into(), String::new(), String::new()));
         choices.push(("omp-yolo".into(), "Oh-My-Pi (`omp --yolo` default config + all MCPs)".into(), String::new(), String::new()));
         if has_or {
-            choices.push(("omp-pareto".into(), "Oh-My-Pi -> OpenRouter `openrouter/auto-code` (paid API fallback, zero 429)".into(), String::new(), String::new()));
-            choices.push(("omp-ergo".into(), "Oh-My-Pi -> OpenRouter `amazon/ergo-1.0` (1M ctx low-cost frontier + Hydrogen tools)".into(), String::new(), String::new()));
+            choices.push(("omp-pareto".into(), "Oh-My-Pi -> OpenRouter `openrouter/auto-code` (paid API fallback)".into(), String::new(), String::new()));
+            choices.push(("omp-ergo".into(), "Oh-My-Pi -> OpenRouter `amazon/ergo-1.0` (paid API + Hydrogen tools)".into(), String::new(), String::new()));
         }
     }
     if has_cli("claude") {
-        choices.push(("claude-cli".into(), "Claude Code CLI (subscription / CLAUDE_CONFIG_DIR)".into(), String::new(), String::new()));
+        choices.push(("claude-cli".into(), "Claude Code CLI (configured account)".into(), String::new(), String::new()));
     }
     if has_cli("pi") {
         choices.push(("pi".into(), "Pi CLI (default provider + migrated MCPs & skills)".into(), String::new(), String::new()));
@@ -1737,20 +1758,20 @@ fn run_interactive_wizard(initial_repo: Option<PathBuf>) -> Result<(), String> {
         choices.push(("pi-pareto".into(), "Pi CLI -> OpenRouter `openrouter/auto-code` (paid API Pareto router, medium)".into(), String::new(), String::new()));
         choices.push(("pi-pareto-small".into(), "Pi CLI -> OpenRouter `openrouter/auto-code` (paid API, small / low thinking)".into(), String::new(), String::new()));
         choices.push(("pi-pareto-high".into(), "Pi CLI -> OpenRouter `openrouter/auto-code` (paid API, high reasoning tier)".into(), String::new(), String::new()));
-        choices.push(("pi-openrouter".into(), "Pi CLI -> OpenRouter DeepSeek V4.1 Flash (~$0.0003/task)".into(), String::new(), String::new()));
+        choices.push(("pi-openrouter".into(), "Pi CLI -> OpenRouter DeepSeek V4.1 Flash (API billing)".into(), String::new(), String::new()));
     }
     if has_cli("claude") && has_or {
         choices.push(("claude-pareto".into(), "Claude Code -> OpenRouter `openrouter/auto-code` (paid API Pareto router)".into(), String::new(), String::new()));
         choices.push(("claude-openrouter".into(), "Claude Code -> OpenRouter DeepSeek V4.1 Flash".into(), String::new(), String::new()));
     }
     if has_cli("agy") {
-        choices.push(("agy-cli".into(), "Google Antigravity CLI (`agy` subscription)".into(), String::new(), String::new()));
+        choices.push(("agy-cli".into(), "Google Antigravity CLI (`agy`)".into(), String::new(), String::new()));
     }
     if has_cli("codex") {
         choices.push(("codex-cli".into(), "OpenAI Codex CLI (`codex exec --full-auto`)".into(), String::new(), String::new()));
     }
     if has_cli("freehand") {
-        choices.push(("freehand".into(), "Microsoft FreeHand (configured default / ChatGPT plan)".into(), String::new(), String::new()));
+        choices.push(("freehand".into(), "Microsoft FreeHand (configured default)".into(), String::new(), String::new()));
         choices.push(("freehand-claude".into(), "Microsoft FreeHand -> Anthropic (`--provider anthropic`)".into(), String::new(), String::new()));
         choices.push(("freehand-copilot".into(), "Microsoft FreeHand -> GitHub Copilot (`--provider copilot`)".into(), String::new(), String::new()));
         for ep in &eps {
@@ -1767,7 +1788,7 @@ fn run_interactive_wizard(initial_repo: Option<PathBuf>) -> Result<(), String> {
         let mdl = ep.models.first().cloned().unwrap_or_else(|| "local-model".into());
         choices.push((
             "local-api".into(),
-            format!("Local LLM HTTP: {mdl} @ {} ($0.00)", ep.url),
+            format!("Local LLM HTTP: {mdl} @ {}", ep.url),
             ep.url.clone(),
             mdl,
         ));
@@ -1783,6 +1804,7 @@ fn run_interactive_wizard(initial_repo: Option<PathBuf>) -> Result<(), String> {
     for (i, (pid, label, _, _)) in choices.iter().enumerate() {
         println!("   [{}] {:<18} {}", i + 1, pid, label);
     }
+    println!("   Check charges and plan coverage with your provider, including any fallback routes.");
     let h_in = prompt_line("   Choose harness [Enter = 1]: ")?;
     let h_idx: usize = if h_in.is_empty() {
         0
@@ -1937,11 +1959,11 @@ fn run_interactive_wizard(initial_repo: Option<PathBuf>) -> Result<(), String> {
         return interactive_attach(Some(summary.run_id));
     }
     println!(
-        "\n[{}] {} | branch={} | ${:.4} | {:.1}s\n  {}",
+        "\n[{}] {} | branch={} | Estimated cost {} | {:.1}s\n  {}",
         summary.status.to_uppercase(),
         summary.run_id,
         summary.branch,
-        summary.cost_usd,
+        run_cost_text(summary.cost_usd),
         summary.duration_s,
         summary.summary
     );
@@ -2030,12 +2052,12 @@ fn run_inbox(as_json: bool) -> Result<(), String> {
             .unwrap_or("Paused for review");
 
         println!(
-            "  [{}] {}  ·  {}  ·  [{}]  ·  pass #{iter_n}  ·  ${:.4}",
+            "  [{}] {}  ·  {}  ·  [{}]  ·  pass #{iter_n}  ·  Estimated cost {}",
             i + 1,
             r.instance_id,
             r.harness,
             r.repo,
-            r.cost_usd
+            run_cost_text(r.cost_usd)
         );
         println!("      Task     : {}", r.task.chars().take(90).collect::<String>());
         if let Some(cr) = cp.as_ref().and_then(|c| c.critic_report.as_ref()) {
@@ -3039,12 +3061,12 @@ fn print_run_preview(p: &RunPreview) {
                         println!("{}", serde_json::to_string_pretty(&summary).unwrap_or_default());
                     } else {
                         println!(
-                            "[{}] {} | profile={} | branch={} | ${:.4} | {:.1}s",
+                            "[{}] {} | profile={} | branch={} | Estimated cost {} | {:.1}s",
                             summary.status.to_uppercase(),
                             summary.run_id,
                             summary.profile,
                             summary.branch,
-                            summary.cost_usd,
+                            run_cost_text(summary.cost_usd),
                             summary.duration_s
                         );
                         println!("  {}", summary.summary);
@@ -3214,11 +3236,11 @@ fn print_run_preview(p: &RunPreview) {
                         println!("{}", serde_json::to_string_pretty(&summary).unwrap_or_default());
                     } else {
                         println!(
-                            "[{}] {} | branch={} | ${:.4} | {:.1}s\n  {}",
+                            "[{}] {} | branch={} | Estimated cost {} | {:.1}s\n  {}",
                             summary.status.to_uppercase(),
                             summary.run_id,
                             summary.branch,
-                            summary.cost_usd,
+                            run_cost_text(summary.cost_usd),
                             summary.duration_s,
                             summary.summary
                         );
@@ -3406,11 +3428,11 @@ fn print_run_preview(p: &RunPreview) {
                 );
                 for s in &ok_list {
                     println!(
-                        "  [{}] {} ({}) | ${:.4} | {:.1}s | {}",
+                        "  [{}] {} ({}) | Estimated cost {} | {:.1}s | {}",
                         s.status.to_uppercase(),
                         s.run_id,
                         s.profile,
-                        s.cost_usd,
+                        run_cost_text(s.cost_usd),
                         s.duration_s,
                         s.summary
                     );
@@ -3541,11 +3563,11 @@ fn print_run_preview(p: &RunPreview) {
                         println!("{}", serde_json::to_string_pretty(&summary).unwrap_or_default());
                     } else {
                         println!(
-                            "[{}] {} | branch={} | ${:.4} | {:.1}s\n  {}",
+                            "[{}] {} | branch={} | Estimated cost {} | {:.1}s\n  {}",
                             summary.status.to_uppercase(),
                             summary.run_id,
                             summary.branch,
-                            summary.cost_usd,
+                            run_cost_text(summary.cost_usd),
                             summary.duration_s,
                             summary.summary
                         );
@@ -3878,10 +3900,10 @@ fn print_run_preview(p: &RunPreview) {
                         println!("{}", serde_json::to_string_pretty(&summary).unwrap_or_default());
                     } else {
                         println!(
-                            "[{}] {} | ${:.4}\n\n--- Output ---\n{}\n\nContinue with `wb attach {}` or `wb approve {} --bg`.",
+                            "[{}] {} | Estimated cost {}\n\n--- Output ---\n{}\n\nContinue with `wb attach {}` or `wb approve {} --bg`.",
                             summary.status.to_uppercase(),
                             summary.run_id,
-                            summary.cost_usd,
+                            run_cost_text(summary.cost_usd),
                             summary.plan_preview,
                             short_suffix(&summary.run_id),
                             short_suffix(&summary.run_id),
@@ -3947,8 +3969,8 @@ fn print_run_preview(p: &RunPreview) {
                     );
                 } else if let Some(r) = rec {
                     println!(
-                        "{} | {} | status={} | stage={} ({}%) | ${:.4}",
-                        r.instance_id, r.harness, r.status, r.stage_label, r.progress_pct, r.cost_usd
+                        "{} | {} | status={} | stage={} ({}%) | Estimated cost {}",
+                        r.instance_id, r.harness, r.status, r.stage_label, r.progress_pct, run_cost_text(r.cost_usd)
                     );
                     println!("Task: {}", r.task);
                     if r.status == "running" && !r.bubble.is_empty() {
@@ -4016,8 +4038,8 @@ fn print_run_preview(p: &RunPreview) {
             } else {
                 if let Some(r) = rec {
                     println!(
-                        "{} | {} | status={} | stage={} ({}%) | ${:.4}",
-                        r.instance_id, r.harness, r.status, r.stage_label, r.progress_pct, r.cost_usd
+                        "{} | {} | status={} | stage={} ({}%) | Estimated cost {}",
+                        r.instance_id, r.harness, r.status, r.stage_label, r.progress_pct, run_cost_text(r.cost_usd)
                     );
                     println!("Task: {}", r.task);
                     if let Some(cp) = &cp_opt {
@@ -4099,12 +4121,12 @@ fn print_run_preview(p: &RunPreview) {
                             if let Some(cells) = v.get("cells").and_then(|c| c.as_array()) {
                                 for c in cells {
                                     println!(
-                                        "  {:<18} {:<26} {:<6} {:>6.1}s  ${:.4}",
+                                        "  {:<18} {:<26} {:<6} {:>6.1}s  {}",
                                         c["config_id"].as_str().unwrap_or(""),
                                         c["case_id"].as_str().unwrap_or(""),
                                         if c["solved"].as_bool().unwrap_or(false) { "PASS" } else { "FAIL" },
                                         c["duration_s"].as_f64().unwrap_or(0.0),
-                                        c["cost_usd"].as_f64().unwrap_or(0.0),
+                                        estimate_label(c["cost_usd"].as_f64().unwrap_or_default()),
                                     );
                                 }
                             }
@@ -4376,13 +4398,13 @@ fn print_run_preview(p: &RunPreview) {
                             .chars()
                             .take(65)
                             .collect();
+                        let estimate = estimate_label(r.cost_usd);
                         body.push_str(&format!(
-                            "[{}] {} ({short}) | {} | {} | ${:.4}\n{}\nQuick: `wb approve {short} --bg` | `wb attach {short}`\n\n",
+                            "[{}] {} ({short}) | {} | {} | {estimate}\n{}\nQuick: `wb approve {short} --bg` | `wb attach {short}`\n\n",
                             i + 1,
                             title,
                             r.harness,
                             r.status.to_uppercase(),
-                            r.cost_usd,
                             tldr_str
                         ));
                         let (pbg, pfg) = if matches!(r.status.as_str(), "awaiting_approval" | "needs_input") {
@@ -4401,14 +4423,13 @@ fn print_run_preview(p: &RunPreview) {
                         html_cards.push_str(&format!(
                             "<div style=\"border:1px solid #e2e8f0;border-radius:10px;padding:14px 16px;margin:12px 0;background:#ffffff;\">\
                              <div><span style=\"background:{pbg};color:{pfg};font-weight:700;font-size:11px;padding:2px 8px;border-radius:999px;\">{}</span> \
-                             <span style=\"font-size:12px;color:#64748b;margin-left:6px;\"><code>{short}</code> · {} · ${:.4}</span></div>\
+                             <span style=\"font-size:12px;color:#64748b;margin-left:6px;\"><code>{short}</code> · {} · {estimate}</span></div>\
                              <div style=\"font-size:15px;font-weight:700;color:#0f172a;margin-top:6px;\">[{}] {}</div>\
                              {bullets_html}\
                              <div style=\"font-size:12px;color:#0369a1;\">Terminal: <code>wb approve {short} --bg</code> · <code>wb attach {short}</code> · <code>wb reject {short}</code></div>\
                              </div>",
                             r.status.to_uppercase(),
                             r.harness,
-                            r.cost_usd,
                             i + 1,
                             title.replace('<', "&lt;")
                         ));
@@ -4709,6 +4730,21 @@ fn print_run_preview(p: &RunPreview) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_estimates_distinguish_missing_and_subcent_prices_in_text_and_html() {
+        for (price, expected) in [
+            (0.0, "Estimated cost unavailable"),
+            (f64::NAN, "Estimated cost unavailable"),
+            (-0.01, "Estimated cost unavailable"),
+            (0.000001, "Estimated cost under $0.0001"),
+            (0.0003, "Estimated cost $0.0003"),
+        ] {
+            let label = estimate_label(price);
+            assert_eq!(label, expected);
+            assert!(notify::markdown_to_clean_html(&label).contains(expected));
+        }
+    }
 
     #[test]
     fn demo_populates_four_harnesses() {

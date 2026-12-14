@@ -1,4 +1,6 @@
-//! Code factory subcommands (`eva factory`, `new`, `list`, `show`, `remove`, `level`, `run`).
+//! Code factory subcommands (`eva factory`, `new`, `list`, `show`, `runs`, `remove`, `level`, `run`).
+
+mod runs;
 
 use std::env;
 use std::fs;
@@ -50,6 +52,15 @@ pub(crate) enum FactoryAction {
         /// Include why each step exists and what can go wrong.
         #[arg(long)]
         explain: bool,
+    },
+
+    /// Inspect local runs marked active, or one saved run by ID. Never starts or clears work.
+    Runs {
+        /// Saved local factory name.
+        name: String,
+
+        /// Factory run ID from a conflict or list. Workbench IDs are separate.
+        run_id: Option<String>,
     },
 
     /// Remove a saved factory recipe (never removes the code folder or any branch).
@@ -316,6 +327,9 @@ pub(crate) fn run_factory(
         Some(FactoryAction::New(args)) => run_new(&eva_home, &store, &host, args, json),
         Some(FactoryAction::Show { name, explain }) => {
             run_show(&eva_home, &store, &host, &name, explain, json)
+        }
+        Some(FactoryAction::Runs { name, run_id }) => {
+            runs::inspect(&store, &name, run_id.as_deref(), json)
         }
         Some(FactoryAction::Remove { name, yes }) => run_remove(&store, &name, yes, json),
         Some(FactoryAction::Level(args)) => run_level(&eva_home, &store, &host, args, json),
@@ -1232,7 +1246,7 @@ fn run_remove(
         return emit_error("Removal cancelled.", json, 1);
     }
     if let Err(err) = store.remove(name) {
-        return emit_run_error(err, "factory_active", json);
+        return emit_run_error(err, "factory_active", name, json);
     }
     if json {
         return print_json(&FactoryRemovedOutput {
@@ -1372,11 +1386,20 @@ fn run_level(
     Ok(ExitCode::SUCCESS)
 }
 
-fn emit_run_error(error: RunError, conflict: &str, json: bool) -> io::Result<ExitCode> {
+fn emit_run_error(error: RunError, conflict: &str, name: &str, json: bool) -> io::Result<ExitCode> {
     match error {
-        RunError::Active { run_id, message } if json => {
+        RunError::Active { run_id, message } => {
+            if eva_factory::validate_factory_name(name).is_err() || !runs::valid_id(&run_id) {
+                return emit_error(runs::INCONSISTENT, json, 1);
+            }
+            let separator = if name.starts_with('-') { "-- " } else { "" };
+            let inspect = format!("eva factory runs {separator}{name} {run_id}");
+            if !json {
+                return emit_error(&format!("{message}\n{inspect}"), false, 2);
+            }
             let _ = print_json(&serde_json::json!({
-                "code": conflict, "active_run_id": run_id, "error": message
+                "code": conflict, "active_run_id": run_id, "error": message,
+                "inspect_command": inspect
             }))?;
             Ok(ExitCode::from(2))
         }
@@ -1424,7 +1447,7 @@ fn run_execute(
         host.run_wb(&wb_bin, &plan.args)
     }) {
         Ok(out) => out,
-        Err(e) => return emit_run_error(e, "task_in_progress", json),
+        Err(e) => return emit_run_error(e, "task_in_progress", name, json),
     };
 
     let autonomous = recipe.level == FactoryLevel::Autonomous;

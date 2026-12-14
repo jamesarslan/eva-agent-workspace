@@ -9,7 +9,7 @@ use ratatui::widgets::{
 };
 use ratatui::Frame;
 
-use crate::state::{App, HistoryFilter, STAGE_ORDER, VERSION};
+use crate::state::{App, HistoryFilter, VERSION};
 
 const SPINNER: [&str; 4] = ["|", "/", "-", "\\"];
 
@@ -17,9 +17,9 @@ const STAGES_ROW1: [(&str, &str, &str); 6] = [
     ("intake", "01 Intake", "worktree"),
     ("spec", "02 Spec", "architect"),
     ("critic", "03 Critic", "audit loop"),
-    ("spec_review", "04 Spec Gate", "policy"),
+    ("spec_review", "04 Plan", "review"),
     ("build", "05 Build", "code+tests"),
-    ("gate", "06 Test Gate", "suite"),
+    ("gate", "06 Check", "suite"),
 ];
 const STAGES_ROW2: [(&str, &str, &str); 5] = [
     ("distil", "11 Distil", "commit/pr"),
@@ -68,6 +68,27 @@ fn harness_style(harness: &str) -> Style {
     }
 }
 
+// Keep every estimate within the eight cells reserved for it. Clipping a
+// tiny amount to fit the terminal could make it look like zero.
+fn cost_cell(usd: f64) -> String {
+    if !crate::has_run_price(usd) {
+        return "-".into();
+    }
+    if usd < 0.0001 {
+        return "<$0.0001".into();
+    }
+    let text = crate::run_cost_text(usd);
+    if text.len() <= 8 {
+        return text;
+    }
+    let cents = format!("${usd:.2}");
+    if cents.len() <= 8 { cents } else { format!("${usd:.1e}") }
+}
+
+fn token_count(n: i64) -> String {
+    if n > 0 { n.to_string() } else { "-".into() }
+}
+
 pub fn draw_ui(f: &mut Frame, app: &App) {
     if app.boot_frames > 0 {
         draw_splash(f, app);
@@ -109,11 +130,14 @@ pub fn draw_ui(f: &mut Frame, app: &App) {
     let active = app.instances.iter().filter(|i| i.status == "running").count();
     let awaiting = app.instances.iter().filter(|i| i.status == "awaiting_approval" || i.status == "needs_input").count();
     let done = app.instances.iter().filter(|i| i.status == "completed" || i.status == "merged").count();
-    let failed = app.instances.iter().filter(|i| i.status == "failed").count();
-    let tot_in: i64 = app.instances.iter().map(|i| i.prompt_tokens).sum();
-    let tot_out: i64 = app.instances.iter().map(|i| i.completion_tokens).sum();
-    let tot_cost: f64 = app.instances.iter().map(|i| i.cost_usd).sum();
-    let tot_saved: f64 = app.instances.iter().map(|i| i.local_saved_usd).sum();
+    let failed = app.instances.iter().filter(|i| matches!(i.status.as_str(), "failed" | "blocked")).count();
+    // The loaded window can mix accounts and omit prices. It is not a bill.
+    let coverage = if app.instances.is_empty() {
+        "no runs loaded".into()
+    } else {
+        let priced = app.instances.iter().filter(|i| crate::has_run_price(i.cost_usd)).count();
+        format!("{priced}/{} loaded runs", app.instances.len())
+    };
     let mode_tag = if app.demo_mode { " DEMO " } else { " LIVE " };
     let ram_color = if app.mem.available_ram_gb < 2.0 {
         CORAL
@@ -145,11 +169,8 @@ pub fn draw_ui(f: &mut Frame, app: &App) {
             format!("{:.1}/{:.1}GB free   ", app.mem.available_ram_gb, app.mem.total_ram_gb),
             Style::default().fg(ram_color).add_modifier(Modifier::BOLD),
         ),
-        Span::styled("TOKENS ", Style::default().fg(Color::Rgb(130, 180, 240)).add_modifier(Modifier::BOLD)),
-        Span::raw(format!("{tot_in}/{tot_out}   ")),
-        Span::styled("SPEND ", Style::default().fg(EMERALD).add_modifier(Modifier::BOLD)),
-        Span::styled(format!("${tot_cost:.4} "), Style::default().fg(EMERALD).add_modifier(Modifier::BOLD)),
-        Span::styled(format!("(saved ${tot_saved:.2})   "), Style::default().fg(SLATE_DIM)),
+        Span::styled("COST EST. ", Style::default().fg(TEAL).add_modifier(Modifier::BOLD)),
+        Span::raw(format!("{coverage}   ")),
         Span::styled(&app.status_note, Style::default().fg(AMBER)),
     ]);
     let kpi_line = Line::from(kpi_spans);
@@ -241,7 +262,7 @@ fn draw_mission_tab(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(filter_bar), left[0]);
 
     let spin = SPINNER[(app.tick as usize / 6) % SPINNER.len()];
-    let header = Row::new(["ID", "Harness", "Stage", "Progress", "Tokens", "Speed", "Price", "Task"])
+    let header = Row::new(["ID", "Harness", "Stage", "Progress", "Tokens", "Speed", "Est. USD", "Task"])
         .style(Style::default().fg(TEAL).add_modifier(Modifier::BOLD));
 
     let vis = app.visible_instances();
@@ -251,9 +272,9 @@ fn draw_mission_tab(f: &mut Frame, app: &App, area: Rect) {
             Cell::from("EMPTY"),
             Cell::from("-"),
             Cell::from("[----------]   0%"),
-            Cell::from("0"),
             Cell::from("-"),
-            Cell::from("$0.0000"),
+            Cell::from("-"),
+            Cell::from("-"),
             Cell::from("No instances in this group — press 'f' to switch group or 'd' for live simulation"),
         ])
         .style(Style::default().fg(SLATE_DIM))]
@@ -267,7 +288,7 @@ fn draw_mission_tab(f: &mut Frame, app: &App, area: Rect) {
                     "awaiting_approval" | "needs_input" => "?",
                     "completed" | "merged" => "✓",
                     "archived" => "#",
-                    "failed" | "rejected" => "x",
+                    "failed" | "blocked" | "rejected" => "x",
                     _ => "·",
                 };
                 let st_col = match inst.status.as_str() {
@@ -275,7 +296,7 @@ fn draw_mission_tab(f: &mut Frame, app: &App, area: Rect) {
                     "awaiting_approval" | "needs_input" => AMBER,
                     "completed" | "merged" => EMERALD,
                     "archived" => SLATE_DIM,
-                    "failed" | "rejected" => CORAL,
+                    "failed" | "blocked" | "rejected" => CORAL,
                     _ => SLATE_DIM,
                 };
                 Row::new([
@@ -283,10 +304,14 @@ fn draw_mission_tab(f: &mut Frame, app: &App, area: Rect) {
                     Cell::from(format!(" {:^8} ", inst.harness)).style(harness_style(&inst.harness)),
                     Cell::from(format!("{icon} {}", inst.stage_label)).style(Style::default().fg(st_col)),
                     Cell::from(bar).style(Style::default().fg(st_col)),
-                    Cell::from(format!("{}", inst.prompt_tokens + inst.completion_tokens)),
+                    Cell::from(if inst.prompt_tokens > 0 && inst.completion_tokens > 0 {
+                        token_count(inst.prompt_tokens.checked_add(inst.completion_tokens).unwrap_or_default())
+                    } else {
+                        "-".into()
+                    }),
                     Cell::from(if inst.tok_per_s > 0.0 { format!("{:.1}t/s", inst.tok_per_s) } else { "-".into() })
                         .style(Style::default().fg(AMBER)),
-                    Cell::from(format!("${:.4}", inst.cost_usd)).style(Style::default().fg(EMERALD)),
+                    Cell::from(cost_cell(inst.cost_usd)),
                     Cell::from(format!("[{}] {}", inst.repo, inst.task)),
                 ])
             })
@@ -306,7 +331,7 @@ fn draw_mission_tab(f: &mut Frame, app: &App, area: Rect) {
             Constraint::Length(17),
             Constraint::Length(7),
             Constraint::Length(8),
-            Constraint::Length(8),
+            Constraint::Min(8),
             Constraint::Min(18),
         ],
     )
@@ -384,7 +409,7 @@ fn draw_mission_tab(f: &mut Frame, app: &App, area: Rect) {
         .margin(1)
         .constraints([Constraint::Length(2), Constraint::Length(1), Constraint::Length(2)])
         .split(right[1]);
-    f.render_widget(rounded_block(" System RAM Guard & Hardware ", SLATE_BORDER), right[1]);
+    f.render_widget(rounded_block(" Hardware & usage ", SLATE_BORDER), right[1]);
     f.render_widget(
         Gauge::default()
             .gauge_style(Style::default().fg(ram_bar_col).bg(PANEL_BG))
@@ -409,12 +434,10 @@ fn draw_mission_tab(f: &mut Frame, app: &App, area: Rect) {
         ])),
         budget_box[1],
     );
-    let saved_total: f64 = app.instances.iter().map(|i| i.local_saved_usd).sum();
     f.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled("Local GPU Offset: ", Style::default().fg(SLATE_DIM)),
-            Span::styled(format!("${saved_total:.3} saved · Guard >=2.0GB"), Style::default().fg(EMERALD)),
-        ])),
+        Paragraph::new("- = unavailable. Check your provider for charges.")
+            .style(Style::default().fg(SLATE_DIM))
+            .wrap(Wrap { trim: true }),
         budget_box[2],
     );
 
@@ -440,13 +463,27 @@ fn draw_floor_tab(f: &mut Frame, app: &App, area: Rect) {
     let frame = (app.tick as usize / 8) % 4;
     let spin = SPINNER[frame];
     let focus = app.focused_instance();
-    let active_stage = focus.map(|i| i.stage_id.as_str()).unwrap_or("intake");
-    let active_idx = STAGE_ORDER.iter().position(|&s| s == active_stage).unwrap_or(0);
-    let done_all = focus.map(|i| i.status == "completed" || i.status == "merged").unwrap_or(false);
+    // A stage ID locates the run. It cannot say which optional checks ran.
+    let status = focus.map(|i| i.status.as_str());
+    let waiting = matches!(status, Some("awaiting_approval" | "needs_input"));
+    let (label, color, badge) = match status {
+        Some("running") => ("Running", TEAL, spin),
+        Some("awaiting_approval") => ("Needs review", AMBER, "?"),
+        Some("needs_input") => ("Needs input", AMBER, "?"),
+        Some("blocked") => ("Held back", CORAL, "!"),
+        Some("failed") => ("Failed", CORAL, "!"),
+        Some("queued") => ("Queued", SLATE_DIM, "·"),
+        Some("paused") => ("Paused", AMBER, "·"),
+        Some("completed" | "merged") => ("Finished", TEAL, "·"),
+        Some("rejected" | "cancelled" | "stopped") => ("Stopped", SLATE_DIM, "·"),
+        Some("archived") => ("Archived", SLATE_DIM, "·"),
+        Some(_) => ("Unknown", SLATE_DIM, "·"),
+        None => ("No run selected", SLATE_DIM, "·"),
+    };
     let task_line = focus
         .map(|i| format!("{}  ·  {}  ·  {}", i.id, i.harness, i.task))
         .unwrap_or_else(|| "Standby — press 'd' for live simulation or run `wb run ... --bg`".into());
-    let bubble = focus.map(|i| i.bubble.as_str()).unwrap_or("Waiting for active factory instance...");
+    let bubble = focus.map(|i| i.bubble.as_str()).unwrap_or_default();
 
     let outer = rounded_block(" Software Factory Pipeline & Live Telemetry Deck ", SLATE_BORDER);
     let inner = outer.inner(area);
@@ -467,7 +504,7 @@ fn draw_floor_tab(f: &mut Frame, app: &App, area: Rect) {
     let hdr = Paragraph::new(vec![
         Line::from(Span::styled(task_line, Style::default().fg(Color::White).add_modifier(Modifier::BOLD))),
         Line::from(vec![
-            Span::styled("Active Signal: ", Style::default().fg(SLATE_DIM)),
+            Span::styled(format!("{label}  "), Style::default().fg(color).add_modifier(Modifier::BOLD)),
             Span::styled(bubble, Style::default().fg(TEAL)),
         ]),
     ]);
@@ -486,14 +523,10 @@ fn draw_floor_tab(f: &mut Frame, app: &App, area: Rect) {
         let arrow_l = if frame % 2 == 0 { "<──" } else { "<-─" };
 
         for (i, (sid, title, sub)) in stages.iter().enumerate() {
-            let idx = STAGE_ORDER.iter().position(|&s| s == *sid).unwrap_or(0);
-            let is_active = !done_all && focus.is_some() && *sid == active_stage;
-            let is_done = done_all || (focus.is_some() && idx < active_idx);
-
-            let (border_col, title_col, badge, status_txt) = if is_active {
-                (TEAL, Color::Rgb(155, 240, 240), spin, "active")
-            } else if is_done {
-                (EMERALD, Color::Rgb(135, 225, 165), "✓", "done")
+            let current = focus.is_some_and(|run| run.stage_id == *sid);
+            let (border_col, title_col, badge, status_txt) = if current {
+                let text = if waiting { "Waiting" } else { label };
+                (color, color, badge, text)
             } else {
                 (Color::Rgb(62, 74, 88), SLATE_DIM, "·", *sub)
             };
@@ -501,21 +534,21 @@ fn draw_floor_tab(f: &mut Frame, app: &App, area: Rect) {
             let card = Paragraph::new(vec![
                 Line::from(Span::styled(
                     format!("{badge} {title}"),
-                    Style::default().fg(title_col).add_modifier(if is_active { Modifier::BOLD } else { Modifier::empty() }),
+                    Style::default().fg(title_col).add_modifier(if current { Modifier::BOLD } else { Modifier::empty() }),
                 )),
-                Line::from(Span::styled(status_txt, Style::default().fg(if is_active { AMBER } else { SLATE_DIM }))),
+                Line::from(Span::styled(status_txt, Style::default().fg(title_col))),
             ])
             .alignment(Alignment::Center)
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .border_type(if is_active { BorderType::Thick } else { BorderType::Rounded })
+                    .border_type(if current { BorderType::Thick } else { BorderType::Rounded })
                     .border_style(Style::default().fg(border_col)),
             );
             f.render_widget(card, cols[i * 2]);
 
             if i + 1 < stages.len() {
-                let conn_col = if is_done || is_active { TEAL } else { Color::Rgb(56, 68, 80) };
+                let conn_col = Color::Rgb(56, 68, 80);
                 let conn = Paragraph::new(vec![
                     Line::from(""),
                     Line::from(""),
@@ -533,7 +566,7 @@ fn draw_floor_tab(f: &mut Frame, app: &App, area: Rect) {
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(85), Constraint::Percentage(15)])
         .split(v[2]);
-    let turn_col = if done_all || active_idx >= 5 { TEAL } else { Color::Rgb(56, 68, 80) };
+    let turn_col = Color::Rgb(56, 68, 80);
     f.render_widget(
         Paragraph::new(vec![
             Line::from(Span::styled("│", Style::default().fg(turn_col))),
@@ -555,11 +588,11 @@ fn draw_floor_tab(f: &mut Frame, app: &App, area: Rect) {
         vec![
             Line::from(vec![Span::styled("Instance : ", Style::default().fg(SLATE_DIM)), Span::styled(&inst.id, Style::default().fg(TEAL).add_modifier(Modifier::BOLD))]),
             Line::from(vec![Span::styled("Harness  : ", Style::default().fg(SLATE_DIM)), Span::styled(format!(" {} ", inst.harness), harness_style(&inst.harness))]),
-            Line::from(vec![Span::styled("Branch   : ", Style::default().fg(SLATE_DIM)), Span::raw(if inst.branch.is_empty() { "wb/isolated" } else { &inst.branch })]),
+            Line::from(vec![Span::styled("Branch   : ", Style::default().fg(SLATE_DIM)), Span::raw(if inst.branch.is_empty() { "-" } else { &inst.branch })]),
             Line::from(vec![Span::styled("Diff SHA : ", Style::default().fg(SLATE_DIM)), Span::styled(if inst.diff_sha.is_empty() { "pending" } else { &inst.diff_sha }, Style::default().fg(AMBER))]),
-            Line::from(vec![Span::styled("Tokens   : ", Style::default().fg(SLATE_DIM)), Span::raw(format!("{} in / {} out", inst.prompt_tokens, inst.completion_tokens))]),
+            Line::from(vec![Span::styled("Tokens   : ", Style::default().fg(SLATE_DIM)), Span::raw(format!("{} in / {} out", token_count(inst.prompt_tokens), token_count(inst.completion_tokens)))]),
             Line::from(vec![Span::styled("Speed    : ", Style::default().fg(SLATE_DIM)), Span::styled(format!("{:.1} tok/s", inst.tok_per_s), Style::default().fg(AMBER))]),
-            Line::from(vec![Span::styled("Cost     : ", Style::default().fg(SLATE_DIM)), Span::styled(format!("${:.4} (saved ${:.3})", inst.cost_usd, inst.local_saved_usd), Style::default().fg(EMERALD))]),
+            Line::from(vec![Span::styled("Est. cost  ", Style::default().fg(SLATE_DIM)), Span::raw(crate::run_cost_text(inst.cost_usd))]),
         ]
     } else {
         vec![Line::from(Span::styled("No active instance — press 'd' for live demo.", Style::default().fg(SLATE_DIM)))]
@@ -587,21 +620,25 @@ fn draw_floor_tab(f: &mut Frame, app: &App, area: Rect) {
             .collect()
     };
     f.render_widget(
-        Paragraph::new(feed).wrap(Wrap { trim: true }).block(rounded_block(" Pipeline Event Stream ", SLATE_BORDER)),
+        Paragraph::new(feed).wrap(Wrap { trim: true }).block(rounded_block(" Recent events · all runs ", SLATE_BORDER)),
         deck[1],
     );
 
-    let checks = vec![
-        Line::from(vec![Span::styled(" [✓] ", Style::default().fg(EMERALD)), Span::raw("Worktree isolated")]),
-        Line::from(vec![Span::styled(" [✓] ", Style::default().fg(EMERALD)), Span::raw("Main HEAD immutable")]),
-        Line::from(vec![Span::styled(" [✓] ", Style::default().fg(EMERALD)), Span::raw("Trojan BiDi scan: 0")]),
-        Line::from(vec![Span::styled(" [✓] ", Style::default().fg(EMERALD)), Span::raw("Secret leak scan: 0")]),
-        Line::from(vec![Span::styled(" [✓] ", Style::default().fg(EMERALD)), Span::raw("Base-branch rules")]),
-        Line::from(vec![Span::styled(" [✓] ", Style::default().fg(EMERALD)), Span::raw("Neg test verify")]),
-        Line::from(vec![Span::styled(" [✓] ", Style::default().fg(EMERALD)), Span::raw("Prod-lock clear")]),
-    ];
+    let mut details = vec![Line::styled(label, Style::default().fg(color).add_modifier(Modifier::BOLD))];
+    if let Some(inst) = focus {
+        details.push(Line::from(inst.raw_id.as_str()));
+        details.push(Line::from(""));
+        details.push(Line::from(if app.demo_mode {
+            "Example run only."
+        } else if waiting {
+            "Review the request with wb status and this ID."
+        } else {
+            "Use wb status with this ID to review the recorded steps."
+        }));
+        details.push(Line::from("A $0 log entry can mean no price was available."));
+    }
     f.render_widget(
-        Paragraph::new(checks).block(rounded_block(" Deterministic Gates ", SLATE_BORDER)),
+        Paragraph::new(details).wrap(Wrap { trim: true }).block(rounded_block(" Selected run ", SLATE_BORDER)),
         deck[2],
     );
 }
@@ -621,13 +658,22 @@ fn draw_proof_tab(f: &mut Frame, app: &App, area: Rect) {
         .constraints([Constraint::Length(9), Constraint::Min(10)])
         .split(area);
 
-    let header = Row::new(["Config", "Harness Setup", "Solved", "Models", "Time", "Tokens", "Cost"])
+    let header = Row::new(["Config", "Harness Setup", "Solved", "Models", "Time", "Tokens", "Est. USD"])
         .style(Style::default().fg(TEAL).add_modifier(Modifier::BOLD));
     let rows: Vec<Row> = proof
         .scorecard
         .iter()
         .map(|s| {
             let color = if s.solved == s.total && s.total > 0 { EMERALD } else if s.solved > 0 { AMBER } else { CORAL };
+            let total = s.total_cost_usd.unwrap_or_default();
+            let cases = proof.cells.iter().filter(|c| c.config_id == s.config_id);
+            let incomplete = cases.clone().any(|c| !c.cost_usd.is_some_and(crate::has_run_price))
+                || (!proof.cells.is_empty() && cases.count() != s.total);
+            let estimate = if crate::has_run_price(total) && incomplete {
+                "partial".into()
+            } else {
+                cost_cell(total)
+            };
             Row::new([
                 Cell::from(s.config_id.clone()).style(Style::default().fg(TEAL)),
                 Cell::from(s.label.clone()),
@@ -635,8 +681,8 @@ fn draw_proof_tab(f: &mut Frame, app: &App, area: Rect) {
                     .style(Style::default().fg(color).add_modifier(Modifier::BOLD)),
                 Cell::from(s.models_seen.join(", ")).style(Style::default().fg(SLATE_DIM)),
                 Cell::from(format!("{:.1}s", s.total_duration_s)).style(Style::default().fg(AMBER)),
-                Cell::from(format!("{}", s.total_tokens)),
-                Cell::from(format!("${:.4}", s.total_cost_usd)).style(Style::default().fg(EMERALD)),
+                Cell::from(token_count(s.total_tokens.unwrap_or_default())),
+                Cell::from(estimate),
             ])
         })
         .collect();
@@ -649,7 +695,7 @@ fn draw_proof_tab(f: &mut Frame, app: &App, area: Rect) {
             Constraint::Length(22),
             Constraint::Length(8),
             Constraint::Length(9),
-            Constraint::Length(9),
+            Constraint::Min(8),
         ],
     )
     .header(header)
@@ -667,17 +713,23 @@ fn draw_proof_tab(f: &mut Frame, app: &App, area: Rect) {
         .constraints([Constraint::Percentage(44), Constraint::Percentage(56)])
         .split(chunks[1]);
 
+    let compact = bottom[0].width < 66;
     let cell_rows: Vec<Row> = proof
         .cells
         .iter()
         .map(|c| {
-            let (badge, col) = if c.solved { ("✓ SOLVED", EMERALD) } else { ("x FAILED", CORAL) };
+            let (badge, col) = match (c.solved, compact) {
+                (true, true) => ("PASS", EMERALD),
+                (false, true) => ("FAIL", CORAL),
+                (true, false) => ("✓ SOLVED", EMERALD),
+                (false, false) => ("x FAILED", CORAL),
+            };
             Row::new([
                 Cell::from(c.config_id.clone()).style(Style::default().fg(TEAL)),
                 Cell::from(c.case_id.clone()),
                 Cell::from(badge).style(Style::default().fg(col).add_modifier(Modifier::BOLD)),
                 Cell::from(format!("{:.1}s", c.duration_s)),
-                Cell::from(format!("${:.4}", c.cost_usd)).style(Style::default().fg(EMERALD)),
+                Cell::from(cost_cell(c.cost_usd.unwrap_or_default())),
             ])
         })
         .collect();
@@ -688,14 +740,14 @@ fn draw_proof_tab(f: &mut Frame, app: &App, area: Rect) {
     let cell_tbl = Table::new(
         cell_rows,
         [
-            Constraint::Length(17),
-            Constraint::Min(18),
-            Constraint::Length(9),
-            Constraint::Length(7),
-            Constraint::Length(8),
+            Constraint::Length(if compact { 8 } else { 17 }),
+            Constraint::Min(if compact { 6 } else { 18 }),
+            Constraint::Length(if compact { 7 } else { 9 }),
+            Constraint::Length(if compact { 6 } else { 7 }),
+            Constraint::Min(8),
         ],
     )
-    .header(Row::new(["Config", "Bug Case", "Verdict", "Time", "Cost"]).style(Style::default().fg(TEAL)))
+    .header(Row::new(["Config", "Bug Case", "Verdict", "Time", "Est. USD"]).style(Style::default().fg(TEAL)))
     .block(rounded_block(" 5 x 3 Verified Cells (↑/↓ to inspect patch) ", SLATE_BORDER))
     .row_highlight_style(Style::default().bg(Color::Rgb(28, 42, 58)));
     f.render_stateful_widget(cell_tbl, bottom[0], &mut cstate);
@@ -741,17 +793,17 @@ fn draw_proof_tab(f: &mut Frame, app: &App, area: Rect) {
 
 fn draw_harnesses_tab(f: &mut Frame, area: Rect) {
     let rows = vec![
-        Row::new(["claude-cli", "Claude Code Subscription / Customer CLAUDE_CONFIG_DIR", "plan -> acceptEdits", "Drop-in consulting delivery"]),
+        Row::new(["claude-cli", "Claude Code CLI / CLAUDE_CONFIG_DIR", "plan -> acceptEdits", "Drop-in consulting delivery"]),
         Row::new(["claude-openrouter", "Claude Code -> OpenRouter DeepSeek V4.1 Flash", "OS Vault key", "Anthropic-compatible cloud routing"]),
-        Row::new(["agy-cli", "Google Antigravity CLI Subscription", "plan -> auto", "Frontier architecture & reasoning"]),
+        Row::new(["agy-cli", "Google Antigravity CLI", "plan -> auto", "Frontier architecture & reasoning"]),
         Row::new(["pi-pareto", "Pi CLI -> OpenRouter `openrouter/auto-code` (small/med/high)", "Pareto router", "Session-aware cost/pass-rate routing"]),
         Row::new(["pi", "Pi Coding Agent (default configured provider/MCPs)", "Lightweight harness", "Fast day-to-day workspace tasks"]),
-        Row::new(["pi-local", "Pi CLI + Local Qwen3.8-27B Pi LoRA (or local GGUF)", "$0.00 / airgap", "Lightweight prompt, local GPU"]),
-        Row::new(["pi-openrouter", "Pi CLI + OpenRouter DeepSeek V4.1 Flash", "$0.0003/task", "~1,100x cheaper than bloated prompts"]),
+        Row::new(["pi-local", "Pi CLI + Local Qwen3.8-27B Pi LoRA (or local GGUF)", "Local model", "Lightweight prompt, local GPU"]),
+        Row::new(["pi-openrouter", "Pi CLI + OpenRouter DeepSeek V4.1 Flash", "API billing", "Short coding tasks"]),
         Row::new(["claude-pareto", "Claude Code -> OpenRouter `openrouter/auto-code`", "Pareto router", "Claude tools + dynamic coding router"]),
         Row::new(["omp-yolo", "Oh-My-Pi (OMP) CLI (`omp -p --yolo`)", "Full plugin/MCP", "Legacy OMP workspace automation"]),
-        Row::new(["codex-cli", "OpenAI Codex CLI (`codex exec --full-auto`)", "OpenAI sub", "Parallel code editing & checks"]),
-        Row::new(["dream-team", "Local Critic/Review + Frontier AGY/Claude Builder", "Hybrid", "Max quality at 60-80% lower burn"]),
+        Row::new(["codex-cli", "OpenAI Codex CLI (`codex exec --full-auto`)", "CLI account", "Parallel code editing & checks"]),
+        Row::new(["dream-team", "Local Critic/Review + Frontier AGY/Claude Builder", "Hybrid", "Local review with cloud builds"]),
     ];
     let tbl = Table::new(
         rows,
@@ -781,4 +833,128 @@ fn draw_commands_tab(f: &mut Frame, area: Rect) {
         Paragraph::new(lines).block(rounded_block(" Pure Rust CLI Wizard & Continuation Commands ", TEAL)),
         area,
     );
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn frame(app: &App, width: u16) -> String {
+        let mut term = Terminal::new(TestBackend::new(width, 43)).unwrap();
+        term.draw(|f| draw_ui(f, app)).unwrap();
+        let buf = term.backend().buffer();
+        (0..43)
+            .map(|y| (0..width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn floor_uses_the_selected_run_without_inventing_check_results() {
+        let mut app = App::new(std::path::PathBuf::new(), None, true);
+        app.populate_demo();
+        app.tab = 1;
+        app.instances.truncate(1);
+        app.instances[0].branch.clear();
+        for (status, expected) in [
+            ("awaiting_approval", "Needs review"),
+            ("needs_input", "Needs input"),
+            ("running", "Running"),
+            ("blocked", "Held back"),
+            ("failed", "Failed"),
+            ("completed", "Finished"),
+            ("queued", "Queued"),
+        ] {
+            app.instances[0].status = status.into();
+            for width in [100, 140] {
+                let view = frame(&app, width);
+                assert!(view.contains(expected) && view.contains("wb status"), "{status} at {width}");
+                if matches!(status, "awaiting_approval" | "needs_input") {
+                    assert!(view.contains("Waiting"));
+                }
+                for claim in ["[✓]", "wb/isolated", "Prod-lock clear", "Neg test verify", "✓ 03 Critic"] {
+                    assert!(!view.contains(claim), "{status} showed {claim}");
+                }
+            }
+        }
+        app.filter = HistoryFilter::Archived;
+        let empty = frame(&app, 140);
+        assert!(empty.contains("No run selected"));
+        assert!(!empty.contains("wb status") && !empty.contains("[✓]"));
+    }
+
+    #[test]
+    fn narrow_price_cells_do_not_clip_significant_digits() {
+        assert_eq!(cost_cell(f64::NAN), "-");
+        assert_eq!(cost_cell(0.0), "-");
+        assert_eq!(cost_cell(0.000001), "<$0.0001");
+        assert_eq!(cost_cell(0.0001), "$0.0001");
+        assert_eq!(cost_cell(123.456), "$123.46");
+        assert!(cost_cell(f64::MAX).len() <= 8);
+    }
+
+    #[test]
+    fn dashboard_shows_per_run_estimates_and_coverage_without_implied_savings() {
+        let mut app = App::new(std::path::PathBuf::new(), None, true);
+        assert!(frame(&app, 140).contains("no runs loaded"));
+        app.populate_demo();
+        app.instances.truncate(3);
+        app.instances[0].cost_usd = 0.0;
+        app.instances[0].prompt_tokens = 13;
+        app.instances[0].completion_tokens = 0;
+        app.instances[1].cost_usd = 0.000001;
+        app.instances[2].cost_usd = 0.0003;
+        for width in [100, 140, 186] {
+            let view = frame(&app, width);
+            assert!(view.contains("2/3 loaded"), "{width}");
+            assert!(view.contains("<$0.0001") && view.contains("$0.0003"), "{width}");
+            for word in ["SPEND", "saved $", "Local GPU Offset", "$0.0000", "cheaper"] {
+                assert!(!view.contains(word), "{word}");
+            }
+        }
+        app.tab = 1;
+        let detail = frame(&app, 140);
+        assert!(detail.contains("unavailable") && detail.contains("13 in / - out"));
+        assert!(!detail.contains("saved $"));
+        app.filter = HistoryFilter::Archived;
+        assert!(app.visible_instances().is_empty());
+        assert!(!frame(&app, 140).contains("13 in / - out"));
+        app.tab = 0;
+        assert!(!frame(&app, 140).contains("$0.0000"));
+        app.tab = 3;
+        let routing = frame(&app, 186);
+        for word in ["$0.00", "cheaper", "lower burn"] {
+            assert!(!routing.contains(word));
+        }
+    }
+
+    #[test]
+    fn proof_keeps_unpriced_cases_and_flags_incomplete_estimates() {
+        let mut app = App::new(std::path::PathBuf::new(), None, true);
+        app.tab = 2;
+        let proof = serde_json::json!({
+            "scorecard": [{"config_id":"demo", "label":"Example", "solved":2, "total":3,
+                "pass_rate_pct":66.7, "total_duration_s":3, "total_tokens":12, "total_cost_usd":0.0003}],
+            "cells":[
+                {"config_id":"demo", "case_id":"one", "solved":true, "duration_s":1, "diff_lines":2, "cost_usd":0.0003},
+                {"config_id":"demo", "case_id":"two", "solved":false, "duration_s":1, "diff_lines":0, "cost_usd":null},
+                {"config_id":"demo", "case_id":"three", "solved":true, "duration_s":1, "diff_lines":1}
+            ],
+        });
+        app.proof = Some(serde_json::from_value(proof).unwrap());
+        for width in [100, 140] {
+            let view = frame(&app, width);
+            assert!(view.contains("partial") && view.contains("$0.0003"), "{width}");
+            assert!(view.contains("two") && view.contains("three"));
+            assert!(view.contains("PASS") && view.contains("FAIL"), "{width}");
+            assert!(!view.contains("$0.0000"));
+        }
+        let proof = app.proof.as_mut().unwrap();
+        proof.cells[1].cost_usd = Some(0.01);
+        proof.cells[2].cost_usd = Some(0.02);
+        proof.scorecard[0].total_cost_usd = Some(0.0303);
+        let full = frame(&app, 140);
+        assert!(full.contains("$0.0303") && !full.contains("partial"));
+    }
 }

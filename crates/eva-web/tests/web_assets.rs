@@ -13528,6 +13528,9 @@ fn factory_task_launch_pins_target_shows_active_records_and_rejects_stale_result
     const nativeFetch = window.fetch;
     const posts = [];
     let release, response, detail, active = [], revision = "a".repeat(64), detailCount = 0;
+    let latest;
+    const failed = { id: "run-1700000000000-1", status: "failed", finished_at: "2023-11-14T22:15:00Z" };
+    const result = () => q(".factory-latest-result");
     let deletes = 0;
     const base = "/api/local/factories";
     window.fetch = async (target, options = {}) => {
@@ -13549,7 +13552,7 @@ fn factory_task_launch_pins_target_shows_active_records_and_rejects_stale_result
         return json({ code: "factory_active", active_run_id: "run-532", error: "In use" }, 409);
       }
       detailCount++;
-      return detail ? detail(recipe) : json({ recipe, recipe_revision: revision, active_runs: active });
+      return detail ? detail(recipe) : json({ recipe, recipe_revision: revision, active_runs: active, latest_result: latest });
     };
     location.hash = "#/factories";
     await wait(() => open("notes"), "factory list");
@@ -13575,15 +13578,27 @@ fn factory_task_launch_pins_target_shows_active_records_and_rejects_stale_result
       "late notes preview displayed under calendar");
     await wait(buttonReady, "calendar ready");
     check(seen("No active tasks recorded") && seen(second.folder), "known empty ledger and local destination");
+    check(!result(), "missing history must not imply a completed command");
+    latest = failed;
+    q(refresh).click();
+    await wait(buttonReady, "read the latest result");
+    check(open("calendar").textContent.includes("Setup checks proven") &&
+      result()?.textContent.includes(failed.id) && result().textContent.includes("Command failed") &&
+      result().textContent.includes("before retrying") && result().querySelector("time")?.dateTime === failed.finished_at,
+      "missing failed factory command or recovery step");
     let late;
     detail = () => new Promise((ok) => { late = ok; });
     q(refresh).click();
+    check(!result(), "previous result retained while checking");
     detail = null;
+    latest = undefined;
     choose("notes");
     await wait(buttonReady, "reopened notes");
-    late(json({ recipe: second, active_runs: [], recipe_revision: "b".repeat(64) }));
+    late(json({ recipe: second, active_runs: [], latest_result: failed, recipe_revision: "b".repeat(64) }));
     await settle();
     check(seen(first.folder) && !seen(second.folder) && buttonReady(), "stale detail must not change the new target");
+    check(!result(), "late result from another factory");
+    latest = { ...failed, status: "finished", id: "run-1700000000001-2" };
     const existing = {
       id: "run-184", status: "running", task_summary: "Check headings <b>unchanged</b>",
       started_at: new Date(Date.now() - 150000).toISOString(), worker: "docs",
@@ -13594,8 +13609,18 @@ fn factory_task_launch_pins_target_shows_active_records_and_rejects_stale_result
     check(!q(activity + " b") && seen(existing.task_summary) && seen("Worker profile docs") &&
       seen("Worker profile unknown") && seen("Started") && seen("at refresh") &&
       !q(activity + " a"), "activity text, captured profile, time and distinct record IDs");
+    check(result()?.textContent.includes(latest.id) && result().textContent.includes("Command finished") &&
+      !result().querySelector(".ok, a") && !result().textContent.includes(failed.id),
+      "command outcome must coexist with active work without linking to a Workbench run or claiming verification");
     check(q(activity).scrollWidth <= q(activity).clientWidth + 1 && document.documentElement.scrollWidth <= innerWidth + 1,
       "active tasks overflow");
+    for (const invalid of [{ status: "running" }, { id: "other text" }, { finished_at: "" }]) {
+      latest = { ...failed, ...invalid };
+      q(refresh).click();
+      await wait(buttonReady, "invalid terminal record");
+      check(!result(), "invalid record reported as a result");
+    }
+    latest = undefined;
     edit("  Check headings  ");
     q(dry).click();
     response = () => json({ code: "task_in_progress", active_run_id: "run-184", error: "Already running" }, 409);

@@ -1336,9 +1336,9 @@ pub fn run_factory(mut cfg: RunConfig) -> Result<RunSummary, String> {
         let guard_line = if guard_note.is_empty() { String::new() } else { format!("{guard_note}\n") };
         let mail_body = format!(
             "Stage: Awaiting your review / answer (Explain-Loop Pass #1)\n\
-             {risk_line}{guard_line}Cost so far: ${:.4}\n\n\
+             {risk_line}{guard_line}{}\n\n\
              --- Agent Reasoning & Proposed Plan ---\n{}",
-            rec.cost_usd,
+            crate::estimate_label(rec.cost_usd),
             plan_text.chars().take(3500).collect::<String>()
         );
         dispatch_all_notifications(
@@ -1722,9 +1722,9 @@ pub fn resume_run_with_opts(
                 .unwrap_or_default();
             let guard_line = if guard_note.is_empty() { String::new() } else { format!("{guard_note}\n") };
             let mail_body = format!(
-                "Stage: Revised plan v{} awaiting your review\n{risk_line}{guard_line}Cost so far: ${:.4}\n\n--- Revised Agent Reasoning & Plan ---\n{}",
+                "Stage: Revised plan v{} awaiting your review\n{risk_line}{guard_line}{}\n\n--- Revised Agent Reasoning & Plan ---\n{}",
                 cp.iteration,
-                rec.cost_usd,
+                crate::estimate_label(rec.cost_usd),
                 revised_plan.chars().take(3500).collect::<String>()
             );
             dispatch_all_notifications(&db, cp.config.notify_cmd.as_deref(), &rec, "awaiting_approval", &rec.bubble, &mail_body);
@@ -5013,26 +5013,15 @@ fn finish_execution_phase(
     } else {
         delivery.commit_sha[..delivery.commit_sha.len().min(12)].to_string()
     };
-    let mut summary_text = format!(
-        "{} [check={}, state={}, commit={}] ({} in {}s, stage=${:.4}, total=${:.4}, sha={})",
-        delivery.status.to_uppercase(),
-        last_verify.outcome.as_str(),
-        delivery.delivery_state,
-        commit_note,
-        cfg.profile,
-        dur,
-        last_stage_cost,
-        rec.cost_usd,
-        &diff_sha[..8]
-    );
+    let mut notes = String::new();
     if let Some(note) = main_moved_note {
-        summary_text = format!("{summary_text} {note}");
+        notes.push_str(&format!(" {note}"));
     }
     if let Some(c) = &critic_report {
         if c.no_verdict {
-            summary_text = format!("{summary_text} [critic: no verdict]");
+            notes.push_str(" [critic: no verdict]");
         } else if !c.findings.is_empty() && c.verdict != "pass" {
-            summary_text = format!("{summary_text} [critic: {} open finding(s), risk={}]", c.findings.len(), c.risk);
+            notes.push_str(&format!(" [critic: {} open finding(s), risk={}]", c.findings.len(), c.risk));
         }
     }
     let no_verdict_lenses: Vec<&str> = last_reviewer_reports
@@ -5041,11 +5030,23 @@ fn finish_execution_phase(
         .map(|r| r.lens.as_str())
         .collect();
     if !no_verdict_lenses.is_empty() {
-        summary_text = format!("{summary_text} [reviewers no verdict: {}]", no_verdict_lenses.join(", "));
+        notes.push_str(&format!(" [reviewers no verdict: {}]", no_verdict_lenses.join(", ")));
     }
     if let Some(ref p) = last_proof_report {
-        summary_text = format!("{summary_text} [proof={}]", p.status.as_str());
+        notes.push_str(&format!(" [proof={}]", p.status.as_str()));
     }
+    // Keep the historical event and JSON text stable. Use labelled estimates in mail.
+    let summary = |costs: &str| format!(
+        "{} [check={}, state={}, commit={}] ({} in {}s, {costs}, sha={}){notes}",
+        delivery.status.to_uppercase(),
+        last_verify.outcome.as_str(),
+        delivery.delivery_state,
+        commit_note,
+        cfg.profile,
+        dur,
+        &diff_sha[..8]
+    );
+    let summary_text = summary(&format!("stage=${last_stage_cost:.4}, total=${:.4}", rec.cost_usd));
     rec.status = delivery.status.clone();
     rec.stage_id = "distil".into();
     rec.stage_label = match delivery.delivery_state.as_str() {
@@ -5122,7 +5123,10 @@ fn finish_execution_phase(
     let done_detail = format!(
         "{}\n\n---\n\n**Run Metadata:** {} | Delivery: `{}` | Checks: `{}` | Branch: {} | Commit: `{}` | Diff SHA: `{}` | Guardrails clean: {}\n{}",
         final_answer.chars().take(5500).collect::<String>(),
-        summary_text,
+        summary(&format!(
+            "stage estimate {}, total estimate {}",
+            crate::run_cost_text(last_stage_cost), crate::run_cost_text(rec.cost_usd)
+        )),
         delivery.delivery_state,
         last_verify.outcome.as_str(),
         if rec.branch.is_empty() { "workspace" } else { &rec.branch },

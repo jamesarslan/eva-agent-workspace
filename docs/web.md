@@ -99,6 +99,8 @@ Terminal output may contain private information. Eva reads it only when you sele
 
 The Runs view lists background Workbench runs grouped by All, Active, Needs attention, and Finished. When remote computers are paired over SSH, a **machine switcher** lets you view runs on this computer, a specific paired machine, or all machines together, with a machine badge on remote runs. Selecting a run shows its stage timeline, live progress steps, and why a run is waiting for approval or held back.
 
+**Cost and tokens** in a run's Details can be estimates. If a worker omits a price or a token count, Workbench can save zero. Eva shows **Unavailable** for those values and keeps any known input or output count visible. A run estimate already includes the priced steps. Avoid adding stage amounts again. A zero in the raw log can mean a missing price. Check your provider for actual charges and what your subscription covers. Factory limits set timeouts and restrict run counts. They do not cap spending.
+
 ![Runs view](images/runs.png)
 
 ### Starting a run
@@ -126,6 +128,8 @@ Only a run that is waiting takes a reply; for any other run the server refuses. 
 In **Build** (`#/factories`), open **Setup** to inspect a factory’s folder, worker and checks. Choose **Tasks and runs** to check existing runs or enter a task. Leave **Preview command only (dry run)** checked to see the command before running it.
 
 Use **Refresh** to check the latest recorded tasks. If someone already started the same task, Eva shows their run ID and keeps your draft. Other tasks can still start. A record can outlive an interrupted worker. Check the worker and its output before retrying. If the recipe changed, review the new setup and preview the command again. Eva never retries a launch on its own.
+
+**Last recorded result** shows the last command to finish for this factory, even if the setup has since changed. Its ID belongs to the factory ledger. **Setup checks proven** describes the original checks. Review the worker output and any required proof before accepting the work.
 
 - **Guided wizard & Server Folder Picker**: walks through picking a folder via **Browse folders…** (showing registered project chips and live home-folder browsing on the server), read-only inspection of languages, Git status, rules files, and proposed checks, configuring **Proof checking** (require proof artifacts, loopback browser URLs, protected path globs, fresh-context verifier), and choosing a worker/autonomy level (`Guarded` by default).
 - **Proof ledger** lists proof bundles for each candidate commit (`GET /api/local/proofs`, health feature `proofs`). Filter by **Failed**, **Unproven** or **Verified**. Expand a record to inspect command checks, artifacts and the verifier’s verdict.
