@@ -117,8 +117,9 @@ pub fn bind(_path: &Path) -> Result<Option<LocalListener>, String> {
 #[cfg(unix)]
 static UMASK_LOCK: Mutex<()> = Mutex::new(());
 
-/// RAII guard that restricts the process umask to `0o177` (creating files/sockets with mode `0o600`
-/// atomically on both Linux and macOS) and restores the previous mask on drop.
+/// Exclude group and others from the moment of bind. The mask is process-wide, so preserve
+/// owner search permission on directories created by other threads. The socket itself is set
+/// to 0600 before returning the listener.
 #[cfg(unix)]
 struct UmaskGuard {
     prev: libc::mode_t,
@@ -131,7 +132,7 @@ impl UmaskGuard {
         let lock = UMASK_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         // SAFETY: `libc::umask` is an async-signal-safe POSIX syscall that only updates the
         // process file-creation mask; serialized across threads by `UMASK_LOCK` and restored in Drop.
-        let prev = unsafe { libc::umask(0o177 as libc::mode_t) };
+        let prev = unsafe { libc::umask(0o077 as libc::mode_t) };
         Self { prev, _lock: lock }
     }
 }
@@ -503,6 +504,20 @@ mod tests {
     #[test]
     fn verdict_exit_codes() {
         assert_eq!([exit_code_for("SAFE"), exit_code_for("WARN"), exit_code_for("BLOCK"), exit_code_for("")], [0, 1, 2, 3]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_mask_keeps_unrelated_directories_traversable() {
+        let dir = std::env::temp_dir().join(format!("eva-staged-{}", uuid::Uuid::new_v4().simple()));
+        // Recreate a mkdir that lands inside the process-wide bind window without racing threads.
+        {
+            let _umask = UmaskGuard::owner_only_files();
+            std::fs::create_dir(&dir).unwrap();
+        }
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        std::fs::remove_dir(&dir).unwrap();
+        assert_eq!(mode, 0o700, "the owner must be able to create files inside");
     }
 
     #[cfg(unix)]
