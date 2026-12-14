@@ -46,9 +46,9 @@ Start with a [bug report, meeting recap or release check](docs/recipes.md), or [
 tar -xzf eva-*.tar.gz
 cd eva-*/
 ./install.sh
-eva setup
-eva open
 ```
+
+Follow the installer's PATH instructions, then run `eva setup` and `eva service status`. If the service is stopped, run `eva service start`. Open Eva with `eva open`.
 
 ```powershell
 # Windows (PowerShell)
@@ -89,8 +89,10 @@ Either way `eva-d` listens on `127.0.0.1:4310` with its data in the named volume
 ```sh
 cargo build --workspace --locked
 target/debug/eva setup
-target/debug/eva open
+target/debug/eva service status
 ```
+
+If the service is stopped, run `target/debug/eva service start`. Open Eva with `target/debug/eva open`.
 
 Then follow [First steps](docs/first-steps.md) to pick who answers: a pack, a local model, or a model service you already use. To look around with neutral sample data first, run `cargo run -p eva-web --example preview` and open `http://127.0.0.1:8787`.
 

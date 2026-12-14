@@ -7,7 +7,7 @@
   <meta name="referrer" content="no-referrer">
   <meta name="color-scheme" content="light dark">
   <title>Eva — Run AI coding agents on your own computer</title>
-  <meta name="description" content="Run coding agents on your own machine. Review live requests, repeat project checks and schedule read-only follow-ups. Try Eva in your browser with sample data.">
+  <meta name="description" content="Run coding agents on your computer. Choose an account for Chat, review what you share and follow project work from your phone. Try the sample workflow.">
   <meta name="robots" content="index, follow, max-image-preview:large">
   <link rel="canonical" href="https://jamesarslan.github.io/eva-agent-workspace/">
   <link rel="alternate" type="text/markdown" href="index.md" title="Eva in Markdown">
@@ -31,7 +31,7 @@
 </head>
 <body itemscope itemtype="https://schema.org/SoftwareApplication">
   <meta itemprop="name" content="Eva">
-  <meta itemprop="softwareVersion" content="0.18.1">
+  <meta itemprop="softwareVersion" content="0.19.0">
   <meta itemprop="operatingSystem" content="Linux, macOS, Windows">
   <meta itemprop="applicationCategory" content="DeveloperApplication">
   <link itemprop="url" href="https://jamesarslan.github.io/eva-agent-workspace/">
@@ -107,20 +107,44 @@
       <div class="eyebrow" id="use-cases"><i></i> Interactive walkthrough</div>
       <div class="tour-heading">
         <h2 id="tour-title">Where did Friday go?</h2>
-        <p>Try each step with sample data. The walkthrough runs no commands.</p>
+        <p>Try the steps with sample data. Nothing is sent or run.</p>
       </div>
       <div class="tour">
         <div class="tabs" role="group" aria-label="Walkthrough steps">
-          <a href="#work"><span>01</span> Work</a>
-          <a href="#factory"><span>02</span> Build</a>
-          <a href="#routines"><span>03</span> Routines</a>
-          <a href="#today"><span>04</span> Today</a>
+          <a href="#chat"><span>01</span> Chat</a>
+          <a href="#work"><span>02</span> Work</a>
+          <a href="#factory"><span>03</span> Build</a>
+          <a href="#routines"><span>04</span> Routines</a>
+          <a href="#today"><span>05</span> Today</a>
+        </div>
+
+        <div class="example split" id="chat">
+          <div>
+            <h3>Choose who answers.</h3>
+            <p>“I pick Friday, but after a refresh I see Thursday.” You’ve asked OMP about the bug. Now you want a second opinion from Codex.</p>
+            <p>Below your follow-up, pick a different agent or account. Choose <strong>Review switch</strong> to see what you’ll share.</p>
+            <a class="more" href="guide/#sign-ins">Set up an agent sign-in →</a>
+          </div>
+          <div class="sample">
+            <div class="sample-bar"><span>Sample chat</span><strong>Codex · Studio</strong></div>
+            <div class="sample-body">
+              <strong>Switch to Codex?</strong>
+              <p>Codex would read the saved questions and replies in this chat. The provider may count them toward usage.</p>
+              <div id="handoff" class="buttons" hidden>
+                <button class="button" type="button" data-choice="cancel">Cancel</button>
+                <button class="button solid" type="button" data-choice="share">Share and send</button>
+                <button class="more" type="button" data-choice="reset" hidden>Try again ↺</button>
+              </div>
+              <p id="handoff-result" role="status">This example stays in your browser.</p>
+              <a class="more" href="#work">Next, review a Work request →</a>
+            </div>
+          </div>
         </div>
 
         <div class="example split" id="work">
           <div>
             <h3>Decide what runs.</h3>
-            <p>“I pick Friday, but after a refresh I see Thursday.” Start in Chat, then open the project in Work. Your agent wants to run a test to reproduce the bug.</p>
+            <p>Start a separate session in Work and describe the date bug. Your agent wants to run a test to reproduce it.</p>
             <p>Try approving or denying the sample command. You can also queue a follow-up or interrupt a running turn.</p>
             <a class="more" href="guide/#work">Start your first session →</a>
           </div>
@@ -185,7 +209,7 @@
         <div class="example split" id="today">
           <div>
             <h3>See what needs you.</h3>
-            <p>Open Today to find waiting requests, active sessions and recent runs. Go to a session to answer a question or review a command.</p>
+            <p>Open Today to find waiting requests, active sessions and recent runs. Choose an item under <strong>Needs you</strong> to answer a question or review a command where it came from.</p>
             <p>At a terminal, run <code>eva today</code> for a summary.</p>
             <a class="more" href="guide/#today">Open Today in Eva →</a>
           </div>
@@ -202,7 +226,7 @@
     </section>
     <section id="settings" class="wrap section split" aria-labelledby="settings-title">
       <div>
-        <div class="eyebrow"><i></i> New in 0.18.1</div>
+        <div class="eyebrow"><i></i> Settings preview</div>
         <h2 id="settings-title">What opens first?</h2>
         <p>In Chat, use <code>/settings</code> to review your start page, theme or sidebar in English or Swedish. Try it before connecting a model.</p>
         <a class="more" href="guide/#starters">Try four starter templates →</a>
@@ -271,7 +295,7 @@
       </div>
       <div class="questions">
         <details id="models" open><summary>Which agents can I use?</summary>
-          <p>Work supports Oh My Pi (OMP), Microsoft FreeHand, Claude Code and Codex. Use your tool’s sign-in or choose a separate <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.18.1/docs/model-connections.md">OpenRouter Free account</a> for OMP or FreeHand. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/work.md">Work sessions</a></p></details>
+          <p>Work supports Oh My Pi (OMP), Microsoft FreeHand, Claude Code and Codex. Keep your tool’s default or <a href="guide/#sign-ins">name a sign-in for Chat and Work</a>. You can also use a separate <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.19.0/docs/model-connections.md">OpenRouter Free account</a> for OMP or FreeHand. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/work.md">Work sessions</a></p></details>
         <details id="live"><summary>How do I see my own agents on the factory floor?</summary>
           <p>Enter <code>/watch-factory</code> in Chat and choose Live. Pick a project to see Work sessions and staged runs. Some outside agents show only their process details. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/web.md#watch-factory">Watch factory</a></p></details>
         <details id="local-model"><summary>Can I keep a project local?</summary>

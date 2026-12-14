@@ -6,6 +6,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-14
+
+Choose which account answers your next message. Keep **Agent default** to use your usual setup.
+
+### Added
+
+- Open **Models → Agent sign-ins** to name an existing sign-in or set up a separate profile for Chat and Work. See [requirements for Codex, Claude Code, OMP and FreeHand](docs/agent-sign-ins.md). Your provider sets plan limits and charges.
+- When switching agents or accounts in a conversation, review who will receive earlier questions and replies before choosing **Share and send**. **Cancel** keeps your draft. Start a **New chat** to leave earlier messages behind.
+- [Build and the CLI](docs/recipes.md) show the existing run ID if you repeat an active task in the same factory and Eva home. Check the last recorded result in **Build → Tasks and runs**.
+
+### Changed
+
+- [Today](docs/today.md) separates questions and approvals in **Needs you** from queued and paused runs in **Waiting**. Run details show estimated costs and available token counts. Missing prices appear as **Unavailable**.
+- Choosing a [Work API connection](docs/model-connections.md) in Chat opens a draft for review in Work. Earlier messages and your selected sign-in stay in Chat.
+
+### Fixed
+
+- Lost your connection in Chat? Use **Check for reply** to look for a saved answer. If the answer stopped, failed or came back empty, **Review retry** brings the question back as a draft.
+- If a local run's plan changes, Eva keeps your draft for review. If delivery is uncertain, select **Check run** to read the latest activity without sending again.
+- **Add project** helps you find missing Windows folders on the computer running Eva. In **Plugins**, retry a failed tool check without changing saved permissions.
+- Eva Native uses the tools offered by the GitHub plugin and distinguishes pushes, repository updates and published releases.
+
+**Updating a bundle?** [Back up your data and update all four tools together](docs/maintenance.md). Restart the daemon and run `eva service status`. Workbench 1.15.0 refuses [checked replies](docs/commands.md#answer-a-workbench-request) if the request has changed.
+
 ## [0.18.1] - 2026-12-13
 
 Choose your coding agent and account separately. Try `/settings Open Today first` in Chat to preview a change before connecting a model.

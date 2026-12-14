@@ -133,23 +133,29 @@
       window.addEventListener("hashchange", showLinkedStep);
 
       // Simulated choices are local to the page and never call a service.
-      const decision = byId("decision");
-      const result = byId("decision-result");
-      const outcomes = {
+      function sampleChoice(id, outcomes) {
+        const actions = byId(id);
+        const result = byId(id + "-result");
+        const initial = result.textContent;
+        actions.hidden = false;
+        actions.addEventListener("click", event => {
+          const choice = event.target.dataset.choice;
+          if (!choice) return;
+          const reset = choice === "reset";
+          for (const button of actions.children) {
+            button.hidden = button.dataset.choice === "reset" ? reset : !reset;
+          }
+          actions.querySelector("button:not([hidden])").focus();
+          result.textContent = reset ? initial : outcomes[choice];
+        });
+      }
+      sampleChoice("handoff", {
+        cancel: "Your draft stays in Chat. Use New chat to start without sharing the earlier messages.",
+        share: "In Eva, Codex would receive this conversation and your follow-up. This example sent nothing."
+      });
+      sampleChoice("decision", {
         allow: "The test ran once and failed. It expected Friday but got Thursday. The agent can now investigate the date conversion.",
-        deny: "The command didn’t run. Ask the agent to explain the test or suggest a smaller check.",
-        reset: result.textContent
-      };
-      decision.hidden = false;
-      decision.addEventListener("click", event => {
-        const choice = event.target.dataset.choice;
-        if (!choice) return;
-        for (const button of decision.children) {
-          const reset = button.dataset.choice === "reset";
-          button.hidden = reset ? choice === "reset" : choice !== "reset";
-        }
-        decision.querySelector("button:not([hidden])").focus();
-        result.textContent = outcomes[choice];
+        deny: "The command didn’t run. Ask the agent to explain the test or suggest a smaller check."
       });
       const trigger = byId("trigger");
       trigger.hidden = false;

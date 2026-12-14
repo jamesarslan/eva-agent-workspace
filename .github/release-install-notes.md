@@ -31,9 +31,9 @@ Then unpack it and run the install script:
 tar -xzf eva-@VERSION@-linux-x86_64.tar.gz
 cd eva-@VERSION@-linux-x86_64
 ./install.sh
-eva setup
-eva open
 ```
+
+Follow the installer's PATH instructions, then run `eva setup` and `eva service status`. If the service is stopped, run `eva service start`. Open Eva with `eva open`.
 
 ```powershell
 # Windows (PowerShell)

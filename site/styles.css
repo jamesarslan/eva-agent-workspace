@@ -104,7 +104,7 @@ video { display: block; width: 100%; height: auto; aspect-ratio: 800/408; backgr
 .band { background: var(--band); border-bottom: 1px solid var(--rule) }
 .tour-heading { justify-content: space-between; align-items: end; gap: 32px }
 .tour-heading p { max-width: 34ch; font-size: .94rem }
-.tabs { display: grid; grid-template-columns: repeat(4,1fr); margin: 34px 0 0; border-bottom: 1px solid var(--outline) }
+.tabs { display: grid; grid-template-columns: repeat(5,1fr); margin: 34px 0 0; border-bottom: 1px solid var(--outline) }
 .tabs a { gap: 14px; padding-block: 17px; font-weight: 600; margin-bottom: -1px; border-bottom: 3px solid transparent }
 .tabs a:is(:hover,[aria-selected=true]),.tabs [aria-selected=true] span { color: var(--accent); border-color: currentColor }
 .tabs span { font-size: .82rem }
@@ -122,6 +122,8 @@ video { display: block; width: 100%; height: auto; aspect-ratio: 800/408; backgr
 .sample-body { padding: 24px 25px }
 .sample-body p,.sample details p { font-size: .91rem }
 .sample-body p { margin-top: 13px }
+#handoff { margin-top: 16px }
+#handoff-result { color: var(--muted) }
 .sample-body pre { margin: 12px 0 17px }
 .sample-body .button { min-height: 42px; font-size: .87rem; padding-block: .45rem }
 .sample details,.revisit { margin-inline: 25px }
@@ -276,7 +278,7 @@ pre.copyable { display: flex; align-items: start; gap: 12px }
   .ticks button { min-height: 32px }
   .demo-foot { padding-inline: 14px; font-size: .8rem }
   .section,.band { padding-block: 42px }
-  .tabs { grid-template-columns: repeat(4,auto); column-gap: 6px }
+  .tabs { grid-template-columns: repeat(5,auto); column-gap: 6px }
   .tabs a { font-size: .9rem; flex-direction: column; align-items: start; gap: 4px; padding-block: 11px }
   .tabs span { font-size: .72rem }
   .example>div>p { font-size: .96rem }
