@@ -1,0 +1,31 @@
+/* Agent sign-ins share the account panel and the native dialog styles. */
+#agent-profiles .notice { margin-block: var(--space-4); }
+#agent-profiles .row-meta + .row-meta { margin-top: var(--space-1); }
+#agent-profile-dialog .segmented { display: flex; }
+#agent-profile-dialog .seg-btn { flex: 1; justify-content: center; }
+#agent-profile-dialog .cmd-row code {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+#agent-profile-dialog .device-code {
+  display: block;
+  background: var(--surface-sunken);
+  padding: var(--space-5);
+  border-radius: var(--radius-md);
+  text-align: center;
+  font: var(--weight-strong) var(--text-xl) var(--font-mono);
+  letter-spacing: 0.1em;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+@media (max-width: 720px) {
+  #agent-profiles .btn,
+  #agent-profile-dialog .seg-btn { min-height: 44px; }
+  #agent-profiles .btn.icon { min-width: 44px; }
+  #agent-profiles .panel-head { gap: var(--space-2); }
+  #agent-profiles .panel-count { display: none; }
+  #agent-profiles { padding-inline: var(--space-5); }
+  #agent-profile-dialog .seg-btn { padding-inline: var(--space-2); }
+}

@@ -2305,3 +2305,300 @@ fn model_connections_recover_without_redirecting_session_or_losing_draft() {
         &[("1280,800", false), ("375,812", true)],
     );
 }
+
+#[test]
+fn work_vendor_sign_ins_keep_the_agent_account_and_unsent_draft_across_recovery() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+    let driver = concat!(
+        include_str!("fixtures/model-connections.js"),
+        r##"
+    const pin = "#work-launch-connection";
+    const hint = pin + "-hint";
+    const submit = "[data-launcher-submit]";
+    const prompt = "#work-launch-prompt";
+    const field = "#work-composer-input";
+    const open = '[data-work-launcher="p_notes"]';
+    const quick = '[data-work-start="p_notes"]';
+    const review = "[data-connection-review]";
+    const resume = "[data-session-resume]";
+    const draft = "Check the setup guide against the example project.";
+    const edit = (selector, value) => {
+      query(selector).value = value;
+      query(selector).dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    const shows = (selector, text) => query(selector)?.innerText.includes(text);
+    const fits = (...selectors) => {
+      for (const selector of selectors) {
+        const element = query(selector);
+        expect(element && element.scrollWidth <= element.clientWidth + 1, selector + " overflow");
+      }
+    };
+    const signed = (n, agent, label, existing = false) => ({
+      id: "vp_" + String(n).repeat(32), agent, label, installed: true, ready: true, state: "ready", existing,
+      billing: agent === "omp" ? "OMP profile" : agent === "claude" ? "Claude account" : "ChatGPT account",
+    });
+    const main = signed(1, "codex", "Everyday", true);
+    const other = signed(2, "codex", "Workshop");
+    const unavailableAccount = { ...signed(3, "codex", "Library"), ready: false, state: "changed" };
+    const omp = { ...signed(4, "omp", "Studio", true), profile: "default" };
+    const claude = signed(5, "claude", "Writing");
+    const freehand = signed(6, "freehand", "Drafts");
+    const profiles = [main, other, unavailableAccount, omp, claude, freehand];
+    report.vendor_profiles = profiles;
+    saved = main.id;
+    let agent = "codex";
+    let resumed = 0;
+    let rejectAtDispatch = "";
+    const mock = window.fetch;
+    window.fetch = async (target, options = {}) => {
+      const url = new URL(target, location.href);
+      if (url.pathname === workPath && options.method === "POST") agent = JSON.parse(options.body).harness;
+      if (rejectAtDispatch && options.method === "POST" && url.pathname === workPath + "/ws_fail1/" + rejectAtDispatch) {
+        // Only the daemon's final sign-in check sees the account change.
+        rejectAtDispatch = "";
+        report.vendor_profiles = [{ ...other, ready: false, state: "changed" }, main];
+        return json({ code: "driver_start_failed", error: "The signed-in account changed." }, 409);
+      }
+      if (url.pathname === workPath + "/ws_fail1/resume" && options.method === "POST") resumed++;
+      const response = await mock(target, options);
+      if (options.method && options.method !== "GET") return response;
+      if (url.pathname === workPath && !url.search) {
+        const hub = await response.json();
+        const p = hub.projects.find((item) => item.id === "p_notes");
+        p.last_profile = { ...p.last_profile, harness: agent, preset: "default", model_connection: saved,
+          trust_mode: "strict", advisor: false };
+        return json(hub);
+      }
+      if (url.pathname === workPath + "/ws_fail1") {
+        const data = await response.json();
+        Object.assign(data.session, { harness: agent, preset: "default", model_connection: saved, resumable: true,
+          trust_mode: "strict", advisor: false, last_error: "The agent stopped before confirming its reply." });
+        return json(data);
+      }
+      return response;
+    };
+    location.hash = "#/work";
+    (await ready(open)).click();
+    await waitForState(() => query(pin)?.value === main.id && !query(submit)?.disabled, "saved account ready");
+    expect(shows(hint, "ChatGPT account") && shows(hint, "read-only") && !shows(hint, "OpenRouter"),
+      "strict Codex capability and billing");
+    expect(query(pin + " optgroup").label.includes("Codex") && query(pin).options.length === 4 &&
+      query(pin + ' option[value="' + unavailableAccount.id + '"]').disabled, "only matching sign-ins, unavailable rows disabled");
+    expect(query(pin).selectedOptions[0].text.includes("linked"), "host sign-in is explicit");
+    const footer = query(".work-dialog-actions").getBoundingClientRect();
+    expect(query(hint).getBoundingClientRect().bottom <= footer.top && footer.bottom <= innerHeight,
+      "account details and launch actions visible together");
+    edit(prompt, draft);
+    query(pin).focus();
+    choose(pin, other.id);
+    expect(query(pin).selectedOptions[0].text.includes("separate") && document.activeElement === query(pin), "separate sign-in");
+    query('[data-harness="omp"]').click();
+    expect(query(submit).disabled && query(pin).value === other.id && shows(hint, "Codex"),
+      "changing agent must keep and flag an incompatible account");
+    const groups = Array.from(query(pin).querySelectorAll("optgroup")).map((o) => o.label);
+    expect(groups.length === 2 && groups[0].includes("OMP") && groups[1].includes("OpenRouter"),
+      "same label in two different groups");
+    choose(pin, omp.id);
+    expect(shows(hint, "OMP profile") && shows(hint, "approval rules") && !shows(hint, "only read"),
+      "native OMP uses its own tools");
+    choose(pin, cliId);
+    expect(shows(hint, "OpenRouter Free") && shows(hint, "read, write and edit local files"),
+      "OpenRouter retains controlled OMP tool boundary");
+    query('[data-harness="claude"]').click();
+    expect(query(submit).disabled && query(pin).value === cliId && shows(hint, "OpenRouter Free needs OMP or FreeHand"),
+      "OpenRouter stays selected until explicit change");
+    choose(pin, claude.id);
+    expect(shows(hint, "plan mode") && !query(submit).disabled, "Claude plan mode separate from OpenRouter");
+    query('[data-harness="freehand"]').click();
+    choose(pin, freehand.id);
+    expect(query(submit).disabled && shows(hint, "Turbo") && shows(hint, "without asking") &&
+      query('input[data-trust="strict"]').checked, "FreeHand does not silently change trust");
+    query('[data-harness="codex"]').click();
+    choose(pin, other.id);
+    query("#work-launch-advisor").click();
+    expect(query(submit).disabled && shows(hint, "Advisor"), "advisor remains explicit");
+    query("#work-launch-advisor").click();
+    fits("dialog[open]", "dialog[open] .dialog-body", ".work-model-fields", hint);
+
+    // Updating Models and going back must preserve an unsubmitted choice.
+    query(hint + ' a[href="#/models"]').click();
+    await ready("#model-accounts");
+    history.back();
+    await waitForState(() => query(pin)?.value === other.id && !query(submit)?.disabled, "restored launch");
+    expect(query(prompt).value === draft && !creates.length && !chatSends, "no launch or draft loss on returning");
+    report.vendor_profiles = profiles.filter((p) => p.id !== other.id);
+    query(submit).click();
+    await waitForState(() => shows(hint, "missing"), "missing at preflight");
+    query(prompt).dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, cancelable: true }));
+    expect(!creates.length && query(pin).value === other.id && query(prompt).value === draft &&
+      query(submit).disabled, "no model fallback even with keyboard submit");
+    report.vendor_profiles = [...profiles, { ...other, label: "Duplicate" }];
+    query(hint + " button").click();
+    await ready(hint + " button:enabled");
+    expect(query(submit).disabled && query(pin).value === other.id, "ambiguous ID blocks submission");
+    report.vendor_profiles = profiles;
+    query(hint + " button").click();
+    await waitForState(() => !query(submit)?.disabled, "verified sign-in restored");
+    query(submit).click();
+    await waitForState(() => creates.length && location.hash.startsWith("#/work/s/"), "single signed launch");
+    expect(creates.length === 1 && creates[0].model_connection === other.id && creates[0].harness === "codex" &&
+      creates[0].preset === "default" && creates[0].prompt === draft && creates[0].trust_mode === "strict" &&
+      !creates[0].advisor && !chatSends, "exact launch body, agent, draft and trust");
+
+    // A competing account must never substitute for the one that failed.
+    location.hash = "#/work/s/ws_fail1";
+    await waitForState(() => query(review) && !query(resume)?.disabled, "account recovery");
+    edit(field, draft);
+    expect(shows(".work-session-banner", "Resume keeps this sign-in") &&
+      shows(".work-session-meta", "Workshop"), "failed conversation identifies the original sign-in");
+    report.vendor_profiles = [{ ...other, installed: false }, main];
+    query(resume).click();
+    await waitForState(() => shows(".work-session-banner", "Install Codex") && query(review), "missing executable");
+    expect(!resumed && query(field).value === draft && query(resume).disabled && query("[data-composer-send]").disabled,
+      "missing agent prevents resume and send");
+    fits(".work-session-banner", ".work-session-meta", ".work-composer");
+    const send = query("[data-composer-send]");
+    send.scrollIntoView({ block: "center", behavior: "instant" });
+    const button = send.getBoundingClientRect();
+    expect(send === document.elementFromPoint(button.x + button.width / 2, button.y + button.height / 2),
+      "bottom navigation must not obscure the send button");
+    query(review).click();
+    await ready(hint + " button:enabled");
+    expect(query(prompt).value === draft && query(pin).value === other.id && query(submit).disabled,
+      "review carries only draft and keeps missing selection");
+    choose(pin, main.id);
+    expect(!query(submit).disabled && creates.length === 1 && !resumed, "alternative requires a new start");
+    history.back();
+    await waitForState(() => query(review) && query(resume)?.disabled, "original failed sign-in unchanged");
+    expect(query(field).value === draft && shows(".work-session-meta", "Workshop"), "original draft stays put");
+    report.vendor_profiles = profiles;
+    Array.from(document.querySelectorAll(".work-session-banner button")).find((b) => b.textContent === "Refresh").click();
+    await waitForState(() => query(resume) && !query(resume).disabled, "same sign-in recovered");
+    for (const action of ["resume", "input"]) {
+      rejectAtDispatch = action;
+      query(action === "resume" ? resume : "[data-composer-send]").click();
+      await waitForState(() => shows(".work-session-banner", "Restore the original account"), "changed identity at " + action);
+      expect(!rejectAtDispatch && !resumed && query(field).value === draft && query(resume).disabled &&
+        query("[data-composer-send]").disabled, "the first refusal must block both actions without losing the draft");
+      report.vendor_profiles = profiles;
+      Array.from(document.querySelectorAll(".work-session-banner button")).find(b => b.textContent === "Refresh").click();
+      await waitForState(() => query(resume) && !query(resume).disabled && !query("[data-composer-send]").disabled, "rechecked identity");
+    }
+    query(resume).click();
+    await waitForState(() => resumed === 1, "one explicit resume");
+    expect(creates.length === 1 && !chatSends && !accountActions.length, "resume did not create or edit an account");
+    location.hash = "#/work";
+    (await ready(quick)).click();
+    await waitForState(() => creates.length === 2, "quick start");
+    expect(creates[1].harness === "codex" && creates[1].model_connection === other.id,
+      "quick start retains exactly the saved account");
+    "##
+    );
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::Default,
+        "#/today",
+        "/test-work-sign-ins.js",
+        driver,
+        "work-sign-in-result",
+        &[("1280,800", false), ("375,812", true), ("320,640", false)],
+    );
+}
+
+#[test]
+fn work_reviews_keep_decisions_reachable_and_ended_sessions_read_only() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+    let driver = concat!(
+        include_str!("fixtures/model-connections.js"),
+        r##"
+    const paint = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const visible = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      const bottom = query("#bottom-bar").getBoundingClientRect().top || innerHeight;
+      return r.width && r.height && r.top >= query("#view-host").getBoundingClientRect().top &&
+        r.bottom <= bottom && r.left >= 0 && r.right <= innerWidth &&
+        el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+    };
+    const composer = "#work-composer-input";
+    const review = () => query(".work-monitor button:not([hidden])");
+    const preview = window.fetch;
+    let release;
+    window.fetch = async (target, options = {}) => {
+      if ((options.method || "GET") !== "GET") {
+        issues.push("review must not submit or approve");
+        return json({}, 409);
+      }
+      if (saved && new URL(target, location.href).pathname === accountPath) {
+        await new Promise(resolve => { release = resolve; });
+      }
+      return preview(target, options);
+    };
+    await ready(".work-approval-card");
+    await document.fonts.ready;
+    await paint();
+    expect(!document.activeElement.closest(".work-pending-cards"), "unseen decision took focus");
+    expect(visible(query(composer)) && visible(review()), "composer or review button hidden");
+    review().click();
+    await paint();
+    expect(document.activeElement === query(".work-approval-card"), "review should focus the request");
+    query("[data-approval-show-all]").click();
+    await paint();
+    expect(document.activeElement === query("[data-approval-show-all]"), "command disclosure lost focus");
+    for (const selector of [".work-card-title", ".work-approval-cmd", ".work-approval-reason",
+      ...["allow", "allow_session", "deny"].map(value => '[data-approval-action="' + value + '"]')]) {
+      const el = query(".work-approval-card " + selector);
+      expect(visible(el), "approval obscured: " + selector);
+      if (innerWidth < 720 && el.matches("button")) expect(el.offsetHeight >= 44, "small touch target");
+    }
+
+    // A delayed account result can add a full recovery notice above an existing draft.
+    saved = "vp_" + "1".repeat(32);
+    report.vendor_profiles = [];
+    location.hash = "#/work/s/ws_fail1";
+    await waitForState(() => release, "checking sign-in");
+    const draft = "Check the example again.";
+    query(composer).value = draft;
+    query(composer).dispatchEvent(new Event("input", { bubbles: true }));
+    release();
+    await ready(".work-account-status");
+    await paint();
+    expect(query("[data-session-resume]").disabled && query(composer).value === draft &&
+      visible(query(composer)) && visible(query("[data-composer-send]")), "account check displaced the draft");
+    query("[data-work-review]")?.click();
+    await paint();
+    expect(document.activeElement === query(".work-session-banner") && visible(query(".work-account-status")) &&
+      visible(query("[data-connection-review]")), "recovery actions obscured");
+
+    saved = "";
+    location.hash = "#/work/s/ws_demo3";
+    await ready("[data-status=ended]");
+    await paint();
+    const next = query(".work-next-session [data-connection-review]");
+    expect(query(composer).disabled && !query("[data-session-resume]") &&
+      !query("[data-composer-send]").getClientRects().length, "ended session looks writable");
+    expect(visible(next) && query(".work-next-session").innerText.includes("without this conversation"),
+      "unclear next step for ended session");
+    if (!next) throw new Error("Missing session review");
+    next.click();
+    await ready("#work-launch-prompt");
+    expect(query("#work-launch-project").value === "p_notes" && query("#work-launch-project").disabled &&
+      !query("#work-launch-prompt").value && !creates.length, "review must open an unsent, empty project draft");
+    "##
+    );
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::Default,
+        "#/work/s/ws_demo1",
+        "/test-work-decisions.js",
+        driver,
+        "work-decisions-result",
+        &[("320,640", false), ("390,844", true), ("1280,800", false)],
+    );
+}

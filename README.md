@@ -33,7 +33,7 @@ Open [Today](docs/today.md) or type `eva today` in a terminal. Follow a question
 
 Try `/settings Open Today first` in Chat. [The settings guide](docs/guide.md) works in English and Swedish before you connect a model. Review the change and choose whether to save it in this browser.
 
-If you already use a coding agent, keep **Agent default**. To pick an OpenRouter Free account separately, [try one file in Work](docs/model-connections.md). The provider receives your prompts and tool results.
+Keep **Agent default** for your usual setup or [connect an agent account](docs/agent-sign-ins.md) in Models. Choose who answers the next message and review a switch before sharing chat history. For an OpenRouter Free account, [try one file in Work](docs/model-connections.md). The provider receives your prompts and tool results.
 
 Start with a [bug report, meeting recap or release check](docs/recipes.md), or [draft a skill from two examples](docs/templates.md#a-first-run-in-english-or-swedish). Eva includes [27 templates](docs/templates.md). To follow work as it happens, type `/watch-factory` in Chat. [Play the sample](https://jamesarslan.github.io/eva-agent-workspace/#watch-factory) without installing Eva.
 

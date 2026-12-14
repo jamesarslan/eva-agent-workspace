@@ -93,6 +93,11 @@ pub struct ChatMessage {
     /// On the question, so the outcome survives even without an assistant row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_outcome: Option<String>,
+    /// Opaque selection on the question. No account names or sign-in data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_profile: Option<String>,
     pub sender: String, // user | assistant | system
     pub model_used: String,
     pub content: String,
@@ -195,6 +200,7 @@ struct RecordedTurn {
     thread: String,
     id: String,
     question: i64,
+    history: crate::chat_route::History,
 }
 
 #[derive(Clone)]
@@ -322,7 +328,7 @@ impl EvaDb {
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN notices TEXT NOT NULL DEFAULT '[]'", []);
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN tools_used TEXT NOT NULL DEFAULT '[]'", []);
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN tools_used_omitted INTEGER NOT NULL DEFAULT 0", []);
-        for column in ["turn_id", "turn_outcome"] {
+        for column in ["turn_id", "turn_outcome", "route_engine", "route_profile"] {
             let present: bool = conn
                 .query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name=?1)", [column], |r| r.get(0))
                 .map_err(|e| e.to_string())?;
@@ -627,7 +633,7 @@ impl EvaDb {
         }
         let conn = self.conn()?;
         let mut stmt = conn
-            .prepare("SELECT id, dot_id, COALESCE(thread_id,''), sender, model_used, content, COALESCE(notices,'[]'), COALESCE(tools_used,'[]'), COALESCE(tools_used_omitted,0), created_at, turn_id, turn_outcome FROM messages WHERE dot_id = ?1 AND COALESCE(thread_id,'') = ?2 AND id < ?4 ORDER BY id DESC LIMIT ?3")
+            .prepare("SELECT id, dot_id, COALESCE(thread_id,''), sender, model_used, content, COALESCE(notices,'[]'), COALESCE(tools_used,'[]'), COALESCE(tools_used_omitted,0), created_at, turn_id, turn_outcome, route_engine, route_profile FROM messages WHERE dot_id = ?1 AND COALESCE(thread_id,'') = ?2 AND id < ?4 ORDER BY id DESC LIMIT ?3")
             .map_err(|e| e.to_string())?;
         let mut out: Vec<ChatMessage> = stmt
             .query_map(params![dot_id, thread_id, limit as i64, before], |r| {
@@ -651,6 +657,8 @@ impl EvaDb {
                     created_at: r.get(9)?,
                     turn_id: r.get(10)?,
                     turn_outcome: r.get(11)?,
+                    route_engine: r.get(12)?,
+                    route_profile: r.get(13)?,
                 })
             })
             .map_err(|e| e.to_string())?
@@ -662,33 +670,56 @@ impl EvaDb {
 
     /// Scope just this clone to the recorder. Save before invoking a provider, including
     /// setup errors and early Stop. Other turns on the same thread get their own clone.
+    #[cfg(test)]
     pub(crate) fn for_turn(
         &self, dot: &str, thread: &str, id: &str, text: &str, latest_message_id: Option<i64>,
+    ) -> Result<Self, String> {
+        self.claim_turn(dot, thread, id, text, latest_message_id, crate::config::ChatEngine::Harness, None)
+    }
+
+    pub(crate) fn handoff(&self) -> Option<&str> {
+        self.turn.as_ref().and_then(|turn| turn.history.block.as_deref())
+    }
+
+    pub(crate) fn native_epoch(&self) -> Option<i64> {
+        self.turn.as_ref().and_then(|turn| turn.history.native_epoch)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn claim_turn(
+        &self, dot: &str, thread: &str, id: &str, text: &str, latest_message_id: Option<i64>,
+        engine: crate::config::ChatEngine, route: Option<&crate::chat_route::Route>,
     ) -> Result<Self, String> {
         if self.get_dot(dot)?.is_none() {
             return Err(format!("Dot `{dot}` not found"));
         }
         // Verify and claim the reviewed position in one SQLite write. Two tabs
         // reviewing the same history cannot both start work from it.
-        let conn = self.conn()?;
+        let mut connection = self.conn()?;
+        let conn = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let history = crate::chat_route::history(&conn, dot, thread, engine, route, latest_message_id)?;
         let inserted = conn.execute(
-            "INSERT INTO messages (dot_id, thread_id, sender, model_used, content, created_at, turn_id, turn_outcome)
-             SELECT ?1, ?2, 'user', '', ?3, ?4, ?5, 'running'
+            "INSERT INTO messages (dot_id, thread_id, sender, model_used, content, created_at, turn_id, turn_outcome, route_engine, route_profile)
+             SELECT ?1, ?2, 'user', '', ?3, ?4, ?5, 'running', ?7, ?8
              WHERE ?6 IS NULL OR (
                 ?6 = COALESCE((SELECT MAX(id) FROM messages WHERE dot_id=?1 AND COALESCE(thread_id,'')=?2), 0)
                 AND NOT EXISTS (SELECT 1 FROM messages WHERE dot_id=?1 AND COALESCE(thread_id,'')=?2 AND turn_outcome='running')
              )",
-            params![dot, thread, text, now_iso(), id, latest_message_id],
+            params![dot, thread, text, now_iso(), id, latest_message_id, engine.as_str(),
+                route.and_then(crate::chat_route::Route::profile)],
         ).map_err(|e| e.to_string())?;
         if inserted == 0 {
             return Err(CHAT_CHANGED.into());
         }
+        let question = conn.last_insert_rowid();
+        conn.commit().map_err(|e| e.to_string())?;
         if !thread.is_empty() {
             self.touch_thread_title_if_default(thread, text);
         }
         let mut scoped = self.clone();
         scoped.turn = Some(RecordedTurn {
-            dot: dot.into(), thread: thread.into(), id: id.into(), question: conn.last_insert_rowid(),
+            dot: dot.into(), thread: thread.into(), id: id.into(), question, history,
         });
         Ok(scoped)
     }
@@ -786,6 +817,8 @@ impl EvaDb {
             thread_id: thread_id.into(),
             turn_id,
             turn_outcome: None,
+            route_engine: None,
+            route_profile: None,
             sender: sender.into(),
             model_used: model_used.into(),
             content: content.into(),

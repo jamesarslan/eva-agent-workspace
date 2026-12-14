@@ -1,6 +1,6 @@
 # Commands
 
-Every `eva` subcommand supports `--json` to print one JSON document and nothing else, and `-h` / `--help` for detailed flags. Commands that ask a confirmation question exit with a failure code (`2`) when there is no terminal and you did not pass `--yes`.
+Use `-h` or `--help` for flags. Use `--json` for one JSON document. The interactive `eva accounts login` command requires a terminal and refuses `--json`. Commands that ask a confirmation question exit with a failure code (`2`) when there is no terminal and you did not pass `--yes`.
 
 Below is the top-level help from `eva --help` (run `eva help all` for every command), followed by reference sections grouped by area:
 
@@ -22,6 +22,7 @@ Chat (start here):
 
 More (work and automation):
   work        See active work sessions and start a new one in a project
+  accounts    Manage local agent sign-ins for Chat and Work
   session     Inspect, attach to, steer, or answer a live work session
   preset      List ready model presets and coding tool setups
   packs       List, inspect, plan, set up, or remove use-case packs
@@ -780,6 +781,33 @@ Folders Eva already knows (add with: eva project add <folder>):
 Removed the project API server. The folder /home/dev/code/api-server was not touched. Its 1 chat is kept, now without a project.
 ```
 
+### `eva accounts`
+
+Run these commands on the computer running Eva. Replace `PROFILE_ID` with the exact `vp_` ID from `eva accounts add` or `eva accounts list`. Each account has its own ID.
+
+**Use an existing sign-in.** Link it once, then check it. For OMP, `--existing` links the default profile. To link a named OMP profile instead, use `eva accounts add --agent omp --name Research --profile research`.
+
+```sh
+eva accounts add --agent codex --name Studio --existing
+eva accounts check PROFILE_ID
+```
+
+**Create a separate profile.** Omit both flags. Run `login` in an interactive terminal. The agent handles sign-in and Eva checks the result. For Codex device sign-in, use `eva accounts login PROFILE_ID --device`.
+
+```sh
+eva accounts add --agent codex --name Personal
+eva accounts login PROFILE_ID
+```
+
+**Start Work.** Check that the account is ready. Use the matching agent and a registered project. If the project has Advisor enabled, open **Work → Start session** and turn it off there. For a project requiring an OS sandbox, keep **Agent default**.
+
+```sh
+eva accounts list
+eva work start demo-repo --harness codex --connection PROFILE_ID --preset default --trust strict "Explain the tests"
+```
+
+Listing shows the last known status. Use `eva accounts list --json` for scripts. A failed `check` exits nonzero. If the sign-in changed, restore the original account before checking again. To use a different account, add a separate profile. To unlink a profile, finish its sessions and run `eva accounts remove PROFILE_ID --confirm`. The agent keeps its files and sign-in. See the [sign-in guide](agent-sign-ins.md) for platform and agent requirements.
+
 ### `eva work`, `eva session`, and `eva preset`
 
 Start and control persistent daemon-owned interactive Work Sessions from your terminal (the CLI twin of **Work** in the web interface, replacing manual tmux tabs):
@@ -805,10 +833,11 @@ eva session deny <SESSION_ID> <REQUEST_ID>
 eva session end <SESSION_ID>
 ```
 
-Use `eva work connections` to find an OpenRouter Free account. Copy its exact ID, including
-the `mc_` or `lane:` prefix. The list shows whether Models or the CLI manages each account.
-**Saved** means the account is configured. Listing accounts never opens the credential
-vault. Eva checks the account with OpenRouter before use.
+Use `eva work connections` to list [agent sign-ins](#eva-accounts) and OpenRouter Free accounts.
+Agent sign-ins use the `vp_` prefix. For OpenRouter Free, copy the exact ID including
+the `mc_` or `lane:` prefix. The list shows whether Models or the CLI manages that API connection.
+For these API connections, **saved** means configured. Listing keeps the credential
+vault closed. Eva checks the API account with OpenRouter before use.
 
 ```sh
 eva work start demo-repo --harness omp --connection lane:demo "Explain the tests"
@@ -821,7 +850,7 @@ that supports accounts. Eva stops on a failed check without switching to another
 The Work hub shows the saved account ID. Use `eva session show <SESSION_ID>` to check
 which account a session uses.
 
-Named accounts require a supported OMP or FreeHand installation, the default preset,
+OpenRouter connections require a supported OMP or FreeHand installation, the default preset,
 Advisor off and a project without an OS sandbox. FreeHand runs commands without asking
 and requires Turbo with `experienced_engineer`. Eva keeps your existing approval and
 sandbox settings. Use Agent default for incompatible sessions or slash commands.

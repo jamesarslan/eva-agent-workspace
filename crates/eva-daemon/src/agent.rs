@@ -235,6 +235,7 @@ pub(crate) fn run_classic_fallback_turn(
 pub struct TurnRunOptions {
     /// Optional optimistic concurrency check for a reviewed retry or handoff.
     pub latest_message_id: Option<i64>,
+    pub(crate) route: Option<crate::chat_route::Route>,
     pub chat_engine: Option<crate::config::ChatEngine>,
     pub chat_mode: Option<String>,
     pub questions: Option<std::sync::Arc<crate::questions_api::QuestionBroker>>,
@@ -322,6 +323,7 @@ pub fn run_dot_turn_with_options(
             on_delta,
             cancel,
             crate::freehand_chat::FreehandTurnContext {
+                selected: opts.route.and_then(|route| route.selected),
                 chat_mode: opts.chat_mode,
                 local_mcp_url: opts.local_mcp_url,
                 api_bearer: opts.api_bearer,
@@ -347,6 +349,7 @@ pub fn run_dot_turn_with_options(
                 on_delta,
                 cancel,
                 crate::agent_cli_chat::AgentCliTurnContext {
+                    selected: opts.route.and_then(|route| route.selected),
                     chat_mode: opts.chat_mode,
                     local_mcp_url: opts.local_mcp_url,
                     questions: opts.questions,

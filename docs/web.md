@@ -43,6 +43,8 @@ Choose a conversation or start a new one. Use the controls under the message to 
 
 Pending run approvals appear inline at the top with a summary and **Approve** / **Deny** buttons. When a harness chat turn asks to run a command or use an unapproved plugin tool, an inline approval card appears inside the chat (see [Safety](safety.md)). Repeatable tools (plugin calls, concrete non-shell commands such as `cargo`, file writes/edits, and sending files) also show **Allow for this chat**, which approves that tool type for the rest of the current chat thread only; when any session allowance is active, a compact chip in Chat lets you review and reset it in one click. When a card asks to start a Workbench run, it also has a **Folder** and an **Agent** choice, set to what Eva picked: change either before **Approve**, and the run starts there with that agent. The server checks both and refuses a folder runs may not start in or an agent that is not installed, in plain words, without deciding anything. Under **Antigravity only** the agent cannot be changed and the card says so (see [Who does the work](who-does-the-work.md#changing-the-folder-or-the-agent-before-you-approve)). When an answer comes from a read-only backup model or another lane, a plain-language note appears under the answer explaining what happened. It follows your system appearance by default and supports light and dark themes.
 
+For a second account, open **Models → Agent sign-ins → Add profile**. Pick the agent and account below a draft. If you change either in an existing chat, review who will receive its history before choosing **Share and send**. **Cancel** keeps the draft. [Set up a profile](agent-sign-ins.md) or start a new chat for a separate conversation.
+
 ### Interactive questions and inline images
 
 - **Clarifying question cards and checklists**: when Eva Native (`ask_user`), FreeHand (`eva_ask_user` via MCP), OMP (`ask`, classic or HTML form), or Claude Code (`AskUserQuestion`) asks clarifying questions, Web Chat renders an interactive card with single-choice or multi-choice options (plus optional custom text) and sends your answers to `POST /api/questions/{id}/answer`. Multi-step turns also display a live checklist updated by `update_todo` / `eva_todo_update`.
@@ -166,6 +168,8 @@ The This computer view summarizes local CPU, memory, and GPU hardware along with
 ![This computer view](images/computer.png)
 
 ## Models
+
+Use **Agent sign-ins** to link an existing agent on this computer or create another [named profile](agent-sign-ins.md). Check its status before selecting it in Chat or Work.
 
 Use **Model connections → Add account** to set up OpenRouter Free for OMP or FreeHand. Choose the [named account](model-connections.md) in Work, or select it in Chat to review a draft before starting work. The account and the coding agent are separate choices.
 

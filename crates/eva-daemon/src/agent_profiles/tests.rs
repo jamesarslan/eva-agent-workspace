@@ -1,0 +1,478 @@
+use super::*;
+
+struct Scratch {
+    path: PathBuf,
+    accounts: Arc<Accounts>,
+}
+impl Scratch {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("eva profile {}", Uuid::new_v4().simple()));
+        std::fs::create_dir(&path).unwrap();
+        let db = EvaDb::open(path.join("eva.db")).unwrap();
+        Self {
+            path,
+            accounts: Arc::new(Accounts::new(Arc::new(EvaConfig::default()), db)),
+        }
+    }
+    fn add(&self, agent: &str, label: &str) -> Row {
+        add(&self.accounts.db, agent.into(), label.into(), None).unwrap()
+    }
+    #[cfg(unix)]
+    fn script(&self, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let file = self.path.join(name);
+        std::fs::write(&file, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        file
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+#[test]
+fn profile_checks_pin_an_identity_without_displaying_or_storing_it() {
+    let f = Scratch::new();
+    let db = &f.accounts.db;
+    let row = f.add("codex", "Design");
+    let other = f.add("codex", "Support");
+    assert!(matches!(
+        add(db, "omp".into(), "design".into(), None),
+        Err(DUPLICATE)
+    ));
+    assert!(add(db, "codex".into(), "Other".into(), Some("team".into())).is_err());
+    assert!(add(db, "omp".into(), "Other".into(), Some("../team".into())).is_err());
+    let native = add(db, "omp".into(), "Team".into(), Some("daily".into())).unwrap();
+    assert_eq!(native.profile.as_deref(), Some("daily"));
+    assert!(matches!(
+        add(db, "omp".into(), "Same".into(), Some("daily".into())),
+        Err(DUPLICATE)
+    ));
+    let identity = |value: &str| status::subject("chatgpt", Some(value), None);
+    let (a, _) = record(db, &row, identity("hidden-subject")).unwrap();
+    let (b, _) = record(db, &other, identity("hidden-subject")).unwrap();
+    assert_ne!(a.fingerprint, b.fingerprint);
+    assert!(matches!(
+        record(db, &a, identity("changed-subject")),
+        Err(CHANGED)
+    ));
+    let reopened = EvaDb::open(f.path.join("eva.db")).unwrap();
+    let changed = lookup(&reopened, &a.id).unwrap();
+    assert_eq!(changed.state, "changed");
+    assert_eq!(changed.fingerprint, a.fingerprint);
+    let result = list(&f.accounts.cfg, &reopened, &conn(&reopened).unwrap()).unwrap();
+    let text = serde_json::to_string(&result).unwrap();
+    for token in [
+        "hidden-subject",
+        "changed-subject",
+        "fingerprint",
+        "agent-profiles/",
+    ] {
+        assert!(!text.contains(token));
+    }
+    for file in std::fs::read_dir(&f.path)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().is_file())
+    {
+        let bytes = std::fs::read(file.path()).unwrap();
+        assert!(!bytes.windows(14).any(|s| s == b"hidden-subject"));
+    }
+}
+
+#[tokio::test]
+async fn named_accounts_exclude_relink_and_removal_until_the_last_run_stops() {
+    let f = Scratch::new();
+    let a = &f.accounts;
+    let row = f.add("omp", "First");
+    let second = f.add("omp", "Second");
+    let key = |id: &str| Lease::claim(&a.db, id, false).unwrap();
+    let one = key(&row.id);
+    let two = key(&row.id);
+    let other = Lease::claim(&a.db, &second.id, true).unwrap();
+    assert!(matches!(Lease::claim(&a.db, &second.id, false), Err(BUSY)));
+    drop(other);
+    drop(one);
+    for action in [
+        Request::SignIn {
+            id: row.id.clone(),
+            method: "browser".into(),
+        },
+        Request::Remove { id: row.id.clone() },
+        Request::Check { id: row.id.clone() },
+    ] {
+        assert_eq!(
+            change(a.clone(), "owner".into(), action).await.unwrap_err(),
+            BUSY
+        );
+    }
+    drop(two);
+    assert!(
+        change(
+            a.clone(),
+            "owner".into(),
+            Request::Remove { id: row.id.clone() }
+        )
+        .await
+        .unwrap()["removed"]
+            == true
+    );
+    assert!(lookup(&a.db, &row.id).is_err());
+    assert!(native::profile_dir(&a.db.data_dir(), &row.id, false)
+        .unwrap()
+        .is_dir());
+    assert!(lookup(&a.db, &second.id).is_ok());
+    assert!(matches!(
+        acquire(&a.cfg, &a.db, &second.id, "claude", None).await,
+        Err(MISSING)
+    ));
+}
+
+#[tokio::test]
+async fn profile_actions_require_the_owner_and_reject_extra_fields() {
+    let f = Scratch::new();
+    let mut cfg = EvaConfig::default();
+    cfg.server.cf_access_allowed_emails = vec!["owner@example.com".into()];
+    let a = Arc::new(Accounts::new(Arc::new(cfg), f.accounts.db.clone()));
+    let mut h = HeaderMap::new();
+    let data = Bytes::from_static(br#"{"action":"add","label":"A","agent":"codex"}"#);
+    let send = |h, b| act(State(a.clone()), h, b);
+    let denied = send(h.clone(), data.clone()).await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    assert_eq!(denied.headers()["cache-control"], "no-store");
+    h.insert(
+        "cf-access-authenticated-user-email",
+        "owner@example.com".parse().unwrap(),
+    );
+    assert_eq!(
+        send(h.clone(), data.clone()).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    h.insert("content-type", "application/json".parse().unwrap());
+    assert_eq!(
+        send(
+            h.clone(),
+            Bytes::from_static(br#"{"action":"add","label":"A","agent":"codex","extra":0}"#)
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let ok = send(h, data).await;
+    assert_eq!(ok.status(), StatusCode::OK);
+    assert_eq!(ok.headers()["cache-control"], "no-store");
+    let rows = a.describe().await.unwrap();
+    assert_eq!(rows["vendor_profiles"].as_array().unwrap().len(), 1);
+    assert_eq!(rows["model_connections"], json!([]));
+    assert_eq!(rows["vendor_profiles"][0]["ready"], false);
+}
+
+#[test]
+fn named_chat_reports_safety_separately_from_sign_in() {
+    let f = Scratch::new();
+    let a = &f.accounts;
+    for (name, allowed) in [
+        ("codex", true),
+        ("claude", true),
+        ("omp", true),
+        ("freehand", false),
+    ] {
+        let row = f.add(name, name);
+        let value = row.public(&a.cfg, &a.db);
+        assert_eq!(value["chat_allowed"], allowed, "{name}");
+        assert_eq!(value["ready"], false);
+    }
+    assert!(!chat_allowed(&a.db, "unknown"));
+}
+
+#[test]
+fn native_profiles_do_not_override_project_safety_or_presets() {
+    let allowed = |a, p, d, s, t, l| compatible(a, p, d, s, t, l).is_ok();
+    for a in ["codex", "omp", "claude"] {
+        assert!(allowed(
+            a,
+            "default",
+            false,
+            false,
+            TrustMode::Ask,
+            WorkLevel::Turbo
+        ));
+        assert!(!allowed(
+            a,
+            "custom",
+            false,
+            false,
+            TrustMode::Ask,
+            WorkLevel::Turbo
+        ));
+        assert!(!allowed(
+            a,
+            "",
+            true,
+            false,
+            TrustMode::Ask,
+            WorkLevel::Turbo
+        ));
+        assert!(!allowed(
+            a,
+            "",
+            false,
+            true,
+            TrustMode::Ask,
+            WorkLevel::Turbo
+        ));
+        assert!(!allowed(
+            a,
+            "",
+            false,
+            false,
+            TrustMode::ExperiencedEngineer,
+            WorkLevel::Safe
+        ));
+    }
+    assert!(!allowed(
+        "freehand",
+        "",
+        false,
+        false,
+        TrustMode::Ask,
+        WorkLevel::Turbo
+    ));
+    assert!(!allowed(
+        "agy",
+        "",
+        false,
+        false,
+        TrustMode::Strict,
+        WorkLevel::Turbo
+    ));
+}
+
+#[tokio::test]
+async fn existing_sign_ins_cannot_be_overwritten_by_the_add_account_dialog() {
+    let f = Scratch::new();
+    let a = &f.accounts;
+    let row = register(&a.db, "codex".into(), "This computer".into(), None, true).unwrap();
+    assert!(matches!(
+        register(&a.db, "codex".into(), "Another label".into(), None, true),
+        Err(DUPLICATE)
+    ));
+    assert!(matches!(
+        codex::begin(a.clone(), "owner", &row.id, "browser").await,
+        Err(INVALID)
+    ));
+    assert!(change(
+        a.clone(),
+        "owner".into(),
+        Request::SignIn {
+            id: row.id.clone(),
+            method: "device".into()
+        }
+    )
+    .await
+    .is_err());
+    let omp = register(&a.db, "omp".into(), "Current".into(), None, true).unwrap();
+    assert_eq!(omp.profile.as_deref(), Some("default"));
+    let other = f.add("codex", "New login");
+    assert!(!other.existing);
+    assert_ne!(other.id, row.id);
+    assert_eq!(lookup(&a.db, &row.id).unwrap().state, "saved");
+}
+
+#[cfg(unix)]
+fn fake_server(f: &Scratch, method: &str) -> PathBuf {
+    let device = method == "device";
+    let challenge = if device {
+        json!({"type":"chatgptDeviceCode","verificationUrl":"https://auth.openai.com/codex/device","userCode":"TEST-1234","loginId":"login"})
+    } else {
+        json!({"type":"chatgpt","authUrl":"https://auth.openai.com/oauth/authorize?state=mock","loginId":"login"})
+    };
+    let messages = if method == "cancel" {
+        r#"IFS= read -r line
+case "$line" in *account/login/cancel*) echo cancelled > "$CODEX_HOME/finished"; echo '{"id":4,"result":{"status":"canceled"}}';; *) exit 5;; esac"#
+    } else {
+        r#"echo '{"method":"account/login/completed","params":{"loginId":"other","success":false}}'
+echo '{"method":"account/login/completed","params":{"loginId":"login","success":true}}'
+IFS= read -r line
+case "$line" in *account/read*) echo '{"id":2,"result":{"account":{"type":"chatgpt","email":"example","planType":"plus"},"requiresOpenaiAuth":true}}';; *) exit 6;; esac"#
+    };
+    let body=r#"test "$*" = "app-server --listen stdio://"
+test -d "$CODEX_HOME"
+IFS= read -r line
+case "$line" in *initialize*) echo '{"id":1,"result":{"userAgent":"sample"}}';; *) exit 2;; esac
+IFS= read -r line
+case "$line" in *initialized*) true;; *) exit 3;; esac
+IFS= read -r line
+case "$line" in *account/login/start*__KIND__*) echo '{"id":3,"result":__REPLY__}';; *) exit 4;; esac
+__MESSAGES__"#
+        .replace("__KIND__",if device{"chatgptDeviceCode"}else{"chatgpt"})
+        .replace("__REPLY__",&challenge.to_string()).replace("__MESSAGES__",messages);
+    f.script(method, &body)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_browser_and_device_sign_in_are_owner_bound_and_never_appear_in_lists() {
+    let f = Scratch::new();
+    let a = &f.accounts;
+    for method in ["device", "browser"] {
+        let row = f.add("codex", method);
+        let bin = fake_server(&f, method);
+        let started = codex::begin_using(a.clone(), "owner", &row.id, method, Some(bin))
+            .await
+            .unwrap();
+        assert_eq!(started["method"], method);
+        assert_eq!(started.get("user_code").is_some(), method == "device");
+        assert!(started.get("loginId").is_none());
+        let id = started["request_id"].as_str().unwrap();
+        assert!(matches!(
+            codex::progress(a, "other", id, true),
+            Err(EXPIRED)
+        ));
+        let final_state = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let next = codex::progress(a, "owner", id, false).unwrap();
+                if next["state"] != "pending" {
+                    break next;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(final_state["state"], "complete");
+        assert_eq!(lookup(&a.db, &row.id).unwrap().state, "ready");
+        assert!(matches!(
+            codex::progress(a, "owner", id, false),
+            Err(EXPIRED)
+        ));
+        assert!(!in_use(&a.db, &row.id));
+        let report = a.describe().await.unwrap().to_string();
+        for field in [id, "TEST-1234", "auth.openai.com", "state=mock", "example"] {
+            assert!(!report.contains(field));
+        }
+    }
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelling_codex_stops_the_matching_flow_and_requires_a_new_check() {
+    let f = Scratch::new();
+    let a = &f.accounts;
+    let row = f.add("codex", "One");
+    let bin = fake_server(&f, "cancel");
+    let started = codex::begin_using(a.clone(), "owner", &row.id, "browser", Some(bin))
+        .await
+        .unwrap();
+    let id = started["request_id"].as_str().unwrap();
+    assert_eq!(
+        codex::progress(a, "owner", id, false).unwrap()["state"],
+        "pending"
+    );
+    assert!(matches!(Lease::claim(&a.db, &row.id, false), Err(BUSY)));
+    assert_eq!(
+        codex::progress(a, "owner", id, true).unwrap()["state"],
+        "cancelled"
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while in_use(&a.db, &row.id) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let marker = native::profile_dir(&a.db.data_dir(), &row.id, false)
+        .unwrap()
+        .join("finished");
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "cancelled\n");
+    assert_eq!(lookup(&a.db, &row.id).unwrap().state, "sign_in");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn omp_check_is_bound_to_the_expected_account_before_start_and_every_turn() {
+    let f = Scratch::new();
+    let a = &f.accounts;
+    let id = "vp_0123456789abcdef0123456789abcdef";
+    seed_test(&a.db, id, "omp", "openai-codex", "sample");
+    let bin = f.script(
+        "omp",
+        r#"test "$*" = "--profile $OMP_PROFILE usage accounts --json --no-extensions"
+if test -f switched; then value=changed; else value=sample; fi
+printf '{"accounts":[{"provider":"openai-codex","identityKey":"%s"}]}\n' "$value""#,
+    );
+    let account = acquire(&a.cfg, &a.db, id, "omp", Some(bin.clone()))
+        .await
+        .unwrap();
+    assert!(in_use(&a.db, id));
+    let mut launch = Command::new(account.bin());
+    account.bind(&mut launch).unwrap();
+    assert_eq!(
+        launch.get_args().collect::<Vec<_>>(),
+        [
+            "--profile",
+            "eva-0123456789abcdef0123456789abcdef",
+            "--offline",
+            "--provider",
+            "openai-codex"
+        ]
+    );
+    account.recheck().await.unwrap();
+    std::fs::write(
+        native::profile_dir(&a.db.data_dir(), id, false)
+            .unwrap()
+            .join("switched"),
+        "",
+    )
+    .unwrap();
+    assert_eq!(account.recheck().await.unwrap_err(), CHANGED);
+    assert_eq!(lookup(&a.db, id).unwrap().state, "changed");
+    drop(account);
+    assert!(!in_use(&a.db, id));
+    assert!(matches!(
+        acquire(&a.cfg, &a.db, id, "omp", Some(bin)).await,
+        Err(MISSING)
+    ));
+}
+
+#[tokio::test]
+async fn foreground_sign_in_reserves_only_its_profile_across_the_daemon() {
+    let f = Scratch::new();
+    let a = &f.accounts;
+    let row = f.add("codex", "One");
+    let other = f.add("codex", "Two");
+    let guard = native::profile_guard(&a.db.data_dir(), &row.id, true).unwrap();
+    assert!(in_use(&a.db, &row.id));
+    let report = row.public(&a.cfg, &a.db);
+    assert_eq!(report["state"], "busy");
+    assert_eq!(report["ready"], false);
+    assert_eq!(report["in_use"], true);
+    assert!(!in_use(&a.db, &other.id));
+    assert!(Lease::claim(&a.db, &other.id, false).is_ok());
+    assert!(matches!(
+        acquire(&a.cfg, &a.db, &row.id, "codex", None).await,
+        Err(BUSY)
+    ));
+    for action in [
+        Request::SignIn {
+            id: row.id.clone(),
+            method: "browser".into(),
+        },
+        Request::Check { id: row.id.clone() },
+        Request::Remove { id: row.id.clone() },
+    ] {
+        assert_eq!(
+            change(a.clone(), "owner".into(), action).await.unwrap_err(),
+            BUSY
+        );
+    }
+    assert_eq!(lookup(&a.db, &row.id).unwrap().state, row.state);
+    drop(guard);
+    assert!(!in_use(&a.db, &row.id));
+    assert!(Lease::claim(&a.db, &row.id, true).is_ok());
+    let _shared = Lease::claim(&a.db, &row.id, false).unwrap();
+    let active = row.public(&a.cfg, &a.db);
+    assert_ne!(active["state"], "busy");
+    assert_eq!(active["in_use"], true);
+}

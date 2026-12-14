@@ -279,6 +279,66 @@
   flex: none;
 }
 
+.panel.chat-signins {
+  flex-shrink: 0;
+  width: min(100%, 32rem);
+  box-sizing: border-box;
+  margin-inline: auto;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-4);
+}
+.chat-start-choices, .chat-start-copy {
+  display: grid;
+  gap: var(--space-2);
+  grid-template-columns: minmax(0, 1fr);
+}
+.chat-start-choice {
+  display: flex;
+  width: 100%;
+  min-height: 48px;
+  box-sizing: border-box;
+  text-align: start;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  font: inherit;
+  color: var(--text);
+  cursor: pointer;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+.chat-start-choice:hover { background: var(--surface-hover); }
+.chat-start-choice[aria-pressed=true] {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+.chat-start-copy { min-width: 0; gap: var(--space-1); overflow-wrap: anywhere; }
+.chat-start-copy span { font-size: var(--text-sm); color: var(--text-muted); }
+.chat-start-action, .chat-start-more, .chat-start-extra summary { font-size: var(--text-sm); }
+.chat-start-action { color: var(--accent); font-weight: var(--weight-strong); }
+.chat-start-choice[aria-pressed=true] :is(.chat-start-action, .chat-start-copy span) {
+  color: var(--accent-soft-text);
+}
+.chat-start-extra summary { padding: var(--space-3) 0; cursor: pointer; }
+.chat-start-extra button + button { margin-top: var(--space-2); }
+@media (max-width: 480px) {
+  .panel.chat-signins, .panel.chat-signins:last-child {
+    padding: var(--space-4);
+    gap: var(--space-3);
+  }
+  .chat-start-choice { padding: var(--space-3); }
+}
+/* On a short display the chooser can grow taller than the remaining space.
+   Keep the composer after it so an account is never behind a sticky control. */
+.chat-thread:has(.chat-signins) {
+  min-height: min-content;
+}
+.chat-view:has(.chat-signins) .chat-composer-wrap {
+  position: static;
+}
+
 .chat-welcome-steps {
   list-style: none;
   margin: 0;
@@ -2320,4 +2380,15 @@ ol.md-list {
   color: var(--text-muted);
   line-height: 1.45;
   overflow-wrap: anywhere;
+}
+
+/* A change of agent or sign-in applies to one conversation only. */
+.chat-handoff { width: min(28rem, calc(100vw - 2rem)); overflow-wrap: anywhere; }
+.chat-handoff p { margin: var(--space-3) 0 var(--space-5); line-height: 1.5; color: var(--text-muted); }
+.chat-handoff-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); justify-content: flex-end; }
+.chat-send-issue { color: var(--danger); font-size: var(--text-sm); overflow-wrap: anywhere; }
+.chat-composer-controls:has(#chat-model-connection) .chat-composer-select { flex: 1 1 7.25rem; }
+@media (max-width: 640px) {
+  .chat-handoff-actions .btn { min-height: 44px; }
+  .chat-composer-controls:has(#chat-model-connection) #chat-model-connection { flex-basis: 100%; }
 }

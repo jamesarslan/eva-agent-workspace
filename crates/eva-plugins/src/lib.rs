@@ -6,6 +6,7 @@ use std::fmt;
 pub mod catalog;
 pub mod launch;
 pub mod mcp;
+pub mod profiles;
 pub mod skill_check;
 pub mod store;
 pub mod vault;

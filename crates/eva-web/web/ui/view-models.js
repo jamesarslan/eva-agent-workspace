@@ -3,6 +3,7 @@
 import { clear, el, formatSize } from "./dom.js";
 import { chip, empty, kv, mark, notice, panel, skeleton } from "./components.js";
 import { plainLaneKind } from "./view-settings.js";
+import { agentProfiles } from "./agent-profiles.js";
 import { connectionAccounts } from "./connection-accounts.js";
 function fitLabel(fit) {
   switch (String(fit || "").toLowerCase()) {
@@ -438,7 +439,7 @@ export function renderModels(
     ),
   );
 
-  page.append(connectionAccounts());
+  page.append(agentProfiles(), connectionAccounts());
   if (loading && !recommendation && !models) {
     const loadPanel = panel("Loading models");
     loadPanel.body.append(skeleton(4, "models"));

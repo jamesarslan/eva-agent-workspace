@@ -1,5 +1,7 @@
 # Use a named account with a coding agent
 
+For a subscription or an existing agent account, see [Agent sign-ins](agent-sign-ins.md). This page covers the OpenRouter API connection for Work.
+
 Use this when you want OMP or FreeHand to do the work and OpenRouter Free to answer. You don't need a local model. **Agent default** keeps the agent's own setup.
 
 ## Try one file

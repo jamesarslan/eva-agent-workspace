@@ -1,6 +1,7 @@
 //! The local daemon owns account setup, saved profiles and provider verification.
 //! Project only the fields needed at the terminal, including in JSON mode.
 
+use super::profiles::Profile;
 use super::{
     emit_error, io, out_line, print_json, DaemonError, ExitCode, HarnessArg, TrustArg, Value,
     WorkApi, WorkStartArgs,
@@ -16,6 +17,8 @@ const CHOOSE: &str = "Use an exact ID from `eva work connections` or choose defa
 pub(super) struct Report {
     model_connections: Vec<Account>,
     connection_support: Support,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) vendor_profiles: Option<Vec<Profile>>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -39,8 +42,8 @@ struct Agent {
     supported: bool,
 }
 
-// Match the daemon's two public ID formats. Never treat a label as an ID.
-fn valid_id(id: &str) -> bool {
+// Keep the two OpenRouter ID formats separate from coding agent accounts.
+fn valid_model_id(id: &str) -> bool {
     id.strip_prefix("mc_")
         .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
         || id.strip_prefix("lane:").is_some_and(|s| {
@@ -49,6 +52,10 @@ fn valid_id(id: &str) -> bool {
                 && s.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
         })
+}
+
+fn valid_id(id: &str) -> bool {
+    valid_model_id(id) || eva_plugins::profiles::valid_id(id)
 }
 
 pub(super) fn selected(session: &Value) -> Option<&str> {
@@ -66,8 +73,13 @@ pub(super) fn read(api: &dyn WorkApi) -> Result<Report, &'static str> {
         })?;
     let mut report: Report = serde_json::from_value(body).map_err(|_| UNAVAILABLE)?;
     let mut ids = HashSet::new();
+    for profile in report.vendor_profiles.iter().flatten() {
+        if !profile.valid() || !ids.insert(&profile.id) {
+            return Err(UNAVAILABLE);
+        }
+    }
     for account in &mut report.model_connections {
-        if !valid_id(&account.id)
+        if !valid_model_id(&account.id)
             || account.managed != account.id.starts_with("mc_")
             || !ids.insert(&account.id)
             || account.provider != "OpenRouter"
@@ -112,19 +124,20 @@ pub(super) fn list(api: &dyn WorkApi, json: bool) -> io::Result<ExitCode> {
         }
     };
     out_line(&format!(
-        "OMP {}  FreeHand {}",
+        "OpenRouter Free    OMP {}  FreeHand {}",
         status(&support.omp),
         status(&support.freehand)
     ))?;
-    if report.model_connections.is_empty() {
-        out_line("No saved accounts. Add one in Models.")?;
+    if report.model_connections.is_empty()
+        && report.vendor_profiles.as_ref().is_none_or(Vec::is_empty)
+    {
+        out_line("No saved accounts. Add one in Models or use 'eva accounts add --help'.")?;
+    }
+    for profile in report.vendor_profiles.iter().flatten() {
+        out_line(&profile.line())?;
     }
     for a in report.model_connections {
-        let ready = if a.ready {
-            "saved"
-        } else {
-            "unavailable"
-        };
+        let ready = if a.ready { "saved" } else { "unavailable" };
         let source = if a.managed { "Models" } else { "CLI" };
         out_line(&format!(
             "{}  {}  {} Free  {ready}  {source}",
@@ -153,6 +166,37 @@ pub(super) fn check_start(api: &dyn WorkApi, args: &WorkStartArgs) -> Result<(),
     if id == "default" {
         return Ok(());
     }
+    if args.advisor || !matches!(args.preset.as_deref().unwrap_or("").trim(), "" | "default") {
+        return Err("A named account requires the default preset and Advisor off.");
+    }
+    if eva_plugins::profiles::valid_id(id) {
+        let profile = report
+            .vendor_profiles
+            .iter()
+            .flatten()
+            .find(|p| p.id == id)
+            .ok_or(CHOOSE)?;
+        if args.harness.map(HarnessArg::as_str) != Some(profile.agent.as_str()) {
+            return Err(
+                "Specify --harness with the agent shown for this ID in 'eva work connections'.",
+            );
+        }
+        if profile.in_use && !profile.ready {
+            return Err("An account change is in progress. Check again when it finishes.");
+        }
+        if !profile.ready {
+            return Err("This agent account is unavailable. Use 'eva accounts check ID'.");
+        }
+        if profile.agent == "freehand"
+            && (!report.connection_support.freehand.supported
+                || matches!(args.trust, Some(TrustArg::Strict | TrustArg::Ask)))
+        {
+            return Err(
+                "FreeHand cannot ask for approval. Choose an agent that supports approvals.",
+            );
+        }
+        return Ok(());
+    }
     let account = report
         .model_connections
         .iter()
@@ -160,9 +204,6 @@ pub(super) fn check_start(api: &dyn WorkApi, args: &WorkStartArgs) -> Result<(),
         .ok_or(CHOOSE)?;
     if !account.ready {
         return Err("That account is unavailable. Check it in Models or in its CLI setup.");
-    }
-    if args.advisor || !matches!(args.preset.as_deref().unwrap_or("").trim(), "" | "default") {
-        return Err("A named account requires the default preset and Advisor off.");
     }
     let support = report.connection_support;
     // The daemon resolves an omitted harness from the saved project profile.

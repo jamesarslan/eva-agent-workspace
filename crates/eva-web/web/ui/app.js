@@ -108,6 +108,7 @@ import {
   closeTerminalSession,
   fetchLocalPresets,
   fetchModelConnections,
+  currentSessionRevision,
   fetchLocalProofs,
   switchFreehandConnection,
   relayFreehandCallback,
@@ -154,7 +155,8 @@ import { evaluateFirstSteps, hasAnsweringLane, renderFirstSteps, selectedChatToo
 import { renderMachines } from "./view-machines.js";
 import { renderModels } from "./view-models.js";
 import { stopConnectionAccounts } from "./connection-accounts.js";
-import { modelConnectionInfo } from "./model-connections.js";
+import { stopAgentProfiles } from "./agent-profiles.js";
+import { chatSignIn, checkedSignIn, modelConnectionInfo, signIns } from "./model-connections.js";
 import { renderPacks } from "./view-packs.js";
 import { pluginAccountsList, pluginToolsExpanded, renderPlugins } from "./view-plugins.js";
 import { renderRoutines } from "./view-routines.js";
@@ -443,6 +445,9 @@ const state = {
   chatError: "",
   chatDraft: "",
   chatConnection: "",
+  chatTarget: null,
+  chatLegacyAgent: "",
+  chatSendIssue: "",
   chatReviewProject: null,
   chatComposers: new Map(),
   chatAccounts: null,
@@ -1147,14 +1152,20 @@ async function connectPendingPairCode() {
 
 function showSignIn(message = "") {
   closeSettingsGuide();
+  stopAgentProfiles();
   stopConnectionAccounts();
   discardWorkLaunch();
   stopWork();
   state.chatAccountsRequest?.abort();
   state.chatAccounts = null;
   state.chatConnection = "";
+  state.chatTarget = null;
+  state.chatLegacyAgent = "";
+  state.chatSendIssue = "";
+  closeChatHandoff();
   state.chatReviewProject = null;
   state.chatRetry = null;
+  leavePendingChat();
   chatLoadSeq++;
   state.chatDraft = "";
   state.chatComposers.clear();
@@ -1293,8 +1304,7 @@ function refreshCurrentView() {
     if (state.factoryGraphName) openFactoryGraph(state.factoryGraphName);
   } else if (state.route.name === "chat") {
     loadHarnessSettings({ silent: true });
-    loadChatAccounts();
-    loadChatData({ refreshOverview: true });
+    loadChatData({ refreshOverview: true, accounts: loadChatAccounts() });
   } else if (state.route.name === "work") {
     renderCurrentRoute({ moveFocus: false });
   } else if (state.route.name === "templates") {
@@ -1305,6 +1315,7 @@ function refreshCurrentView() {
   } else if (state.route.name === "computer") {
     loadComputer({ fresh: true });
   } else if (state.route.name === "models") {
+    stopAgentProfiles();
     stopConnectionAccounts();
     loadModels({ fresh: true });
   } else if (state.route.name === "packs") {
@@ -2232,7 +2243,10 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
   const { name, params } = state.route;
   if (name !== "terminal") detachTerminalObservers();
   if (name !== "work") stopWork();
-  if (name !== "models") stopConnectionAccounts();
+  if (name !== "models") {
+    stopAgentProfiles();
+    stopConnectionAccounts();
+  }
   if (name !== "today") stopToday();
   if (name !== "watch-factory") stopWatch();
   const keptSettingsFocus = name === "settings" ? settingsFocusKey(host) : null;
@@ -2271,6 +2285,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
   } else if (name === "chat") {
     updatePageChrome("Chat", "Chat");
     ensureRunCardRoute();
+    const destination = chatDestination();
     const showFirstRunWelcome =
       state.chatLoaded &&
       !state.welcomeDismissed &&
@@ -2315,6 +2330,11 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       onOpenBringChat: () => openBringChatDialog(),
       onDraftChange: (val) => {
         state.chatDraft = val;
+        // An inherited destination belongs to the draft too. A refresh or a
+        // competing turn in another tab must not move it to a new account.
+        if (val.trim() && !state.chatTarget && destination.guarded) {
+          selectChatTarget(destination.agent, destination.profile);
+        }
         // A late first-run check must not replace a draft or the local
         // preview it opens. Keep First steps available on the next visit.
         if (val.trim()) state.firstStepsChecked = true;
@@ -2371,13 +2391,24 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       },
       onChatActions: (thread, openerId) => openChatOptions(thread, openerId),
       chatMode: state.chatMode,
-      chatEngine: state.chatEngine,
+      chatEngine: destination.agent,
+      chatProfile: destination.profile,
+      chatNeedsReview: destination.review,
+      chatProfileIssue: destination.issue,
+      chatSendIssue: state.chatSendIssue,
       chatAccounts: state.chatAccounts,
       chatConnection: state.chatConnection,
       chatReviewProject: state.chatReviewProject,
       onChangeChatConnection: (value, project) => {
-        state.chatConnection = value;
-        state.chatReviewProject = value ? project : null;
+        if (state.chatCreatingThread || state.chatStreaming) return;
+        const vendor = isChatProfile(value);
+        const row = vendor && signIns(state.chatAccounts).find(p => p.id === value);
+        if (vendor && !chatSignIn(row)) return;
+        const agent = vendor ? row.agent : chatDestination().agent;
+        state.chatSendIssue = "";
+        selectChatTarget(agent, vendor ? value : "");
+        state.chatConnection = vendor ? "" : value;
+        state.chatReviewProject = state.chatConnection ? project : null;
         renderKeepingFocus();
       },
       onChangeReviewProject: (id) => {
@@ -2387,7 +2418,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       harnessSettings: state.harnessData,
       pluginsData: state.pluginsData,
       onChangeChatMode: (mode) => handleChangeChatMode(mode),
-      onChangeChatEngine: (engine) => handleQuickSwitchChatEngine(engine),
+      onChangeChatEngine: chooseNextAgent,
       onPickStarterFlow: (flow) => handlePickStarterFlow(flow),
       quickRun:
         healthHasFeature("run_start") ||
@@ -3657,22 +3688,35 @@ function composerKey(dot = state.chatDotId, thread = state.chatThreadId, isNew =
   return JSON.stringify([dot, thread, isNew]);
 }
 
+// A late title response can create an empty thread on the host. It must
+// never commit the draft in the tab the operator has moved on to.
+let threadCreateSeq = 0;
+function leavePendingChat() {
+  threadCreateSeq++;
+  state.chatCreatingThread = false;
+}
+
 function switchComposer(dot, thread = "", isNew = false) {
   const previous = composerKey();
   const next = composerKey(dot, thread, isNew);
   if (previous === next) return;
+  leavePendingChat();
   chatLoadSeq++;
   state.chatLoading = false;
-  if (state.chatDraft || state.chatConnection || state.chatRetry) {
+  if (state.chatDraft || state.chatConnection || state.chatRetry || state.chatTarget) {
     state.chatComposers.set(previous, {
       draft: state.chatDraft, connection: state.chatConnection, project: state.chatReviewProject,
-      retry: state.chatRetry,
+      retry: state.chatRetry, target: state.chatTarget,
+      newProject: state.chatNewProjectId,
     });
   }
   const saved = state.chatComposers.get(next);
   state.chatComposers.delete(next);
   state.chatDraft = saved?.draft || "";
   state.chatConnection = saved?.connection || "";
+  state.chatTarget = saved?.target ?? null;
+  if (isNew) state.chatNewProjectId = saved?.newProject;
+  state.chatSendIssue = "";
   state.chatReviewProject = saved?.project ?? null;
   state.chatRetry = saved?.retry || null;
 }
@@ -3725,7 +3769,8 @@ function startNewChat(projectId) {
   if (state.chatConnection && typeof projectId === "string" && projectId !== state.chatReviewProject) {
     state.chatReviewProject = "";
   }
-  state.chatNewProjectId = typeof projectId === "string" ? projectId : defaultNewChatProject();
+  state.chatNewProjectId = typeof projectId === "string" ? projectId :
+    state.chatNewProjectId ?? defaultNewChatProject();
   if (typeof projectId === "string") state.projectFocusId = projectId;
   state.chatNewDraft = true;
   state.chatThreadId = "";
@@ -3743,7 +3788,7 @@ function startNewChat(projectId) {
 }
 
 let chatLoadSeq = 0;
-async function loadChatData({ silent = false, refreshOverview = false } = {}) {
+async function loadChatData({ silent = false, refreshOverview = false, accounts = null } = {}) {
   if (state.needsSignIn) return;
   let seq = ++chatLoadSeq;
   const review = state.chatReview;
@@ -3809,7 +3854,6 @@ async function loadChatData({ silent = false, refreshOverview = false } = {}) {
     }
     syncLevelDefaultFromSetup({ rerender: false });
     if (!state.firstStepsChecked && !state.needsSignIn) {
-      state.firstStepsChecked = true;
       if (
         state.route.name === "chat" && !review && state.route.params.focus !== "approvals" &&
         !state.firstStepsSkipped &&
@@ -3818,10 +3862,19 @@ async function loadChatData({ silent = false, refreshOverview = false } = {}) {
         !hasAnsweringLane(state.lanesData) &&
         !selectedChatTool(state.harnessData)?.ready
       ) {
-        state.chatLoading = false;
-        window.location.hash = "#/first-steps";
-        return;
+        // A named sign-in works without a default model. This request is
+        // already in flight. Do not send a user back to setup on a slow reply.
+        if (accounts) await accounts;
+        if (seq !== chatLoadSeq || state.needsSignIn || state.route.name !== "chat") return;
+        if (!state.firstStepsChecked && !selectedChatTool(state.harnessData)?.ready &&
+            !signIns(state.chatAccounts).some(chatSignIn)) {
+          state.firstStepsChecked = true;
+          state.chatLoading = false;
+          window.location.hash = "#/first-steps";
+          return;
+        }
       }
+      state.firstStepsChecked = true;
     }
 
     const threads = Array.isArray(threadsRes && threadsRes.threads) ? threadsRes.threads : [];
@@ -3833,8 +3886,11 @@ async function loadChatData({ silent = false, refreshOverview = false } = {}) {
     state.chatHasDefaultMessages = defaultMsgs.length > 0;
     mergeApprovals(aprRes && aprRes.approvals);
 
-    // Only fetch recommendation, machines, packs, and servers when in first-run empty state.
-    if (threads.length === 0 && defaultMsgs.length === 0 && !state.welcomeDismissed) {
+    // Checked agents can start a conversation without a local model. Skip
+    // unrelated setup requests when the account chooser will be shown.
+    const showAccounts = !state.lanesUnavailable && state.lanesData && !hasAnsweringLane(state.lanesData) &&
+      signIns(state.chatAccounts).some(chatSignIn);
+    if (!showAccounts && threads.length === 0 && defaultMsgs.length === 0 && !state.welcomeDismissed) {
       const [recSettled, machSettled, packsSettled, serversSettled] = await Promise.allSettled([
         state.recommendation ? Promise.resolve(state.recommendation) : fetchLocalRecommendation(),
         state.machinesData ? Promise.resolve(state.machinesData) : fetchLocalMachines(),
@@ -4097,7 +4153,9 @@ async function loadChatAccounts() {
   state.chatAccountsRequest?.abort();
   const request = new AbortController();
   state.chatAccountsRequest = request;
-  const report = await fetchModelConnections({ signal: request.signal }).catch(() => null);
+  const timeout = setTimeout(() => request.abort(), 8000);
+  const report = await fetchModelConnections({ signal: request.signal }).catch(() => null)
+    .finally(() => clearTimeout(timeout));
   if (request.signal.aborted || state.needsSignIn || state.route.name !== "chat") return;
   state.chatAccounts = report;
   renderKeepingFocus();
@@ -4180,12 +4238,14 @@ async function checkChatRetry(text) {
   if (retry.checking || retry.key !== composerKey() || state.chatConnection || state.chatNewDraft) return false;
   const dot = state.chatDotId;
   const thread = activeApiThreadId();
-  const engine = state.chatEngine;
+  const engine = chatDestination().agent;
+  const profile = chatDestination().profile;
   const mode = state.chatMode;
   const seq = chatLoadSeq;
   const current = () => retry === state.chatRetry && retry.key === composerKey() && !state.needsSignIn &&
     seq === chatLoadSeq && state.route.name === "chat" && !state.chatStreaming && !state.chatConnection &&
-    state.chatEngine === engine && state.chatMode === mode && state.chatDraft.trim() === text;
+    chatDestination().agent === engine && chatDestination().profile === profile &&
+    state.chatMode === mode && state.chatDraft.trim() === text;
   retry.checking = true;
   retry.warning = "";
   renderKeepingFocus();
@@ -4224,7 +4284,7 @@ async function checkChatRetry(text) {
 
 async function sendChatMessage(rawText, project = state.chatReviewProject ?? activeChatProjectId(), continuing = false) {
   const text = String(rawText || "").trim();
-  if (!text || state.chatStreaming || state.needsSignIn) return;
+  if (!text || state.chatStreaming || state.chatCreatingThread || state.needsSignIn) return;
   const retry = state.chatRetry;
   if (retry && (retry.blocked || continuing || isSettingsCommand(text) || !(await checkChatRetry(text)))) return;
   if (retry && (retry !== state.chatRetry || retry.key !== composerKey() || state.chatConnection || state.needsSignIn)) return;
@@ -4239,10 +4299,10 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
     openSettingsGuide(text);
     return;
   }
-  // A named account runs via a new Work session. Never send a turn on the
+  // An API connection runs via a new Work session. Never send a turn on the
   // Chat engine, create a thread or forward the existing conversation.
   if (state.chatConnection) {
-    const harness = state.chatEngine;
+    const harness = chatDestination().agent;
     if (continuing || !project || modelConnectionInfo(state.chatAccounts, harness, state.chatConnection).blocked) return;
     const draft = state.chatDraft;
     const source = composerKey();
@@ -4267,19 +4327,42 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
     return;
   }
 
+  const destination = chatDestination();
+  if (state.chatCreatingThread || state.chatStreaming || state.needsSignIn || destination.issue) return;
+  state.chatSendIssue = "";
+  const position = latestSavedMessage();
+  const targetKey = composerKey();
+  const revision = currentSessionRevision();
+  if (destination.review) {
+    if (!(await confirmChatHandoff(destination))) return;
+    const after = chatDestination();
+    if (state.needsSignIn || state.route.name !== "chat" || targetKey !== composerKey() ||
+        revision !== currentSessionRevision() || state.chatStreaming || state.chatCreatingThread ||
+        after.issue || state.chatConnection || after.agent !== destination.agent ||
+        after.profile !== destination.profile || position !== latestSavedMessage() ||
+        (!continuing && state.chatDraft.trim() !== text) || retry !== state.chatRetry) return;
+  }
+  const guarded = destination.guarded;
+  const route = guarded ? {
+    agent: destination.agent, profile_id: destination.profile || "default", confirm_history: destination.review,
+  } : null;
+
   if (!state.welcomeDismissed) {
     state.welcomeDismissed = true;
     writeStorage(WELCOME_DISMISSED_STORAGE_KEY, "1");
   }
 
-  if (!continuing) state.chatDraft = retry?.priorDraft || "";
-  state.chatRetry = null;
   chatLoadSeq++;
   state.chatLoading = false;
   state.chatError = "";
 
   // If starting a new chat (or no thread exists yet), create a titled thread first so it appears immediately and persists.
   if (state.chatNewDraft || !state.chatThreadId) {
+    const attempt = ++threadCreateSeq;
+    const draft = state.chatDraft;
+    const selectedProject = state.chatNewProjectId;
+    const current = () => attempt === threadCreateSeq && state.route.name === "chat" &&
+      targetKey === composerKey() && !state.needsSignIn && revision === currentSessionRevision();
     state.chatCreatingThread = true;
     renderCurrentRoute();
     try {
@@ -4289,6 +4372,14 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
           : "";
       const createdRes = await createThread(state.chatDotId, titleFromFirstWords(text), projectId);
       const created = createdRes && createdRes.thread ? createdRes.thread : null;
+      if (!current()) return;
+      const after = chatDestination();
+      if (draft !== state.chatDraft || selectedProject !== state.chatNewProjectId ||
+          after.agent !== destination.agent || after.profile !== destination.profile ||
+          after.issue || state.chatConnection || state.chatStreaming || retry !== state.chatRetry) {
+        throw new Error("The draft or destination changed. Review it before sending.");
+      }
+      if (!created?.id) throw new Error("Could not verify the new chat. Refresh before sending.");
       if (created && created.id) {
         state.chatThreadId = created.id;
         state.chatNewDraft = false;
@@ -4296,17 +4387,18 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
         persistChatSelection();
       }
     } catch (err) {
+      if (!current() || err?.unauthorized) return;
       state.chatCreatingThread = false;
-      if (err && err.unauthorized) return;
       state.chatError = err && err.message ? err.message : "Could not start a new chat.";
-      if (!continuing) state.chatDraft = text;
       renderCurrentRoute();
       return;
     } finally {
-      state.chatCreatingThread = false;
+      if (attempt === threadCreateSeq) state.chatCreatingThread = false;
     }
   }
 
+  if (!continuing) state.chatDraft = retry?.priorDraft || "";
+  state.chatRetry = null;
   const apiThreadId = state.chatThreadId === DEFAULT_THREAD_ID ? "" : state.chatThreadId;
 
   const userMsg = {
@@ -4314,6 +4406,7 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
     sender: "user",
     content: text,
     local: true,
+    route_engine: destination.agent, route_profile: destination.profile || null,
     after: Math.max(0, ...state.chatMessages.map(m => Number(m.id) || 0)),
   };
   const turnKey = composerKey();
@@ -4432,17 +4525,14 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
   let lastOutcome = "";
   let reconcile = false;
   try {
-    const activeEngine =
-      state.chatEngine ||
-      (state.harnessData && typeof state.harnessData.chat_engine === "string"
-        ? state.harnessData.chat_engine
-        : "");
+    const activeEngine = destination.agent;
     const result = await streamChat(
       state.chatDotId,
       {
         message: text,
         thread_id: apiThreadId,
-        latest_message_id: retry?.latestId,
+        latest_message_id: retry?.latestId ?? (guarded ? position : null),
+        route,
         chat_mode: state.chatMode || "",
         chat_engine: activeEngine,
       },
@@ -4604,6 +4694,24 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
     }
   } catch (err) {
     if (turnKey !== composerKey() || state.needsSignIn) return;
+    if (err?.code === "chat_route" || (!retry && err?.code === "chat_changed")) {
+      state.chatMessages = state.chatMessages.filter(m => m !== userMsg);
+      if (!continuing && (!state.chatDraft || state.chatDraft === retry?.priorDraft)) state.chatDraft = text;
+      if (retry) state.chatRetry = retry;
+      if (err.code === "chat_changed") {
+        try {
+          const rows = await savedChatMessages(state.chatDotId, apiThreadId);
+          if (turnKey === composerKey() && !state.needsSignIn) state.chatMessages = rows;
+        } catch { /* Keep the last reviewed messages until a refresh works. */ }
+      } else {
+        loadChatAccounts();
+      }
+      if (turnKey === composerKey() && !state.needsSignIn) {
+        state.chatSendIssue = err.message || "Review this chat and the selected account.";
+        announce(state.chatSendIssue);
+      }
+      return;
+    }
     if (retry && err?.code === "chat_changed") {
       // Another tab won the guarded insert. This provisional turn never ran.
       state.chatMessages = state.chatMessages.filter(m => m !== userMsg);
@@ -6532,6 +6640,108 @@ function handlePickStarterFlow(flow, { fromFirstSteps = false } = {}) {
       }
     }
   }, 0);
+}
+
+function isChatProfile(id) {
+  return /^vp_[a-f0-9]{32}$/.test(String(id || ""));
+}
+
+function latestSavedMessage() {
+  if (state.chatNewDraft) return 0;
+  return state.chatMessages.reduce((id, row) =>
+    Number.isSafeInteger(row?.id) ? Math.max(id, row.id) : id, 0);
+}
+
+// Drafts are scoped to this conversation. Derive the last destination from
+// the saved user row, even if a turn failed before an answer was recorded.
+function chatDestination() {
+  const rows = state.chatNewDraft ? [] : state.chatMessages;
+  const prev = rows.findLast(m => m.sender === "user");
+  const connected = Array.isArray(state.chatAccounts?.vendor_profiles) || healthHasFeature("agent_profiles");
+  const agent = state.chatTarget?.agent || prev?.route_engine || (!connected && state.chatLegacyAgent) || state.chatEngine ||
+    state.harnessData?.chat_engine || "harness";
+  const profile = state.chatTarget?.profile ?? prev?.route_profile ?? "";
+  const guarded = Boolean(profile || prev?.route_profile || (connected && (state.chatTarget || prev?.route_engine)));
+  const review = Boolean(guarded && rows.length &&
+    (prev?.route_engine !== agent || (prev?.route_profile || "") !== profile));
+  const row = profile && signIns(state.chatAccounts).find(r => r.agent === agent && r.id === profile);
+  let issue = "";
+  if (profile && checkedSignIn(row) && !chatSignIn(row)) {
+    issue = row.agent === "freehand"
+      ? "FreeHand runs commands without asking. Choose another agent at this safety level."
+      : "This agent is unavailable in Chat. Choose another agent.";
+  } else if (profile && !checkedSignIn(row)) {
+    issue = row?.detail || (state.chatAccounts
+      ? "This sign-in is unavailable. Choose another account."
+      : "Could not verify this sign-in. Refresh or check Models.");
+  }
+  return { agent, profile, review, guarded, issue, label: row?.label || "Agent default",
+    sameAgent: prev?.route_engine === agent };
+}
+
+// Keep each agent's last choice in this conversation, including an explicit
+// default. A Work API draft stays pinned separately until its owner changes it.
+function selectChatTarget(agent, profile) {
+  const prior = chatDestination();
+  const accounts = new Map(state.chatTarget?.accounts);
+  if (!state.chatConnection) accounts.set(prior.agent, prior.profile);
+  const remembered = state.chatConnection ? "" : accounts.get(agent);
+  state.chatTarget = { agent, profile: profile ?? remembered ?? "", accounts };
+}
+
+function chooseNextAgent(engine) {
+  const agent = String(engine || "").trim().toLowerCase();
+  if (!isAllowedChatEngine(agent) || state.chatStreaming || state.chatCreatingThread) return;
+  if (agent === chatDestination().agent) return;
+  state.chatSendIssue = "";
+  if (state.chatAccounts && !Array.isArray(state.chatAccounts.vendor_profiles) && !healthHasFeature("agent_profiles")) {
+    // Older servers offer API connections for Work only. Keep the last CLI
+    // available on new drafts without changing the saved harness settings.
+    state.chatLegacyAgent = agent;
+  }
+  selectChatTarget(agent);
+  // An API connection belongs to a separate Work draft. Keep it visible
+  // until its owner chooses another account or returns to Agent default.
+  renderKeepingFocus();
+  announce(chatEngineLabel(agent) + " selected for this chat.");
+}
+
+function closeChatHandoff() {
+  const dialog = $("chat-handoff");
+  if (dialog?.open) dialog.close("cancel");
+}
+
+function confirmChatHandoff(destination) {
+  if ($("chat-handoff")) return Promise.resolve(false);
+  return new Promise(resolve => {
+    const name = chatEngineLabel(destination.agent);
+    const cancel = el("button", { class: "btn", type: "button", text: "Cancel",
+      on: { click: () => dialog.close("cancel") } });
+    const send = el("button", { class: "btn primary", type: "button", text: "Share and send",
+      id: "chat-handoff-send", on: { click: () => dialog.close("send") } });
+    const dialog = el("dialog", { class: "dialog chat-handoff", id: "chat-handoff",
+      attrs: { "aria-labelledby": "chat-handoff-title", "aria-describedby": "chat-handoff-note" } },
+      el("div", { class: "dialog-head" },
+        el("h2", { id: "chat-handoff-title", class: "dialog-title",
+          text: destination.sameAgent ? "Switch accounts?" : "Switch to " + name + "?" })),
+      el("div", { class: "dialog-body" },
+        el("strong", { text: name + " · " + destination.label }),
+        el("p", { id: "chat-handoff-note", text:
+          (destination.agent === "classic" ? "Classic uses the six most recent messages."
+            : "This agent will read the saved questions and replies in this chat again.") +
+          " The provider may count them toward usage. Start a new chat to leave this history here." }),
+        el("div", { class: "chat-handoff-actions" }, cancel, send)),
+    );
+    dialog.addEventListener("close", () => {
+      const accepted = dialog.returnValue === "send";
+      dialog.remove();
+      if (!accepted && state.route.name === "chat") $("chat-input")?.focus();
+      resolve(accepted);
+    }, { once: true });
+    document.body.append(dialog);
+    dialog.showModal();
+    cancel.focus();
+  });
 }
 
 async function handleQuickSwitchChatEngine(engine) {
@@ -8719,6 +8929,8 @@ async function handleFirstStepsLiveCheck() {
 
 function handleRouteChange({ moveFocus = true } = {}) {
   closeSettingsGuide();
+  closeChatHandoff();
+  leavePendingChat();
   state.route = parseHash(window.location.hash);
   state.chatAccountsRequest?.abort();
   state.chatAccounts = null;
@@ -8742,8 +8954,7 @@ function handleRouteChange({ moveFocus = true } = {}) {
     if (!state.harnessData && !state.harnessUnavailable && !state.harnessLoading) {
       loadHarnessSettings({ silent: true });
     }
-    loadChatData({ silent: state.chatLoaded });
-    loadChatAccounts();
+    loadChatData({ silent: state.chatLoaded, accounts: loadChatAccounts() });
     refreshWorkNeedsYou();
   } else if (state.route.name === "templates") {
     loadTemplates({ silent: Boolean(state.templatesData) });
@@ -9130,6 +9341,7 @@ function openPairLink() {
 }
 
 function performSignOut({ expired = false } = {}) {
+  stopAgentProfiles();
   stopConnectionAccounts();
   state.needsSignIn = true;
   stopWatch();

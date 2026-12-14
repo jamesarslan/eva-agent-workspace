@@ -3932,7 +3932,11 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
     );
 
     let sessions_dir = data_dir.join("harness-sessions");
-    let session_id = session_id_for_thread(dot_id, thread_id);
+    let mut session_id = session_id_for_thread(dot_id, thread_id);
+    if let Some(after) = db.native_epoch() {
+        // A resumed native session would otherwise lack the CLI's replies.
+        session_id.push_str(&format!("_after_{after}"));
+    }
     let mut session = match open_or_replay_session(
         &sessions_dir,
         &session_id,

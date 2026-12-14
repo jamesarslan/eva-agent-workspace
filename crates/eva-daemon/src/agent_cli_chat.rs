@@ -83,6 +83,7 @@ impl CliAgentKind {
 /// Runtime context for running a connected CLI agent chat turn.
 #[derive(Clone, Default)]
 pub struct AgentCliTurnContext {
+    pub(crate) selected: Option<Arc<crate::agent_profiles::Selected>>,
     pub chat_mode: Option<String>,
     pub local_mcp_url: Option<String>,
     pub questions: Option<Arc<crate::questions_api::QuestionBroker>>,
@@ -1305,6 +1306,7 @@ struct CliInvocationOutcome {
 #[allow(clippy::too_many_arguments)]
 fn invoke_cli_once(
     engine: CliAgentKind,
+    selected: Option<&crate::agent_profiles::Selected>,
     bin: &Path,
     ws_path: &Path,
     mode: &str,
@@ -1316,6 +1318,12 @@ fn invoke_cli_once(
 ) -> Result<CliInvocationOutcome, String> {
     let (argv, stdin_payload) = build_cli_command_args(engine, bin, mode, work_level, prompt);
     let mut cmd = Command::new(bin);
+    if let Some(selected) = selected {
+        selected.bind(&mut cmd)?;
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(STOPPED_ERR.to_string());
+    }
     // Coding tools never get Eva's own sign-in token.
     cmd.env_remove("EVA_API_BEARER_TOKEN");
     cmd.args(&argv)
@@ -1444,6 +1452,9 @@ fn invoke_cli_once(
         return Err(format!("{} timed out before finishing the reply.", engine.label()));
     }
 
+    if selected.is_some() && (parser.error.is_some() || !status.is_some_and(|s| s.success())) {
+        return Err(format!("{} stopped on the selected account. Check it in Models. No other account was tried.", engine.label()));
+    }
     if let Some(err) = parser.error {
         return Err(format!("{}: {err}", engine.label()));
     }
@@ -1500,7 +1511,8 @@ pub fn run_agent_cli_turn(
     };
 
     let bin_env = BinEnv::from_process();
-    let bin = resolve_cli_bin(&bin_env, engine.binary_name()).ok_or_else(|| {
+    let bin = ctx.selected.as_ref().map(|s| s.bin().to_path_buf())
+        .or_else(|| resolve_cli_bin(&bin_env, engine.binary_name())).ok_or_else(|| {
         format!(
             "{} (`{}`) is not installed on this server.",
             engine.label(),
@@ -1527,13 +1539,20 @@ pub fn run_agent_cli_turn(
         Some(engine.id()),
     );
 
-    let history_rows = db.turn_history(dot_id, thread_id, user_text, 4, false)?;
+    let history_rows = db.turn_history(dot_id, thread_id, user_text, if db.handoff().is_some() { 0 } else { 4 }, false)?;
     let recent_history: Vec<(String, String)> = history_rows
         .into_iter()
         .map(|m| (m.sender, m.content))
         .collect();
     let pre_turn_images = crate::artifacts_api::snapshot_artifact_images(&data_dir);
 
+    let carried;
+    let request = if let Some(history) = db.handoff() {
+        carried = format!("{history}\n\nCurrent request:\n{user_text}");
+        &carried
+    } else {
+        user_text
+    };
     let prompt = build_cli_prompt(
         dot,
         engine,
@@ -1541,11 +1560,11 @@ pub fn run_agent_cli_turn(
         &ws_path,
         ctx.local_mcp_url.as_deref(),
         &recent_history,
-        user_text,
+        request,
     );
 
     let mut outcome = invoke_cli_once(
-        engine, &bin, &ws_path, &mode, work_level, &prompt, progress, on_delta, cancel,
+        engine, ctx.selected.as_deref(), &bin, &ws_path, &mode, work_level, &prompt, progress, on_delta, cancel,
     )?;
 
     if outcome.cancelled {
@@ -1590,8 +1609,16 @@ pub fn run_agent_cli_turn(
                     if !outcome.answer.trim().is_empty() {
                         on_delta("\n\n");
                     }
-                    if let Ok(next) = invoke_cli_once(
+                    if let Some(selected) = &ctx.selected {
+                        // The owner may have changed the CLI account while a
+                        // question was open. Never send answers to a new login.
+                        tokio::runtime::Handle::try_current()
+                            .map_err(|_| "Could not recheck the selected account.")?
+                            .block_on(selected.recheck())?;
+                    }
+                    let follow_up = invoke_cli_once(
                         engine,
+                        ctx.selected.as_deref(),
                         &bin,
                         &ws_path,
                         &mode,
@@ -1600,7 +1627,11 @@ pub fn run_agent_cli_turn(
                         progress,
                         on_delta,
                         cancel,
-                    ) {
+                    );
+                    if let Err(e) = &follow_up {
+                        if ctx.selected.is_some() { return Err(e.clone()); }
+                    }
+                    if let Ok(next) = follow_up {
                         if !next.answer.trim().is_empty() {
                             outcome.answer = next.answer;
                         }
