@@ -123,6 +123,8 @@ pub fn import_factory_from_folder(
         protected_paths,
         proof: ProofConfig::default(),
         notes: extracted.notes,
+        purpose: None,
+        planner_model: None,
     };
 
     let mut state = FactoryState {

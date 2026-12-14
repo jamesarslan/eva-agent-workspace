@@ -20,9 +20,9 @@
 //!   `download_own_model` is `true`, sets `force_own_model` so the pack downloads its own model
 //!   even if a local model server is already answering on this computer.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -32,9 +32,11 @@ use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{delete, get, post, put};
 use axum::Router;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
+use uuid::Uuid;
 
 use crate::config::EvaConfig;
+use crate::db::{now_iso, EvaDb};
 
 /// One tool advertised by a plugin account, together with whether the user has allowed it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -598,6 +600,59 @@ pub trait LocalProvider: Send + Sync + 'static {
     fn pack_job(&self, job: &str) -> Result<eva_local::PackJobReport, eva_local::LocalError>;
     fn pack_job_stop(&self, job: &str) -> Result<eva_local::PackJobReport, eva_local::LocalError>;
     fn pack_remove(&self, id: &str) -> Result<eva_local::PackRemoveReport, eva_local::LocalError>;
+
+    fn engine_status(&self) -> Result<Value, eva_local::LocalError> {
+        Err(eva_local::LocalError::BadRequest(
+            "Local engine management is not supported by this provider.".into(),
+        ))
+    }
+    fn install_engine(
+        &self,
+        _backend: Option<String>,
+        _release: Option<String>,
+    ) -> Result<Value, eva_local::LocalError> {
+        Err(eva_local::LocalError::BadRequest(
+            "Engine installation is not supported by this provider.".into(),
+        ))
+    }
+    fn engine_job(&self, _job_id: &str) -> Result<Value, eva_local::LocalError> {
+        Err(eva_local::LocalError::NotFound(
+            "No such engine install job.".into(),
+        ))
+    }
+    fn start_local_server(
+        &self,
+        _model_id: &str,
+        _ctx: Option<u64>,
+        _port: Option<u16>,
+    ) -> Result<Value, eva_local::LocalError> {
+        Err(eva_local::LocalError::BadRequest(
+            "Starting a local model server is not supported by this provider.".into(),
+        ))
+    }
+    fn stop_local_server(&self) -> Result<Value, eva_local::LocalError> {
+        Err(eva_local::LocalError::BadRequest(
+            "Stopping a local model server is not supported by this provider.".into(),
+        ))
+    }
+    fn download_model(&self, _model_id: &str) -> Result<Value, eva_local::LocalError> {
+        Err(eva_local::LocalError::BadRequest(
+            "Model downloading is not supported by this provider.".into(),
+        ))
+    }
+    fn download_jobs(&self) -> Result<Value, eva_local::LocalError> {
+        Ok(json!({ "jobs": {} }))
+    }
+    fn cancel_model_download(&self, _model_id: &str) -> Result<Value, eva_local::LocalError> {
+        Err(eva_local::LocalError::BadRequest(
+            "Cancelling model downloads is not supported by this provider.".into(),
+        ))
+    }
+    fn delete_model(&self, _model_id: &str) -> Result<Value, eva_local::LocalError> {
+        Err(eva_local::LocalError::BadRequest(
+            "Removing local models is not supported by this provider.".into(),
+        ))
+    }
 }
 
 /// Returns `true` when `base_url` points to a loopback / local address on this computer.
@@ -693,6 +748,21 @@ pub fn pack_setup_context_from_lanes(
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct EngineInstallJob {
+    job_id: String,
+    status: String,
+    phase: String,
+    message: String,
+    percent: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backend: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<eva_engines::InstallResult>,
+}
+
 /// Default production provider backed by `eva-local`'s cached host probes.
 #[derive(Debug)]
 pub struct RealLocalProvider {
@@ -701,6 +771,7 @@ pub struct RealLocalProvider {
     models_dir: Option<PathBuf>,
     cache: eva_local::LocalCache,
     packs: Arc<eva_local::PackJobManager>,
+    engine_jobs: Arc<Mutex<HashMap<String, EngineInstallJob>>>,
     #[cfg(test)]
     hardware_override: Option<eva_hardware::HardwareInfo>,
     #[cfg(test)]
@@ -726,6 +797,7 @@ impl RealLocalProvider {
             models_dir: None,
             cache: eva_local::LocalCache::new(),
             packs,
+            engine_jobs: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             hardware_override: None,
             #[cfg(test)]
@@ -752,12 +824,19 @@ impl RealLocalProvider {
             models_dir: Some(models_dir),
             cache: eva_local::LocalCache::new(),
             packs,
+            engine_jobs: Arc::new(Mutex::new(HashMap::new())),
             hardware_override: Some(hardware),
             lanes_override: Some(eva_local::LanesReport {
                 checked_at: "2026-12-04T00:00:00Z".to_string(),
                 lanes: Vec::new(),
             }),
         }
+    }
+
+    fn effective_models_dir(&self) -> PathBuf {
+        self.models_dir
+            .clone()
+            .unwrap_or_else(eva_local::default_models_dir)
     }
 
     #[cfg(test)]
@@ -965,12 +1044,213 @@ impl LocalProvider for RealLocalProvider {
     fn pack_remove(&self, id: &str) -> Result<eva_local::PackRemoveReport, eva_local::LocalError> {
         self.packs.remove_pack(id)
     }
+
+    fn engine_status(&self) -> Result<Value, eva_local::LocalError> {
+        let host = eva_engines::RealHost::new();
+        let catalog = eva_engines::AssetCatalog::pinned();
+        let info = eva_engines::plan::info(&host, &catalog, &self.data_dir, None)
+            .map_err(|e| eva_local::LocalError::Conflict(e.to_string()))?;
+        let server = eva_engines::serve::server_status(&host, &self.data_dir)
+            .map_err(|e| eva_local::LocalError::Conflict(e.to_string()))?;
+        let binary_found = eva_engines::serve::find_llama_server(&host, &self.data_dir)
+            .map(|p| p.display().to_string());
+        Ok(json!({
+            "info": info,
+            "server": server,
+            "binary_found": binary_found,
+        }))
+    }
+
+    fn install_engine(
+        &self,
+        backend: Option<String>,
+        release: Option<String>,
+    ) -> Result<Value, eva_local::LocalError> {
+        let job_id = format!("eng_{}", Uuid::new_v4().simple());
+        let initial = EngineInstallJob {
+            job_id: job_id.clone(),
+            status: "running".to_string(),
+            phase: "starting".to_string(),
+            message: "Preparing local engine install…".to_string(),
+            percent: 0,
+            backend: backend.clone(),
+            error: None,
+            result: None,
+        };
+        if let Ok(mut guard) = self.engine_jobs.lock() {
+            guard.insert(job_id.clone(), initial.clone());
+        }
+        let jobs = Arc::clone(&self.engine_jobs);
+        let data_dir = self.data_dir.clone();
+        let jid = job_id.clone();
+        std::thread::spawn(move || {
+            let host = eva_engines::RealHost::new();
+            let catalog = eva_engines::AssetCatalog::pinned();
+            let opts = eva_engines::InstallOptions {
+                backend,
+                release,
+                ..eva_engines::InstallOptions::default()
+            };
+            let res = eva_engines::install::install(&host, &catalog, &data_dir, &opts, |ev| {
+                if let Ok(mut guard) = jobs.lock() {
+                    if let Some(job) = guard.get_mut(&jid) {
+                        job.phase = ev.phase;
+                        job.message = ev.message;
+                        if let (Some(done), Some(total)) = (ev.done, ev.total) {
+                            if total > 0 {
+                                job.percent = ((done.saturating_mul(100)) / total).min(100) as u8;
+                            }
+                        }
+                    }
+                }
+            });
+            if let Ok(mut guard) = jobs.lock() {
+                if let Some(job) = guard.get_mut(&jid) {
+                    match res {
+                        Ok(ok) => {
+                            job.status = "done".to_string();
+                            job.phase = "done".to_string();
+                            job.percent = 100;
+                            job.message = "Engine installed and ready.".to_string();
+                            job.backend = Some(ok.backend.clone());
+                            job.result = Some(ok);
+                        }
+                        Err(e) => {
+                            job.status = "failed".to_string();
+                            job.phase = "failed".to_string();
+                            job.message = e.to_string();
+                            job.error = Some(e.to_string());
+                        }
+                    }
+                }
+            }
+        });
+        Ok(json!({ "ok": true, "job_id": job_id, "job": initial }))
+    }
+
+    fn engine_job(&self, job_id: &str) -> Result<Value, eva_local::LocalError> {
+        let guard = self
+            .engine_jobs
+            .lock()
+            .map_err(|_| eva_local::LocalError::Conflict("Engine job lock failed.".into()))?;
+        let job = guard.get(job_id).cloned().ok_or_else(|| {
+            eva_local::LocalError::NotFound(format!("No engine install job '{job_id}'."))
+        })?;
+        Ok(json!({ "job": job }))
+    }
+
+    fn start_local_server(
+        &self,
+        model_id: &str,
+        ctx: Option<u64>,
+        port: Option<u16>,
+    ) -> Result<Value, eva_local::LocalError> {
+        let host = eva_engines::RealHost::new();
+        let models_dir = self.effective_models_dir();
+        let catalog = eva_catalog::load_catalog(None, eva_catalog::EngineArgsPolicy::AcceptAll)
+            .map_err(|e| eva_local::LocalError::Conflict(e.to_string()))?;
+        let item = eva_catalog::entry(&catalog, model_id)
+            .map_err(|e| eva_local::LocalError::NotFound(e.to_string()))?;
+        let inst = eva_catalog::installed(&item, &models_dir)
+            .map_err(|e| eva_local::LocalError::Conflict(e.to_string()))?;
+        if !inst.installed {
+            return Err(eva_local::LocalError::BadRequest(
+                "Download this model before starting the local server.".into(),
+            ));
+        }
+        let folder = eva_catalog::destination(&item, &models_dir)
+            .map_err(|e| eva_local::LocalError::Conflict(e.to_string()))?;
+        let weights = item
+            .files
+            .iter()
+            .find(|f| f.role == eva_catalog::FileRole::Weights)
+            .ok_or_else(|| {
+                eva_local::LocalError::BadRequest("This model entry has no weights file.".into())
+            })?;
+        let model_path = folder.join(&weights.name);
+        let req = eva_engines::ServeStartRequest {
+            model_id: item.id.clone(),
+            model_path,
+            context: ctx.unwrap_or(item.settings.context),
+            port: port.unwrap_or(eva_engines::DEFAULT_SERVE_PORT),
+            extra_args: item.settings.engine_args.clone().unwrap_or_default(),
+            dry_run: false,
+            ready_timeout_secs: eva_engines::DEFAULT_READY_TIMEOUT_SECS,
+            no_key: false,
+        };
+        let outcome = eva_engines::serve::start_server(&host, &self.data_dir, &req, &mut |_, _| {})
+            .map_err(|e| match e {
+                eva_engines::ServeError::EngineMissing => eva_local::LocalError::Conflict(
+                    "Install the local inference engine first.".into(),
+                ),
+                other => eva_local::LocalError::Conflict(other.to_string()),
+            })?;
+        self.cache.invalidate_cache();
+        Ok(json!({ "ok": true, "outcome": outcome }))
+    }
+
+    fn stop_local_server(&self) -> Result<Value, eva_local::LocalError> {
+        let host = eva_engines::RealHost::new();
+        let outcome = eva_engines::serve::stop_server(&host, &self.data_dir)
+            .map_err(|e| eva_local::LocalError::Conflict(e.to_string()))?;
+        self.cache.invalidate_cache();
+        Ok(json!({ "ok": true, "outcome": outcome }))
+    }
+
+    fn download_model(&self, model_id: &str) -> Result<Value, eva_local::LocalError> {
+        let models_dir = self.effective_models_dir();
+        let catalog = eva_catalog::load_catalog(None, eva_catalog::EngineArgsPolicy::AcceptAll)
+            .map_err(|e| eva_local::LocalError::Conflict(e.to_string()))?;
+        let item = eva_catalog::entry(&catalog, model_id)
+            .map_err(|e| eva_local::LocalError::NotFound(e.to_string()))?;
+        let id = item.id.clone();
+        std::thread::spawn(move || {
+            let _ = eva_catalog::download_entry(&item, &models_dir, None, None, |_| {});
+        });
+        Ok(json!({ "ok": true, "model_id": id, "message": "Download started." }))
+    }
+
+    fn download_jobs(&self) -> Result<Value, eva_local::LocalError> {
+        let jobs = eva_catalog::jobs();
+        Ok(json!({ "jobs": jobs }))
+    }
+
+    fn cancel_model_download(&self, model_id: &str) -> Result<Value, eva_local::LocalError> {
+        let ok = eva_catalog::cancel_download(model_id);
+        Ok(json!({ "ok": ok, "model_id": model_id }))
+    }
+
+    fn delete_model(&self, model_id: &str) -> Result<Value, eva_local::LocalError> {
+        let host = eva_engines::RealHost::new();
+        if let Ok(st) = eva_engines::serve::server_status(&host, &self.data_dir) {
+            if st.running && st.model_id.as_deref() == Some(model_id) {
+                return Err(eva_local::LocalError::Conflict(
+                    "Stop the local model server before removing this model.".into(),
+                ));
+            }
+        }
+        let models_dir = self.effective_models_dir();
+        let catalog = eva_catalog::load_catalog(None, eva_catalog::EngineArgsPolicy::AcceptAll)
+            .map_err(|e| eva_local::LocalError::Conflict(e.to_string()))?;
+        let item = eva_catalog::entry(&catalog, model_id)
+            .map_err(|e| eva_local::LocalError::NotFound(e.to_string()))?;
+        let folder = eva_catalog::destination(&item, &models_dir)
+            .map_err(|e| eva_local::LocalError::Conflict(e.to_string()))?;
+        if folder.is_dir() {
+            std::fs::remove_dir_all(&folder).map_err(|e| {
+                eva_local::LocalError::Conflict(format!("Could not remove model folder: {e}"))
+            })?;
+        }
+        self.cache.invalidate_cache();
+        Ok(json!({ "ok": true, "removed": model_id }))
+    }
 }
 
 #[derive(Clone)]
 struct LocalState {
     cfg: Arc<EvaConfig>,
     provider: Arc<dyn LocalProvider>,
+    db: Option<EvaDb>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1652,6 +1932,1272 @@ async fn api_pack_remove(
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct InstallEngineInput {
+    #[serde(default)]
+    backend: Option<String>,
+    #[serde(default)]
+    release: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct StartLocalServerInput {
+    model_id: String,
+    #[serde(default)]
+    context: Option<u64>,
+    #[serde(default)]
+    port: Option<u16>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SetModelRouterDefaultInput {
+    kind: String,
+    id: String,
+    #[serde(default = "default_true_flag")]
+    clear_vendor_preferred: bool,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct HarnessDefaultEntry {
+    #[serde(default)]
+    default_model: String,
+    #[serde(default)]
+    default_preset: String,
+    #[serde(default)]
+    default_account_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SaveHarnessDefaultInput {
+    #[serde(default = "default_local_machine")]
+    machine: String,
+    harness: String,
+    #[serde(default)]
+    default_model: String,
+    #[serde(default)]
+    default_preset: String,
+    #[serde(default)]
+    default_account_id: String,
+}
+
+fn default_local_machine() -> String {
+    "local".to_string()
+}
+
+const HARNESS_DEFAULTS_KEY: &str = "harness.defaults";
+const MODEL_ROUTER_PROVIDERS_KEY: &str = "model_router.providers";
+const MODEL_ROUTER_DEFAULT_PROVIDER_KEY: &str = "model_router.default_provider";
+const ALL_HARNESSES: &[&str] = &["eva", "omp", "freehand", "codex", "claude", "agy", "pi"];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct SharedProviderRecord {
+    pub id: String,
+    pub label: String,
+    pub provider: String,
+    pub base_url: String,
+    pub model: String,
+    #[serde(default)]
+    pub reasoning_effort: String,
+    pub vault_slot: String,
+    #[serde(default = "default_true_flag")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+#[derive(Deserialize)]
+struct AddSharedProviderInput {
+    label: String,
+    #[serde(default = "default_openrouter_provider")]
+    provider: String,
+    #[serde(default)]
+    base_url: String,
+    api_key: String,
+    model: String,
+    #[serde(default)]
+    reasoning_effort: String,
+    #[serde(default = "default_true_flag")]
+    set_default: bool,
+    #[serde(default = "default_true_flag")]
+    apply_to_all_agents: bool,
+}
+
+impl std::fmt::Debug for AddSharedProviderInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AddSharedProviderInput")
+            .field("label", &self.label)
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("api_key", &"[redacted]")
+            .finish()
+    }
+}
+
+fn default_openrouter_provider() -> String {
+    "openrouter".to_string()
+}
+
+pub(crate) fn shared_provider_preset_id(rec: &SharedProviderRecord) -> String {
+    let model = rec.model.trim();
+    let effort = rec.reasoning_effort.trim().to_ascii_lowercase();
+    if rec.provider == "openrouter" {
+        let bare = model.strip_prefix("openrouter/").unwrap_or(model);
+        if effort.is_empty() || effort == "auto" {
+            format!("openrouter/{bare}")
+        } else {
+            format!("openrouter/{bare}:{effort}")
+        }
+    } else {
+        model.to_string()
+    }
+}
+
+pub(crate) fn list_shared_providers(db: &EvaDb) -> Vec<SharedProviderRecord> {
+    let Ok(conn) = db.open_conn() else {
+        return Vec::new();
+    };
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            [MODEL_ROUTER_PROVIDERS_KEY],
+            |r| r.get(0),
+        )
+        .ok();
+    raw.and_then(|s| serde_json::from_str::<Vec<SharedProviderRecord>>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn write_shared_providers(
+    db: &EvaDb,
+    providers: &[SharedProviderRecord],
+    actor: &str,
+) -> Result<(), eva_local::LocalError> {
+    let conn = db
+        .open_conn()
+        .map_err(eva_local::LocalError::Conflict)?;
+    let raw = serde_json::to_string(providers)
+        .map_err(|e| eva_local::LocalError::Conflict(e.to_string()))?;
+    conn.execute(
+        "INSERT INTO settings(key, value, updated_at, updated_by) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at, updated_by = excluded.updated_by",
+        rusqlite::params![MODEL_ROUTER_PROVIDERS_KEY, raw, now_iso(), actor],
+    )
+    .map_err(|e| eva_local::LocalError::Conflict(e.to_string()))?;
+    Ok(())
+}
+
+pub(crate) fn read_default_provider_id(db: &EvaDb) -> Option<String> {
+    let conn = db.open_conn().ok()?;
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            [MODEL_ROUTER_DEFAULT_PROVIDER_KEY],
+            |r| r.get(0),
+        )
+        .ok();
+    raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn write_default_provider_id(
+    db: &EvaDb,
+    id: Option<&str>,
+    actor: &str,
+) -> Result<(), eva_local::LocalError> {
+    let conn = db
+        .open_conn()
+        .map_err(eva_local::LocalError::Conflict)?;
+    match id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(val) => {
+            conn.execute(
+                "INSERT INTO settings(key, value, updated_at, updated_by) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at, updated_by = excluded.updated_by",
+                rusqlite::params![MODEL_ROUTER_DEFAULT_PROVIDER_KEY, val, now_iso(), actor],
+            )
+            .map_err(|e| eva_local::LocalError::Conflict(e.to_string()))?;
+        }
+        None => {
+            let _ = conn.execute(
+                "DELETE FROM settings WHERE key = ?1",
+                [MODEL_ROUTER_DEFAULT_PROVIDER_KEY],
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn active_shared_provider(db: &EvaDb) -> Option<SharedProviderRecord> {
+    let providers = list_shared_providers(db);
+    let def_id = read_default_provider_id(db)?;
+    providers
+        .into_iter()
+        .find(|p| p.enabled && p.id == def_id)
+}
+
+pub(crate) fn resolve_shared_provider_key(db: &EvaDb, vault_slot: &str) -> Option<String> {
+    use eva_plugins::Vault;
+    let vault = eva_plugins::ChainedVault::for_dir(db.data_dir());
+    vault
+        .get(eva_plugins::VAULT_SERVICE, vault_slot)
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub(crate) fn shared_provider_to_lane(
+    db: &EvaDb,
+    rec: &SharedProviderRecord,
+) -> Option<eva_router::Lane> {
+    let key = resolve_shared_provider_key(db, &rec.vault_slot)?;
+    let effort = rec.reasoning_effort.trim();
+    Some(eva_router::Lane {
+        id: rec.id.clone(),
+        label: rec.label.clone(),
+        enabled: rec.enabled,
+        kind: eva_router::LaneKind::OpenAi {
+            base_url: rec.base_url.clone(),
+            model: rec.model.clone(),
+            api_key: key,
+        },
+        purposes: Vec::new(),
+        limits: eva_router::LaneLimits {
+            timeout_secs: 180,
+            max_output_tokens: Some(8192),
+            thinking_headroom_tokens: 0,
+            thinking_level: if effort.eq_ignore_ascii_case("auto") {
+                String::new()
+            } else {
+                effort.to_string()
+            },
+        },
+        read_only: false,
+    })
+}
+
+pub(crate) fn shared_provider_lanes(db: &EvaDb) -> Vec<eva_router::Lane> {
+    let def_id = read_default_provider_id(db);
+    let mut recs = list_shared_providers(db);
+    if let Some(ref did) = def_id {
+        recs.sort_by_key(|r| if &r.id == did { 0 } else { 1 });
+    }
+    recs.iter()
+        .filter(|r| r.enabled)
+        .filter_map(|r| shared_provider_to_lane(db, r))
+        .collect()
+}
+
+fn sync_shared_provider_to_eva_toml(data_dir: &Path, rec: &SharedProviderRecord) {
+    let toml_path = data_dir.join("eva.toml");
+    let raw = match std::fs::read_to_string(&toml_path) {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let Ok(mut doc) = toml::from_str::<toml::Value>(&raw) else {
+        return;
+    };
+    let Some(root) = doc.as_table_mut() else {
+        return;
+    };
+    let lanes = root
+        .entry("lanes".to_string())
+        .or_insert_with(|| toml::Value::Array(Vec::new()));
+    let Some(arr) = lanes.as_array_mut() else {
+        return;
+    };
+    arr.retain(|item| item.get("id").and_then(|v| v.as_str()) != Some(rec.id.as_str()));
+    let mut tbl = toml::map::Map::new();
+    tbl.insert("id".into(), toml::Value::String(rec.id.clone()));
+    tbl.insert("label".into(), toml::Value::String(rec.label.clone()));
+    tbl.insert("kind".into(), toml::Value::String("openai".into()));
+    tbl.insert("base_url".into(), toml::Value::String(rec.base_url.clone()));
+    tbl.insert("model".into(), toml::Value::String(rec.model.clone()));
+    tbl.insert("api_key_vault".into(), toml::Value::String(rec.vault_slot.clone()));
+    tbl.insert("enabled".into(), toml::Value::Boolean(rec.enabled));
+    let effort = rec.reasoning_effort.trim();
+    if !effort.is_empty() && !effort.eq_ignore_ascii_case("auto") {
+        tbl.insert("thinking_level".into(), toml::Value::String(effort.to_string()));
+    }
+    arr.insert(0, toml::Value::Table(tbl));
+    if let Ok(formatted) = toml::to_string_pretty(&doc) {
+        let tmp = data_dir.join(format!(".eva.toml.tmp.{}", Uuid::new_v4().simple()));
+        if std::fs::write(&tmp, formatted).is_ok() {
+            let _ = std::fs::rename(&tmp, &toml_path);
+        }
+    }
+}
+
+fn sanitize_provider_slug(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        format!("provider-{}", &Uuid::new_v4().simple().to_string()[..8])
+    } else {
+        trimmed.chars().take(40).collect()
+    }
+}
+
+fn read_harness_defaults_map(
+    db: &EvaDb,
+) -> Result<BTreeMap<String, BTreeMap<String, HarnessDefaultEntry>>, eva_local::LocalError> {
+    let conn = db
+        .open_conn()
+        .map_err(eva_local::LocalError::Conflict)?;
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            [HARNESS_DEFAULTS_KEY],
+            |r| r.get(0),
+        )
+        .ok();
+    match raw {
+        Some(text) if !text.trim().is_empty() => serde_json::from_str(&text)
+            .map_err(|e| eva_local::LocalError::Conflict(format!("Invalid harness defaults: {e}"))),
+        _ => Ok(BTreeMap::new()),
+    }
+}
+
+fn write_harness_defaults_map(
+    db: &EvaDb,
+    map: &BTreeMap<String, BTreeMap<String, HarnessDefaultEntry>>,
+    actor: &str,
+) -> Result<(), eva_local::LocalError> {
+    let conn = db
+        .open_conn()
+        .map_err(eva_local::LocalError::Conflict)?;
+    let raw = serde_json::to_string(map)
+        .map_err(|e| eva_local::LocalError::Conflict(format!("Serialize failed: {e}")))?;
+    conn.execute(
+        "INSERT INTO settings(key, value, updated_at, updated_by) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at, updated_by = excluded.updated_by",
+        rusqlite::params![HARNESS_DEFAULTS_KEY, raw, now_iso(), actor],
+    )
+    .map_err(|e| eva_local::LocalError::Conflict(e.to_string()))?;
+    Ok(())
+}
+
+async fn api_engine_status(State(s): State<LocalState>, headers: HeaderMap) -> Response {
+    if let Err(e) = owner(&s.cfg, &headers) {
+        return e;
+    }
+    let provider = Arc::clone(&s.provider);
+    match tokio::task::spawn_blocking(move || provider.engine_status()).await {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => local_err(e),
+        Err(_) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Checking local inference engine failed.",
+        ),
+    }
+}
+
+async fn api_engine_install(
+    State(s): State<LocalState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(e) = owner(&s.cfg, &headers) {
+        return e;
+    }
+    let input = if body.is_empty() {
+        InstallEngineInput::default()
+    } else {
+        match serde_json::from_slice::<InstallEngineInput>(&body) {
+            Ok(v) => v,
+            Err(_) => {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    "bad_request",
+                    "Invalid JSON body for engine install.",
+                )
+            }
+        }
+    };
+    let provider = Arc::clone(&s.provider);
+    match tokio::task::spawn_blocking(move || provider.install_engine(input.backend, input.release))
+        .await
+    {
+        Ok(Ok(v)) => (StatusCode::ACCEPTED, Json(v)).into_response(),
+        Ok(Err(e)) => local_err(e),
+        Err(_) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Starting engine install failed.",
+        ),
+    }
+}
+
+async fn api_engine_job(
+    State(s): State<LocalState>,
+    headers: HeaderMap,
+    AxumPath(job): AxumPath<String>,
+) -> Response {
+    if let Err(e) = owner(&s.cfg, &headers) {
+        return e;
+    }
+    let provider = Arc::clone(&s.provider);
+    match tokio::task::spawn_blocking(move || provider.engine_job(&job)).await {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => local_err(e),
+        Err(_) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Checking engine install job failed.",
+        ),
+    }
+}
+
+async fn api_engine_start(
+    State(s): State<LocalState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(e) = owner(&s.cfg, &headers) {
+        return e;
+    }
+    let input = match serde_json::from_slice::<StartLocalServerInput>(&body) {
+        Ok(v) if !v.model_id.trim().is_empty() => v,
+        _ => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "Choose a downloaded local model id to start the server.",
+            )
+        }
+    };
+    let provider = Arc::clone(&s.provider);
+    match tokio::task::spawn_blocking(move || {
+        provider.start_local_server(input.model_id.trim(), input.context, input.port)
+    })
+    .await
+    {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => local_err(e),
+        Err(_) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Starting local model server failed.",
+        ),
+    }
+}
+
+async fn api_engine_stop(State(s): State<LocalState>, headers: HeaderMap) -> Response {
+    if let Err(e) = owner(&s.cfg, &headers) {
+        return e;
+    }
+    let provider = Arc::clone(&s.provider);
+    match tokio::task::spawn_blocking(move || provider.stop_local_server()).await {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => local_err(e),
+        Err(_) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Stopping local model server failed.",
+        ),
+    }
+}
+
+async fn api_models_downloads(State(s): State<LocalState>, headers: HeaderMap) -> Response {
+    if let Err(e) = owner(&s.cfg, &headers) {
+        return e;
+    }
+    let provider = Arc::clone(&s.provider);
+    match tokio::task::spawn_blocking(move || provider.download_jobs()).await {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => local_err(e),
+        Err(_) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Reading model downloads failed.",
+        ),
+    }
+}
+
+async fn api_model_download(
+    State(s): State<LocalState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(e) = owner(&s.cfg, &headers) {
+        return e;
+    }
+    let provider = Arc::clone(&s.provider);
+    match tokio::task::spawn_blocking(move || provider.download_model(&id)).await {
+        Ok(Ok(v)) => (StatusCode::ACCEPTED, Json(v)).into_response(),
+        Ok(Err(e)) => local_err(e),
+        Err(_) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Starting model download failed.",
+        ),
+    }
+}
+
+async fn api_model_download_cancel(
+    State(s): State<LocalState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(e) = owner(&s.cfg, &headers) {
+        return e;
+    }
+    let provider = Arc::clone(&s.provider);
+    match tokio::task::spawn_blocking(move || provider.cancel_model_download(&id)).await {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => local_err(e),
+        Err(_) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Cancelling model download failed.",
+        ),
+    }
+}
+
+async fn api_model_delete(
+    State(s): State<LocalState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(e) = owner(&s.cfg, &headers) {
+        return e;
+    }
+    let provider = Arc::clone(&s.provider);
+    match tokio::task::spawn_blocking(move || provider.delete_model(&id)).await {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => local_err(e),
+        Err(_) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Removing local model failed.",
+        ),
+    }
+}
+
+async fn api_model_router(
+    State(s): State<LocalState>,
+    headers: HeaderMap,
+    Query(q): Query<FreshQuery>,
+) -> Response {
+    if let Err(e) = owner(&s.cfg, &headers) {
+        return e;
+    }
+    let fresh = q.is_fresh();
+    let cfg = Arc::clone(&s.cfg);
+    let provider = Arc::clone(&s.provider);
+    let db = s.db.clone();
+    match tokio::task::spawn_blocking(move || {
+        let lanes_report = provider.lanes(fresh);
+        let order = crate::model_order::order_json(&cfg);
+        let servers = provider.servers(fresh);
+        let vendor_profiles = match db.as_ref() {
+            Some(db) => crate::agent_profiles::list_all(&cfg, db).unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let api_connections: Vec<Value> = match db.as_ref() {
+            Some(db) => db
+                .open_conn()
+                .ok()
+                .and_then(|c| {
+                    let mut stmt = c
+                        .prepare("SELECT id, label FROM model_connections ORDER BY label COLLATE NOCASE")
+                        .ok()?;
+                    let rows = stmt
+                        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                        .ok()?;
+                    Some(
+                        rows.flatten()
+                            .map(|(id, label)| {
+                                json!({
+                                    "id": id,
+                                    "label": label,
+                                    "provider": "OpenRouter",
+                                    "model": "openrouter/free",
+                                    "ready": true,
+                                })
+                            })
+                            .collect(),
+                    )
+                })
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+
+        let shared_providers = match db.as_ref() {
+            Some(db) => list_shared_providers(db),
+            None => Vec::new(),
+        };
+        let default_shared_id = db.as_ref().and_then(read_default_provider_id);
+
+        let preferred_vendor = vendor_profiles
+            .iter()
+            .find(|p| p.get("preferred").and_then(Value::as_bool) == Some(true))
+            .cloned();
+        let active_shared = default_shared_id
+            .as_deref()
+            .and_then(|did| shared_providers.iter().find(|p| p.enabled && p.id == did))
+            .cloned()
+            .or_else(|| {
+                if preferred_vendor.is_none() {
+                    shared_providers.iter().find(|p| p.enabled).cloned()
+                } else {
+                    None
+                }
+            });
+        let active_lane = lanes_report
+            .lanes
+            .iter()
+            .find(|l| l.enabled && l.reachable)
+            .cloned();
+
+        let cfg_lanes = cfg.effective_lanes();
+        let lane_model = |id: &str| -> String {
+            cfg_lanes
+                .iter()
+                .find(|l| l.id == id)
+                .map(|l| match &l.kind {
+                    eva_router::LaneKind::OpenAi { model, .. } => model.clone(),
+                    eva_router::LaneKind::Vertex { model, .. } => model.clone(),
+                    eva_router::LaneKind::Cli { .. } => "Command-line tool".to_string(),
+                })
+                .unwrap_or_default()
+        };
+
+        let mut routes = Vec::new();
+        for sp in &shared_providers {
+            let preset_id = shared_provider_preset_id(sp);
+            let is_default = preferred_vendor.is_none()
+                && active_shared.as_ref().is_some_and(|a| a.id == sp.id);
+            let effort_note = if sp.reasoning_effort.trim().is_empty()
+                || sp.reasoning_effort.eq_ignore_ascii_case("auto")
+            {
+                String::new()
+            } else {
+                format!("reasoning: {}", sp.reasoning_effort)
+            };
+            routes.push(json!({
+                "id": sp.id,
+                "kind": "shared_provider",
+                "label": sp.label,
+                "provider": if sp.provider == "openrouter" { "OpenRouter" } else { "OpenAI-compatible" },
+                "provider_id": sp.provider,
+                "model": preset_id,
+                "raw_model": sp.model,
+                "reasoning_effort": sp.reasoning_effort,
+                "preset_id": preset_id,
+                "host": sp.base_url,
+                "detail": if effort_note.is_empty() {
+                    "Shared across all coding agents.".to_string()
+                } else {
+                    format!("Shared across all coding agents · {effort_note}")
+                },
+                "ready": sp.enabled,
+                "active": is_default,
+                "is_default": is_default,
+                "can_set_default": true,
+                "can_reorder": false,
+                "compatible_harnesses": ALL_HARNESSES,
+            }));
+        }
+        for vp in &vendor_profiles {
+            let ready = vp.get("ready").and_then(Value::as_bool) == Some(true);
+            let preferred = vp.get("preferred").and_then(Value::as_bool) == Some(true);
+            let agent = vp.get("agent").and_then(Value::as_str).unwrap_or("");
+            let model = vp.get("model").and_then(Value::as_str).unwrap_or("");
+            let label = vp.get("label").and_then(Value::as_str).unwrap_or("Account");
+            routes.push(json!({
+                "id": vp.get("id").and_then(Value::as_str).unwrap_or(""),
+                "kind": "vendor_profile",
+                "label": label,
+                "agent": agent,
+                "provider": vp.get("billing").and_then(Value::as_str).unwrap_or(agent),
+                "model": model,
+                "model_display": if model.is_empty() { "Agent default" } else { model },
+                "detail": vp.get("detail").and_then(Value::as_str).unwrap_or(""),
+                "ready": ready,
+                "active": preferred,
+                "is_default": preferred,
+                "can_set_default": ready && vp.get("chat_allowed").and_then(Value::as_bool) != Some(false),
+                "can_reorder": false,
+                "compatible_harnesses": [agent],
+            }));
+        }
+        for lane in &lanes_report.lanes {
+            if shared_providers.iter().any(|sp| sp.id == lane.id) {
+                continue;
+            }
+            let is_first = order
+                .get("first")
+                .and_then(Value::as_str)
+                .is_some_and(|f| f == lane.id);
+            let is_default = preferred_vendor.is_none()
+                && active_shared.is_none()
+                && active_lane.as_ref().is_some_and(|a| a.id == lane.id);
+            routes.push(json!({
+                "id": lane.id,
+                "kind": "lane",
+                "label": lane.label,
+                "provider": lane.kind,
+                "model": lane_model(&lane.id),
+                "host": lane.host,
+                "detail": lane.detail,
+                "enabled": lane.enabled,
+                "reachable": lane.reachable,
+                "ready": lane.enabled && lane.reachable,
+                "active": is_default,
+                "is_default": is_default,
+                "is_first": is_first,
+                "can_set_default": true,
+                "can_reorder": true,
+                "compatible_harnesses": ALL_HARNESSES,
+            }));
+        }
+        for conn in &api_connections {
+            routes.push(json!({
+                "id": conn.get("id").and_then(Value::as_str).unwrap_or(""),
+                "kind": "api_connection",
+                "label": conn.get("label").and_then(Value::as_str).unwrap_or("API connection"),
+                "provider": "OpenRouter",
+                "model": "openrouter/free",
+                "detail": "Available in Work and Chat drafts.",
+                "ready": true,
+                "active": false,
+                "is_default": false,
+                "can_set_default": false,
+                "can_reorder": false,
+                "compatible_harnesses": ["eva", "omp", "freehand"],
+            }));
+        }
+
+        let active_default = if let Some(vp) = &preferred_vendor {
+            json!({
+                "kind": "vendor_profile",
+                "id": vp.get("id").and_then(Value::as_str).unwrap_or(""),
+                "label": vp.get("label").and_then(Value::as_str).unwrap_or(""),
+                "agent": vp.get("agent").and_then(Value::as_str).unwrap_or(""),
+                "provider": vp.get("billing").and_then(Value::as_str).unwrap_or(""),
+                "model": vp.get("model").and_then(Value::as_str).unwrap_or(""),
+            })
+        } else if let Some(sp) = &active_shared {
+            json!({
+                "kind": "shared_provider",
+                "id": sp.id,
+                "label": sp.label,
+                "provider": if sp.provider == "openrouter" { "OpenRouter" } else { "OpenAI-compatible" },
+                "model": shared_provider_preset_id(sp),
+                "raw_model": sp.model,
+                "reasoning_effort": sp.reasoning_effort,
+                "shared": true,
+            })
+        } else if let Some(lane) = &active_lane {
+            json!({
+                "kind": "lane",
+                "id": lane.id,
+                "label": lane.label,
+                "provider": lane.kind,
+                "model": lane_model(&lane.id),
+                "shared": true,
+            })
+        } else {
+            Value::Null
+        };
+
+        json!({
+            "active_default": active_default,
+            "routes": routes,
+            "shared_providers": shared_providers,
+            "lanes": lanes_report.lanes,
+            "order": order,
+            "vendor_profiles": vendor_profiles,
+            "api_connections": api_connections,
+            "servers": servers.endpoints,
+        })
+    })
+    .await
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(_) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Building model router view failed.",
+        ),
+    }
+}
+
+async fn api_model_router_default(
+    State(s): State<LocalState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let actor = match owner(&s.cfg, &headers) {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    let Some(db) = s.db.clone() else {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "storage_unavailable",
+            "Database unavailable in this server context.",
+        );
+    };
+    let input = match serde_json::from_slice::<SetModelRouterDefaultInput>(&body) {
+        Ok(v) => v,
+        Err(_) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "Invalid JSON body for setting default route.",
+            )
+        }
+    };
+    let cfg = Arc::clone(&s.cfg);
+    match tokio::task::spawn_blocking(move || match input.kind.as_str() {
+        "lane" => {
+            let change = crate::model_order::Change {
+                first: Some(input.id.clone()),
+                ..Default::default()
+            };
+            let order = crate::model_order::change(
+                &cfg,
+                &db,
+                &change,
+                crate::model_order::BY_APP,
+                &actor,
+            )
+            .map_err(|e| eva_local::LocalError::BadRequest(e.message()))?;
+            if input.clear_vendor_preferred {
+                let _ = crate::agent_profiles::set_preferred_profile(&db, None);
+                let _ = write_default_provider_id(&db, None, &actor);
+            }
+            Ok(json!({ "ok": true, "kind": "lane", "id": input.id, "order": order }))
+        }
+        "shared_provider" => {
+            let found = list_shared_providers(&db)
+                .into_iter()
+                .find(|p| p.id == input.id)
+                .ok_or_else(|| {
+                    eva_local::LocalError::NotFound("Shared provider not found.".into())
+                })?;
+            write_default_provider_id(&db, Some(&found.id), &actor)?;
+            let _ = crate::agent_profiles::set_preferred_profile(&db, None);
+            db.append_audit(
+                &actor,
+                "model_router_default_shared_provider",
+                &format!("id={}", found.id),
+            );
+            Ok(json!({ "ok": true, "kind": "shared_provider", "id": found.id }))
+        }
+        "vendor_profile" => {
+            crate::agent_profiles::set_preferred_profile(&db, Some(&input.id))
+                .map_err(|e| eva_local::LocalError::Conflict(e.to_string()))?;
+            let _ = write_default_provider_id(&db, None, &actor);
+            db.append_audit(&actor, "model_router_default_vendor", &format!("id={}", input.id));
+            Ok(json!({ "ok": true, "kind": "vendor_profile", "id": input.id }))
+        }
+        other => Err(eva_local::LocalError::BadRequest(format!(
+            "Unsupported default route kind '{other}'."
+        ))),
+    })
+    .await
+    {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => local_err(e),
+        Err(_) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Updating default model route failed.",
+        ),
+    }
+}
+
+async fn api_model_router_provider_add(
+    State(s): State<LocalState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let actor = match owner(&s.cfg, &headers) {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    let Some(db) = s.db.clone() else {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "storage_unavailable",
+            "Database unavailable in this server context.",
+        );
+    };
+    let input = match serde_json::from_slice::<AddSharedProviderInput>(&body) {
+        Ok(v) => v,
+        Err(_) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "Invalid JSON body for shared provider.",
+            )
+        }
+    };
+    let label = input.label.trim().to_string();
+    let model = input.model.trim().to_string();
+    let api_key = input.api_key.trim().to_string();
+    let provider = match input.provider.trim().to_ascii_lowercase().as_str() {
+        "" | "openrouter" => "openrouter".to_string(),
+        "openai_compat" | "openai-compatible" | "openai" => "openai_compat".to_string(),
+        other => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                format!("Unsupported shared provider type '{other}'."),
+            )
+        }
+    };
+    let base_url = if input.base_url.trim().is_empty() {
+        if provider == "openrouter" {
+            "https://openrouter.ai/api/v1".to_string()
+        } else {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "Base URL is required for OpenAI-compatible providers.",
+            );
+        }
+    } else {
+        input.base_url.trim().trim_end_matches('/').to_string()
+    };
+    if label.is_empty() || model.is_empty() || api_key.is_empty() {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "Label, model, and API key are required.",
+        );
+    }
+    if label.contains(&api_key) {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "Do not put the API key in the provider label.",
+        );
+    }
+    let id = sanitize_provider_slug(&label);
+    let vault_slot = format!("lane:{id}");
+    let rec = SharedProviderRecord {
+        id: id.clone(),
+        label: label.clone(),
+        provider: provider.clone(),
+        base_url: base_url.clone(),
+        model: model.clone(),
+        reasoning_effort: input.reasoning_effort.trim().to_ascii_lowercase(),
+        vault_slot: vault_slot.clone(),
+        enabled: true,
+        created_at: now_iso(),
+    };
+    let set_default = input.set_default;
+    let apply_to_all = input.apply_to_all_agents;
+
+    match tokio::task::spawn_blocking(move || {
+        use eva_plugins::Vault;
+        let vault = eva_plugins::ChainedVault::for_dir(db.data_dir());
+        vault
+            .put(eva_plugins::VAULT_SERVICE, &vault_slot, &api_key)
+            .map_err(|e| eva_local::LocalError::Conflict(format!("Vault error: {e:?}")))?;
+
+        let mut providers = list_shared_providers(&db);
+        providers.retain(|p| p.id != rec.id);
+        providers.insert(0, rec.clone());
+        write_shared_providers(&db, &providers, &actor)?;
+
+        if set_default {
+            write_default_provider_id(&db, Some(&rec.id), &actor)?;
+            let _ = crate::agent_profiles::set_preferred_profile(&db, None);
+        }
+
+        let preset_id = shared_provider_preset_id(&rec);
+        if apply_to_all {
+            let mut map = read_harness_defaults_map(&db)?;
+            let local_map = map.entry("local".to_string()).or_default();
+            for harness in ALL_HARNESSES {
+                local_map.insert(
+                    (*harness).to_string(),
+                    HarnessDefaultEntry {
+                        default_model: preset_id.clone(),
+                        default_preset: preset_id.clone(),
+                        default_account_id: String::new(),
+                    },
+                );
+            }
+            write_harness_defaults_map(&db, &map, &actor)?;
+        }
+
+        sync_shared_provider_to_eva_toml(&db.data_dir(), &rec);
+        db.append_audit(
+            &actor,
+            "model_router_provider_added",
+            &format!("id={} provider={}", rec.id, rec.provider),
+        );
+
+        Ok::<_, eva_local::LocalError>(json!({
+            "ok": true,
+            "id": rec.id,
+            "label": rec.label,
+            "provider": rec.provider,
+            "base_url": rec.base_url,
+            "model": rec.model,
+            "reasoning_effort": rec.reasoning_effort,
+            "preset_id": preset_id,
+            "has_key": true,
+            "set_default": set_default,
+            "applied_to_all_agents": apply_to_all,
+        }))
+    })
+    .await
+    {
+        Ok(Ok(v)) => (StatusCode::CREATED, Json(v)).into_response(),
+        Ok(Err(e)) => local_err(e),
+        Err(_) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Saving shared provider failed.",
+        ),
+    }
+}
+
+async fn api_model_router_provider_delete(
+    State(s): State<LocalState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let actor = match owner(&s.cfg, &headers) {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    let Some(db) = s.db.clone() else {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "storage_unavailable",
+            "Database unavailable in this server context.",
+        );
+    };
+    let target = id.trim().to_string();
+    match tokio::task::spawn_blocking(move || {
+        use eva_plugins::Vault;
+        let mut providers = list_shared_providers(&db);
+        let Some(pos) = providers.iter().position(|p| p.id == target) else {
+            return Err(eva_local::LocalError::NotFound(
+                "Shared provider not found.".into(),
+            ));
+        };
+        let removed = providers.remove(pos);
+        write_shared_providers(&db, &providers, &actor)?;
+        if read_default_provider_id(&db).as_deref() == Some(removed.id.as_str()) {
+            let _ = write_default_provider_id(&db, None, &actor);
+        }
+        let vault = eva_plugins::ChainedVault::for_dir(db.data_dir());
+        let _ = vault.delete(eva_plugins::VAULT_SERVICE, &removed.vault_slot);
+        db.append_audit(&actor, "model_router_provider_removed", &format!("id={}", removed.id));
+        Ok::<_, eva_local::LocalError>(json!({ "ok": true, "deleted": removed.id }))
+    })
+    .await
+    {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => local_err(e),
+        Err(_) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Removing shared provider failed.",
+        ),
+    }
+}
+
+async fn api_harness_defaults_get(
+    State(s): State<LocalState>,
+    headers: HeaderMap,
+    Query(q): Query<FreshQuery>,
+) -> Response {
+    if let Err(e) = owner(&s.cfg, &headers) {
+        return e;
+    }
+    let fresh = q.is_fresh();
+    let cfg = Arc::clone(&s.cfg);
+    let provider = Arc::clone(&s.provider);
+    let db = s.db.clone();
+    match tokio::task::spawn_blocking(move || {
+        let harness_settings = crate::freehand_chat::build_harness_settings(&cfg);
+        let machines_report = provider.machines(fresh);
+        let mut machines = vec![json!({
+            "id": "local",
+            "label": "This computer",
+            "kind": "local",
+            "ready": true,
+        })];
+        for m in machines_report.machines {
+            let ready = m
+                .last_check
+                .as_ref()
+                .and_then(|c| c.reachable)
+                .unwrap_or(false);
+            machines.push(json!({
+                "id": m.name,
+                "label": m.name,
+                "kind": "ssh",
+                "ready": ready,
+            }));
+        }
+        let defaults = match db.as_ref() {
+            Some(db) => read_harness_defaults_map(db).unwrap_or_default(),
+            None => BTreeMap::new(),
+        };
+        json!({
+            "machines": machines,
+            "harnesses": harness_settings.available_agents,
+            "freehand": harness_settings.freehand,
+            "defaults": defaults,
+        })
+    })
+    .await
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(_) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Reading harness defaults failed.",
+        ),
+    }
+}
+
+async fn api_harness_defaults_put(
+    State(s): State<LocalState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let actor = match owner(&s.cfg, &headers) {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    let Some(db) = s.db.clone() else {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "storage_unavailable",
+            "Database unavailable in this server context.",
+        );
+    };
+    let input = match serde_json::from_slice::<SaveHarnessDefaultInput>(&body) {
+        Ok(v) if !v.harness.trim().is_empty() => v,
+        _ => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "Specify a harness id to save its default.",
+            )
+        }
+    };
+    let machine = if input.machine.trim().is_empty() {
+        "local".to_string()
+    } else {
+        input.machine.trim().to_string()
+    };
+    let harness = input.harness.trim().to_ascii_lowercase();
+    let entry = HarnessDefaultEntry {
+        default_model: input.default_model.trim().to_string(),
+        default_preset: input.default_preset.trim().to_string(),
+        default_account_id: input.default_account_id.trim().to_string(),
+    };
+    match tokio::task::spawn_blocking(move || {
+        let mut map = read_harness_defaults_map(&db)?;
+        let per_machine = map.entry(machine.clone()).or_default();
+        if entry.default_model.is_empty()
+            && entry.default_preset.is_empty()
+            && entry.default_account_id.is_empty()
+        {
+            per_machine.remove(&harness);
+        } else {
+            per_machine.insert(harness.clone(), entry);
+        }
+        write_harness_defaults_map(&db, &map, &actor)?;
+        db.append_audit(
+            &actor,
+            "harness_defaults_updated",
+            &format!("machine={machine} harness={harness}"),
+        );
+        Ok::<_, eva_local::LocalError>(json!({ "ok": true, "defaults": map }))
+    })
+    .await
+    {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => local_err(e),
+        Err(_) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Saving harness defaults failed.",
+        ),
+    }
+}
+
+async fn api_harnesses_install_batteries(
+    State(s): State<LocalState>,
+    headers: HeaderMap,
+) -> Response {
+    let actor = match owner(&s.cfg, &headers) {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    let freehand_home = crate::freehand_chat::default_user_freehand_home();
+    let mcp_url = crate::freehand_chat::local_mcp_url_for_bind(&s.cfg.server.bind);
+    let mut trusted_paths = Vec::new();
+    if let Some(repo) = s.cfg.workbench.effective_default_repo() {
+        if repo.is_dir() {
+            trusted_paths.push(repo);
+        }
+    }
+    let db = s.db.clone();
+    match tokio::task::spawn_blocking(move || {
+        let opts = eva_kits::FreehandInstallOpts {
+            update_existing: true,
+            install_hooks: true,
+            mcp: Some(eva_kits::FreehandMcpTransport::eva_http(&mcp_url)),
+            trusted_paths,
+            ..eva_kits::FreehandInstallOpts::default()
+        };
+        let report = eva_kits::install_freehand_batteries(&freehand_home, &opts)
+            .map_err(|e| eva_local::LocalError::Conflict(format!("Installing batteries failed: {e}")))?;
+        let mut installed_files = Vec::new();
+        installed_files.extend(report.written);
+        installed_files.extend(report.updated);
+        installed_files.extend(report.unchanged);
+        if let Some(db) = db {
+            db.append_audit(
+                &actor,
+                "harness_batteries_installed",
+                &format!("files={}", installed_files.len()),
+            );
+        }
+        Ok::<_, eva_local::LocalError>(json!({
+            "ok": true,
+            "installed_files": installed_files,
+            "mcp_configured": true,
+            "hooks_configured": true,
+        }))
+    })
+    .await
+    {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => local_err(e),
+        Err(_) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Installing harness batteries failed.",
+        ),
+    }
+}
+
 /// Mount all `/api/local/*` routes using the real host provider with the default data directory.
 #[allow(dead_code)]
 pub fn routes<S: Clone + Send + Sync + 'static>(cfg: Arc<EvaConfig>) -> Router<S> {
@@ -1667,10 +3213,31 @@ pub fn routes_with_data_dir<S: Clone + Send + Sync + 'static>(
     routes_with_provider(cfg, provider)
 }
 
+/// Mount all `/api/local/*` routes bound to both `db.data_dir()` and `EvaDb`.
+pub fn routes_with_db<S: Clone + Send + Sync + 'static>(
+    cfg: Arc<EvaConfig>,
+    db: EvaDb,
+) -> Router<S> {
+    let provider = Arc::new(RealLocalProvider::with_data_dir(
+        Arc::clone(&cfg),
+        db.data_dir(),
+    ));
+    routes_with_provider_and_db(cfg, provider, Some(db))
+}
+
 /// Mount all `/api/local/*` routes with an injected [`LocalProvider`] (for tests).
 pub fn routes_with_provider<S: Clone + Send + Sync + 'static>(
     cfg: Arc<EvaConfig>,
     provider: Arc<dyn LocalProvider>,
+) -> Router<S> {
+    routes_with_provider_and_db(cfg, provider, None)
+}
+
+/// Mount all `/api/local/*` routes with an injected [`LocalProvider`] and optional [`EvaDb`].
+pub fn routes_with_provider_and_db<S: Clone + Send + Sync + 'static>(
+    cfg: Arc<EvaConfig>,
+    provider: Arc<dyn LocalProvider>,
+    db: Option<EvaDb>,
 ) -> Router<S> {
     let factories_cfg = Arc::clone(&cfg);
     Router::new()
@@ -1678,6 +3245,33 @@ pub fn routes_with_provider<S: Clone + Send + Sync + 'static>(
         .route("/api/local/hardware", get(api_hardware))
         .route("/api/local/servers", get(api_servers))
         .route("/api/local/models", get(api_models))
+        .route("/api/local/models/downloads", get(api_models_downloads))
+        .route("/api/local/models/{id}/download", post(api_model_download))
+        .route("/api/local/models/{id}/cancel", post(api_model_download_cancel))
+        .route("/api/local/models/{id}", delete(api_model_delete))
+        .route("/api/local/engine", get(api_engine_status))
+        .route("/api/local/engine/install", post(api_engine_install))
+        .route("/api/local/engine/jobs/{job}", get(api_engine_job))
+        .route("/api/local/engine/start", post(api_engine_start))
+        .route("/api/local/engine/stop", post(api_engine_stop))
+        .route("/api/local/model-router", get(api_model_router))
+        .route("/api/local/model-router/default", put(api_model_router_default))
+        .route(
+            "/api/local/model-router/provider",
+            post(api_model_router_provider_add),
+        )
+        .route(
+            "/api/local/model-router/provider/{id}",
+            delete(api_model_router_provider_delete),
+        )
+        .route(
+            "/api/local/harness-defaults",
+            get(api_harness_defaults_get).put(api_harness_defaults_put),
+        )
+        .route(
+            "/api/local/harnesses/install-batteries",
+            post(api_harnesses_install_batteries),
+        )
         .route("/api/local/recommendation", get(api_recommendation))
         .route("/api/local/machines", get(api_machines))
         .route("/api/local/machines/{name}/check", post(api_machine_check))
@@ -1706,7 +3300,7 @@ pub fn routes_with_provider<S: Clone + Send + Sync + 'static>(
         .route("/api/local/packs/jobs/{job}/stop", post(api_pack_job_stop))
         .route("/api/local/packs/{id}", delete(api_pack_remove))
         .route("/api/local/update-status", get(api_update_status))
-        .with_state(LocalState { cfg, provider })
+        .with_state(LocalState { cfg, provider, db })
         .merge(crate::factories_api::routes(factories_cfg))
 }
 
@@ -4324,6 +5918,196 @@ api_key_vault = "lane:present"
                 .find(|p| p["id"] == "github")
                 .unwrap();
             assert_eq!(gh_gone["added"], false);
+        })
+        .await
+        .unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct LocalManageFakeProvider {
+        base: FakeProvider,
+    }
+
+    impl LocalProvider for LocalManageFakeProvider {
+        fn doctor(&self, fresh: bool) -> Result<eva_local::DoctorReport, eva_local::LocalError> {
+            self.base.doctor(fresh)
+        }
+        fn hardware(&self, fresh: bool) -> eva_local::HardwareReport {
+            self.base.hardware(fresh)
+        }
+        fn servers(&self, fresh: bool) -> eva_local::ServersReport {
+            self.base.servers(fresh)
+        }
+        fn models(&self) -> Result<eva_local::ModelsReport, eva_local::LocalError> {
+            self.base.models()
+        }
+        fn recommendation(&self, fresh: bool) -> Result<eva_local::RecommendationReport, eva_local::LocalError> {
+            self.base.recommendation(fresh)
+        }
+        fn machines(&self, fresh: bool) -> eva_local::MachinesReport {
+            self.base.machines(fresh)
+        }
+        fn check_machine(&self, name: &str) -> Result<eva_local::MachineCheckReport, eva_local::LocalError> {
+            self.base.check_machine(name)
+        }
+        fn plugins(&self, fresh: bool) -> Result<eva_local::PluginsReport, eva_local::LocalError> {
+            self.base.plugins(fresh)
+        }
+        fn plugin_tools(&self, account_id: &str) -> Result<PluginToolsReport, eva_local::LocalError> {
+            self.base.plugin_tools(account_id)
+        }
+        fn set_plugin_allowed_tools(&self, account_id: &str, allowed: Vec<String>) -> Result<PluginToolsReport, eva_local::LocalError> {
+            self.base.set_plugin_allowed_tools(account_id, allowed)
+        }
+        fn kits(&self, fresh: bool) -> eva_local::KitsReport {
+            self.base.kits(fresh)
+        }
+        fn suggest_kits(&self, folder: &Path) -> Result<eva_local::KitSuggestionReport, eva_local::LocalError> {
+            self.base.suggest_kits(folder)
+        }
+        fn carry_session(&self, folder: &Path, id: &str) -> Result<eva_local::CarrySessionReport, eva_local::LocalError> {
+            self.base.carry_session(folder, id)
+        }
+        fn lanes(&self, _fresh: bool) -> eva_local::LanesReport {
+            serde_json::from_value(json!({
+                "checked_at": "2026-12-04T00:00:00Z",
+                "lanes": [
+                    {
+                        "id": "primary",
+                        "label": "Primary Model",
+                        "kind": "openai",
+                        "enabled": true,
+                        "read_only": false,
+                        "host": "127.0.0.1",
+                        "reachable": true,
+                        "needs_reauth": false,
+                        "detail": "reachable"
+                    }
+                ]
+            }))
+            .expect("valid test lanes report")
+        }
+        fn packs(&self, fresh: bool) -> Result<eva_local::PacksReport, eva_local::LocalError> {
+            self.base.packs(fresh)
+        }
+        fn pack_plan(&self, id: &str, without_local_model: bool, download_own_model: bool, fresh: bool) -> Result<eva_local::PackPlanReport, eva_local::LocalError> {
+            self.base.pack_plan(id, without_local_model, download_own_model, fresh)
+        }
+        fn pack_setup(&self, id: &str, without_local_model: bool, download_own_model: bool) -> Result<eva_local::PackJobReport, eva_local::LocalError> {
+            self.base.pack_setup(id, without_local_model, download_own_model)
+        }
+        fn pack_job(&self, job: &str) -> Result<eva_local::PackJobReport, eva_local::LocalError> {
+            self.base.pack_job(job)
+        }
+        fn pack_job_stop(&self, job: &str) -> Result<eva_local::PackJobReport, eva_local::LocalError> {
+            self.base.pack_job_stop(job)
+        }
+        fn pack_remove(&self, id: &str) -> Result<eva_local::PackRemoveReport, eva_local::LocalError> {
+            self.base.pack_remove(id)
+        }
+        fn engine_status(&self) -> Result<Value, eva_local::LocalError> {
+            Ok(json!({ "info": { "backend": "cpu", "engine_ready": false }, "server": { "running": false }, "binary_found": null }))
+        }
+        fn install_engine(&self, backend: Option<String>, _release: Option<String>) -> Result<Value, eva_local::LocalError> {
+            Ok(json!({ "ok": true, "job_id": "eng_test1", "job": { "job_id": "eng_test1", "status": "done", "backend": backend } }))
+        }
+        fn engine_job(&self, job_id: &str) -> Result<Value, eva_local::LocalError> {
+            Ok(json!({ "job": { "job_id": job_id, "status": "done", "percent": 100 } }))
+        }
+        fn start_local_server(&self, model_id: &str, _ctx: Option<u64>, _port: Option<u16>) -> Result<Value, eva_local::LocalError> {
+            Ok(json!({ "ok": true, "outcome": { "outcome": "started", "model_id": model_id } }))
+        }
+        fn stop_local_server(&self) -> Result<Value, eva_local::LocalError> {
+            Ok(json!({ "ok": true, "outcome": "stopped" }))
+        }
+        fn download_model(&self, model_id: &str) -> Result<Value, eva_local::LocalError> {
+            Ok(json!({ "ok": true, "model_id": model_id }))
+        }
+        fn download_jobs(&self) -> Result<Value, eva_local::LocalError> {
+            Ok(json!({ "jobs": { "qwen-4b": { "phase": "downloading", "done": 50, "total": 100 } } }))
+        }
+        fn cancel_model_download(&self, model_id: &str) -> Result<Value, eva_local::LocalError> {
+            Ok(json!({ "ok": true, "model_id": model_id }))
+        }
+        fn delete_model(&self, model_id: &str) -> Result<Value, eva_local::LocalError> {
+            Ok(json!({ "ok": true, "removed": model_id }))
+        }
+    }
+
+    #[tokio::test]
+    async fn local_engine_model_router_and_harness_defaults_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("eva-local-mgr-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = EvaDb::open(dir.join("eva.db")).unwrap();
+        let cfg: EvaConfig = toml::from_str(
+            r#"
+            [[lanes]]
+            id = "primary"
+            label = "Primary Model"
+            kind = "openai"
+            base_url = "http://127.0.0.1:8080/v1"
+            model = "demo-model"
+            "#,
+        )
+        .unwrap();
+        let cfg = Arc::new(cfg);
+        crate::agent_profiles::seed_test(&db, "vp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "codex", "openai", "acct-1");
+        let provider = Arc::new(LocalManageFakeProvider { base: FakeProvider::new() });
+        let app = routes_with_provider_and_db(Arc::clone(&cfg), provider, Some(db));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let base = format!("http://{addr}");
+
+        tokio::task::spawn_blocking(move || {
+            let eng: Value = ureq::get(&format!("{base}/api/local/engine")).call().unwrap().into_json().unwrap();
+            assert_eq!(eng["info"]["backend"], "cpu");
+            let inst: Value = ureq::post(&format!("{base}/api/local/engine/install")).send_json(json!({"backend": "cpu"})).unwrap().into_json().unwrap();
+            assert_eq!(inst["job_id"], "eng_test1");
+            let job: Value = ureq::get(&format!("{base}/api/local/engine/jobs/eng_test1")).call().unwrap().into_json().unwrap();
+            assert_eq!(job["job"]["percent"], 100);
+            let started: Value = ureq::post(&format!("{base}/api/local/engine/start")).send_json(json!({"model_id": "qwen-4b"})).unwrap().into_json().unwrap();
+            assert_eq!(started["ok"], true);
+            let stopped: Value = ureq::post(&format!("{base}/api/local/engine/stop")).send_json(json!({})).unwrap().into_json().unwrap();
+            assert_eq!(stopped["ok"], true);
+
+            let dl: Value = ureq::post(&format!("{base}/api/local/models/qwen-4b/download")).send_json(json!({})).unwrap().into_json().unwrap();
+            assert_eq!(dl["model_id"], "qwen-4b");
+            let jobs: Value = ureq::get(&format!("{base}/api/local/models/downloads")).call().unwrap().into_json().unwrap();
+            assert_eq!(jobs["jobs"]["qwen-4b"]["phase"], "downloading");
+            let cancel: Value = ureq::post(&format!("{base}/api/local/models/qwen-4b/cancel")).send_json(json!({})).unwrap().into_json().unwrap();
+            assert_eq!(cancel["ok"], true);
+            let del: Value = ureq::delete(&format!("{base}/api/local/models/qwen-4b")).call().unwrap().into_json().unwrap();
+            assert_eq!(del["removed"], "qwen-4b");
+
+            // Model router unifies configured lanes + signed-in vendor profiles (e.g. ChatGPT/Codex).
+            let router: Value = ureq::get(&format!("{base}/api/local/model-router")).call().unwrap().into_json().unwrap();
+            let routes = router["routes"].as_array().unwrap();
+            assert!(routes.iter().any(|r| r["kind"] == "vendor_profile" && r["agent"] == "codex"));
+            assert!(routes.iter().any(|r| r["kind"] == "lane" && r["id"] == "primary"));
+
+            let set_vp: Value = ureq::put(&format!("{base}/api/local/model-router/default"))
+                .send_json(json!({"kind": "vendor_profile", "id": "vp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}))
+                .unwrap().into_json().unwrap();
+            assert_eq!(set_vp["ok"], true);
+
+            let router2: Value = ureq::get(&format!("{base}/api/local/model-router")).call().unwrap().into_json().unwrap();
+            assert_eq!(router2["active_default"]["kind"], "vendor_profile");
+
+            // Harness defaults persist per machine (local and remote).
+            let saved: Value = ureq::put(&format!("{base}/api/local/harness-defaults"))
+                .send_json(json!({
+                    "machine": "gpu-box",
+                    "harness": "omp",
+                    "default_model": "qwen-32b",
+                    "default_preset": "local-qwen"
+                }))
+                .unwrap().into_json().unwrap();
+            assert_eq!(saved["defaults"]["gpu-box"]["omp"]["default_model"], "qwen-32b");
+            let got: Value = ureq::get(&format!("{base}/api/local/harness-defaults")).call().unwrap().into_json().unwrap();
+            assert_eq!(got["defaults"]["gpu-box"]["omp"]["default_preset"], "local-qwen");
         })
         .await
         .unwrap();

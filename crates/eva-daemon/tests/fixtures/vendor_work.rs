@@ -96,10 +96,15 @@ fn main() {
             assert!(!line.trim().is_empty());
             let sid = if first == "exec" {
                 assert_eq!(a[1..4], ["--json", "--sandbox", "read-only"]);
-                if prior.is_some() {
-                    assert_eq!(a[4..], ["resume", CODEX, "-"])
+                let rest = if a.get(4).map(String::as_str) == Some("--skip-git-repo-check") {
+                    &a[5..]
                 } else {
-                    assert_eq!(a[4..], ["-"])
+                    &a[4..]
+                };
+                if prior.is_some() {
+                    assert_eq!(rest, ["resume", CODEX, "-"])
+                } else {
+                    assert_eq!(rest, ["-"])
                 };
                 CODEX
             } else {

@@ -110,6 +110,7 @@ impl fmt::Debug for CallbackRelayRequest {
 #[derive(Clone, PartialEq, Eq)]
 pub struct ValidatedCallbackUrl {
     pub port: u16,
+    path: String,
     raw_query: String,
 }
 
@@ -125,7 +126,7 @@ impl fmt::Debug for ValidatedCallbackUrl {
 impl ValidatedCallbackUrl {
     /// Safe target display string without query parameters.
     pub fn safe_target(&self) -> String {
-        format!("http://127.0.0.1:{}/auth/callback", self.port)
+        format!("http://127.0.0.1:{}{}", self.port, self.path)
     }
 }
 
@@ -197,6 +198,80 @@ pub fn validate_callback_url(raw: &str) -> Result<ValidatedCallbackUrl, &'static
 
     Ok(ValidatedCallbackUrl {
         port,
+        path: "/auth/callback".to_string(),
+        raw_query: query.to_string(),
+    })
+}
+
+const INVALID_GENERIC_CALLBACK_MSG: &str = "Invalid OAuth callback URL. Expected http://localhost:<port>/... or http://127.0.0.1:<port>/... with code= parameter.";
+
+/// Validate a generic loopback OAuth callback URL (for OMP / Codex / Anthropic / Google / headless
+/// terminal flows). Allows `http://127.0.0.1:<port>` or `http://localhost:<port>` over high ports
+/// (`>= 1024`), excluding Eva's own server bind port, and standard callback paths.
+pub fn validate_generic_loopback_callback(
+    raw: &str,
+    blocked_port: Option<u16>,
+) -> Result<ValidatedCallbackUrl, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 {
+        return Err(INVALID_GENERIC_CALLBACK_MSG);
+    }
+    if !trimmed.is_ascii()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'#' || b == b'\\')
+    {
+        return Err(INVALID_GENERIC_CALLBACK_MSG);
+    }
+    let after_prefix = trimmed
+        .strip_prefix("http://127.0.0.1:")
+        .or_else(|| trimmed.strip_prefix("http://localhost:"))
+        .ok_or(INVALID_GENERIC_CALLBACK_MSG)?;
+
+    let Some((port_str, after_port)) = after_prefix.split_once('/') else {
+        return Err(INVALID_GENERIC_CALLBACK_MSG);
+    };
+    if port_str.is_empty()
+        || port_str.len() > 5
+        || port_str.starts_with('0')
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(INVALID_GENERIC_CALLBACK_MSG);
+    }
+    let port: u16 = port_str
+        .parse::<u16>()
+        .ok()
+        .filter(|&p| p >= 1024 && blocked_port != Some(p))
+        .ok_or(INVALID_GENERIC_CALLBACK_MSG)?;
+
+    let Some((path_raw, query)) = after_port.split_once('?') else {
+        return Err(INVALID_GENERIC_CALLBACK_MSG);
+    };
+    let normalized_path = format!("/{path_raw}");
+    if !matches!(
+        normalized_path.as_str(),
+        "/" | "/callback"
+            | "/auth/callback"
+            | "/oauth2callback"
+            | "/oauth/callback"
+            | "/auth/complete"
+            | "/login/callback"
+    ) || query.is_empty()
+    {
+        return Err(INVALID_GENERIC_CALLBACK_MSG);
+    }
+
+    let has_code = query.split('&').any(|pair| {
+        pair.split_once('=')
+            .is_some_and(|(k, v)| k == "code" && !v.is_empty())
+    });
+    if !has_code {
+        return Err(INVALID_GENERIC_CALLBACK_MSG);
+    }
+
+    Ok(ValidatedCallbackUrl {
+        port,
+        path: normalized_path,
         raw_query: query.to_string(),
     })
 }
@@ -285,8 +360,8 @@ pub async fn relay_callback_loopback(
         .map_err(|_| RelayError::Unreachable { port })?;
 
     let request = format!(
-        "GET /auth/callback?{} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nUser-Agent: eva-d\r\n\r\n",
-        validated.raw_query
+        "GET {}?{} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nUser-Agent: eva-d\r\n\r\n",
+        validated.path, validated.raw_query
     );
     let rem = deadline.saturating_duration_since(Instant::now());
     if rem.is_zero() {
@@ -525,7 +600,57 @@ fn check_signed_in(freehand_home: &Path) -> bool {
     chatgpt_auth_file_exists(freehand_home)
 }
 
-/// Mount `POST /api/local/freehand/connection` and `POST /api/local/freehand/callback-relay`.
+pub async fn api_oauth_callback_relay(
+    State(st): State<FreehandAuthRelayState>,
+    headers: HeaderMap,
+    Json(body): Json<CallbackRelayRequest>,
+) -> Response {
+    let actor = match check_owner(&st.cfg, &headers) {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    let own_port = st
+        .cfg
+        .server
+        .bind
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok());
+    let validated = match validate_generic_loopback_callback(&body.url, own_port) {
+        Ok(v) => v,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": msg, "code": "invalid_callback_url" })),
+            )
+                .into_response();
+        }
+    };
+    let status = match relay_callback_loopback(&validated, CALLBACK_RELAY_TIMEOUT).await {
+        Ok(code) => code,
+        Err(err) => {
+            let (code, message) = err.to_plain_message();
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": message, "code": code })),
+            )
+                .into_response();
+        }
+    };
+    st.db.append_audit(
+        &actor,
+        "oauth_callback_relay",
+        &format!("target={} status={status}", validated.safe_target()),
+    );
+    Json(json!({
+        "ok": true,
+        "status": status,
+        "target": validated.safe_target(),
+        "message": "Delivered OAuth callback to local listener.",
+    }))
+    .into_response()
+}
+
+/// Mount `POST /api/local/freehand/connection`, `/api/local/freehand/callback-relay`, and `/api/local/oauth/relay-callback`.
 pub fn routes<S: Clone + Send + Sync + 'static>(cfg: Arc<EvaConfig>, db: EvaDb) -> Router<S> {
     routes_with_state(FreehandAuthRelayState::new(cfg, db))
 }
@@ -541,6 +666,10 @@ pub fn routes_with_state<S: Clone + Send + Sync + 'static>(
         .route(
             "/api/local/freehand/callback-relay",
             post(api_freehand_callback_relay),
+        )
+        .route(
+            "/api/local/oauth/relay-callback",
+            post(api_oauth_callback_relay),
         )
         .with_state(state)
 }
@@ -866,5 +995,49 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generic_oauth_loopback_relay_validation_enforces_strict_bounds() {
+        assert!(validate_generic_loopback_callback(
+            "http://localhost:1455/auth/callback?code=abc123&state=xyz",
+            Some(4399),
+        )
+        .is_ok());
+        assert!(validate_generic_loopback_callback(
+            "http://127.0.0.1:8085/oauth2callback?code=google_code",
+            Some(4399),
+        )
+        .is_ok());
+        assert!(validate_generic_loopback_callback(
+            "https://localhost:1455/callback?code=abc",
+            Some(4399),
+        )
+        .is_err());
+        assert!(validate_generic_loopback_callback(
+            "http://169.254.169.254:1455/callback?code=abc",
+            Some(4399),
+        )
+        .is_err());
+        assert!(validate_generic_loopback_callback(
+            "http://127.0.0.1:4399/callback?code=abc",
+            Some(4399),
+        )
+        .is_err());
+        assert!(validate_generic_loopback_callback(
+            "http://localhost:80/callback?code=abc",
+            Some(4399),
+        )
+        .is_err());
+        assert!(validate_generic_loopback_callback(
+            "http://localhost:1455/callback?state=only",
+            Some(4399),
+        )
+        .is_err());
+        assert!(validate_generic_loopback_callback(
+            "http://localhost:1455/callback?code=abc\r\nX-Injected: 1",
+            Some(4399),
+        )
+        .is_err());
     }
 }

@@ -194,6 +194,13 @@ const ASSETS: &[(&str, Asset)] = &[
         },
     ),
     (
+        "ui/secrets.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/secrets.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
         "ui/view-chat.js",
         Asset {
             bytes: include_bytes!("../web/ui/view-chat.js"),

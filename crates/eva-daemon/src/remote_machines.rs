@@ -192,7 +192,7 @@ impl RemoteMachineClient for SshRemoteMachineClient {
 pub(crate) fn ssh_probe_argv(
     eva_home: &Path,
     machine: &MachineSummary,
-    remote_cmd: &'static str,
+    remote_cmd: &str,
 ) -> Result<Vec<String>, String> {
     let mut argv = Machines::new(eva_home, SystemHost::new())
         .batch_ssh_argv(&machine.target)
@@ -215,10 +215,18 @@ pub(crate) fn ssh_probe_argv(
     Ok(argv)
 }
 
-fn run_ssh_probe(machine: &MachineSummary, remote_cmd: &'static str) -> Result<String, String> {
+fn run_ssh_probe(machine: &MachineSummary, remote_cmd: &str) -> Result<String, String> {
+    run_ssh_probe_at(&default_data_dir(), machine, remote_cmd)
+}
+
+fn run_ssh_probe_at(
+    eva_home: &Path,
+    machine: &MachineSummary,
+    remote_cmd: &str,
+) -> Result<String, String> {
     // The same data folder the saved machines were listed from: the routes that call this
     // resolve it with `default_data_dir()` too.
-    let argv = ssh_probe_argv(&default_data_dir(), machine, remote_cmd)?;
+    let argv = ssh_probe_argv(eva_home, machine, remote_cmd)?;
 
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]);
@@ -288,6 +296,118 @@ fn run_ssh_probe(machine: &MachineSummary, remote_cmd: &'static str) -> Result<S
         return Err(format!("Could not reach '{}': {detail}", machine.label));
     }
     Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
+}
+
+fn validate_remote_folder_arg(raw: Option<&str>) -> Result<String, String> {
+    let trimmed = raw.unwrap_or("").trim();
+    if trimmed.is_empty() || trimmed == "~" {
+        return Ok(String::new());
+    }
+    if trimmed.len() > 1024
+        || !trimmed.is_ascii()
+        || trimmed.bytes().any(|b| {
+            b.is_ascii_control()
+                || matches!(
+                    b,
+                    b';' | b'|' | b'&' | b'$' | b'`' | b'(' | b')' | b'<' | b'>' | b'\'' | b'"' | b'\\' | b'*' | b'?'
+                )
+        })
+    {
+        return Err("Invalid remote folder path.".to_string());
+    }
+    if trimmed.split('/').any(|seg| seg == "..") {
+        return Err("Remote folder path cannot contain '..'.".to_string());
+    }
+    if !trimmed.starts_with('/') && !trimmed.starts_with("~/") {
+        return Err("Remote folder path must start with '/' or '~/'.".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_remote_folders_output(raw: &str, machine_label: &str) -> Result<Value, String> {
+    let mut home_dir = String::new();
+    let mut cur_path = String::new();
+    let mut entries = Vec::new();
+    let mut truncated = false;
+
+    for line in raw.lines() {
+        if let Some(h) = line.strip_prefix("===HOME===") {
+            home_dir = h.trim().to_string();
+        } else if let Some(p) = line.strip_prefix("===PATH===") {
+            cur_path = p.trim().to_string();
+        } else if line == "===TRUNCATED===" {
+            truncated = true;
+        } else if let Some(rest) = line.strip_prefix("===ENTRY===") {
+            let mut parts = rest.splitn(3, '\t');
+            let git_flag = parts.next().unwrap_or("0") == "1";
+            let name = parts.next().unwrap_or("").to_string();
+            let path = parts.next().unwrap_or("").to_string();
+            if !name.is_empty() && !path.is_empty() {
+                entries.push((name, path, git_flag));
+            }
+        }
+    }
+    if cur_path.is_empty() {
+        return Err(format!("Could not list folders on '{machine_label}'."));
+    }
+    entries.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+    let folders: Vec<Value> = entries
+        .into_iter()
+        .map(|(name, path, is_repo)| {
+            json!({
+                "name": name,
+                "path": path,
+                "is_repo": is_repo,
+                "is_project": false,
+            })
+        })
+        .collect();
+
+    let parent = if !home_dir.is_empty() && cur_path == home_dir {
+        Value::Null
+    } else if cur_path.len() > 1 {
+        match cur_path.rsplit_once('/') {
+            Some(("", _)) => json!("/"),
+            Some((p, _)) if !home_dir.is_empty() && p.starts_with(&home_dir) => json!(p),
+            Some(_) => Value::Null,
+            None => Value::Null,
+        }
+    } else {
+        Value::Null
+    };
+
+    Ok(json!({
+        "path": cur_path,
+        "parent": parent,
+        "folders": folders,
+        "truncated": truncated,
+        "machine": machine_label,
+    }))
+}
+
+/// List non-hidden directories inside a paired SSH machine's home directory (read-only).
+pub(crate) fn list_remote_folders(
+    eva_home: &Path,
+    machine_label: &str,
+    raw_path: Option<&str>,
+) -> Result<Value, String> {
+    let saved = Machines::new(eva_home, SystemHost::new()).list();
+    let machine = saved
+        .into_iter()
+        .find(|m| {
+            m.label.eq_ignore_ascii_case(machine_label.trim())
+                || m.target.eq_ignore_ascii_case(machine_label.trim())
+        })
+        .ok_or_else(|| format!("Unknown machine '{}'; pair it first.", machine_label.trim()))?;
+
+    let validated = validate_remote_folder_arg(raw_path)?;
+    // Pure POSIX read-only listing bounded at 500 directories under $HOME.
+    let probe = format!(
+        "sh -c 'REQ=\"{}\"; H=$(cd \"$HOME\" && pwd -P); if [ -z \"$REQ\" ]; then T=\"$H\"; elif [ \"${{REQ#~/}}\" != \"$REQ\" ]; then T=\"$H/${{REQ#~/}}\"; else T=\"$REQ\"; fi; T=$(cd \"$T\" 2>/dev/null && pwd -P || echo \"$H\"); case \"$T\" in \"$H\"|\"$H\"/*) ;; *) T=\"$H\";; esac; printf \"===HOME===%s\\n===PATH===%s\\n\" \"$H\" \"$T\"; N=0; for d in \"$T\"/*; do [ -d \"$d\" ] || continue; b=$(basename \"$d\"); case \"$b\" in .*) continue;; esac; N=$((N+1)); if [ \"$N\" -gt 500 ]; then printf \"===TRUNCATED===\\n\"; break; fi; g=0; [ -e \"$d/.git\" ] && g=1; printf \"===ENTRY===%s\\t%s\\t%s\\n\" \"$g\" \"$b\" \"$d\"; done'",
+        validated
+    );
+    let stdout = run_ssh_probe_at(eva_home, &machine, &probe)?;
+    parse_remote_folders_output(&stdout, &machine.label)
 }
 
 /// Parse the delimited output of `REMOTE_FACTORIES_PROBE` into deduplicated `RemoteFactoryItem`s.

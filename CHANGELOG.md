@@ -6,6 +6,34 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-14
+
+Unified model routing across agents, folder-boundary sandboxing by default, opt-in workspace memory, pasted secrets protection, and a redesigned **Chat · Work · Build** workspace.
+
+### Added
+
+- **Unified Model Router & Account Hub**: **Models** now unifies signed-in vendor accounts (Codex/ChatGPT, Claude Code, OMP, FreeHand), local inference engines, and shared API connections (OpenRouter and OpenAI-compatible providers with vault-backed key injection across harnesses) with one default router, a 3-step provider wizard, per-machine coding agent defaults, and one-click batteries installation.
+- **OMP-Style OAuth & Headless Link Relay**: Added loopback OAuth callback relay (`POST /api/local/oauth/relay-callback`) and headless terminal sign-in flows so CLI and browser OAuth sign-ins work seamlessly when headless or remote.
+- **Local Models & Inference Engine Hub**: Dedicated **Local Models & Engines** tab exposing engine installation/status, download progress/cancellation, and one-click local server start/stop.
+- **Folder-Boundary Sandbox by Default**: Work sessions enforce folder boundaries by default (`folder_sandbox: true`); reading files outside the workspace prompts for **Approve once**, **Allow for this session**, or **Skip** (sensitive credential paths remain blocked from session-wide allowlists).
+- **4-Step Build Studio & Embedded Watch**: **Build** pairs a **Factories | Watch | Proof Ledger** workspace with a 4-step studio (*Project & folder → Purpose & planner model → Execution & proof rules → Review & confirm*) and blueprint planning context.
+- **Opt-In Global & Folder Memory**: Added privacy-first global and folder-scoped SQLite FTS5 memory (`eva_memory_*` MCP tools and **Settings → Memory & Best Practices**), paired SSH remote folder browsing, optional AWS NeptuneMemory catalog integration, and MIT-licensed `eva-memory-practices` guidance — all off by default until enabled.
+- **Pasted Secrets Protection & Broadened Secret Scanning**: Added OMP-style in-memory session secret vaulting (`$$<KIND>_<HEX8>:L$$`) across Chat, Work, and Memory composers, broadened provider/token detection (Google/Vertex `AIza...` & `ya29.`, OpenAI/Anthropic/OpenRouter `sk-`, GitHub, GitLab, Hugging Face, Stripe, AWS, JWT, PEM), local execution tool restore/scrub hooks, and **Settings → Safety & Sandbox** controls (`Auto` / `On` / `Off`, tool restoration toggle, and vault clear).
+
+### Changed
+
+- **Distinct Chat, Work & Build Modes**: Top-left mode switcher switches cleanly between **Chat** (folder-free default layout with pinned threads and collapsible project chats), **Work** (projects, folder sandbox indicator, an enlarged 2-column session launcher, and live **Watch** tab), and **Build** (code factories, embedded watch, and proofs).
+- **Modern Surface Tokens & Accessible Controls**: Updated warm obsidian charcoal dark and warm paper light themes, custom themed dropdown popovers, step wizards, an enlarged folder picker dialog with SSH device switching, collapsible sidebar, and categorized **Settings** with left navigation.
+- **Humanized Navigation & Copy**: Replaced internal lane/harness terminology in Chat, Models, and Settings with clearer task-focused labels.
+
+### Fixed
+
+- Codex Work and Chat sessions outside a `.git` repository now pass `--skip-git-repo-check` cleanly instead of failing before confirmation.
+- Shared OpenRouter/OpenAI-compatible providers sync cross-agent defaults and pass API keys cleanly into OMP Chat/Work and Eva Native sessions.
+- Enabling global memory now activates the `global` scope consistently instead of continuing to display `Off`.
+
+**Updating a bundle?** [Back up your data and update all four tools together](docs/maintenance.md). Restart the daemon and run `eva service status`.
+
 ## [0.19.0] - 2026-12-14
 
 Choose which account answers your next message. Keep **Agent default** to use your usual setup.

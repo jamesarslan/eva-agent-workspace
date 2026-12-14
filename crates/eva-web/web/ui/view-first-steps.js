@@ -346,7 +346,7 @@ function buildEngineChoices(harnessSettings, engineSaving, onSelectChatEngine) {
   ];
   return el(
     "div",
-    { class: "first-steps-engine-choices", attrs: { role: "group", "aria-label": "Who answers in Chat" } },
+    { class: "first-steps-engine-choices", attrs: { role: "group", "aria-label": "Chat model & provider" } },
     choices.map((agent) => el("button", {
       class: "btn sm" + (active === agent.id ? " primary" : ""),
       type: "button",
@@ -770,7 +770,7 @@ export function renderFirstSteps(
     buildStepCard({
       number: nextNumber(),
       id: "model",
-      title: "Who answers in Chat",
+      title: "Chat model & provider",
       stepState: steps.model.state,
       bodyNodes: modelBody,
     }),

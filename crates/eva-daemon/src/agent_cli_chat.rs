@@ -1303,8 +1303,27 @@ struct CliInvocationOutcome {
     cancelled: bool,
 }
 
+fn is_inside_git_repo(dir: &Path) -> bool {
+    dir.ancestors().any(|p| p.join(".git").exists())
+}
+
+fn apply_codex_cwd_flags(engine: CliAgentKind, ws_path: &Path, argv: &mut Vec<String>) {
+    if engine == CliAgentKind::Codex
+        && !is_inside_git_repo(ws_path)
+        && !argv.iter().any(|x| x == "--skip-git-repo-check")
+    {
+        if argv.last().map(String::as_str) == Some("-") {
+            let pos = argv.len() - 1;
+            argv.insert(pos, "--skip-git-repo-check".to_string());
+        } else {
+            argv.push("--skip-git-repo-check".to_string());
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn invoke_cli_once(
+    db: &EvaDb,
     engine: CliAgentKind,
     selected: Option<&crate::agent_profiles::Selected>,
     bin: &Path,
@@ -1317,10 +1336,26 @@ fn invoke_cli_once(
     cancel: &AtomicBool,
 ) -> Result<CliInvocationOutcome, String> {
     let (mut argv, stdin_payload) = build_cli_command_args(engine, bin, mode, work_level, prompt);
+    apply_codex_cwd_flags(engine, ws_path, &mut argv);
     let mut cmd = Command::new(bin);
     if let Some(selected) = selected {
         selected.bind(&mut cmd)?;
         selected.apply_model(&mut argv)?;
+    } else if engine == CliAgentKind::Omp {
+        if let Some(sp) = crate::local::active_shared_provider(db) {
+            let model_arg = crate::local::shared_provider_preset_id(&sp);
+            if !model_arg.is_empty() {
+                argv.push("--model".to_string());
+                argv.push(model_arg);
+            }
+            if let Some(key) = crate::local::resolve_shared_provider_key(db, &sp.vault_slot) {
+                if sp.provider == "openrouter" {
+                    cmd.env("OPENROUTER_API_KEY", key);
+                } else {
+                    cmd.env("OPENAI_API_KEY", key);
+                }
+            }
+        }
     }
     if cancel.load(Ordering::Relaxed) {
         return Err(STOPPED_ERR.to_string());
@@ -1565,7 +1600,7 @@ pub fn run_agent_cli_turn(
     );
 
     let mut outcome = invoke_cli_once(
-        engine, ctx.selected.as_deref(), &bin, &ws_path, &mode, work_level, &prompt, progress, on_delta, cancel,
+        db, engine, ctx.selected.as_deref(), &bin, &ws_path, &mode, work_level, &prompt, progress, on_delta, cancel,
     )?;
 
     if outcome.cancelled {
@@ -1618,6 +1653,7 @@ pub fn run_agent_cli_turn(
                             .block_on(selected.recheck())?;
                     }
                     let follow_up = invoke_cli_once(
+                        db,
                         engine,
                         ctx.selected.as_deref(),
                         &bin,
@@ -1918,5 +1954,30 @@ mod tests {
         );
         let parsed = CliStreamParser::parse_stream(CliAgentKind::Omp, ndjson);
         assert_eq!(parsed.tool_outputs, vec!["Saved /tmp/cube.png"]);
+    }
+
+    #[test]
+    fn codex_chat_adds_skip_git_repo_check_outside_git_repos() {
+        let root = std::env::temp_dir().join(format!("eva_cli_codex_{}", uuid::Uuid::new_v4().simple()));
+        let plain = root.join("plain");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+
+        let bin = PathBuf::from("codex");
+        let (mut argv_plain, _) =
+            build_cli_command_args(CliAgentKind::Codex, &bin, "plan", eva_worklevel::WorkLevel::Safe, "hi");
+        apply_codex_cwd_flags(CliAgentKind::Codex, &plain, &mut argv_plain);
+        assert_eq!(
+            argv_plain,
+            vec!["exec", "--json", "--sandbox", "read-only", "--skip-git-repo-check", "-"]
+        );
+
+        let (mut argv_repo, _) =
+            build_cli_command_args(CliAgentKind::Codex, &bin, "plan", eva_worklevel::WorkLevel::Safe, "hi");
+        apply_codex_cwd_flags(CliAgentKind::Codex, &repo, &mut argv_repo);
+        assert_eq!(argv_repo, vec!["exec", "--json", "--sandbox", "read-only", "-"]);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

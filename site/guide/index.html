@@ -54,37 +54,37 @@
     </nav>
     <article class="article">
       <section id="install">
-        <div class="eyebrow"><i></i> Setup guide &nbsp;/&nbsp; v0.19.0</div>
+        <div class="eyebrow"><i></i> Setup guide &nbsp;/&nbsp; v0.20.0</div>
         <h1>Install Eva</h1>
         <p class="lead">Start on the computer that holds your code. Choose a method below, then try the demo. Already set up? <a href="#sign-ins">Choose who answers in Chat</a>.</p>
         <div class="methods">
           <details name="platform" id="macos">
             <summary>macOS <span>Apple silicon or Intel</span></summary>
-            <p>Check <strong>About This Mac</strong>. Save the archive for <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.19.0/eva-0.19.0-macos-aarch64.tar.gz">Apple silicon</a> or <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.19.0/eva-0.19.0-macos-x86_64.tar.gz">Intel Mac</a> in an empty folder. Open a terminal there as a regular user.</p>
-            <pre class="copyable"><code>shasum -a 256 eva-0.19.0-macos-*.tar.gz</code></pre>
-            <p>Compare the hash with your filename in <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.19.0/SHA256SUMS">SHA256SUMS</a>. Only continue if they match. The binaries are unsigned. The installer clears the quarantine mark on the copies it installs.</p>
-            <pre class="copyable"><code>tar -xzf eva-0.19.0-macos-*.tar.gz
-cd eva-0.19.0-macos-*/
+            <p>Check <strong>About This Mac</strong>. Save the archive for <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.20.0/eva-0.20.0-macos-aarch64.tar.gz">Apple silicon</a> or <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.20.0/eva-0.20.0-macos-x86_64.tar.gz">Intel Mac</a> in an empty folder. Open a terminal there as a regular user.</p>
+            <pre class="copyable"><code>shasum -a 256 eva-0.20.0-macos-*.tar.gz</code></pre>
+            <p>Compare the hash with your filename in <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.20.0/SHA256SUMS">SHA256SUMS</a>. Only continue if they match. The binaries are unsigned. The installer clears the quarantine mark on the copies it installs.</p>
+            <pre class="copyable"><code>tar -xzf eva-0.20.0-macos-*.tar.gz
+cd eva-0.20.0-macos-*/
 ./install.sh</code></pre>
             <a class="more" href="#setup">Start the service →</a>
           </details>
           <details name="platform" id="linux">
             <summary>Linux <span>x86_64 or ARM64</span></summary>
-            <p>Run <code>uname -m</code>. Save the archive for <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.19.0/eva-0.19.0-linux-x86_64.tar.gz">x86_64</a> or <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.19.0/eva-0.19.0-linux-aarch64.tar.gz">aarch64</a> in an empty folder. Open a terminal there as a regular user.</p>
-            <pre class="copyable"><code>sha256sum eva-0.19.0-linux-*.tar.gz</code></pre>
-            <p>Compare the hash with your filename in <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.19.0/SHA256SUMS">SHA256SUMS</a>. These builds are unsigned. Only continue if the hashes match.</p>
-            <pre class="copyable"><code>tar -xzf eva-0.19.0-linux-*.tar.gz
-cd eva-0.19.0-linux-*/
+            <p>Run <code>uname -m</code>. Save the archive for <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.20.0/eva-0.20.0-linux-x86_64.tar.gz">x86_64</a> or <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.20.0/eva-0.20.0-linux-aarch64.tar.gz">aarch64</a> in an empty folder. Open a terminal there as a regular user.</p>
+            <pre class="copyable"><code>sha256sum eva-0.20.0-linux-*.tar.gz</code></pre>
+            <p>Compare the hash with your filename in <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.20.0/SHA256SUMS">SHA256SUMS</a>. These builds are unsigned. Only continue if the hashes match.</p>
+            <pre class="copyable"><code>tar -xzf eva-0.20.0-linux-*.tar.gz
+cd eva-0.20.0-linux-*/
 ./install.sh</code></pre>
             <a class="more" href="#setup">Start the service →</a>
           </details>
           <details name="platform" id="windows">
             <summary>Windows <span>x64 · PowerShell</span></summary>
-            <p>Save the <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.19.0/eva-0.19.0-windows-x86_64.zip">Windows x64 ZIP</a> in an empty folder. Open PowerShell there as a regular user.</p>
-            <pre class="copyable"><code>(Get-FileHash .\eva-0.19.0-windows-x86_64.zip -Algorithm SHA256).Hash</code></pre>
-            <p>Compare the hash with your filename in <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.19.0/SHA256SUMS">SHA256SUMS</a>, ignoring uppercase and lowercase. These builds are unsigned. Only continue if the hashes match.</p>
-            <pre class="copyable"><code>Expand-Archive .\eva-0.19.0-windows-x86_64.zip .
-Set-Location .\eva-0.19.0-windows-x86_64
+            <p>Save the <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.20.0/eva-0.20.0-windows-x86_64.zip">Windows x64 ZIP</a> in an empty folder. Open PowerShell there as a regular user.</p>
+            <pre class="copyable"><code>(Get-FileHash .\eva-0.20.0-windows-x86_64.zip -Algorithm SHA256).Hash</code></pre>
+            <p>Compare the hash with your filename in <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.20.0/SHA256SUMS">SHA256SUMS</a>, ignoring uppercase and lowercase. These builds are unsigned. Only continue if the hashes match.</p>
+            <pre class="copyable"><code>Expand-Archive .\eva-0.20.0-windows-x86_64.zip .
+Set-Location .\eva-0.20.0-windows-x86_64
 .\install.ps1 -DryRun</code></pre>
             <p>Check where Eva will go, then install it for your Windows account.</p>
             <pre class="copyable"><code>.\install.ps1</code></pre>
@@ -96,7 +96,7 @@ Set-Location .\eva-0.19.0-windows-x86_64
           <details name="platform" id="docker">
             <summary>Docker <span>Linux AMD64 or ARM64</span></summary>
             <p>Use a separate workspace with a persistent data volume. This container has its own files. To use your host’s projects and tools, read about <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/hosting.md#use-the-tools-already-installed-on-the-server-server-mode">server mode</a> first.</p>
-            <pre class="copyable"><code>docker run -d --name eva -p 127.0.0.1:4310:4310 -v eva-data:/data ghcr.io/jamesarslan/eva-agent-workspace:0.19.0</code></pre>
+            <pre class="copyable"><code>docker run -d --name eva -p 127.0.0.1:4310:4310 -v eva-data:/data ghcr.io/jamesarslan/eva-agent-workspace:0.20.0</code></pre>
             <p>Once the container starts, request a one-time sign-in code.</p>
             <pre class="copyable"><code>docker exec -it eva eva connect</code></pre>
             <p>Open <code>http://127.0.0.1:4310</code> on this computer and paste the code. The service is already running. For later commands, replace <code>eva</code> with <code>docker exec -it eva eva</code>.</p>
@@ -104,15 +104,15 @@ Set-Location .\eva-0.19.0-windows-x86_64
           </details>
           <details name="platform" id="source">
             <summary>From source <span>Git and stable Rust</span></summary>
-            <p>Build the release from Git. Omit <code>--branch v0.19.0</code> to try the latest development branch.</p>
-            <pre class="copyable"><code>git clone --depth 1 --branch v0.19.0 https://github.com/jamesarslan/eva-agent-workspace.git
+            <p>Build the release from Git. Omit <code>--branch v0.20.0</code> to try the latest development branch.</p>
+            <pre class="copyable"><code>git clone --depth 1 --branch v0.20.0 https://github.com/jamesarslan/eva-agent-workspace.git
 cd eva-agent-workspace
 cargo build --workspace --locked</code></pre>
             <p>For the commands below, use <code>./target/debug/eva</code> in place of <code>eva</code> or add the build folder to your PATH.</p>
             <a class="more" href="#setup">Start the service →</a>
           </details>
         </div>
-        <p class="subtle">The native installers check the included file hashes and install in your personal bin folder. <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.19.0">All downloads ↗</a></p>
+        <p class="subtle">The native installers check the included file hashes and install in your personal bin folder. <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.20.0">All downloads ↗</a></p>
       </section>
       <section id="setup">
         <h2>Start the service</h2>
@@ -175,7 +175,7 @@ eva setup token --copy</code></pre>
         <p>Requests depend on the tool and its settings. If a request appears in Work, review the exact command. Choose <strong>Approve</strong> to allow it once or <strong>Deny</strong> to refuse it. Check the answer against the test file. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/work.md">Work controls and permissions</a>.</p>
         <p>Use the session preview in Work to check the current task. A session keeps its account. To use another one, start a new session. <a href="#today">Find requests in Today →</a></p>
         <h3>Using an API connection instead?</h3>
-        <p>A named <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.19.0/docs/model-connections.md">OpenRouter Free connection</a> is a separate Work option for OMP or FreeHand. In Chat, choose the project and connection, then <strong>Review in Work</strong>. Eva brings your draft into Work. Earlier messages stay in Chat. Starting the session sends your draft.</p>
+        <p>A named <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.20.0/docs/model-connections.md">OpenRouter Free connection</a> is a separate Work option for OMP or FreeHand. In Chat, choose the project and connection, then <strong>Review in Work</strong>. Eva brings your draft into Work. Earlier messages stay in Chat. Starting the session sends your draft.</p>
         <p>Named FreeHand sessions require Turbo and <strong>Experienced engineer</strong>. FreeHand can run commands without asking.</p>
       </section>
       <section id="checks">

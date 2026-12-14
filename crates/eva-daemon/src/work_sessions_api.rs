@@ -207,6 +207,37 @@ async fn api_presets(State(st): State<WorkSessionsApiState>, headers: HeaderMap)
                 auto.detail = "Eva can try the next model in Settings if the first one cannot answer.".into();
             }
             report.presets.extend(native);
+            for (index, sp) in crate::local::list_shared_providers(&st.manager.db)
+                .into_iter()
+                .filter(|p| p.enabled)
+                .enumerate()
+            {
+                let preset_id = crate::local::shared_provider_preset_id(&sp);
+                let effort = sp.reasoning_effort.trim();
+                let label = if effort.is_empty() || effort.eq_ignore_ascii_case("auto") {
+                    format!("{} · {}", sp.label, sp.model)
+                } else {
+                    format!("{} · {} ({})", sp.label, sp.model, effort)
+                };
+                report.presets.push(eva_local::presets::HarnessPreset {
+                    id: format!("shared:{}", sp.id),
+                    name: preset_id.clone(),
+                    label,
+                    harness: "omp".into(),
+                    source: "shared_provider".into(),
+                    provider: Some(sp.provider.clone()),
+                    model: Some(sp.model.clone()),
+                    thinking_level: if effort.is_empty() {
+                        None
+                    } else {
+                        Some(effort.to_string())
+                    },
+                    auth_kind: Some("api_key".into()),
+                    ready: true,
+                    active: index == 0,
+                    detail: "Shared model connection available across coding agents.".into(),
+                });
+            }
             let mut body = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
             if let Some(obj) = body.as_object_mut() {
                 if let Ok(Value::Object(connections)) = st.manager.accounts.describe().await {
@@ -309,6 +340,7 @@ async fn api_list_work_sessions(
                     "folder": p.folder,
                     "shown": p.shown,
                     "sandbox_enabled": p.sandbox_enabled,
+                    "folder_sandbox": true,
                     "folder_exists": p.folder_exists,
                     "chats": p.chats,
                     "last_chat_at": p.last_chat_at,
@@ -1012,6 +1044,8 @@ mod tests {
                 options: vec!["Approve Once".into(), "Deny".into()],
                 irreversible: true,
                 reason: "Force-pushing git history requires human approval.".into(),
+                outside_folder: false,
+                session_allow_key: None,
                 created_at: now_iso(),
             },
         );

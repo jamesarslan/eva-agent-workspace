@@ -1,0 +1,364 @@
+// Ephemeral pasted-secret guard & reversible lock-placeholder handling (OMP-style).
+// Raw secrets remain strictly in-memory inside this tab (never persisted to browser storage)
+// and are replaced at paste time with `$$<KIND>_<HEX8>:L$$` placeholders.
+
+import { fetchSecretsConfig, obfuscatePastedSecrets } from "./api.js";
+import { clear, el } from "./dom.js";
+
+let cachedSecretsConfig = {
+  mode: "auto",
+  restore_in_tools: true,
+  vaulted_count: 0,
+  loaded: false,
+};
+
+const sessionSecrets = new Map();
+
+export function getCachedSecretsConfig() {
+  return cachedSecretsConfig;
+}
+
+export function getCachedSecretsMode() {
+  return cachedSecretsConfig.mode || "auto";
+}
+
+export function setCachedSecretsConfig(next) {
+  if (!next || typeof next !== "object") return cachedSecretsConfig;
+  cachedSecretsConfig = {
+    mode: ["auto", "on", "off"].includes(String(next.mode || "").toLowerCase())
+      ? String(next.mode).toLowerCase()
+      : "auto",
+    restore_in_tools: next.restore_in_tools !== false,
+    vaulted_count: Number(next.vaulted_count || 0),
+    loaded: true,
+  };
+  return cachedSecretsConfig;
+}
+
+export async function loadSecretsConfig() {
+  if (typeof fetch !== "function") return cachedSecretsConfig;
+  try {
+    const cfg = await fetchSecretsConfig();
+    if (cfg) setCachedSecretsConfig(cfg);
+  } catch (_err) {
+    // Older daemon or preview without secrets endpoint keeps safe default "auto".
+  }
+  return cachedSecretsConfig;
+}
+
+function fnv1aHex8(str) {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < str.length; i += 1) {
+    hash ^= str.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).toUpperCase().padStart(8, "0");
+}
+
+function isBoundaryBefore(text, idx) {
+  if (idx <= 0) return true;
+  return !/[A-Za-z0-9_-]/.test(text[idx - 1]);
+}
+
+function isPlaceholderVal(val) {
+  const s = String(val || "").trim();
+  if (!s) return true;
+  if (
+    s.startsWith("$$") ||
+    s.startsWith("${") ||
+    s.startsWith("<") ||
+    s.startsWith("[REDACTED") ||
+    /^[*.•]+$/.test(s) ||
+    /^\$[A-Za-z0-9_]+$/.test(s)
+  ) {
+    return true;
+  }
+  return ["redacted", "changeme", "example", "placeholder", "none", "null", "false", "true"].includes(
+    s.toLowerCase(),
+  );
+}
+
+function findLockRanges(text) {
+  const ranges = [];
+  const rx = /\$\$[^$\n]{1,92}\$\$/g;
+  let m;
+  while ((m = rx.exec(text)) !== null) {
+    ranges.push([m.index, m.index + m[0].length]);
+  }
+  return ranges;
+}
+
+function overlapsRange(start, end, ranges) {
+  return ranges.some(([rs, re]) => start < re && end > rs);
+}
+
+const PREFIX_PATTERNS = [
+  { rx: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g, kind: "PRIVATE_KEY", label: "Private key block", boundary: false },
+  { rx: /\bBearer\s+eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}/g, kind: "JWT", label: "JWT Bearer token", boundary: false },
+  { rx: /\beyJhbGciOi[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}/g, kind: "JWT", label: "JWT token", boundary: false },
+  { rx: /sk-or-v1-[A-Za-z0-9_-]{8,}/g, kind: "OPENROUTER_KEY", label: "OpenRouter API key", boundary: true },
+  { rx: /sk-ant-[A-Za-z0-9_-]{8,}/g, kind: "ANTHROPIC_KEY", label: "Anthropic API key", boundary: true },
+  { rx: /sk-proj-[A-Za-z0-9_-]{10,}/g, kind: "OPENAI_KEY", label: "OpenAI API key", boundary: true },
+  { rx: /sk-svcacct-[A-Za-z0-9_-]{10,}/g, kind: "OPENAI_KEY", label: "OpenAI service key", boundary: true },
+  { rx: /sk-(?:live|test)[A-Za-z0-9_-]{10,}/g, kind: "API_KEY", label: "API secret key", boundary: true },
+  { rx: /sk-[A-Za-z0-9_-]{16,}/g, kind: "API_KEY", label: "API secret key (sk-)", boundary: true },
+  { rx: /AIza[0-9A-Za-z_-]{20,}/g, kind: "GOOGLE_KEY", label: "Google / Vertex API key", boundary: true },
+  { rx: /ya29\.[0-9A-Za-z._-]{20,}/g, kind: "GOOGLE_OAUTH", label: "Google OAuth token", boundary: true },
+  { rx: /github_pat_[A-Za-z0-9_]{8,}/g, kind: "GITHUB_TOKEN", label: "GitHub PAT", boundary: true },
+  { rx: /gh[pousr]_[A-Za-z0-9_]{12,}/g, kind: "GITHUB_TOKEN", label: "GitHub token", boundary: true },
+  { rx: /ghp_[A-Za-z0-9_]{6,}/g, kind: "GITHUB_TOKEN", label: "GitHub token", boundary: true },
+  { rx: /glpat-[A-Za-z0-9_-]{16,}/g, kind: "GITLAB_TOKEN", label: "GitLab PAT", boundary: true },
+  { rx: /hf_[A-Za-z0-9]{16,}/g, kind: "HF_TOKEN", label: "Hugging Face token", boundary: true },
+  { rx: /xox[bp]-[0-9A-Za-z-]{3,}/g, kind: "SLACK_TOKEN", label: "Slack token", boundary: true },
+  { rx: /xox[ars]-[0-9A-Za-z-]{8,}/g, kind: "SLACK_TOKEN", label: "Slack token", boundary: true },
+  { rx: /(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}/g, kind: "STRIPE_KEY", label: "Stripe API key", boundary: true },
+  { rx: /whsec_[A-Za-z0-9]{16,}/g, kind: "STRIPE_WEBHOOK", label: "Stripe webhook secret", boundary: true },
+  { rx: /npm_[A-Za-z0-9]{20,}/g, kind: "NPM_TOKEN", label: "npm access token", boundary: true },
+  { rx: /SG\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}/g, kind: "SENDGRID_KEY", label: "SendGrid API key", boundary: true },
+  { rx: /(?:AKIA|ASIA)[0-9A-Z]{16}/g, kind: "AWS_KEY", label: "AWS access key", boundary: true },
+];
+
+export function detectSecrets(text) {
+  const str = String(text || "");
+  if (!str) return [];
+  const lockRanges = findLockRanges(str);
+  const found = [];
+
+  for (const rule of PREFIX_PATTERNS) {
+    rule.rx.lastIndex = 0;
+    let m;
+    while ((m = rule.rx.exec(str)) !== null) {
+      if (rule.boundary && !isBoundaryBefore(str, m.index)) continue;
+      found.push({
+        start: m.index,
+        end: m.index + m[0].length,
+        kind: rule.kind,
+        label: rule.label,
+        raw: m[0],
+      });
+    }
+  }
+
+  // Embedded URL password: scheme://user:password@host
+  const urlRx = /:\/\/[^\s/\\:@]+:([^@\s/\\]+)@/g;
+  let um;
+  while ((um = urlRx.exec(str)) !== null) {
+    const pass = um[1] || "";
+    if (pass.length >= 8 && !isPlaceholderVal(pass)) {
+      const pStart = um.index + um[0].indexOf(":" + pass + "@") + 1;
+      found.push({
+        start: pStart,
+        end: pStart + pass.length,
+        kind: "URL_SECRET",
+        label: "URL password",
+        raw: pass,
+      });
+    }
+  }
+
+  // Inline key=value credentials
+  const kvRx = /(password|passwd|api_key|secret_key|access_token|auth_token|client_secret)\s*([=:])\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s,;'"\r\n]+))/gi;
+  let km;
+  while ((km = kvRx.exec(str)) !== null) {
+    const keyName = (km[1] || "").toLowerCase();
+    const rawVal = km[3] ?? km[4] ?? km[5] ?? "";
+    const minLen = keyName.startsWith("pass") ? 6 : 8;
+    if (rawVal.length >= minLen && !isPlaceholderVal(rawVal)) {
+      const valIdx = km.index + km[0].lastIndexOf(rawVal);
+      found.push({
+        start: valIdx,
+        end: valIdx + rawVal.length,
+        kind: "INLINE_SECRET",
+        label: "Inline credential (" + keyName + ")",
+        raw: rawVal,
+      });
+    }
+  }
+
+  const filtered = found
+    .filter((s) => !overlapsRange(s.start, s.end, lockRanges))
+    .sort((a, b) => a.start - b.start || b.end - a.end);
+
+  const merged = [];
+  for (const item of filtered) {
+    if (merged.length && item.start < merged[merged.length - 1].end) continue;
+    merged.push(item);
+  }
+  return merged;
+}
+
+export function obfuscateDraftSecrets(text) {
+  const str = String(text || "");
+  const spans = detectSecrets(str);
+  if (!spans.length) return { text: str, detections: [] };
+
+  let out = "";
+  let cursor = 0;
+  const detections = [];
+  for (const sp of spans) {
+    out += str.slice(cursor, sp.start);
+    const placeholder = `$$${sp.kind}_${fnv1aHex8(sp.raw)}:L$$`;
+    sessionSecrets.set(placeholder, { placeholder, kind: sp.kind, label: sp.label, raw: sp.raw });
+    out += placeholder;
+    detections.push({ placeholder, kind: sp.kind, label: sp.label, raw: sp.raw });
+    cursor = sp.end;
+  }
+  out += str.slice(cursor);
+  return { text: out, detections };
+}
+
+function replacePlaceholderInInput(inputEl, oldPh, newPh, onValueChange) {
+  if (!inputEl || oldPh === newPh) return;
+  const cur = String(inputEl.value || "");
+  if (!cur.includes(oldPh)) return;
+  const next = cur.split(oldPh).join(newPh);
+  inputEl.value = next;
+  const entry = sessionSecrets.get(oldPh);
+  if (entry) {
+    sessionSecrets.delete(oldPh);
+    sessionSecrets.set(newPh, { ...entry, placeholder: newPh });
+  }
+  if (onValueChange) onValueChange(next);
+}
+
+export function renderSecretBar(barEl, inputEl, onValueChange) {
+  if (!barEl || !inputEl) return;
+  clear(barEl);
+  const val = String(inputEl.value || "");
+  const active = [];
+  for (const [ph, entry] of sessionSecrets.entries()) {
+    if (val.includes(ph)) active.push(entry);
+  }
+  if (!active.length) {
+    barEl.hidden = true;
+    return;
+  }
+  barEl.hidden = false;
+  for (const item of active) {
+    barEl.append(
+      el(
+        "div",
+        { class: "secret-paste-chip" },
+        el("span", { class: "secret-paste-tag", text: "Protected" }),
+        el("span", { class: "secret-paste-label", text: item.label + " hidden as " }),
+        el("code", { class: "secret-paste-code", text: item.placeholder }),
+        el(
+          "span",
+          { class: "secret-paste-actions" },
+          el("button", {
+            type: "button",
+            class: "btn sm quiet",
+            text: "Reveal in draft",
+            on: {
+              click: () => {
+                const cur = String(inputEl.value || "");
+                const next = cur.split(item.placeholder).join(item.raw);
+                inputEl.value = next;
+                sessionSecrets.delete(item.placeholder);
+                if (onValueChange) onValueChange(next);
+                renderSecretBar(barEl, inputEl, onValueChange);
+                inputEl.focus();
+              },
+            },
+          }),
+          el("button", {
+            type: "button",
+            class: "btn sm quiet",
+            text: "Remove",
+            on: {
+              click: () => {
+                const cur = String(inputEl.value || "");
+                const next = cur.split(item.placeholder).join("");
+                inputEl.value = next;
+                sessionSecrets.delete(item.placeholder);
+                if (onValueChange) onValueChange(next);
+                renderSecretBar(barEl, inputEl, onValueChange);
+                inputEl.focus();
+              },
+            },
+          }),
+        ),
+      ),
+    );
+  }
+}
+
+/**
+ * Attach OMP-style pasted-secret protection to a composer `<textarea>` or `<input>`.
+ * When `onWarn` is passed (for non-secret stores like Memory), refuses/warns without vaulting.
+ */
+export function attachPastedSecretGuard({
+  inputEl,
+  barEl = null,
+  getMode = getCachedSecretsMode,
+  onValueChange = null,
+  onWarn = null,
+} = {}) {
+  if (!inputEl || typeof inputEl.addEventListener !== "function") return;
+  if (!cachedSecretsConfig.loaded && typeof fetch === "function") {
+    loadSecretsConfig();
+  }
+  if (barEl) renderSecretBar(barEl, inputEl, onValueChange);
+
+  inputEl.addEventListener("input", () => {
+    if (barEl) renderSecretBar(barEl, inputEl, onValueChange);
+  });
+
+  inputEl.addEventListener("paste", (ev) => {
+    const mode = typeof getMode === "function" ? getMode() : "auto";
+    if (!onWarn && mode === "off") return;
+    const rawClip =
+      (ev && ev.clipboardData && typeof ev.clipboardData.getData === "function"
+        ? ev.clipboardData.getData("text/plain") || ev.clipboardData.getData("text")
+        : "") || "";
+    if (!rawClip) return;
+
+    const spans = detectSecrets(rawClip);
+    if (!spans.length) return;
+
+    if (onWarn) {
+      ev.preventDefault();
+      onWarn("Secret detected (" + spans[0].label + ") — memory entries never store API keys or credentials.");
+      return;
+    }
+
+    ev.preventDefault();
+    const { text: obfText, detections } = obfuscateDraftSecrets(rawClip);
+    const curVal = String(inputEl.value || "");
+    const selStart = typeof inputEl.selectionStart === "number" ? inputEl.selectionStart : curVal.length;
+    const selEnd = typeof inputEl.selectionEnd === "number" ? inputEl.selectionEnd : curVal.length;
+    const nextVal = curVal.slice(0, selStart) + obfText + curVal.slice(selEnd);
+    inputEl.value = nextVal;
+    const nextCursor = selStart + obfText.length;
+    if (typeof inputEl.setSelectionRange === "function") {
+      try {
+        inputEl.setSelectionRange(nextCursor, nextCursor);
+      } catch (_err) {
+        // Ignore selection errors.
+      }
+    }
+    if (onValueChange) onValueChange(nextVal);
+    if (barEl) renderSecretBar(barEl, inputEl, onValueChange);
+
+    if (typeof fetch === "function" && detections.length) {
+      obfuscatePastedSecrets({ text: rawClip })
+        .then((res) => {
+          if (!res) return;
+          if (typeof res.vaulted_count === "number") {
+            cachedSecretsConfig.vaulted_count = res.vaulted_count;
+          }
+          if (Array.isArray(res.detections) && res.detections.length === detections.length) {
+            for (let i = 0; i < detections.length; i += 1) {
+              const serverPh = res.detections[i]?.placeholder;
+              const localPh = detections[i]?.placeholder;
+              if (serverPh && localPh && serverPh !== localPh) {
+                replacePlaceholderInInput(inputEl, localPh, serverPh, onValueChange);
+              }
+            }
+            if (barEl) renderSecretBar(barEl, inputEl, onValueChange);
+          }
+        })
+        .catch(() => {});
+    }
+  });
+}

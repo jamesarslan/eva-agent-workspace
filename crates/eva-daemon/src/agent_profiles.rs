@@ -290,6 +290,32 @@ pub(crate) fn list(cfg: &EvaConfig, db: &EvaDb, c: &Connection) -> Result<Vec<Va
     Ok(out)
 }
 
+pub(crate) fn list_all(cfg: &EvaConfig, db: &EvaDb) -> Result<Vec<Value>> {
+    let c = conn(db)?;
+    list(cfg, db, &c)
+}
+
+pub(crate) fn set_preferred_profile(db: &EvaDb, id: Option<&str>) -> Result<()> {
+    let mut c = conn(db)?;
+    let tx = c.transaction().map_err(|_| STORAGE)?;
+    tx.execute("UPDATE agent_choices SET preferred=0 WHERE preferred=1", [])
+        .map_err(|_| STORAGE)?;
+    if let Some(target_id) = id {
+        let row = lookup(db, target_id)?;
+        if row.state != "ready" || !chat_allowed(db, &row.agent) {
+            return Err(MISSING);
+        }
+        tx.execute(
+            "INSERT INTO agent_choices(id,preferred) SELECT id,1 FROM agent_profiles WHERE id=?1
+             ON CONFLICT(id) DO UPDATE SET preferred=1",
+            params![target_id],
+        )
+        .map_err(|_| STORAGE)?;
+    }
+    tx.commit().map_err(|_| STORAGE)?;
+    Ok(())
+}
+
 #[cfg(test)]
 fn add(db: &EvaDb, agent: String, label: String, profile: Option<String>) -> Result<Row> {
     register(db, agent, label, profile, false)

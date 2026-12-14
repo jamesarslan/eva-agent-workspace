@@ -1,8 +1,9 @@
 // Code Factories view: list, guided creation wizard, and interactive SVG pipeline node view.
 
 import { clear, el, formatClockTime, formatDateTime, formatDuration } from "./dom.js";
-import { chip, commandBox, errorWithCommand, factoryLevelBlock, notice, panel, skeleton } from "./components.js";
+import { chip, commandBox, customSelect, errorWithCommand, factoryLevelBlock, notice, panel, skeleton, tabBar } from "./components.js";
 import { openFolderPickerDialog } from "./folder-picker.js";
+import { mountEmbeddedWatch, stopWatch } from "./view-watch.js";
 
 const LOOPBACK_EXAMPLE_URL = "http" + "://127.0.0.1:4173/";
 
@@ -246,15 +247,19 @@ function buildWizard(props) {
     { class: "factory-wizard-steps" },
     el("li", {
       class: "factory-wizard-step" + (stepNum === 1 ? " active" : stepNum > 1 ? " done" : ""),
-      text: "1. Look at folder",
+      text: "1. Project & folder",
     }),
     el("li", {
       class: "factory-wizard-step" + (stepNum === 2 ? " active" : stepNum > 2 ? " done" : ""),
-      text: "2. Prepare recipe",
+      text: "2. Purpose & planner",
     }),
     el("li", {
-      class: "factory-wizard-step" + (stepNum === 3 ? " active" : ""),
-      text: "3. Confirm and save",
+      class: "factory-wizard-step" + (stepNum === 3 ? " active" : stepNum > 3 ? " done" : ""),
+      text: "3. Execution & proof",
+    }),
+    el("li", {
+      class: "factory-wizard-step" + (stepNum === 4 ? " active" : stepNum > 4 ? " done" : ""),
+      text: "4. Review & confirm",
     }),
   );
   p.body.append(steps);
@@ -269,6 +274,14 @@ function buildWizard(props) {
         },
       },
     });
+    const nextPurposeBtn = el("button", {
+      class: "btn primary",
+      type: "button",
+      id: "factory-wizard-next-purpose",
+      text: "Next: Purpose & planner",
+      disabled: !String(wizard.folder || "").trim(),
+      on: { click: () => props.onWizardStep(2) },
+    });
     const folderInput = el("input", {
       id: "factory-wizard-folder",
       type: "text",
@@ -278,7 +291,10 @@ function buildWizard(props) {
         autocomplete: "off",
       },
       on: {
-        input: (ev) => props.onWizardField("folder", ev.target.value),
+        input: (ev) => {
+          nextPurposeBtn.disabled = !String(ev.target.value || "").trim();
+          props.onWizardField("folder", ev.target.value);
+        },
       },
     });
     const pickWizardFolder = (path) => {
@@ -335,213 +351,329 @@ function buildWizard(props) {
 
     if (wizard.lookResult) {
       p.body.append(buildLookFindings(wizard.lookResult));
+    }
 
-      const prepForm = el("form", {
+    p.body.append(el("div", { class: "actions" }, nextPurposeBtn));
+  } else if (stepNum === 2) {
+    const plannerRoutes = Array.isArray(props.plannerRoutes) ? props.plannerRoutes : [];
+    const plannerOptions = [
+      { value: "", label: "Active default model" },
+      ...plannerRoutes.map((route) => ({
+        value: route.id || route.label || "",
+        label: route.label || route.id || "Model route",
+        subtitle: route.provider ? String(route.provider) : "",
+      })),
+    ];
+    const plannerSelect = customSelect({
+      id: "factory-wizard-planner",
+      ariaLabel: "Planner model",
+      value: wizard.plannerModel || "",
+      options: plannerOptions,
+      onChange: (val) => props.onWizardField("plannerModel", val),
+    });
+
+    const purposeInput = el("textarea", {
+      id: "factory-wizard-purpose",
+      class: "factory-proof-textarea",
+      rows: 3,
+      value: wizard.purpose || "",
+      attrs: {
+        placeholder: "Describe what this factory should achieve, keep green, or automate.",
+        autocomplete: "off",
+      },
+      on: { input: (ev) => props.onWizardField("purpose", ev.target.value) },
+    });
+
+    const purposeForm = el(
+      "form",
+      {
         class: "factory-wizard-form",
-        id: "factory-wizard-prepare-form",
+        id: "factory-wizard-purpose-form",
         on: {
           submit: (ev) => {
             ev.preventDefault();
-            props.onPrepare();
+            props.onPlan();
           },
         },
-      });
-
-      const nameInput = el("input", {
-        id: "factory-wizard-name",
-        type: "text",
-        value: wizard.name || "",
-        attrs: { placeholder: "demo-app", autocomplete: "off" },
-        on: { input: (ev) => props.onWizardField("name", ev.target.value) },
-      });
-      const checkInput = el("input", {
-        id: "factory-wizard-check",
-        type: "text",
-        value: wizard.checkCommand || "",
-        attrs: { placeholder: "cargo test", autocomplete: "off" },
-        on: { input: (ev) => props.onWizardField("checkCommand", ev.target.value) },
-      });
-      const rulesInput = el("input", {
-        id: "factory-wizard-rules",
-        type: "text",
-        value: wizard.rulesFile || "",
-        attrs: { placeholder: "AGENTS.md (optional)", autocomplete: "off" },
-        on: { input: (ev) => props.onWizardField("rulesFile", ev.target.value) },
-      });
-      const workerInput = el("input", {
-        id: "factory-wizard-worker",
-        type: "text",
-        value: wizard.worker || "auto",
-        attrs: { placeholder: "auto", autocomplete: "off" },
-        on: { input: (ev) => props.onWizardField("worker", ev.target.value) },
-      });
-      const wizardLevelIds = uiLevel === "build" ? ["guarded", "assisted", "autonomous"] : ["guarded", "assisted"];
-      const wizardLevelText = {
-        guarded: "Guarded (pause for approval before edits)",
-        assisted: "Assisted (build and check on a branch)",
-        autonomous: "Autonomous (requires limits and name confirmation)",
-      };
-      const levelSelect = el(
-        "select",
-        {
-          id: "factory-wizard-level",
-          on: { change: (ev) => props.onWizardField("level", ev.target.value) },
-        },
-        wizardLevelIds.map((id) => {
-          const block = factoryLevelBlock(workLevel, id);
-          return el("option", {
-            value: id,
-            text: wizardLevelText[id] + (block ? " — needs " + block.needsTitle : ""),
-            disabled: Boolean(block),
-            attrs: { selected: (wizard.level || "guarded") === id ? "" : null },
-          });
+      },
+      el(
+        "div",
+        { class: "factory-wizard-context" },
+        el("span", { class: "factory-wizard-context-label", text: "Target folder" }),
+        el("code", { class: "factory-folder-code", text: wizard.folder || "(none)" }),
+      ),
+      el(
+        "div",
+        { class: "field" },
+        el("label", { attrs: { for: "factory-wizard-purpose" }, text: "Factory purpose" }),
+        purposeInput,
+        el("p", {
+          class: "field-hint",
+          text: "Optional but recommended. Guides what blueprint checks, worker defaults, and protected paths Eva suggests.",
         }),
-      );
-      const wizardBlockedHints = blockedLevelHints(workLevel, wizardLevelIds);
+      ),
+      el(
+        "div",
+        { class: "field" },
+        el("label", { attrs: { for: "factory-wizard-planner" }, text: "Planner model" }),
+        plannerSelect,
+        el("p", {
+          class: "field-hint",
+          text: "Select which model designs this factory blueprint using the folder's Eva context.",
+        }),
+      ),
+      wizard.planError ? notice("danger", wizard.planError) : null,
+      wizard.planResult
+        ? el(
+            "div",
+            { class: "factory-blueprint-card", id: "factory-blueprint-card" },
+            el("div", { class: "factory-blueprint-title", text: "Generated factory blueprint" }),
+            wizard.planResult.context_summary
+              ? el("p", { class: "factory-blueprint-summary", text: wizard.planResult.context_summary })
+              : null,
+            wizard.planResult.rationale
+              ? el("p", { class: "field-hint", text: wizard.planResult.rationale })
+              : null,
+          )
+        : null,
+      el(
+        "div",
+        { class: "actions" },
+        el("button", {
+          class: "btn",
+          type: "button",
+          id: "factory-wizard-back-folder",
+          text: "Back",
+          on: { click: () => props.onWizardStep(1) },
+        }),
+        el("button", {
+          class: "btn",
+          type: "submit",
+          id: "factory-wizard-plan-btn",
+          text: wizard.planLoading ? "Planning blueprint…" : "Generate blueprint",
+          attrs: { disabled: wizard.planLoading ? "" : null },
+        }),
+        el("button", {
+          class: "btn primary",
+          type: "button",
+          id: "factory-wizard-next-exec",
+          text: "Next: Execution & proof",
+          on: { click: () => props.onWizardStep(3) },
+        }),
+      ),
+    );
+    p.body.append(purposeForm);
+  } else if (stepNum === 3) {
+    const prepForm = el("form", {
+      class: "factory-wizard-form",
+      id: "factory-wizard-prepare-form",
+      on: {
+        submit: (ev) => {
+          ev.preventDefault();
+          props.onPrepare();
+        },
+      },
+    });
 
-      prepForm.append(
+    const nameInput = el("input", {
+      id: "factory-wizard-name",
+      type: "text",
+      value: wizard.name || "",
+      attrs: { placeholder: "demo-app", autocomplete: "off" },
+      on: { input: (ev) => props.onWizardField("name", ev.target.value) },
+    });
+    const checkInput = el("input", {
+      id: "factory-wizard-check",
+      type: "text",
+      value: wizard.checkCommand || "",
+      attrs: { placeholder: "cargo test", autocomplete: "off" },
+      on: { input: (ev) => props.onWizardField("checkCommand", ev.target.value) },
+    });
+    const rulesInput = el("input", {
+      id: "factory-wizard-rules",
+      type: "text",
+      value: wizard.rulesFile || "",
+      attrs: { placeholder: "AGENTS.md (optional)", autocomplete: "off" },
+      on: { input: (ev) => props.onWizardField("rulesFile", ev.target.value) },
+    });
+    const workerInput = el("input", {
+      id: "factory-wizard-worker",
+      type: "text",
+      value: wizard.worker || "auto",
+      attrs: { placeholder: "auto", autocomplete: "off" },
+      on: { input: (ev) => props.onWizardField("worker", ev.target.value) },
+    });
+    const wizardLevelIds = uiLevel === "build" ? ["guarded", "assisted", "autonomous"] : ["guarded", "assisted"];
+    const wizardLevelText = {
+      guarded: "Guarded (pause for approval before edits)",
+      assisted: "Assisted (build and check on a branch)",
+      autonomous: "Autonomous (requires limits and name confirmation)",
+    };
+    const levelSelect = customSelect({
+      id: "factory-wizard-level",
+      ariaLabel: "Level",
+      value: wizard.level || "guarded",
+      options: wizardLevelIds.map((id) => {
+        const block = factoryLevelBlock(workLevel, id);
+        return {
+          value: id,
+          label: wizardLevelText[id] + (block ? " — needs " + block.needsTitle : ""),
+          disabled: Boolean(block),
+        };
+      }),
+      onChange: (val) => props.onWizardField("level", val),
+    });
+    const wizardBlockedHints = blockedLevelHints(workLevel, wizardLevelIds);
+
+    prepForm.append(
+      el(
+        "div",
+        { class: "factory-form-grid" },
+        el(
+          "div",
+          { class: "field" },
+          el("label", { attrs: { for: "factory-wizard-name" }, text: "Factory name" }),
+          nameInput,
+        ),
+        el(
+          "div",
+          { class: "field" },
+          el("label", { attrs: { for: "factory-wizard-check" }, text: "Proposed check command" }),
+          checkInput,
+        ),
+        el(
+          "div",
+          { class: "field" },
+          el("label", { attrs: { for: "factory-wizard-rules" }, text: "Rules file" }),
+          rulesInput,
+        ),
+        el(
+          "div",
+          { class: "field" },
+          el("label", { attrs: { for: "factory-wizard-worker" }, text: "Worker" }),
+          workerInput,
+        ),
+        el(
+          "div",
+          { class: "field" },
+          el("label", { attrs: { for: "factory-wizard-level" }, text: "Level" }),
+          levelSelect,
+        ),
+      ),
+    );
+    if (wizardBlockedHints.length) {
+      prepForm.append(el("div", { class: "factory-level-blocked-list" }, wizardBlockedHints));
+    }
+
+    const requireArtifactsCheck = el("input", {
+      id: "factory-proof-require-artifacts",
+      type: "checkbox",
+      checked: Boolean(wizard.proofRequireArtifacts),
+      on: { change: (ev) => props.onWizardField("proofRequireArtifacts", Boolean(ev.target.checked)) },
+    });
+    const freshVerifierCheck = el("input", {
+      id: "factory-proof-fresh-verifier",
+      type: "checkbox",
+      checked: Boolean(wizard.proofFreshVerifier),
+      on: { change: (ev) => props.onWizardField("proofFreshVerifier", Boolean(ev.target.checked)) },
+    });
+    const browserUrlsInput = el("textarea", {
+      id: "factory-proof-browser-urls",
+      class: "factory-proof-textarea",
+      rows: 2,
+      value: wizard.proofBrowserUrls || "",
+      attrs: {
+        placeholder: LOOPBACK_EXAMPLE_URL,
+        autocomplete: "off",
+        spellcheck: "false",
+      },
+      on: { input: (ev) => props.onWizardField("proofBrowserUrls", ev.target.value) },
+    });
+    const protectedPathsInput = el("textarea", {
+      id: "factory-proof-protected-paths",
+      class: "factory-proof-textarea",
+      rows: 2,
+      value: wizard.proofProtectedPaths || "",
+      attrs: {
+        placeholder: "tests/**\nCargo.lock",
+        autocomplete: "off",
+        spellcheck: "false",
+      },
+      on: { input: (ev) => props.onWizardField("proofProtectedPaths", ev.target.value) },
+    });
+
+    prepForm.append(
+      el(
+        "fieldset",
+        { class: "factory-proof-fieldset", id: "factory-wizard-proof-options" },
+        el("legend", { class: "factory-proof-legend", text: "Proof checking" }),
+        el("p", {
+          class: "field-hint",
+          text: "Bind command logs, diff checks, and optional runtime artifacts to each commit. Missing required evidence stays unproven, never verified.",
+        }),
+        el(
+          "div",
+          { class: "factory-proof-checks" },
+          el(
+            "label",
+            { class: "factory-checkbox-label", attrs: { for: "factory-proof-require-artifacts" } },
+            requireArtifactsCheck,
+            el("span", { text: "Require proof artifacts" }),
+          ),
+          el(
+            "label",
+            { class: "factory-checkbox-label", attrs: { for: "factory-proof-fresh-verifier" } },
+            freshVerifierCheck,
+            el("span", { text: "Fresh-context verifier" }),
+          ),
+        ),
         el(
           "div",
           { class: "factory-form-grid" },
           el(
             "div",
             { class: "field" },
-            el("label", { attrs: { for: "factory-wizard-name" }, text: "Factory name" }),
-            nameInput,
+            el("label", { attrs: { for: "factory-proof-browser-urls" }, text: "Browser URLs (loopback only, one per line)" }),
+            browserUrlsInput,
+            el("p", { class: "field-hint", text: "Optional. Only local loopback addresses (127.0.0.1, localhost, or [::1]) are accepted." }),
           ),
           el(
             "div",
             { class: "field" },
-            el("label", { attrs: { for: "factory-wizard-check" }, text: "Proposed check command" }),
-            checkInput,
-          ),
-          el(
-            "div",
-            { class: "field" },
-            el("label", { attrs: { for: "factory-wizard-rules" }, text: "Rules file" }),
-            rulesInput,
-          ),
-          el(
-            "div",
-            { class: "field" },
-            el("label", { attrs: { for: "factory-wizard-worker" }, text: "Worker" }),
-            workerInput,
-          ),
-          el(
-            "div",
-            { class: "field" },
-            el("label", { attrs: { for: "factory-wizard-level" }, text: "Level" }),
-            levelSelect,
+            el("label", { attrs: { for: "factory-proof-protected-paths" }, text: "Protected paths (one per line)" }),
+            protectedPathsInput,
+            el("p", { class: "field-hint", text: "Optional files or globs that cannot be changed without failing the proof check." }),
           ),
         ),
-      );
-      if (wizardBlockedHints.length) {
-        prepForm.append(el("div", { class: "factory-level-blocked-list" }, wizardBlockedHints));
-      }
+      ),
+    );
 
-      const requireArtifactsCheck = el("input", {
-        id: "factory-proof-require-artifacts",
-        type: "checkbox",
-        checked: Boolean(wizard.proofRequireArtifacts),
-        on: { change: (ev) => props.onWizardField("proofRequireArtifacts", Boolean(ev.target.checked)) },
-      });
-      const freshVerifierCheck = el("input", {
-        id: "factory-proof-fresh-verifier",
-        type: "checkbox",
-        checked: Boolean(wizard.proofFreshVerifier),
-        on: { change: (ev) => props.onWizardField("proofFreshVerifier", Boolean(ev.target.checked)) },
-      });
-      const browserUrlsInput = el("textarea", {
-        id: "factory-proof-browser-urls",
-        class: "factory-proof-textarea",
-        rows: 2,
-        value: wizard.proofBrowserUrls || "",
-        attrs: {
-          placeholder: LOOPBACK_EXAMPLE_URL,
-          autocomplete: "off",
-          spellcheck: "false",
-        },
-        on: { input: (ev) => props.onWizardField("proofBrowserUrls", ev.target.value) },
-      });
-      const protectedPathsInput = el("textarea", {
-        id: "factory-proof-protected-paths",
-        class: "factory-proof-textarea",
-        rows: 2,
-        value: wizard.proofProtectedPaths || "",
-        attrs: {
-          placeholder: "tests/**\nCargo.lock",
-          autocomplete: "off",
-          spellcheck: "false",
-        },
-        on: { input: (ev) => props.onWizardField("proofProtectedPaths", ev.target.value) },
-      });
-
-      prepForm.append(
-        el(
-          "fieldset",
-          { class: "factory-proof-fieldset", id: "factory-wizard-proof-options" },
-          el("legend", { class: "factory-proof-legend", text: "Proof checking" }),
-          el("p", {
-            class: "field-hint",
-            text: "Bind command logs, diff checks, and optional runtime artifacts to each commit. Missing required evidence stays unproven, never verified.",
-          }),
-          el(
-            "div",
-            { class: "factory-proof-checks" },
-            el(
-              "label",
-              { class: "factory-checkbox-label", attrs: { for: "factory-proof-require-artifacts" } },
-              requireArtifactsCheck,
-              el("span", { text: "Require proof artifacts" }),
-            ),
-            el(
-              "label",
-              { class: "factory-checkbox-label", attrs: { for: "factory-proof-fresh-verifier" } },
-              freshVerifierCheck,
-              el("span", { text: "Fresh-context verifier" }),
-            ),
-          ),
-          el(
-            "div",
-            { class: "factory-form-grid" },
-            el(
-              "div",
-              { class: "field" },
-              el("label", { attrs: { for: "factory-proof-browser-urls" }, text: "Browser URLs (loopback only, one per line)" }),
-              browserUrlsInput,
-              el("p", { class: "field-hint", text: "Optional. Only local loopback addresses (127.0.0.1, localhost, or [::1]) are accepted." }),
-            ),
-            el(
-              "div",
-              { class: "field" },
-              el("label", { attrs: { for: "factory-proof-protected-paths" }, text: "Protected paths (one per line)" }),
-              protectedPathsInput,
-              el("p", { class: "field-hint", text: "Optional files or globs that cannot be changed without failing the proof check." }),
-            ),
-          ),
-        ),
-      );
-
-      if (wizard.prepareError) {
-        prepForm.append(errorWithCommand(wizard.prepareError, wizard.prepareErrorCommand));
-      }
-
-      prepForm.append(
-        el(
-          "div",
-          { class: "actions" },
-          el("button", {
-            class: "btn primary",
-            type: "submit",
-            id: "factory-wizard-prepare-btn",
-            text: wizard.prepareLoading ? "Preparing…" : "Prepare factory",
-            attrs: { disabled: wizard.prepareLoading ? "" : null },
-          }),
-        ),
-      );
-      p.body.append(prepForm);
+    if (wizard.prepareError) {
+      prepForm.append(errorWithCommand(wizard.prepareError, wizard.prepareErrorCommand));
     }
-  } else if (stepNum === 2 && wizard.prepareResult) {
+
+    prepForm.append(
+      el(
+        "div",
+        { class: "actions" },
+        el("button", {
+          class: "btn",
+          type: "button",
+          id: "factory-wizard-back-purpose",
+          text: "Back",
+          on: { click: () => props.onWizardStep(2) },
+        }),
+        el("button", {
+          class: "btn primary",
+          type: "submit",
+          id: "factory-wizard-prepare-btn",
+          text: wizard.prepareLoading ? "Preparing…" : "Prepare factory",
+          attrs: { disabled: wizard.prepareLoading ? "" : null },
+        }),
+      ),
+    );
+    p.body.append(prepForm);
+  } else if (stepNum === 4 && wizard.prepareResult) {
     const prep = wizard.prepareResult;
     const recipe = prep.recipe || {};
     const checksToRun = Array.isArray(prep.checks_to_run) ? prep.checks_to_run : recipe.checks || [];
@@ -585,6 +717,28 @@ function buildWizard(props) {
         el("div", { class: "factory-look-value", text: levelLabel(recipe.level || wizard.level) }),
       ),
     );
+    const reviewPurpose = recipe.purpose || wizard.purpose;
+    if (reviewPurpose) {
+      reviewGrid.append(
+        el(
+          "div",
+          { class: "factory-look-card" },
+          el("div", { class: "factory-look-label", text: "Purpose" }),
+          el("div", { class: "factory-look-value", text: reviewPurpose }),
+        ),
+      );
+    }
+    const reviewPlanner = recipe.planner_model || wizard.plannerModel;
+    if (reviewPlanner) {
+      reviewGrid.append(
+        el(
+          "div",
+          { class: "factory-look-card" },
+          el("div", { class: "factory-look-label", text: "Planner model" }),
+          el("div", { class: "factory-look-value", text: reviewPlanner }),
+        ),
+      );
+    }
     const proofCfg = recipe.proof && typeof recipe.proof === "object" ? recipe.proof : null;
     const proofBits = [];
     if (proofCfg && proofCfg.require_artifacts) proofBits.push("Require proof artifacts");
@@ -671,22 +825,22 @@ function buildWizard(props) {
         "div",
         { class: "actions" },
         el("button", {
+          class: "btn",
+          type: "button",
+          text: "Back",
+          on: { click: () => props.onWizardBack() },
+        }),
+        el("button", {
           class: "btn primary",
           type: "submit",
           id: "factory-wizard-confirm-btn",
           text: wizard.confirmLoading ? "Running checks and saving…" : "Confirm and save",
           attrs: { disabled: canConfirm ? null : "" },
         }),
-        el("button", {
-          class: "btn",
-          type: "button",
-          text: "Back",
-          on: { click: () => props.onWizardBack() },
-        }),
       ),
     );
     p.body.append(confirmForm);
-  } else if (stepNum === 3 && wizard.confirmResult) {
+  } else if (stepNum >= 5 && wizard.confirmResult) {
     const saved = wizard.confirmResult;
     const recipe = saved.recipe || {};
     p.body.append(
@@ -700,6 +854,12 @@ function buildWizard(props) {
       el(
         "div",
         { class: "actions" },
+        el("button", {
+          class: "btn primary",
+          type: "button",
+          text: "Watch factory",
+          on: { click: () => props.onWatchFactory && props.onWatchFactory({ name: recipe.name || wizard.name }) },
+        }),
         el("button", {
           class: "btn",
           type: "button",
@@ -1130,6 +1290,7 @@ function buildFactoryCard(factory, props) {
       el("h2", { class: "factory-card-name", text: factory.name }),
       isRemote ? chip(factory.machine, "accent") : null,
       factory.source === "discovered" ? chip("discovered") : null,
+      factory.planner_model ? chip("Planner: " + factory.planner_model) : null,
       chip(levelLabel(factory.level), levelChipKind(factory.level)),
       chip(checksText, factory.checks_proven ? "ok" : "warn"),
     ),
@@ -1138,6 +1299,13 @@ function buildFactoryCard(factory, props) {
       : el(
           "div",
           { class: "factory-card-actions" },
+          el("button", {
+            class: "btn sm",
+            type: "button",
+            text: "Watch",
+            attrs: { "data-action": "watch-factory", "data-factory": factory.name },
+            on: { click: () => props.onWatchFactory && props.onWatchFactory(factory) },
+          }),
           el("button", {
             class: "btn sm",
             type: "button",
@@ -1214,7 +1382,11 @@ function buildFactoryCard(factory, props) {
           }),
     ));
   }
-  card.append(head, settings);
+  card.append(
+    head,
+    factory.purpose ? el("p", { class: "factory-card-purpose", text: factory.purpose }) : null,
+    settings,
+  );
   const cardLevelNote = levelNote(factory.level_note);
   if (cardLevelNote) {
     cardLevelNote.dataset.levelNote = factory.name;
@@ -2309,6 +2481,10 @@ export function renderFactories(host, props) {
 
   const root = el("div", { class: "view factories-view", attrs: { "data-loaded": props.loading ? "false" : "true" } });
   const importOpen = Boolean(props.importDrawer && props.importDrawer.open);
+  const factories = props.data && Array.isArray(props.data.factories) ? props.data.factories : [];
+  const proofsCount = Array.isArray(props.proofsData?.proofs) ? props.proofsData.proofs.length : undefined;
+  const activeTab = props.activeTab || "factories";
+  if (activeTab !== "watch") stopWatch();
 
   const head = el(
     "div",
@@ -2325,16 +2501,47 @@ export function renderFactories(host, props) {
         on: { click: () => props.onToggleImport && props.onToggleImport() },
       }),
       el("button", {
-        class: props.wizard.open || importOpen || props.data?.factories?.length ? "btn" : "btn primary",
+        class: props.wizard.open || importOpen || factories.length ? "btn" : "btn primary",
         type: "button",
         id: "factory-create-open",
-        hidden: !props.wizard.open && !props.error && props.data?.factories?.length === 0,
+        hidden: activeTab === "factories" && !props.wizard.open && !props.error && factories.length === 0,
         text: props.wizard.open ? "Hide wizard" : "New factory",
         on: { click: () => props.onToggleWizard() },
       }),
     ),
   );
   root.append(head);
+
+  root.append(
+    tabBar({
+      id: "factories-tabs",
+      ariaLabel: "Build sections",
+      active: activeTab,
+      items: [
+        { id: "factories", label: "Factories", count: factories.length || undefined },
+        { id: "watch", label: "Watch" },
+        { id: "proofs", label: "Proof Ledger", count: proofsCount },
+      ],
+      onSelect: (id) => props.onSelectTab && props.onSelectTab(id),
+    }),
+  );
+
+  if (activeTab === "watch") {
+    const watchHost = el("div", { id: "factories-watch-host", class: "factories-watch-host" });
+    root.append(watchHost);
+    host.append(root);
+    mountEmbeddedWatch(watchHost, {
+      factoryName: props.watchFactoryName || "",
+      onTerminal: props.onWatchTerminal,
+    });
+    return;
+  }
+
+  if (activeTab === "proofs") {
+    root.append(buildProofLedgerPanel(props, previous));
+    host.append(root);
+    return;
+  }
 
   const machines = props.data && Array.isArray(props.data.machines) ? props.data.machines : [];
   if (machines.length > 0) {
@@ -2380,7 +2587,6 @@ export function renderFactories(host, props) {
       }),
     );
   }
-  const factories = props.data && Array.isArray(props.data.factories) ? props.data.factories : [];
 
   if (!factories.length && !props.error && !props.wizard.open) {
     root.append(
@@ -2419,8 +2625,6 @@ export function renderFactories(host, props) {
     }
     root.append(list);
   }
-
-  root.append(buildProofLedgerPanel(props, previous));
 
   if (!props.makersUnavailable) {
     root.append(buildMakersPanel(props));

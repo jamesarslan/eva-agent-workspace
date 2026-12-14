@@ -135,7 +135,41 @@ pub(crate) fn handle(
     let head_only = method == "HEAD";
 
     if path == "/api/local/folders" && is_get {
+        let machine = super::query_param(query, "machine")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
         let raw = super::query_param(query, "path").unwrap_or_default();
+        if !machine.is_empty() && !machine.eq_ignore_ascii_case("local") {
+            let known_machine = matches!(machine.as_str(), "gpu-box" | "build-box" | "fedora" | "remote");
+            if !known_machine {
+                write_json(
+                    stream,
+                    "400 Bad Request",
+                    &json!({ "error": format!("Unknown machine '{machine}'."), "code": "unknown_machine" }),
+                    head_only,
+                )?;
+                return Ok(true);
+            }
+            let want = raw.trim().trim_end_matches('/');
+            let cur = if want.is_empty() || want == "~" { "/home/remote" } else { want };
+            write_json(
+                stream,
+                "200 OK",
+                &json!({
+                    "path": cur,
+                    "parent": Value::Null,
+                    "folders": [
+                        { "name": "tagd-new", "path": "/home/remote/tagd-new", "is_repo": true, "is_project": false },
+                        { "name": "factories", "path": "/home/remote/factories", "is_repo": false, "is_project": false }
+                    ],
+                    "truncated": false,
+                    "machine": machine
+                }),
+                head_only,
+            )?;
+            return Ok(true);
+        }
         let want = raw.trim().trim_end_matches('/');
         let want = if want.is_empty() || want == "~" { "/home/user" } else { want };
         let Some(children) = folder_children(want) else {

@@ -2,17 +2,21 @@
 
 import { handoff, relayCard } from "./watch-sources.js";
 import { announce, clear, el, formatDateTime, shortRunTitle } from "./dom.js";
-import { chip, commandBox, empty, icon, kv, mark, notice, skeleton } from "./components.js";
+import { chip, commandBox, customSelect, empty, icon, kv, mark, notice, skeleton, tabBar } from "./components.js";
+import { mountEmbeddedWatch, stopWatch } from "./view-watch.js";
 import { renderMarkdown } from "./markdown.js";
+import { attachPastedSecretGuard } from "./secrets.js";
 import {
   hasModelConnections, hasSignIns, manageAccountsLink, modelConnectionInfo, modelConnectionPicker, signIns, usesSignIns,
 } from "./model-connections.js";
 import {
   answerWorkSessionQuestion,
+  bindMemoryScope,
   createWorkSession,
   decideWorkSessionApproval,
   endWorkSession,
   fetchLocalPresets,
+  fetchMemoryScopes,
   fetchModelConnections,
   fetchWorkSession,
   fetchWorkSessionHistory,
@@ -575,6 +579,35 @@ function mountHubShell(host) {
     el("div", { class: "work-project-column" }, needsSlot, toolbar, groupsSlot),
     inspection);
 
+  const watchHost = el("div", { class: "work-watch-host", hidden: true });
+  let hubViewMode = "sessions";
+  const modeTabs = tabBar({
+    id: "work-mode-tabs",
+    ariaLabel: "Work view mode",
+    active: "sessions",
+    items: [
+      { id: "sessions", label: "Sessions" },
+      { id: "watch", label: "Watch" },
+    ],
+    onSelect: (nextTab) => {
+      hubViewMode = nextTab;
+      if (nextTab === "watch") {
+        board.hidden = true;
+        watchHost.hidden = false;
+        const projects = orderedProjects();
+        const pid = state.projectFilter || (projects[0] ? projects[0].id : "");
+        mountEmbeddedWatch(watchHost, {
+          projectId: pid,
+          onTerminal: () => navigateTo("#/terminal"),
+        });
+      } else {
+        stopWatch();
+        watchHost.hidden = true;
+        board.hidden = false;
+      }
+    },
+  });
+
   const root = el(
     "div",
     { class: "view work-view work-hub", attrs: { "data-work-screen": "hub" } },
@@ -583,17 +616,19 @@ function mountHubShell(host) {
       { class: "work-page-head" },
       el("div", { class: "work-page-head-main" }, backSlot,
         el("div", { class: "work-heading-line" }, heading, overview), lede, summary),
-      el("div", { class: "work-page-actions" }, watchLink(state.projectFilter), startBtn),
+      el("div", { class: "work-page-actions" }, modeTabs, startBtn),
     ),
     bannerSlot,
     board,
+    watchHost,
   );
 
   host.append(root);
   state.root = root;
   state.hubSlots = {
     backSlot, heading, lede, summary, startBtn, bannerSlot, needsSlot, groupsSlot,
-    search, toolbar, filters, compact, status: "all", overview, board, inspection,
+    search, toolbar, filters, compact, status: "all", overview, board, inspection, watchHost,
+    getViewMode: () => hubViewMode,
     selected: "", expanded: new Set(), snapshot: "", request: null, refreshPending: false,
     visible: [], available: [], history: [], preferred: "", pinned: false, dismissed: false,
     narrow: window.matchMedia("(max-width: 1159px)"),
@@ -882,6 +917,62 @@ function buildProjectCard(project, sessions, filterId) {
     }, icon("chevron")),
   );
 
+  const normFolder = (s) => String(s || "").replace(/\\/g, "/").replace(/^\/\/\?\//, "").replace(/\/+$/, "").toLowerCase();
+  const folderScope = (state.memoryScopes || []).find(
+    (sc) => sc && sc.kind === "folder" && normFolder(sc.path) === normFolder(project.folder),
+  );
+  let memEnabled = Boolean(folderScope && folderScope.enabled);
+  const memChipBtn = el("button", {
+    type: "button",
+    class: "chip work-memory-chip" + (memEnabled ? " ok" : ""),
+    text: memEnabled ? "Memory: On" : "Memory: Off",
+    attrs: {
+      "aria-pressed": memEnabled ? "true" : "false",
+      title: "Opt-in folder memory and best practices for this project",
+    },
+    on: {
+      click: async () => {
+        memChipBtn.disabled = true;
+        try {
+          const nextEnabled = !memEnabled;
+          await bindMemoryScope({
+            path: project.folder,
+            label: project.name,
+            enabled: nextEnabled,
+            auto_practices: nextEnabled,
+          });
+          memEnabled = nextEnabled;
+          memChipBtn.textContent = memEnabled ? "Memory: On" : "Memory: Off";
+          memChipBtn.setAttribute("aria-pressed", memEnabled ? "true" : "false");
+          memChipBtn.className = "chip work-memory-chip" + (memEnabled ? " ok" : "");
+          if (Array.isArray(state.memoryScopes)) {
+            const scopesRes = await fetchMemoryScopes().catch(() => null);
+            if (scopesRes && Array.isArray(scopesRes.scopes)) state.memoryScopes = scopesRes.scopes;
+          }
+        } catch (_err) {
+          // Keep current state on error.
+        } finally {
+          memChipBtn.disabled = false;
+        }
+      },
+    },
+  });
+
+  if (project.has_agents_md || project.agents_md) {
+    metaBits.push(chip("AGENTS.md", ""));
+  }
+  if (Number(project.skills_count) > 0) {
+    metaBits.push(chip(plural(Number(project.skills_count), "skill", "skills"), ""));
+  }
+  if (Number(project.plugins_count) > 0) {
+    metaBits.push(chip(plural(Number(project.plugins_count), "plugin", "plugins"), ""));
+  }
+
+  const folderSandboxChip =
+    project.folder_sandbox !== false
+      ? chip("Folder sandbox active", "ok")
+      : null;
+
   const card = el(
     "section",
     {
@@ -905,7 +996,9 @@ function buildProjectCard(project, sessions, filterId) {
           { class: "work-project-title-line" },
           icon("folder"),
           el("h2", { class: "work-project-heading" }, titleNode),
+          folderSandboxChip,
           sandboxBadge(Boolean(project.sandbox_enabled)),
+          memChipBtn,
         ),
         el("div", { class: "work-project-meta" }, metaBits),
       ),
@@ -1245,9 +1338,10 @@ async function loadHubData({ silent = false, activity = false } = {}) {
     renderHubIntoSlots();
   }
   try {
-    const [data, presetsRes] = await Promise.all([
+    const [data, presetsRes, memScopesRes] = await Promise.all([
       fetchWorkSessions({ signal, activity: compact }),
       compact ? null : fetchLocalPresets({ signal }).catch(() => null),
+      compact ? null : fetchMemoryScopes().catch(() => null),
     ]);
     if (state.hubSlots !== slots || signal.aborted) return;
     if (!Array.isArray(data?.sessions) || !Array.isArray(data?.needs_you) ||
@@ -1256,10 +1350,15 @@ async function loadHubData({ silent = false, activity = false } = {}) {
     // checked_at advances even when nothing else changed. Keep focus and open
     // disclosures intact instead of replacing all session links on every tick.
     const nextHubJson = JSON.stringify({ ...hubRes, checked_at: undefined });
-    const changed = nextHubJson !== slots.snapshot || Boolean(state.hubError) || Boolean(presetsRes && !state.presets);
+    const changed =
+      nextHubJson !== slots.snapshot ||
+      Boolean(state.hubError) ||
+      Boolean(presetsRes && !state.presets) ||
+      Boolean(memScopesRes && Array.isArray(memScopesRes.scopes));
     state.hub = hubRes;
     slots.snapshot = nextHubJson;
     if (presetsRes) state.presets = presetsRes;
+    if (memScopesRes && Array.isArray(memScopesRes.scopes)) state.memoryScopes = memScopesRes.scopes;
     state.hubError = "";
     state.hubLoading = false;
     reportNeedsYou(Array.isArray(hubRes && hubRes.needs_you) ? hubRes.needs_you.length : 0);
@@ -1524,36 +1623,33 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   });
 
   const projectBadgeSlot = el("span", { class: "work-launcher-sandbox-slot" });
-  const projectSelect = el(
-    "select",
-    {
-      id: "work-launch-project",
-      disabled: Boolean(choice?.fromSession),
-      on: {
-        change: (ev) => {
-          selectedProjectId = ev.target.value;
-          const p = findProject();
-          // A different folder must never inherit a one-off agent or trust override.
-          const profile = p?.last_profile || {};
-          modelTouched = Boolean(choice);
-          selectedHarness = String(choice?.harness || profile.harness || defaultHarness()).toLowerCase();
-          selectedPreset = profile.harness === selectedHarness ? String(profile.preset || "") : "";
-          connection = choice?.model_connection ?? profile.model_connection ?? (!profile.harness && !choice ? preferred()?.id : null) ?? "";
-          explicitDefault = false;
-          savedTrust = String(profile.trust_mode || "").toLowerCase();
-          advisorCheck.checked = advisor = Boolean(profile.advisor);
-          worktreeCheck.checked = worktree = profile.worktree ?? Boolean(p?.active_sessions);
-          trustTouched = false;
-          selectedTrust = defaultTrust(savedTrust);
-          syncHarnessButtons();
-          syncPresets();
-          syncTrust();
-          syncProjectWarnings();
-        },
-      },
+  const projectSelectControl = customSelect({
+    id: "work-launch-project",
+    ariaLabel: "Project",
+    disabled: Boolean(choice?.fromSession),
+    value: selectedProjectId,
+    options: projects.map((p) => ({ value: p.id, label: p.name, subtitle: p.folder || "" })),
+    onChange: (nextVal) => {
+      selectedProjectId = nextVal;
+      const p = findProject();
+      const profile = p?.last_profile || {};
+      modelTouched = Boolean(choice);
+      selectedHarness = String(choice?.harness || profile.harness || defaultHarness()).toLowerCase();
+      selectedPreset = profile.harness === selectedHarness ? String(profile.preset || "") : "";
+      connection = choice?.model_connection ?? profile.model_connection ?? (!profile.harness && !choice ? preferred()?.id : null) ?? "";
+      explicitDefault = false;
+      savedTrust = String(profile.trust_mode || "").toLowerCase();
+      advisorCheck.checked = advisor = Boolean(profile.advisor);
+      worktreeCheck.checked = worktree = profile.worktree ?? Boolean(p?.active_sessions);
+      trustTouched = false;
+      selectedTrust = defaultTrust(savedTrust);
+      syncHarnessButtons();
+      syncPresets();
+      syncTrust();
+      syncProjectWarnings();
     },
-    ...projects.map((p) => el("option", { value: p.id, text: p.name, selected: p.id === selectedProjectId })),
-  );
+  });
+  const projectSelect = projectSelectControl;
 
   const harnessGroup = el("div", {
     class: "segmented",
@@ -1604,18 +1700,19 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     }
   }
 
-  const presetSelect = el("select", {
+  const presetSelectControl = customSelect({
     id: "work-launch-preset",
-    attrs: { "aria-describedby": "work-launch-preset-uses" },
-    on: {
-      change: (ev) => {
-        modelTouched = true;
-        selectedPreset = ev.target.value;
-        syncPresetDetail();
-        syncConnection();
-      },
+    ariaLabel: "Model or preset",
+    value: selectedPreset || "",
+    options: [{ value: "default", label: "Default" }],
+    onChange: (nextVal) => {
+      modelTouched = true;
+      selectedPreset = nextVal;
+      syncPresetDetail();
+      syncConnection();
     },
   });
+  const presetSelect = presetSelectControl;
   const presetHint = el("span", {
     class: "hint work-preset-uses", id: "work-launch-preset-uses", attrs: { "aria-live": "polite" },
   });
@@ -1712,7 +1809,6 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   }
 
   function syncPresets() {
-    clear(presetSelect);
     const list = presetsForHarness(selectedHarness);
     if (connection && usesSignIns(selectedHarness)) {
       if (!selectedPreset) selectedPreset = "default";
@@ -1724,17 +1820,18 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     syncConnection();
     if (selectedHarness === "eva" && selectedPreset.startsWith("lane:") && !list.some((p) => p.name === selectedPreset)) {
       // Never silently switch a saved or explicitly chosen model to another provider.
-      presetSelect.append(el("option", {
-        value: selectedPreset, selected: true, disabled: true, text: selectedPreset.slice(5) + " (unavailable)",
-      }));
-      for (const p of list) presetSelect.append(el("option", { value: p.name, text: p.label || p.name }));
+      const unavailableOpts = [
+        { value: selectedPreset, disabled: true, label: selectedPreset.slice(5) + " (unavailable)" },
+        ...list.map((p) => ({ value: p.name, label: p.label || p.name })),
+      ];
+      presetSelectControl.setOptions(unavailableOpts, selectedPreset);
       presetHint.textContent = "Choose an available model before starting this session.";
       presetHint.hidden = false;
       return;
     }
     if (!list.length) {
-      presetSelect.append(el("option", { value: "default", text: "Default" }));
       selectedPreset = "default";
+      presetSelectControl.setOptions([{ value: "default", label: "Default" }], "default");
       syncPresetDetail();
       return;
     }
@@ -1742,16 +1839,14 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       const preferred = list.find((p) => p.active && p.ready) || list.find((p) => p.ready) || list[0];
       selectedPreset = preferred ? preferred.name : list[0].name;
     }
-    for (const p of list) {
+    const opts = list.map((p) => {
       const name = connection && p.name === "default" ? "Default" : p.label || p.name;
-      presetSelect.append(
-        el("option", {
-          value: p.name,
-          text: p.ready === false && !(connection && p.name === "default") ? name + " (not ready)" : name,
-          selected: p.name === selectedPreset,
-        }),
-      );
-    }
+      return {
+        value: p.name,
+        label: p.ready === false && !(connection && p.name === "default") ? name + " (not ready)" : name,
+      };
+    });
+    presetSelectControl.setOptions(opts, selectedPreset);
     syncPresetDetail();
   }
 
@@ -1871,7 +1966,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   });
   const promptInput = el("textarea", {
     id: "work-launch-prompt",
-    rows: 2,
+    rows: 3,
     value: initialPrompt,
     placeholder: "Describe the task, constraints and how to verify it…",
     attrs: { "aria-keyshortcuts": "Control+Enter Meta+Enter" },
@@ -1966,7 +2061,15 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
         "div",
         { class: "work-dialog-project-bar" },
         el("label", { class: "field-label", htmlFor: "work-launch-project", text: "Project" }),
-        projectBadgeSlot,
+        el(
+          "div",
+          { class: "work-dialog-summary-chips" },
+          chip(
+            "Level: " + String(state.workLevel || "safe").replace(/^./, (c) => c.toUpperCase()),
+            state.workLevel === "turbo" ? "ok" : state.workLevel === "balanced" ? "accent" : "",
+          ),
+          projectBadgeSlot,
+        ),
       ),
       projectSelect,
     ),
@@ -1976,48 +2079,62 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       el("label", { class: "field-label", htmlFor: "work-launch-prompt", text: "What should it do? (optional)" }),
       promptInput,
     ),
-    el("div", { class: "field" }, el("span", { class: "field-label", text: "Agent" }), harnessGroup, harnessHint),
     el(
       "div",
-      { class: "work-model-fields" },
-      el("div", { class: "field" },
-        el("label", { class: "field-label", htmlFor: "work-launch-preset", text: "Model preset" }),
-        presetSelect,
-      ),
-      connectionField,
-      presetHint,
-      connectionHint,
-    ),
-    el(
-      "div",
-      { class: "field" },
-      el("span", { class: "field-label", id: "work-launch-trust-label", text: "Trust" }),
-      trustList,
-    ),
-    warningsSlot,
-    el(
-      "div",
-      { class: "work-dialog-toggles" },
+      { class: "work-launcher-grid" },
       el(
-        "label",
-        { class: "work-check-row", htmlFor: "work-launch-advisor" },
-        advisorCheck,
+        "div",
+        { class: "work-launcher-col" },
+        el("h3", { class: "work-launcher-section-title", text: "Agent & model" }),
+        el("div", { class: "field" }, el("span", { class: "field-label", text: "Agent" }), harnessGroup, harnessHint),
         el(
-          "span",
-          { class: "work-check-copy" },
-          el("span", { class: "work-check-title", text: "Advisor" }),
-          el("span", { class: "work-check-desc", text: "A read-only second opinion on plans and tricky edits." }),
+          "div",
+          { class: "work-model-fields" },
+          el("div", { class: "field" },
+            el("label", { class: "field-label", htmlFor: "work-launch-preset", text: "Model preset" }),
+            presetSelect,
+          ),
+          connectionField,
+          presetHint,
+          connectionHint,
         ),
       ),
       el(
-        "label",
-        { class: "work-check-row", htmlFor: "work-launch-worktree" },
-        worktreeCheck,
+        "div",
+        { class: "work-launcher-col" },
+        el("h3", { class: "work-launcher-section-title", text: "Safety & execution" }),
         el(
-          "span",
-          { class: "work-check-copy" },
-          el("span", { class: "work-check-title", text: "Separate worktree" }),
-          worktreeHint,
+          "div",
+          { class: "field" },
+          el("span", { class: "field-label", id: "work-launch-trust-label", text: "Trust" }),
+          trustList,
+        ),
+        warningsSlot,
+        el(
+          "div",
+          { class: "work-dialog-toggles" },
+          el(
+            "label",
+            { class: "work-check-row", htmlFor: "work-launch-advisor" },
+            advisorCheck,
+            el(
+              "span",
+              { class: "work-check-copy" },
+              el("span", { class: "work-check-title", text: "Advisor" }),
+              el("span", { class: "work-check-desc", text: "A read-only second opinion on plans and tricky edits." }),
+            ),
+          ),
+          el(
+            "label",
+            { class: "work-check-row", htmlFor: "work-launch-worktree" },
+            worktreeCheck,
+            el(
+              "span",
+              { class: "work-check-copy" },
+              el("span", { class: "work-check-title", text: "Separate worktree" }),
+              worktreeHint,
+            ),
+          ),
         ),
       ),
     ),
@@ -2374,11 +2491,22 @@ function mountSessionShell(host) {
     composerHint,
     el("div", { class: "work-composer-btns" }, stopBtn, steerBtn, sendBtn),
   );
+  const workSecretBar = el("div", { id: "work-secret-paste-bar", class: "secret-paste-bar", hidden: true });
+  attachPastedSecretGuard({
+    inputEl: composerInput,
+    barEl: workSecretBar,
+    onValueChange: (val) => {
+      state.composerDraft = val;
+      state.pendingSubmissionId = "";
+      syncComposerButtons();
+    },
+  });
   const composer = el(
     "div",
     { class: "work-composer", attrs: { "data-work-composer": "true" } },
     el("div", { class: "work-monitor" }, stage, reviewBtn, retryBtn, latestBtn),
     queueBar,
+    workSecretBar,
     composerInput,
     composerActions,
     nextSlot,
@@ -3674,11 +3802,20 @@ function buildApprovalCard(approval, { isPrimaryAction = false } = {}) {
     },
   });
 
+  const isOutsideFolder = Boolean(
+    approval.outside_folder ||
+      approval.reason === "read_outside" ||
+      approval.session_allow_key === "read_outside",
+  );
   card.append(
     el("p", {
       class: "work-card-eyebrow",
       attrs: { "data-tone": irreversible ? "danger" : "warn" },
-      text: irreversible ? "Needs your OK · Cannot be undone" : "Needs your OK",
+      text: irreversible
+        ? "Needs your OK · Cannot be undone"
+        : isOutsideFolder
+          ? "Needs your OK · Outside project folder"
+          : "Needs your OK",
     }),
     el("h2", { class: "work-card-title", id: headId, text: headline }),
   );
@@ -3736,7 +3873,7 @@ function buildApprovalCard(approval, { isPrimaryAction = false } = {}) {
     class: "btn sm" + (isPrimaryAction && !irreversible ? " primary" : ""),
     type: "button",
     disabled: busy,
-    text: busy ? "Sending…" : irreversible ? "Approve…" : "Approve",
+    text: busy ? "Sending…" : irreversible ? "Approve…" : isOutsideFolder ? "Approve once" : "Approve",
     attrs: { "data-approval-action": "allow", "data-approval-id": reqId },
     on: {
       click: () => {
@@ -3754,8 +3891,10 @@ function buildApprovalCard(approval, { isPrimaryAction = false } = {}) {
         class: "btn sm",
         type: "button",
         disabled: busy,
-        text: "Approve for this session",
-        title: "Approves this kind of step for the rest of this session.",
+        text: isOutsideFolder ? "Allow for this session" : "Approve for this session",
+        title: isOutsideFolder
+          ? "Allow reading files outside this project folder for the rest of this session."
+          : "Approves this kind of step for the rest of this session.",
         attrs: { "data-approval-action": "allow_session", "data-approval-id": reqId },
         on: { click: () => handleDecideApproval(reqId, "allow_session") },
       })
@@ -3764,7 +3903,7 @@ function buildApprovalCard(approval, { isPrimaryAction = false } = {}) {
     class: "btn sm quiet",
     type: "button",
     disabled: busy,
-    text: "Deny",
+    text: isOutsideFolder ? "Skip" : "Deny",
     attrs: { "data-approval-action": "deny", "data-approval-id": reqId },
     on: { click: () => handleDecideApproval(reqId, "deny") },
   });
@@ -5181,6 +5320,7 @@ export function renderWork(host, ctx = {}) {
 
 export function stopWork() {
   if (location.hash !== "#/models") pausedLauncher = null;
+  stopWatch();
   teardownRuntime();
   state.root = null;
   state.routeKey = "";

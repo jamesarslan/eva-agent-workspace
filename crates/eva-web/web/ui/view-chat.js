@@ -15,10 +15,12 @@ import {
 } from "./dom.js";
 import { chatSignIn, checkedSignIn, hasSignIns, modelConnectionPicker, signIns, usesSignIns } from "./model-connections.js";
 import { isSettingsCommand } from "./settings-guide.js";
+import { attachPastedSecretGuard } from "./secrets.js";
 import {
   buildQuestionBatchCard,
   chip,
   commandBox,
+  customSelect,
   empty,
   formatQuestionBatchAnswers,
   icon,
@@ -27,6 +29,40 @@ import {
   notice,
   skeleton,
 } from "./components.js";
+
+const PINNED_CHATS_KEY = "eva.chat.pinned";
+
+function readPinnedChats() {
+  try {
+    const raw = globalThis.localStorage ? globalThis.localStorage.getItem(PINNED_CHATS_KEY) : "";
+    const parsed = raw ? JSON.parse(raw) : [];
+    return new Set(Array.isArray(parsed) ? parsed.map(String) : []);
+  } catch (_err) {
+    return new Set();
+  }
+}
+
+function togglePinnedChat(threadId) {
+  const id = String(threadId || "");
+  if (!id) return false;
+  const set = readPinnedChats();
+  let pinned = false;
+  if (set.has(id)) {
+    set.delete(id);
+    pinned = false;
+  } else {
+    set.add(id);
+    pinned = true;
+  }
+  try {
+    if (globalThis.localStorage) {
+      globalThis.localStorage.setItem(PINNED_CHATS_KEY, JSON.stringify(Array.from(set)));
+    }
+  } catch (_err) {
+    // Ignore storage errors in restricted environments.
+  }
+  return pinned;
+}
 
 export { buildQuestionBatchCard, formatQuestionBatchAnswers, initQuestionDraft };
 import {
@@ -564,7 +600,6 @@ export function buildThreadsPanelContent({
     }),
   );
 
-  // Earlier threads list (including synthetic "Earlier messages" for unnamed default thread)
   const threadList = Array.isArray(threads) ? [...threads] : [];
   if (hasDefaultMessages) {
     threadList.push({
@@ -575,10 +610,12 @@ export function buildThreadsPanelContent({
     });
   }
 
+  const pinnedSet = readPinnedChats();
   const threadItem = (item) => {
     const isActive = !newDraft && item.id === activeThreadId;
     const when = formatDateTime(item.updated_at || item.created_at);
-    return el(
+    const isPinned = pinnedSet.has(item.id);
+    const mainBtn = el(
       "button",
       {
         class: "chat-thread-item" + (isActive ? " is-active" : ""),
@@ -592,14 +629,47 @@ export function buildThreadsPanelContent({
       el("span", { class: "chat-thread-title", text: item.title || "Conversation" }),
       when ? el("span", { class: "chat-thread-time", text: when }) : null,
     );
+    if (item.id === DEFAULT_THREAD_ID) return mainBtn;
+    const pinBtn = el("button", {
+      class: "btn icon sm quiet chat-pin-btn" + (isPinned ? " is-pinned" : ""),
+      type: "button",
+      text: isPinned ? "★" : "☆",
+      attrs: {
+        title: isPinned ? "Unpin chat" : "Pin chat",
+        "aria-label": (isPinned ? "Unpin " : "Pin ") + (item.title || "chat"),
+        "aria-pressed": isPinned ? "true" : "false",
+      },
+      on: {
+        click: (ev) => {
+          if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+          const nowPinned = togglePinnedChat(item.id);
+          pinBtn.textContent = nowPinned ? "★" : "☆";
+          pinBtn.setAttribute("aria-pressed", nowPinned ? "true" : "false");
+          pinBtn.className = "btn icon sm quiet chat-pin-btn" + (nowPinned ? " is-pinned" : "");
+        },
+      },
+    });
+    return el("div", { class: "chat-thread-row" }, mainBtn, pinBtn);
   };
 
+  const pinnedItems = threadList.filter((t) => pinnedSet.has(t.id));
+  const generalItems = threadList.filter((t) => !t.project_id);
   const projectsOn = Array.isArray(projects);
   const grouped = projectsOn && projects.length > 0;
+  const projectThreads = grouped ? threadList.filter((t) => Boolean(t.project_id)) : [];
+
+  if (pinnedItems.length) {
+    const pinnedBox = el("div", { class: "chat-pinned-box" },
+      el("span", { class: "chat-sidebar-label", text: "Pinned" }),
+      el("div", { class: "chat-threads-list" }, pinnedItems.map(threadItem)),
+    );
+    frag.append(pinnedBox);
+  }
+
   const historyHead = el(
     "div",
     { class: "chat-history-head" },
-    el("span", { class: "chat-sidebar-label", text: grouped ? "Chats" : "Earlier chats" }),
+    el("span", { class: "chat-sidebar-label", text: "Chats" }),
     projectsOn && onAddProject
       ? el("button", {
           class: "btn sm quiet chat-add-project",
@@ -612,30 +682,42 @@ export function buildThreadsPanelContent({
       : null,
   );
 
-  let historyRoot;
-  if (grouped) {
-    historyRoot = buildProjectHistory({
-      idPrefix,
-      threads: threadList,
-      projects,
-      renderItem: threadItem,
-      onNewChatIn,
-      onProjectActions,
-      onFocusProject,
-    });
+  const historyRoot = el("div", {
+    class: "chat-threads-list",
+    attrs: { role: "group", "aria-label": "Chats" },
+  });
+  const regularSource = grouped ? generalItems : threadList;
+  if (!regularSource.length && !projectThreads.length) {
+    historyRoot.append(empty("No earlier chats yet"));
   } else {
-    historyRoot = el("div", {
-      class: "chat-threads-list",
-      attrs: { role: "group", "aria-label": "Earlier chats" },
-    });
-    if (!threadList.length) {
-      historyRoot.append(empty("No earlier chats yet"));
-    } else {
-      for (const item of threadList) historyRoot.append(threadItem(item));
-      historyRoot.append(
-        el("p", { class: "chat-threads-empty chat-history-nomatch", hidden: true, text: "No chat has that in its title." }),
+    for (const item of regularSource) historyRoot.append(threadItem(item));
+    if (grouped && (projectThreads.length || projects.length)) {
+      const projectHistoryNode = buildProjectHistory({
+        idPrefix,
+        threads: threadList,
+        projects,
+        renderItem: threadItem,
+        onNewChatIn,
+        onProjectActions,
+        onFocusProject,
+      });
+      const projGroup = el(
+        "details",
+        {
+          class: "chat-project-chats-group",
+          open: Boolean(historyFilter) || (!regularSource.length && projectThreads.length > 0),
+        },
+        el("summary", {
+          class: "chat-project-chats-summary",
+          text: "Project chats (" + projectThreads.length + ")",
+        }),
+        projectHistoryNode,
       );
+      historyRoot.append(projGroup);
     }
+    historyRoot.append(
+      el("p", { class: "chat-threads-empty chat-history-nomatch", hidden: true, text: "No chat has that in its title." }),
+    );
   }
 
   frag.append(historyHead);
@@ -1089,11 +1171,17 @@ export function buildApprovalCard(
 
   const { draft, checkLines } = parseApprovalBody(card.body);
   const payload = parseActionPayload(card.action_payload_json);
+  const isOutsideFolder = Boolean(
+    card?.outside_folder ||
+      payload?.outside_folder ||
+      payload?.reason === "read_outside" ||
+      payload?.session_allow_key === "read_outside",
+  );
   const targets = approvalTargetText(card, payload, dots);
   const action = approvalActionDetails(card, draft, payload, inline);
 
   const statusChip = isPending
-    ? chip("Waiting for your decision", "warn")
+    ? chip(isOutsideFolder ? "Outside project folder" : "Waiting for your decision", "warn")
     : isExpired
       ? chip("Expired", "")
       : chip(isDeclined ? "Denied" : "Approved", isDeclined ? "" : "ok");
@@ -1261,7 +1349,7 @@ export function buildApprovalCard(
             class: "btn sm primary",
             type: "button",
             disabled: isBusy,
-            text: isBusy && !decidingSession ? "Saving…" : "Approve",
+            text: isBusy && !decidingSession ? "Saving…" : isOutsideFolder ? "Approve once" : "Approve",
             on: {
               click: () =>
                 isHarness
@@ -1274,7 +1362,11 @@ export function buildApprovalCard(
                 class: "btn sm quiet approval-session-btn",
                 type: "button",
                 disabled: isBusy,
-                text: isBusy && decidingSession ? "Saving…" : "Allow for this chat",
+                text: isBusy && decidingSession
+                  ? "Saving…"
+                  : isOutsideFolder
+                    ? "Allow for this session"
+                    : "Allow for this chat",
                 attrs: {
                   "data-action": "approve-session",
                   title:
@@ -1293,7 +1385,7 @@ export function buildApprovalCard(
             class: "btn sm",
             type: "button",
             disabled: isBusy,
-            text: "Deny",
+            text: isOutsideFolder ? "Skip" : "Deny",
             on: { click: () => onRequestConfirm(card.id, "decline") },
           }),
         ),
@@ -2866,7 +2958,7 @@ function accountWelcome(choices, selected, choose, dismiss, busy) {
   },
   el("div", { class: "chat-welcome-head" },
     el("div", { class: "chat-welcome-intro" },
-      el("h2", { class: "chat-welcome-title", id: "chat-welcome-title", text: "Who should answer?" }),
+      el("h2", { class: "chat-welcome-title", id: "chat-welcome-title", text: "Choose an account" }),
       el("p", { class: "chat-welcome-lede", text: "You can switch before each message." })),
     dismiss && el("button", { class: "btn icon sm quiet chat-welcome-close", type: "button",
       attrs: { "aria-label": "Close welcome" }, on: { click: dismiss } }, icon("close"))),
@@ -3364,7 +3456,7 @@ export function renderChat(
     if (!msgList.length && !streaming) {
       if (showFirstRunWelcome && usableAccounts && onChangeChatConnection) {
         thread.append(accountWelcome(checked, chatProfile,
-          (id) => onChangeChatConnection(id, projectSelect.value), onDismissWelcome, creatingThread));
+          (id) => onChangeChatConnection(id, projectSelectControl.getValue()), onDismissWelcome, creatingThread));
       } else if (showFirstRunWelcome) {
         thread.append(
           buildFirstRunWelcome({
@@ -3513,7 +3605,7 @@ export function renderChat(
         if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
           ev.preventDefault();
           if (!streaming && !actionBtn.disabled && ev.target.value.trim()) {
-            onSend(ev.target.value, projectSelect.value);
+            onSend(ev.target.value, projectSelectControl.getValue());
           }
         }
       },
@@ -3572,64 +3664,72 @@ export function renderChat(
   const projectOptions = allProjects.filter(
     (p) => p && p.id && (p.shown !== false || p.id === selectedProject),
   );
-  const projectSelect = el(
-    "select",
-    {
-      class: "chat-composer-select",
-      id: "chat-composer-project",
-      disabled: Boolean(streaming || creatingThread),
-      attrs: { "aria-label": "Project" },
-      on: {
-        change: (ev) => {
-          const nextId = ev.target.value || "";
-          if (chatConnection) {
-            onChangeReviewProject(nextId);
-          } else if (newDraft || !activeThreadObj) {
-            if (onPickNewChatProject) onPickNewChatProject(nextId);
-          } else if (onPickThreadProject) {
-            onPickThreadProject(activeThreadObj, nextId);
-          }
-        },
-      },
+  const projectSelectOpts = [
+    { value: "", label: chatConnection ? "Choose project" : "No project" },
+    ...projectOptions.map((p) => ({ value: p.id, label: p.name || p.folder || p.id })),
+  ];
+  const projectSelectControl = customSelect({
+    id: "chat-composer-project",
+    ariaLabel: "Project",
+    compact: true,
+    dropUp: true,
+    disabled: Boolean(streaming || creatingThread),
+    value: selectedProject || "",
+    options: projectSelectOpts,
+    onChange: (nextId) => {
+      if (chatConnection) {
+        onChangeReviewProject(nextId);
+      } else if (newDraft || !activeThreadObj) {
+        if (onPickNewChatProject) onPickNewChatProject(nextId);
+      } else if (onPickThreadProject) {
+        onPickThreadProject(activeThreadObj, nextId);
+      }
     },
-    el("option", { value: "", text: chatConnection ? "Choose project" : "No project", selected: !selectedProject }),
-    projectOptions.map((p) =>
-      el("option", {
-        value: p.id,
-        text: p.name || p.folder || p.id,
-        selected: p.id === selectedProject,
-      }),
-    ),
-  );
+  });
+  projectSelectControl.className += " chat-composer-select";
+  const projectSelect = {
+    get value() {
+      return projectSelectControl.getValue();
+    },
+  };
 
-  const engineSelect = el(
-    "select",
-    {
-      class: "chat-composer-select",
-      id: "chat-composer-engine",
-      disabled: Boolean(streaming || creatingThread),
-      attrs: { "aria-label": "Harness or model" },
-      on: {
-        change: (ev) => {
-          if (onChangeChatEngine) onChangeChatEngine(ev.target.value);
-        },
-      },
-    },
-    agents.map((eng) =>
-      el("option", {
-        value: eng.id,
-        text: eng.kind === "cli" && !eng.ready && !chatConnection &&
-          !checked.some(p => p.agent === eng.id) ? eng.label + " (sign-in)" : eng.label,
-        selected: eng.id === activeEngine,
-      }),
-    ),
-    ["omp", "freehand"].filter((id) =>
-      chatAccounts?.connection_support?.[id]?.supported === false && !agents.some((eng) => eng.id === id),
-    ).map((id) => el("option", {
-      value: id, disabled: true,
-      text: ENGINE_FALLBACK_LABELS[id] + " · " + (chatAccounts.connection_support[id].detail || "Unavailable"),
+  const engineSelectOpts = [
+    ...agents.map((eng) => ({
+      value: eng.id,
+      label:
+        eng.kind === "cli" && !eng.ready && !chatConnection && !checked.some((p) => p.agent === eng.id)
+          ? eng.label + " (sign-in)"
+          : eng.label,
     })),
-  );
+    ...["omp", "freehand"]
+      .filter(
+        (id) =>
+          chatAccounts?.connection_support?.[id]?.supported === false &&
+          !agents.some((eng) => eng.id === id),
+      )
+      .map((id) => ({
+        value: id,
+        disabled: true,
+        label:
+          ENGINE_FALLBACK_LABELS[id] +
+          " · " +
+          (chatAccounts.connection_support[id].detail || "Unavailable"),
+      })),
+  ];
+  const engineSelectControl = customSelect({
+    id: "chat-composer-engine",
+    ariaLabel: "Model or assistant",
+    compact: true,
+    dropUp: true,
+    disabled: Boolean(streaming || creatingThread),
+    value: activeEngine,
+    options: engineSelectOpts,
+    onChange: (nextVal) => {
+      if (onChangeChatEngine) onChangeChatEngine(nextVal);
+    },
+  });
+  engineSelectControl.className += " chat-composer-select";
+  const engineSelect = engineSelectControl;
 
   const picker = modelConnectionPicker({
     report: chatAccounts, harness: activeEngine, value: chatConnection, chat: true,
@@ -3645,45 +3745,66 @@ export function renderChat(
     const choices = offerAgent ? checked : profiles.filter(p => p.agent === activeEngine);
     const selection = choices.find(p => p.id === chatProfile);
     const previous = picker.select;
-    const select = el("select", {
-      id, class: "chat-composer-select", disabled: Boolean(streaming || creatingThread),
-      attrs: { "aria-label": "Account for this message", "aria-describedby": id + "-hint",
-        "aria-busy": chatProfileChecking ? "true" : null,
-        "aria-invalid": !chatProfileChecking && (chatProfileIssue || picker.blocked) ? "true" : null },
-      on: { change: ev => {
-        const choice = ev.target.value;
+    const connOpts = [
+      { value: "", label: offerAgent ? "Choose an account…" : "Account default" },
+    ];
+    if (chatProfile && !selection) {
+      connOpts.push({
+        value: chatProfile,
+        disabled: true,
+        label: chatProfileChecking ? "Checking sign-in…" : "Unavailable sign-in",
+      });
+    }
+    for (const p of choices) {
+      connOpts.push({
+        value: p.id,
+        label:
+          (offerAgent ? ENGINE_FALLBACK_LABELS[p.agent] + " · " : "") +
+          p.label +
+          (p.model ? " · " + p.model : "") +
+          (p.state === "busy"
+            ? " (busy)"
+            : p.state === "claude_update"
+              ? " (check version)"
+              : !checkedSignIn(p)
+                ? " (check sign-in)"
+                : !chatSignIn(p)
+                  ? " (unavailable in Chat)"
+                  : ""),
+        subtitle: "Signed-in account",
+        disabled: !chatSignIn(p),
+      });
+    }
+    if (!offerAgent && previous?.options?.length > 1) {
+      for (const o of Array.from(previous.options).slice(1)) {
+        connOpts.push({
+          value: o.value,
+          label: o.textContent,
+          subtitle: "Work connection",
+          disabled: o.disabled,
+        });
+      }
+    }
+    connOpts.push({ value: "manage", label: "Add or manage accounts…" });
+    const connSelectControl = customSelect({
+      id,
+      ariaLabel: "Account for this message",
+      compact: true,
+      dropUp: true,
+      disabled: Boolean(streaming || creatingThread),
+      value: chatProfile || chatConnection || "",
+      options: connOpts,
+      onChange: (choice) => {
         if (choice === "manage") {
-          ev.target.value = chatProfile || chatConnection;
+          connSelectControl.setValue(chatProfile || chatConnection || "");
           window.location.hash = "#/models";
           return;
         }
         onChangeChatConnection(choice, projectSelect.value);
-      } },
-    }, el("option", {
-      value: "", selected: !chatConnection && !chatProfile, text: offerAgent ? "Choose an account…" : "Agent default",
-    }));
-    if (chatProfile && !selection) {
-      select.append(el("option", { value: chatProfile, selected: true, disabled: true,
-        text: chatProfileChecking ? "Checking sign-in…" : "Unavailable sign-in" }));
-    }
-    if (choices.length) {
-      select.append(el("optgroup", { label: "Chat · Signed-in accounts" },
-        choices.map(p => el("option", {
-          value: p.id, text: (offerAgent ? ENGINE_FALLBACK_LABELS[p.agent] + " · " : "") +
-            p.label + (p.model ? " · " + p.model : "") + (p.state === "busy" ? " (busy)" :
-            p.state === "claude_update" ? " (check version)" : !checkedSignIn(p) ? " (check sign-in)" :
-            !chatSignIn(p) ? " (unavailable in Chat)" : ""),
-          selected: chatProfile === p.id, disabled: !chatSignIn(p),
-        }))));
-    }
-    if (!offerAgent && previous?.options?.length > 1) {
-      select.append(el("optgroup", { label: "Work · API connections" },
-        Array.from(previous.options).slice(1).map(o => el("option", {
-          value: o.value, text: o.textContent, disabled: o.disabled, selected: chatConnection === o.value,
-        }))));
-    }
-    select.append(el("option", { value: "manage", text: "Add or manage accounts…" }));
-    picker.select = select;
+      },
+    });
+    connSelectControl.className += " chat-composer-select";
+    picker.select = connSelectControl;
     if (!chatConnection) {
       const billing = selection?.billing || "";
       const note = chatProfileIssue || (offerAgent ? "Choose an account to send." : "") || [
@@ -3696,11 +3817,58 @@ export function renderChat(
         chatProfileIssue && !chatProfileChecking
           ? el("a", { class: "link", text: "Manage accounts", href: "#/models" }) : null) : null;
     }
-    if (!picker.hint) select.removeAttribute("aria-describedby");
+  } else if (picker.select) {
+    const rawOpts = Array.from(picker.select.options || []).map((o) => ({
+      value: o.value,
+      label: o.textContent,
+      disabled: o.disabled,
+    }));
+    if (rawOpts.length) {
+      const wrapped = customSelect({
+        id: picker.select.id || undefined,
+        ariaLabel: "Account for this message",
+        compact: true,
+        dropUp: true,
+        disabled: Boolean(streaming || creatingThread),
+        value: chatConnection || "",
+        options: rawOpts,
+        onChange: (choice) => onChangeChatConnection(choice, projectSelect.value),
+      });
+      wrapped.className += " chat-composer-select";
+      picker.select = wrapped;
+    }
   }
-  if (chatConnection && !streaming) {
+  if (chatConnection && !streaming && picker.hint) {
     if (!projectSelect.value) picker.hint.prepend("Choose a project first. ");
   }
+
+  const modeSelectControl = onChangeChatMode
+    ? customSelect({
+        id: "chat-composer-mode",
+        ariaLabel: "Chat mode",
+        compact: true,
+        dropUp: true,
+        disabled: Boolean(streaming || creatingThread),
+        value: chatMode || "chat",
+        options: [
+          { value: "chat", label: "Chat" },
+          { value: "plan", label: "Plan" },
+          { value: "freeform", label: "Autonomous" },
+        ],
+        onChange: (nextMode) => onChangeChatMode(nextMode),
+      })
+    : null;
+  if (modeSelectControl) modeSelectControl.className += " chat-composer-select";
+
+  const pluginCount = Array.isArray(pluginsData?.plugins)
+    ? pluginsData.plugins.filter((p) => p && p.ready).length
+    : 0;
+  const pluginsPill = el("a", {
+    class: "btn sm quiet chat-plugins-pill",
+    href: "#/plugins",
+    text: pluginCount ? "Plugins (" + pluginCount + ")" : "Plugins",
+    attrs: { title: "Manage connected plugins and tools" },
+  });
 
   function syncLocalCommand() {
     if (streaming) return;
@@ -3769,9 +3937,11 @@ export function renderChat(
     el(
       "div",
       { class: "chat-composer-controls" },
-      projectSelect,
+      projectSelectControl,
       engineSelect,
       picker.select,
+      modeSelectControl,
+      pluginsPill,
       chatConnection || chatProfile ? null : signInNote,
     ),
     el("div", { class: "chat-composer-actions" }, chatConnection ? null : openWorkLink, actionBtn),
@@ -3800,6 +3970,7 @@ export function renderChat(
       el("button", { class: "btn sm quiet", type: "button", text: "Cancel retry", on: { click: onCancelRetry } }),
     ) : null,
     input,
+    el("div", { id: "chat-secret-paste-bar", class: "secret-paste-bar", hidden: true }),
     footer,
     chatSendIssue ? el("div", { class: "chat-send-issue", attrs: { role: "alert" }, text: chatSendIssue }) : null,
     picker.hint,
@@ -3819,6 +3990,16 @@ export function renderChat(
 
   layout.append(sidebar, view);
   root.append(layout);
+  const chatSecretBar = form.querySelector ? form.querySelector("#chat-secret-paste-bar") : null;
+  attachPastedSecretGuard({
+    inputEl: input,
+    barEl: chatSecretBar,
+    onValueChange: (nextVal) => {
+      autoResizeTextarea(input);
+      onDraftChange(nextVal);
+      syncLocalCommand();
+    },
+  });
   autoResizeTextarea(input);
   hydrateArtifactImages(thread);
 

@@ -1604,7 +1604,7 @@ mod tests {
         let skills_arr = skills_resp["result"]["structuredContent"]["skills"]
             .as_array()
             .unwrap();
-        assert_eq!(skills_arr.len(), 5);
+        assert_eq!(skills_arr.len(), 6);
 
         // Read-only mode hides mutating tools and refuses direct calls.
         let ro_server = EvaMcpServer::new(dir.clone(), dir.clone(), &[], true);

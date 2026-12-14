@@ -2,7 +2,7 @@
 // The Add project dialog (view-projects.js) embeds the browser; the factory forms
 // (view-factories.js) open it in its own dialog with openFolderPickerDialog.
 
-import { fetchFolders } from "./api.js";
+import { fetchFolders, fetchLocalMachines } from "./api.js";
 import { announce, clear, el } from "./dom.js";
 import { chip, icon } from "./components.js";
 
@@ -39,18 +39,23 @@ function focusFirst(container, selector) {
  * `onChange()` runs whenever the browser needs to be drawn again; `getContainer()` returns the
  * element the browser is drawn in (used to move focus after a folder opens).
  */
-export function createFolderBrowser({ idPrefix = "proj", onChange, onUnauthorized, getContainer } = {}) {
-  const state = { listing: null, homePath: "", loading: false, error: "" };
+export function createFolderBrowser({ idPrefix = "proj", machine = "local", onChange, onUnauthorized, getContainer } = {}) {
+  const state = { listing: null, homePath: "", machine: machine || "local", loading: false, error: "" };
   const changed = () => {
     if (onChange) onChange();
   };
 
-  async function load(path = "", { focusList = false, quiet = false } = {}) {
+  async function load(path = "", { focusList = false, quiet = false, machine: nextMachine } = {}) {
+    if (typeof nextMachine === "string" && nextMachine !== state.machine) {
+      state.machine = nextMachine || "local";
+      state.homePath = "";
+      state.listing = null;
+    }
     state.loading = true;
     state.error = "";
     changed();
     try {
-      const listing = await fetchFolders(path);
+      const listing = await fetchFolders(path, { machine: state.machine });
       state.listing = listing;
       if (listing && listing.parent === null) state.homePath = listing.path;
     } catch (err) {
@@ -247,6 +252,8 @@ export function openFolderPickerDialog({
   title = "Choose a folder",
   startPath = "",
   confirmLabel = "Use this folder",
+  allowMachines = false,
+  machines = [],
   onPick,
   projects = [],
 } = {}) {
@@ -256,12 +263,19 @@ export function openFolderPickerDialog({
   const body = document.getElementById(PICKER_ID + "-body");
   const shown = (Array.isArray(projects) ? projects : []).filter((p) => p && p.folder && p.shown !== false);
 
+  let availableMachines = [
+    { id: "local", label: "This computer" },
+    ...(Array.isArray(machines) ? machines : [])
+      .filter((m) => m && (m.name || m.id || m.label))
+      .map((m) => ({ id: m.name || m.id || m.label, label: m.label || m.name || m.id })),
+  ];
+
   const pick = (path) => {
     const clean = String(path || "").trim();
     if (!clean) return;
     if (dlg.open) dlg.close();
     announce("Chose the folder " + clean + ".");
-    if (onPick) onPick(clean);
+    if (onPick) onPick(clean, browser.state.machine || "local");
   };
 
   const browser = createFolderBrowser({
@@ -273,16 +287,69 @@ export function openFolderPickerDialog({
     getContainer: () => body,
   });
 
+  if (allowMachines && typeof fetch === "function") {
+    fetchLocalMachines()
+      .then((res) => {
+        const list = Array.isArray(res?.machines) ? res.machines : [];
+        availableMachines = [
+          { id: "local", label: "This computer" },
+          ...list
+            .filter((m) => m && (m.name || m.label || m.id))
+            .map((m) => ({
+              id: m.name || m.label || m.id,
+              label: m.label || m.name || m.id,
+              reachable: m.last_check?.reachable,
+            })),
+        ];
+        if (dlg.open) render();
+      })
+      .catch(() => {});
+  }
+
   function render() {
     if (!body) return;
     const focusWasInside = Boolean(document.activeElement && body.contains(document.activeElement));
     const hadFocusId = focusWasInside ? document.activeElement.id : "";
     clear(body);
-    body.append(el("p", { class: "muted proj-intro", text: "Folders on the computer Eva runs on." }));
+    const activeMachine = browser.state.machine || "local";
+    const machineObj = availableMachines.find((m) => m.id === activeMachine) || availableMachines[0];
+    body.append(
+      el("p", {
+        class: "muted proj-intro",
+        text: activeMachine === "local"
+          ? "Folders on the computer Eva runs on."
+          : "Folders on paired SSH machine " + (machineObj?.label || activeMachine) + ".",
+      }),
+    );
+    if (allowMachines && availableMachines.length > 0) {
+      const mBar = el("div", {
+        class: "folder-pick-machines",
+        attrs: { role: "group", "aria-label": "Computer or paired SSH device" },
+      });
+      for (const m of availableMachines) {
+        const pressed = m.id === activeMachine;
+        mBar.append(
+          el("button", {
+            class: "folder-pick-chip",
+            type: "button",
+            id: "fpick-machine-" + String(m.id).replace(/[^A-Za-z0-9_-]/g, "_"),
+            text: m.label,
+            attrs: { "aria-pressed": pressed ? "true" : "false" },
+            on: {
+              click: () => {
+                if (m.id === browser.state.machine) return;
+                browser.load("", { machine: m.id, focusList: true, quiet: true });
+              },
+            },
+          }),
+        );
+      }
+      body.append(el("h3", { class: "proj-section-title", text: "Device" }), mBar);
+    }
     if (browser.state.error) {
       body.append(el("p", { class: "folder-pick-error", attrs: { role: "alert" }, text: browser.state.error }));
     }
-    if (shown.length) {
+    if (shown.length && activeMachine === "local") {
       const chips = el("div", { class: "folder-pick-chips", attrs: { role: "list", "aria-label": "Your projects" } });
       shown.forEach((p, i) => {
         chips.append(

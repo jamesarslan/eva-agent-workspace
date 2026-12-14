@@ -62,7 +62,7 @@ impl Vault for CountingVault {
 #[test]
 fn catalogue_entries_classify_reachability_and_needs() {
     let catalog = Catalog::default_shipped().expect("shipped catalog");
-    assert_eq!(catalog.entries().len(), 35);
+    assert_eq!(catalog.entries().len(), 36);
 
     let mut hosted = 0usize;
     let mut local_node = 0usize;
@@ -117,7 +117,7 @@ fn catalogue_entries_classify_reachability_and_needs() {
 
     assert_eq!(hosted, 10);
     assert_eq!(local_node, 13);
-    assert_eq!(local_uv, 6);
+    assert_eq!(local_uv, 7);
     assert_eq!(local_python, 4);
     assert_eq!(local_eva, 1);
     assert_eq!(not_tool_server, 1);

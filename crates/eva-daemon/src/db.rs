@@ -207,6 +207,7 @@ struct RecordedTurn {
 pub struct EvaDb {
     path: PathBuf,
     turn: Option<RecordedTurn>,
+    pub secrets_vault: std::sync::Arc<crate::secrets::SessionSecretVault>,
     // Per-fixture signals shared only by clones of this test database. Never global:
     // independent daemons can use identical assistant and thread names concurrently.
     #[cfg(test)]
@@ -232,6 +233,7 @@ impl EvaDb {
         let db = Self {
             path,
             turn: None,
+            secrets_vault: std::sync::Arc::new(crate::secrets::SessionSecretVault::new()),
             #[cfg(test)]
             approval_ready: tokio::sync::broadcast::channel(16).0,
             #[cfg(test)]

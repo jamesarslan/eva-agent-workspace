@@ -100,6 +100,14 @@ pub enum QuickCommand {
     EvaPluginsList,
     /// Run Eva environment diagnostics (`eva doctor`).
     EvaDoctor,
+    /// Log in to OMP with OpenAI Codex (`omp login openai-codex`).
+    OmpLoginCodex,
+    /// Log in to OMP with Anthropic (`omp login anthropic`).
+    OmpLoginAnthropic,
+    /// Log in to OMP with Google Gemini CLI (`omp login google-gemini-cli`).
+    OmpLoginGoogle,
+    /// Log in to OMP with GitHub Copilot (`omp login github-copilot`).
+    OmpLoginCopilot,
 }
 
 /// User-facing metadata describing a [`QuickCommand`] for the Web Terminal toolbar.
@@ -124,6 +132,10 @@ impl QuickCommand {
         QuickCommand::FreehandDoctor,
         QuickCommand::EvaPluginsList,
         QuickCommand::EvaDoctor,
+        QuickCommand::OmpLoginCodex,
+        QuickCommand::OmpLoginAnthropic,
+        QuickCommand::OmpLoginGoogle,
+        QuickCommand::OmpLoginCopilot,
     ];
 
     /// Parse a preset identifier (kebab-case or snake_case, case-insensitive).
@@ -140,6 +152,10 @@ impl QuickCommand {
             "freehand-doctor" => Ok(QuickCommand::FreehandDoctor),
             "eva-plugins-list" => Ok(QuickCommand::EvaPluginsList),
             "eva-doctor" => Ok(QuickCommand::EvaDoctor),
+            "omp-login-codex" => Ok(QuickCommand::OmpLoginCodex),
+            "omp-login-anthropic" => Ok(QuickCommand::OmpLoginAnthropic),
+            "omp-login-google" => Ok(QuickCommand::OmpLoginGoogle),
+            "omp-login-copilot" => Ok(QuickCommand::OmpLoginCopilot),
             _ => Err(TerminalError::UnknownQuickCommand(raw.trim().to_string())),
         }
     }
@@ -157,6 +173,10 @@ impl QuickCommand {
             QuickCommand::FreehandDoctor => "freehand-doctor",
             QuickCommand::EvaPluginsList => "eva-plugins-list",
             QuickCommand::EvaDoctor => "eva-doctor",
+            QuickCommand::OmpLoginCodex => "omp-login-codex",
+            QuickCommand::OmpLoginAnthropic => "omp-login-anthropic",
+            QuickCommand::OmpLoginGoogle => "omp-login-google",
+            QuickCommand::OmpLoginCopilot => "omp-login-copilot",
         }
     }
 
@@ -173,6 +193,10 @@ impl QuickCommand {
             QuickCommand::FreehandDoctor => "FreeHand Doctor",
             QuickCommand::EvaPluginsList => "Eva Plugins",
             QuickCommand::EvaDoctor => "Eva Doctor",
+            QuickCommand::OmpLoginCodex => "OMP Login (ChatGPT/Codex)",
+            QuickCommand::OmpLoginAnthropic => "OMP Login (Anthropic)",
+            QuickCommand::OmpLoginGoogle => "OMP Login (Google/Vertex)",
+            QuickCommand::OmpLoginCopilot => "OMP Login (GitHub Copilot)",
         }
     }
 
@@ -195,6 +219,10 @@ impl QuickCommand {
             QuickCommand::FreehandDoctor => "Check FreeHand prerequisites and health.",
             QuickCommand::EvaPluginsList => "List connected Eva plugin accounts.",
             QuickCommand::EvaDoctor => "Check Eva's local setup and connected tools.",
+            QuickCommand::OmpLoginCodex => "Sign in to OMP using OpenAI Codex / ChatGPT OAuth.",
+            QuickCommand::OmpLoginAnthropic => "Sign in to OMP using Anthropic OAuth.",
+            QuickCommand::OmpLoginGoogle => "Sign in to OMP using Google Gemini CLI OAuth.",
+            QuickCommand::OmpLoginCopilot => "Sign in to OMP using GitHub Copilot device/OAuth.",
         }
     }
 
@@ -211,6 +239,10 @@ impl QuickCommand {
             QuickCommand::FreehandDoctor => "freehand doctor",
             QuickCommand::EvaPluginsList => "eva plugins list",
             QuickCommand::EvaDoctor => "eva doctor",
+            QuickCommand::OmpLoginCodex => "omp login openai-codex",
+            QuickCommand::OmpLoginAnthropic => "omp login anthropic",
+            QuickCommand::OmpLoginGoogle => "omp login google-gemini-cli",
+            QuickCommand::OmpLoginCopilot => "omp login github-copilot",
         }
     }
 
@@ -275,6 +307,22 @@ impl QuickCommand {
                 vec!["plugins".into(), "list".into()],
             ),
             QuickCommand::EvaDoctor => (resolve_helper_binary("eva", probe), vec!["doctor".into()]),
+            QuickCommand::OmpLoginCodex => (
+                resolve_helper_binary("omp", probe),
+                vec!["login".into(), "openai-codex".into()],
+            ),
+            QuickCommand::OmpLoginAnthropic => (
+                resolve_helper_binary("omp", probe),
+                vec!["login".into(), "anthropic".into()],
+            ),
+            QuickCommand::OmpLoginGoogle => (
+                resolve_helper_binary("omp", probe),
+                vec!["login".into(), "google-gemini-cli".into()],
+            ),
+            QuickCommand::OmpLoginCopilot => (
+                resolve_helper_binary("omp", probe),
+                vec!["login".into(), "github-copilot".into()],
+            ),
         }
     }
 }

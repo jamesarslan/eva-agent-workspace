@@ -2,7 +2,7 @@
 // present a sign-in challenge here. The other agents run in a local terminal.
 import { currentSessionRevision, fetchModelConnections, request } from "./api.js";
 import { announce, el } from "./dom.js";
-import { chip, icon, mark, notice, panel } from "./components.js";
+import { chip, customSelect, icon, mark, notice, panel } from "./components.js";
 
 const agents = { codex: "Codex", claude: "Claude Code", omp: "OMP", freehand: "FreeHand" };
 const states = {
@@ -78,25 +78,33 @@ async function chooseModel(scope, row, controls, trigger) {
     const { models } = await post({ action: "models", id: row.id });
     if (!active()) return;
     if (!Array.isArray(models) || !models.length) throw new Error();
-    const select = el("select", { attrs: { "aria-label": "Model for " + row.label } });
-    select.className = "profile-model-picker";
-    select.add(new Option("Codex default", ""));
-    for (const name of models) select.add(new Option(name, name));
-    select.value = models.includes(row.model) ? row.model : "";
+    const picker = customSelect({
+      ariaLabel: "Model for " + row.label,
+      compact: true,
+      value: models.includes(row.model) ? row.model : "",
+      options: [
+        { value: "", label: "Codex default" },
+        ...models.map((name) => ({ value: name, label: name })),
+      ],
+    });
+    picker.className += " profile-model-picker";
     status.textContent = row.model && !models.includes(row.model)
       ? "Saved model unavailable. Choose a replacement." : "Use this model in Chat and Work.";
     const save = button("Save", async () => {
-      save.disabled = select.disabled = cancel.disabled = true;
+      const btn = picker.querySelector("button");
+      save.disabled = cancel.disabled = true;
+      if (btn) btn.disabled = true;
       try {
-        await post({ action: "set_model", id: row.id, model: select.value });
+        await post({ action: "set_model", id: row.id, model: picker.getValue() });
         if (active()) await load(scope, "Model saved.", false, row.id);
       } catch (e) {
         status.textContent = problem(e);
-        save.disabled = select.disabled = cancel.disabled = false;
+        save.disabled = cancel.disabled = false;
+        if (btn) btn.disabled = false;
       }
     }, "btn sm primary");
-    box.replaceChildren(status, select, save, cancel);
-    select.focus();
+    box.replaceChildren(status, picker, save, cancel);
+    picker.querySelector("button")?.focus();
   } catch (e) {
     if (active()) status.textContent = "Couldn’t load models. Check this Codex sign-in and retry.";
   }
@@ -131,6 +139,9 @@ async function load(scope, message = "", warning = false, focusId = "") {
     if (message) {
       card.body.append(notice(warning ? "warn" : "info", message));
       announce(message);
+      if (typeof window !== "undefined" && typeof CustomEvent === "function") {
+        window.dispatchEvent(new CustomEvent("eva:models-changed"));
+      }
     }
     const rows = el("div", { class: "rows" });
     for (const [agent, name] of Object.entries(agents)) {
@@ -242,34 +253,39 @@ function edit(scope, removing = null) {
   const status = el("p", { class: "field-error", attrs: { role: "alert" } });
   const submit = el("button", { class: removing ? "btn danger sm" : "btn primary sm", type: "submit",
     text: removing ? "Remove profile" : "Save profile" });
-  const agent = el("select", {}, Object.entries(agents).map(([value, text]) => el("option", { value, text })));
+  let existing = true;
+  const agent = customSelect({
+    ariaLabel: "Agent",
+    value: Object.keys(agents)[0] || "codex",
+    options: Object.entries(agents).map(([value, text]) => ({ value, label: text })),
+    onChange: () => select(existing),
+  });
   const label = el("input", { type: "text", required: true, placeholder: "e.g. Studio", id: "agent-profile-label" });
   const profile = el("input", { type: "text", placeholder: "default", id: "agent-omp-profile",
     attrs: { spellcheck: "false", autocapitalize: "none" } });
   const field = (text, input) => el("label", {}, el("span", { class: "field-label", text }), input);
   const omp = field("Existing OMP profile (optional)", profile);
   const help = hint("");
-  let existing = true;
   const linked = button("Existing sign-in", () => select(true), "seg-btn");
   const separate = button("New profile", () => select(false), "seg-btn");
   function select(value) {
     existing = value;
     linked.setAttribute("aria-pressed", String(existing));
     separate.setAttribute("aria-pressed", String(!existing));
-    omp.hidden = !existing || agent.value !== "omp";
-    const duplicate = existing && agent.value !== "omp" && scope.rows.some(p => p.agent === agent.value && p.existing);
+    const currentAgent = agent.getValue();
+    omp.hidden = !existing || currentAgent !== "omp";
+    const duplicate = existing && currentAgent !== "omp" && scope.rows.some(p => p.agent === currentAgent && p.existing);
     submit.disabled = duplicate;
     help.textContent = duplicate ? "This agent’s existing sign-in is already linked. Choose New profile for another account."
       : existing ? "Use the agent’s sign-in on Eva’s computer without changing it. Choose Check after saving."
       : "Save a separate profile on Eva’s computer. Sign in after saving to keep the agent’s usual account unchanged.";
-    if (agent.value === "omp") help.textContent += " OMP needs exactly one signed-in provider account.";
-    if (agent.value === "freehand") help.textContent += " FreeHand runs commands without asking. On Windows, run Eva and FreeHand together in WSL.";
+    if (currentAgent === "omp") help.textContent += " OMP needs exactly one signed-in provider account.";
+    if (currentAgent === "freehand") help.textContent += " FreeHand runs commands without asking. On Windows, run Eva and FreeHand together in WSL.";
     status.textContent = "";
   }
   if (removing) {
     form.append(el("p", { text: "Remove “" + removing.label + "” from Eva? This keeps the agent’s sign-in and history. Chats or projects that use this profile may need a new choice." }));
   } else {
-    agent.addEventListener("change", () => select(existing));
     form.append(field("Agent", agent),
       el("div", { class: "segmented", attrs: { role: "group", "aria-label": "Profile type" } }, linked, separate),
       help, omp, field("Display name", label), hint("Up to 48 characters. Use a short name only. Keep keys and codes out of this field."));
@@ -277,7 +293,7 @@ function edit(scope, removing = null) {
   }
   form.append(status, actions(ui.cancel, submit));
   ui.body.append(form);
-  (removing ? ui.cancel : agent).focus();
+  (removing ? ui.cancel : agent.querySelector("button") || label).focus();
   form.addEventListener("submit", async event => {
     event.preventDefault();
     if (!ui.live() || submit.disabled) return;
@@ -294,10 +310,12 @@ function edit(scope, removing = null) {
       profile.focus();
       return;
     }
-    const body = removing ? { action: "remove", id: removing.id } : { action: "add", agent: agent.value, label: name, existing };
+    const body = removing ? { action: "remove", id: removing.id } : { action: "add", agent: agent.getValue(), label: name, existing };
     if (!removing && ompName && ompName !== "default") body.profile = ompName;
     status.textContent = "";
-    submit.disabled = agent.disabled = linked.disabled = separate.disabled = label.disabled = profile.disabled = true;
+    const agentBtn = agent.querySelector("button");
+    submit.disabled = linked.disabled = separate.disabled = label.disabled = profile.disabled = true;
+    if (agentBtn) agentBtn.disabled = true;
     submit.textContent = removing ? "Removing…" : "Saving…";
     busy(scope, true);
     ui.cancel.textContent = "Close";
@@ -316,7 +334,8 @@ function edit(scope, removing = null) {
       if (!ui.live()) return load(scope, problem(err, body.action), true, removing?.id);
       busy(scope, false);
       status.textContent = problem(err, body.action);
-      submit.disabled = agent.disabled = linked.disabled = separate.disabled = label.disabled = profile.disabled = false;
+      submit.disabled = linked.disabled = separate.disabled = label.disabled = profile.disabled = false;
+      if (agentBtn) agentBtn.disabled = false;
       submit.textContent = removing ? "Remove profile" : "Save profile";
       ui.cancel.textContent = "Cancel";
       (removing ? ui.cancel : label).focus();

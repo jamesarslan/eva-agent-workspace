@@ -393,9 +393,12 @@ export function removeProject(id) {
   return request("/api/local/projects/" + encodeURIComponent(id), { method: "DELETE" });
 }
 
-export function fetchFolders(path = "") {
-  const qs = path ? "?path=" + encodeURIComponent(path) : "";
-  return request("/api/local/folders" + qs);
+export function fetchFolders(path = "", opts = {}) {
+  const params = new URLSearchParams();
+  if (path) params.set("path", path);
+  if (opts && opts.machine && opts.machine !== "local") params.set("machine", opts.machine);
+  const qs = params.toString();
+  return request("/api/local/folders" + (qs ? "?" + qs : ""));
 }
 
 export function fetchMessages(dotId = "eva", threadId = "") {
@@ -1506,5 +1509,196 @@ export function relayFreehandCallback(url) {
   return request("/api/local/freehand/callback-relay", {
     method: "POST",
     body: { url: String(url || "").trim() },
+  });
+}
+
+// --- Unified Model Router, Coding Agent Defaults, Local Engines & Models ---
+
+export function fetchModelRouter() {
+  return request("/api/local/model-router");
+}
+
+export function setModelRouterDefault(body) {
+  return request("/api/local/model-router/default", {
+    method: "PUT",
+    body,
+  });
+}
+
+export function addModelRouterProvider(body) {
+  return request("/api/local/model-router/provider", {
+    method: "POST",
+    body,
+  });
+}
+
+export function deleteModelRouterProvider(id) {
+  return request("/api/local/model-router/provider/" + encodeURIComponent(id), {
+    method: "DELETE",
+  });
+}
+
+export function relayOAuthCallback(url) {
+  return request("/api/local/oauth/relay-callback", {
+    method: "POST",
+    body: { url: String(url || "").trim() },
+  });
+}
+
+export function fetchHarnessDefaults() {
+  return request("/api/local/harness-defaults");
+}
+
+export function saveHarnessDefault(body) {
+  return request("/api/local/harness-defaults", {
+    method: "PUT",
+    body,
+  });
+}
+
+export function installHarnessBatteries(body = {}) {
+  return request("/api/local/harnesses/install-batteries", {
+    method: "POST",
+    body,
+  });
+}
+
+export function fetchLocalEngineStatus() {
+  return request("/api/local/engine");
+}
+
+export function installLocalEngine(body = {}) {
+  return request("/api/local/engine/install", {
+    method: "POST",
+    body,
+  });
+}
+
+export function fetchLocalEngineJob(jobId) {
+  return request("/api/local/engine/jobs/" + encodeURIComponent(jobId));
+}
+
+export function startLocalServer(body) {
+  return request("/api/local/engine/start", {
+    method: "POST",
+    body,
+  });
+}
+
+export function stopLocalServer() {
+  return request("/api/local/engine/stop", {
+    method: "POST",
+    body: {},
+  });
+}
+
+export function fetchLocalModelDownloads() {
+  return request("/api/local/models/downloads");
+}
+
+export function downloadLocalModel(id) {
+  return request("/api/local/models/" + encodeURIComponent(id) + "/download", {
+    method: "POST",
+    body: {},
+  });
+}
+
+export function cancelLocalModelDownload(id) {
+  return request("/api/local/models/" + encodeURIComponent(id) + "/cancel", {
+    method: "POST",
+    body: {},
+  });
+}
+
+export function deleteLocalModel(id) {
+  return request("/api/local/models/" + encodeURIComponent(id), {
+    method: "DELETE",
+  });
+}
+
+// --- Factory Planning & Opt-in Scoped Memory ---
+
+export function planLocalFactory(body) {
+  return request("/api/local/factories/plan", {
+    method: "POST",
+    body,
+  });
+}
+
+export function fetchMemoryConfig() {
+  return request("/api/local/memory/config");
+}
+
+export function saveMemoryConfig(body) {
+  return request("/api/local/memory/config", {
+    method: "PUT",
+    body,
+  });
+}
+
+export function fetchMemoryScopes() {
+  return request("/api/local/memory/scopes");
+}
+
+export function bindMemoryScope(body) {
+  return request("/api/local/memory/scopes/bind", {
+    method: "POST",
+    body,
+  });
+}
+
+export function fetchMemoryEntries({ scope = "", folder = "", q = "", limit = 30 } = {}) {
+  const params = new URLSearchParams();
+  if (scope) params.set("scope", String(scope));
+  if (folder) params.set("folder", String(folder));
+  if (q) params.set("q", String(q));
+  if (limit) params.set("limit", String(limit));
+  const qs = params.toString();
+  return request("/api/local/memory/entries" + (qs ? "?" + qs : ""));
+}
+
+export function recordMemoryEntry(body) {
+  return request("/api/local/memory/entries", {
+    method: "POST",
+    body,
+  });
+}
+
+export function rateMemoryEntry(id, helpful) {
+  return request("/api/local/memory/entries/" + encodeURIComponent(id) + "/rate", {
+    method: "POST",
+    body: { helpful: Boolean(helpful) },
+  });
+}
+
+export function deleteMemoryEntry(id) {
+  return request("/api/local/memory/entries/" + encodeURIComponent(id), {
+    method: "DELETE",
+  });
+}
+
+// --- Pasted Secrets Obfuscation & Session Vault ---
+
+export function fetchSecretsConfig() {
+  return request("/api/local/secrets/config");
+}
+
+export function saveSecretsConfig(body) {
+  return request("/api/local/secrets/config", {
+    method: "PUT",
+    body,
+  });
+}
+
+export function obfuscatePastedSecrets(body) {
+  return request("/api/local/secrets/obfuscate", {
+    method: "POST",
+    body,
+  });
+}
+
+export function clearSecretsVault() {
+  return request("/api/local/secrets/vault", {
+    method: "DELETE",
   });
 }

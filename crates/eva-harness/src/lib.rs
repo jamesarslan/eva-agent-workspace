@@ -28,7 +28,9 @@ pub use context::{
 };
 pub use error::HarnessError;
 pub use event::{CompactionAction, HarnessEvent, StopReason};
-pub use harness::{EmptyAnswerReason, Harness, HarnessConfig, TurnResult, DEFAULT_MAX_DECLINES};
+pub use harness::{
+    EmptyAnswerReason, Harness, HarnessConfig, ToolSecretHook, TurnResult, DEFAULT_MAX_DECLINES,
+};
 pub use instructions::{
     render_instructions, render_instructions_for, PromptSize, COMPACT_WINDOW_MAX,
     READ_ONLY_INSTRUCTIONS, STANDARD_WINDOW_MAX,

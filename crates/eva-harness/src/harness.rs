@@ -62,8 +62,15 @@ pub const DEFAULT_MAX_DECLINES: usize = 2;
 /// Built-in tools deferred behind `load_tools` in [`PromptSize::Compact`] mode.
 const COMPACT_DEFERRED_TOOLS: &[&str] = &["write_file", "run_command"];
 
+/// Hook for restoring session-vaulted secrets in local execution tool arguments and scrubbing
+/// returned tool output before it re-enters conversation context.
+pub trait ToolSecretHook: Send + Sync {
+    fn restore_args(&self, tool_name: &str, args: Value) -> Value;
+    fn scrub_output(&self, text: &str) -> String;
+}
+
 /// Configuration for a [`Harness`] instance.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HarnessConfig {
     /// Maximum number of model calls in a single turn.
     pub max_steps: usize,
@@ -85,6 +92,25 @@ pub struct HarnessConfig {
     pub skill_dirs: Vec<PathBuf>,
     /// Base wait before the first retry on a passing model error (doubles on the second retry).
     pub retry_base_delay: Duration,
+    /// Optional ephemeral secret restoration / output scrubbing hook for tool execution.
+    pub secret_hook: Option<Arc<dyn ToolSecretHook>>,
+}
+
+impl std::fmt::Debug for HarnessConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HarnessConfig")
+            .field("max_steps", &self.max_steps)
+            .field("command_timeout", &self.command_timeout)
+            .field("output_limit", &self.output_limit)
+            .field("system_prompt", &self.system_prompt)
+            .field("context_budget", &self.context_budget)
+            .field("prompt_size", &self.prompt_size)
+            .field("use_builtin_instructions", &self.use_builtin_instructions)
+            .field("skill_dirs", &self.skill_dirs)
+            .field("retry_base_delay", &self.retry_base_delay)
+            .field("has_secret_hook", &self.secret_hook.is_some())
+            .finish()
+    }
 }
 
 impl Default for HarnessConfig {
@@ -99,6 +125,7 @@ impl Default for HarnessConfig {
             use_builtin_instructions: false,
             skill_dirs: Vec::new(),
             retry_base_delay: Duration::from_millis(500),
+            secret_hook: None,
         }
     }
 }
@@ -1860,7 +1887,15 @@ impl Harness {
                     command_timeout: self.config.command_timeout,
                     output_limit: effective_output_limit,
                 };
-                let mut output = tool.run(run_args, &ctx);
+                let exec_args = if let Some(hook) = &self.config.secret_hook {
+                    hook.restore_args(&call.name, run_args)
+                } else {
+                    run_args
+                };
+                let mut output = tool.run(exec_args, &ctx);
+                if let Some(hook) = &self.config.secret_hook {
+                    output.content = hook.scrub_output(&output.content);
+                }
                 if output.is_error {
                     teaching_refusals += 1;
                     if call.name == "edit_file"

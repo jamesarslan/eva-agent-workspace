@@ -63,6 +63,10 @@ const FREEHAND_ASSETS: &[FreehandBatteryAsset] = &[
         content: include_str!("../assets/freehand/skills/eva-plugins/SKILL.md"),
     },
     FreehandBatteryAsset {
+        rel_path: "skills/eva-memory-practices/SKILL.md",
+        content: include_str!("../assets/freehand/skills/eva-memory-practices/SKILL.md"),
+    },
+    FreehandBatteryAsset {
         rel_path: "commands/plan.md",
         content: include_str!("../assets/freehand/commands/plan.md"),
     },
@@ -603,7 +607,7 @@ mod tests {
             .filter(|a| a.rel_path.starts_with("commands/"))
             .collect();
 
-        assert_eq!(skills.len(), 5);
+        assert_eq!(skills.len(), 6);
         assert_eq!(commands.len(), 5);
 
         for skill in skills {

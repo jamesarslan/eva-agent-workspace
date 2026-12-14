@@ -65,6 +65,8 @@ fn sample_recipe(folder: &Path) -> FactoryRecipe {
         protected_paths,
         proof: ProofConfig::default(),
         notes: Some("Demo factory".to_string()),
+        purpose: None,
+        planner_model: None,
     }
 }
 

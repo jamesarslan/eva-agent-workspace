@@ -140,3 +140,6 @@
 }
 .wf-quote small { color: var(--warn-text); font-weight: 600; }
 .wf-stages span { min-width: 0; max-width: 100%; }
+.watch-view.is-embedded { max-width: 100%; padding: 0; }
+.wf-embedded-title { margin: 0; font-size: var(--text-lg); font-weight: var(--weight-strong); }
+.wf-bar .custom-select { min-width: 160px; }

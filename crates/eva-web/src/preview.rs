@@ -186,6 +186,22 @@ struct PreviewState {
     /// Active preview terminal sessions (`/api/local/terminal/sessions`).
     terminal_sessions: Vec<Value>,
     next_terminal_session_seq: u64,
+    model_router_preferred_vendor: Option<String>,
+    shared_providers: Vec<Value>,
+    default_shared_provider: Option<String>,
+    harness_defaults: std::collections::HashMap<String, Value>,
+    engine_ready: bool,
+    engine_server_running: bool,
+    engine_server_model: Option<String>,
+    engine_job_seq: u64,
+    model_downloads: std::collections::HashMap<String, Value>,
+    downloaded_local_models: std::collections::HashSet<String>,
+    memory_config: Value,
+    memory_scopes: Vec<Value>,
+    memory_entries: Vec<Value>,
+    next_memory_entry_id: u64,
+    secrets_config: Value,
+    secrets_vault: std::collections::HashMap<String, String>,
 }
 
 /// Phone pairing as the preview plays it: one waiting code at most, and the last phone that connected.
@@ -901,6 +917,38 @@ impl PreviewState {
                 "created_at": "2026-12-03T14:00:00Z",
                 "notes": ""
             })],
+            model_router_preferred_vendor: None,
+            shared_providers: Vec::new(),
+            default_shared_provider: None,
+            harness_defaults: std::collections::HashMap::new(),
+            engine_ready: false,
+            engine_server_running: false,
+            engine_server_model: None,
+            engine_job_seq: 0,
+            model_downloads: std::collections::HashMap::new(),
+            downloaded_local_models: std::collections::HashSet::new(),
+            memory_config: json!({
+                "global_memory_enabled": false,
+                "folder_memory_default": false,
+                "auto_best_practices": false,
+                "carry_harness_settings": false
+            }),
+            memory_scopes: vec![json!({
+                "id": "global",
+                "kind": "global",
+                "path": null,
+                "label": "Global workspace memory",
+                "enabled": false,
+                "auto_practices": false,
+                "entry_count": 0
+            })],
+            memory_entries: Vec::new(),
+            next_memory_entry_id: 1,
+            secrets_config: json!({
+                "mode": "auto",
+                "restore_in_tools": true
+            }),
+            secrets_vault: std::collections::HashMap::new(),
         }
     }
 }
@@ -2808,6 +2856,649 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         );
     }
 
+    if path == "/api/local/harnesses/install-batteries" && method == "POST" {
+        let parsed: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+        let harness = parsed["harness"].as_str().unwrap_or("freehand").to_string();
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        if harness == "freehand" || harness == "all" {
+            st.freehand_batteries_installed = true;
+        }
+        return write_json(
+            &mut stream,
+            "200 OK",
+            &json!({
+                "ok": true,
+                "harness": harness,
+                "installed_files": [
+                    "/home/user/.freehand/skills/eva-workspace/SKILL.md",
+                    "/home/user/.freehand/skills/eva-memory-practices/SKILL.md"
+                ],
+                "mcp_configured": true,
+                "hooks_configured": true
+            }),
+            false,
+        );
+    }
+
+    if path == "/api/local/model-router" && is_get {
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        let body = build_preview_model_router(&st, "2026-12-03T16:40:00Z", ctx.scenario);
+        return write_json(&mut stream, "200 OK", &body, head_only);
+    }
+
+    if path == "/api/local/model-router/default" && (method == "PUT" || method == "POST") {
+        let parsed: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+        let kind = parsed["kind"].as_str().unwrap_or("").trim().to_string();
+        let id = parsed["id"].as_str().unwrap_or("").trim().to_string();
+        if id.is_empty() {
+            return write_json(
+                &mut stream,
+                "400 Bad Request",
+                &json!({ "error": "Choose a route id first.", "code": "bad_request" }),
+                false,
+            );
+        }
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        match kind.as_str() {
+            "lane" => {
+                if let Some(pos) = st.models.order.iter().position(|m| m == &id) {
+                    let picked = st.models.order.remove(pos);
+                    st.models.order.insert(0, picked);
+                } else {
+                    st.models.order.insert(0, id.clone());
+                }
+                st.models.off.retain(|m| m != &id);
+                st.models.stored = true;
+                st.models.changed_at = Some("2026-12-03T16:41:00Z".to_string());
+                if parsed["clear_vendor_preferred"].as_bool().unwrap_or(false) {
+                    st.model_router_preferred_vendor = None;
+                }
+                return write_json(&mut stream, "200 OK", &json!({ "ok": true, "kind": "lane", "id": id }), false);
+            }
+            "vendor_profile" => {
+                st.model_router_preferred_vendor = Some(id.clone());
+                st.default_shared_provider = None;
+                return write_json(&mut stream, "200 OK", &json!({ "ok": true, "kind": "vendor_profile", "id": id }), false);
+            }
+            "shared_provider" => {
+                if !st.shared_providers.iter().any(|p| p["id"].as_str() == Some(id.as_str())) {
+                    return write_json(
+                        &mut stream,
+                        "404 Not Found",
+                        &json!({ "error": "Shared provider not found.", "code": "not_found" }),
+                        false,
+                    );
+                }
+                st.default_shared_provider = Some(id.clone());
+                st.model_router_preferred_vendor = None;
+                return write_json(&mut stream, "200 OK", &json!({ "ok": true, "kind": "shared_provider", "id": id }), false);
+            }
+            other => {
+                return write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({ "error": format!("Unsupported default route kind '{other}'."), "code": "bad_request" }),
+                    false,
+                );
+            }
+        }
+    }
+
+    if path == "/api/local/model-router/provider" && method == "POST" {
+        let parsed: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+        let label = parsed["label"].as_str().unwrap_or("").trim().to_string();
+        let provider = parsed["provider"].as_str().unwrap_or("openrouter").trim().to_ascii_lowercase();
+        let model = parsed["model"].as_str().unwrap_or("").trim().to_string();
+        let api_key = parsed["api_key"].as_str().unwrap_or("").trim().to_string();
+        let effort = parsed["reasoning_effort"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+        let set_default = parsed["set_default"].as_bool().unwrap_or(true);
+        let apply_all = parsed["apply_to_all_agents"].as_bool().unwrap_or(true);
+        if label.is_empty() || model.is_empty() || api_key.is_empty() {
+            return write_json(
+                &mut stream,
+                "400 Bad Request",
+                &json!({ "error": "Label, model, and API key are required.", "code": "bad_request" }),
+                false,
+            );
+        }
+        let id = label
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+            .collect::<String>()
+            .trim_matches('-')
+            .to_string();
+        let id = if id.is_empty() { "shared-provider".to_string() } else { id };
+        let preset_id = if provider == "openrouter" {
+            let bare = model.strip_prefix("openrouter/").unwrap_or(&model);
+            if effort.is_empty() || effort == "auto" {
+                format!("openrouter/{bare}")
+            } else {
+                format!("openrouter/{bare}:{effort}")
+            }
+        } else {
+            model.clone()
+        };
+        let rec = json!({
+            "id": id,
+            "label": label,
+            "provider": provider,
+            "base_url": if provider == "openrouter" { "https://openrouter.ai/api/v1" } else { parsed["base_url"].as_str().unwrap_or("") },
+            "model": model,
+            "reasoning_effort": effort,
+            "enabled": true,
+        });
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.shared_providers.retain(|p| p["id"].as_str() != Some(id.as_str()));
+        st.shared_providers.insert(0, rec);
+        if set_default {
+            st.default_shared_provider = Some(id.clone());
+            st.model_router_preferred_vendor = None;
+        }
+        if apply_all {
+            let entry = st
+                .harness_defaults
+                .entry("local".to_string())
+                .or_insert_with(|| json!({}));
+            if let Some(obj) = entry.as_object_mut() {
+                for h in ["eva", "omp", "freehand", "codex", "claude", "agy", "pi"] {
+                    obj.insert(h.to_string(), json!({ "default_model": preset_id, "default_preset": preset_id }));
+                }
+            }
+        }
+        return write_json(
+            &mut stream,
+            "201 Created",
+            &json!({
+                "ok": true,
+                "id": id,
+                "label": label,
+                "provider": provider,
+                "model": model,
+                "reasoning_effort": effort,
+                "preset_id": preset_id,
+                "has_key": true,
+                "set_default": set_default,
+                "applied_to_all_agents": apply_all
+            }),
+            false,
+        );
+    }
+
+    if let Some(raw_id) = path.strip_prefix("/api/local/model-router/provider/") {
+        if method == "DELETE" && !raw_id.is_empty() && !raw_id.contains('/') {
+            let id = percent_decode(raw_id);
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            let before = st.shared_providers.len();
+            st.shared_providers.retain(|p| p["id"].as_str() != Some(id.as_str()));
+            if st.shared_providers.len() == before {
+                return write_json(
+                    &mut stream,
+                    "404 Not Found",
+                    &json!({ "error": "Shared provider not found.", "code": "not_found" }),
+                    false,
+                );
+            }
+            if st.default_shared_provider.as_deref() == Some(id.as_str()) {
+                st.default_shared_provider = None;
+            }
+            return write_json(&mut stream, "200 OK", &json!({ "ok": true, "deleted": id }), false);
+        }
+    }
+
+    if path == "/api/local/oauth/relay-callback" && method == "POST" {
+        let parsed: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+        let url = parsed["url"].as_str().or_else(|| parsed["callback_url"].as_str()).unwrap_or("").trim();
+        let valid = (url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:"))
+            && url.contains("code=");
+        if !valid {
+            return write_json(
+                &mut stream,
+                "400 Bad Request",
+                &json!({ "error": "Invalid OAuth callback URL.", "code": "invalid_callback_url" }),
+                false,
+            );
+        }
+        return write_json(
+            &mut stream,
+            "200 OK",
+            &json!({ "ok": true, "status": 200, "message": "Delivered OAuth callback to local listener." }),
+            false,
+        );
+    }
+
+    if path == "/api/local/harness-defaults" && is_get {
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut machines = vec![json!({
+            "id": "local",
+            "label": "This computer",
+            "kind": "local",
+            "ready": true
+        })];
+        for m in &st.machines {
+            machines.push(json!({
+                "id": m["name"],
+                "label": m["name"],
+                "kind": "ssh",
+                "ready": m["reachable"].as_bool().unwrap_or(false)
+            }));
+        }
+        let fh = ctx.build.lock().unwrap_or_else(|e| e.into_inner()).freehand_settings_fields();
+        return write_json(
+            &mut stream,
+            "200 OK",
+            &json!({
+                "machines": machines,
+                "harnesses": [
+                    { "id": "freehand", "label": "FreeHand", "ready": true },
+                    { "id": "codex", "label": "Codex", "ready": true },
+                    { "id": "claude", "label": "Claude Code", "ready": true },
+                    { "id": "omp", "label": "OMP", "ready": true },
+                    { "id": "eva", "label": "Eva Native", "ready": true }
+                ],
+                "freehand": {
+                    "provider": fh["provider"],
+                    "model": fh["model"],
+                    "effort": fh["effort"],
+                    "batteries_installed": st.freehand_batteries_installed
+                },
+                "defaults": st.harness_defaults
+            }),
+            head_only,
+        );
+    }
+
+    if path == "/api/local/harness-defaults" && (method == "PUT" || method == "POST") {
+        let parsed: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+        let machine = parsed["machine"].as_str().unwrap_or("local").trim().to_string();
+        let harness = parsed["harness"].as_str().unwrap_or("").trim().to_string();
+        if harness.is_empty() {
+            return write_json(&mut stream, "400 Bad Request", &json!({ "error": "Harness is required." }), false);
+        }
+        let key = format!("{machine}:{harness}");
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.harness_defaults.insert(
+            key,
+            json!({
+                "machine": machine,
+                "harness": harness,
+                "default_model": parsed["default_model"].as_str().unwrap_or("").trim(),
+                "default_preset": parsed["default_preset"].as_str().unwrap_or("").trim(),
+                "default_account": parsed["default_account"].as_str().unwrap_or("").trim(),
+            }),
+        );
+        return write_json(&mut stream, "200 OK", &json!({ "ok": true, "defaults": st.harness_defaults }), false);
+    }
+
+    if path == "/api/local/engine" && is_get {
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        return write_json(
+            &mut stream,
+            "200 OK",
+            &json!({
+                "info": {
+                    "engine_ready": st.engine_ready,
+                    "backend": "cuda"
+                },
+                "binary_found": st.engine_ready,
+                "server": {
+                    "running": st.engine_server_running,
+                    "model_id": st.engine_server_model,
+                    "url": if st.engine_server_running { Some("http://127.0.0.1:8081") } else { None::<&str> }
+                }
+            }),
+            head_only,
+        );
+    }
+
+    if path == "/api/local/engine/install" && method == "POST" {
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.engine_job_seq += 1;
+        st.engine_ready = true;
+        let job_id = format!("engine-job-{}", st.engine_job_seq);
+        let job = json!({
+            "job_id": job_id,
+            "status": "done",
+            "percent": 100
+        });
+        return write_json(&mut stream, "202 Accepted", &json!({ "job_id": job_id, "job": job }), false);
+    }
+
+    if let Some(job_id) = path.strip_prefix("/api/local/engine/jobs/") {
+        if is_get && !job_id.is_empty() && !job_id.contains('/') {
+            return write_json(
+                &mut stream,
+                "200 OK",
+                &json!({ "job": { "job_id": job_id, "status": "done", "percent": 100 } }),
+                head_only,
+            );
+        }
+    }
+
+    if path == "/api/local/engine/start" && method == "POST" {
+        let parsed: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+        let model_id = parsed["model_id"].as_str().unwrap_or("").trim().to_string();
+        if model_id.is_empty() {
+            return write_json(&mut stream, "400 Bad Request", &json!({ "error": "Choose a model_id." }), false);
+        }
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.engine_ready = true;
+        st.engine_server_running = true;
+        st.engine_server_model = Some(model_id.clone());
+        return write_json(&mut stream, "200 OK", &json!({ "ok": true, "running": true, "model_id": model_id }), false);
+    }
+
+    if path == "/api/local/engine/stop" && method == "POST" {
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.engine_server_running = false;
+        return write_json(&mut stream, "200 OK", &json!({ "ok": true, "running": false }), false);
+    }
+
+    if path == "/api/local/models/downloads" && is_get {
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        return write_json(&mut stream, "200 OK", &json!({ "jobs": st.model_downloads }), head_only);
+    }
+
+    if let Some(rest) = path.strip_prefix("/api/local/models/") {
+        if let Some(id) = rest.strip_suffix("/download") {
+            if method == "POST" && !id.is_empty() && !id.contains('/') {
+                let model_id = percent_decode(id);
+                let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.downloaded_local_models.insert(model_id.clone());
+                st.model_downloads.remove(&model_id);
+                return write_json(&mut stream, "200 OK", &json!({ "ok": true, "id": model_id, "phase": "done" }), false);
+            }
+        } else if let Some(id) = rest.strip_suffix("/cancel") {
+            if method == "POST" && !id.is_empty() && !id.contains('/') {
+                let model_id = percent_decode(id);
+                let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.model_downloads.remove(&model_id);
+                return write_json(&mut stream, "200 OK", &json!({ "ok": true, "id": model_id }), false);
+            }
+        } else if method == "DELETE" && !rest.is_empty() && !rest.contains('/') {
+            let model_id = percent_decode(rest);
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.downloaded_local_models.remove(&model_id);
+            st.model_downloads.remove(&model_id);
+            if st.engine_server_model.as_deref() == Some(model_id.as_str()) {
+                st.engine_server_running = false;
+                st.engine_server_model = None;
+            }
+            return write_json(&mut stream, "200 OK", &json!({ "ok": true, "deleted": model_id }), false);
+        }
+    }
+
+    if path == "/api/local/memory/config" {
+        if is_get {
+            let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            return write_json(&mut stream, "200 OK", &st.memory_config, head_only);
+        }
+        if method == "PUT" || method == "POST" {
+            let parsed: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            let global_on = parsed["global_memory_enabled"].as_bool().unwrap_or(false);
+            let auto_on = parsed["auto_best_practices"].as_bool().unwrap_or(false);
+            st.memory_config = json!({
+                "global_memory_enabled": global_on,
+                "folder_memory_default": parsed["folder_memory_default"].as_bool().unwrap_or(false),
+                "auto_best_practices": auto_on,
+                "carry_harness_settings": parsed["carry_harness_settings"].as_bool().unwrap_or(false)
+            });
+            for sc in &mut st.memory_scopes {
+                if sc["id"].as_str() == Some("global") {
+                    sc["enabled"] = json!(global_on);
+                    sc["auto_practices"] = json!(auto_on);
+                }
+            }
+            return write_json(&mut stream, "200 OK", &st.memory_config, false);
+        }
+    }
+
+    if path == "/api/local/memory/scopes" && is_get {
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        return write_json(&mut stream, "200 OK", &json!({ "scopes": st.memory_scopes }), head_only);
+    }
+
+    if path == "/api/local/memory/scopes/bind" && method == "POST" {
+        let parsed: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+        let folder = parsed["folder"].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let label = parsed["label"].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let enabled = parsed["enabled"].as_bool().unwrap_or(false);
+        let auto_practices = parsed["auto_practices"].as_bool().unwrap_or(false);
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (id, kind, path_val, label_val) = match folder {
+            None => (
+                "global".to_string(),
+                "global".to_string(),
+                Value::Null,
+                label.unwrap_or("Global workspace memory").to_string(),
+            ),
+            Some(f) => {
+                let sid = format!("folder:{}", f.trim_end_matches(&['/', '\\'][..]));
+                let fname = f.rsplit(&['/', '\\'][..]).find(|s| !s.is_empty()).unwrap_or("folder");
+                (sid, "folder".to_string(), json!(f), label.unwrap_or(fname).to_string())
+            }
+        };
+        let scope_obj = json!({
+            "id": id,
+            "kind": kind,
+            "path": path_val,
+            "label": label_val,
+            "enabled": enabled,
+            "auto_practices": auto_practices,
+            "entry_count": st.memory_entries.iter().filter(|e| e["scope_id"] == id).count()
+        });
+        st.memory_scopes.retain(|s| s["id"] != id);
+        st.memory_scopes.push(scope_obj.clone());
+        return write_json(&mut stream, "200 OK", &json!({ "scope": scope_obj }), false);
+    }
+
+    if path == "/api/local/memory/entries" {
+        if is_get {
+            let scope_filter = query_param(query, "scope");
+            let q_filter = query_param(query, "q").unwrap_or_default().trim().to_ascii_lowercase();
+            let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            let entries: Vec<Value> = st
+                .memory_entries
+                .iter()
+                .filter(|e| {
+                    if let Some(sc) = &scope_filter {
+                        if !sc.is_empty() && e["scope_id"].as_str() != Some(sc.as_str()) {
+                            return false;
+                        }
+                    }
+                    if !q_filter.is_empty() {
+                        let hay = format!(
+                            "{} {}",
+                            e["title"].as_str().unwrap_or(""),
+                            e["body"].as_str().unwrap_or("")
+                        )
+                        .to_ascii_lowercase();
+                        if !hay.contains(&q_filter) {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .cloned()
+                .collect();
+            return write_json(&mut stream, "200 OK", &json!({ "entries": entries }), head_only);
+        }
+        if method == "POST" {
+            let parsed: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+            let title = parsed["title"].as_str().unwrap_or("").trim().to_string();
+            let body_txt = parsed["body"].as_str().unwrap_or("").trim().to_string();
+            let kind = parsed["kind"].as_str().unwrap_or("decision").trim().to_string();
+            let scope_id = parsed["scope_id"].as_str().unwrap_or("global").trim().to_string();
+            if title.is_empty() || body_txt.is_empty() {
+                return write_json(&mut stream, "400 Bad Request", &json!({ "error": "Title and body are required." }), false);
+            }
+            let combined = format!("{title}\n{body_txt}");
+            if [
+                "sk-",
+                "ghp_",
+                "github_pat_",
+                "AIza",
+                "ya29.",
+                "hf_",
+                "glpat-",
+                "whsec_",
+                "sk_live_",
+                "rk_live_",
+                "npm_",
+                "AKIA",
+                "ASIA",
+                "BEGIN PRIVATE KEY",
+            ]
+            .iter()
+            .any(|p| combined.contains(p))
+            {
+                return write_json(&mut stream, "400 Bad Request", &json!({ "error": "Refused to store memory: potential secret detected." }), false);
+            }
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            let id = format!("mem-preview-{}", st.next_memory_entry_id);
+            st.next_memory_entry_id += 1;
+            let entry = json!({
+                "id": id,
+                "scope_id": scope_id,
+                "kind": kind,
+                "title": title,
+                "body": body_txt,
+                "helpful_count": 0,
+                "harmful_count": 0,
+                "created_at": "2026-12-14T12:00:00Z"
+            });
+            st.memory_entries.insert(0, entry.clone());
+            return write_json(&mut stream, "201 Created", &json!({ "entry": entry }), false);
+        }
+    }
+
+    if let Some(rest) = path.strip_prefix("/api/local/memory/entries/") {
+        if let Some(raw_id) = rest.strip_suffix("/rate") {
+            if method == "POST" && !raw_id.is_empty() && !raw_id.contains('/') {
+                let id = percent_decode(raw_id);
+                let parsed: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+                let helpful = parsed["helpful"].as_bool().unwrap_or(true);
+                let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(entry) = st.memory_entries.iter_mut().find(|e| e["id"].as_str() == Some(id.as_str())) else {
+                    return write_json(&mut stream, "404 Not Found", &json!({ "error": "Memory entry not found." }), false);
+                };
+                if helpful {
+                    entry["helpful_count"] = json!(entry["helpful_count"].as_u64().unwrap_or(0) + 1);
+                } else {
+                    entry["harmful_count"] = json!(entry["harmful_count"].as_u64().unwrap_or(0) + 1);
+                }
+                let updated = entry.clone();
+                return write_json(&mut stream, "200 OK", &json!({ "entry": updated }), false);
+            }
+        } else if method == "DELETE" && !rest.is_empty() && !rest.contains('/') {
+            let id = percent_decode(rest);
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            let before = st.memory_entries.len();
+            st.memory_entries.retain(|e| e["id"].as_str() != Some(id.as_str()));
+            if st.memory_entries.len() == before {
+                return write_json(&mut stream, "404 Not Found", &json!({ "error": "Memory entry not found." }), false);
+            }
+            return write_json(&mut stream, "200 OK", &json!({ "ok": true, "deleted": id }), false);
+        }
+    }
+
+    // --- Pasted secrets vault & config (/api/local/secrets*) ---
+    if path == "/api/local/secrets/config" {
+        if is_get {
+            let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = st.secrets_config.clone();
+            out["vaulted_count"] = json!(st.secrets_vault.len());
+            return write_json(&mut stream, "200 OK", &out, head_only);
+        }
+        if method == "PUT" {
+            let parsed: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(m) = parsed["mode"].as_str() {
+                if matches!(m, "auto" | "on" | "off") {
+                    st.secrets_config["mode"] = json!(m);
+                }
+            }
+            if let Some(r) = parsed["restore_in_tools"].as_bool() {
+                st.secrets_config["restore_in_tools"] = json!(r);
+            }
+            let mut out = st.secrets_config.clone();
+            out["vaulted_count"] = json!(st.secrets_vault.len());
+            return write_json(&mut stream, "200 OK", &out, false);
+        }
+    }
+
+    if path == "/api/local/secrets/obfuscate" && method == "POST" {
+        let parsed: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+        let input_text = parsed["text"].as_str().unwrap_or("");
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mode = st.secrets_config["mode"].as_str().unwrap_or("auto");
+        if mode == "off" {
+            return write_json(
+                &mut stream,
+                "200 OK",
+                &json!({ "text": input_text, "detections": [], "vaulted_count": st.secrets_vault.len() }),
+                false,
+            );
+        }
+        let mut out_text = input_text.to_string();
+        let mut detections = Vec::new();
+        let rules = [
+            ("AIza", "GOOGLE_KEY", "Google / Vertex API key"),
+            ("ya29.", "GOOGLE_OAUTH", "Google OAuth token"),
+            ("sk-", "OPENAI_KEY", "OpenAI / provider API key"),
+            ("ghp_", "GITHUB_TOKEN", "GitHub personal access token"),
+            ("github_pat_", "GITHUB_TOKEN", "GitHub personal access token"),
+            ("hf_", "HF_TOKEN", "Hugging Face token"),
+            ("glpat-", "GITLAB_TOKEN", "GitLab token"),
+            ("AKIA", "AWS_KEY", "AWS access key"),
+        ];
+        for (prefix, kind, label) in rules {
+            let mut search_from = 0usize;
+            while let Some(rel) = out_text[search_from..].find(prefix) {
+                let start = search_from + rel;
+                let end = out_text[start..]
+                    .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';'))
+                    .map(|e| start + e)
+                    .unwrap_or(out_text.len());
+                let token = out_text[start..end].to_string();
+                if token.len() < prefix.len() + 6 {
+                    search_from = end;
+                    continue;
+                }
+                let seq = st.secrets_vault.len() + 1;
+                let placeholder = st
+                    .secrets_vault
+                    .iter()
+                    .find(|(_, v)| v.as_str() == token.as_str())
+                    .map(|(k, _)| k.clone())
+                    .unwrap_or_else(|| {
+                        let ph = format!("$${kind}_{seq:08X}:L$$");
+                        st.secrets_vault.insert(ph.clone(), token.clone());
+                        ph
+                    });
+                out_text.replace_range(start..end, &placeholder);
+                detections.push(json!({
+                    "placeholder": placeholder,
+                    "kind": kind,
+                    "label": label,
+                }));
+                search_from = start + placeholder.len();
+            }
+        }
+        return write_json(
+            &mut stream,
+            "200 OK",
+            &json!({ "text": out_text, "detections": detections, "vaulted_count": st.secrets_vault.len() }),
+            false,
+        );
+    }
+
+    if path == "/api/local/secrets/vault" && method == "DELETE" {
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.secrets_vault.clear();
+        return write_json(&mut stream, "200 OK", &json!({ "ok": true, "vaulted_count": 0 }), false);
+    }
+
     // --- Structured multi-question batches (/api/questions*) ---
     if path == "/api/questions" && is_get {
         let dot_filter = query_param(query, "dot_id");
@@ -3482,6 +4173,61 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         );
     }
 
+    if path == "/api/local/factories/plan" && method == "POST" {
+        let parsed: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+        let folder = parsed["folder"].as_str().unwrap_or("").trim().to_string();
+        if folder.is_empty() {
+            return write_json(
+                &mut stream,
+                "400 Bad Request",
+                &json!({ "error": "Folder is required to plan a factory." }),
+                false,
+            );
+        }
+        let purpose = parsed["purpose"].as_str().unwrap_or("").trim().to_string();
+        let planner_model = parsed["planner_model"].as_str().unwrap_or("").trim().to_string();
+        let seg = folder
+            .trim_end_matches(&['/', '\\'][..])
+            .rsplit(&['/', '\\'][..])
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("my-factory");
+        let suggested_name: String = seg
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c.to_ascii_lowercase() } else { '-' })
+            .collect();
+        let lower_purpose = purpose.to_ascii_lowercase();
+        let suggested_level = if lower_purpose.contains("autonomous") {
+            "assisted"
+        } else if lower_purpose.contains("branch") || lower_purpose.contains("feature") {
+            "assisted"
+        } else {
+            "guarded"
+        };
+        return write_json(
+            &mut stream,
+            "200 OK",
+            &json!({
+                "folder": folder,
+                "purpose": purpose,
+                "planner_model": planner_model,
+                "suggested_name": suggested_name,
+                "suggested_checks": ["cargo test --locked"],
+                "suggested_rules_file": "AGENTS.md",
+                "suggested_level": suggested_level,
+                "suggested_worker": "auto",
+                "suggested_protected_paths": ["tests/**", "Cargo.lock"],
+                "context_summary": format!("Detected workspace context in {folder} with Cargo test suite and AGENTS.md."),
+                "rationale": if purpose.is_empty() {
+                    "Configured guarded validation and protected test/lockfile invariants.".to_string()
+                } else {
+                    format!("Aligned factory checks and safety level with purpose: {purpose}")
+                }
+            }),
+            false,
+        );
+    }
+
     if path == "/api/local/factories/prepare" && method == "POST" {
         let parsed: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
         let folder = parsed["folder"].as_str().unwrap_or("").trim().to_string();
@@ -3520,6 +4266,16 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let purpose = parsed["purpose"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let planner_model = parsed["planner_model"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         {
             let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(refusal) = above_work_level_refusal(&level, &st.work_level) {
@@ -3535,6 +4291,8 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
             "checks": checks,
             "worker": worker,
             "rules_file": rules_file,
+            "purpose": purpose,
+            "planner_model": planner_model,
             "level": level,
             "repair_passes": if autonomous { 3 } else { 1 },
             "deliver": { "mode": "branch", "merge_to_main": false },
@@ -3614,6 +4372,8 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
             "autonomous": autonomous,
             "worker": recipe["worker"],
             "rules_file": recipe["rules_file"],
+            "purpose": recipe["purpose"],
+            "planner_model": recipe["planner_model"],
             "checks": recipe["checks"],
             "checks_proven": true,
             "deliver": recipe["deliver"],
@@ -3861,7 +4621,18 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                 );
             }
             "/api/local/models" => {
-                return write_json(&mut stream, "200 OK", &local_models_json(&checked_at), head_only);
+                let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut body = local_models_json(&checked_at);
+                if let Some(arr) = body["models"].as_array_mut() {
+                    for m in arr {
+                        if let Some(id) = m["id"].as_str() {
+                            if st.downloaded_local_models.contains(id) {
+                                m["installed"] = json!(true);
+                            }
+                        }
+                    }
+                }
+                return write_json(&mut stream, "200 OK", &body, head_only);
             }
             "/api/local/machines" => {
                 let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -7714,6 +8485,98 @@ fn build_preview_routine(
         }
     }
     Value::Object(obj)
+}
+
+fn build_preview_model_router(st: &PreviewState, checked_at: &str, scenario: PreviewScenario) -> Value {
+    let mut lanes = local_lanes_json(checked_at, scenario);
+    follow_model_order(&mut lanes, scenario, &st.models);
+    let lane_list = lanes["lanes"].as_array().cloned().unwrap_or_default();
+    let preferred_vp = st.model_router_preferred_vendor.as_deref();
+    let default_sp = st.default_shared_provider.as_deref();
+    let mut routes: Vec<Value> = Vec::new();
+    for sp in &st.shared_providers {
+        let id = sp["id"].as_str().unwrap_or("");
+        let model = sp["model"].as_str().unwrap_or("");
+        let effort = sp["reasoning_effort"].as_str().unwrap_or("");
+        let provider = sp["provider"].as_str().unwrap_or("openrouter");
+        let preset_id = if provider == "openrouter" {
+            let bare = model.strip_prefix("openrouter/").unwrap_or(model);
+            if effort.is_empty() || effort == "auto" {
+                format!("openrouter/{bare}")
+            } else {
+                format!("openrouter/{bare}:{effort}")
+            }
+        } else {
+            model.to_string()
+        };
+        let is_def = preferred_vp.is_none() && default_sp == Some(id);
+        routes.push(json!({
+            "kind": "shared_provider",
+            "id": id,
+            "label": sp["label"],
+            "provider": if provider == "openrouter" { "OpenRouter" } else { "OpenAI-compatible" },
+            "model": preset_id,
+            "preset_id": preset_id,
+            "detail": "Shared across all coding agents.",
+            "ready": true,
+            "reachable": true,
+            "available": true,
+            "active": is_def,
+            "is_default": is_def,
+            "compatible_harnesses": ["eva", "omp", "freehand", "codex", "claude", "agy", "pi"],
+        }));
+    }
+    for l in &lane_list {
+        let is_def = preferred_vp.is_none()
+            && default_sp.is_none()
+            && l["enabled"].as_bool().unwrap_or(false)
+            && l["reachable"].as_bool().unwrap_or(false);
+        routes.push(json!({
+            "kind": "lane",
+            "id": l["id"],
+            "label": l["label"],
+            "provider": l["kind"],
+            "model": l["label"],
+            "detail": l["detail"],
+            "enabled": l["enabled"],
+            "ready": l["reachable"],
+            "reachable": l["reachable"],
+            "available": l["enabled"].as_bool().unwrap_or(false) && l["reachable"].as_bool().unwrap_or(false),
+            "active": is_def,
+            "compatible_harnesses": ["eva", "omp", "freehand", "codex", "claude", "agy", "pi"],
+        }));
+    }
+    routes.push(json!({
+        "kind": "vendor_profile",
+        "id": "vp_preview_codex",
+        "label": "Codex (ChatGPT account)",
+        "agent": "codex",
+        "provider": "ChatGPT account",
+        "model": "gpt-5.3-codex",
+        "model_display": "gpt-5.3-codex",
+        "detail": "Sign-in profile",
+        "ready": true,
+        "reachable": true,
+        "available": true,
+        "preferred": preferred_vp == Some("vp_preview_codex"),
+        "active": preferred_vp == Some("vp_preview_codex"),
+        "compatible_harnesses": ["codex"],
+    }));
+    let active_default = routes
+        .iter()
+        .find(|r| r["active"].as_bool() == Some(true))
+        .cloned()
+        .unwrap_or(Value::Null);
+    json!({
+        "active_default": active_default,
+        "routes": routes,
+        "shared_providers": st.shared_providers,
+        "lanes": lane_list,
+        "order": st.models.order,
+        "vendor_profiles": [],
+        "api_connections": [],
+        "servers": local_servers_json(checked_at, scenario)["endpoints"]
+    })
 }
 
 fn write_json(

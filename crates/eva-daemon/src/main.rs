@@ -53,6 +53,7 @@ mod router;
 mod run_folders;
 mod routines;
 mod runs;
+mod secrets;
 mod sessions_api;
 mod speech;
 mod telegram;
@@ -818,6 +819,11 @@ async fn api_chat_dot(
         Ok(id) => id,
         Err(resp) => return resp,
     };
+    let user_text = st
+        .db
+        .secrets_vault
+        .obfuscate_if_enabled(&st.db, &user_text)
+        .text;
     let route = match chat_route::prepare(&st, &headers, routed.is_some(), body.route, chat_engine, latest_message_id).await {
         Ok(route) => route,
         Err(resp) => return resp,
@@ -966,6 +972,11 @@ async fn api_chat_dot_stream(
         Ok(id) => id,
         Err(resp) => return resp,
     };
+    let user_text = st
+        .db
+        .secrets_vault
+        .obfuscate_if_enabled(&st.db, &user_text)
+        .text;
     let route = match chat_route::prepare(&st, &headers, routed.is_some(), body.route, chat_engine, latest_message_id).await {
         Ok(route) => route,
         Err(resp) => return resp,
@@ -2089,7 +2100,12 @@ fn build_router(state: AppState) -> Router {
             model_order::BY_APP,
             Some(model_order_hook(Arc::clone(&state.cfg), Arc::clone(&state.health_cache))),
         ))
-        .merge(local::routes_with_data_dir(Arc::clone(&state.cfg), state.db.data_dir()))
+        .merge(local::routes_with_db(Arc::clone(&state.cfg), state.db.clone()))
+        .merge(memory::routes(Arc::clone(&state.cfg), state.db.clone()))
+        .merge(secrets::routes(
+            state.db.clone(),
+            Arc::clone(&state.db.secrets_vault),
+        ))
         .merge(artifacts_api::routes(Arc::clone(&state.cfg), state.db.clone()))
         .merge(freehand_chat::routes(Arc::clone(&state.cfg), state.db.clone()))
         .merge(freehand_auth_relay::routes(Arc::clone(&state.cfg), state.db.clone()))

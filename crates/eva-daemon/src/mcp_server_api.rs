@@ -136,11 +136,13 @@ fn eva_tool_catalog() -> Vec<McpToolDef> {
         tool_def(
             "eva_memory_search",
             "Search Eva Memory",
-            "Search Eva's FTS5 memory archive and return core memory context.",
+            "Search Eva's FTS5 memory archive and opt-in global/folder scoped memories, returning core memory context.",
             json!({
                 "type": "object",
                 "properties": {
                     "query": { "type": "string" },
+                    "scope": { "type": "string", "description": "Optional scope ID (e.g. global or folder_<hash>)." },
+                    "folder": { "type": "string", "description": "Optional folder path to match folder-scoped memory." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
                 },
                 "required": ["query"]
@@ -160,6 +162,64 @@ fn eva_tool_catalog() -> Vec<McpToolDef> {
                     "category": { "type": "string" }
                 },
                 "required": ["key", "value"]
+            }),
+            false,
+            false,
+        ),
+        tool_def(
+            "eva_memory_scope_list",
+            "List Memory Scopes",
+            "List Eva's configured global and folder memory scopes and opt-in flags.",
+            json!({ "type": "object", "properties": {} }),
+            true,
+            false,
+        ),
+        tool_def(
+            "eva_memory_scope_bind",
+            "Bind Folder Memory Scope",
+            "Enable or configure a global or folder-scoped memory scope for best practices and lessons.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Folder path to bind, or omit for global scope." },
+                    "label": { "type": "string" },
+                    "enabled": { "type": "boolean" },
+                    "auto_practices": { "type": "boolean" }
+                }
+            }),
+            false,
+            false,
+        ),
+        tool_def(
+            "eva_memory_record",
+            "Record Scoped Memory",
+            "Record a constraint, decision, procedure, or lesson in global or folder memory (rejects secrets).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "scope_id": { "type": "string" },
+                    "folder": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["constraint", "decision", "procedure", "lesson"] },
+                    "title": { "type": "string" },
+                    "body": { "type": "string" },
+                    "tags": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["title", "body"]
+            }),
+            false,
+            false,
+        ),
+        tool_def(
+            "eva_memory_rate",
+            "Rate Scoped Memory",
+            "Mark a scoped memory entry as helpful or unhelpful to improve future ranking.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "helpful": { "type": "boolean" }
+                },
+                "required": ["id", "helpful"]
             }),
             false,
             false,
@@ -817,6 +877,8 @@ impl McpServerHandler for EvaMcpHandler {
                         .get("query")
                         .and_then(Value::as_str)
                         .unwrap_or("");
+                    let scope = arguments.get("scope").and_then(Value::as_str);
+                    let folder = arguments.get("folder").and_then(Value::as_str);
                     let limit = arguments
                         .get("limit")
                         .and_then(Value::as_u64)
@@ -824,9 +886,22 @@ impl McpServerHandler for EvaMcpHandler {
                         .clamp(1, 50) as usize;
                     let results = self.db.search_archive(query, limit).unwrap_or_default();
                     let core_yaml = self.db.render_core_memory_yaml();
+                    let cfg = self.db.get_memory_plugin_config();
+                    let scoped_memories = if scope.is_some()
+                        || folder.is_some()
+                        || cfg.global_memory_enabled
+                        || cfg.folder_memory_default
+                    {
+                        self.db
+                            .search_scoped_memories(scope, folder, Some(query), limit)
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
                     ServerToolResult::json(&json!({
                         "query": query,
                         "results": results,
+                        "scoped_memories": scoped_memories,
                         "core_yaml": core_yaml,
                     }))
                 }
@@ -859,6 +934,96 @@ impl McpServerHandler for EvaMcpHandler {
                     self.db
                         .append_audit(&self.actor, "mcp_memory_remember", &format!("{key}={value}"));
                     ServerToolResult::json(&json!({ "ok": true, "key": key, "category": category }))
+                }
+                "eva_memory_scope_list" => {
+                    let scopes = self
+                        .db
+                        .list_memory_scopes()
+                        .map_err(McpServerError::internal)?;
+                    let config = self.db.get_memory_plugin_config();
+                    ServerToolResult::json(&json!({ "config": config, "scopes": scopes }))
+                }
+                "eva_memory_scope_bind" => {
+                    let path = arguments.get("path").and_then(Value::as_str);
+                    let label = arguments.get("label").and_then(Value::as_str);
+                    let enabled = arguments.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                    let auto_practices = arguments
+                        .get("auto_practices")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let scope = self
+                        .db
+                        .bind_memory_scope(path, label, enabled, auto_practices)
+                        .map_err(McpServerError::invalid_params)?;
+                    ServerToolResult::json(&json!({ "ok": true, "scope": scope }))
+                }
+                "eva_memory_record" => {
+                    let title = arguments
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| McpServerError::invalid_params("missing required string 'title'"))?;
+                    let body = arguments
+                        .get("body")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| McpServerError::invalid_params("missing required string 'body'"))?;
+                    let kind = arguments
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("lesson");
+                    let tags: Vec<String> = arguments
+                        .get("tags")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let scope_id = if let Some(sid) = arguments
+                        .get("scope_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        sid.to_string()
+                    } else if let Some(folder) = arguments
+                        .get("folder")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.db
+                            .bind_memory_scope(Some(folder), None, true, false)
+                            .map_err(McpServerError::invalid_params)?
+                            .id
+                    } else {
+                        "global".to_string()
+                    };
+                    match self.db.record_scoped_memory(&scope_id, kind, title, body, &tags, &self.actor) {
+                        Ok(entry) => ServerToolResult::json(&json!({ "ok": true, "entry": entry })),
+                        Err(msg) => Ok(ServerToolResult::error_text(msg)),
+                    }
+                }
+                "eva_memory_rate" => {
+                    let id = arguments
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| McpServerError::invalid_params("missing required string 'id'"))?;
+                    let helpful = arguments
+                        .get("helpful")
+                        .and_then(Value::as_bool)
+                        .ok_or_else(|| McpServerError::invalid_params("missing required boolean 'helpful'"))?;
+                    match self.db.rate_scoped_memory(id, helpful) {
+                        Ok(entry) => ServerToolResult::json(&json!({ "ok": true, "entry": entry })),
+                        Err(msg) => Ok(ServerToolResult::error_text(msg)),
+                    }
                 }
                 "eva_spaces_save" => {
                     let space = arguments
@@ -1311,6 +1476,96 @@ mod tests {
                 .into_json()
                 .unwrap();
             assert_eq!(send_bad["result"]["isError"], true, "{send_bad}");
+
+            // 6. Scoped memory MCP tools (bind, record, search, rate) + secret rejection.
+            let folder_scope_dir = dir_client.join("demo-repo");
+            std::fs::create_dir_all(&folder_scope_dir).unwrap();
+            let bind_resp: Value = ureq::post(&format!("{base_client}/api/local/mcp"))
+                .send_json(json!({
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "eva_memory_scope_bind",
+                        "arguments": {
+                            "path": folder_scope_dir.display().to_string(),
+                            "label": "Demo Repo",
+                            "enabled": true,
+                            "auto_practices": true
+                        }
+                    }
+                }))
+                .unwrap()
+                .into_json()
+                .unwrap();
+            assert_eq!(bind_resp["result"]["isError"], false, "{bind_resp}");
+            let scope_id = bind_resp["result"]["structuredContent"]["scope"]["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+
+            let rec_resp: Value = ureq::post(&format!("{base_client}/api/local/mcp"))
+                .send_json(json!({
+                    "jsonrpc": "2.0",
+                    "id": 8,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "eva_memory_record",
+                        "arguments": {
+                            "scope_id": scope_id,
+                            "kind": "procedure",
+                            "title": "Check lint before PR",
+                            "body": "Always run cargo clippy on changed crates."
+                        }
+                    }
+                }))
+                .unwrap()
+                .into_json()
+                .unwrap();
+            assert_eq!(rec_resp["result"]["isError"], false, "{rec_resp}");
+            let entry_id = rec_resp["result"]["structuredContent"]["entry"]["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+
+            let search_resp: Value = ureq::post(&format!("{base_client}/api/local/mcp"))
+                .send_json(json!({
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "eva_memory_search",
+                        "arguments": {
+                            "query": "clippy",
+                            "folder": folder_scope_dir.display().to_string()
+                        }
+                    }
+                }))
+                .unwrap()
+                .into_json()
+                .unwrap();
+            assert_eq!(
+                search_resp["result"]["structuredContent"]["scoped_memories"][0]["id"],
+                entry_id
+            );
+
+            let rate_resp: Value = ureq::post(&format!("{base_client}/api/local/mcp"))
+                .send_json(json!({
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "eva_memory_rate",
+                        "arguments": { "id": entry_id, "helpful": true }
+                    }
+                }))
+                .unwrap()
+                .into_json()
+                .unwrap();
+            assert_eq!(
+                rate_resp["result"]["structuredContent"]["entry"]["helpful_count"],
+                1
+            );
         })
         .await
         .unwrap();

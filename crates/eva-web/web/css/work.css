@@ -46,6 +46,12 @@
 .work-page-head-main, .work-page-actions { min-width: 0; }
 .work-page-head-main { flex: 1 1 200px; }
 .work-page-actions { flex-wrap: wrap; }
+.work-watch-host {
+  margin-top: var(--space-4);
+}
+.work-memory-chip {
+  cursor: pointer;
+}
 /* The rail and the phone's More menu already link to the full factory.
    Keep the project-specific shortcuts since they carry a folder filter. */
 @media (min-width: 720px), (max-width: 369px) {
@@ -486,8 +492,47 @@ a.work-project-name:hover { color: var(--link); text-decoration: underline; }
 }
 
 .dialog.work-dialog[data-work-dialog="launcher"] {
-  width: min(600px, calc(100vw - var(--space-8)));
-  max-height: min(92dvh, 800px);
+  width: min(840px, calc(100vw - var(--space-8)));
+  max-height: min(92dvh, 860px);
+}
+
+.work-dialog-summary-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.work-launcher-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-5);
+  align-items: start;
+}
+
+@media (min-width: 780px) {
+  .work-launcher-grid {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+}
+
+.work-launcher-col {
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+  padding: var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface-sunken);
+}
+
+.work-launcher-section-title {
+  margin: 0;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-strong);
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
 }
 
 .work-dialog-form {

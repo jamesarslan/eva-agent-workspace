@@ -772,3 +772,423 @@ export function buildChoiceQuestionCard({
   if (card) card.classList.add("is-choice");
   return card;
 }
+
+// --- Custom accessible select popover (replaces raw OS <select> popups) ---
+
+function normalizeSelectOptions(options) {
+  return (Array.isArray(options) ? options : []).map((opt) => {
+    if (opt && typeof opt === "object") {
+      return {
+        value: opt.value !== undefined ? String(opt.value) : String(opt.id || opt.label || ""),
+        label: String(opt.label || opt.value || opt.id || ""),
+        subtitle: opt.subtitle ? String(opt.subtitle) : "",
+        disabled: Boolean(opt.disabled),
+      };
+    }
+    const text = String(opt ?? "");
+    return { value: text, label: text, subtitle: "", disabled: false };
+  });
+}
+
+export function customSelect({
+  id = "",
+  label = "",
+  value = "",
+  options = [],
+  onChange = null,
+  align = "left",
+  dropUp = false,
+  compact = false,
+  disabled = false,
+  ariaLabel = "",
+} = {}) {
+  let opts = normalizeSelectOptions(options);
+  let current = value !== undefined && value !== null ? String(value) : "";
+  if (!opts.some((o) => o.value === current) && opts.length) {
+    current = opts[0].value;
+  }
+
+  const baseRootClass =
+    "custom-select" +
+    (compact ? " is-compact" : "") +
+    (align === "right" ? " is-align-right" : "") +
+    (dropUp ? " is-drop-up" : "");
+  const root = el("div", { class: baseRootClass });
+
+  let nativeSelect = null;
+  if (id) {
+    nativeSelect = el("select", {
+      id,
+      class: "sr-only",
+      attrs: { "aria-hidden": "true", tabindex: "-1" },
+    });
+    if (disabled) nativeSelect.disabled = true;
+    root.append(nativeSelect);
+  }
+
+  const labelNode = el("span", { class: "custom-select-label" });
+  const chevron = el("span", { class: "custom-select-chevron" }, icon("chevron"));
+
+  const trigger = el(
+    "button",
+    {
+      type: "button",
+      class: "custom-select-trigger",
+      disabled: Boolean(disabled),
+      attrs: {
+        "aria-haspopup": "listbox",
+        "aria-expanded": "false",
+        "aria-label": ariaLabel || label || "Select option",
+      },
+    },
+    labelNode,
+    chevron,
+  );
+
+  const listbox = el("div", {
+    class: "select-popover",
+    attrs: { role: "listbox", "aria-label": ariaLabel || label || "Options" },
+    hidden: true,
+  });
+
+  let activeIndex = -1;
+  let open = false;
+
+  const syncDisplay = () => {
+    const picked = opts.find((o) => o.value === current) || opts[0];
+    labelNode.textContent = picked ? picked.label : "Select…";
+    if (nativeSelect) {
+      const optNodes = opts.map((o) =>
+        el("option", { value: o.value, text: o.label, disabled: o.disabled, selected: o.value === current }),
+      );
+      if (typeof nativeSelect.replaceChildren === "function") {
+        nativeSelect.replaceChildren(...optNodes);
+      } else {
+        nativeSelect.textContent = "";
+        optNodes.forEach((n) => nativeSelect.append(n));
+      }
+      nativeSelect.value = current;
+    }
+  };
+
+  const renderList = () => {
+    if (typeof listbox.replaceChildren === "function") listbox.replaceChildren();
+    else listbox.textContent = "";
+    opts.forEach((opt, idx) => {
+      const selected = opt.value === current;
+      const btn = el(
+        "button",
+        {
+          type: "button",
+          class: "select-option" + (idx === activeIndex ? " is-active" : ""),
+          disabled: opt.disabled,
+          attrs: {
+            role: "option",
+            "aria-selected": selected ? "true" : "false",
+            "data-value": opt.value,
+          },
+          on: {
+            click: (ev) => {
+              ev.stopPropagation();
+              if (opt.disabled) return;
+              choose(opt.value);
+            },
+          },
+        },
+        el(
+          "span",
+          { class: "select-option-main" },
+          el("span", { class: "select-option-title", text: opt.label }),
+          opt.subtitle ? el("span", { class: "select-option-sub", text: opt.subtitle }) : null,
+        ),
+        selected ? el("span", { class: "select-option-check", text: "✓" }) : null,
+      );
+      listbox.append(btn);
+    });
+  };
+
+  const setOpen = (nextOpen) => {
+    if (disabled) nextOpen = false;
+    open = Boolean(nextOpen);
+    root.className = baseRootClass + (open ? " is-open" : "");
+    trigger.setAttribute("aria-expanded", open ? "true" : "false");
+    listbox.hidden = !open;
+    if (open) {
+      activeIndex = Math.max(0, opts.findIndex((o) => o.value === current));
+      renderList();
+      const firstActive =
+        (typeof listbox.querySelector === "function" &&
+          (listbox.querySelector(".select-option.is-active") || listbox.querySelector(".select-option"))) ||
+        null;
+      if (firstActive && typeof firstActive.focus === "function") {
+        firstActive.focus({ preventScroll: true });
+      }
+    }
+  };
+
+  const choose = (val, emit = true) => {
+    const str = String(val);
+    const changed = str !== current;
+    current = str;
+    syncDisplay();
+    setOpen(false);
+    if (typeof trigger.focus === "function") trigger.focus({ preventScroll: true });
+    if (emit && changed && onChange) {
+      onChange(current, opts.find((o) => o.value === current) || null);
+    }
+  };
+
+  const moveActive = (delta) => {
+    if (!opts.length) return;
+    let idx = activeIndex;
+    for (let step = 0; step < opts.length; step += 1) {
+      idx = (idx + delta + opts.length) % opts.length;
+      if (!opts[idx].disabled) {
+        activeIndex = idx;
+        renderList();
+        const nodes = typeof listbox.querySelectorAll === "function" ? listbox.querySelectorAll(".select-option") : [];
+        if (nodes[activeIndex] && typeof nodes[activeIndex].focus === "function") {
+          nodes[activeIndex].focus({ preventScroll: true });
+        }
+        return;
+      }
+    }
+  };
+
+  trigger.addEventListener("click", (ev) => {
+    if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+    setOpen(!open);
+  });
+
+  trigger.addEventListener("keydown", (ev) => {
+    if (ev.key === "ArrowDown" || ev.key === "ArrowUp" || ev.key === "Enter" || ev.key === " ") {
+      ev.preventDefault();
+      setOpen(true);
+    }
+  });
+
+  listbox.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      setOpen(false);
+      if (typeof trigger.focus === "function") trigger.focus({ preventScroll: true });
+    } else if (ev.key === "ArrowDown") {
+      ev.preventDefault();
+      moveActive(1);
+    } else if (ev.key === "ArrowUp") {
+      ev.preventDefault();
+      moveActive(-1);
+    } else if (ev.key === "Home") {
+      ev.preventDefault();
+      activeIndex = -1;
+      moveActive(1);
+    } else if (ev.key === "End") {
+      ev.preventDefault();
+      activeIndex = 0;
+      moveActive(-1);
+    }
+  });
+
+  if (nativeSelect) {
+    nativeSelect.addEventListener("change", (ev) => {
+      const nextVal =
+        ev && ev.target && ev.target.value !== undefined
+          ? String(ev.target.value)
+          : nativeSelect.value;
+      if (nextVal !== current) {
+        current = nextVal;
+        nativeSelect.value = nextVal;
+        syncDisplay();
+        if (open) renderList();
+        if (onChange) onChange(current, opts.find((o) => o.value === current) || null);
+      }
+    });
+  }
+
+  if (typeof document.addEventListener === "function") {
+    const onDocClick = (ev) => {
+      if (open && (!root.contains || !root.contains(ev.target))) {
+        setOpen(false);
+      }
+    };
+    document.addEventListener("click", onDocClick);
+  }
+
+  syncDisplay();
+  root.append(trigger, listbox);
+  root.getValue = () => current;
+  root.setValue = (nextVal) => {
+    current = String(nextVal ?? "");
+    syncDisplay();
+    if (open) renderList();
+  };
+  root.setOptions = (nextOpts, nextVal) => {
+    opts = normalizeSelectOptions(nextOpts);
+    if (nextVal !== undefined) current = String(nextVal);
+    else if (!opts.some((o) => o.value === current) && opts.length) current = opts[0].value;
+    syncDisplay();
+    if (open) renderList();
+  };
+  return root;
+}
+
+// --- Reusable Tab Bar ---
+
+export function tabBar({ id = "", items = [], active = "", onSelect = null, ariaLabel = "Sections" } = {}) {
+  const root = el("div", {
+    class: "tab-bar",
+    id: id || undefined,
+    attrs: { role: "tablist", "aria-label": ariaLabel },
+  });
+  for (const item of items) {
+    if (!item || !item.id) continue;
+    const isSel = item.id === active;
+    const btn = el("button", {
+      type: "button",
+      id: item.btnId || undefined,
+      class: "tab-btn",
+      text: item.label || item.id,
+      attrs: {
+        role: "tab",
+        "aria-selected": isSel ? "true" : "false",
+        "data-tab": item.id,
+      },
+      on: {
+        click: () => {
+          for (const child of root.querySelectorAll(".tab-btn")) {
+            child.setAttribute("aria-selected", child.dataset.tab === item.id ? "true" : "false");
+          }
+          if (onSelect) onSelect(item.id);
+        },
+      },
+    });
+    root.append(btn);
+  }
+  return root;
+}
+
+// --- Guided Multi-Step Wizard Dialog ---
+
+export function stepWizardDialog({
+  id = "step-wizard",
+  title = "Setup",
+  subtitle = "",
+  steps = [],
+  onClose = null,
+} = {}) {
+  const existing = document.getElementById(id);
+  if (existing) existing.remove();
+
+  let stepIdx = 0;
+
+  const dialog = el("dialog", {
+    class: "dialog wizard-dialog",
+    id,
+    attrs: { "aria-labelledby": id + "-title" },
+  });
+
+  const headMain = el(
+    "div",
+    { class: "wizard-head-main" },
+    el("h2", { class: "dialog-title", id: id + "-title", text: title }),
+    subtitle ? el("p", { class: "wizard-subtitle", text: subtitle }) : null,
+  );
+  const closeBtn = el("button", {
+    type: "button",
+    class: "btn icon sm quiet",
+    attrs: { "aria-label": "Close" },
+  }, icon("close"));
+
+  const head = el("div", { class: "dialog-head" }, headMain, closeBtn);
+  const stepsBar = el("div", { class: "wizard-steps" });
+  const body = el("div", { class: "dialog-body" });
+  const backBtn = el("button", { type: "button", class: "btn", text: "Back" });
+  const cancelBtn = el("button", { type: "button", class: "btn quiet", text: "Cancel" });
+  const nextBtn = el("button", { type: "button", class: "btn primary", text: "Continue" });
+  const foot = el(
+    "div",
+    { class: "wizard-foot" },
+    backBtn,
+    el("div", { class: "wizard-foot-actions" }, cancelBtn, nextBtn),
+  );
+
+  dialog.append(head, stepsBar, body, foot);
+  document.body.append(dialog);
+
+  const finishClose = () => {
+    if (typeof dialog.close === "function" && dialog.open) dialog.close();
+    dialog.remove();
+    if (onClose) onClose();
+  };
+
+  closeBtn.addEventListener("click", finishClose);
+  cancelBtn.addEventListener("click", finishClose);
+  dialog.addEventListener("cancel", (ev) => {
+    ev.preventDefault();
+    finishClose();
+  });
+
+  const renderStep = () => {
+    stepsBar.textContent = "";
+    steps.forEach((s, i) => {
+      const cls =
+        "wizard-step-pill" +
+        (i === stepIdx ? " is-current" : i < stepIdx ? " is-done" : "");
+      stepsBar.append(
+        el("span", { class: cls, text: String(i + 1) + ". " + (s.title || "Step") }),
+      );
+    });
+
+    const cur = steps[stepIdx] || {};
+    body.textContent = "";
+    if (typeof cur.render === "function") {
+      const node = cur.render({
+        next: () => nextBtn.click(),
+        back: () => backBtn.click(),
+        close: finishClose,
+        refreshFooter: syncButtons,
+      });
+      if (node) body.append(node);
+    }
+    syncButtons();
+  };
+
+  const syncButtons = () => {
+    const cur = steps[stepIdx] || {};
+    backBtn.hidden = stepIdx === 0 || cur.hideBack === true;
+    nextBtn.hidden = cur.hideNext === true;
+    nextBtn.textContent =
+      cur.nextLabel || (stepIdx >= steps.length - 1 ? "Done" : "Continue");
+    nextBtn.disabled = typeof cur.canProceed === "function" ? !cur.canProceed() : false;
+  };
+
+  backBtn.addEventListener("click", () => {
+    if (stepIdx > 0) {
+      stepIdx -= 1;
+      renderStep();
+    }
+  });
+
+  nextBtn.addEventListener("click", async () => {
+    const cur = steps[stepIdx] || {};
+    if (typeof cur.onNext === "function") {
+      nextBtn.disabled = true;
+      const ok = await cur.onNext({ close: finishClose, refreshFooter: syncButtons });
+      if (ok === false) {
+        syncButtons();
+        return;
+      }
+    }
+    if (stepIdx < steps.length - 1) {
+      stepIdx += 1;
+      renderStep();
+    } else {
+      finishClose();
+    }
+  });
+
+  renderStep();
+  if (typeof dialog.showModal === "function") dialog.showModal();
+  else dialog.setAttribute("open", "");
+  return { dialog, close: finishClose, goTo: (idx) => { stepIdx = idx; renderStep(); }, refresh: renderStep };
+}

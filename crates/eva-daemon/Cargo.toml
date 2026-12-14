@@ -1,6 +1,6 @@
 [package]
 name = "eva-runtime"
-version = "0.19.0"
+version = "0.20.0"
 edition = "2021"
 license.workspace = true
 repository.workspace = true
@@ -16,7 +16,10 @@ path = "src/main.rs"
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["clock", "serde"] }
+eva-catalog = { path = "../eva-catalog" }
+eva-engines = { path = "../eva-engines" }
 eva-factory = { path = "../eva-factory" }
+eva-hardware = { path = "../eva-hardware" }
 eva-harness = { path = "../eva-harness" }
 eva-kits = { path = "../eva-kits" }
 eva-local = { path = "../eva-local" }
@@ -49,10 +52,6 @@ uuid = { version = "1.29", features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-[dev-dependencies]
-eva-catalog = { path = "../eva-catalog" }
-eva-engines = { path = "../eva-engines" }
-eva-hardware = { path = "../eva-hardware" }
 
 [lints]
 workspace = true

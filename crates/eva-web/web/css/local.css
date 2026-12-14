@@ -1460,3 +1460,225 @@ button.pick-row.is-selected .choice-radio {
 }
 
 .profile-model-picker { min-width: 0; max-width: 100%; }
+
+/* 3-tab Models hub */
+.models-hub-view .page-head {
+  align-items: flex-end;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-4);
+}
+
+.models-subhead {
+  margin: var(--space-5) 0 var(--space-3);
+  font-size: var(--text-md);
+  font-weight: var(--weight-strong);
+  color: var(--text-muted);
+}
+
+.models-machine-pills,
+.models-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin: var(--space-4) 0;
+}
+
+.models-agent-row {
+  gap: var(--space-4);
+}
+
+.models-agent-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.wizard-provider-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: var(--space-3);
+}
+
+.wizard-step-body {
+  display: grid;
+  gap: var(--space-4);
+}
+
+/* 2-column categorized Settings workspace */
+.settings-shell {
+  display: grid;
+  grid-template-columns: 210px minmax(0, 1fr);
+  gap: var(--space-6);
+  align-items: start;
+}
+
+.settings-cat-nav {
+  position: sticky;
+  top: var(--space-5);
+  display: grid;
+  gap: var(--space-1);
+}
+
+.settings-cat-btn {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  padding: var(--space-3) var(--space-4);
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--text-md);
+  font-weight: var(--weight-medium);
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--ease), color var(--ease);
+}
+
+.settings-cat-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.settings-cat-btn[aria-current="page"] {
+  background: var(--accent-soft);
+  color: var(--accent-soft-text);
+  font-weight: var(--weight-strong);
+}
+
+.settings-cat-pane {
+  display: grid;
+  gap: var(--space-5);
+  min-width: 0;
+}
+
+.settings-cat-pane > .is-cat-hidden {
+  display: none;
+}
+
+@media (max-width: 860px) {
+  .settings-shell {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-4);
+  }
+
+  .settings-cat-nav {
+    position: static;
+    display: flex;
+    overflow-x: auto;
+    gap: var(--space-2);
+    padding-bottom: var(--space-2);
+  }
+
+  .settings-cat-btn {
+    width: auto;
+    white-space: nowrap;
+  }
+}
+
+/* Scoped memory & best practices panel */
+.memory-panel-content {
+  display: grid;
+  gap: var(--space-4);
+}
+
+.memory-toggle-list {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.memory-toggle-row {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-control);
+  cursor: pointer;
+}
+
+.memory-toggle-row input {
+  margin-top: 3px;
+}
+
+.memory-toggle-copy {
+  display: grid;
+  gap: 2px;
+}
+
+.memory-toggle-title {
+  font-weight: var(--weight-strong);
+  font-size: var(--text-md);
+}
+
+.memory-toggle-desc {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.memory-bind-row {
+  display: flex;
+  gap: var(--space-3);
+  align-items: center;
+}
+
+.memory-bind-row input {
+  flex: 1 1 auto;
+}
+
+.memory-add-box {
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface-sunken);
+}
+
+.memory-add-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  align-items: center;
+}
+
+.memory-add-row input {
+  flex: 1 1 220px;
+}
+
+.memory-entries-list {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.memory-entry-card {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+
+.memory-entry-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.memory-entry-actions {
+  margin-left: auto;
+  display: inline-flex;
+  gap: var(--space-1);
+}
+
+.memory-entry-body {
+  margin: 0;
+  font-size: var(--text-md);
+  color: var(--text-muted);
+  line-height: 1.45;
+}

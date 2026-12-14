@@ -3724,7 +3724,8 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
     // here with a plain sentence instead of working in another folder.
     let project = crate::projects::project_for_turn(db, thread_id)?;
 
-    let lanes = cfg.ready_lanes();
+    let mut lanes = crate::local::shared_provider_lanes(db);
+    lanes.extend(cfg.ready_lanes());
     let purpose = purpose_for_dot(dot_id);
     let has_harness_lane = lanes.iter().any(|l| {
         l.enabled
@@ -3972,9 +3973,14 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         .map(|d| expand_tilde(d))
         .collect();
 
+    let secret_hook: Arc<dyn eva_harness::ToolSecretHook> = Arc::new(crate::secrets::DaemonToolSecretHook {
+        vault: Arc::clone(&db.secrets_vault),
+        db: db.clone(),
+    });
     let harness_config = HarnessConfig {
         system_prompt: Some(sys_prompt),
         skill_dirs,
+        secret_hook: Some(secret_hook),
         ..HarnessConfig::default()
     };
 
@@ -4749,14 +4755,20 @@ pub(crate) fn run_routine_harness_turn_with_env(
         .map(|d| expand_tilde(d))
         .collect();
 
+    let secret_hook: Arc<dyn eva_harness::ToolSecretHook> = Arc::new(crate::secrets::DaemonToolSecretHook {
+        vault: Arc::clone(&db.secrets_vault),
+        db: db.clone(),
+    });
     let harness_config = HarnessConfig {
         system_prompt: Some(sys_prompt),
         max_steps: max_steps.max(1),
         skill_dirs,
+        secret_hook: Some(secret_hook),
         ..HarnessConfig::default()
     };
 
-    let lanes = cfg.ready_lanes();
+    let mut lanes = crate::local::shared_provider_lanes(db);
+    lanes.extend(cfg.ready_lanes());
     let purpose = purpose_for_dot(dot_id);
 
     let mut extra_tools: Vec<Box<dyn Tool>> = if cfg.web.enabled {

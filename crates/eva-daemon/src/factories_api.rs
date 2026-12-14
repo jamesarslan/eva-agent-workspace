@@ -155,6 +155,7 @@ pub fn routes_with_state<S: Clone + Send + Sync + 'static>(state: FactoriesState
     Router::new()
         .route("/api/local/look", get(api_look))
         .route("/api/local/factories", get(api_list_factories))
+        .route("/api/local/factories/plan", post(api_plan_factory))
         .route("/api/local/factories/prepare", post(api_prepare_factory))
         .route("/api/local/factories/confirm", post(api_confirm_factory))
         .route("/api/local/factories/import", post(api_import_factory))
@@ -277,6 +278,10 @@ struct FactoryListItem {
     machine: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    purpose: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    planner_model: Option<String>,
 }
 #[derive(Debug, Serialize, Deserialize)]
 struct FactoryDetailResponse {
@@ -341,7 +346,20 @@ struct PrepareFactoryRequest {
     #[serde(default)]
     notes: Option<String>,
     #[serde(default)]
+    purpose: Option<String>,
+    #[serde(default)]
+    planner_model: Option<String>,
+    #[serde(default)]
     keep_in_folder: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct PlanFactoryRequest {
+    folder: String,
+    #[serde(default)]
+    purpose: Option<String>,
+    #[serde(default)]
+    planner_model: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -456,6 +474,142 @@ async fn api_look(
     }
 }
 
+fn sanitize_suggested_factory_name(raw: &str) -> String {
+    let slug: String = raw
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let trimmed = slug.trim_matches('-');
+    let collapsed: String = trimmed
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    if collapsed.len() >= 2 && collapsed.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) {
+        collapsed.chars().take(40).collect()
+    } else {
+        "project-factory".to_string()
+    }
+}
+
+async fn api_plan_factory(
+    State(st): State<FactoriesState>,
+    headers: HeaderMap,
+    Json(req): Json<PlanFactoryRequest>,
+) -> Response {
+    if let Err(e) = owner(&st.cfg, &headers) {
+        return e;
+    }
+    let folder = match eva_local::validate_existing_folder(&req.folder) {
+        Ok(p) => p,
+        Err(e) => return err(StatusCode::BAD_REQUEST, "invalid_folder", e.to_string()),
+    };
+    let purpose = req
+        .purpose
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let planner_model = req
+        .planner_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    match tokio::task::spawn_blocking(move || {
+        let look = eva_lookaround::look(&folder)?;
+        let dir_name = folder
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("factory");
+        let suggested_name = sanitize_suggested_factory_name(dir_name);
+
+        let mut suggested_checks = look.proposed_check.commands.clone();
+        if suggested_checks.is_empty() {
+            for bt in &look.build_tools {
+                if let Some(t) = &bt.test {
+                    if !suggested_checks.contains(&t.command) {
+                        suggested_checks.push(t.command.clone());
+                    }
+                }
+                if let Some(l) = &bt.lint {
+                    if !suggested_checks.contains(&l.command) {
+                        suggested_checks.push(l.command.clone());
+                    }
+                }
+            }
+        }
+        if suggested_checks.is_empty() {
+            suggested_checks.push("git status --short".to_string());
+        }
+
+        let suggested_rules_file = look.agent_rules.first().map(|r| r.path.clone());
+        let suggested_protected_paths =
+            default_protected_paths(&suggested_checks, suggested_rules_file.as_deref());
+        let suggested_level = FactoryLevel::Guarded;
+        let suggested_worker = "auto".to_string();
+
+        let langs: Vec<String> = look.languages.iter().take(4).map(|l| l.name.clone()).collect();
+        let tools: Vec<String> = look.build_tools.iter().take(4).map(|t| t.name.clone()).collect();
+        let mut summary_parts = Vec::new();
+        if !langs.is_empty() {
+            summary_parts.push(format!("Languages: {}", langs.join(", ")));
+        }
+        if !tools.is_empty() {
+            summary_parts.push(format!("Tools: {}", tools.join(", ")));
+        }
+        if let Some(rf) = &suggested_rules_file {
+            summary_parts.push(format!("Rules file: {rf}"));
+        }
+        if look.git.is_repo {
+            let br = look.git.branch.as_deref().unwrap_or("main");
+            summary_parts.push(format!("Git branch: {br}"));
+        }
+        let context_summary = if summary_parts.is_empty() {
+            format!("Folder {} ({} files)", folder.display(), look.size.files)
+        } else {
+            summary_parts.join(" · ")
+        };
+
+        let mut rationale = vec![
+            format!("Starts in {} mode so changes wait for review before landing.", suggested_level.display_name()),
+            format!("Protects {} sensitive or lockfile path(s) by default.", suggested_protected_paths.len()),
+        ];
+        if !look.proposed_check.reason.is_empty() {
+            rationale.push(look.proposed_check.reason.clone());
+        }
+        if let Some(p) = &purpose {
+            rationale.push(format!("Tailored checks and rules around factory purpose: \"{p}\"."));
+        }
+
+        Ok::<_, eva_lookaround::LookError>(json!({
+            "folder": folder.display().to_string(),
+            "purpose": purpose,
+            "planner_model": planner_model,
+            "suggested_name": suggested_name,
+            "suggested_checks": suggested_checks,
+            "suggested_rules_file": suggested_rules_file,
+            "suggested_level": suggested_level.as_str(),
+            "suggested_worker": suggested_worker,
+            "suggested_protected_paths": suggested_protected_paths,
+            "context_summary": context_summary,
+            "rationale": rationale,
+        }))
+    })
+    .await
+    {
+        Ok(Ok(plan)) => Json(plan).into_response(),
+        Ok(Err(e)) => err(StatusCode::BAD_REQUEST, "look_failed", e.to_string()),
+        Err(_) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Planning factory failed.",
+        ),
+    }
+}
+
 async fn api_list_factories(
     State(st): State<FactoriesState>,
     headers: HeaderMap,
@@ -507,6 +661,8 @@ async fn api_list_factories(
                         limits: recipe.limits,
                         machine: None,
                         source: Some("recipe".to_string()),
+                        purpose: recipe.purpose,
+                        planner_model: recipe.planner_model,
                     });
                 }
             }
@@ -542,6 +698,8 @@ async fn api_list_factories(
                             limits: LimitsConfig::default(),
                             machine: Some(r.machine),
                             source: Some(r.source),
+                            purpose: None,
+                            planner_model: None,
                         });
                     }
                 }
@@ -822,6 +980,18 @@ async fn api_prepare_factory(
         proof: req.proof.unwrap_or_default(),
         notes: req
             .notes
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        purpose: req
+            .purpose
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        planner_model: req
+            .planner_model
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1643,6 +1813,8 @@ mod tests {
             protected_paths: default_protected_paths(&["echo ok".into()], None),
             proof: ProofConfig::default(),
             notes: None,
+            purpose: None,
+            planner_model: None,
         };
         let mut unproven = FactoryState {
             checks_proven: false,
@@ -1901,6 +2073,8 @@ mod tests {
             protected_paths: default_protected_paths(&["cargo test".into()], None),
             proof: ProofConfig::default(),
             notes: None,
+            purpose: None,
+            planner_model: None,
         };
         let mut state_rec = FactoryState::default();
         store.save(&recipe, &mut state_rec).unwrap();
@@ -2035,6 +2209,8 @@ mod tests {
             protected_paths: default_protected_paths(&["cargo test".into()], Some("AGENTS.md")),
             proof: ProofConfig::default(),
             notes: Some("Demo factory".into()),
+            purpose: None,
+            planner_model: None,
         };
         let mut fstate = FactoryState::default();
         store.save(&recipe, &mut fstate).unwrap();
@@ -2341,6 +2517,8 @@ mod tests {
             protected_paths: default_protected_paths(&["echo ok".into()], None),
             proof: ProofConfig::default(),
             notes: None,
+            purpose: None,
+            planner_model: None,
         };
         let mut state = FactoryState {
             checks_proven: true,
@@ -2492,6 +2670,88 @@ mod tests {
                 b["error"].as_str().unwrap().contains("no --safety option"),
                 "{b}"
             );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn plan_and_prepare_factory_preserves_purpose_and_planner_model() {
+        let home = TempDir::new("plan-home");
+        let repo = TempDir::new("plan-repo");
+        std::fs::write(
+            repo.0.join("Cargo.toml"),
+            "[package]\nname = \"demo-plan\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(repo.0.join("AGENTS.md"), "# Demo rules\n").unwrap();
+
+        let state = FactoriesState::with_test_seams(
+            Arc::new(EvaConfig::default()),
+            home.0.clone(),
+            Arc::new(RealFactoryHost),
+            Arc::new(Instant::now),
+            Duration::from_secs(300),
+        );
+        let base = spawn_app(state).await;
+        let folder_str = repo.0.display().to_string();
+
+        tokio::task::spawn_blocking(move || {
+            let (st, plan) = http_req(
+                "POST",
+                &format!("{base}/api/local/factories/plan"),
+                Some(json!({
+                    "folder": folder_str,
+                    "purpose": "Keep tests green and verify changes",
+                    "planner_model": "vendor_profile:vp_demo"
+                })),
+            );
+            assert_eq!(st, 200, "{plan}");
+            assert_eq!(plan["suggested_level"], "guarded");
+            assert_eq!(plan["planner_model"], "vendor_profile:vp_demo");
+            assert!(
+                plan["suggested_checks"]
+                    .as_array()
+                    .map(|a| !a.is_empty())
+                    .unwrap_or(false),
+                "{plan}"
+            );
+
+            let (st_prep, prep) = http_req(
+                "POST",
+                &format!("{base}/api/local/factories/prepare"),
+                Some(json!({
+                    "folder": plan["folder"],
+                    "name": plan["suggested_name"],
+                    "checks": ["echo ok"],
+                    "purpose": "Keep tests green and verify changes",
+                    "planner_model": "vendor_profile:vp_demo"
+                })),
+            );
+            assert_eq!(st_prep, 200, "{prep}");
+            assert_eq!(
+                prep["recipe"]["purpose"],
+                "Keep tests green and verify changes"
+            );
+            assert_eq!(prep["recipe"]["planner_model"], "vendor_profile:vp_demo");
+
+            let (st_conf, conf) = http_req(
+                "POST",
+                &format!("{base}/api/local/factories/confirm"),
+                Some(json!({ "confirm_id": prep["confirm_id"], "trust": true })),
+            );
+            assert_eq!(st_conf, 201, "{conf}");
+            assert_eq!(
+                conf["recipe"]["purpose"],
+                "Keep tests green and verify changes"
+            );
+            assert_eq!(conf["recipe"]["planner_model"], "vendor_profile:vp_demo");
+
+            let (st_list, list) = http_req("GET", &format!("{base}/api/local/factories"), None);
+            assert_eq!(st_list, 200, "{list}");
+            let first = &list["factories"].as_array().unwrap()[0];
+            assert_eq!(first["purpose"], "Keep tests green and verify changes");
+            assert_eq!(first["planner_model"], "vendor_profile:vp_demo");
         })
         .await
         .unwrap();

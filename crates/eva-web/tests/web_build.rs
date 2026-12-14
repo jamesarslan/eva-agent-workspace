@@ -596,7 +596,16 @@ function checkNoOverflow(screen) {
 "##;
 
     let driver_body = r##"
-    // 1. Factories screen: Proof Ledger + Folder Picker + Proof Config on Prepare
+    // 1. Factories screen: Proof Ledger + Folder Picker + 4-step Studio
+    const setup = document.querySelector('[data-factory-name="demo-app"] .factory-settings');
+    if (!setup) {
+      issues.push("setup disclosure missing");
+    } else {
+      if (setup.open) issues.push("setup should start closed");
+      setup.querySelector("summary").click();
+      if (!setup.open || !setup.innerText.includes("Change level")) issues.push("setup actions unreachable");
+    }
+    document.querySelector('#factories-tabs [data-tab="proofs"]').click();
     await waitForState(
       () => document.querySelector('#proof-ledger-list .proof-card[data-proof-status="unproven"]'),
       "Proof ledger cards rendered",
@@ -629,9 +638,8 @@ function checkNoOverflow(screen) {
     }
 
     const filterFailed = document.querySelector('[data-proof-filter="failed"]');
-    const setup = document.querySelector('[data-factory-name="demo-app"] .factory-settings');
-    if (!filterFailed || !setup || !verifiedCard || !failedCard || !unprovenCard) {
-      issues.push("proof filters or setup disclosure missing");
+    if (!filterFailed || !verifiedCard || !failedCard || !unprovenCard) {
+      issues.push("proof filters missing");
     } else {
       filterFailed.click();
       if (!verifiedCard.hidden || !unprovenCard.hidden || failedCard.hidden) {
@@ -643,10 +651,9 @@ function checkNoOverflow(screen) {
       if (!verifiedCard.open || !verifiedCard.innerText.includes("cargo test --locked")) {
         issues.push("expanded proof should reveal the check");
       }
-      if (setup.open) issues.push("setup should start closed");
-      setup.querySelector("summary").click();
-      if (!setup.open || !setup.innerText.includes("Change level")) issues.push("setup actions unreachable");
     }
+    document.querySelector('#factories-tabs [data-tab="factories"]').click();
+    await waitForState(() => document.getElementById("factory-create-open"), "Back on Factories tab");
 
     // Open Create Factory wizard
     document.getElementById("factory-create-open").click();
@@ -718,8 +725,12 @@ function checkNoOverflow(screen) {
     );
     document.getElementById("factory-import-open").click();
 
-    // Look at folder + configure Proof options + verify loopback check + Prepare
+    // Look at folder + advance through Step 2 (Purpose & planner) -> Step 3 (Proof options) -> verify loopback check + Prepare
     document.getElementById("factory-wizard-look-btn").click();
+    await waitForState(() => document.getElementById("factory-look-findings"), "Look findings rendered");
+    document.getElementById("factory-wizard-next-purpose").click();
+    await waitForState(() => document.getElementById("factory-wizard-purpose"), "Purpose & planner step rendered");
+    document.getElementById("factory-wizard-next-exec").click();
     await waitForState(() => document.getElementById("factory-wizard-proof-options"), "Proof options rendered");
     const reqArt = document.getElementById("factory-proof-require-artifacts");
     reqArt.click();

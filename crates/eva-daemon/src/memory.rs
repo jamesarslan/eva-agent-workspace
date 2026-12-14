@@ -6,16 +6,68 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Json, Response};
+use axum::routing::{delete, get, post};
+use axum::Router;
 use chrono::Utc;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
-use crate::config::{lanes_from_models, ModelsConfig};
+use crate::config::{lanes_from_models, EvaConfig, ModelsConfig};
 use crate::db::EvaDb;
 use crate::router::{chat_with_lanes, no_progress, Lane, ModelPurpose, DEFAULT_MAX_OUTPUT_TOKENS};
 
 pub const MAX_CORE_YAML_CHARS: usize = 2000; // ~500 tokens strict cap
+pub const MAX_SCOPED_CONTEXT_CHARS: usize = 1200;
+pub const MEMORY_PLUGIN_CONFIG_KEY: &str = "memory.plugin_config";
+
+/// Opt-in configuration for Eva's global and folder-scoped memory plugin.
+/// All opt-in flags default to `false` until explicitly enabled by the owner.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryPluginConfig {
+    #[serde(default)]
+    pub global_memory_enabled: bool,
+    #[serde(default)]
+    pub folder_memory_default: bool,
+    #[serde(default)]
+    pub auto_best_practices: bool,
+    #[serde(default)]
+    pub carry_harness_settings: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MemoryScope {
+    pub id: String,
+    pub kind: String, // "global" | "folder"
+    pub path: Option<String>,
+    pub label: String,
+    pub enabled: bool,
+    pub auto_practices: bool,
+    pub updated_at: String,
+    #[serde(default)]
+    pub entry_count: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ScopedMemoryEntry {
+    pub id: String,
+    pub scope_id: String,
+    pub kind: String, // "constraint" | "decision" | "procedure" | "lesson"
+    pub title: String,
+    pub body: String,
+    pub tags: Vec<String>,
+    pub source: String,
+    pub helpful_count: i64,
+    pub unhelpful_count: i64,
+    pub updated_at: String,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CoreStateEntry {
@@ -86,7 +138,42 @@ fn init_memory_schema(conn: &Connection) -> Result<(), String> {
         CREATE TABLE IF NOT EXISTS memory_meta (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
-        );",
+        );
+        CREATE TABLE IF NOT EXISTS memory_scopes (
+            id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL,
+            path TEXT,
+            label TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            auto_practices INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS scoped_memories (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            id TEXT UNIQUE NOT NULL,
+            scope_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            title TEXT NOT NULL,
+            body TEXT NOT NULL,
+            tags TEXT NOT NULL DEFAULT '',
+            source TEXT NOT NULL DEFAULT 'user',
+            helpful_count INTEGER NOT NULL DEFAULT 0,
+            unhelpful_count INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL
+        );
+        CREATE VIRTUAL TABLE IF NOT EXISTS scoped_memories_fts USING fts5(
+            title, body, tags, content='scoped_memories', content_rowid='seq'
+        );
+        CREATE TRIGGER IF NOT EXISTS scoped_memories_ai AFTER INSERT ON scoped_memories BEGIN
+            INSERT INTO scoped_memories_fts(rowid, title, body, tags) VALUES (new.seq, new.title, new.body, new.tags);
+        END;
+        CREATE TRIGGER IF NOT EXISTS scoped_memories_ad AFTER DELETE ON scoped_memories BEGIN
+            INSERT INTO scoped_memories_fts(scoped_memories_fts, rowid, title, body, tags) VALUES('delete', old.seq, old.title, old.body, old.tags);
+        END;
+        CREATE TRIGGER IF NOT EXISTS scoped_memories_au AFTER UPDATE ON scoped_memories BEGIN
+            INSERT INTO scoped_memories_fts(scoped_memories_fts, rowid, title, body, tags) VALUES('delete', old.seq, old.title, old.body, old.tags);
+            INSERT INTO scoped_memories_fts(rowid, title, body, tags) VALUES (new.seq, new.title, new.body, new.tags);
+        END;",
     )
     .map_err(|e| format!("Memory schema init failed: {e}"))
 }
@@ -296,6 +383,665 @@ impl EvaDb {
             .and_then(|c| c.query_row("SELECT COUNT(*) FROM messages WHERE dot_id = ?1", params![dot_id], |r| r.get(0)).ok())
             .unwrap_or(0)
     }
+
+    pub fn get_memory_plugin_config(&self) -> MemoryPluginConfig {
+        let Ok(conn) = self.open_conn() else {
+            return MemoryPluginConfig::default();
+        };
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![MEMORY_PLUGIN_CONFIG_KEY],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        raw.and_then(|s| serde_json::from_str::<MemoryPluginConfig>(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn set_memory_plugin_config(&self, cfg: &MemoryPluginConfig) -> Result<MemoryPluginConfig, String> {
+        let conn = self.open_conn()?;
+        let val = serde_json::to_string(cfg).map_err(|e| e.to_string())?;
+        let now = now_iso();
+        conn.execute(
+            "INSERT INTO settings (key, value, updated_at, updated_by)
+             VALUES (?1, ?2, ?3, 'owner')
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+            params![MEMORY_PLUGIN_CONFIG_KEY, val, now],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO memory_scopes (id, kind, path, label, enabled, auto_practices, updated_at)
+             VALUES ('global', 'global', NULL, 'Global workspace memory', ?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled, auto_practices=excluded.auto_practices, updated_at=excluded.updated_at",
+            params![i64::from(cfg.global_memory_enabled), i64::from(cfg.auto_best_practices), now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(cfg.clone())
+    }
+
+    pub fn ensure_global_memory_scope(&self) -> Result<MemoryScope, String> {
+        let conn = self.open_conn()?;
+        let cfg = self.get_memory_plugin_config();
+        let now = now_iso();
+        conn.execute(
+            "INSERT OR IGNORE INTO memory_scopes (id, kind, path, label, enabled, auto_practices, updated_at)
+             VALUES ('global', 'global', NULL, 'Global workspace memory', ?1, ?2, ?3)",
+            params![i64::from(cfg.global_memory_enabled), i64::from(cfg.auto_best_practices), now],
+        )
+        .map_err(|e| e.to_string())?;
+        load_scope_by_id(&conn, "global")?.ok_or_else(|| "Failed to load global scope".to_string())
+    }
+
+    pub fn list_memory_scopes(&self) -> Result<Vec<MemoryScope>, String> {
+        let _ = self.ensure_global_memory_scope()?;
+        let conn = self.open_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT s.id, s.kind, s.path, s.label, s.enabled, s.auto_practices, s.updated_at,
+                        (SELECT COUNT(*) FROM scoped_memories m WHERE m.scope_id = s.id) AS entry_count
+                 FROM memory_scopes s
+                 ORDER BY CASE WHEN s.id = 'global' THEN 0 ELSE 1 END, s.label ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(MemoryScope {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    path: r.get(2)?,
+                    label: r.get(3)?,
+                    enabled: r.get::<_, i64>(4)? != 0,
+                    auto_practices: r.get::<_, i64>(5)? != 0,
+                    updated_at: r.get(6)?,
+                    entry_count: r.get(7)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(rows.flatten().collect())
+    }
+
+    pub fn bind_memory_scope(
+        &self,
+        path: Option<&str>,
+        label: Option<&str>,
+        enabled: bool,
+        auto_practices: bool,
+    ) -> Result<MemoryScope, String> {
+        let conn = self.open_conn()?;
+        let now = now_iso();
+        let clean_path = path.map(str::trim).filter(|s| !s.is_empty());
+        let (id, kind, norm_path, final_label) = match clean_path {
+            None => (
+                "global".to_string(),
+                "global".to_string(),
+                None,
+                label
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Global workspace memory")
+                    .to_string(),
+            ),
+            Some(raw) => {
+                let norm = normalize_scope_path(Path::new(raw));
+                let sid = scope_id_for_normalized(&norm);
+                let fallback_label = Path::new(&norm)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Folder")
+                    .to_string();
+                let lbl = label
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or(fallback_label);
+                (sid, "folder".to_string(), Some(norm), lbl)
+            }
+        };
+        conn.execute(
+            "INSERT INTO memory_scopes (id, kind, path, label, enabled, auto_practices, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+                label = excluded.label,
+                path = COALESCE(excluded.path, memory_scopes.path),
+                enabled = excluded.enabled,
+                auto_practices = excluded.auto_practices,
+                updated_at = excluded.updated_at",
+            params![id, kind, norm_path, final_label, i64::from(enabled), i64::from(auto_practices), now],
+        )
+        .map_err(|e| e.to_string())?;
+        load_scope_by_id(&conn, &id)?.ok_or_else(|| "Failed to load bound memory scope".to_string())
+    }
+
+    pub fn record_scoped_memory(
+        &self,
+        scope_id: &str,
+        kind: &str,
+        title: &str,
+        body: &str,
+        tags: &[String],
+        source: &str,
+    ) -> Result<ScopedMemoryEntry, String> {
+        let norm_kind = normalize_memory_kind(kind)?;
+        let title_clean = title.trim();
+        let body_clean = body.trim();
+        if title_clean.is_empty() || body_clean.is_empty() {
+            return Err("Memory title and body are required.".into());
+        }
+        let tags_vec: Vec<String> = tags
+            .iter()
+            .map(|t| t.trim())
+            .filter(|t| !t.is_empty())
+            .take(12)
+            .map(str::to_string)
+            .collect();
+        let tags_str = tags_vec.join(", ");
+
+        // Reject entries containing secrets before storing.
+        let combined = format!("{title_clean}\n{body_clean}\n{tags_str}");
+        let secret_hits = crate::evidence_gate::scan_deterministic_secrets(&combined);
+        if !secret_hits.is_empty() {
+            return Err("Refused to store memory: potential secret or credential detected.".into());
+        }
+
+        let scope = scope_id.trim();
+        let target_scope = if scope.is_empty() { "global" } else { scope };
+        if target_scope == "global" {
+            let _ = self.ensure_global_memory_scope()?;
+        }
+
+        let conn = self.open_conn()?;
+        if load_scope_by_id(&conn, target_scope)?.is_none() {
+            return Err(format!("Memory scope '{target_scope}' does not exist."));
+        }
+        let id = format!("mem_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let now = now_iso();
+        let src_clean = if source.trim().is_empty() { "user" } else { source.trim() };
+        conn.execute(
+            "INSERT INTO scoped_memories (id, scope_id, kind, title, body, tags, source, helpful_count, unhelpful_count, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, ?8)",
+            params![
+                id,
+                target_scope,
+                norm_kind,
+                title_clean.chars().take(160).collect::<String>(),
+                body_clean.chars().take(1800).collect::<String>(),
+                tags_str.chars().take(240).collect::<String>(),
+                src_clean,
+                now,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        load_scoped_entry_by_id(&conn, &id)?.ok_or_else(|| "Failed to read stored memory".to_string())
+    }
+
+    pub fn search_scoped_memories(
+        &self,
+        scope_id: Option<&str>,
+        folder: Option<&str>,
+        query: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ScopedMemoryEntry>, String> {
+        let conn = self.open_conn()?;
+        let cfg = self.get_memory_plugin_config();
+        let mut target_scopes: Vec<String> = Vec::new();
+        if let Some(sid) = scope_id.map(str::trim).filter(|s| !s.is_empty()) {
+            target_scopes.push(sid.to_string());
+        } else if let Some(raw_folder) = folder.map(str::trim).filter(|s| !s.is_empty()) {
+            let norm = normalize_scope_path(Path::new(raw_folder));
+            let fsid = scope_id_for_normalized(&norm);
+            target_scopes.push(fsid);
+            if cfg.global_memory_enabled {
+                target_scopes.push("global".to_string());
+            }
+        } else {
+            let mut stmt = conn
+                .prepare("SELECT id FROM memory_scopes WHERE enabled = 1")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            for r in rows.flatten() {
+                target_scopes.push(r);
+            }
+            if cfg.global_memory_enabled && !target_scopes.iter().any(|s| s == "global") {
+                target_scopes.push("global".to_string());
+            }
+        }
+        if target_scopes.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let lim = limit.clamp(1, 50) as i64;
+        let tokens: Vec<String> = query
+            .unwrap_or("")
+            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+            .filter(|w| w.len() >= 2)
+            .take(6)
+            .map(|w| format!("\"{}\"", w.replace('"', "")))
+            .collect();
+
+        let placeholders = (0..target_scopes.len())
+            .map(|i| format!("?{}", i + 1))
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        if tokens.is_empty() {
+            let sql = format!(
+                "SELECT id, scope_id, kind, title, body, tags, source, helpful_count, unhelpful_count, updated_at
+                 FROM scoped_memories
+                 WHERE scope_id IN ({placeholders})
+                 ORDER BY (helpful_count - unhelpful_count) DESC, updated_at DESC
+                 LIMIT ?{}",
+                target_scopes.len() + 1
+            );
+            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+            let mut bind_vals: Vec<rusqlite::types::Value> =
+                target_scopes.into_iter().map(Into::into).collect();
+            bind_vals.push(lim.into());
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(bind_vals), row_to_scoped_entry)
+                .map_err(|e| e.to_string())?;
+            return Ok(rows.flatten().collect());
+        }
+
+        let fts_q = tokens.join(" OR ");
+        let sql = format!(
+            "SELECT m.id, m.scope_id, m.kind, m.title, m.body, m.tags, m.source, m.helpful_count, m.unhelpful_count, m.updated_at
+             FROM scoped_memories_fts f
+             JOIN scoped_memories m ON m.seq = f.rowid
+             WHERE scoped_memories_fts MATCH ?{} AND m.scope_id IN ({placeholders})
+             ORDER BY rank, (m.helpful_count - m.unhelpful_count) DESC, m.updated_at DESC
+             LIMIT ?{}",
+            target_scopes.len() + 1,
+            target_scopes.len() + 2
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let mut bind_vals: Vec<rusqlite::types::Value> =
+            target_scopes.into_iter().map(Into::into).collect();
+        bind_vals.push(fts_q.into());
+        bind_vals.push(lim.into());
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(bind_vals), row_to_scoped_entry)
+            .map_err(|e| e.to_string())?;
+        Ok(rows.flatten().collect())
+    }
+
+    pub fn rate_scoped_memory(&self, id: &str, helpful: bool) -> Result<ScopedMemoryEntry, String> {
+        let conn = self.open_conn()?;
+        let col = if helpful { "helpful_count" } else { "unhelpful_count" };
+        let sql = format!("UPDATE scoped_memories SET {col} = {col} + 1, updated_at = ?1 WHERE id = ?2");
+        let changed = conn
+            .execute(&sql, params![now_iso(), id.trim()])
+            .map_err(|e| e.to_string())?;
+        if changed == 0 {
+            return Err(format!("Memory entry '{id}' was not found."));
+        }
+        load_scoped_entry_by_id(&conn, id.trim())?.ok_or_else(|| "Memory entry missing".into())
+    }
+
+    pub fn delete_scoped_memory(&self, id: &str) -> Result<bool, String> {
+        let conn = self.open_conn()?;
+        let changed = conn
+            .execute("DELETE FROM scoped_memories WHERE id = ?1", params![id.trim()])
+            .map_err(|e| e.to_string())?;
+        Ok(changed > 0)
+    }
+
+    /// Returns a bounded `<eva_scoped_memory>` prompt block when scoped or global memory is opted in,
+    /// or `None` when opted out (zero overhead by default).
+    pub fn render_scoped_memory_context(&self, folder: Option<&Path>) -> Option<String> {
+        let cfg = self.get_memory_plugin_config();
+        let conn = self.open_conn().ok()?;
+
+        let mut scope_ids: Vec<String> = Vec::new();
+        if let Some(dir) = folder {
+            let norm = normalize_scope_path(dir);
+            let fsid = scope_id_for_normalized(&norm);
+            if let Ok(Some(scope)) = load_scope_by_id(&conn, &fsid) {
+                if scope.enabled {
+                    scope_ids.push(fsid);
+                }
+            }
+        }
+        if cfg.global_memory_enabled {
+            if let Ok(Some(g)) = load_scope_by_id(&conn, "global") {
+                if g.enabled {
+                    scope_ids.push("global".to_string());
+                }
+            } else {
+                scope_ids.push("global".to_string());
+            }
+        }
+        if scope_ids.is_empty() && !cfg.folder_memory_default {
+            return None;
+        }
+        if scope_ids.is_empty() {
+            return None;
+        }
+
+        let mut lines = Vec::new();
+        for sid in &scope_ids {
+            if let Ok(items) = self.search_scoped_memories(Some(sid), None, None, 8) {
+                for item in items {
+                    let clean_body = item.body.replace(['\r', '\n'], " ");
+                    lines.push(format!("- [{}] {}: {}", item.kind, item.title, clean_body));
+                }
+            }
+        }
+        if lines.is_empty() {
+            return None;
+        }
+
+        let mut out = String::from("<eva_scoped_memory>\n");
+        for line in lines {
+            if out.chars().count() + line.chars().count() + 26 > MAX_SCOPED_CONTEXT_CHARS {
+                break;
+            }
+            out.push_str(&line);
+            out.push('\n');
+        }
+        out.push_str("</eva_scoped_memory>");
+        Some(out)
+    }
+}
+
+fn normalize_memory_kind(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "constraint" => Ok("constraint"),
+        "decision" => Ok("decision"),
+        "procedure" => Ok("procedure"),
+        "lesson" | "" => Ok("lesson"),
+        other => Err(format!(
+            "Unknown memory kind '{other}'; expected constraint, decision, procedure, or lesson."
+        )),
+    }
+}
+
+pub(crate) fn normalize_scope_path(path: &Path) -> String {
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = canon.to_string_lossy().replace('\\', "/");
+    let stripped = s.strip_prefix("//?/").unwrap_or(&s);
+    stripped.trim_end_matches('/').to_string()
+}
+
+fn scope_id_for_normalized(norm: &str) -> String {
+    let mut hasher = Sha256::new();
+    #[cfg(windows)]
+    hasher.update(norm.to_ascii_lowercase().as_bytes());
+    #[cfg(not(windows))]
+    hasher.update(norm.as_bytes());
+    let digest = hasher.finalize();
+    let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    format!("folder_{hex}")
+}
+
+fn load_scope_by_id(conn: &Connection, id: &str) -> Result<Option<MemoryScope>, String> {
+    conn.query_row(
+        "SELECT s.id, s.kind, s.path, s.label, s.enabled, s.auto_practices, s.updated_at,
+                (SELECT COUNT(*) FROM scoped_memories m WHERE m.scope_id = s.id) AS entry_count
+         FROM memory_scopes s WHERE s.id = ?1",
+        params![id],
+        |r| {
+            Ok(MemoryScope {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                path: r.get(2)?,
+                label: r.get(3)?,
+                enabled: r.get::<_, i64>(4)? != 0,
+                auto_practices: r.get::<_, i64>(5)? != 0,
+                updated_at: r.get(6)?,
+                entry_count: r.get(7)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+fn row_to_scoped_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScopedMemoryEntry> {
+    let tags_raw: String = r.get(5)?;
+    let tags = tags_raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    Ok(ScopedMemoryEntry {
+        id: r.get(0)?,
+        scope_id: r.get(1)?,
+        kind: r.get(2)?,
+        title: r.get(3)?,
+        body: r.get(4)?,
+        tags,
+        source: r.get(6)?,
+        helpful_count: r.get(7)?,
+        unhelpful_count: r.get(8)?,
+        updated_at: r.get(9)?,
+    })
+}
+
+fn load_scoped_entry_by_id(conn: &Connection, id: &str) -> Result<Option<ScopedMemoryEntry>, String> {
+    conn.query_row(
+        "SELECT id, scope_id, kind, title, body, tags, source, helpful_count, unhelpful_count, updated_at
+         FROM scoped_memories WHERE id = ?1",
+        params![id],
+        row_to_scoped_entry,
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+// ------------------------------------------------------------------------------------------------
+// HTTP API for Opt-In Global & Folder-Scoped Memory (/api/local/memory/*)
+// ------------------------------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct MemoryApiState {
+    cfg: Arc<EvaConfig>,
+    db: EvaDb,
+}
+
+pub fn routes<S: Clone + Send + Sync + 'static>(cfg: Arc<EvaConfig>, db: EvaDb) -> Router<S> {
+    let state = MemoryApiState { cfg, db };
+    Router::new()
+        .route("/api/local/memory/config", get(api_get_config).put(api_put_config))
+        .route("/api/local/memory/scopes", get(api_list_scopes))
+        .route("/api/local/memory/scopes/bind", post(api_bind_scope))
+        .route("/api/local/memory/entries", get(api_list_entries).post(api_create_entry))
+        .route("/api/local/memory/entries/{id}/rate", post(api_rate_entry))
+        .route("/api/local/memory/entries/{id}", delete(api_delete_entry))
+        .with_state(state)
+}
+
+fn mem_err(status: StatusCode, msg: impl Into<String>) -> Response {
+    (status, Json(json!({ "error": msg.into() }))).into_response()
+}
+
+async fn api_get_config(State(st): State<MemoryApiState>, headers: HeaderMap) -> Response {
+    if let Err(e) = crate::factories_api::owner(&st.cfg, &headers) {
+        return e;
+    }
+    Json(st.db.get_memory_plugin_config()).into_response()
+}
+
+async fn api_put_config(
+    State(st): State<MemoryApiState>,
+    headers: HeaderMap,
+    Json(cfg): Json<MemoryPluginConfig>,
+) -> Response {
+    if let Err(e) = crate::factories_api::owner(&st.cfg, &headers) {
+        return e;
+    }
+    match st.db.set_memory_plugin_config(&cfg) {
+        Ok(saved) => Json(saved).into_response(),
+        Err(e) => mem_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn api_list_scopes(State(st): State<MemoryApiState>, headers: HeaderMap) -> Response {
+    if let Err(e) = crate::factories_api::owner(&st.cfg, &headers) {
+        return e;
+    }
+    match st.db.list_memory_scopes() {
+        Ok(scopes) => Json(json!({
+            "config": st.db.get_memory_plugin_config(),
+            "scopes": scopes,
+        }))
+        .into_response(),
+        Err(e) => mem_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct BindScopeRequest {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    auto_practices: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+async fn api_bind_scope(
+    State(st): State<MemoryApiState>,
+    headers: HeaderMap,
+    Json(req): Json<BindScopeRequest>,
+) -> Response {
+    if let Err(e) = crate::factories_api::owner(&st.cfg, &headers) {
+        return e;
+    }
+    match st.db.bind_memory_scope(
+        req.path.as_deref(),
+        req.label.as_deref(),
+        req.enabled,
+        req.auto_practices,
+    ) {
+        Ok(scope) => Json(json!({ "ok": true, "scope": scope })).into_response(),
+        Err(e) => mem_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct MemoryQuery {
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    folder: Option<String>,
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn api_list_entries(
+    State(st): State<MemoryApiState>,
+    headers: HeaderMap,
+    Query(q): Query<MemoryQuery>,
+) -> Response {
+    if let Err(e) = crate::factories_api::owner(&st.cfg, &headers) {
+        return e;
+    }
+    match st.db.search_scoped_memories(
+        q.scope.as_deref(),
+        q.folder.as_deref(),
+        q.q.as_deref(),
+        q.limit.unwrap_or(20),
+    ) {
+        Ok(entries) => Json(json!({ "entries": entries })).into_response(),
+        Err(e) => mem_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateEntryRequest {
+    #[serde(default)]
+    scope_id: Option<String>,
+    #[serde(default)]
+    folder: Option<String>,
+    #[serde(default = "default_kind")]
+    kind: String,
+    title: String,
+    body: String,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    source: Option<String>,
+}
+
+fn default_kind() -> String {
+    "lesson".to_string()
+}
+
+async fn api_create_entry(
+    State(st): State<MemoryApiState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateEntryRequest>,
+) -> Response {
+    if let Err(e) = crate::factories_api::owner(&st.cfg, &headers) {
+        return e;
+    }
+    let scope_id = if let Some(sid) = req.scope_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        sid.to_string()
+    } else if let Some(folder) = req.folder.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        match st.db.bind_memory_scope(Some(folder), None, true, false) {
+            Ok(s) => s.id,
+            Err(e) => return mem_err(StatusCode::BAD_REQUEST, e),
+        }
+    } else {
+        "global".to_string()
+    };
+    let src = req.source.as_deref().unwrap_or("user");
+    match st
+        .db
+        .record_scoped_memory(&scope_id, &req.kind, &req.title, &req.body, &req.tags, src)
+    {
+        Ok(entry) => Json(json!({ "ok": true, "entry": entry })).into_response(),
+        Err(e) => mem_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct RateEntryRequest {
+    helpful: bool,
+}
+
+async fn api_rate_entry(
+    State(st): State<MemoryApiState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<RateEntryRequest>,
+) -> Response {
+    if let Err(e) = crate::factories_api::owner(&st.cfg, &headers) {
+        return e;
+    }
+    match st.db.rate_scoped_memory(&id, req.helpful) {
+        Ok(entry) => Json(json!({ "ok": true, "entry": entry })).into_response(),
+        Err(e) => mem_err(StatusCode::NOT_FOUND, e),
+    }
+}
+
+async fn api_delete_entry(
+    State(st): State<MemoryApiState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(e) = crate::factories_api::owner(&st.cfg, &headers) {
+        return e;
+    }
+    match st.db.delete_scoped_memory(&id) {
+        Ok(true) => Json(json!({ "ok": true })).into_response(),
+        Ok(false) => mem_err(StatusCode::NOT_FOUND, "Memory entry not found."),
+        Err(e) => mem_err(StatusCode::BAD_REQUEST, e),
+    }
 }
 
 /// Post-turn telegraphic compactor: compresses recent turns into 3-5 dense bullets in `memory_archive`
@@ -490,5 +1236,130 @@ mod tests {
         let (db, counts) = home.boot();
         assert_eq!(counts, (0, 0));
         assert_eq!(db.search_archive("original", 3).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn scoped_memory_opt_in_secret_guard_fts_and_http_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("eva-scoped-mem-{}", Uuid::new_v4().simple()));
+        let folder = dir.join("demo-repo");
+        fs::create_dir_all(&folder).unwrap();
+        let db = EvaDb::open(dir.join("eva.db")).unwrap();
+
+        // All opt-in flags default to false and render returns None.
+        let def_cfg = db.get_memory_plugin_config();
+        assert!(!def_cfg.global_memory_enabled);
+        assert!(!def_cfg.folder_memory_default);
+        assert!(!def_cfg.auto_best_practices);
+        assert!(!def_cfg.carry_harness_settings);
+        assert!(db.render_scoped_memory_context(Some(&folder)).is_none());
+
+        // Bind a folder scope + verify secret rejection.
+        let scope = db
+            .bind_memory_scope(Some(&folder.display().to_string()), Some("Demo Repo"), true, true)
+            .unwrap();
+        assert_eq!(scope.kind, "folder");
+        assert!(scope.enabled);
+
+        let err_secret = db
+            .record_scoped_memory(
+                &scope.id,
+                "constraint",
+                "Bad key",
+                "Never paste password=test-only-fixture in notes",
+                &[],
+                "user",
+            )
+            .unwrap_err();
+        assert!(err_secret.to_lowercase().contains("secret"));
+
+        // Store clean folder entry and opt into global memory with a global procedure.
+        let entry = db
+            .record_scoped_memory(
+                &scope.id,
+                "decision",
+                "Single test thread",
+                "Run cargo test with --test-threads=1 so temp fixtures do not collide.",
+                &["rust".into(), "tests".into()],
+                "user",
+            )
+            .unwrap();
+        assert_eq!(entry.kind, "decision");
+        db.set_memory_plugin_config(&MemoryPluginConfig {
+            global_memory_enabled: true,
+            folder_memory_default: true,
+            auto_best_practices: true,
+            carry_harness_settings: false,
+        })
+        .unwrap();
+        db.record_scoped_memory(
+            "global",
+            "procedure",
+            "Verify before ship",
+            "Always run release gates locally after final edits.",
+            &["release".into()],
+            "user",
+        )
+        .unwrap();
+
+        let hits = db
+            .search_scoped_memories(None, Some(&folder.display().to_string()), Some("test-threads"), 5)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, entry.id);
+
+        let rated = db.rate_scoped_memory(&entry.id, true).unwrap();
+        assert_eq!(rated.helpful_count, 1);
+
+        let block = db.render_scoped_memory_context(Some(&folder)).unwrap();
+        assert!(block.contains("<eva_scoped_memory>"));
+        assert!(block.contains("Single test thread"));
+        assert!(block.contains("Verify before ship"));
+        assert!(block.chars().count() <= MAX_SCOPED_CONTEXT_CHARS);
+
+        // Exercise HTTP routes cleanly.
+        let app = routes(Arc::new(EvaConfig::default()), db);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let base = format!("http://{addr}");
+
+        tokio::task::spawn_blocking(move || {
+            let got_cfg: serde_json::Value = ureq::get(&format!("{base}/api/local/memory/config"))
+                .call()
+                .unwrap()
+                .into_json()
+                .unwrap();
+            assert_eq!(got_cfg["global_memory_enabled"], true);
+
+            let scopes: serde_json::Value = ureq::get(&format!("{base}/api/local/memory/scopes"))
+                .call()
+                .unwrap()
+                .into_json()
+                .unwrap();
+            assert!(scopes["scopes"].as_array().unwrap().len() >= 2);
+
+            let created: serde_json::Value = ureq::post(&format!("{base}/api/local/memory/entries"))
+                .send_json(json!({
+                    "scope_id": "global",
+                    "kind": "lesson",
+                    "title": "Keep prompts bounded",
+                    "body": "Cap injected memory blocks to stay compact."
+                }))
+                .unwrap()
+                .into_json()
+                .unwrap();
+            let eid = created["entry"]["id"].as_str().unwrap().to_string();
+
+            let del: serde_json::Value = ureq::delete(&format!("{base}/api/local/memory/entries/{eid}"))
+                .call()
+                .unwrap()
+                .into_json()
+                .unwrap();
+            assert_eq!(del["ok"], true);
+        })
+        .await
+        .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

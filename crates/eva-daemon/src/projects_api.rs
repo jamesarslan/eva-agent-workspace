@@ -369,6 +369,8 @@ async fn api_remove_project(
 struct FoldersQuery {
     #[serde(default)]
     path: Option<String>,
+    #[serde(default)]
+    machine: Option<String>,
 }
 
 async fn api_folders(
@@ -378,6 +380,21 @@ async fn api_folders(
 ) -> Response {
     if let Err(r) = owner(&st.cfg, &headers) {
         return r;
+    }
+    let machine = q.machine.as_deref().map(str::trim).filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("local"));
+    if let Some(m) = machine {
+        let eva_home = st.db.data_dir();
+        let machine_name = m.to_string();
+        let path_arg = q.path.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            crate::remote_machines::list_remote_folders(&eva_home, &machine_name, path_arg.as_deref())
+        })
+        .await;
+        return match res {
+            Ok(Ok(listing)) => Json(listing).into_response(),
+            Ok(Err(msg)) => err(StatusCode::BAD_REQUEST, "remote_folders_failed", msg),
+            Err(e) => internal(e.to_string()),
+        };
     }
     let existing = projects::project_folders(&st.db);
     let home = st.home();

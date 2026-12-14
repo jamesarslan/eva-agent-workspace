@@ -308,6 +308,7 @@ fn freehand_setup_is_idempotent_preserves_auth_json_and_writes_local_config() {
         "skills/eva-verify-and-ship/SKILL.md",
         "skills/eva-context-hygiene/SKILL.md",
         "skills/eva-plugins/SKILL.md",
+        "skills/eva-memory-practices/SKILL.md",
         "commands/plan.md",
         "commands/verify.md",
         "commands/eva-runs.md",
@@ -354,7 +355,7 @@ fn freehand_setup_is_idempotent_preserves_auth_json_and_writes_local_config() {
     let doc2: Value = serde_json::from_slice(&second.stdout).expect("valid JSON");
     assert_eq!(doc2["report"]["written"].as_array().unwrap().len(), 0);
     assert_eq!(doc2["report"]["updated"].as_array().unwrap().len(), 0);
-    assert_eq!(doc2["report"]["unchanged"].as_array().unwrap().len(), 10);
+    assert_eq!(doc2["report"]["unchanged"].as_array().unwrap().len(), 11);
     assert_eq!(doc2["report"]["config_updated"], false);
 
     // 3. Local model config + HTTP MCP transport.
@@ -402,8 +403,8 @@ fn freehand_setup_is_idempotent_preserves_auth_json_and_writes_local_config() {
     let status = run_eva(&["freehand", "status", "--home", &fh_home_str, "--json"], &scratch);
     assert!(status.status.success());
     let st: Value = serde_json::from_slice(&status.stdout).expect("valid status JSON");
-    assert_eq!(st["batteries_installed"], 10);
-    assert_eq!(st["batteries_total"], 10);
+    assert_eq!(st["batteries_installed"], 11);
+    assert_eq!(st["batteries_total"], 11);
     assert_eq!(st["pre_bash_hook_configured"], true);
     assert_eq!(st["mcp_servers"], json!(["eva"]));
     // The automatic switch to the ChatGPT plan is on unless turned off in eva.toml, and the

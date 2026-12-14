@@ -6,6 +6,7 @@ import { clear, el, formatDateTime, prefersReducedMotion } from "./dom.js";
 import {
   chip,
   commandBox,
+  customSelect,
   empty,
   errorWithCommand,
   kv,
@@ -16,6 +17,22 @@ import {
   workLevelRaiseCommand,
   workLevelTitle,
 } from "./components.js";
+import {
+  bindMemoryScope,
+  clearSecretsVault,
+  deleteMemoryEntry,
+  fetchMemoryConfig,
+  fetchMemoryEntries,
+  fetchMemoryScopes,
+  fetchProjects,
+  fetchSecretsConfig,
+  rateMemoryEntry,
+  recordMemoryEntry,
+  saveMemoryConfig,
+  saveSecretsConfig,
+} from "./api.js";
+import { openFolderPickerDialog } from "./folder-picker.js";
+import { attachPastedSecretGuard, setCachedSecretsConfig } from "./secrets.js";
 import { isLevelVisible, LEVELS, LEVEL_META, normalizeLevel } from "./router.js";
 import { settingsGuideButton } from "./settings-guide.js";
 const APPEARANCE_OPTIONS = [
@@ -125,7 +142,7 @@ const SETTINGS_MAP_GROUPS = [
       },
       {
         id: "run-route",
-        title: "Who does the work",
+        title: "Default coding agent",
         desc: "Choose the agents that do the work for new runs.",
         anchor: "settings-run-route-panel",
       },
@@ -133,12 +150,18 @@ const SETTINGS_MAP_GROUPS = [
   },
 ];
 
-function scrollToSettingsAnchor(anchorId) {
+function scrollToSettingsAnchor(anchorId, onCategorySelect) {
   const target = document.getElementById(anchorId);
-  if (!target || target.hidden) return;
+  if (!target) return;
+  if (onCategorySelect && target.dataset && target.dataset.settingsCategory) {
+    onCategorySelect(target.dataset.settingsCategory);
+  }
+  if (target.hidden) return;
   target.tabIndex = -1;
-  target.focus({ preventScroll: true });
-  target.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "start" });
+  if (typeof target.focus === "function") target.focus({ preventScroll: true });
+  if (typeof target.scrollIntoView === "function") {
+    target.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "start" });
+  }
 }
 
 function buildSettingsMap(level, features, previousFilter) {
@@ -739,8 +762,13 @@ function buildWorkLevelHistory(data) {
 
 function buildWorkLevelPanel(props) {
   const { loading, error, data, notice: savedNotice, actionError, actionCommand, onRetry } = props;
-  const p = panel("Safety level", { id: "settings-work-level-panel" });
+  const p = panel("Safety & Sandbox", { id: "settings-work-level-panel" });
   p.body.append(
+    notice(
+      "info",
+      "Folder-boundary sandbox is active by default across Work sessions: coding agents read and edit inside the chosen project folder and ask for confirmation before reading outside it. Strict OS process isolation can also be enabled per project.",
+      { title: "Default folder-boundary sandbox" },
+    ),
     el("p", {
       class: "work-level-intro",
       text:
@@ -957,7 +985,7 @@ function buildRoutePanel({
   onChangeFirstPick,
   onRetry,
 }) {
-  const p = panel("Who does the work for new runs", { id: "settings-run-route-panel" });
+  const p = panel("Default run agent", { id: "settings-run-route-panel" });
   p.el.dataset.level = "work";
   if (loading && !route) {
     p.body.append(skeleton(3, "run route"));
@@ -996,7 +1024,7 @@ function buildRoutePanel({
 
   const group = el("div", {
     class: "choice-list",
-    attrs: { role: "radiogroup", "aria-label": "Who does the work for new runs" },
+    attrs: { role: "radiogroup", "aria-label": "Default agent for new runs" },
   });
 
   for (const choice of ROUTE_CHOICES) {
@@ -1157,7 +1185,7 @@ function buildLanesPanel({
     : Array.isArray(data)
       ? data
       : [];
-  const p = panel("Models Eva uses, in order", {
+  const p = panel("Model routing order", {
     count: data ? lanes.length : undefined,
     id: "settings-models-order-panel",
   });
@@ -1367,7 +1395,7 @@ function buildModelOrderPanel({
   onRetry,
 }) {
   const rows = Array.isArray(data && data.lanes) ? data.lanes.filter((l) => l && l.id) : [];
-  const p = panel("Models Eva uses, in order", {
+  const p = panel("Model routing order", {
     count: data ? rows.length : undefined,
     id: "settings-models-order-panel",
   });
@@ -2242,7 +2270,7 @@ function buildHarnessPanel(props) {
   } = props || {};
   if (unavailable) return null;
 
-  const p = panel("Chat engine & FreeHand", { id: "settings-harness-panel" });
+  const p = panel("Default coding agent & FreeHand", { id: "settings-harness-panel" });
   p.el.dataset.level = "work";
 
   if (loading && !data) {
@@ -2531,21 +2559,17 @@ function buildHarnessPanel(props) {
     ),
   );
 
-  const chatModeSelect = el(
-    "select",
-    {
-      id: "settings-chat-mode",
-      disabled: Boolean(saving),
-      on: { change: (ev) => updateField("chat_mode", ev.target.value) },
-    },
-    SETTINGS_CHAT_MODES.map((opt) =>
-      el("option", {
-        value: opt.id,
-        text: opt.label,
-        selected: (formState.chat_mode || "chat") === opt.id,
-      }),
-    ),
-  );
+  const chatModeSelect = customSelect({
+    id: "settings-chat-mode",
+    ariaLabel: "Default chat mode",
+    disabled: Boolean(saving),
+    value: formState.chat_mode || "chat",
+    options: SETTINGS_CHAT_MODES.map((opt) => ({
+      value: opt.id,
+      label: opt.label,
+    })),
+    onChange: (val) => updateField("chat_mode", val),
+  });
 
   p.body.append(
     el(
@@ -2750,6 +2774,578 @@ function buildMaintenancePanel({ loading, data, unavailable, health }) {
   return p.el;
 }
 
+let settingsActiveCategory = "general";
+
+const memoryPanelState = {
+  loaded: false,
+  loading: false,
+  saving: false,
+  error: "",
+  notice: "",
+  config: {
+    global_memory_enabled: false,
+    folder_memory_default: false,
+    auto_best_practices: false,
+    carry_harness_settings: false,
+  },
+  scopes: [],
+  entries: [],
+  query: "",
+  selectedScope: "",
+  newFolderPath: "",
+  newEntryKind: "decision",
+  newEntryTitle: "",
+  newEntryBody: "",
+};
+
+function buildMemoryPanel() {
+  const p = panel("Memory & Best Practices", { id: "settings-memory-panel" });
+  p.el.dataset.level = "chat";
+  const content = el("div", { class: "memory-panel-content" });
+  p.body.append(content);
+
+  const renderInner = () => {
+    clear(content);
+    const st = memoryPanelState;
+
+    content.append(
+      el("p", {
+        class: "muted",
+        text: "Opt-in global and folder-scoped memory keeps verified decisions, constraints, procedures, and lessons across coding agents. Disabled until you turn it on.",
+      }),
+    );
+
+    if (st.error) content.append(notice("danger", st.error));
+    else if (st.notice) content.append(notice("ok", st.notice));
+
+    const toggleDefs = [
+      ["global_memory_enabled", "Global memory & settings carry", "Share saved procedures and constraints across projects."],
+      ["folder_memory_default", "Folder-scoped default memory", "Remember and recall learnings per repository folder by default."],
+      ["auto_best_practices", "Auto-suggest best practices", "Allow coding agents to propose new constraints or lessons when verified."],
+      ["carry_harness_settings", "Carry coding agent settings across wrappers", "Reuse safe workspace preferences across supported wrappers."],
+    ];
+
+    const toggles = el("div", { class: "memory-toggle-list" });
+    for (const [key, title, desc] of toggleDefs) {
+      toggles.append(
+        el(
+          "label",
+          { class: "memory-toggle-row" },
+          el("input", {
+            type: "checkbox",
+            checked: Boolean(st.config[key]),
+            disabled: Boolean(st.saving),
+            on: {
+              change: async (ev) => {
+                const prev = Boolean(st.config[key]);
+                st.config = { ...st.config, [key]: Boolean(ev.target.checked) };
+                st.saving = true;
+                st.error = "";
+                st.notice = "";
+                renderInner();
+                try {
+                  st.config = await saveMemoryConfig(st.config);
+                  const scRes = await fetchMemoryScopes().catch(() => null);
+                  if (scRes?.scopes) st.scopes = scRes.scopes;
+                  st.notice = "Memory preferences saved.";
+                } catch (err) {
+                  st.config = { ...st.config, [key]: prev };
+                  st.error = (err && err.message) || "Could not save memory preferences.";
+                } finally {
+                  st.saving = false;
+                  renderInner();
+                }
+              },
+            },
+          }),
+          el(
+            "span",
+            { class: "memory-toggle-copy" },
+            el("span", { class: "memory-toggle-title", text: title }),
+            el("span", { class: "memory-toggle-desc", text: desc }),
+          ),
+        ),
+      );
+    }
+    content.append(toggles);
+
+    // Folder scopes binding
+    const scopeInput = el("input", {
+      type: "text",
+      value: st.newFolderPath,
+      placeholder: "Bind a project folder path…",
+      attrs: { "aria-label": "Folder path for memory scope" },
+      on: { input: (ev) => { st.newFolderPath = ev.target.value; } },
+    });
+    const bindBtn = el("button", {
+      type: "button",
+      class: "btn sm",
+      disabled: Boolean(st.saving),
+      text: "Bind folder",
+      on: {
+        click: async () => {
+          const clean = st.newFolderPath.trim();
+          if (!clean) return;
+          st.saving = true;
+          st.error = "";
+          renderInner();
+          try {
+            await bindMemoryScope({ path: clean, enabled: true, auto_practices: true });
+            st.newFolderPath = "";
+            const res = await fetchMemoryScopes();
+            st.scopes = res?.scopes || [];
+            st.notice = "Folder scope enabled.";
+          } catch (err) {
+            st.error = (err && err.message) || "Could not bind folder.";
+          } finally {
+            st.saving = false;
+            renderInner();
+          }
+        },
+      },
+    });
+    const browseBtn = el("button", {
+      type: "button",
+      class: "btn sm",
+      id: "memory-browse-folder-btn",
+      disabled: Boolean(st.saving),
+      text: "Browse folder…",
+      on: {
+        click: async () => {
+          const projRes = typeof fetch === "function"
+            ? await fetchProjects().catch(() => null)
+            : null;
+          const projList = Array.isArray(projRes?.projects) ? projRes.projects : [];
+          openFolderPickerDialog({
+            title: "Select folder for memory scope",
+            startPath: st.newFolderPath.trim(),
+            confirmLabel: "Bind this folder",
+            allowMachines: true,
+            projects: projList,
+            onPick: async (pickedPath, pickedMachine) => {
+              const formatted = pickedMachine && pickedMachine !== "local"
+                ? pickedMachine + ":" + pickedPath
+                : pickedPath;
+              st.newFolderPath = formatted;
+              st.saving = true;
+              st.error = "";
+              renderInner();
+              try {
+                await bindMemoryScope({ path: formatted, enabled: true, auto_practices: true });
+                st.newFolderPath = "";
+                const res = await fetchMemoryScopes();
+                st.scopes = res?.scopes || [];
+                st.notice = "Folder scope enabled for " + formatted + ".";
+              } catch (err) {
+                st.error = (err && err.message) || "Could not bind folder.";
+              } finally {
+                st.saving = false;
+                renderInner();
+              }
+            },
+          });
+        },
+      },
+    });
+    const scopeRows = el("div", { class: "rows" });
+    for (const sc of st.scopes) {
+      scopeRows.append(
+        el(
+          "div",
+          { class: "row" },
+          mark(sc.enabled ? "ok" : "idle"),
+          el(
+            "div",
+            { class: "row-main" },
+            el("span", { class: "row-title", text: sc.label || sc.id }),
+            el("span", { class: "row-meta", text: [sc.path || "Global scope", `${sc.entry_count || 0} entries`].join(" · ") }),
+          ),
+          el("div", { class: "row-end" }, chip(sc.enabled ? "Enabled" : "Off", sc.enabled ? "ok" : "")),
+        ),
+      );
+    }
+    content.append(
+      el("h3", { class: "models-subhead", text: "Memory scopes" }),
+      el("div", { class: "memory-bind-row" }, scopeInput, browseBtn, bindBtn),
+      scopeRows,
+    );
+
+    // Search + Add + List entries
+    const searchInput = el("input", {
+      type: "search",
+      value: st.query,
+      placeholder: "Search saved decisions, constraints, procedures, lessons…",
+      attrs: { "aria-label": "Search memory entries" },
+      on: {
+        input: async (ev) => {
+          st.query = ev.target.value;
+          if (typeof fetch !== "function") return;
+          const res = await fetchMemoryEntries({ q: st.query, scope: st.selectedScope }).catch(() => null);
+          if (res?.entries) {
+            st.entries = res.entries;
+            renderInner();
+          }
+        },
+      },
+    });
+
+    const kindSelect = customSelect({
+      id: "memory-entry-kind",
+      ariaLabel: "Memory entry type",
+      compact: true,
+      value: st.newEntryKind,
+      options: [
+        { value: "constraint", label: "Constraint" },
+        { value: "decision", label: "Decision" },
+        { value: "procedure", label: "Procedure" },
+        { value: "lesson", label: "Lesson" },
+      ],
+      onChange: (val) => { st.newEntryKind = val; },
+    });
+    const titleInput = el("input", {
+      type: "text",
+      value: st.newEntryTitle,
+      placeholder: "Short title (e.g. Run single test thread)",
+      attrs: { "aria-label": "Memory title" },
+      on: { input: (ev) => { st.newEntryTitle = ev.target.value; } },
+    });
+    const bodyInput = el("textarea", {
+      rows: 2,
+      value: st.newEntryBody,
+      placeholder: "Concise guidance (secrets are automatically rejected)…",
+      attrs: { "aria-label": "Memory guidance" },
+      on: { input: (ev) => { st.newEntryBody = ev.target.value; } },
+    });
+    attachPastedSecretGuard({
+      inputEl: bodyInput,
+      onWarn: (msg) => {
+        st.error = msg;
+        st.notice = "";
+        renderInner();
+      },
+    });
+    const addEntryBtn = el("button", {
+      type: "button",
+      class: "btn sm primary",
+      disabled: Boolean(st.saving),
+      text: "Save memory",
+      on: {
+        click: async () => {
+          if (!st.newEntryTitle.trim() || !st.newEntryBody.trim()) return;
+          st.saving = true;
+          st.error = "";
+          renderInner();
+          try {
+            await recordMemoryEntry({
+              scope_id: st.selectedScope || "global",
+              kind: st.newEntryKind,
+              title: st.newEntryTitle.trim(),
+              body: st.newEntryBody.trim(),
+            });
+            st.newEntryTitle = "";
+            st.newEntryBody = "";
+            const [res, scRes] = await Promise.all([
+              fetchMemoryEntries({ q: st.query, scope: st.selectedScope }),
+              fetchMemoryScopes(),
+            ]);
+            st.entries = res?.entries || [];
+            st.scopes = scRes?.scopes || st.scopes;
+            st.notice = "Saved memory entry.";
+          } catch (err) {
+            st.error = (err && err.message) || "Could not save memory entry.";
+          } finally {
+            st.saving = false;
+            renderInner();
+          }
+        },
+      },
+    });
+
+    const entriesList = el("div", { class: "memory-entries-list" });
+    if (!st.entries.length) {
+      entriesList.append(empty("No scoped memory entries saved yet"));
+    } else {
+      for (const entry of st.entries) {
+        entriesList.append(
+          el(
+            "div",
+            { class: "memory-entry-card" },
+            el(
+              "div",
+              { class: "memory-entry-head" },
+              chip(entry.kind || "lesson", "accent"),
+              el("strong", { text: entry.title }),
+              el(
+                "div",
+                { class: "memory-entry-actions" },
+                el("button", {
+                  type: "button",
+                  class: "btn sm quiet",
+                  text: `Helpful (${entry.helpful_count || 0})`,
+                  on: {
+                    click: async () => {
+                      await rateMemoryEntry(entry.id, true).catch(() => null);
+                      const res = await fetchMemoryEntries({ q: st.query, scope: st.selectedScope }).catch(() => null);
+                      if (res?.entries) st.entries = res.entries;
+                      renderInner();
+                    },
+                  },
+                }),
+                el("button", {
+                  type: "button",
+                  class: "btn sm quiet",
+                  text: `-${entry.unhelpful_count || 0}`,
+                  attrs: { "aria-label": "Mark unhelpful" },
+                  on: {
+                    click: async () => {
+                      await rateMemoryEntry(entry.id, false).catch(() => null);
+                      const res = await fetchMemoryEntries({ q: st.query, scope: st.selectedScope }).catch(() => null);
+                      if (res?.entries) st.entries = res.entries;
+                      renderInner();
+                    },
+                  },
+                }),
+                el("button", {
+                  type: "button",
+                  class: "btn sm danger quiet",
+                  text: "Delete",
+                  on: {
+                    click: async () => {
+                      await deleteMemoryEntry(entry.id).catch(() => null);
+                      const res = await fetchMemoryEntries({ q: st.query, scope: st.selectedScope }).catch(() => null);
+                      if (res?.entries) st.entries = res.entries;
+                      renderInner();
+                    },
+                  },
+                }),
+              ),
+            ),
+            el("p", { class: "memory-entry-body", text: entry.body }),
+          ),
+        );
+      }
+    }
+
+    content.append(
+      el("h3", { class: "models-subhead", text: "Saved memory entries" }),
+      searchInput,
+      el("div", { class: "memory-add-box" },
+        el("div", { class: "memory-add-row" }, kindSelect, titleInput),
+        bodyInput,
+        addEntryBtn,
+      ),
+      entriesList,
+      el(
+        "p",
+        { class: "hint" },
+        "Want optional AWS NeptuneMemory graph sync across teams? Configure ",
+        el("a", { class: "link", href: "#/plugins", text: "NeptuneMemory (AWS) in Plugins" }),
+        ".",
+      ),
+    );
+  };
+
+  renderInner();
+  if (!memoryPanelState.loaded && !memoryPanelState.loading && typeof fetch === "function") {
+    memoryPanelState.loading = true;
+    Promise.all([
+      fetchMemoryConfig().catch(() => null),
+      fetchMemoryScopes().catch(() => null),
+      fetchMemoryEntries({ limit: 25 }).catch(() => null),
+    ]).then(([cfg, scopesRes, entriesRes]) => {
+      memoryPanelState.loaded = true;
+      memoryPanelState.loading = false;
+      if (cfg) memoryPanelState.config = cfg;
+      if (scopesRes?.scopes) memoryPanelState.scopes = scopesRes.scopes;
+      if (entriesRes?.entries) memoryPanelState.entries = entriesRes.entries;
+      if (content.isConnected) renderInner();
+    });
+  }
+
+  return p.el;
+}
+
+const secretsPanelState = {
+  loaded: false,
+  loading: false,
+  saving: false,
+  error: "",
+  notice: "",
+  config: {
+    mode: "auto",
+    restore_in_tools: true,
+    vaulted_count: 0,
+  },
+};
+
+function buildSecretsPanel() {
+  const p = panel("Pasted secrets protection", { id: "settings-secrets-panel" });
+  p.el.dataset.level = "chat";
+  const content = el("div", { class: "memory-panel-content" });
+  p.body.append(content);
+
+  const renderInner = () => {
+    clear(content);
+    const st = secretsPanelState;
+    content.append(
+      el("p", {
+        class: "muted",
+        text: "Hide pasted API keys, tokens, and credentials as lock placeholders ($$KIND_HEX:L$$) before sending prompts to models. Raw values stay only in daemon memory during this session.",
+      }),
+    );
+    if (st.error) content.append(notice("danger", st.error));
+    else if (st.notice) content.append(notice("ok", st.notice));
+
+    const modeSelect = customSelect({
+      id: "secrets-mode-select",
+      ariaLabel: "Pasted secrets protection mode",
+      value: st.config.mode || "auto",
+      disabled: Boolean(st.saving),
+      options: [
+        { value: "auto", label: "Auto (hide pasted & incoming secrets)" },
+        { value: "on", label: "Always hide & scrub known secrets" },
+        { value: "off", label: "Off (send pasted text verbatim)" },
+      ],
+      onChange: async (nextMode) => {
+        const prev = st.config.mode;
+        st.config = { ...st.config, mode: nextMode };
+        st.saving = true;
+        st.error = "";
+        st.notice = "";
+        renderInner();
+        try {
+          const saved = await saveSecretsConfig({
+            mode: nextMode,
+            restore_in_tools: st.config.restore_in_tools,
+          });
+          st.config = saved || st.config;
+          setCachedSecretsConfig(st.config);
+          st.notice = "Updated pasted secrets protection.";
+        } catch (err) {
+          st.config = { ...st.config, mode: prev };
+          st.error = (err && err.message) || "Could not save secrets setting.";
+        } finally {
+          st.saving = false;
+          renderInner();
+        }
+      },
+    });
+
+    const restoreCheck = el("input", {
+      type: "checkbox",
+      id: "secrets-restore-tools",
+      checked: st.config.restore_in_tools !== false,
+      disabled: Boolean(st.saving),
+      on: {
+        change: async (ev) => {
+          const prev = st.config.restore_in_tools;
+          const next = Boolean(ev.target.checked);
+          st.config = { ...st.config, restore_in_tools: next };
+          st.saving = true;
+          st.error = "";
+          st.notice = "";
+          renderInner();
+          try {
+            const saved = await saveSecretsConfig({
+              mode: st.config.mode,
+              restore_in_tools: next,
+            });
+            st.config = saved || st.config;
+            setCachedSecretsConfig(st.config);
+            st.notice = "Updated tool restoration preference.";
+          } catch (err) {
+            st.config = { ...st.config, restore_in_tools: prev };
+            st.error = (err && err.message) || "Could not save tool restoration setting.";
+          } finally {
+            st.saving = false;
+            renderInner();
+          }
+        },
+      },
+    });
+
+    const clearVaultBtn = el("button", {
+      type: "button",
+      class: "btn sm",
+      id: "secrets-clear-vault-btn",
+      disabled: Boolean(st.saving),
+      text: "Clear session secret vault (" + Number(st.config.vaulted_count || 0) + ")",
+      on: {
+        click: async () => {
+          st.saving = true;
+          st.error = "";
+          st.notice = "";
+          renderInner();
+          try {
+            await clearSecretsVault();
+            st.config = { ...st.config, vaulted_count: 0 };
+            setCachedSecretsConfig(st.config);
+            st.notice = "Cleared in-memory secret vault.";
+          } catch (err) {
+            st.error = (err && err.message) || "Could not clear secret vault.";
+          } finally {
+            st.saving = false;
+            renderInner();
+          }
+        },
+      },
+    });
+
+    content.append(
+      el(
+        "div",
+        { class: "field" },
+        el("label", { attrs: { for: "secrets-mode-select" }, text: "Protection mode" }),
+        modeSelect,
+      ),
+      el(
+        "label",
+        { class: "memory-toggle-row" },
+        restoreCheck,
+        el(
+          "div",
+          { class: "memory-toggle-copy" },
+          el("span", { class: "memory-toggle-title", text: "Restore hidden secrets in local tools" }),
+          el("span", {
+            class: "memory-toggle-desc",
+            text: "Replace lock placeholders with the real value only when running local commands or scripts, then scrub outputs before returning to models.",
+          }),
+        ),
+      ),
+      el("div", { class: "actions" }, clearVaultBtn),
+    );
+  };
+
+  renderInner();
+  if (!secretsPanelState.loading && typeof fetch === "function") {
+    secretsPanelState.loading = true;
+    fetchSecretsConfig()
+      .then((cfg) => {
+        secretsPanelState.loaded = true;
+        if (cfg) {
+          secretsPanelState.config = cfg;
+          setCachedSecretsConfig(cfg);
+        }
+        if (content.isConnected) renderInner();
+      })
+      .catch(() => {})
+      .finally(() => {
+        secretsPanelState.loading = false;
+      });
+  }
+
+  return p.el;
+}
+
+const SETTINGS_CATEGORIES = [
+  { id: "general", label: "General" },
+  { id: "models", label: "Models & Agents" },
+  { id: "memory", label: "Memory & Best Practices" },
+  { id: "safety", label: "Safety & Sandbox" },
+  { id: "connections", label: "Connections & Phone" },
+  { id: "maintenance", label: "Maintenance" },
+];
+
 export function renderSettings(
   root,
   {
@@ -2786,12 +3382,120 @@ export function renderSettings(
     harnessSettings = null,
   },
 ) {
+  let categoryHost = null;
+  const applyCategory = (catId) => {
+    settingsActiveCategory = catId || "general";
+    if (!categoryHost) return;
+    for (const btn of categoryHost.querySelectorAll(".settings-cat-btn")) {
+      btn.setAttribute("aria-current", btn.dataset.settingsCat === settingsActiveCategory ? "page" : "false");
+    }
+    for (const sec of categoryHost.querySelectorAll("[data-settings-category]")) {
+      const match = sec.dataset.settingsCategory === settingsActiveCategory;
+      sec.className = sec.className.replace(/\bis-cat-hidden\b/g, "").trim() + (match ? "" : " is-cat-hidden");
+    }
+  };
+
+  const tagPanel = (node, catId) => {
+    if (!node) return null;
+    node.dataset.settingsCategory = catId;
+    if (catId !== settingsActiveCategory) {
+      node.className = (node.className || "panel") + " is-cat-hidden";
+    }
+    return node;
+  };
+
   const { nav, filter } = buildSettingsMap(
     level,
     phonePair && phonePair.available ? ["phone_pairing"] : [],
-    root.querySelector("#settings-map-filter"),
+    typeof root.querySelector === "function" ? root.querySelector("#settings-map-filter") : null,
   );
+  // Upgrade settings-map anchor links to also activate the panel's category before scrolling.
+  if (typeof nav.querySelectorAll === "function") {
+    for (const a of nav.querySelectorAll("a[data-settings-map-item]")) {
+      a.addEventListener("click", () => {
+        const item = SETTINGS_MAP_GROUPS.flatMap((g) => g.items).find(
+          (it) => it.id === a.dataset.settingsMapItem,
+        );
+        if (item && item.anchor) {
+          scrollToSettingsAnchor(item.anchor, applyCategory);
+        }
+      });
+    }
+  }
+
   clear(root);
+
+  const catNav = el(
+    "nav",
+    { class: "settings-cat-nav", attrs: { "aria-label": "Settings categories" } },
+    SETTINGS_CATEGORIES.map((c) =>
+      el("button", {
+        type: "button",
+        class: "settings-cat-btn",
+        id: "settings-cat-" + c.id,
+        text: c.label,
+        attrs: {
+          "data-settings-cat": c.id,
+          "aria-current": c.id === settingsActiveCategory ? "page" : "false",
+        },
+        on: { click: () => applyCategory(c.id) },
+      }),
+    ),
+  );
+
+  const pane = el(
+    "div",
+    { class: "settings-cat-pane" },
+    tagPanel(buildLevelPanel(level, onLevelChange), "general"),
+    tagPanel(buildAppearancePanel(themeChoice, onThemeChange), "general"),
+    tagPanel(buildFirstStepsPanel(), "general"),
+    tagPanel(buildAboutPanel(health), "general"),
+    tagPanel(harnessSettings ? buildHarnessPanel(harnessSettings) : null, "models"),
+    tagPanel(
+      buildRoutePanel({
+        loading: routeLoading,
+        saving: routeSaving,
+        pickSaving: routePickSaving,
+        error: routeError,
+        savedMessage: routeSavedMessage,
+        route,
+        onChangePolicy,
+        onChangeFirstPick,
+        onRetry: onRetryRoute,
+      }),
+      "models",
+    ),
+    tagPanel(
+      buildLanesPanel({
+        loading: lanesLoading,
+        error: lanesError,
+        data: lanesData,
+        unavailable: lanesUnavailable,
+        expandedLaneIds,
+        onToggleLane,
+        onRetry: onRetryRoute,
+        modelOrder,
+      }),
+      "models",
+    ),
+    tagPanel(buildMemoryPanel(), "memory"),
+    tagPanel(workLevel && workLevel.available ? buildWorkLevelPanel(workLevel) : null, "safety"),
+    tagPanel(buildSecretsPanel(), "safety"),
+    tagPanel(buildConnectionPanel({ authEnforced, signedIn, onSignOut }), "connections"),
+    tagPanel(phonePair && phonePair.available ? buildPhonePanel(phonePair) : null, "connections"),
+    tagPanel(
+      buildMaintenancePanel({
+        loading: updateStatusLoading,
+        data: updateStatusData,
+        unavailable: updateStatusUnavailable,
+        health,
+      }),
+      "maintenance",
+    ),
+  );
+
+  const shell = el("div", { class: "settings-shell" }, catNav, pane);
+  categoryHost = shell;
 
   const page = el(
     "div",
@@ -2808,41 +3512,7 @@ export function renderSettings(
       filter,
     ),
     nav,
-    buildLevelPanel(level, onLevelChange),
-    buildAppearancePanel(themeChoice, onThemeChange),
-    buildConnectionPanel({ authEnforced, signedIn, onSignOut }),
-    phonePair && phonePair.available ? buildPhonePanel(phonePair) : null,
-    workLevel && workLevel.available ? buildWorkLevelPanel(workLevel) : null,
-    harnessSettings ? buildHarnessPanel(harnessSettings) : null,
-    buildRoutePanel({
-      loading: routeLoading,
-      saving: routeSaving,
-      pickSaving: routePickSaving,
-      error: routeError,
-      savedMessage: routeSavedMessage,
-      route,
-      onChangePolicy,
-      onChangeFirstPick,
-      onRetry: onRetryRoute,
-    }),
-    buildLanesPanel({
-      loading: lanesLoading,
-      error: lanesError,
-      data: lanesData,
-      unavailable: lanesUnavailable,
-      expandedLaneIds,
-      onToggleLane,
-      onRetry: onRetryRoute,
-      modelOrder,
-    }),
-    buildMaintenancePanel({
-      loading: updateStatusLoading,
-      data: updateStatusData,
-      unavailable: updateStatusUnavailable,
-      health,
-    }),
-    buildFirstStepsPanel(),
-    buildAboutPanel(health),
+    shell,
   );
 
   root.append(page);

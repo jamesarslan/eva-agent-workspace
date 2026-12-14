@@ -671,6 +671,7 @@ impl EvalRunner {
             use_builtin_instructions: self.config.use_builtin_instructions,
             skill_dirs,
             retry_base_delay: Duration::from_millis(50),
+            secret_hook: None,
         };
         if let Some(limit) = task.output_limit {
             harness_cfg.output_limit = limit;

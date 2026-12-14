@@ -1,34 +1,36 @@
 /* Design tokens carried over from the Agent Workbench desktop interface (MIT). */
-:root {
+:root,
+:root[data-theme="light"] {
   color-scheme: light;
 
   /* surfaces */
-  --bg: #f8f8f6;
+  --bg: #f8f7f4;
   --surface: #ffffff;
-  --surface-sunken: #f1f2f1;
-  --surface-control: #fafbf9;
-  --surface-hover: #ecefec;
-  --overlay: rgba(20, 24, 32, 0.4);
+  --surface-sunken: #f1efe9;
+  --surface-control: #f4f2ec;
+  --surface-hover: #eae7df;
+  --surface-elevated: #ffffff;
+  --overlay: rgba(20, 20, 18, 0.42);
 
   /* lines */
-  --border: #dfe3e3;
-  --border-strong: #cbd1d3;
-  --border-control: #848a96;
+  --border: #e4e1d8;
+  --border-strong: #d2cec3;
+  --border-control: #aba69a;
 
   /* text */
-  --text: #132031;
-  --text-muted: #485665;
-  --text-faint: #606b79;
+  --text: #1c1b18;
+  --text-muted: #57544c;
+  --text-faint: #757168;
 
   /* accent */
-  --accent: #075eb6;
-  --brand-dot: #0068cc;
-  --accent-hover: #06488b;
+  --accent: #2563eb;
+  --brand-dot: #0284c7;
+  --accent-hover: #1d4ed8;
   --on-accent: #ffffff;
-  --link: #095aa9;
-  --accent-soft: #e7f2fe;
-  --accent-soft-text: #084f95;
-  --focus: #075eb6;
+  --link: #1d4ed8;
+  --accent-soft: #e8f0fe;
+  --accent-soft-text: #174ea6;
+  --focus: #2563eb;
 
   --feature-bg: #142334;
   --feature-border: #20394c;
@@ -93,7 +95,8 @@
   --radius-pill: 999px;
 
   /* sizes */
-  --rail-w: 208px;
+  --rail-w: 224px;
+  --rail-collapsed-w: 60px;
   --header-h: 54px;
   --bottom-bar-h: 60px;
   --control-h: 36px;
@@ -115,27 +118,28 @@
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --bg: #101419;
-  --surface: #1a2129;
-  --surface-sunken: #13171e;
-  --surface-control: #1d2430;
-  --surface-hover: #232d3d;
-  --overlay: rgba(0, 0, 0, 0.55);
-  --border: #343e49;
-  --border-strong: #465161;
-  --border-control: #6a6a75;
-  --text: #f4f4f5;
-  --text-muted: #b6c1cb;
-  --text-faint: #a7b3bf;
-  --feature-border: #36506b;
-  --accent: #285fd1;
-  --brand-dot: #38bdf8;
-  --accent-hover: #1a62d1;
+  --bg: #141413;
+  --surface: #1b1b19;
+  --surface-sunken: #10100f;
+  --surface-control: #222220;
+  --surface-hover: #292926;
+  --surface-elevated: #262623;
+  --overlay: rgba(0, 0, 0, 0.58);
+  --border: #2e2e2a;
+  --border-strong: #3f3f3a;
+  --border-control: #4a4a44;
+  --text: #f3f2ee;
+  --text-muted: #b4b2a9;
+  --text-faint: #8e8c84;
+  --feature-border: #38495c;
+  --accent: #4c8bf5;
+  --brand-dot: #5ab0ff;
+  --accent-hover: #3b7ae8;
   --on-accent: #ffffff;
-  --link: #8db4ff;
-  --accent-soft: #213154;
-  --accent-soft-text: #c3d6ff;
-  --focus: #78aaff;
+  --link: #9cc0ff;
+  --accent-soft: #1d2a40;
+  --accent-soft-text: #c2d8ff;
+  --focus: #79adff;
   --ok: #54d59a;
   --ok-text: #9fd4b9;
   --ok-soft: #14261d;

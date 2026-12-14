@@ -302,6 +302,9 @@ function editAccount(scope, account = null, removing = false) {
       dismiss();
       const message = removing ? "Account removed." : account ? "Account reconnected." : "Account added.";
       await refresh(scope, message, false, removing ? "" : result.id || account?.id);
+      if (typeof window !== "undefined" && typeof CustomEvent === "function") {
+        window.dispatchEvent(new CustomEvent("eva:models-changed"));
+      }
     } catch (err) {
       if (active) {
         show();

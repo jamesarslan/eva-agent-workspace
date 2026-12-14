@@ -68,6 +68,8 @@ import {
   importLocalFactory,
   fetchLocalFactoryGraph,
   fetchLocalLook,
+  fetchModelRouter,
+  planLocalFactory,
   prepareLocalFactory,
   runLocalFactory,
   updateLocalFactoryLevel,
@@ -153,7 +155,7 @@ import {
 } from "./view-factories.js";
 import { evaluateFirstSteps, hasAnsweringLane, renderFirstSteps, selectedChatTool } from "./view-first-steps.js";
 import { renderMachines } from "./view-machines.js";
-import { renderModels } from "./view-models.js";
+import { renderModels, stopModels } from "./view-models.js";
 import { stopConnectionAccounts } from "./connection-accounts.js";
 import { stopAgentProfiles } from "./agent-profiles.js";
 import { chatSignIn, checkedSignIn, modelConnectionInfo, signIns } from "./model-connections.js";
@@ -188,6 +190,7 @@ import {
 const CHAT_DOT_STORAGE_KEY = "eva.chat.dot";
 const CHAT_THREAD_STORAGE_KEY = "eva.chat.thread";
 const WELCOME_DISMISSED_STORAGE_KEY = "eva.welcome.dismissed";
+const RAIL_COLLAPSED_STORAGE_KEY = "eva.rail.collapsed";
 const PACK_JOB_STORAGE_KEY = "eva.packs.activeJob";
 const FIRST_STEPS_SKIPPED_STORAGE_KEY = "eva.firstSteps.skipped";
 const LEVEL_STORAGE_KEY = "eva.level";
@@ -376,6 +379,9 @@ const state = {
     error: "",
     result: null,
   },
+  factoriesActiveTab: "factories",
+  factoriesWatchName: "",
+  factoriesPlannerRoutes: [],
   factoriesWizard: {
     open: false,
     step: 1,
@@ -383,6 +389,11 @@ const state = {
     lookLoading: false,
     lookError: "",
     lookResult: null,
+    purpose: "",
+    plannerModel: "",
+    planLoading: false,
+    planError: "",
+    planResult: null,
     name: "",
     checkCommand: "",
     rulesFile: "",
@@ -2236,6 +2247,66 @@ function renderChatThreadsSheetBody() {
   );
 }
 
+function syncModeSwitcher(routeName) {
+  const space = routeName === "work" ? "work" : routeName === "factories" || routeName === "watch-factory" ? "build" : "chat";
+  const labels = { chat: "Chat", work: "Work", build: "Build" };
+  const spaceNode = $("mode-switcher-space");
+  if (spaceNode) spaceNode.textContent = labels[space] || "Chat";
+  const menu = $("mode-switcher-menu");
+  if (menu) {
+    for (const item of menu.querySelectorAll(".mode-switcher-item")) {
+      item.setAttribute("aria-current", item.dataset.mode === space ? "true" : "false");
+    }
+  }
+}
+
+function wireModeSwitcherAndRail() {
+  const btn = $("mode-switcher-btn");
+  const menu = $("mode-switcher-menu");
+  const setOpen = (open) => {
+    if (!btn || !menu) return;
+    menu.hidden = !open;
+    btn.setAttribute("aria-expanded", open ? "true" : "false");
+  };
+  if (btn && menu) {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      setOpen(menu.hidden);
+    });
+    for (const item of menu.querySelectorAll("a.mode-switcher-item")) {
+      item.addEventListener("click", () => setOpen(false));
+    }
+    document.addEventListener("click", (ev) => {
+      if (!menu.hidden && !menu.contains(ev.target) && !btn.contains(ev.target)) {
+        setOpen(false);
+      }
+    });
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape" && !menu.hidden) {
+        setOpen(false);
+        btn.focus();
+      }
+    });
+  }
+
+  const collapseBtn = $("rail-collapse-btn");
+  const applyCollapsed = (collapsed) => {
+    document.body.classList.toggle("rail-collapsed", Boolean(collapsed));
+    if (collapseBtn) {
+      collapseBtn.setAttribute("aria-pressed", collapsed ? "true" : "false");
+      collapseBtn.title = collapsed ? "Expand sidebar" : "Collapse sidebar";
+    }
+  };
+  applyCollapsed(readStorage(RAIL_COLLAPSED_STORAGE_KEY) === "1");
+  if (collapseBtn) {
+    collapseBtn.addEventListener("click", () => {
+      const next = !document.body.classList.contains("rail-collapsed");
+      writeStorage(RAIL_COLLAPSED_STORAGE_KEY, next ? "1" : "");
+      applyCollapsed(next);
+    });
+  }
+}
+
 function renderCurrentRoute({ moveFocus = false } = {}) {
   if (state.needsSignIn) return;
   const host = $("main-content");
@@ -2248,14 +2319,16 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
   if (name !== "terminal") detachTerminalObservers();
   if (name !== "work") stopWork();
   if (name !== "models") {
+    stopModels();
     stopAgentProfiles();
     stopConnectionAccounts();
   }
   if (name !== "today") stopToday();
-  if (name !== "watch-factory") stopWatch();
+  if (name !== "watch-factory" && name !== "work" && name !== "factories") stopWatch();
   const keptSettingsFocus = name === "settings" ? settingsFocusKey(host) : null;
 
   syncNavCurrent(name);
+  syncModeSwitcher(name);
   const threadsBtn = $("chat-threads-btn");
   if (threadsBtn) threadsBtn.hidden = name !== "chat";
 
@@ -2719,6 +2792,9 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       proofsError: state.proofsError,
       proofsData: state.proofsData,
       machine: state.factoriesMachine,
+      activeTab: state.factoriesActiveTab,
+      watchFactoryName: state.factoriesWatchName,
+      plannerRoutes: state.factoriesPlannerRoutes,
       importDrawer: state.factoriesImport,
       actionErrorsByName: state.factoriesActionErrorsByName,
       wizard: state.factoriesWizard,
@@ -2734,6 +2810,22 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       levelState: state.factoryLevelState,
       confirmDeleteName: state.factoryConfirmDeleteName,
       deletingName: state.factoryDeletingName,
+      onSelectTab: (tab) => {
+        if (tab !== "watch") stopWatch();
+        state.factoriesActiveTab = tab;
+        if (tab === "proofs") loadProofs({ silent: Boolean(state.proofsData) });
+        renderCurrentRoute();
+      },
+      onWatchFactory: (factory) => {
+        state.factoriesActiveTab = "watch";
+        state.factoriesWatchName = factory?.name || "";
+        state.factoriesWizard.open = false;
+        renderCurrentRoute();
+      },
+      onWatchTerminal: (cwd, command = "") => {
+        window.location.hash = "#/terminal";
+        launchTerminalSession("shell", { cwd, command });
+      },
       onRetry: () => loadFactories(),
       onMachineChange: (nextMachine) => {
         if (nextMachine === state.factoriesMachine) return;
@@ -2747,6 +2839,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
         loadFactories();
       },
       onToggleImport: () => {
+        state.factoriesActiveTab = "factories";
         state.factoriesImport.open = !state.factoriesImport.open;
         state.factoriesImport.error = "";
         renderCurrentRoute();
@@ -2763,13 +2856,15 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       onSubmitImport: () => submitFactoryImport(),
       onRetryProofs: () => loadProofs(),
       onToggleWizard: () => {
+        state.factoriesActiveTab = "factories";
         state.factoriesWizard.open = !state.factoriesWizard.open;
-        if (state.factoriesWizard.open && state.factoriesWizard.step === 3) {
+        if (state.factoriesWizard.open && state.factoriesWizard.step >= 5) {
           resetFactoryWizard(true);
         }
         renderCurrentRoute();
       },
       onOpenWizard: () => {
+        state.factoriesActiveTab = "factories";
         resetFactoryWizard(true);
         renderCurrentRoute();
       },
@@ -2782,6 +2877,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
         if (
           field === "trustConfirmed" ||
           field === "level" ||
+          field === "plannerModel" ||
           field === "proofRequireArtifacts" ||
           field === "proofFreshVerifier"
         ) {
@@ -2793,8 +2889,15 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
         state.factoriesWizard.lookError = "";
         renderCurrentRoute();
       },
+      onWizardStep: (step) => {
+        if (step === 2 && !state.factoriesWizard.name && state.factoriesWizard.folder) {
+          state.factoriesWizard.name = defaultFactoryNameFromFolder(state.factoriesWizard.folder);
+        }
+        state.factoriesWizard.step = step;
+        renderCurrentRoute();
+      },
       onWizardBack: () => {
-        state.factoriesWizard.step = 1;
+        state.factoriesWizard.step = 3;
         state.factoriesWizard.confirmError = "";
         state.factoriesWizard.confirmErrorCode = "";
         state.factoriesWizard.confirmFailedCommand = "";
@@ -2802,6 +2905,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
         renderCurrentRoute();
       },
       onLook: (folder) => handleFactoryLook(folder),
+      onPlan: () => handleFactoryPlan(),
       onPrepare: () => handleFactoryPrepare(),
       onConfirm: () => handleFactoryConfirm(),
       onOpenGraph: (factoryName) => openFactoryGraph(factoryName),
@@ -2950,6 +3054,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       lanesData: state.lanesData,
       lanesUnavailable: state.lanesUnavailable,
       canChangeOrder: modelOrderSupported(),
+      activeTab: params.tab || "routing",
       onOpenModelOrder: () => openModelOrderSetting(),
       onRetry: () => loadModels({ fresh: true }),
     });
@@ -5700,6 +5805,11 @@ function resetFactoryWizard(open = false) {
     lookLoading: false,
     lookError: "",
     lookResult: null,
+    purpose: "",
+    plannerModel: "",
+    planLoading: false,
+    planError: "",
+    planResult: null,
     name: "",
     checkCommand: "",
     rulesFile: "",
@@ -5767,6 +5877,14 @@ let factoryGraphSeq = 0;
 async function loadFactories({ silent = false } = {}) {
   const seq = ++factoriesSeq;
   loadProofs({ silent: Boolean(state.proofsData) });
+  if (typeof fetchModelRouter === "function") {
+    fetchModelRouter().then((router) => {
+      if (router && Array.isArray(router.routes)) {
+        state.factoriesPlannerRoutes = router.routes.filter((r) => r && r.available !== false);
+        if (state.route.name === "factories" && state.factoriesWizard.open) renderCurrentRoute();
+      }
+    }).catch(() => {});
+  }
   if (!state.projects || !state.projects.length) {
     fetchProjectsSettled().then((settled) => {
       applyProjectsResult(settled);
@@ -5962,6 +6080,46 @@ async function handleFactoryLook(rawFolder) {
   }
 }
 
+async function handleFactoryPlan() {
+  const w = state.factoriesWizard;
+  const folder = String(w.folder || "").trim();
+  if (!folder) {
+    w.planError = "Enter a folder path first.";
+    renderCurrentRoute();
+    return;
+  }
+  w.planLoading = true;
+  w.planError = "";
+  renderCurrentRoute();
+  try {
+    const plan = await planLocalFactory({
+      folder,
+      purpose: String(w.purpose || "").trim(),
+      planner_model: String(w.plannerModel || "").trim(),
+    });
+    w.planResult = plan || null;
+    if (plan) {
+      if (plan.suggested_name && !w.name) w.name = plan.suggested_name;
+      else if (plan.suggested_name) w.name = plan.suggested_name;
+      if (Array.isArray(plan.suggested_checks) && plan.suggested_checks.length) {
+        w.checkCommand = plan.suggested_checks.join(" && ");
+      }
+      if (plan.suggested_rules_file) w.rulesFile = plan.suggested_rules_file;
+      if (plan.suggested_worker) w.worker = plan.suggested_worker;
+      if (plan.suggested_level) w.level = plan.suggested_level;
+      if (Array.isArray(plan.suggested_protected_paths) && plan.suggested_protected_paths.length) {
+        w.proofProtectedPaths = plan.suggested_protected_paths.join("\n");
+      }
+    }
+  } catch (err) {
+    if (err && err.unauthorized) return;
+    w.planError = (err && err.message) || "Could not generate a factory blueprint.";
+  } finally {
+    w.planLoading = false;
+    if (state.route.name === "factories") renderCurrentRoute();
+  }
+}
+
 async function handleFactoryPrepare() {
   const w = state.factoriesWizard;
   const folder = String(w.folder || "").trim();
@@ -6007,9 +6165,15 @@ async function handleFactoryPrepare() {
     if (String(w.rulesFile || "").trim()) {
       payload.rules_file = String(w.rulesFile).trim();
     }
+    if (String(w.purpose || "").trim()) {
+      payload.purpose = String(w.purpose).trim();
+    }
+    if (String(w.plannerModel || "").trim()) {
+      payload.planner_model = String(w.plannerModel).trim();
+    }
     const res = await prepareLocalFactory(payload);
     w.prepareResult = res;
-    w.step = 2;
+    w.step = 4;
     w.trustConfirmed = false;
     w.confirmError = "";
     w.confirmErrorCode = "";
@@ -6046,7 +6210,7 @@ async function handleFactoryConfirm() {
     }
     const res = await confirmLocalFactory(payload);
     w.confirmResult = res;
-    w.step = 3;
+    w.step = 5;
     const createdName = (res && res.recipe && res.recipe.name) || w.name;
     await loadFactories({ silent: true });
     if (createdName) {
@@ -9095,6 +9259,9 @@ function handleRouteChange({ moveFocus = true } = {}) {
   } else if (state.route.name === "routines") {
     loadRoutines({ silent: Boolean(state.routinesData || state.routinesUnavailable) });
   } else if (state.route.name === "factories") {
+    if (state.route.params && state.route.params.focus === "proofs") {
+      state.factoriesActiveTab = "proofs";
+    }
     loadFactories({ silent: Boolean(state.factoriesData) });
     loadMakers({ silent: Boolean(state.makersData) });
     loadWorkLevel();
@@ -9157,6 +9324,7 @@ function wireShellControls() {
 
   $("theme-toggle").addEventListener("click", cycleTheme);
   $("more-theme-toggle").addEventListener("click", cycleTheme);
+  wireModeSwitcherAndRail();
 
   try {
     const mq = window.matchMedia("(prefers-color-scheme: dark)");

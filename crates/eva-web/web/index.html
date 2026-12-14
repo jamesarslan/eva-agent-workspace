@@ -4,8 +4,8 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Eva</title>
-    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#F4F6F8" />
-    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0B0F14" />
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#F8F7F4" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#141413" />
     <link rel="icon" href="favicon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" sizes="180x180" href="eva-180.png" />
     <link rel="manifest" href="manifest.webmanifest" />
@@ -204,20 +204,55 @@
 
     <aside id="rail" aria-label="Primary navigation">
       <div class="brand">
-        <svg class="brand-mark" viewBox="0 0 1024 1024" aria-hidden="true" focusable="false">
-          <g transform="translate(512 512) scale(1.45) translate(-512 -512)">
-            <path
-              d="M 292 512 H 732 A 220 220 0 1 0 608.4 709.7"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="96"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            />
-            <circle class="brand-mark-dot" cx="700.6" cy="625.3" r="46" />
-          </g>
-        </svg>
-        <span class="brand-name">Eva</span>
+        <button
+          type="button"
+          class="mode-switcher-btn"
+          id="mode-switcher-btn"
+          aria-haspopup="menu"
+          aria-expanded="false"
+          aria-controls="mode-switcher-menu"
+        >
+          <svg class="brand-mark" viewBox="0 0 1024 1024" aria-hidden="true" focusable="false">
+            <g transform="translate(512 512) scale(1.45) translate(-512 -512)">
+              <path
+                d="M 292 512 H 732 A 220 220 0 1 0 608.4 709.7"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="96"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+              <circle class="brand-mark-dot" cx="700.6" cy="625.3" r="46" />
+            </g>
+          </svg>
+          <span class="brand-name">Eva</span>
+          <span class="mode-switcher-space" id="mode-switcher-space">Chat</span>
+          <svg class="icon mode-switcher-chevron" aria-hidden="true" focusable="false"><use href="#i-chevron"></use></svg>
+        </button>
+        <button
+          type="button"
+          class="btn icon sm quiet rail-collapse-btn"
+          id="rail-collapse-btn"
+          aria-label="Toggle sidebar"
+          aria-pressed="false"
+          title="Collapse sidebar"
+        >
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-inspect"></use></svg>
+        </button>
+        <div class="mode-switcher-menu" id="mode-switcher-menu" role="menu" hidden>
+          <a class="mode-switcher-item" href="#/" role="menuitem" data-mode="chat">
+            <span class="mode-switcher-item-title">Eva Chat</span>
+            <span class="mode-switcher-item-sub">General chat, plugins &amp; memory</span>
+          </a>
+          <a class="mode-switcher-item" href="#/work" role="menuitem" data-mode="work">
+            <span class="mode-switcher-item-title">Eva Work</span>
+            <span class="mode-switcher-item-sub">Project folders, code agents &amp; watch</span>
+          </a>
+          <a class="mode-switcher-item" href="#/factories" role="menuitem" data-mode="build">
+            <span class="mode-switcher-item-title">Eva Build</span>
+            <span class="mode-switcher-item-sub">Plan, build &amp; verify factories</span>
+          </a>
+        </div>
       </div>
 
       <nav id="rail-nav" aria-label="Sections">

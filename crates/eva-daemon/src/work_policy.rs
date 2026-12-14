@@ -76,6 +76,8 @@ pub(crate) mod reason {
     pub const WRITE_OUTSIDE: &str = "Writing outside the project needs your approval.";
     pub const CHANGE_OUTSIDE: &str = "Changing files outside the project needs your approval.";
     pub const WORK_OUTSIDE: &str = "Working in a folder outside the project needs your approval.";
+    pub const READ_OUTSIDE: &str =
+        "Reading files outside this project folder needs your approval.";
     pub const SYSTEM: &str = "Changing system settings needs your approval.";
     pub const SEND: &str = "Sending a message cannot be undone.";
     pub const UNKNOWN_FILE: &str = "Eva could not tell which file this change touches.";
@@ -242,6 +244,7 @@ pub fn parse_approval_detail(tool_name: &str, detail: &str) -> ApprovalSubject {
     let mut subject = match kind {
         ToolKind::Exec => parse_exec_detail(body),
         ToolKind::FileChange => parse_file_change_detail(tool_name, body),
+        ToolKind::Read => parse_read_detail(tool_name, body),
         _ => parse_other_detail(tool_name, body),
     };
     subject.harness_reason = harness_reason;
@@ -390,6 +393,42 @@ fn parse_file_change_detail(tool_name: &str, body: &[&str]) -> ApprovalSubject {
     subject
 }
 
+fn parse_read_detail(tool_name: &str, body: &[&str]) -> ApprovalSubject {
+    let mut subject = ApprovalSubject::default();
+    let mut saw_prefix = false;
+    for line in body {
+        if let Some(p) = line
+            .strip_prefix("File: ")
+            .or_else(|| line.strip_prefix("Path: "))
+            .or_else(|| line.strip_prefix("Dir: "))
+            .or_else(|| line.strip_prefix("Directory: "))
+            .or_else(|| line.strip_prefix("Target: "))
+        {
+            saw_prefix = true;
+            subject.paths.push(p.trim().to_string());
+        } else if let Some(list) = line.strip_prefix("Paths: ") {
+            saw_prefix = true;
+            subject
+                .paths
+                .extend(list.split(", ").map(|p| p.trim().to_string()));
+        }
+    }
+    if !saw_prefix && body.len() == 1 && !body[0].contains(": ") && !body[0].trim().is_empty() {
+        subject.paths.push(body[0].trim().to_string());
+    }
+    subject.paths.retain(|p| !p.is_empty());
+    subject.path = subject.paths.first().cloned();
+    subject.summary = match subject.path.as_deref() {
+        Some(p) if subject.paths.len() > 1 => {
+            let more = subject.paths.len() - 1;
+            format!("Read {p} and {more} more")
+        }
+        Some(p) => format!("Read {p}"),
+        None => format!("Use {}", tool_name.trim()),
+    };
+    subject
+}
+
 fn parse_other_detail(tool_name: &str, body: &[&str]) -> ApprovalSubject {
     let path = body.iter().find_map(|l| {
         l.strip_prefix("Path: ")
@@ -414,15 +453,33 @@ pub struct Finding {
     pub reason: &'static str,
     /// The step cannot be undone: Eva asks every time, even after "allow for this session".
     pub irreversible: bool,
+    /// Optional session-scoped permission key that can waive this finding when granted.
+    pub session_allow_key: Option<&'static str>,
 }
 
 impl Finding {
     const fn ask(reason: &'static str) -> Self {
-        Self { reason, irreversible: false }
+        Self {
+            reason,
+            irreversible: false,
+            session_allow_key: None,
+        }
+    }
+
+    const fn ask_sessionable(reason: &'static str, key: &'static str) -> Self {
+        Self {
+            reason,
+            irreversible: false,
+            session_allow_key: Some(key),
+        }
     }
 
     const fn irreversible(reason: &'static str) -> Self {
-        Self { reason, irreversible: true }
+        Self {
+            reason,
+            irreversible: true,
+            session_allow_key: None,
+        }
     }
 }
 
@@ -448,6 +505,14 @@ pub fn assess(tool_name: &str, subject: &ApprovalSubject, project_dir: &Path) ->
             findings: assess_paths(subject, project_dir),
             recognised_safe: false,
         },
+        ToolKind::Read => {
+            let findings = assess_read_paths(subject, project_dir);
+            let all_safe = findings.is_empty();
+            Assessment {
+                findings,
+                recognised_safe: all_safe,
+            }
+        }
         _ => Assessment::default(),
     };
     if is_send_tool(tool_name) {
@@ -460,6 +525,22 @@ pub fn assess(tool_name: &str, subject: &ApprovalSubject, project_dir: &Path) ->
         a.recognised_safe = false;
     }
     a
+}
+
+fn assess_read_paths(subject: &ApprovalSubject, project_dir: &Path) -> Vec<Finding> {
+    let mut out = Vec::new();
+    let ctx = Ctx::new(project_dir);
+    for p in &subject.paths {
+        if is_secret_path(p) {
+            push_once(&mut out, Finding::ask(reason::SECRETS));
+        } else if !matches!(ctx.place_text(p, false), Place::Inside(_)) {
+            push_once(
+                &mut out,
+                Finding::ask_sessionable(reason::READ_OUTSIDE, "read_outside"),
+            );
+        }
+    }
+    out
 }
 
 fn assess_paths(subject: &ApprovalSubject, project_dir: &Path) -> Vec<Finding> {
@@ -480,6 +561,38 @@ fn push_once(out: &mut Vec<Finding>, f: Finding) {
     if !out.contains(&f) {
         out.push(f);
     }
+}
+
+/// Returns `(outside_folder, session_allow_key)` metadata for a human approval prompt.
+pub fn approval_metadata(
+    tool_name: &str,
+    detail: &str,
+    project_dir: &Path,
+) -> (bool, Option<&'static str>) {
+    let subject = parse_approval_detail(tool_name, detail);
+    let a = assess(tool_name, &subject, project_dir);
+    let outside = a.findings.iter().any(|f| {
+        matches!(
+            f.reason,
+            reason::READ_OUTSIDE
+                | reason::CHANGE_OUTSIDE
+                | reason::WRITE_OUTSIDE
+                | reason::WORK_OUTSIDE
+                | reason::DELETE_OUTSIDE
+                | reason::DELETE_FOLDER_OUTSIDE
+                | reason::GIT_ELSEWHERE
+                | reason::GIT_SETTINGS
+                | reason::PERMISSIONS_OUTSIDE
+        )
+    });
+    let session_key = if a.findings.iter().any(|f| f.irreversible) {
+        None
+    } else if let Some(first) = a.findings.first() {
+        first.session_allow_key
+    } else {
+        None
+    };
+    (outside, session_key)
 }
 
 /// Eva's Policy Engine for one structured tool approval request.
@@ -505,7 +618,11 @@ pub fn evaluate(
             irreversible: true,
         };
     }
-    if let Some(f) = a.findings.first() {
+    if let Some(f) = a
+        .findings
+        .iter()
+        .find(|f| !f.session_allow_key.is_some_and(|k| session_allows.contains(k)))
+    {
         return PolicyDecision::AskHuman {
             reason: f.reason.to_string(),
             irreversible: false,
@@ -3561,5 +3678,74 @@ mod tests {
         }
         let v = serde_json::to_value(&safe[0]).unwrap();
         assert_eq!(v, json!({"id": "strict", "label": "Ask for everything", "description": "Asks before every change and command.", "allowed": true}));
+    }
+
+    #[test]
+    fn outside_folder_read_asks_unless_allowed_for_session_and_secrets_always_ask() {
+        let proj = Path::new(PROJECT);
+        let empty = HashSet::new();
+
+        // Inside-project read auto-allows in every trust mode.
+        assert!(matches!(
+            evaluate(TrustMode::Strict, WorkLevel::Safe, &empty, proj, "read", "File: src/lib.rs"),
+            PolicyDecision::AutoAllow { .. }
+        ));
+
+        // Outside-project read asks with READ_OUTSIDE and session_allow_key = Some("read_outside").
+        let res = evaluate(
+            TrustMode::ExperiencedEngineer,
+            WorkLevel::Balanced,
+            &empty,
+            proj,
+            "read",
+            "File: ../other/notes.txt",
+        );
+        match res {
+            PolicyDecision::AskHuman { reason, irreversible } => {
+                assert!(!irreversible);
+                assert_eq!(reason, reason::READ_OUTSIDE);
+            }
+            other => panic!("expected AskHuman, got {other:?}"),
+        }
+        assert_eq!(
+            approval_metadata("read", "File: ../other/notes.txt", proj),
+            (true, Some("read_outside"))
+        );
+
+        // With read_outside granted for session, non-secret outside reads auto-allow.
+        let mut allows = HashSet::new();
+        allows.insert("read_outside".to_string());
+        assert!(matches!(
+            evaluate(
+                TrustMode::ExperiencedEngineer,
+                WorkLevel::Balanced,
+                &allows,
+                proj,
+                "read",
+                "File: /outside/readme.md"
+            ),
+            PolicyDecision::AutoAllow { .. }
+        ));
+
+        // Secret paths still ask even when read_outside is allowed for the session.
+        let sec = evaluate(
+            TrustMode::ExperiencedEngineer,
+            WorkLevel::Balanced,
+            &allows,
+            proj,
+            "read",
+            "File: /outside/.env",
+        );
+        match sec {
+            PolicyDecision::AskHuman { reason, irreversible } => {
+                assert!(!irreversible);
+                assert_eq!(reason, reason::SECRETS);
+            }
+            other => panic!("expected AskHuman for secret read, got {other:?}"),
+        }
+        assert_eq!(
+            approval_metadata("read", "File: /outside/.env", proj),
+            (false, None)
+        );
     }
 }

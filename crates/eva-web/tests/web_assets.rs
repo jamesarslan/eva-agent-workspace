@@ -1369,7 +1369,7 @@ renderSettings(mount, {
   onRetryRoute: () => {},
 });
 const settingsText = mount.textContent;
-for (const expected of ["Models Eva uses, in order", "Local model on this computer", "Cloud model", "Reachable", "Not reachable", "Backup, read-only", "moves down the list"]) {
+for (const expected of ["Model routing order", "Local model on this computer", "Cloud model", "Reachable", "Not reachable", "Backup, read-only", "moves down the list"]) {
   if (!settingsText.includes(expected)) checks.push("settings lanes missing: " + expected);
 }
 
@@ -1381,7 +1381,7 @@ renderSettings(mount, {
   onChangePolicy: () => {},
   onRetryRoute: () => {},
 });
-if (mount.textContent.includes("Models Eva uses, in order")) {
+if (mount.textContent.includes("Model routing order")) {
   checks.push("settings lanes should be omitted when unavailable (404)");
 }
 
@@ -1630,7 +1630,7 @@ fn version_banner_and_404_fallbacks_against_mock_daemon_in_headless_browser() {
         "missing version banner text: {banner_text}"
     );
     assert!(
-        !main_text.contains("Models Eva uses, in order"),
+        !main_text.contains("Model routing order"),
         "Settings should omit lanes section when /api/local/lanes returns 404"
     );
 }
@@ -1671,7 +1671,7 @@ fn phone_chat_sheet_and_composer_layout_in_headless_browser() {
         (
             "1280,800",
             "#/settings",
-            r#"(document.getElementById("main-content")?.textContent || "").includes("Models Eva uses, in order")"#,
+            r#"(() => { const btn = document.getElementById("settings-cat-models"); if (btn) btn.click(); return (document.getElementById("main-content")?.textContent || "").includes("Model routing order"); })()"#,
             "Settings lanes panel",
         ),
         (
@@ -1689,7 +1689,7 @@ fn phone_chat_sheet_and_composer_layout_in_headless_browser() {
         (
             "390,844",
             "#/settings",
-            r#"(document.getElementById("main-content")?.textContent || "").includes("Models Eva uses, in order")"#,
+            r#"(() => { const btn = document.getElementById("settings-cat-models"); if (btn) btn.click(); return (document.getElementById("main-content")?.textContent || "").includes("Model routing order"); })()"#,
             "Phone settings lanes panel",
         ),
     ] {
@@ -6257,8 +6257,8 @@ fn favicon_icons_and_manifest_served_with_valid_types_and_paths() {
     assert!(html.contains("<link rel=\"icon\" href=\"favicon.svg\" type=\"image/svg+xml\""));
     assert!(html.contains("<link rel=\"apple-touch-icon\" sizes=\"180x180\" href=\"eva-180.png\""));
     assert!(html.contains("<link rel=\"manifest\" href=\"manifest.webmanifest\""));
-    assert!(html.contains("<meta name=\"theme-color\" media=\"(prefers-color-scheme: light)\" content=\"#F4F6F8\""));
-    assert!(html.contains("<meta name=\"theme-color\" media=\"(prefers-color-scheme: dark)\" content=\"#0B0F14\""));
+    assert!(html.contains("<meta name=\"theme-color\" media=\"(prefers-color-scheme: light)\" content=\"#F8F7F4\""));
+    assert!(html.contains("<meta name=\"theme-color\" media=\"(prefers-color-scheme: dark)\" content=\"#141413\""));
 
     let server = PreviewServer::bind("127.0.0.1:0").expect("bind loopback preview");
     let handle = server.spawn();
@@ -6301,8 +6301,8 @@ fn favicon_icons_and_manifest_served_with_valid_types_and_paths() {
     assert_eq!(manifest["name"], "Eva");
     assert_eq!(manifest["short_name"], "Eva");
     assert_eq!(manifest["display"], "standalone");
-    assert_eq!(manifest["background_color"], "#0B0F14");
-    assert_eq!(manifest["theme_color"], "#0B0F14");
+    assert_eq!(manifest["background_color"], "#141413");
+    assert_eq!(manifest["theme_color"], "#141413");
 
     let start_url = manifest["start_url"].as_str().expect("start_url string");
     let scope = manifest["scope"].as_str().expect("scope string");
@@ -7637,23 +7637,24 @@ fn three_levels_chat_work_build_in_headless_browser() {
         issues.push("expected eva.level=chat in localStorage");
       }
       const chatSettingsPanels = visiblePanelTitles();
-      if (chatSettingsPanels.join("|") !== "How much to show|Appearance|Connection|Phone|Safety level|Maintenance & updates|Setup guide|About") {
-        issues.push("Chat settings panels mismatch: " + chatSettingsPanels.join("|"));
+      if (!chatSettingsPanels.includes("How much to show") || !chatSettingsPanels.includes("Appearance") || !chatSettingsPanels.includes("Setup guide") || !chatSettingsPanels.includes("About")) {
+        issues.push("Chat settings general panels mismatch: " + chatSettingsPanels.join("|"));
       }
-      // Who does the work and the models in order are part of Work: hidden at Chat.
+      document.getElementById("settings-cat-models")?.click();
+      // Default run agent and model routing order are part of Work: hidden at Chat.
       for (const id of ["settings-run-route-panel", "settings-models-order-panel"]) {
         const node = document.getElementById(id);
         if (!node || !node.hidden) issues.push(id + " should exist and be hidden at Chat level");
       }
 
-      // Models at Chat level: only Who answers + Suggested for this computer
+      // Models at Chat level: Default model & routing tab
       window.location.hash = "#/models";
       await waitForState(
-        () => document.getElementById("models-who-answers") && document.querySelector(".rec-card"),
+        () => document.getElementById("models-who-answers") && document.getElementById("models-tabs"),
         "Models loaded at Chat",
       );
       const chatModelPanels = visiblePanelTitles();
-      if (chatModelPanels.join("|") !== "Who answers|Suggested for this computer") {
+      if (!chatModelPanels.includes("Default model & routing")) {
         issues.push("Chat models panels mismatch: " + chatModelPanels.join("|"));
       }
 
@@ -7678,25 +7679,29 @@ fn three_levels_chat_work_build_in_headless_browser() {
         "promoted to Work from banner",
       );
 
-      // Models at Work level: Available models visible, raw folder path hidden
-      window.location.hash = "#/models";
-      await waitForState(() => visiblePanelTitles().includes("Available models"), "Models at Work");
+      // Models at Work level: Local Models & Engines tab shows Local model library, raw folder path hidden
+      window.location.hash = "#/models?tab=local";
+      await waitForState(() => visiblePanelTitles().includes("Local model library"), "Models at Work");
       const rawHintAtWork = Array.from(document.querySelectorAll('#main-content [data-level="build"]'))
         .filter((el) => !el.hidden);
       if (rawHintAtWork.length !== 0) {
         issues.push("Build-only hints should stay hidden at Work level");
       }
 
-      // Settings at Work level: who does the work and the models in order are shown.
+      // Settings at Work level: Default run agent and Model routing order are shown under Models & Agents category.
       window.location.hash = "#/settings";
+      await waitForState(() => document.getElementById("settings-cat-models"), "Settings loaded");
+      document.getElementById("settings-cat-models").click();
       await waitForState(
-        () => visiblePanelTitles().includes("Who does the work for new runs") && visiblePanelTitles().includes("Models Eva uses, in order"),
+        () => visiblePanelTitles().includes("Default run agent") && visiblePanelTitles().includes("Model routing order"),
         "Work settings panels",
       );
 
       // Step back to Chat and test "Show more" flow Chat -> Work -> Build
       window.location.hash = "#/settings";
-      await waitForState(() => document.getElementById("settings-level-panel"), "Settings before Show more");
+      await waitForState(() => document.getElementById("settings-cat-general"), "Settings before Show more");
+      document.getElementById("settings-cat-general").click();
+      await waitForState(() => document.getElementById("settings-level-panel"), "General panel");
       document.querySelector('button[data-level-choice="chat"]').click();
       await waitForState(() => document.documentElement.dataset.level === "chat", "back to chat");
 
@@ -7717,10 +7722,11 @@ fn three_levels_chat_work_build_in_headless_browser() {
       if (!document.getElementById("rail-show-more").hidden) {
         issues.push("#rail-show-more should be hidden at Build level");
       }
+      document.getElementById("settings-cat-models")?.click();
       const buildSettingsPanels = visiblePanelTitles();
       if (
-        !buildSettingsPanels.includes("Who does the work for new runs") ||
-        !buildSettingsPanels.includes("Models Eva uses, in order")
+        !buildSettingsPanels.includes("Default run agent") ||
+        !buildSettingsPanels.includes("Model routing order")
       ) {
         issues.push("Build settings panels missing the Work blocks: " + buildSettingsPanels.join("|"));
       }
@@ -7876,7 +7882,7 @@ fn factories_wizard_node_view_and_levels_in_headless_browser() {
       issues.push("Autonomous level option must not be shown at Work UI level");
     }
 
-    // 2. Guided wizard: Step 1 (look), Step 2 (prepare), Step 3 (confirm).
+    // 2. Guided 4-step studio: Step 1 (folder & look), Step 2 (purpose & planner), Step 3 (execution & proof), Step 4 (confirm).
     document.getElementById("factory-create-open").click();
     await waitForState(() => document.getElementById("factory-wizard-folder"), "Wizard Step 1 open");
 
@@ -7888,6 +7894,11 @@ fn factories_wizard_node_view_and_levels_in_headless_browser() {
     if (!lookText.includes("Rust") || !lookText.includes("AGENTS.md") || !lookText.includes("cargo test")) {
       issues.push("Look findings missing expected details: " + lookText);
     }
+    document.getElementById("factory-wizard-next-purpose").click();
+    await waitForState(() => document.getElementById("factory-wizard-purpose"), "Wizard Step 2 open");
+    setInputValue(document.getElementById("factory-wizard-purpose"), "Keep unit tests green");
+    document.getElementById("factory-wizard-next-exec").click();
+    await waitForState(() => document.getElementById("factory-wizard-prepare-form"), "Wizard Step 3 open");
     if (document.getElementById("factory-wizard-level").value !== "guarded") {
       issues.push("Wizard level must default to guarded");
     }
@@ -9353,13 +9364,15 @@ fn phone_panel_ui_uses_daemon_routes_safe_qr_and_plain_words() {
     let settings_js = read("ui/view-settings.js");
     assert!(settings_js.contains("id: \"settings-phone-panel\""));
     assert!(settings_js.contains("feature: \"phone_pairing\""), "settings map card must be gated too");
-    // Panel order: right after the Connection panel.
+    // Panel order inside Connections: Phone immediately follows Connection (after Safety).
+    let safety = settings_js.find("tagPanel(workLevel && workLevel.available ? buildWorkLevelPanel(workLevel) : null, \"safety\")").expect("safety panel call");
     let conn = settings_js
-        .find("buildConnectionPanel({ authEnforced, signedIn, onSignOut }),")
+        .find("tagPanel(buildConnectionPanel({ authEnforced, signedIn, onSignOut }), \"connections\")")
         .expect("connection panel call");
-    let phone = settings_js.find("buildPhonePanel(phonePair)").expect("phone panel call");
-    let work = settings_js.find("buildWorkLevelPanel(workLevel)").expect("work level panel call");
-    assert!(conn < phone && phone < work, "Phone panel must follow the Connection panel");
+    let phone = settings_js
+        .find("tagPanel(phonePair && phonePair.available ? buildPhonePanel(phonePair) : null, \"connections\")")
+        .expect("phone panel call");
+    assert!(safety < conn && conn < phone, "Phone panel must follow the Connection panel inside Connections");
     // The code picture is shown through <img> from a data: address (no markup is injected).
     assert!(settings_js.contains("\"data:image/svg+xml;charset=utf-8,\" + encodeURIComponent(text)"));
     for bad in ["innerHTML", "outerHTML", "insertAdjacentHTML", "DOMParser"] {
@@ -10120,7 +10133,7 @@ fn model_order_and_first_pick_change_from_settings_in_headless_browser() {
     document.querySelector('button[data-level-choice="work"]').click();
     await waitForState(() => document.documentElement.dataset.level === "work" && !P().hidden, "Work level again");
 
-    // 9. Models > Who answers > Change the order; a model that is not ready says why.
+    // 9. Models > Default model & routing > Change the order; a model that is not ready says why.
     await preview({ not_ready: { "local-gpu": "The key for this model was not found." } });
     window.location.hash = "#/models";
     const link = await waitForState(() => {
@@ -13775,4 +13788,257 @@ fn factory_task_launch_pins_target_shows_active_records_and_rejects_stale_result
         &[("1280,800", false), ("375,812", true), ("320,640", false)],
         8000,
     );
+}
+
+#[test]
+fn redesign_features_and_preview_endpoints_work_end_to_end() {
+    // 1. Humanized UI labels: zero legacy robotic headings anywhere in embedded UI scripts.
+    for path in eva_web::asset_paths() {
+        if !path.starts_with("ui/") {
+            continue;
+        }
+        let text = std::str::from_utf8(eva_web::asset(path).unwrap().bytes).expect("utf-8");
+        for forbidden in [
+            "\"Who answers\"",
+            "\"Who answers in Chat\"",
+            "\"Models Eva uses, in order\"",
+            "\"Who does the work for new runs\"",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "{path} should use humanized copy instead of {forbidden}"
+            );
+        }
+    }
+
+    // 2. Verify Mode Switcher, 3-tab Models Hub, 4-step Factory Studio, and Settings Memory opt-in UI markers.
+    let index_html = std::str::from_utf8(eva_web::asset("index.html").unwrap().bytes).unwrap();
+    assert!(index_html.contains("id=\"mode-switcher-btn\""));
+    assert!(index_html.contains("id=\"rail-collapse-btn\""));
+    let view_models_js = std::str::from_utf8(eva_web::asset("ui/view-models.js").unwrap().bytes).unwrap();
+    for expected in [
+        "models-tabs",
+        "Routing & Accounts",
+        "Agents & Defaults",
+        "Local Models & Engines",
+        "openAddProviderWizard",
+    ] {
+        assert!(view_models_js.contains(expected), "view-models.js missing {expected}");
+    }
+    let view_factories_js = std::str::from_utf8(eva_web::asset("ui/view-factories.js").unwrap().bytes).unwrap();
+    for expected in [
+        "1. Project & folder",
+        "2. Purpose & planner",
+        "3. Execution & proof",
+        "4. Review & confirm",
+        "factories-tabs",
+        "mountEmbeddedWatch",
+    ] {
+        assert!(view_factories_js.contains(expected), "view-factories.js missing {expected}");
+    }
+    let view_settings_js = std::str::from_utf8(eva_web::asset("ui/view-settings.js").unwrap().bytes).unwrap();
+    assert!(view_settings_js.contains("id: \"settings-memory-panel\""));
+    assert!(view_settings_js.contains("Memory & Best Practices"));
+
+    // 3. PreviewServer smoke tests for v0.20.0 API mocks & privacy defaults.
+    let handle = spawn_preview_ready(PreviewScenario::Default);
+    let addr = handle.addr();
+
+    let (status, _, body) = http_get(addr, "/api/local/model-router");
+    assert!(status.contains("200 OK"), "model-router status: {status}");
+    let router: Value = serde_json::from_str(&body).unwrap();
+    assert!(router["routes"].as_array().is_some_and(|r| !r.is_empty()));
+
+    let (status, _, _) = http_put(
+        addr,
+        "/api/local/model-router/default",
+        r#"{"kind":"vendor_profile","id":"vp_preview_codex"}"#,
+    );
+    assert!(status.contains("200 OK"), "set router default: {status}");
+
+    let (status, _, body) = http_get(addr, "/api/local/harness-defaults");
+    assert!(status.contains("200 OK"));
+    let hd: Value = serde_json::from_str(&body).unwrap();
+    assert!(hd["machines"].as_array().is_some_and(|m| !m.is_empty()));
+
+    let (status, _, _) = http_put(
+        addr,
+        "/api/local/harness-defaults",
+        r#"{"machine":"local","harness":"codex","default_model":"gpt-5.3-codex"}"#,
+    );
+    assert!(status.contains("200 OK"));
+
+    let (status, _, body) = http_post(addr, "/api/local/harnesses/install-batteries", r#"{"harness":"freehand"}"#);
+    assert!(status.contains("200 OK"));
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["ok"], true);
+
+    let (status, _, _) = http_get(addr, "/api/local/engine");
+    assert!(status.contains("200 OK"));
+    let (status, _, body) = http_post(addr, "/api/local/engine/install", "{}");
+    assert!(status.contains("202 Accepted"));
+    let job_id = serde_json::from_str::<Value>(&body).unwrap()["job_id"].as_str().unwrap().to_string();
+    let (status, _, _) = http_get(addr, &format!("/api/local/engine/jobs/{job_id}"));
+    assert!(status.contains("200 OK"));
+
+    let (status, _, body) = http_post(
+        addr,
+        "/api/local/factories/plan",
+        r#"{"folder":"/home/user/demo-repo","purpose":"Run unit tests on branches","planner_model":"vertex-main"}"#,
+    );
+    assert!(status.contains("200 OK"), "factory plan: {status}");
+    let plan: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(plan["suggested_level"], "assisted");
+
+    // Memory defaults MUST all start false (strict opt-in).
+    let (status, _, body) = http_get(addr, "/api/local/memory/config");
+    assert!(status.contains("200 OK"));
+    let mem_cfg: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(mem_cfg["global_memory_enabled"], false);
+    assert_eq!(mem_cfg["folder_memory_default"], false);
+    assert_eq!(mem_cfg["auto_best_practices"], false);
+    assert_eq!(mem_cfg["carry_harness_settings"], false);
+
+    // Reject secrets in memory entries and allow valid ones.
+    let (status, _, _) = http_post(
+        addr,
+        "/api/local/memory/entries",
+        r#"{"scope_id":"global","kind":"decision","title":"Bad","body":"sk-1234567890abcdef"}"#,
+    );
+    assert!(status.contains("400 Bad Request"));
+    let (status, _, body) = http_post(
+        addr,
+        "/api/local/memory/entries",
+        r#"{"scope_id":"global","kind":"decision","title":"Single thread","body":"Run tests sequentially."}"#,
+    );
+    assert!(status.contains("201 Created"));
+    let entry_id = serde_json::from_str::<Value>(&body).unwrap()["entry"]["id"].as_str().unwrap().to_string();
+    let (status, _, _) = http_post(addr, &format!("/api/local/memory/entries/{entry_id}/rate"), r#"{"helpful":true}"#);
+    assert!(status.contains("200 OK"));
+    let (status, _, _) = http_delete(addr, &format!("/api/local/memory/entries/{entry_id}"));
+    assert!(status.contains("200 OK"));
+
+    // Pasted-secret guard asset and preview secret endpoints.
+    let (status, _, body) = http_get(addr, "/ui/secrets.js");
+    assert!(status.contains("200 OK"), "ui/secrets.js status: {status}");
+    assert!(body.contains("attachPastedSecretGuard"));
+
+    let (status, _, body) = http_get(addr, "/api/local/secrets/config");
+    assert!(status.contains("200 OK"), "secrets config get status: {status}");
+    let sec_cfg: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(sec_cfg["mode"], "auto");
+    assert_eq!(sec_cfg["restore_in_tools"], true);
+
+    let fake_google = concat!("AIza", "SyPreviewTestKey1234567890abcd");
+    let obf_req = serde_json::json!({ "text": format!("Deploy with {fake_google}") }).to_string();
+    let (status, _, body) = http_post(addr, "/api/local/secrets/obfuscate", &obf_req);
+    assert!(status.contains("200 OK"), "secrets obfuscate status: {status}");
+    let obf: Value = serde_json::from_str(&body).unwrap();
+    assert!(!obf["text"].as_str().unwrap_or("").contains(fake_google));
+    assert!(obf["text"].as_str().unwrap_or("").contains("$$GOOGLE_KEY_"));
+    assert_eq!(obf["detections"].as_array().map(|d| d.len()), Some(1));
+    assert_eq!(obf["vaulted_count"], 1);
+
+    let (status, _, body) = http_put(
+        addr,
+        "/api/local/secrets/config",
+        r#"{"mode":"off","restore_in_tools":false}"#,
+    );
+    assert!(status.contains("200 OK"));
+    let sec_off: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(sec_off["mode"], "off");
+    assert_eq!(sec_off["restore_in_tools"], false);
+
+    let (status, _, body) = http_post(addr, "/api/local/secrets/obfuscate", &obf_req);
+    assert!(status.contains("200 OK"));
+    let obf_off: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(obf_off["detections"].as_array().map(|d| d.len()), Some(0));
+
+    let (status, _, _) = http_put(
+        addr,
+        "/api/local/secrets/config",
+        r#"{"mode":"auto","restore_in_tools":true}"#,
+    );
+    assert!(status.contains("200 OK"));
+
+    let (status, _, body) = http_delete(addr, "/api/local/secrets/vault");
+    assert!(status.contains("200 OK"));
+    let cleared: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(cleared["vaulted_count"], 0);
+
+    let mem_bad_req = serde_json::json!({
+        "scope_id": "global",
+        "kind": "decision",
+        "title": "Bad Google key",
+        "body": fake_google
+    })
+    .to_string();
+    let (status, _, _) = http_post(addr, "/api/local/memory/entries", &mem_bad_req);
+    assert!(status.contains("400 Bad Request"));
+
+    // Cross-harness shared provider endpoints + OAuth callback relay + Memory global scope sync + SSH folders + UI markers.
+    let fake_or = concat!("sk-or-v1-", "previewtestkey0123456789abcdef");
+    let add_sp = serde_json::json!({
+        "label": "OpenRouter Preview",
+        "provider": "openrouter",
+        "api_key": fake_or,
+        "model": "deepseek/deepseek-v4.1-flash-1214",
+        "reasoning_effort": "max",
+        "set_default": true,
+        "apply_to_all_agents": true
+    })
+    .to_string();
+    let (status, _, body) = http_post(addr, "/api/local/model-router/provider", &add_sp);
+    assert!(status.contains("201 Created"), "add shared provider status: {status}");
+    let sp_res: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(sp_res["preset_id"], "openrouter/deepseek/deepseek-v4.1-flash-1214:max");
+    let sp_id = sp_res["id"].as_str().unwrap().to_string();
+
+    let (status, _, body) = http_get(addr, "/api/local/model-router");
+    assert!(status.contains("200 OK"));
+    let router2: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(router2["active_default"]["kind"], "shared_provider");
+    assert_eq!(router2["active_default"]["id"], sp_id);
+
+    let (status, _, body) = http_get(addr, "/api/local/harness-defaults");
+    assert!(status.contains("200 OK"));
+    let hd2: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        hd2["defaults"]["local"]["omp"]["default_model"],
+        "openrouter/deepseek/deepseek-v4.1-flash-1214:max"
+    );
+
+    let (status, _, _) = http_delete(addr, &format!("/api/local/model-router/provider/{sp_id}"));
+    assert!(status.contains("200 OK"));
+
+    let (status, _, _) = http_post(
+        addr,
+        "/api/local/oauth/relay-callback",
+        r#"{"url":"http://localhost:1455/auth/callback?code=sample_code&state=sample_state"}"#,
+    );
+    assert!(status.contains("200 OK"));
+
+    let (status, _, _) = http_put(
+        addr,
+        "/api/local/memory/config",
+        r#"{"global_memory_enabled":true,"folder_memory_default":true,"auto_best_practices":true,"carry_harness_settings":true}"#,
+    );
+    assert!(status.contains("200 OK"));
+    let (status, _, body) = http_get(addr, "/api/local/memory/scopes");
+    assert!(status.contains("200 OK"));
+    let sc: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(sc["scopes"][0]["id"], "global");
+    assert_eq!(sc["scopes"][0]["enabled"], true);
+
+    let (status, _, body) = http_get(addr, "/api/local/folders?machine=gpu-box");
+    assert!(status.contains("200 OK"), "remote folders preview status: {status}");
+    let rf: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(rf["machine"], "gpu-box");
+    assert!(rf["folders"].as_array().is_some_and(|f| !f.is_empty()));
+
+    let settings_js = std::str::from_utf8(eva_web::asset("ui/view-settings.js").unwrap().bytes).unwrap();
+    assert!(settings_js.contains("memory-browse-folder-btn"));
+    let work_js = std::str::from_utf8(eva_web::asset("ui/view-work.js").unwrap().bytes).unwrap();
+    assert!(work_js.contains("work-launcher-grid"));
+
+    handle.stop();
 }

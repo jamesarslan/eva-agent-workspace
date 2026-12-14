@@ -1155,6 +1155,62 @@
       "network": "None. Runs completely locally.",
       "warning": "",
       "triggers": false
+    },
+    {
+      "id": "neptune-memory",
+      "label": "NeptuneMemory (AWS)",
+      "category": "work",
+      "publisher": "AWS (optional)",
+      "summary": "Optional AWS NeptuneMemory MCP server for shared cross-project graph memory and best practices.",
+      "transport": "stdio",
+      "auth": "none",
+      "server": {
+        "command": "uvx",
+        "args": [
+          "--from",
+          "git+https://github.com/aws/neptune-memory.git@bcf9ead3b178254723acdb7177e359a0bc7009ba",
+          "neptune-memory-mcp"
+        ],
+        "env": {
+          "NEPTUNE_MEMORY_ENDPOINT": "{endpoint}",
+          "AWS_REGION": "{region}"
+        }
+      },
+      "fields": [
+        {
+          "slot": "endpoint",
+          "label": "Neptune endpoint URL",
+          "secret": false,
+          "required": true,
+          "kind": "url",
+          "help": "Your AWS Neptune or NeptuneMemory endpoint URL.",
+          "placeholder": "https://your-neptune-endpoint.example.com"
+        },
+        {
+          "slot": "region",
+          "label": "AWS region",
+          "secret": false,
+          "required": true,
+          "kind": "text",
+          "default": "us-east-1",
+          "help": "AWS region name for the NeptuneMemory endpoint.",
+          "placeholder": "us-east-1"
+        }
+      ],
+      "setup": [
+        "Deploy or configure an AWS NeptuneMemory endpoint in your AWS account.",
+        "Ensure uv/uvx and valid AWS CLI credentials are available on this computer.",
+        "Enter the endpoint URL and AWS region, then save to attach NeptuneMemory across Eva harnesses."
+      ],
+      "scopes_note": "Optional integration; stays completely disabled unless added by you.",
+      "read_only_option": null,
+      "docs_url": "https://github.com/aws/neptune-memory",
+      "licence": "Apache-2.0",
+      "version": "bcf9ead3b178254723acdb7177e359a0bc7009ba",
+      "requires": ["uv"],
+      "network": "The AWS NeptuneMemory endpoint you configure.",
+      "warning": "Optional external integration; requires your own AWS infrastructure.",
+      "triggers": false
     }
   ]
 }

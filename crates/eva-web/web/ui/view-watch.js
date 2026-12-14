@@ -1,6 +1,7 @@
 // Built-in watch view. No new credentials, session import, or background jobs.
 // A single selection owns its stream. Switching projects discards its draft.
 import { el, clear, runPaused, runQueued, runStageState, runStateLabel } from "./dom.js";
+import { customSelect } from "./components.js";
 import {
   request, fetchWorkSessions, fetchWorkSession, streamWorkSessionEvents,
   sendWorkSessionInput, interruptWorkSession, fetchLocalSessions,
@@ -27,8 +28,25 @@ export function stopWatch() {
   mounted = null;
 }
 
+export function mountEmbeddedWatch(container, { projectId = "", factoryName = "", onTerminal = null } = {}) {
+  const safeTerminal =
+    onTerminal ||
+    (() => {
+      window.location.hash = "#/terminal";
+    });
+  return mountWatchView(
+    container,
+    { project: projectId || "", factory: factoryName || "" },
+    { onTerminal: safeTerminal, embedded: true },
+  );
+}
+
 export function renderWatch(host, params, { onTerminal }) {
-  const key = JSON.stringify(params);
+  return mountWatchView(host, params, { onTerminal, embedded: false });
+}
+
+function mountWatchView(host, params, { onTerminal, embedded = false }) {
+  const key = JSON.stringify({ ...params, embedded });
   if (mounted?.key === key && host.contains(mounted.page)) return;
   stopWatch();
   clear(host);
@@ -38,24 +56,67 @@ export function renderWatch(host, params, { onTerminal }) {
   let beat = 0, replay = null;
   let revision = 0, selectedId = "", historyFolder = "", explicit = false;
   let suspended = null;
-  const page = el("div", { class: "view watch-view" });
-  const title = el("h1", { class: "title", tabindex: -1, text: "Watch factory" });
+  const page = el("div", { class: "view watch-view" + (embedded ? " is-embedded" : "") });
+  const title = embedded
+    ? el("h2", { class: "wf-embedded-title", text: params.factory ? "Factory monitor · " + params.factory : "Live activity monitor" })
+    : el("h1", { class: "title", tabindex: -1, text: "Watch factory" });
   const mode = box("mode", link("Live", "#/watch-factory"), link("Demo", "#/watch-factory?demo=1"));
   mode.children[demo ? 1 : 0].setAttribute("aria-current", "page");
-  const projectPicker = el("select", { attrs: { "aria-label": "Project folder" },
-    on: { change: ev => { window.location.hash = "#/watch-factory?project=" + param(ev.target.value); } },
+  let projectSelectVal = params.project || "";
+  let scopeSelectVal = "";
+  const projectControl = customSelect({
+    id: "wf-project-picker",
+    ariaLabel: "Project folder",
+    compact: true,
+    value: projectSelectVal,
+    options: [{ value: "", label: "Choose a project" }],
+    onChange: (val) => {
+      projectSelectVal = val;
+      if (embedded) {
+        load(true);
+      } else {
+        window.location.hash = "#/watch-factory?project=" + param(val);
+      }
+    },
   });
-  const scope = el("select", { attrs: { "aria-label": "Session source" },
-    on: { change: () => { explicit = false; paint(); } },
-  }, option("", "All sources"), option("Work", "Work"), option("Run", "Staged runs"),
-    option("Outside", "Outside Eva"), option("Saved", "Saved sessions"));
+  const scopeControl = customSelect({
+    id: "wf-scope-picker",
+    ariaLabel: "Session source",
+    compact: true,
+    value: "",
+    options: [
+      { value: "", label: "All sources" },
+      { value: "Work", label: "Work" },
+      { value: "Run", label: "Staged runs" },
+      { value: "Outside", label: "Outside Eva" },
+      { value: "Saved", label: "Saved sessions" },
+    ],
+    onChange: (val) => {
+      scopeSelectVal = val;
+      explicit = false;
+      paint();
+    },
+  });
+  const projectPicker = {
+    get value() { return projectControl.getValue(); },
+    set value(v) { projectSelectVal = v || ""; projectControl.setValue(projectSelectVal); },
+    set disabled(v) {
+      const btn = projectControl.querySelector(".custom-select-trigger");
+      if (btn) btn.disabled = Boolean(v);
+    },
+  };
+  const scope = {
+    get value() { return scopeControl.getValue(); },
+    set value(v) { scopeSelectVal = v || ""; scopeControl.setValue(scopeSelectVal); },
+  };
   const filter = el("input", { type: "search", placeholder: "Filter by task, folder or agent",
+    value: params.factory || "",
     attrs: { "aria-label": "Filter by task, folder or agent" },
     on: { input: () => { explicit = false; paint(); } },
   });
   const stamp = note(demo ? "Simulation · No real actions" : "Connecting…");
   const status = box("status");
-  const heading = box("head", box("name", title, stamp), mode);
+  const heading = box("head", box("name", title, stamp), embedded ? null : mode);
   const list = box("list");
   const screen = box("room");
   const count = box("count");
@@ -94,7 +155,7 @@ export function renderWatch(host, params, { onTerminal }) {
   });
   const bar = demo ? box("bar", el("strong", { text: "Demo shop" }), pause,
     btn("Next step", () => step()), btn("Reset", resetDemo), showFloor)
-    : box("bar", projectPicker, scope, refresh, showFloor, newTask);
+    : box("bar", projectControl, scopeControl, refresh, showFloor, newTask);
   const grid = box("grid", box("studio", screen, conversation, inspector), box("roster", count, demo ? null : filter, list));
   page.append(heading, bar, status, grid);
   host.append(page);
@@ -183,7 +244,7 @@ export function renderWatch(host, params, { onTerminal }) {
       if (stale()) return;
       const all = hub.projects || [];
       projects = all.filter(p => p.shown !== false && p.folder_exists !== false && p.folder);
-      const wanted = params.project || project?.id;
+      const wanted = (embedded ? projectSelectVal : params.project) || project?.id;
       const next = wanted ? projects.find(p => p.id === wanted) :
         projects.find(p => p.needs_you_count) || projects.find(p => p.active_sessions) || projects[0];
       const changed = !next || next.id !== project?.id || next.folder !== project?.folder;
@@ -205,12 +266,10 @@ export function renderWatch(host, params, { onTerminal }) {
         paint();
       }
       project = next;
-      const options = projects.map(p => option(p.id, p.name || p.folder));
-      if (!project) options.unshift(option("", "Choose a project"));
-      if (document.activeElement !== projectPicker || !project) {
-        projectPicker.replaceChildren(...options);
-        projectPicker.value = project?.id || "";
-      }
+      const options = projects.map(p => ({ value: p.id, label: p.name || p.folder }));
+      if (!project) options.unshift({ value: "", label: "Choose a project" });
+      projectControl.setOptions(options, project?.id || "");
+      projectSelectVal = project?.id || "";
       projectPicker.disabled = !projects.length;
       launch.disabled = !project;
       if (!project) {

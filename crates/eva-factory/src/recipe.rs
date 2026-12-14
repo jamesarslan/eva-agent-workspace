@@ -327,6 +327,10 @@ pub struct FactoryRecipe {
     pub proof: ProofConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planner_model: Option<String>,
 }
 
 fn default_worker() -> String {
@@ -757,6 +761,8 @@ impl FactoryRecipe {
             protected_paths,
             proof,
             notes,
+            purpose: None,
+            planner_model: None,
         };
         recipe.validate()?;
         Ok(recipe)

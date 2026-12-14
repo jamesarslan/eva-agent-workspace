@@ -265,7 +265,11 @@ pub fn build_omp_rpc_args(opts: &OmpLaunchOptions) -> Vec<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
     {
-        args.push("--preset".to_string());
+        if preset.contains('/') {
+            args.push("--model".to_string());
+        } else {
+            args.push("--preset".to_string());
+        }
         args.push(preset.to_string());
     }
     if opts.advisor {

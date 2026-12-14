@@ -446,15 +446,34 @@
   color: var(--text-muted);
 }
 
-/* Give the project picker space without widening the other project dialogs. */
-.dialog.project-dialog:has(.proj-add-content) {
-  max-height: min(91dvh, 780px);
+/* Give the project picker & folder explorer generous room on desktop. */
+.dialog.project-dialog:has(.proj-add-content),
+.dialog.project-dialog.folder-picker-dialog {
+  max-height: min(92dvh, 840px);
 }
 
 @media (min-width: 720px) {
-  .dialog.project-dialog:has(.proj-add-content) {
-    width: min(680px, 92vw);
+  .dialog.project-dialog:has(.proj-add-content),
+  .dialog.project-dialog.folder-picker-dialog {
+    width: min(820px, 94vw);
   }
+}
+
+.folder-picker-dialog .proj-folder-list {
+  min-height: 280px;
+  max-height: min(50vh, 460px);
+}
+
+.folder-pick-machines {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.folder-pick-chip[aria-pressed="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-soft-text);
 }
 
 .proj-add-content {

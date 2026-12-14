@@ -402,6 +402,8 @@ fn needs_transition_from_unmet_to_met() {
         stages: ExtraStages::default(),
         proof: ProofConfig::default(),
         notes: None,
+        purpose: None,
+        planner_model: None,
     };
     store
         .save_eva_only(&recipe, &FactoryState::default())

@@ -1038,6 +1038,8 @@ fn run_new(
         protected_paths,
         proof: ProofConfig::default(),
         notes: args.notes,
+        purpose: None,
+        planner_model: None,
     };
 
     if let Err(err) = recipe.validate() {
