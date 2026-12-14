@@ -1967,6 +1967,16 @@ Revokes one specific allowance (when `allow_key` is given) or clears all session
 
 ---
 
+## Memory on first start and after an upgrade
+
+Eva reads optional `core_state_seed.json` and `archive_seed.json` in the Eva data folder when it first creates memory. Later starts keep the current preferences and archive, including deletions. This applies to existing installations too. A missing or malformed file is skipped.
+
+### `POST /api/memory/import-seeds`
+
+Use this authenticated action only when you want to apply those files again. It can replace an edited preference with the same key, replace an archive entry with the same source and topic, or bring back something you removed. Other entries stay in place. The response includes `imported_core_state` and `imported_archive` counts. A database write failure rolls the entire import back.
+
+Older versions may read these files again on startup. Before downgrading, keep a backup and move any old seed files outside the Eva data folder.
+
 ## Persistent Work Sessions, Presets, and Chat Stop
 
 Feature flags: `work_sessions`, `chat_stop`, `model_connections` (API connections), `agent_profiles` (agent sign-ins).

@@ -23,6 +23,7 @@ Choose which account answers your next message. Keep **Agent default** to use yo
 
 ### Fixed
 
+- Restarting or upgrading Eva keeps [memory edits and deletions](docs/api-newer.md#memory-on-first-start-and-after-an-upgrade), even when the original setup files are still present.
 - Lost your connection in Chat? Use **Check for reply** to look for a saved answer. If the answer stopped, failed or came back empty, **Review retry** brings the question back as a draft.
 - If a local run's plan changes, Eva keeps your draft for review. If delivery is uncertain, select **Check run** to read the latest activity without sending again.
 - **Add project** helps you find missing Windows folders on the computer running Eva. In **Plugins**, retry a failed tool check without changing saved permissions.

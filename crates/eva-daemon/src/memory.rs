@@ -38,7 +38,28 @@ fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
-pub fn init_memory_schema(conn: &Connection) -> Result<(), String> {
+/// Claim first setup and seed it in a single transaction. An empty table may mean the
+/// owner cleared their memory. Older databases also have these tables, even without a boot log.
+pub fn initialize_memory(conn: &mut Connection, seeds: Option<&Path>) -> Result<(usize, usize), String> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+    let existing: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('core_state','memory_archive','memory_meta'))",
+        [],
+        |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    init_memory_schema(&tx)?;
+    let mut counts = (0, 0);
+    if !existing {
+        seed_default_core_state(&tx)?;
+        if let Some(dir) = seeds {
+            counts = import_files(&tx, dir)?;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(counts)
+}
+
+fn init_memory_schema(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS core_state (
             key TEXT PRIMARY KEY,
@@ -70,13 +91,7 @@ pub fn init_memory_schema(conn: &Connection) -> Result<(), String> {
     .map_err(|e| format!("Memory schema init failed: {e}"))
 }
 
-pub fn seed_default_core_state(conn: &Connection) -> Result<(), String> {
-    let cnt: i64 = conn
-        .query_row("SELECT COUNT(*) FROM core_state", [], |r| r.get(0))
-        .unwrap_or(0);
-    if cnt > 0 {
-        return Ok(());
-    }
+fn seed_default_core_state(conn: &Connection) -> Result<(), String> {
     let now = now_iso();
     let defaults = [
         ("style.response", "Clear, concise answers in plain language; verify checks before reporting work as done.", "style"),
@@ -86,28 +101,97 @@ pub fn seed_default_core_state(conn: &Connection) -> Result<(), String> {
         ("swe.workflow", "Run coding tasks in isolated git worktrees and verify checks before reporting done.", "preference"),
     ];
     for (k, v, cat) in defaults {
-        let _ = conn.execute(
+        conn.execute(
             "INSERT OR IGNORE INTO core_state (key, value, category, updated_at) VALUES (?1,?2,?3,?4)",
             params![k, v, cat, now],
-        );
+        ).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
 
+fn write_core(conn: &Connection, key: &str, value: &str, category: &str) -> Result<(), String> {
+    let k = key.trim();
+    let v = value.trim();
+    if k.is_empty() || v.is_empty() {
+        return Err("Empty memory key or value".into());
+    }
+    conn.execute(
+        "INSERT OR REPLACE INTO core_state (key, value, category, updated_at) VALUES (?1,?2,?3,?4)",
+        params![k, v.chars().take(240).collect::<String>(), category, now_iso()],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn write_archive(conn: &Connection, source: &str, topic: &str, summary: &str) -> Result<i64, String> {
+    let t = topic.trim();
+    let s = summary.trim();
+    if t.is_empty() || s.is_empty() {
+        return Err("Empty archive topic or summary".into());
+    }
+    // Match the existing single-entry replacement policy. Keep any older rows.
+    conn.execute(
+        "DELETE FROM memory_archive WHERE id = (SELECT id FROM memory_archive WHERE source = ?1 AND topic = ?2 LIMIT 1)",
+        params![source, t],
+    ).map_err(|e| e.to_string())?;
+    conn.execute(
+        "INSERT INTO memory_archive (source, topic, summary, created_at) VALUES (?1,?2,?3,?4)",
+        params![source, t.chars().take(120).collect::<String>(), s.chars().take(900).collect::<String>(), now_iso()],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(conn.last_insert_rowid())
+}
+
+fn import_files(conn: &Connection, data_dir: &Path) -> Result<(usize, usize), String> {
+    let mut state_cnt = 0;
+    let mut arch_cnt = 0;
+    // Keep the existing file formats and skip absent or invalid optional inputs.
+    if let Some(items) = fs::read(data_dir.join("core_state_seed.json")).ok()
+        .and_then(|b| serde_json::from_slice::<Vec<CoreStateEntry>>(&b).ok())
+    {
+        for it in items {
+            if !it.key.trim().is_empty() && !it.value.trim().is_empty() {
+                write_core(conn, &it.key, &it.value, &it.category)?;
+                state_cnt += 1;
+            }
+        }
+    }
+    if let Some(items) = fs::read(data_dir.join("archive_seed.json")).ok()
+        .and_then(|b| serde_json::from_slice::<Vec<serde_json::Value>>(&b).ok())
+    {
+        for it in items {
+            let src = it["source"].as_str().unwrap_or("distiller");
+            let topic = it["topic"].as_str().unwrap_or("");
+            let summary = it["summary"].as_str().unwrap_or("");
+            if !topic.trim().is_empty() && !summary.trim().is_empty() {
+                write_archive(conn, src, topic, summary)?;
+                arch_cnt += 1;
+            }
+        }
+    }
+    Ok((state_cnt, arch_cnt))
+}
+
 impl EvaDb {
     pub fn patch_core_state(&self, key: &str, value: &str, category: &str) -> Result<(), String> {
-        let k = key.trim();
-        let v = value.trim();
-        if k.is_empty() || v.is_empty() {
-            return Err("Empty memory key or value".into());
-        }
-        let conn = self.open_conn()?;
-        conn.execute(
-            "INSERT OR REPLACE INTO core_state (key, value, category, updated_at) VALUES (?1,?2,?3,?4)",
-            params![k, v.chars().take(240).collect::<String>(), category, now_iso()],
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(())
+        write_core(&self.open_conn()?, key, value, category)
+    }
+
+    pub fn append_archive(&self, source: &str, topic: &str, summary: &str) -> Result<i64, String> {
+        let mut conn = self.open_conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+        let id = write_archive(&tx, source, topic, summary)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(id)
+    }
+
+    /// An owner explicitly requested that the files be applied again.
+    pub fn import_distilled_seeds(&self) -> Result<(usize, usize), String> {
+        let mut conn = self.open_conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+        let counts = import_files(&tx, &self.data_dir())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(counts)
     }
 
     #[allow(dead_code)]
@@ -149,32 +233,6 @@ impl EvaDb {
         }
         out.push_str("</memory>");
         out
-    }
-
-    pub fn append_archive(&self, source: &str, topic: &str, summary: &str) -> Result<i64, String> {
-        let t = topic.trim();
-        let s = summary.trim();
-        if t.is_empty() || s.is_empty() {
-            return Err("Empty archive topic or summary".into());
-        }
-        let conn = self.open_conn()?;
-        // Simple deduplication: overwrite if identical topic+source exists
-        let existing: Option<i64> = conn
-            .query_row(
-                "SELECT id FROM memory_archive WHERE source = ?1 AND topic = ?2 LIMIT 1",
-                params![source, t],
-                |r| r.get(0),
-            )
-            .ok();
-        if let Some(eid) = existing {
-            let _ = conn.execute("DELETE FROM memory_archive WHERE id = ?1", params![eid]);
-        }
-        conn.execute(
-            "INSERT INTO memory_archive (source, topic, summary, created_at) VALUES (?1,?2,?3,?4)",
-            params![source, t.chars().take(120).collect::<String>(), s.chars().take(900).collect::<String>(), now_iso()],
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(conn.last_insert_rowid())
     }
 
     pub fn search_archive(&self, query: &str, limit: usize) -> Result<Vec<ArchiveEntry>, String> {
@@ -230,37 +288,6 @@ impl EvaDb {
             })
             .map_err(|e| e.to_string())?;
         Ok(rows.flatten().collect())
-    }
-
-    /// Import optional distilled memory seed files written by the ultrathink distiller agent.
-    pub fn import_distilled_seeds(&self, data_dir: &Path) -> (usize, usize) {
-        let mut state_cnt = 0usize;
-        let mut arch_cnt = 0usize;
-
-        let state_file = data_dir.join("core_state_seed.json");
-        if let Ok(txt) = fs::read_to_string(&state_file) {
-            if let Ok(items) = serde_json::from_str::<Vec<CoreStateEntry>>(&txt) {
-                for it in items {
-                    if self.patch_core_state(&it.key, &it.value, &it.category).is_ok() {
-                        state_cnt += 1;
-                    }
-                }
-            }
-        }
-        let arch_file = data_dir.join("archive_seed.json");
-        if let Ok(txt) = fs::read_to_string(&arch_file) {
-            if let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&txt) {
-                for it in items {
-                    let src = it["source"].as_str().unwrap_or("distiller");
-                    let topic = it["topic"].as_str().unwrap_or("");
-                    let summary = it["summary"].as_str().unwrap_or("");
-                    if !topic.is_empty() && !summary.is_empty() && self.append_archive(src, topic, summary).is_ok() {
-                        arch_cnt += 1;
-                    }
-                }
-            }
-        }
-        (state_cnt, arch_cnt)
     }
 
     pub fn count_messages_for_dot(&self, dot_id: &str) -> i64 {
@@ -323,5 +350,145 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].topic, "partner-portal-ux");
         let _ = fs::remove_file(&p);
+    }
+
+    struct Store(std::path::PathBuf);
+
+    impl Store {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("eva-seeds-{}", Uuid::new_v4().simple()));
+            fs::create_dir(&path).unwrap();
+            let store = Self(path);
+            store.files("original");
+            store
+        }
+
+        fn files(&self, value: &str) {
+            let core = serde_json::json!([{"key":"project.demo","category":"project","value":value,"updated_at":"initial"}]);
+            let archive = serde_json::json!([{"topic":"notes","summary":value}]);
+            fs::write(self.0.join("core_state_seed.json"), core.to_string()).unwrap();
+            fs::write(self.0.join("archive_seed.json"), archive.to_string()).unwrap();
+        }
+
+        fn boot(&self) -> (EvaDb, (usize, usize)) {
+            EvaDb::open_daemon(&self.0).unwrap()
+        }
+    }
+
+    impl Drop for Store {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn memory_restart_keeps_edits_and_archive_ids() {
+        let home = Store::new();
+        let (db, counts) = home.boot();
+        assert_eq!(counts, (1, 1));
+        db.patch_core_state("project.demo", "edited", "project").unwrap();
+        let id = db.append_archive("distiller", "notes", "revised").unwrap();
+        home.files("replacement");
+        let (db, counts) = home.boot();
+        assert_eq!(counts, (0, 0));
+        assert!(db.render_core_memory_yaml().contains("edited"));
+        assert_eq!(db.search_archive("revised", 3).unwrap()[0].id, id);
+        assert!(db.search_archive("replacement", 3).unwrap().is_empty());
+        assert_eq!(db.import_distilled_seeds().unwrap(), (1, 1));
+        assert!(db.render_core_memory_yaml().contains("replacement"));
+        assert_eq!(db.search_archive("replacement", 3).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn memory_restart_respects_an_empty_store_on_upgrade() {
+        let home = Store::new();
+        let db = EvaDb::open(home.0.join("eva.db")).unwrap();
+        db.open_conn().unwrap().execute_batch(
+            "DELETE FROM core_state; DELETE FROM memory_archive; DELETE FROM memory_meta;"
+        ).unwrap();
+        let (db, counts) = home.boot();
+        assert_eq!(counts, (0, 0));
+        assert!(db.list_core_state().unwrap().is_empty());
+        assert!(db.search_archive("original", 3).unwrap().is_empty());
+    }
+
+    #[test]
+    fn memory_restart_keeps_removed_entries_removed() {
+        let home = Store::new();
+        let (db, _) = home.boot();
+        db.delete_core_state("project.demo").unwrap();
+        db.open_conn().unwrap().execute("DELETE FROM memory_archive", []).unwrap();
+        let (db, counts) = home.boot();
+        assert_eq!(counts, (0, 0));
+        assert!(!db.render_core_memory_yaml().contains("project.demo"));
+        assert!(db.search_archive("original", 3).unwrap().is_empty());
+    }
+
+    #[test]
+    fn memory_restart_keeps_an_old_store_without_a_boot_log() {
+        let home = Store::new();
+        let db_path = home.0.join("eva.db");
+        let prior = Connection::open(db_path).unwrap();
+        prior.execute_batch(
+            "CREATE TABLE core_state(key TEXT PRIMARY KEY, value TEXT NOT NULL, category TEXT NOT NULL, updated_at TEXT NOT NULL);
+             INSERT INTO core_state VALUES('project.demo','owner edit','project','original time');"
+        ).unwrap();
+        drop(prior);
+        let (db, counts) = home.boot();
+        assert_eq!(counts, (0, 0));
+        let state = db.list_core_state().unwrap();
+        assert_eq!(state.len(), 1);
+        assert_eq!(state[0].value, "owner edit");
+        assert_eq!(state[0].updated_at, "original time");
+        assert!(db.search_archive("original", 3).unwrap().is_empty());
+    }
+
+    #[test]
+    fn memory_restart_never_retries_malformed_files_without_an_explicit_import() {
+        let home = Store::new();
+        fs::remove_file(home.0.join("archive_seed.json")).unwrap();
+        fs::write(home.0.join("core_state_seed.json"), b"[broken").unwrap();
+        let (db, counts) = home.boot();
+        assert_eq!(counts, (0, 0));
+        assert!(!db.list_core_state().unwrap().is_empty());
+        home.files("later");
+        let (db, counts) = home.boot();
+        assert_eq!(counts, (0, 0));
+        assert_eq!(db.import_distilled_seeds().unwrap(), (1, 1));
+    }
+
+    #[test]
+    fn memory_import_rolls_back_both_lists_on_write_failure() {
+        let home = Store::new();
+        let (db, _) = home.boot();
+        let id = db.search_archive("original", 3).unwrap()[0].id;
+        db.open_conn().unwrap().execute_batch(
+            "CREATE TRIGGER reject_test BEFORE INSERT ON memory_archive BEGIN SELECT RAISE(ABORT, 'fixture'); END;"
+        ).unwrap();
+        home.files("replacement");
+        assert!(db.import_distilled_seeds().is_err());
+        assert!(db.render_core_memory_yaml().contains("original"));
+        assert_eq!(db.search_archive("original", 3).unwrap()[0].id, id);
+        assert!(db.search_archive("replacement", 3).unwrap().is_empty());
+    }
+
+    #[test]
+    fn memory_first_setup_is_claimed_by_a_single_connection() {
+        let home = Store::new();
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..4).map(|_| scope.spawn(|| {
+                barrier.wait();
+                let mut conn = Connection::open(home.0.join("eva.db")).unwrap();
+                conn.busy_timeout(std::time::Duration::from_secs(10)).unwrap();
+                initialize_memory(&mut conn, Some(&home.0)).unwrap()
+            })).collect();
+            let mut observed: Vec<_> = workers.into_iter().map(|worker| worker.join().unwrap()).collect();
+            observed.sort();
+            assert_eq!(observed, [(0, 0), (0, 0), (0, 0), (1, 1)]);
+        });
+        let (db, counts) = home.boot();
+        assert_eq!(counts, (0, 0));
+        assert_eq!(db.search_archive("original", 3).unwrap().len(), 1);
     }
 }
