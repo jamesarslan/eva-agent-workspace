@@ -10480,6 +10480,10 @@ fn new_run_form_and_reply_box_in_headless_browser() {
     let runListReads = 0;
     let forceRepo = "";
     let forceReplyRun = "";
+    let delivery = "";
+    const realTimer = window.setTimeout.bind(window);
+    window.setTimeout = (fn, ms, ...args) =>
+      realTimer(fn, delivery === "timeout" && ms === 45000 ? 1 : ms, ...args);
     let revisedQuestion = "";
     const origFetch = window.fetch.bind(window);
     window.fetch = (input, init) => {
@@ -10504,6 +10508,19 @@ fn new_run_form_and_reply_box_in_headless_browser() {
           init = { ...init, body: JSON.stringify(body) };
         }
         if (forceReplyRun && url.endsWith("/reply")) url = "/api/runs/" + forceReplyRun + "/reply";
+        if (delivery && url.endsWith("/reply")) {
+          if (delivery === "timeout") {
+            if (!init.signal) issues.push("reply request has no deadline");
+            return new Promise((_, reject) => {
+              const abort = () => reject(new DOMException("Timed out", "AbortError"));
+              if (!init.signal || init.signal.aborted) abort();
+              else init.signal.addEventListener("abort", abort, { once: true });
+            });
+          }
+          if (delivery === "network") return Promise.reject(new TypeError("disconnected"));
+          if (delivery === "wrong") return Promise.resolve(Response.json({ ok: true, run_id: "other", execute: body.execute }));
+          return Promise.resolve(Response.json({ code: "reply_unconfirmed", error: "Receipt lost." }, { status: 503 }));
+        }
         return origFetch(url, init);
       }
       return origFetch(input, init);
@@ -10714,6 +10731,22 @@ fn new_run_form_and_reply_box_in_headless_browser() {
     if (!text("run-reply-error").includes("There is no run with that id.")) issues.push("reply refusal: " + text("run-reply-error"));
     if (focusId() !== "run-reply-send" || byId("run-reply-text").value !== "-x keep the old key names") issues.push("after a refusal the text and focus stay");
 
+    // Neither a lost receipt nor a stale confirmation should cause another POST.
+    for (delivery of ["unknown", "network", "wrong", "timeout"]) {
+      sent.length = 0;
+      const cancelOld = byId("run-reply-send");
+      press("run-reply-send");
+      await waitForState(() => byId("run-reply-check"), "uncertain receipt");
+      if (!text("run-reply-error").includes("Check before resending") || text("run-reply-error").includes("not sent")) issues.push("false refusal on " + delivery);
+      if (!byId("run-reply-send").disabled || !byId("run-reply-do").disabled) issues.push("unverified dispatch unlocked");
+      cancelOld.click();
+      press("run-reply-check");
+      await waitForState(() => byId("run-reply-send") && !byId("run-reply-send").disabled && !byId("run-reply-check"), "recheck the run");
+      if (sent.length !== 1 || byId("run-reply-text").value !== "-x keep the old key names") issues.push("recheck resent or lost the draft");
+    }
+    delivery = "";
+    window.setTimeout = realTimer;
+
     // 10. Send a plain reply on the desktop or "do it" (after Yes) on the phone.
     sent.length = 0;
     if (phone) {
@@ -10748,6 +10781,8 @@ fn new_run_form_and_reply_box_in_headless_browser() {
     const blank = { text: "", busy: false, confirming: false, error: "", errorField: "" };
     view.renderRunDetail(apart, { run: { ...waitingRun, machine: "gpu-box" }, reply: blank });
     if (apart.querySelector("#run-reply-panel")) issues.push("a run on another machine has no reply box");
+    view.renderRunDetail(apart, { run: { ...waitingRun, reply_available: false }, reply: blank });
+    if (apart.querySelector("#run-reply-panel, #run-plan-panel, #run-reply-jump") || !apart.textContent.includes("on the host")) issues.push("unavailable checkpoint");
     view.renderRunDetail(apart, { run: waitingRun, reply: blank });
     if (!apart.querySelector("#run-reply-text")) issues.push("a waiting run on this computer has the reply box");
 "##;

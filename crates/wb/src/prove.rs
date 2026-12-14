@@ -314,6 +314,7 @@ pub fn run_simultaneous_prove(
                         diff_sha: String::new(),
                         started_at: now_unix(),
                         updated_at: now_unix(),
+                        updated_at_text: None,
                         checkpoint_json: String::new(),
                         pid_ns: crate::system::pid_namespace_id(),
                     });
@@ -351,6 +352,7 @@ pub fn run_simultaneous_prove(
                         diff_sha: String::new(),
                         started_at: now_unix(),
                         updated_at: now_unix(),
+                        updated_at_text: None,
                         checkpoint_json: String::new(),
                         pid_ns: crate::system::pid_namespace_id(),
                     });

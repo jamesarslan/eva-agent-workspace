@@ -388,6 +388,7 @@ mod tests {
             diff_sha: String::new(),
             started_at: updated_at,
             updated_at,
+            updated_at_text: None,
             checkpoint_json: String::new(),
             pid_ns: String::new(),
         }

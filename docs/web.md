@@ -125,6 +125,8 @@ Open an input request or plan review in **Runs**. Read **Plan and questions** wh
 
 If the plan changes while you are reading, Eva keeps your draft and cancels any open confirmation. Review the updated request before sending. Answer remote runs on their own computer.
 
+If you see **Check before resending**, select **Check run**. Eva reads the latest activity and keeps your draft. It never repeats the reply for you. If another person already answered or the worker started, watch the run. Only reply again after checking the current request.
+
 For a safety finding, open the matching approval or check `wb inbox` on the host. Review the finding and use its dedicated approval or rejection action.
 
 ## Factories

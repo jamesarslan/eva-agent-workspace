@@ -1737,7 +1737,10 @@ fn run_raw(cfg: &EvaConfig, id: &str, row: &Value) -> Result<RunRaw, String> {
             // A transition can share the previous timestamp. Never reuse an earlier prompt
             // against a different status or stage, or without a usable update time.
             let cached = &e.status["instance"];
-            if e.at.elapsed() < ttl
+            // A recheck after a lost receipt must never replay a waiting decision
+            // from before dispatch, even if the list still shows the same row.
+            if !matches!(st(&cached["status"]), "needs_input" | "awaiting_approval")
+                && e.at.elapsed() < ttl
                 && num(&row["updated_at"]).is_some_and(|t| t > 0.0)
                 && cached["updated_at"] == row["updated_at"]
                 && cached["status"] == row["status"]
@@ -1836,17 +1839,21 @@ fn guard_approval(id: &str) -> String {
 }
 
 fn accepts_reply(inst: &Value, cp: &Value) -> bool {
-    match st(&inst["status"]) {
-        "needs_input" => true,
-        "awaiting_approval" => inst["stage_id"] != "guardrails" && cp["awaiting_guard_approval"] != true,
-        _ => false,
-    }
+    matches!(st(&inst["status"]), "needs_input" | "awaiting_approval")
+        && inst["stage_id"] != "guardrails" && cp["awaiting_guard_approval"] != true
 }
 
-// Pin the decision to the direct status read. The event window is intentionally
-// excluded: detail and the pre-dispatch check request different event counts.
-fn reply_revision(status: &Value) -> String {
+// A worker's revision is opaque. Recomputing it after a JSON round trip could
+// change the timestamp. A present null or malformed revision forbids a reply.
+fn reply_revision(status: &Value) -> Option<String> {
     use sha2::{Digest, Sha256};
+    if let Some(value) = status.get("reply_revision") {
+        let revision = value.as_str()?;
+        return (revision.len() == 64 && revision.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+            .then(|| revision.to_owned());
+    }
+    // Older workers can only support a fresh comparison before dispatch. Exclude
+    // events because detail and the pre-dispatch check use different windows.
     let inst = &status["instance"];
     let mut digest = Sha256::new();
     for field in [
@@ -1860,7 +1867,7 @@ fn reply_revision(status: &Value) -> String {
         digest.update(field.to_string().as_bytes());
         digest.update([0]);
     }
-    format!("{:x}", digest.finalize())
+    Some(format!("{:x}", digest.finalize()))
 }
 
 pub fn needs_json(id: &str, status: &str, cards: &HashMap<String, String>) -> Value {
@@ -2419,8 +2426,10 @@ pub fn run_detail(cfg: &EvaConfig, db: &EvaDb, id: &str) -> Result<Value, (Statu
     run["result"] = result_json(state, st(&status["plan_preview"]), &d);
     let raw_steps_slice = steps.as_deref().unwrap_or(&[]);
     // A previous question in the event stream is not a request for another reply.
-    if accepts_reply(&inst, &cp) {
-        run["reply_revision"] = json!(reply_revision(&status));
+    let revision = reply_revision(&status).filter(|_| accepts_reply(&inst, &cp));
+    run["reply_available"] = json!(revision.is_some());
+    if let Some(revision) = revision {
+        run["reply_revision"] = json!(revision);
         run["plan"] = plan_json(state, st(&status["plan_preview"]));
         run["questions"] = json!(extract_run_questions(st(&status["plan_preview"]), &envelopes, raw_steps_slice));
     } else {
@@ -2804,11 +2813,14 @@ pub const DEFAULT_REPLY_DOT: &str = "eva";
 /// Longest reply text, in characters.
 pub const REPLY_MAX_CHARS: usize = 8000;
 
-/// The exact command of a reply: `wb reply <id> [-x] -- <text>`, one argument each and never
+/// The command is `wb reply <id> [--expected-reply-revision HEX] [-x] -- <text>`, never
 /// through a shell. Everything after `--` is text to wb, so a reply that starts with `-x` (or any
 /// other option) cannot be read as one; only `execute` adds `-x`.
-pub fn reply_argv(wb_bin: &str, id: &str, text: &str, execute: bool) -> Vec<String> {
+pub fn reply_argv(wb_bin: &str, id: &str, text: &str, execute: bool, revision: Option<&str>) -> Vec<String> {
     let mut argv = vec![wb_bin.to_string(), "reply".to_string(), id.to_string()];
+    if let Some(rev) = revision {
+        argv.extend(["--expected-reply-revision".to_owned(), rev.to_owned()]);
+    }
     if execute {
         argv.push("-x".to_string());
     }
@@ -2843,13 +2855,24 @@ fn send_reply_checked(cfg: &EvaConfig, id: &str, text: &str, execute: bool, expe
         }
         _ => return Err((StatusCode::CONFLICT, "not_waiting", "This run is not waiting for an answer, so Eva did not send your reply.".into())),
     }
-    if expected.is_some_and(|rev| rev != reply_revision(&status)) {
-        return Err((StatusCode::CONFLICT, "request_changed", "The request changed. Review it before sending your reply again.".into()));
+    let changed = || (StatusCode::CONFLICT, "request_changed", "The request changed. Review it before sending your reply again.".to_string());
+    let fresh = reply_revision(&status).ok_or_else(changed)?;
+    if expected.is_some_and(|rev| rev != fresh) {
+        return Err(changed());
     }
+    // Pass the worker its own decision even when an older HTTP client omitted
+    // the field. A failed checked dispatch must never be retried unchecked.
+    let checked = status.get("reply_revision").map(|_| fresh.as_str());
     let limit = Duration::from_secs(cfg.approvals.command_timeout_secs.max(1));
-    let (end, out, err) = crate::approvals_exec::run_bounded(&reply_argv(&cfg.workbench.wb_bin, id, text, execute), limit);
+    let argv = reply_argv(&cfg.workbench.wb_bin, id, text, execute, checked);
+    let (end, out, err) = crate::approvals_exec::run_bounded(&argv, limit);
     match end {
         crate::approvals_exec::ProcEnd::Exited(0) => Ok(clip(out.trim(), 2000)),
+        crate::approvals_exec::ProcEnd::Exited(3) if checked.is_some() => Err(changed()),
+        // A panic, signal or missing receipt may follow a committed claim. Only the
+        // worker's documented refusal (1) or parser rejection (2) is unambiguous.
+        crate::approvals_exec::ProcEnd::Exited(n) if checked.is_some() && !matches!(n, 1 | 2) => Err(unconfirmed_reply()),
+        crate::approvals_exec::ProcEnd::Signalled(_) => Err(unconfirmed_reply()),
         crate::approvals_exec::ProcEnd::TimedOut => Err((
             StatusCode::GATEWAY_TIMEOUT,
             "wb_timeout",
@@ -2861,6 +2884,11 @@ fn send_reply_checked(cfg: &EvaConfig, id: &str, text: &str, execute: bool, expe
             Err((StatusCode::BAD_GATEWAY, "wb_failed", format!("wb did not take the reply: {}", if why.is_empty() { "it gave no reason.".to_string() } else { why })))
         }
     }
+}
+
+fn unconfirmed_reply() -> (StatusCode, &'static str, String) {
+    (StatusCode::SERVICE_UNAVAILABLE, "reply_unconfirmed",
+        "The reply may have reached the worker. Check the run before replying again.".into())
 }
 
 #[derive(Deserialize)]
@@ -3966,7 +3994,7 @@ pub(crate) mod tests {
 
     #[test]
     fn reply_command_puts_the_text_after_a_double_dash() {
-        let argv = |text: &str, execute: bool| reply_argv("wb", WAITING_ID, text, execute);
+        let argv = |text: &str, execute: bool| reply_argv("wb", WAITING_ID, text, execute, None);
         assert_eq!(argv("Looks good, but keep the old key names.", false), ["wb", "reply", WAITING_ID, "--", "Looks good, but keep the old key names."]);
         assert_eq!(argv("go ahead", true), ["wb", "reply", WAITING_ID, "-x", "--", "go ahead"]);
         // A reply that looks like options stays text: only `execute` adds `-x`, and always before `--`.
@@ -3980,6 +4008,54 @@ pub(crate) mod tests {
                 assert_eq!(&a[..3], ["wb", "reply", WAITING_ID]);
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checked_replies_use_the_worker_revision_and_never_downgrade() {
+        let f = Fixture::new();
+        let (bin, data) = fake_wb_that_acts(&f);
+        let cfg = cfg_for(&f, &bin);
+        let db = temp_db();
+        let mut detail = f.v(D_WAITING);
+        let rev = "0123456789abcdef".repeat(4);
+        for invalid in [Value::Null, json!(""), json!(42), json!(rev.to_uppercase()), json!("a".repeat(63)), json!("-".repeat(64))] {
+            detail["reply_revision"] = invalid;
+            std::fs::write(data.join("detail_waiting.json"), detail.to_string()).unwrap();
+            let d = run_detail(&cfg, &db, WAITING_ID).unwrap();
+            assert_eq!(d["run"]["reply_available"], false);
+            assert!(d["run"]["reply_revision"].is_null() && d["run"]["plan"].is_null());
+            assert_eq!(send_reply(&cfg, WAITING_ID, "A", false).unwrap_err().1, "request_changed");
+        }
+        detail["reply_revision"] = json!(rev);
+        std::fs::write(data.join("detail_waiting.json"), detail.to_string()).unwrap();
+        let d = run_detail(&cfg, &db, WAITING_ID).unwrap();
+        assert_eq!(d["run"]["reply_revision"], rev);
+        assert_eq!(d["run"]["reply_available"], true);
+        assert_eq!(send_reply_checked(&cfg, WAITING_ID, "A", true, Some(&"b".repeat(64))).unwrap_err().1, "request_changed");
+        assert!(!data.join("reply.args").exists());
+        // An older HTTP caller still gets compare-and-claim on a current worker.
+        send_reply(&cfg, WAITING_ID, "-x", false).unwrap();
+        let sent = || std::fs::read_to_string(data.join("reply.args")).unwrap();
+        assert_eq!(sent(), format!("6\nreply\n{WAITING_ID}\n--expected-reply-revision\n{rev}\n--\n-x\n"));
+        send_reply_checked(&cfg, WAITING_ID, "A", true, Some(&rev)).unwrap();
+        assert_eq!(sent(), format!("7\nreply\n{WAITING_ID}\n--expected-reply-revision\n{rev}\n-x\n--\nA\n"));
+        for (exit, code, name) in [
+            (1, StatusCode::BAD_GATEWAY, "wb_failed"),
+            (2, StatusCode::BAD_GATEWAY, "wb_failed"),
+            (3, StatusCode::CONFLICT, "request_changed"),
+            (4, StatusCode::SERVICE_UNAVAILABLE, "reply_unconfirmed"),
+            (101, StatusCode::SERVICE_UNAVAILABLE, "reply_unconfirmed"),
+        ] {
+            let alt = crate::omp_subagent::write_test_script(
+                &f.dir.join(format!("receipt-{exit}")), "wb",
+                &format!("if [ \"$1\" = reply ]; then echo rejected >> '{}'; exit {exit}; fi\nexec '{}' \"$@\"", data.join("attempts").display(), bin.display()),
+                "",
+            );
+            let (http, kind, _) = send_reply_checked(&cfg_for(&f, &alt), WAITING_ID, "A", false, Some(&rev)).unwrap_err();
+            assert_eq!((http, kind), (code, name));
+        }
+        assert_eq!(std::fs::read_to_string(data.join("attempts")).unwrap(), "rejected\n".repeat(5));
     }
 
     #[cfg(unix)]

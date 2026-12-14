@@ -368,7 +368,7 @@ pub struct BatchTaskItem {
     pub mode: String,
 }
 
-pub fn spawn_detached_self(args: &[String]) -> Result<u32, String> {
+pub(crate) fn detached_command(args: &[String]) -> Result<Command, String> {
     let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
     let mut cmd = Command::new(exe);
     cmd.args(args)
@@ -394,7 +394,11 @@ pub fn spawn_detached_self(args: &[String]) -> Result<u32, String> {
         }
     }
 
-    let child = cmd.spawn().map_err(|e| format!("Failed spawning detached background factory: {e}"))?;
+    Ok(cmd)
+}
+
+pub fn spawn_detached_self(args: &[String]) -> Result<u32, String> {
+    let child = detached_command(args)?.spawn().map_err(|e| format!("Failed spawning detached background factory: {e}"))?;
     Ok(child.id())
 }
 
@@ -985,6 +989,7 @@ pub fn run_factory(mut cfg: RunConfig) -> Result<RunSummary, String> {
         diff_sha: String::new(),
         started_at: now_unix(),
         updated_at: now_unix(),
+        updated_at_text: None,
         checkpoint_json: serde_json::to_string(&init_cp).unwrap_or_default(),
         pid_ns: crate::system::pid_namespace_id(),
     };
@@ -1437,13 +1442,42 @@ pub fn resume_run_with_opts(
     reply: Option<&str>,
     opts: ResumeOpts,
 ) -> Result<RunSummary, String> {
+    resume_inner(id_or_suffix, approve, reject, reply, opts, None)
+}
+
+pub(crate) fn resume_inner(
+    id_or_suffix: &str,
+    approve: bool,
+    reject: bool,
+    reply: Option<&str>,
+    opts: ResumeOpts,
+    checked: Option<&crate::checked_reply::Request>,
+) -> Result<RunSummary, String> {
     let t0 = Instant::now();
     let db = RegistryDb::open_default()?;
-    let mut rec = db
-        .get(id_or_suffix)?
-        .ok_or_else(|| format!("Run `{id_or_suffix}` not found in global registry"))?;
-    let mut cp: CheckpointData = serde_json::from_str(&rec.checkpoint_json)
-        .map_err(|_| format!("Run `{}` does not have a resumable checkpoint", rec.instance_id))?;
+    let mut rec = db.get(id_or_suffix)?.ok_or_else(|| match checked {
+        Some(_) => crate::checked_reply::CHANGED.to_string(),
+        None => format!("Run `{id_or_suffix}` not found in global registry"),
+    })?;
+    let mut cp: CheckpointData = serde_json::from_str(&rec.checkpoint_json).map_err(|_| match checked {
+        Some(_) => crate::checked_reply::CHANGED.to_string(),
+        None => format!("Run `{}` does not have a resumable checkpoint", rec.instance_id),
+    })?;
+    // Keep the reviewed row unchanged until the first worker transition. Only an
+    // intentional legacy follow-up may recreate a missing work folder or restart.
+    let reviewed = checked.map(|check| check.review(id_or_suffix, &rec, &cp)).transpose()?;
+    let pause_note = planning_stop_can_be_reviewed(&rec, &cp).then(|| planning_guard_short_note(&cp.guard_findings));
+    let start = |next: &InstanceRecord| -> Result<(), String> {
+        if let Some((check, before)) = checked.zip(reviewed.as_ref()) {
+            check.claim(&db, before, next)?;
+            if let Some(note) = &pause_note {
+                record_plan_pause(&db, &next.instance_id, note);
+            }
+        } else {
+            let _ = db.upsert(next);
+        }
+        Ok(())
+    };
 
     // A run the last check before delivery held back has finished work in its folder. Resuming
     // it runs the check command, that last check and delivery again on the same work, without
@@ -1537,7 +1571,11 @@ pub fn resume_run_with_opts(
     }
 
 
-    if cp.is_git_worktree && !cp.worktree_path.exists() {
+    if checked.is_some_and(|request| !request.follow_up) {
+        if !cp.worktree_path.is_dir() {
+            return Err("Work folder missing. Review this run on the host.".into());
+        }
+    } else if cp.is_git_worktree && !cp.worktree_path.exists() {
         ensure_resume_worktree(&cp.config.repo_path, &cp.worktree_path, &cp.branch, &cp.base_commit)?;
     }
     // The stored profile is re-checked against the stored policy on every resume / reply / switch,
@@ -1551,15 +1589,28 @@ pub fn resume_run_with_opts(
         if let Some(fb) = reply {
             cp.config.task = format!("{}\n\nOPERATOR FEEDBACK:\n{fb}", cp.config.task);
         }
-        let _ = db.set_status(&rec.instance_id, "archived", "Restarted cleanly via `wb resume`");
+        let note = "Restarted cleanly via `wb resume`";
+        if checked.is_some() {
+            rec.status = "archived".into();
+            rec.bubble = note.into();
+            start(&rec)?;
+        } else {
+            let _ = db.set_status(&rec.instance_id, "archived", note);
+        }
         return run_factory(cp.config);
     }
 
     // Stopped while planning for risky commands only: back to the plan pause, with the findings
     // shown. Nothing is started here. From there a reply asks for another planning pass and
     // `--approve` approves the plan, as at any plan pause.
-    if planning_stop_can_be_reviewed(&rec, &cp) {
-        move_planning_stop_to_plan_pause(&db, &mut rec, &mut cp);
+    if let Some(note) = &pause_note {
+        move_planning_stop_to_plan_pause(&mut rec, &mut cp);
+        // A checked reply goes straight from the original stop to its claimed transition.
+        // Do not publish an intermediate question for a second operator to answer.
+        if checked.is_none() {
+            let _ = db.upsert(&rec);
+            record_plan_pause(&db, &rec.instance_id, note);
+        }
         if !approve && reply.is_none() {
             let note = planning_guard_note(&cp.guard_findings);
             return Ok(RunSummary {
@@ -1609,7 +1660,7 @@ pub fn resume_run_with_opts(
             rec.stage_id = "spec".into();
             rec.stage_label = "EXPLAIN".into();
             rec.bubble = format!("Revising plan (pass {}) with feedback...", cp.iteration + 1);
-            let _ = db.upsert(&rec);
+            start(&rec)?;
             let resp = invoke_profile(&InvokeOpts {
                 profile: cp.config.effective_plan_profile().to_string(),
                 cwd: cp.worktree_path.clone(),
@@ -1773,7 +1824,7 @@ pub fn resume_run_with_opts(
         rec.progress_pct = 70;
         rec.bubble = "Guard findings approved — proceeding to Verification Gate & Delivery...".into();
         rec.checkpoint_json = serde_json::to_string(&cp).unwrap_or_default();
-        let _ = db.upsert(&rec);
+        start(&rec)?;
         let _ = db.append_event(
             &rec.instance_id,
             "green",
@@ -1856,7 +1907,7 @@ pub fn resume_run_with_opts(
     rec.progress_pct = 50;
     rec.bubble = format!("Approved (plan v{}) — executing via {}...", cp.iteration, cp.config.profile);
     rec.checkpoint_json = serde_json::to_string(&cp).unwrap_or_default();
-    let _ = db.upsert(&rec);
+    start(&rec)?;
     let _ = db.append_event(
         &rec.instance_id,
         "green",
@@ -3819,7 +3870,7 @@ pub fn guard_next_step(rec: &InstanceRecord) -> Option<String> {
 
 /// Put a run that was stopped while planning back at the plan pause, with its findings shown.
 /// Nothing is started: approving the pause is what starts the build, as at any plan pause.
-fn move_planning_stop_to_plan_pause(db: &RegistryDb, rec: &mut InstanceRecord, cp: &mut CheckpointData) {
+fn move_planning_stop_to_plan_pause(rec: &mut InstanceRecord, cp: &mut CheckpointData) {
     cp.approved = false;
     cp.approved_at = None;
     cp.plan_evidence = format!("plan_guard_review={}", cp.guard_findings.len());
@@ -3833,15 +3884,10 @@ fn move_planning_stop_to_plan_pause(db: &RegistryDb, rec: &mut InstanceRecord, c
         rec.instance_id
     );
     rec.checkpoint_json = serde_json::to_string(&*cp).unwrap_or_default();
-    let _ = db.upsert(rec);
-    let _ = db.append_event(
-        &rec.instance_id,
-        "yellow",
-        &format!(
-            "[AWAIT] Back at the plan pause after a safety stop. {}",
-            planning_guard_short_note(&cp.guard_findings)
-        ),
-    );
+}
+
+fn record_plan_pause(db: &RegistryDb, id: &str, note: &str) {
+    let _ = db.append_event(id, "yellow", &format!("[AWAIT] Back at the plan pause after a safety stop. {note}"));
 }
 
 #[allow(clippy::too_many_arguments)]

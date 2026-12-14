@@ -280,6 +280,7 @@ function runReplyDefaults() {
     busy: false,
     confirming: false,
     changed: false,
+    receipt: "",
     error: "",
     errorField: "",
     sentRunId: "",
@@ -3507,6 +3508,7 @@ function replyRequestKey(run) {
 function canAnswerRun(runId, requestKey) {
   const run = state.detailRun;
   return !state.needsSignIn && !state.detailError && !state.detailLoading &&
+    !(state.runReply.runId === runId && state.runReply.receipt === "missing") &&
     state.route.name === "run-detail" && state.route.params.id === runId &&
     state.detailId === runId && run?.id === runId && !run.machine &&
     healthHasFeature("run_reply") && Boolean(requestKey) && requestKey === replyRequestKey(run) &&
@@ -3532,13 +3534,21 @@ async function sendRunReply(runId, requestKey, execute) {
   reply.busy = true;
   reply.error = "";
   reply.errorField = "";
+  reply.receipt = "";
   renderKeepingFocus();
   let sent = false;
   let recheck = false;
+  // Aborting only stops the browser's wait. The worker may have accepted the reply.
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 45000);
   try {
-    await replyToRun(runId, String(reply.text).trim(), {
+    const receipt = await replyToRun(runId, String(reply.text).trim(), {
       execute: Boolean(execute), dotId: RUNS_DOT_ID, revision: run?.reply_revision || undefined,
+      signal: controller.signal,
     });
+    if (receipt?.ok !== true || receipt.run_id !== runId || receipt.execute !== Boolean(execute)) {
+      throw new Error("Missing reply receipt");
+    }
     sent = true;
     reply.text = "";
     reply.changed = false;
@@ -3551,10 +3561,16 @@ async function sendRunReply(runId, requestKey, execute) {
       reply.busy = false;
       return;
     }
-    reply.error = serverSentence(err, "Could not send your reply.");
+    const uncertain = !err?.status || err.status === 408 || err.code === "reply_unconfirmed" ||
+      err.code === "wb_timeout" || (err.status >= 500 && !["wb_unavailable", "wb_failed"].includes(err.code));
+    if (uncertain) reply.receipt = "missing";
+    reply.error = uncertain
+      ? "Your reply may have reached the worker. Check the latest activity before you decide whether to reply again."
+      : serverSentence(err, "Could not send your reply.");
     recheck = err?.code === "request_changed" || err?.code === "not_waiting";
     if (recheck) reply.changed = true;
   } finally {
+    clearTimeout(timeout);
     reply.busy = false;
     reply.confirming = false;
   }
@@ -3563,6 +3579,7 @@ async function sendRunReply(runId, requestKey, execute) {
   if (onPage) {
     renderCurrentRoute();
     if (sent) focusHeading($("main-content"));
+    else if (reply.receipt === "missing") focusById("run-reply-check");
     else focusById(execute ? "run-reply-do" : "run-reply-send");
   }
   announce(
@@ -3581,6 +3598,8 @@ async function loadRunDetail(id, { silent = false, force = false } = {}) {
   state.detailRequest?.controller.abort();
   const controller = new AbortController();
   const request = { id, controller };
+  // Only a deliberate read started after a lost receipt can unlock the form.
+  const checking = !silent && state.runReply.runId === id && state.runReply.receipt === "missing";
   state.detailRequest = request;
   if (!silent) {
     state.detailLoading = true;
@@ -3600,6 +3619,7 @@ async function loadRunDetail(id, { silent = false, force = false } = {}) {
     const previous = replyRequestKey(state.detailRun);
     unchanged = previous === replyRequestKey(body.run);
     const reply = state.runReply;
+    if (checking && reply.runId === id) reply.receipt = "checked";
     if (!unchanged && reply.runId === id) {
       reply.confirming = false;
       if (reply.text) reply.changed = true;

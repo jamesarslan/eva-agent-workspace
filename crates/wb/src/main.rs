@@ -1,6 +1,7 @@
 //! Pure Rust `wb` (Workbench CLI v1.0.0) — Multi-Harness Software Factory, RAM Admission Guard,
 //! Interruptive Explain-Loop Engine, Detached `--bg` Runner, Security Scanner & 60 FPS Mission Control TUI.
 
+mod checked_reply;
 mod detect;
 mod engine;
 mod harnesses;
@@ -579,7 +580,10 @@ enum Commands {
         fg: bool,
     },
 
-    /// Shortcut: send feedback or follow-up instructions to ANY instance (detaches to bg by default; quotes optional!)
+    /// Reply to a waiting run or send a follow-up to a finished run (background by default).
+    /// A reply to a completed, merged or stopped run can start work immediately.
+    /// Queued, running and paused runs cannot take a reply. Without a revision, the run is
+    /// checked from the moment this command selects it. Supply the revision to protect an earlier review.
     ///
     /// A reply alone never approves a safety finding: a run that a safety check stopped or holds is not started by it.
     Reply {
@@ -600,6 +604,18 @@ enum Commands {
 
         #[arg(long)]
         json: bool,
+
+        /// Accept only the reviewed request. Use the full run ID and reply_revision from `wb status ID --json`.
+        /// Background acceptance confirms receipt only. Exit 3 means the run changed or cannot take a reply. Exit 4 means
+        /// receipt is uncertain. Check the run before replying again.
+        #[arg(long, group = "reply_version")]
+        expected_reply_revision: Option<String>,
+
+        #[arg(long, hide = true, requires_all = ["reply_version", "fg"], conflicts_with_all = ["bg", "json"])]
+        report_claim: bool,
+
+        #[arg(long, hide = true, group = "reply_version", requires = "report_claim")]
+        follow_up_revision: Option<String>,
 
         /// Feedback or follow-up message (quotes optional!)
         #[arg(trailing_var_arg = true, required = true)]
@@ -1231,6 +1247,10 @@ fn run_tui(start_demo: bool, skip_splash: bool) -> io::Result<()> {
 }
 
 fn resolve_target_id(db: &RegistryDb, target: &str) -> Result<String, String> {
+    resolve_target(db, target).map(|rec| rec.instance_id)
+}
+
+fn resolve_target(db: &RegistryDb, target: &str) -> Result<registry_db::InstanceRecord, String> {
     let trimmed = target.trim();
     if let Ok(idx) = trimmed.parse::<usize>() {
         if idx >= 1 && idx <= 50 {
@@ -1239,13 +1259,13 @@ fn resolve_target_id(db: &RegistryDb, target: &str) -> Result<String, String> {
                 .into_iter()
                 .filter(|r| r.status != "archived")
                 .collect();
-            if let Some(rec) = rows.get(idx - 1) {
-                return Ok(rec.instance_id.clone());
+            if let Some(rec) = rows.into_iter().nth(idx - 1) {
+                return Ok(rec);
             }
         }
     }
     if let Some(rec) = db.get(trimmed)? {
-        return Ok(rec.instance_id);
+        return Ok(rec);
     }
     Err(format!("Instance `{trimmed}` not found. Run `wb list` to see IDs and numbers."))
 }
@@ -1266,6 +1286,43 @@ fn instance_json(rec: &registry_db::InstanceRecord) -> serde_json::Value {
         o.insert("can_recheck".to_string(), json!(engine::can_recheck(rec)));
     }
     v
+}
+
+fn send_reply(target: &str, execute: bool, text: &str, detached: bool) -> Result<Option<engine::RunSummary>, String> {
+    // Bind the first selection, including list numbers and suffixes. A second lookup could
+    // see another question or turn a plain planning reply into a follow-up build.
+    let rec = resolve_target(&RegistryDb::open_default()?, target)?;
+    let id = &rec.instance_id;
+    if let Some(why) = engine::guard_hold_refusal(&rec, execute) {
+        return Err(why);
+    }
+    if matches!(rec.status.as_str(), "queued" | "running" | "paused") {
+        return Err(checked_reply::NOT_WAITING.into());
+    }
+    let cp = serde_json::from_str::<CheckpointData>(&rec.checkpoint_json)
+        .map_err(|_| format!("Run `{id}` does not have a resumable checkpoint"))?;
+    if let Some(version) = checked_reply::revision(&rec, &cp) {
+        return checked_reply::Request::new(version, false).send(id, execute, text, detached);
+    }
+    let version = checked_reply::follow_up(&rec, &cp).ok_or(checked_reply::CHANGED)?;
+    let approve = execute || (!engine::held_by_safety_check(&rec) && matches!(rec.status.as_str(), "completed" | "merged" | "stopped"));
+    checked_reply::Request::follow_up(version, false).send(id, approve, text, detached)
+}
+
+fn print_reply(summary: &engine::RunSummary, as_json: bool) {
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(summary).unwrap_or_default());
+    } else {
+        println!(
+            "[{}] {} | Estimated cost {}\n\n--- Output ---\n{}\n\nContinue with `wb attach {}` or `wb approve {} --bg`.",
+            summary.status.to_uppercase(),
+            summary.run_id,
+            run_cost_text(summary.cost_usd),
+            summary.plan_preview,
+            short_suffix(&summary.run_id),
+            short_suffix(&summary.run_id),
+        );
+    }
 }
 
 // A zero registry value can mean that the worker supplied no price. Keep
@@ -2529,13 +2586,17 @@ fn main() {
     // Every worker and check wb starts carries this mark; `eva level` and `eva setup` refuse to
     // raise Eva's safety level when they see it (see crates/wb/src/safety.rs).
     std::env::set_var(crate::safety::STARTED_BY_EVA_ENV, "1");
-    // Reset SIGPIPE to default on Unix so piping (`wb list | head`) exits cleanly without Broken pipe panics.
+    let cli = Cli::parse();
+    // Ordinary pipelines such as `wb list | head` should exit when the reader closes.
+    // A reply worker must survive a lost receipt pipe once its claim has committed.
     #[cfg(unix)]
-    unsafe {
-        extern "C" {
-            fn signal(sig: i32, handler: usize) -> usize;
+    if !matches!(&cli.command, Some(Commands::Reply { report_claim: true, .. })) {
+        unsafe {
+            extern "C" {
+                fn signal(sig: i32, handler: usize) -> usize;
+            }
+            signal(13, 0); // SIGPIPE = 13, SIG_DFL = 0
         }
-        signal(13, 0); // SIGPIPE = 13, SIG_DFL = 0
     }
 
 fn print_run_preview(p: &RunPreview) {
@@ -2621,8 +2682,6 @@ fn print_run_preview(p: &RunPreview) {
         p.ram_guard.min_free_ram_gb
     );
 }
-
-    let cli = Cli::parse();
 
     if cli.check {
         println!(
@@ -3849,70 +3908,31 @@ fn print_run_preview(p: &RunPreview) {
             bg,
             fg,
             json: as_json,
+            expected_reply_revision,
+            report_claim,
+            follow_up_revision,
             feedback,
         }) => {
-            let db = RegistryDb::open_default().expect("registry open");
-            let id = match resolve_target_id(&db, &target) {
-                Ok(x) => x,
-                Err(e) => {
-                    eprintln!("{e}");
-                    std::process::exit(1);
-                }
+            let text = feedback.join(" ");
+            let detached = bg || (!fg && !as_json);
+            let checked = expected_reply_revision.is_some();
+            let result = if let Some(version) = expected_reply_revision {
+                checked_reply::Request::new(version, report_claim).send(&target, execute, &text, detached)
+            } else if let Some(version) = follow_up_revision {
+                checked_reply::Request::follow_up(version, report_claim).send(&target, execute, &text, detached)
+            } else {
+                send_reply(&target, execute, &text, detached)
             };
-            let fb_text = feedback.join(" ");
-            let rec_opt = db.get(&id).ok().flatten();
-            let rec_status = rec_opt.as_ref().map(|r| r.status.clone()).unwrap_or_default();
-            // On an already-completed or stopped run, a reply acts as an immediate follow-up execution.
-            // Not when a safety check stopped the run or holds it: only `-x` approves there.
-            let held = rec_opt.as_ref().is_some_and(engine::held_by_safety_check);
-            let should_approve = execute || (!held && matches!(rec_status.as_str(), "completed" | "merged" | "stopped"));
-            // A reply is never an approval of a safety finding. Refused here as well as in the
-            // resume itself, so nothing is spawned and the caller sees the reason.
-            if let Some(why) = rec_opt.as_ref().and_then(|rec| engine::guard_hold_refusal(rec, execute)) {
-                if as_json {
-                    println!("{}", serde_json::to_string_pretty(&json!({"error": why})).unwrap_or_default());
-                } else {
-                    eprintln!("wb reply failed: {why}");
-                }
-                std::process::exit(1);
-            }
-            let run_detached = bg || (!fg && !as_json);
-            if run_detached {
-                let mut fwd = vec!["resume".into(), id.clone(), "--reply".into(), fb_text.clone()];
-                if should_approve {
-                    fwd.push("--approve".into());
-                }
-                match spawn_detached_self(&fwd) {
-                    Ok(pid) => println!(
-                        "✓ {} `{id}` in background (pid={pid}). Watch live in `wb` or wait for email.",
-                        if should_approve { "Executing follow-up on" } else { "Iterating explain-loop on" }
-                    ),
-                    Err(e) => {
-                        eprintln!("Failed detaching reply: {e}");
-                        std::process::exit(1);
-                    }
-                }
-                return;
-            }
-            match resume_run(&id, should_approve, false, Some(&fb_text)) {
-                Ok(summary) => {
-                    if as_json {
-                        println!("{}", serde_json::to_string_pretty(&summary).unwrap_or_default());
+            match result {
+                Ok(Some(summary)) => print_reply(&summary, as_json),
+                Ok(None) => {}
+                Err(why) => {
+                    if as_json && !checked {
+                        println!("{}", json!({"error": why}));
                     } else {
-                        println!(
-                            "[{}] {} | Estimated cost {}\n\n--- Output ---\n{}\n\nContinue with `wb attach {}` or `wb approve {} --bg`.",
-                            summary.status.to_uppercase(),
-                            summary.run_id,
-                            run_cost_text(summary.cost_usd),
-                            summary.plan_preview,
-                            short_suffix(&summary.run_id),
-                            short_suffix(&summary.run_id),
-                        );
+                        eprintln!("wb reply failed: {why}");
                     }
-                }
-                Err(e) => {
-                    eprintln!("wb reply failed: {e}");
-                    std::process::exit(1);
+                    std::process::exit(checked_reply::exit_code(&why));
                 }
             }
         }
@@ -3948,6 +3968,7 @@ fn print_run_preview(p: &RunPreview) {
                         "{}",
                         serde_json::to_string_pretty(&json!({
                             "instance": rec.as_ref().map(instance_json),
+                            "reply_revision": rec.as_ref().zip(cp_opt.as_ref()).and_then(|(r, cp)| checked_reply::revision(r, cp)),
                             "plan_preview": plan_preview,
                             "critic_report": cp_opt.as_ref().and_then(|c| c.critic_report.clone()),
                             "reviewer_reports": cp_opt.as_ref().map(|c| c.reviewer_reports.clone()).unwrap_or_default(),
@@ -4768,7 +4789,7 @@ mod tests {
         fn parse(args: &[&str]) -> (String, bool, bool, bool, bool, Vec<String>) {
             let cli = Cli::try_parse_from(args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
             match cli.command {
-                Some(Commands::Reply { target, execute, bg, fg, json, feedback }) => (target, execute, bg, fg, json, feedback),
+                Some(Commands::Reply { target, execute, bg, fg, json, feedback, .. }) => (target, execute, bg, fg, json, feedback),
                 _ => panic!("{args:?} did not parse as `reply`"),
             }
         }

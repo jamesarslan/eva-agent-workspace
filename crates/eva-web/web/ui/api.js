@@ -341,9 +341,10 @@ export function startRun({ dotId = "eva", repo, profile, workflow, task }) {
 }
 
 // Answers a run that waits for its owner. With `execute` the agent goes ahead and makes the changes.
-export function replyToRun(id, text, { execute = false, dotId = "eva", revision } = {}) {
+export function replyToRun(id, text, { execute = false, dotId = "eva", revision, signal } = {}) {
   return request("/api/runs/" + encodeURIComponent(id) + "/reply", {
     method: "POST",
+    signal,
     body: { text, execute: Boolean(execute), dot_id: dotId, expected_reply_revision: revision },
   });
 }

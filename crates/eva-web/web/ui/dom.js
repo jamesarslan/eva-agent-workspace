@@ -179,6 +179,7 @@ export const runGuardReview = r => r?.state === "waiting" &&
 
 export function runWantsReply(run) {
   if (!run || run.state !== "waiting" || isHeldBack(run) || runGuardReview(run)) return false;
+  if ("reply_available" in run && run.reply_available !== true) return false;
   if (run.status) return ["needs_input", "awaiting_approval"].includes(run.status);
   // A legacy waiting state needs a plan or an explicit request before offering a reply.
   return Boolean(run.plan?.text?.trim?.() || ["approval", "input"].includes(run.needs?.kind));
@@ -285,6 +286,7 @@ export function currentActivity(run) {
     return "Working";
   }
   if (run.state === "waiting") {
+    if (run.reply_available === false) return "There is no reply available here. Review this run on the host.";
     if (!runWantsReply(run)) return "No request for you was reported.";
     if (run.needs && run.needs.summary) return run.needs.summary;
     return "Waiting for your approval or reply.";

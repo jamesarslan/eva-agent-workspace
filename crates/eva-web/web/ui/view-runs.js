@@ -968,9 +968,10 @@ export function replyStillOnItsWay(run, reply, now = Date.now()) {
   );
 }
 
-function buildReplyPanel(run, reply, { onInput, onSend, onAskExecute, onCancelExecute }) {
+function buildReplyPanel(run, reply, { onInput, onSend, onAskExecute, onCancelExecute, onCheck }) {
   const p = panel("Your reply", { id: "run-reply-panel" });
   const busy = Boolean(reply.busy);
+  const checkFirst = reply.receipt === "missing";
   const textErr = reply.errorField === "text" ? reply.error : "";
 
   const form = el(
@@ -990,7 +991,15 @@ function buildReplyPanel(run, reply, { onInput, onSend, onAskExecute, onCancelEx
       ? el("div", { class: "field", id: "run-reply-note" }, notice("warn", "The request changed. Check the new question and your saved draft before replying."))
       : null,
     reply.error && !textErr
-      ? el("div", { class: "field", id: "run-reply-error" }, notice("danger", reply.error, { title: "Your reply was not sent" }))
+      ? el("div", { class: "field", id: "run-reply-error" },
+          reply.receipt
+            ? notice("warn", reply.error, {
+                title: "Check before resending",
+                actions: checkFirst
+                  ? [el("button", { class: "btn sm", type: "button", id: "run-reply-check", text: "Check run", on: { click: onCheck } })]
+                  : null,
+              })
+            : notice("danger", reply.error, { title: "Your reply was not sent" }))
       : null,
     el(
       "div",
@@ -1004,7 +1013,7 @@ function buildReplyPanel(run, reply, { onInput, onSend, onAskExecute, onCancelEx
         id: "run-reply-text",
         rows: 4,
         value: reply.text || "",
-        disabled: busy,
+        disabled: busy || checkFirst,
         attrs: {
           "aria-describedby": textErr ? "run-reply-text-error run-reply-hint" : "run-reply-hint",
           ...(textErr ? { "aria-invalid": "true" } : {}),
@@ -1061,14 +1070,14 @@ function buildReplyPanel(run, reply, { onInput, onSend, onAskExecute, onCancelEx
           class: "btn primary",
           type: "submit",
           id: "run-reply-send",
-          disabled: busy,
+          disabled: busy || checkFirst,
           text: busy ? "Sending…" : "Reply",
         }),
         el("button", {
           class: "btn",
           type: "button",
           id: "run-reply-do",
-          disabled: busy,
+          disabled: busy || checkFirst,
           text: "Reply and do it",
           on: { click: onAskExecute },
         }),
@@ -1365,6 +1374,7 @@ export function renderRunDetail(
 
   const replyPanel = showReplyBox
     ? buildReplyPanel(run, reply, {
+        onCheck: onRetry,
         onInput: onReplyInput,
         onSend: onReply,
         onAskExecute: onAskReplyExecute,
@@ -1375,7 +1385,7 @@ export function renderRunDetail(
   // A waiting run has no result yet; what it wrote for its owner stands in that place, with the
   // reply box right under it.
   const planPanel = buildPlanPanel(run);
-  const questionsPanel = showReplyBox ? buildRunQuestionsPanel(run, {
+  const questionsPanel = showReplyBox && reply.receipt !== "missing" && !reply.busy ? buildRunQuestionsPanel(run, {
     questionDrafts,
     submittingQuestionId,
     questionErrors,
