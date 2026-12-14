@@ -44,9 +44,39 @@ const BUSY: &str = "This account changed. Check it in Models and resume the sess
 const DUPLICATE: &str =
     "There is already an account with this name. Reconnect it or choose a new name.";
 const BAD_INPUT: &str = "Check the account details and try again.";
-const PROVIDER: &str = "OpenRouter did not respond. Check the connection and try again.";
-const AUTH: &str = "OpenRouter rejected this sign-in. Reconnect in Models.";
-const LIMITED: &str = "OpenRouter reached a limit. Try again later or choose another account.";
+const PROVIDER: &str = "OpenRouter is unavailable. Check your connection and try again later.";
+const TIMEOUT: &str = "OpenRouter timed out. Check the last completed step before retrying.";
+const AUTH: &str =
+    "OpenRouter rejected this sign-in. Reconnect in Models or update the CLI connection.";
+const ACCESS: &str =
+    "OpenRouter denied access (403). Check the account permissions with OpenRouter.";
+const PAYMENT: &str = "OpenRouter requires payment (402). Check the account’s credit and spending limits before retrying.";
+const LIMITED: &str = "OpenRouter rate limit (429). Wait before retrying.";
+
+// Keep relay and session errors on the same closed list. Never forward provider
+// text or raw headers, or advise an earlier retry than the server requested.
+macro_rules! rate_limit {
+    ($duration:literal) => {
+        concat!(
+            "OpenRouter rate limit (429). Wait at least ",
+            $duration,
+            " before retrying."
+        )
+    };
+}
+const RETRY_HINTS: &[(i64, &str)] = &[
+    (10, rate_limit!("10 seconds")),
+    (30, rate_limit!("30 seconds")),
+    (60, rate_limit!("1 minute")),
+    (120, rate_limit!("2 minutes")),
+    (300, rate_limit!("5 minutes")),
+    (900, rate_limit!("15 minutes")),
+    (1800, rate_limit!("30 minutes")),
+    (3600, rate_limit!("1 hour")),
+    (21600, rate_limit!("6 hours")),
+    (43200, rate_limit!("12 hours")),
+    (86400, rate_limit!("24 hours")),
+];
 type Result<T> = std::result::Result<T, &'static str>;
 
 /// Never translate a saved preset into a different agent profile, grant more
@@ -186,16 +216,65 @@ trait Provider: Send + Sync {
 }
 struct OpenRouter;
 
+fn retry_hint(value: &str, now: i64) -> Option<&'static str> {
+    let seconds = if value.bytes().all(|c| c.is_ascii_digit()) {
+        value.parse::<i64>().ok()?
+    } else {
+        chrono::DateTime::parse_from_rfc2822(value)
+            .ok()?
+            .timestamp()
+            .checked_sub(now)?
+    };
+    RETRY_HINTS
+        .iter()
+        .find_map(|&(wait, hint)| (seconds > 0 && seconds <= wait).then_some(hint))
+}
+
+fn provider_error(status: u16) -> Option<&'static str> {
+    match status {
+        401 => Some(AUTH),
+        402 => Some(PAYMENT),
+        403 => Some(ACCESS),
+        408 | 504 => Some(TIMEOUT),
+        429 => Some(LIMITED),
+        500..=599 => Some(PROVIDER),
+        _ => None,
+    }
+}
+
+fn timed_out(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    )
+}
+
 fn accept(res: std::result::Result<ureq::Response, ureq::Error>) -> Result<ureq::Response> {
     match res {
         Ok(r) if r.status() == 200 => Ok(r),
-        Err(ureq::Error::Status(401 | 403, _)) => Err(AUTH),
-        Err(ureq::Error::Status(402 | 429, _)) => Err(LIMITED),
+        Err(ureq::Error::Status(429, r)) => Err(match r.all("Retry-After").as_slice() {
+            [value] => retry_hint(value, chrono::Utc::now().timestamp()).unwrap_or(LIMITED),
+            _ => LIMITED,
+        }),
+        Err(ureq::Error::Status(code, _)) => Err(provider_error(code).unwrap_or(PROVIDER)),
+        Err(ureq::Error::Transport(t))
+            if std::error::Error::source(&t)
+                .and_then(|e| e.downcast_ref::<std::io::Error>())
+                .is_some_and(|e| timed_out(e.kind())) =>
+        {
+            Err(TIMEOUT)
+        }
         _ => Err(PROVIDER),
     }
 }
 fn read_json(r: ureq::Response) -> Result<Value> {
-    serde_json::from_reader(r.into_reader().take(65536)).map_err(|_| PROVIDER)
+    serde_json::from_reader(r.into_reader().take(65536)).map_err(|e| {
+        if e.io_error_kind().is_some_and(timed_out) {
+            TIMEOUT
+        } else {
+            PROVIDER
+        }
+    })
 }
 fn client(timeout: u64) -> ureq::Agent {
     ureq::AgentBuilder::new()
@@ -548,7 +627,7 @@ impl Accounts {
         } else if !turbo {
             "FreeHand runs commands without approval. Use an agent with approval support at this safety level."
         } else {
-            "Uses a separate FreeHand session. FreeHand runs commands without asking for approval."
+            "FreeHand runs shell commands without asking. Eva plugins, including GitHub, are unavailable here."
         };
         Ok(json!({"model_connections":entries,"connection_support":{
             "omp":{"supported":omp,"detail":omp_reason},
@@ -674,17 +753,29 @@ fn response(result: Result<Value>) -> Response {
     let (status, value) = match result {
         Ok(v) => (StatusCode::OK, v),
         Err(message) => {
+            let retry = RETRY_HINTS
+                .iter()
+                .find_map(|&(seconds, hint)| (message == hint).then_some(seconds));
             let (s, c) = match message {
                 LOGIN => (StatusCode::GONE, "authorization_expired"),
                 AUTH => (StatusCode::UNPROCESSABLE_ENTITY, "reconnect_required"),
                 MISSING => (StatusCode::CONFLICT, "model_unavailable"),
-                LIMITED => (StatusCode::TOO_MANY_REQUESTS, "model_limited"),
+                ACCESS => (StatusCode::UNPROCESSABLE_ENTITY, "provider_forbidden"),
+                PAYMENT => (StatusCode::PAYMENT_REQUIRED, "payment_required"),
+                TIMEOUT => (StatusCode::GATEWAY_TIMEOUT, "provider_timeout"),
+                _ if message == LIMITED || retry.is_some() => {
+                    (StatusCode::TOO_MANY_REQUESTS, "model_limited")
+                }
                 VAULT | STORAGE => (StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable"),
                 PROVIDER => (StatusCode::BAD_GATEWAY, "provider_unavailable"),
                 BUSY => (StatusCode::CONFLICT, "account_changed"),
                 _ => (StatusCode::BAD_REQUEST, "invalid_connection"),
             };
-            (s, json!({"error":message,"code":c}))
+            let mut body = json!({"error":message,"code":c});
+            if let Some(seconds) = retry {
+                body["retry_after_seconds"] = json!(seconds);
+            }
+            (s, body)
         }
     };
     (status, [("cache-control", "no-store")], Json(value)).into_response()

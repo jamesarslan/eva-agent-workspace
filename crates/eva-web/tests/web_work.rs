@@ -1854,6 +1854,23 @@ fn model_connections_manage_accounts_and_single_use_codes_in_headless_browser() 
     expect(!action("Reconnect") && !action("Remove"), "CLI-only entry must stay read-only");
     action("Check").click();
     await waitForState(() => query(card).innerText.includes("accepted"), "CLI check result");
+    const accountFetch = window.fetch;
+    for (const [status, code, delay, expected] of [
+      [402, "payment_required", 60, "credit and spending limits"],
+      [429, "model_limited", 120, "Wait at least 2 min"],
+      [429, "model_limited", "sample-error", "Wait before retrying"],
+      [422, "provider_forbidden", null, "denied access"],
+      [504, "provider_timeout", null, "timed out"],
+      [502, "provider_unavailable", null, "is unavailable"],
+    ]) {
+      window.fetch = async (target, options) => String(target).endsWith("/check")
+        ? json({ code, retry_after_seconds: delay, error: "sample-error" }, status)
+        : accountFetch(target, options);
+      action("Check").click();
+      await waitForState(() => !query(card).inert && query(card).innerText.includes(expected), code);
+      verifyPrivate();
+    }
+    window.fetch = accountFetch;
     action("Add account").click();
     query("#model-account-label").value = "Travel";
     const key = query(credential);
@@ -2043,6 +2060,8 @@ fn model_connections_review_chat_draft_and_guard_work_launch_in_headless_browser
     expect(!query(".chat-continue-btn") && !chatSends && !creates.length, "thread changes never send a draft");
     expect(shows("#chat-send-btn", "Review in Work") && !query("#chat-open-work"), "Chat handoff is explicit");
     expect(shows(chat + "-hint", "OMP") && shows(chat + "-hint", "OpenRouter Free"), "effective account and agent");
+    expect(shows(chat + "-hint", "read, write and edit local files") &&
+      shows(chat + "-hint", "GitHub") && shows(chat + "-hint", "Eva Native"), "connected Chat tool boundary");
     fits("#chat-composer-form");
     expect(!query("#chat-send-btn").disabled, "valid Chat choice allows review");
     enter("#chat-input");
@@ -2055,6 +2074,8 @@ fn model_connections_review_chat_draft_and_guard_work_launch_in_headless_browser
       query('input[data-trust="ask"]').checked, "project choices preserved");
     expect(query(submit).disabled && shows(hint, "Default preset") && shows(hint, "Advisor"), "explain incompatible settings");
     expect(!query("#work-launch-preset-uses").innerText, "no contradictory provider claims");
+    expect(shows(hint, "read, write and edit local files") && shows(hint, "Eva plugins are unavailable") &&
+      shows(hint, "GitHub"), "OMP limitations visible before launch even with a conflict");
     enter("#work-launch-prompt");
     expect(!creates.length, "keyboard cannot bypass conflicts");
     await close();
@@ -2087,7 +2108,10 @@ fn model_connections_review_chat_draft_and_guard_work_launch_in_headless_browser
     thread("Morning check-in").click();
     await waitForState(() => query("#chat-input")?.value === "Different task", "other unsent draft was preserved");
     location.hash = "#/work";
-    (await ready(quick)).click();
+    await ready(quick);
+    expect(query(quick).getAttribute("aria-label").includes("read, write and edit local files") &&
+      shows(".work-project-account", "GitHub"), "saved connection quick start names tool limits");
+    query(quick).click();
     await startSession();
     expect(creates.length === 2 && creates[1].model_connection === cliId && creates[1].harness === "omp", "quick start retains pin");
     report.model_connections = [];
@@ -2126,6 +2150,8 @@ fn model_connections_review_chat_draft_and_guard_work_launch_in_headless_browser
       shows(hint, "without asking"), "FreeHand never raises permissions itself");
     query('input[data-trust="experienced_engineer"]').click();
     await waitForState(() => !query(submit).disabled, "FreeHand explicit compatible trust");
+    expect(shows(hint, "without asking") && shows(hint, "GitHub") && shows(hint, "Eva Native"),
+      "FreeHand keeps commands and plugin guidance visible once eligible");
     query('[data-harness="claude"]').click();
     expect(query(submit).disabled && query(pin).value === cliId, "unsupported agent never silently resets account");
     choose("#work-launch-project", "p_api");
@@ -2186,6 +2212,15 @@ fn model_connections_recover_without_redirecting_session_or_losing_draft() {
     };
     saved = cliId;
     report.model_connections = [];
+    report.connection_support.omp.detail = "OMP can only read, write and edit local files. Eva plugins, including GitHub, are unavailable here.";
+    const getPreview = window.fetch;
+    window.fetch = async (target, options) => {
+      const response = await getPreview(target, options);
+      if (new URL(target, location.href).pathname !== workPath + "/ws_fail1") return response;
+      const data = await response.json();
+      data.session.last_error = "OpenRouter rate limit (429). Wait at least 2 minutes before retrying.";
+      return json(data);
+    };
     location.hash = session;
     await ready(review);
     edit(field, draft);
@@ -2208,12 +2243,29 @@ fn model_connections_recover_without_redirecting_session_or_losing_draft() {
       .find((button) => button.textContent === "Refresh");
     refresh.click();
     report.model_connections = [account];
+    changeAccount("Travel");
     refresh.click();
-    await waitForState(() => !query(resume)?.disabled && !query(review), "newer account status");
+    const recovered = () => !query(resume)?.disabled && query('[data-banner-kind="failed"] ' + review) &&
+      !query(".work-session-banner")?.innerText.includes("Model connection unavailable");
+    await waitForState(recovered, "newer account status");
     release();
     await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-    expect(!query(resume).disabled && !query(review) && query(field).value === draft, "late read overwrote a newer check");
+    expect(recovered() && query(field).value === draft, "late read overwrote a newer check");
     window.fetch = real;
+    const failed = query('[data-banner-kind="failed"]');
+    expect(failed.innerText.includes("Wait at least 2 minutes") && failed.innerText.includes("Resume keeps this account") &&
+      failed.innerText.includes("unsent draft") && failed.innerText.includes("read, write and edit local files") &&
+      failed.innerText.includes("GitHub") && failed.innerText.includes("Eva Native"), "failed connection recovery and tools");
+    expect(failed.scrollWidth <= failed.clientWidth + 1, "failed connection banner overflow");
+    query(review).click();
+    await ready(pin);
+    expect(query(pin).value === cliId && query(prompt).value === draft, "review keeps the active account and draft");
+    choose(pin, "named:blue");
+    expect(query(pin).value === "named:blue" && !creates.length && !chatSends, "account changes cannot replay a failed turn");
+    history.back();
+    await waitForState(recovered, "original failed session after review");
+    expect(query(field).value === draft && query(".work-session-meta").innerText.includes("Studio") &&
+      !creates.length && !chatSends, "cancelling account change keeps the draft and original account");
 
     report.model_connections = [];
     await opensModels('.work-session-meta a[href="#/models"]');

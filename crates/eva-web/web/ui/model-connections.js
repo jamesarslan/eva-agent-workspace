@@ -25,7 +25,15 @@ export function modelConnectionInfo(report, harness, id) {
   else if (id && row.ready !== true) reason = row.detail || "This account needs attention in Models.";
   else if (!id && !choices.length) reason = "Add an account to use OpenRouter Free.";
   else if (!id && !choices.some((item) => item.ready === true)) reason = "Your accounts need attention in Models.";
+  // A named model does not attach Eva's plugin accounts to either runner.
+  const tools = id && agent
+    ? (supported && support.detail || (harness === "omp"
+      ? "OMP can only read, write and edit local files. Eva plugins are unavailable."
+      : "FreeHand runs shell commands without asking. Eva plugins are unavailable.")) +
+      " For GitHub, use Eva Native in Chat with the GitHub plugin enabled."
+    : "";
   return {
+    tools,
     visible: Boolean(id || support),
     blocked: Boolean(id && reason),
     supported,
@@ -74,11 +82,8 @@ export function modelConnectionPicker({ report, harness, value, chat = false, lo
   let note = info.reason;
   if (info.row) {
     const details = [info.agent, info.row.billing].filter(Boolean).join(" · ");
-    const action = note || conflict || (chat ? "New Work session. Chat history stays here." : info.detail);
-    note = details + "." + (action ? " " + action : "");
-    if (harness === "freehand" && !info.blocked && (chat || conflict || !info.detail)) {
-      note += " FreeHand runs shell commands without asking first.";
-    }
+    const action = note || conflict || (chat ? "New Work session. Chat history stays here." : "");
+    note = [details + ".", action, !info.blocked && info.tools].filter(Boolean).join(" ");
   } else if (!note && !chat) {
     note = "Use " + info.agent + "’s own model and billing.";
   }

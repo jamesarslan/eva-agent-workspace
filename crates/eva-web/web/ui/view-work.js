@@ -839,14 +839,18 @@ function buildProjectCard(project, sessions, filterId) {
 
   const lastProfile = profileSummary(project.last_profile);
   // Start reuses the saved preset without opening the model picker.
-  let nativeAccess = "";
+  let access = "";
   if (project.last_profile?.harness === "eva") {
-    nativeAccess = String(project.last_profile.preset || "").startsWith("lane:") ? NATIVE_DIRECT_ACCESS : NATIVE_AUTO_ACCESS;
-    metaBits.push(el("span", { text: "Eva Native · " + nativeAccess }));
+    access = String(project.last_profile.preset || "").startsWith("lane:") ? NATIVE_DIRECT_ACCESS : NATIVE_AUTO_ACCESS;
+    metaBits.push(el("span", { text: "Eva Native · " + access }));
   } else if (project.last_profile?.model_connection) {
     const profile = project.last_profile;
     const info = modelConnectionInfo(state.presets, profile.harness, profile.model_connection);
-    metaBits.push(el("span", { class: "work-project-account", text: harnessLabel(profile.harness) + " · " + info.label }));
+    access = info.tools;
+    metaBits.push(el("span", {
+      class: "work-project-account",
+      text: [harnessLabel(profile.harness), info.label, access].filter(Boolean).join(" · "),
+    }));
   }
   const split = el(
     "div",
@@ -860,7 +864,7 @@ function buildProjectCard(project, sessions, filterId) {
       attrs: {
         "data-work-start": project.id,
         "aria-label": "Start a session in " + project.name + (lastProfile ? " with " + lastProfile : "") +
-          (nativeAccess ? ". " + nativeAccess : ""),
+          (access ? ". " + access : ""),
       },
       on: { click: () => handleQuickStart(project) },
     }),
@@ -3315,8 +3319,25 @@ function renderSessionBanner() {
   if (!s) return;
   const key = statusInfo(s.status).key;
   const info = sessionConnection();
+  const canReview = Boolean(s.project_id && !state.composerBusy && !state.resumeBusy);
+  function reviewButton() {
+    return el("button", {
+      class: "btn sm", type: "button", text: "Review new session",
+      attrs: { "data-connection-review": "true" },
+      on: { click: () => {
+        if (state.sessionSlots !== slots || state.composerBusy || state.resumeBusy) return;
+        prepareWorkLaunch(s.project_id, slots.composerInput.value, {
+          fromSession: true,
+          sourceProfile: {
+            harness: s.harness, preset: s.preset, model_connection: s.model_connection,
+            trust_mode: s.trust_mode, advisor: s.advisor, worktree: s.worktree,
+          },
+        });
+        navigateTo("#/work?launch=review");
+      } },
+    });
+  }
   if (info.blocked && info.reason && key !== "ended") {
-    const canReview = Boolean(s.project_id && !state.composerBusy && !state.resumeBusy);
     const next = canReview ? " A new session starts with just your unsent draft in this project." : "";
     slots.bannerSlot.append(notice("warn", info.reason + next, {
       title: "Model connection unavailable",
@@ -3326,21 +3347,7 @@ function renderSessionBanner() {
           class: "btn sm", type: "button", text: "Refresh",
           on: { click: () => refreshSessionConnection(slots) },
         }),
-        canReview ? el("button", {
-          class: "btn sm", type: "button", text: "Review new session",
-          attrs: { "data-connection-review": "true" },
-          on: { click: () => {
-            if (state.sessionSlots !== slots || state.composerBusy || state.resumeBusy) return;
-            prepareWorkLaunch(s.project_id, slots.composerInput.value, {
-              fromSession: true,
-              sourceProfile: {
-                harness: s.harness, preset: s.preset, model_connection: s.model_connection,
-                trust_mode: s.trust_mode, advisor: s.advisor, worktree: s.worktree,
-              },
-            });
-            navigateTo("#/work?launch=review");
-          } },
-        }) : null,
+        canReview ? reviewButton() : null,
       ],
     }));
   }
@@ -3369,9 +3376,20 @@ function renderSessionBanner() {
   } else {
     title = "The agent stopped";
     const reason = String(s.last_error || "").trim() || "The agent stopped unexpectedly.";
-    text = resumable
-      ? reason + " Resume to try again from where it stopped."
-      : reason + " It cannot be resumed, so start a new session to keep working.";
+    if (s.model_connection) {
+      text = reason;
+      if (resumable && !info.blocked) text += " Resume keeps this account. Check completed steps before sending again.";
+      if (!resumable) text += " This session cannot resume.";
+      if (canReview && !info.blocked) {
+        text += " To change accounts, review a new session with just your unsent draft.";
+        actions.push(reviewButton());
+      }
+      if (info.tools) text += " " + info.tools;
+    } else {
+      text = resumable
+        ? reason + " Resume to try again from where it stopped."
+        : reason + " It cannot be resumed, so start a new session to keep working.";
+    }
   }
   const box = notice(key === "failed" ? "danger" : "warn", text, { title, actions });
   box.setAttribute("data-banner-kind", key);
@@ -4238,7 +4256,7 @@ function renderSidePane() {
         ["Folder", el("span", { class: "mono", text: s.cwd || "—" })],
         ["Agent", harnessLabel(s.harness)],
         ["Preset", workPresetLabel(s) || "Default"],
-        ...(s.model_connection ? [["Model connection", sessionConnection().label]] : []),
+        ...(s.model_connection ? [["Model connection", sessionConnection().label], ["Tools", sessionConnection().tools]] : []),
         ["Trust", trustLabel(s.trust_mode)],
         ["Sandbox", sandboxText],
         ["Advisor", s.advisor ? "On" : "Off"],

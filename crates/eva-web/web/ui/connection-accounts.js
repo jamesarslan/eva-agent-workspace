@@ -22,11 +22,20 @@ function button(text, click, className = "btn sm") {
 // Never echo request or server error text from a credential operation.
 function accountProblem(err) {
   if (err?.code === "storage_unavailable") return "Eva could not access account storage. Check the system vault and try again.";
-  if (err?.code === "provider_unavailable") return "OpenRouter did not respond. Try again later.";
+  if (err?.code === "provider_unavailable") return "OpenRouter is unavailable. Try again later.";
+  if (err?.code === "provider_timeout") return "OpenRouter timed out. Check your connection and try again.";
+  if (err?.code === "provider_forbidden") return "OpenRouter denied access (403). Check your account permissions with OpenRouter.";
+  if (err?.code === "payment_required") return "OpenRouter requires payment (402). Check your credit and spending limits before retrying.";
   if (err?.code === "reconnect_required") return "OpenRouter declined this sign-in. Use a valid API key or start sign-in again.";
   if (err?.status === 409) return "This account changed or is no longer available. Refresh and try again.";
   if (err?.status === 404) return "This account or sign-in is no longer available. Refresh and try again.";
-  if (err?.status === 429) return "Too many attempts. Wait a moment before trying again.";
+  if (err?.code === "model_limited") {
+    const seconds = err.retryAfterSeconds;
+    const wait = seconds >= 3600 ? Math.ceil(seconds / 3600) + " h" :
+      seconds >= 60 ? Math.ceil(seconds / 60) + " min" : seconds + " s";
+    return "OpenRouter rate limit (429). Wait" + (seconds ? " at least " + wait : "") + " before retrying.";
+  }
+  if (err?.status === 429) return "Too many attempts. Wait before trying again.";
   if (err?.status === 400 || err?.status === 422) return "Check the account name and use a valid API key or a fresh sign-in code.";
   return "Could not confirm the change. Check your connection and refresh the accounts before trying again.";
 }
@@ -126,7 +135,9 @@ async function check(scope, account) {
     const result = await checkModelConnection(account.id);
     ok = result?.ok === true;
   } catch (err) {
-    if (err?.status === 429 || err?.status >= 500) problem = accountProblem(err);
+    if (err?.status === 402 || err?.status === 429 || err?.code === "provider_forbidden" || err?.status >= 500) {
+      problem = accountProblem(err);
+    }
   }
   const message = ok ? "OpenRouter accepted this API key." : account.managed
     ? "Check failed. Reconnect this account or try again."
