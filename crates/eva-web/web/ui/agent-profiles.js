@@ -79,7 +79,7 @@ async function chooseModel(scope, row, controls, trigger) {
     if (!active()) return;
     if (!Array.isArray(models) || !models.length) throw new Error();
     const select = el("select", { attrs: { "aria-label": "Model for " + row.label } });
-    select.style.maxWidth = "100%";
+    select.className = "profile-model-picker";
     select.add(new Option("Codex default", ""));
     for (const name of models) select.add(new Option(name, name));
     select.value = models.includes(row.model) ? row.model : "";
