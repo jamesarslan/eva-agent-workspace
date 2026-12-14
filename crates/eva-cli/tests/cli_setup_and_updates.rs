@@ -620,6 +620,39 @@ fn open_print_unreachable_and_loopback_health_launch() {
     }
 }
 
+fn await_browser_args(mut capture: impl FnMut() -> std::io::Result<String>) -> String {
+    let deadline = std::time::Instant::now() + DEFAULT_CMD_TIMEOUT;
+    loop {
+        match capture() {
+            Ok(text) if text.ends_with('\n') => return text,
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => panic!("read captured browser arguments: {err}"),
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "browser did not finish writing its arguments"
+        );
+        thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn detached_browser_capture_waits_for_written_arguments() {
+    // Reproduce the gap between creating and writing the capture on a busy runner.
+    let mut reads = [
+        Err(std::io::ErrorKind::NotFound.into()),
+        Ok(String::new()),
+        Ok("--app=".to_owned()),
+        Ok("--app=http://localhost/app/\n".to_owned()),
+    ]
+    .into_iter();
+    assert_eq!(
+        await_browser_args(|| reads.next().expect("read past a complete capture")),
+        "--app=http://localhost/app/\n"
+    );
+}
+
 #[test]
 fn open_app_launches_app_browser_or_falls_back_to_default() {
     let scratch = ScratchDir::new("open-app");
@@ -663,14 +696,9 @@ fn open_app_launches_app_browser_or_falls_back_to_default() {
     let app_doc: Value = serde_json::from_slice(&app_out.stdout).expect("valid open --app JSON");
     assert_eq!(app_doc["app_mode"], true);
     assert_eq!(app_doc["opened"], true);
-    // Give detached fake script a moment to finish writing.
-    for _ in 0..20 {
-        if captured_app.is_file() {
-            break;
-        }
-        thread::sleep(std::time::Duration::from_millis(25));
-    }
-    let args_text = fs::read_to_string(&captured_app).unwrap();
+    // A detached process can create its file before writing any bytes.
+    // Wait for the complete capture and still check every argument.
+    let args_text = await_browser_args(|| fs::read_to_string(&captured_app));
     assert_eq!(args_text.trim(), format!("--app={expected_url}"));
 
     // 2. Without any app-mode browser on PATH (only default opener): falls back and says so.
