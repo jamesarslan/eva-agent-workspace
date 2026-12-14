@@ -216,7 +216,16 @@ pub struct EvaDb {
 }
 
 impl EvaDb {
+    #[cfg(test)]
     pub fn open(path: PathBuf) -> Result<Self, String> {
+        Self::open_inner(path, None).map(|(db, _)| db)
+    }
+
+    pub fn open_daemon(data_dir: &std::path::Path) -> Result<(Self, (usize, usize)), String> {
+        Self::open_inner(data_dir.join("eva.db"), Some(data_dir))
+    }
+
+    fn open_inner(path: PathBuf, seeds: Option<&std::path::Path>) -> Result<(Self, (usize, usize)), String> {
         if let Some(p) = path.parent() {
             let _ = fs::create_dir_all(p);
         }
@@ -228,9 +237,9 @@ impl EvaDb {
             #[cfg(test)]
             first_delta: std::sync::Arc::new(tokio::sync::Notify::new()),
         };
-        db.init()?;
+        let counts = db.init(seeds)?;
         db.seed_defaults()?;
-        Ok(db)
+        Ok((db, counts))
     }
 
     /// Folder containing this database (`EVA_HOME` in production, or the test's temp folder).
@@ -253,8 +262,8 @@ impl EvaDb {
         self.open_conn()
     }
 
-    fn init(&self) -> Result<(), String> {
-        let conn = self.conn()?;
+    fn init(&self, seeds: Option<&std::path::Path>) -> Result<(usize, usize), String> {
+        let mut conn = self.conn()?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS dots (
                 id TEXT PRIMARY KEY,
@@ -337,8 +346,7 @@ impl EvaDb {
                     .map_err(|e| format!("Could not add chat {column}: {e}"))?;
             }
         }
-        crate::memory::init_memory_schema(&conn)?;
-        crate::memory::seed_default_core_state(&conn)?;
+        let counts = crate::memory::initialize_memory(&mut conn, seeds)?;
         crate::notes::init_schema(&conn)?;
         crate::runs::init_schema(&conn)?;
         // v0.9.4: `settings` (owner's run route) and `run_launches` (policy each launch used).
@@ -350,7 +358,7 @@ impl EvaDb {
         crate::work_sessions::init_schema(&conn)?;
         // Proof Ledger (verification proof bundles bound to candidate_sha).
         crate::proof_api::init_schema(&conn)?;
-        Ok(())
+        Ok(counts)
     }
 
     fn seed_defaults(&self) -> Result<(), String> {

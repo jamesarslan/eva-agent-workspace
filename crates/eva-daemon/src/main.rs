@@ -1308,7 +1308,13 @@ async fn api_import_seeds(State(st): State<AppState>, headers: HeaderMap) -> imp
         Ok(a) => a,
         Err(e) => return e.into_response(),
     };
-    let (sc, ac) = st.db.import_distilled_seeds(&default_data_dir());
+    let (sc, ac) = match st.db.import_distilled_seeds() {
+        Ok(counts) => counts,
+        Err(_) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "Couldn't import memory. No entries changed." })))
+                .into_response();
+        }
+    };
     st.db.append_audit(&actor, "import_distilled_seeds", &format!("core_state={sc} archive={ac}"));
     Json(json!({ "ok": true, "imported_core_state": sc, "imported_archive": ac })).into_response()
 }
@@ -1796,8 +1802,7 @@ async fn main() {
         eprintln!("Both [[lanes]] and [models] are set in eva.toml; using [[lanes]].");
     }
     let data_dir = default_data_dir();
-    let db_path = data_dir.join("eva.db");
-    let db = EvaDb::open(db_path.clone()).expect("failed initializing Eva SQLite DB");
+    let (db, (sc, ac)) = EvaDb::open_daemon(&data_dir).expect("failed initializing Eva SQLite DB");
     // The owner's model order (if any) is laid over the file before anything asks for the lanes.
     model_order::load_into(&cfg, &db);
     match activity::recover_interrupted(&db) {
@@ -1840,7 +1845,6 @@ async fn main() {
             Vec::new()
         }
     };
-    let (sc, ac) = db.import_distilled_seeds(&data_dir);
     db.append_audit(
         "eva-d",
         "boot",
