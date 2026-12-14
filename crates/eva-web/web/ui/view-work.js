@@ -3747,7 +3747,7 @@ function buildCommandBlock(reqId, command) {
             const again = state.sessionSlots && state.sessionSlots.pendingSlot.querySelector('[data-approval-show-all="' + cssEscape(reqId) + '"]');
             if (again) {
               again.focus({ preventScroll: true });
-              again.scrollIntoView({ block: "nearest" });
+              (again.closest(".work-approval-card") || again).scrollIntoView({ block: "nearest" });
             }
           },
         },
