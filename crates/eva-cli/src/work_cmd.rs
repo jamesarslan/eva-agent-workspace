@@ -19,12 +19,13 @@ use crate::daemon_client::{DaemonClient, DaemonError};
 use crate::{emit_error, out_line, print_json, Style};
 
 mod connections;
+pub(crate) mod profiles;
 
 static SUBMISSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Subcommand, Debug, Clone)]
 pub(crate) enum WorkAction {
-    /// List saved model accounts, local readiness and supported agents.
+    /// List saved model accounts and local coding agent sign-ins.
     Connections,
 
     /// Start a new persistent work session in a project.
@@ -84,7 +85,9 @@ pub(crate) struct WorkStartArgs {
     pub(crate) preset: Option<String>,
 
     /// Exact ID from `eva work connections`, or "default" for Agent default.
-    /// Omit to keep the project's saved account for the same agent.
+    /// Pair a vp_ ID with its matching --harness and --preset default.
+    /// Named accounts require Advisor off and a project without an OS sandbox.
+    /// Omit --connection to keep the project's saved account for the same agent.
     #[arg(long, value_name = "ID|default")]
     pub(crate) connection: Option<String>,
 
@@ -691,6 +694,8 @@ fn cmd_work_start(
         // Agent default is omitted from the daemon's serialized session.
         if id.is_empty()
             || sess.get("model_connection").map_or(Some(""), Value::as_str) != Some(expected)
+            || (eva_plugins::profiles::valid_id(expected)
+                && sess["harness"].as_str() != args.harness.map(HarnessArg::as_str))
         {
             return emit_error(
                 "Eva did not confirm the requested account. Check `eva work` before retrying.",

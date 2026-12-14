@@ -866,7 +866,8 @@ pub fn run_turn_recorded_with_options(
         rec.progress(stage, text, model);
     };
     let cancel = rec.cancel_flag();
-    let db = match db.for_turn(dot_id, thread_id, rec.id(), user_text, opts.latest_message_id) {
+    let engine = opts.chat_engine.unwrap_or_else(|| cfg.chat_engine_for(dot_id));
+    let db = match db.claim_turn(dot_id, thread_id, rec.id(), user_text, opts.latest_message_id, engine, opts.route.as_ref()) {
         Ok(scoped) => scoped,
         Err(e) => {
             rec.finish_failed(if e == crate::db::CHAT_CHANGED { &e } else { "Could not save this question." });

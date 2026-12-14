@@ -75,6 +75,13 @@ const ASSETS: &[(&str, Asset)] = &[
         },
     ),
     (
+        "css/agent-profiles.css",
+        Asset {
+            bytes: include_bytes!("../web/css/agent-profiles.css"),
+            content_type: "text/css; charset=utf-8",
+        },
+    ),
+    (
         "css/local.css",
         Asset {
             bytes: include_bytes!("../web/css/local.css"),
@@ -225,6 +232,13 @@ const ASSETS: &[(&str, Asset)] = &[
         "ui/model-connections.js",
         Asset {
             bytes: include_bytes!("../web/ui/model-connections.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/agent-profiles.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/agent-profiles.js"),
             content_type: "application/javascript; charset=utf-8",
         },
     ),

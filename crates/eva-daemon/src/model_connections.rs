@@ -1,5 +1,5 @@
 //! Explicit model connections. Only an OpenRouter API key and the free router are
-//! supported here. No vendor CLI profiles and no implicit provider substitution.
+//! supported by this bridge. Native CLI accounts have a separate launch path.
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::sync::{Arc, Mutex};
@@ -206,7 +206,8 @@ pub fn init(conn: &rusqlite::Connection) -> Result<()> {
             generation INTEGER NOT NULL DEFAULT 1
         );",
     )
-    .map_err(|_| STORAGE)
+    .map_err(|_| STORAGE)?;
+    crate::agent_profiles::init(conn)
 }
 
 trait Provider: Send + Sync {
@@ -327,8 +328,9 @@ impl Provider for OpenRouter {
 /// Each data directory owns its own opaque system-vault slots. The metadata
 /// table only stores names, immutable IDs and a revision for reconnect races.
 pub struct Accounts {
-    cfg: Arc<EvaConfig>,
-    db: EvaDb,
+    pub(crate) cfg: Arc<EvaConfig>,
+    pub(crate) db: EvaDb,
+    pub(crate) native_logins: crate::agent_profiles::Logins,
     vault: Arc<dyn Vault + Send + Sync>,
     provider: Arc<dyn Provider>,
     pending: Mutex<HashMap<String, Pending>>,
@@ -399,6 +401,7 @@ impl Accounts {
             cfg,
             db,
             vault: Arc::new(SystemVault::new()),
+            native_logins: Default::default(),
             provider: Arc::new(OpenRouter),
             pending: Mutex::default(),
             unavailable: Mutex::default(),
@@ -629,7 +632,8 @@ impl Accounts {
         } else {
             "FreeHand runs shell commands without asking. Eva plugins, including GitHub, are unavailable here."
         };
-        Ok(json!({"model_connections":entries,"connection_support":{
+        let vendor_profiles = crate::agent_profiles::list(&self.cfg, &self.db, &conn)?;
+        Ok(json!({"model_connections":entries,"vendor_profiles":vendor_profiles,"connection_support":{
             "omp":{"supported":omp,"detail":omp_reason},
             "freehand":{"supported":fh,"detail":freehand_reason}
         }}))
@@ -844,6 +848,7 @@ pub fn routes<S: Clone + Send + Sync + 'static>(s: Arc<Accounts>) -> Router<S> {
             delete(|State(s), h, Path(id), b| act(s, h, b, Action::Remove(id))),
         );
     Router::new()
+        .route("/api/local/agent-profiles", post(crate::agent_profiles::act))
         .route(
             "/api/local/model-connections",
             get(list).post(|State(s), h, b| act(s, h, b, Action::Add)),

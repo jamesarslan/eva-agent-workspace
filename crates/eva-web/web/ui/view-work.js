@@ -4,7 +4,9 @@ import { handoff, relayCard } from "./watch-sources.js";
 import { announce, clear, el, formatDateTime, shortRunTitle } from "./dom.js";
 import { chip, commandBox, empty, icon, kv, mark, notice, skeleton } from "./components.js";
 import { renderMarkdown } from "./markdown.js";
-import { hasModelConnections, manageAccountsLink, modelConnectionInfo, modelConnectionPicker } from "./model-connections.js";
+import {
+  hasModelConnections, hasSignIns, manageAccountsLink, modelConnectionInfo, modelConnectionPicker, signIns, usesSignIns,
+} from "./model-connections.js";
 import {
   answerWorkSessionQuestion,
   createWorkSession,
@@ -119,7 +121,6 @@ const state = {
   approvalBusy: new Map(),
   approvalError: new Map(),
   approvalConfirm: new Set(),
-  focusedCardIds: new Set(),
   composerBusy: false,
   composerError: "",
   composerDraft: "",
@@ -265,7 +266,7 @@ function profileSummary(profile) {
   if (!profile || typeof profile !== "object") return "";
   const parts = [harnessLabel(profile.harness)];
   if (profile.preset) parts.push(workPresetLabel(profile));
-  if (profile.model_connection) parts.push(modelConnectionInfo(state.presets, profile.harness, profile.model_connection).label);
+  if (profile.model_connection) parts.push(workConnectionInfo(state.presets, profile.harness, profile.model_connection).label);
   parts.push(trustLabel(profile.trust_mode));
   return parts.join(" · ");
 }
@@ -443,7 +444,6 @@ function resetSessionState(sessionId) {
   state.approvalBusy = new Map();
   state.approvalError = new Map();
   state.approvalConfirm = new Set();
-  state.focusedCardIds = new Set();
   state.composerBusy = false;
   state.composerError = "";
   if (!sameDraft) {
@@ -731,7 +731,7 @@ function sessionPreview(slots, s) {
   };
   fact("Agent", harnessLabel(s.harness));
   if (s.preset && s.preset !== "default") fact("Preset", workPresetLabel(s));
-  if (s.model_connection) fact("Connection", modelConnectionInfo(state.presets, s.harness, s.model_connection).label);
+  if (s.model_connection) fact("Connection", workConnectionInfo(state.presets, s.harness, s.model_connection).label);
   fact("Changes", s.sandbox_enabled ? "Sandboxed" : s.worktree ? "Host · worktree" : "Host");
   if (queue) fact("Queued", plural(queue, "message", "messages"));
   if (requests.length) fact("Waiting", plural(requests.length, "request", "requests"));
@@ -845,7 +845,7 @@ function buildProjectCard(project, sessions, filterId) {
     metaBits.push(el("span", { text: "Eva Native · " + access }));
   } else if (project.last_profile?.model_connection) {
     const profile = project.last_profile;
-    const info = modelConnectionInfo(state.presets, profile.harness, profile.model_connection);
+    const info = workConnectionInfo(state.presets, profile.harness, profile.model_connection, profile.trust_mode);
     access = info.tools;
     metaBits.push(el("span", {
       class: "work-project-account",
@@ -1299,6 +1299,97 @@ async function loadHubData({ silent = false, activity = false } = {}) {
   }
 }
 
+// Vendor sign-ins and OpenRouter connections use different readiness checks.
+// A saved ID stays selected even if the agent changes or the report is stale.
+const isSignIn = (id) => typeof id === "string" && id.startsWith("vp_");
+const supportsAccounts = (report) => hasSignIns(report) || hasModelConnections(report);
+
+function signInIssue(row) {
+  if (row.state === "busy") return "This account is being updated. Refresh when it finishes.";
+  if (row.state === "claude_update") return "Use Claude Code 2.1.268 or newer, then check the account in Models.";
+  if (row.installed !== true) return "Install " + harnessLabel(row.agent) + " on the computer running Eva.";
+  if (row.state === "changed") return "The sign-in changed. Restore the original account in Models.";
+  if (row.state === "multiple") return "Choose an OMP profile with one signed-in provider.";
+  if (row.ready !== true || (row.state && row.state !== "ready")) return "Check this sign-in in Models before continuing.";
+  return "";
+}
+
+function signInTools(agent, trust) {
+  let tools;
+  if (agent === "omp") tools = "OMP uses Eva’s approval rules. Extensions are off.";
+  else if (agent === "freehand") tools = "FreeHand runs commands without asking.";
+  else if (agent === "claude" && trust === "strict") tools = "Claude Code runs in plan mode.";
+  else if (agent === "codex" && trust === "strict") tools = "Codex runs in a read-only sandbox.";
+  else tools = harnessLabel(agent) + " manages tools and permissions.";
+  return tools;
+}
+
+function workConnectionInfo(report, harness, id, trust) {
+  if (!isSignIn(id)) return modelConnectionInfo(report, harness, id);
+  const row = signIns(report).find((p) => p.id === id);
+  const billing = row?.agent === "omp" ? "OMP profile" : row?.agent === "claude" ? "Claude account" : "ChatGPT account";
+  let reason = "";
+  if (!hasSignIns(report)) reason = "Could not verify the saved sign-in. Refresh to try again.";
+  else if (!row) reason = "The saved sign-in is missing. Choose another account or Agent default.";
+  else if (row.agent !== harness) reason = "This sign-in needs " + harnessLabel(row.agent) + ". Choose that agent or another account.";
+  else reason = signInIssue(row);
+  return {
+    row, reason, blocked: Boolean(reason),
+    label: row ? row.label + " · " + billing : hasSignIns(report) ? "Missing sign-in" : "Unverified sign-in",
+    tools: row && row.agent === harness ? signInTools(harness, trust) + " Eva plugins are unavailable here." : "",
+  };
+}
+
+function workConnectionPicker({ report, harness, value, trust, conflict, onChange }) {
+  const named = isSignIn(value);
+  const api = modelConnectionPicker({ report, harness, value: named ? "" : value, conflict, onChange });
+  if (!named && value && hasSignIns(report) && !["omp", "freehand"].includes(harness)) {
+    api.reason = "OpenRouter Free needs OMP or FreeHand. Choose another account or Agent default.";
+    api.hint.replaceChildren(api.reason + " ", manageAccountsLink("Manage in Models"));
+  }
+  if (!named && (!hasSignIns(report) || !usesSignIns(harness))) return api;
+  const info = named ? workConnectionInfo(report, harness, value, trust) : api;
+  const rows = signIns(report).filter((row) => row.agent === harness);
+  const id = "work-launch-connection";
+  const select = el("select", {
+    id,
+    attrs: { "aria-describedby": id + "-hint", "aria-invalid": info.blocked || conflict ? "true" : null },
+    on: { change: (event) => onChange(event.target.value) },
+  }, el("option", { value: "", text: "Agent default" }));
+  if (rows.length) {
+    select.append(el("optgroup", { label: harnessLabel(harness) + " sign-ins" }, rows.map((row) => {
+      const issue = signInIssue(row);
+      const source = row.existing ? "linked" : "separate";
+      return el("option", {
+        value: row.id, disabled: Boolean(issue),
+        text: row.label + " · " + source + (row.state === "busy" ? " (busy)" :
+          row.state === "claude_update" ? " (check version)" : issue ? " (needs attention)" : ""),
+      });
+    })));
+  }
+  const options = Array.from(api.select?.options || []).filter((o) => o.value && !isSignIn(o.value));
+  if (options.length && ["omp", "freehand"].includes(harness)) {
+    select.append(el("optgroup", { label: "OpenRouter Free", disabled: !api.supported }, options));
+  }
+  if (value && !Array.from(select.options).some((o) => o.value === value)) {
+    select.append(el("option", { value, text: info.label, disabled: true }));
+  }
+  select.value = value;
+  select.disabled = !value && !rows.length && !(api.supported && options.length);
+  if (value && !named) return { ...api, select };
+  const hint = el("span", {
+    class: "hint model-connection-hint" + (info.blocked || conflict ? " is-blocked" : ""),
+    id: id + "-hint", attrs: { "aria-live": "polite" },
+  });
+  if (named && info.row) {
+    hint.append(el("strong", { text: info.label }), info.row.existing ? " on the Eva host. " : " with a separate sign-in. ");
+  }
+  const note = named ? [info.reason || conflict, info.tools].filter(Boolean).join(" ")
+    : "Uses " + harnessLabel(harness) + "’s default sign-in and billing.";
+  hint.append(note + " ", manageAccountsLink(rows.length || value || options.length ? "Manage in Models" : "Add in Models"));
+  return { ...info, visible: true, select, hint };
+}
+
 // A named connection isolates model selection. Never make a project's existing
 // preset, sandbox, Advisor or trust settings disappear to make a pin fit.
 function connectionConflict(project, { harness, preset, advisor, trust_mode }) {
@@ -1322,7 +1413,7 @@ async function handleQuickStart(project) {
   try {
     const payload = { project_id: project.id };
     const profile = project.last_profile;
-    if (hasModelConnections(state.presets)) payload.model_connection = "";
+    if (supportsAccounts(state.presets)) payload.model_connection = "";
     if (profile?.model_connection) {
       const report = await fetchModelConnections().catch(() => null);
       if (state.hubSlots !== slots || state.mode !== "hub") return;
@@ -1331,7 +1422,7 @@ async function handleQuickStart(project) {
         renderHubIntoSlots();
         return;
       }
-      if (modelConnectionInfo(report, profile.harness, profile.model_connection).blocked ||
+      if (workConnectionInfo(report, profile.harness, profile.model_connection).blocked ||
           connectionConflict(project, profile)) {
         state.startingProjectId = "";
         renderHubIntoSlots();
@@ -1410,6 +1501,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   let selectedPreset = initProf?.harness === selectedHarness ? String(initProf.preset || "") : "";
   let connection = options?.model_connection ?? choice?.model_connection ?? initProf?.model_connection ?? "";
   let connectionReport = state.presets;
+  let explicitDefault = false;
   let refreshing = true;
   let savedTrust = initProf && initProf.trust_mode ? String(initProf.trust_mode).toLowerCase() : "";
   let selectedTrust = defaultTrust(savedTrust);
@@ -1442,6 +1534,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
           selectedHarness = String(choice?.harness || profile.harness || defaultHarness()).toLowerCase();
           selectedPreset = profile.harness === selectedHarness ? String(profile.preset || "") : "";
           connection = choice?.model_connection ?? profile.model_connection ?? "";
+          explicitDefault = false;
           savedTrust = String(profile.trust_mode || "").toLowerCase();
           advisorCheck.checked = advisor = Boolean(profile.advisor);
           worktreeCheck.checked = worktree = profile.worktree ?? Boolean(p?.active_sessions);
@@ -1542,10 +1635,11 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   }
 
   function syncConnection() {
-    const picker = modelConnectionPicker({
-      report: connectionReport, harness: selectedHarness, value: connection, conflict: conflict(),
+    const picker = workConnectionPicker({
+      report: connectionReport, harness: selectedHarness, value: connection, trust: selectedTrust, conflict: conflict(),
       onChange: (value) => {
         connection = value;
+        explicitDefault = !value;
         modelTouched = true;
         syncPresets();
       },
@@ -1562,7 +1656,10 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
         }));
       }
       connectionField.append(
-        el("label", { class: "field-label", htmlFor: picker.select.id, text: "Model connection" }),
+        el("label", {
+          class: "field-label", htmlFor: picker.select.id,
+          text: hasSignIns(connectionReport) || isSignIn(connection) ? "Account" : "Model connection",
+        }),
         picker.select,
       );
       connectionHint.append(picker.hint);
@@ -1578,6 +1675,19 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
         };
       });
       if (focused) picker.select.focus({ preventScroll: true });
+    }
+    // Describe the flags actually used by each CLI. OMP alone uses Eva's
+    // per-tool approval policy. Never alter the user's selected trust level.
+    const modes = trustModes();
+    for (const input of trustInputs) {
+      const mode = modes.find((m) => m.id === input.value);
+      if (!mode?.allowed) continue;
+      const copy = input.closest(".work-trust-option").querySelector(".work-trust-desc");
+      const native = isSignIn(connection) && picker.row?.agent === selectedHarness;
+      copy.textContent = native && selectedHarness !== "omp"
+        ? (selectedHarness === "freehand" && input.value !== "experienced_engineer"
+          ? "This sign-in needs Experienced engineer." : signInTools(selectedHarness, input.value))
+        : mode.description;
     }
     submitBtn.disabled = submitting || picker.blocked || Boolean(connection && (refreshing || conflict()));
   }
@@ -1599,7 +1709,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   function syncPresets() {
     clear(presetSelect);
     const list = presetsForHarness(selectedHarness);
-    if (connection && (selectedHarness === "omp" || selectedHarness === "freehand")) {
+    if (connection && usesSignIns(selectedHarness)) {
       if (!selectedPreset) selectedPreset = "default";
       if (!list.some((p) => p.name === "default")) list.unshift({ name: "default", label: "Default" });
       if (!list.some((p) => p.name === selectedPreset)) {
@@ -1756,7 +1866,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   });
   const promptInput = el("textarea", {
     id: "work-launch-prompt",
-    rows: 3,
+    rows: 2,
     value: initialPrompt,
     placeholder: "Describe the task, constraints and how to verify it…",
     attrs: { "aria-keyshortcuts": "Control+Enter Meta+Enter" },
@@ -1788,7 +1898,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
         submit: async (ev) => {
           ev.preventDefault();
           if (submitting || submitBtn.disabled || conflict() ||
-              modelConnectionInfo(connectionReport, selectedHarness, connection).blocked) return;
+              workConnectionInfo(connectionReport, selectedHarness, connection).blocked) return;
           const p = findProject();
           if (!p) {
             clear(errorSlot);
@@ -1811,13 +1921,13 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
             };
             const promptText = promptInput.value.trim();
             if (promptText) payload.prompt = promptText;
-            if (connection || hasModelConnections(connectionReport) || p.last_profile?.model_connection) {
+            if (connection || explicitDefault || supportsAccounts(connectionReport) || p.last_profile?.model_connection) {
               payload.model_connection = connection;
             }
             if (connection) {
               connectionReport = await fetchModelConnections().catch(() => null);
               if (state.openDialog !== dialog || !dialog.open) return;
-              const info = modelConnectionInfo(connectionReport, selectedHarness, connection);
+              const info = workConnectionInfo(connectionReport, selectedHarness, connection);
               if (info.blocked) throw new Error(info.reason);
             }
             const res = await createWorkSession(payload);
@@ -2109,7 +2219,11 @@ function mountSessionShell(host) {
   const titleEl = el("h1", { class: "work-session-title", text: "Work session" });
   const metaSlot = el("div", { class: "work-session-meta" });
   const headErrorSlot = el("div", { class: "work-head-error", attrs: { role: "alert" } });
-  const bannerSlot = el("div", { class: "work-session-banner", attrs: { "data-work-session-banner": "true" } });
+  const bannerSlot = el("div", {
+    class: "work-session-banner", tabIndex: -1,
+    attrs: { "data-work-session-banner": "true", role: "region", "aria-label": "Session notice" },
+  });
+  const nextSlot = el("div", { class: "work-next-session" });
 
   const interruptBtn = el("button", {
     class: "btn sm",
@@ -2233,12 +2347,13 @@ function mountSessionShell(host) {
   });
   const reviewBtn = el("button", {
     type: "button", class: "btn sm", hidden: true,
+    attrs: { "data-work-review": "true" },
     on: {
       click: () => {
-        const card = pendingSlot.firstElementChild;
-        if (!card) return;
+        // Only move keyboard focus to a decision when the operator chooses Review.
+        const card = pendingSlot.firstElementChild || bannerSlot;
         card.tabIndex = -1;
-        card.scrollIntoView({ block: "center" });
+        card.scrollIntoView({ block: "start" });
         card.focus({ preventScroll: true });
       },
     },
@@ -2247,18 +2362,20 @@ function mountSessionShell(host) {
     type: "button", class: "btn sm", text: "Reconnect", hidden: true,
     on: { click: () => startSessionStream(state.sessionId) },
   });
+  const composerActions = el(
+    "div",
+    { class: "work-composer-actions" },
+    composerHint,
+    el("div", { class: "work-composer-btns" }, stopBtn, steerBtn, sendBtn),
+  );
   const composer = el(
     "div",
     { class: "work-composer", attrs: { "data-work-composer": "true" } },
     el("div", { class: "work-monitor" }, stage, reviewBtn, retryBtn, latestBtn),
     queueBar,
     composerInput,
-    el(
-      "div",
-      { class: "work-composer-actions" },
-      composerHint,
-      el("div", { class: "work-composer-btns" }, stopBtn, steerBtn, sendBtn),
-    ),
+    composerActions,
+    nextSlot,
     composerErrorEl,
   );
 
@@ -2299,7 +2416,7 @@ function mountSessionShell(host) {
     el(
       "div",
       { class: "work-main-col" },
-      el("div", { class: "work-stream-col" }, earlierSlot, timelineSlot, pendingSlot, composer),
+      el("div", { class: "work-stream-col" }, earlierSlot, timelineSlot, pendingSlot, bannerSlot, composer),
     ),
     sidePane,
   );
@@ -2320,7 +2437,6 @@ function mountSessionShell(host) {
       metaSlot,
       headErrorSlot,
     ),
-    bannerSlot,
     layout,
   );
 
@@ -2340,6 +2456,7 @@ function mountSessionShell(host) {
     metaSlot,
     headErrorSlot,
     bannerSlot,
+    nextSlot,
     interruptBtn,
     endBtn,
     drawerBtn,
@@ -2349,6 +2466,7 @@ function mountSessionShell(host) {
     pendingSlot,
     queueBar,
     composerInput,
+    composerActions,
     composerHint,
     stopBtn,
     steerBtn,
@@ -3257,7 +3375,9 @@ function renderSessionHeader() {
       bits.push(el("span", { text: s.project_name }));
     }
     bits.push(el("span", { text: harnessLabel(s.harness) }));
-    if (s.preset) bits.push(el("span", { text: workPresetLabel(s) }));
+    if (s.preset && !(isSignIn(s.model_connection) && s.preset === "default")) {
+      bits.push(el("span", { text: workPresetLabel(s) }));
+    }
     if (s.model_connection) bits.push(manageAccountsLink(sessionConnection().label));
     bits.push(el("span", { text: trustLabel(s.trust_mode) }));
     bits.push(el("span", { text: s.sandbox_enabled ? "Sandboxed" : "Host" }));
@@ -3289,7 +3409,7 @@ function renderSessionHeader() {
 function sessionConnection() {
   const slots = state.sessionSlots;
   const session = state.session;
-  const info = modelConnectionInfo(slots?.connections, session?.harness, session?.model_connection);
+  const info = workConnectionInfo(slots?.connections, session?.harness, session?.model_connection, session?.trust_mode);
   if (info.blocked && slots?.connections === undefined) {
     info.label = "Checking account…";
     info.reason = "";
@@ -3304,17 +3424,29 @@ async function refreshSessionConnection(slots) {
   slots.connectionRequest = request;
   const report = await fetchModelConnections().catch(() => null);
   if (state.sessionSlots !== slots || state.mode !== "session" || slots.connectionRequest !== request) return false;
+  // An account notice can arrive after the initial scroll and push the draft offscreen.
+  const atTail = isNearBottom();
   slots.connections = report;
   renderSessionHeader();
   renderSidePane();
   syncComposerButtons();
+  if (atTail) scrollToBottom();
   return true;
+}
+
+// A final check in the agent can change the sign-in after the inventory
+// preflight. Keep both actions busy until the updated account is visible.
+async function refreshRejectedSignIn(slots, err) {
+  if (state.sessionSlots !== slots || !isSignIn(state.session?.model_connection) ||
+      !["driver_start_failed", "model_unavailable"].includes(err?.code)) return false;
+  return await refreshSessionConnection(slots) && sessionConnection().blocked;
 }
 
 function renderSessionBanner() {
   const slots = state.sessionSlots;
   if (!slots) return;
   clear(slots.bannerSlot);
+  clear(slots.nextSlot);
   const s = state.session;
   if (!s) return;
   const key = statusInfo(s.status).key;
@@ -3337,7 +3469,47 @@ function renderSessionBanner() {
       } },
     });
   }
-  if (info.blocked && info.reason && key !== "ended") {
+  if (key === "ended") {
+    const draft = slots.composerInput.value.trim();
+    slots.nextSlot.append(
+      el("p", { text: draft && canReview
+        ? "Read-only. A new session starts with just your unsent draft."
+        : "Read-only. A new session starts without this conversation." }),
+      canReview ? reviewButton() : el("a", { class: "btn sm", href: "#/work", text: "Back to Work" }),
+    );
+    return;
+  }
+  if (isSignIn(s.model_connection) && (info.blocked || key === "failed" || key === "interrupted")) {
+    if (info.blocked && !info.reason) return;
+    const stopped = key === "failed" || key === "interrupted";
+    const resumable = isResumable(s);
+    const actions = [];
+    if (resumable) actions.push(el("button", {
+      class: "btn sm primary", type: "button", disabled: info.blocked || state.resumeBusy || state.composerBusy,
+      text: state.resumeBusy || state.composerBusy ? "Resuming…" : "Resume",
+      attrs: { "data-session-resume": "true" }, on: { click: handleResumeSession },
+    }));
+    if (info.blocked) actions.push(el("button", {
+      class: "btn sm", type: "button", text: "Refresh", on: { click: () => refreshSessionConnection(slots) },
+    }));
+    if (canReview) actions.push(reviewButton());
+    actions.push(manageAccountsLink("Models"));
+    const text = [
+      key === "failed" && s.last_error, info.reason,
+      stopped && !resumable && "This conversation cannot resume.",
+      resumable && !info.blocked && "Resume keeps this sign-in. Check completed steps first.",
+      canReview && "Only your draft goes to a new session.",
+    ].filter(Boolean).join(" ");
+    const title = info.blocked ? "Check the selected sign-in" :
+      key === "interrupted" ? "Eva restarted" : resumable ? "Review before resuming" : "Session stopped";
+    const box = notice(key === "failed" ? "danger" : "warn", text, { title, actions });
+    box.classList.add("work-account-status");
+    if (stopped) box.setAttribute("data-banner-kind", key);
+    if (state.resumeError && !info.blocked) box.append(el("p", { class: "work-banner-error", text: state.resumeError }));
+    slots.bannerSlot.append(box);
+    return;
+  }
+  if (info.blocked && info.reason) {
     const next = canReview ? " A new session starts with just your unsent draft in this project." : "";
     slots.bannerSlot.append(notice("warn", info.reason + next, {
       title: "Model connection unavailable",
@@ -3439,7 +3611,10 @@ function buildCommandBlock(reqId, command) {
             else state.expandedCommands.add(reqId);
             renderPendingCards({ force: true });
             const again = state.sessionSlots && state.sessionSlots.pendingSlot.querySelector('[data-approval-show-all="' + cssEscape(reqId) + '"]');
-            if (again) again.focus({ preventScroll: true });
+            if (again) {
+              again.focus({ preventScroll: true });
+              again.scrollIntoView({ block: "nearest" });
+            }
           },
         },
       }),
@@ -3941,33 +4116,6 @@ function pendingSignature() {
   return qPart + "##" + aPart;
 }
 
-function maybeFocusNewPendingCard() {
-  const slots = state.sessionSlots;
-  if (!slots) return;
-  if (slots.composerInput.value.trim()) return;
-  const active = document.activeElement;
-  if (active === slots.composerInput) return;
-  if (active && slots.pendingSlot.contains(active)) return;
-
-  for (const a of state.pendingApprovals) {
-    if (!state.focusedCardIds.has(a.request_id)) {
-      state.focusedCardIds.add(a.request_id);
-      const card = slots.pendingSlot.querySelector('[data-approval-id="' + cssEscape(a.request_id) + '"]');
-      if (card) card.focus({ preventScroll: true });
-      return;
-    }
-  }
-  for (const q of state.pendingQuestions) {
-    if (!state.focusedCardIds.has(q.request_id)) {
-      state.focusedCardIds.add(q.request_id);
-      const card = slots.pendingSlot.querySelector('[data-question-id="' + cssEscape(q.request_id) + '"]');
-      const target = card && card.querySelector("input:not([disabled]), select, textarea, button[data-question-option]");
-      if (target) target.focus({ preventScroll: true });
-      return;
-    }
-  }
-}
-
 function renderPendingCards({ force = false } = {}) {
   const slots = state.sessionSlots;
   if (!slots) return;
@@ -3984,7 +4132,6 @@ function renderPendingCards({ force = false } = {}) {
     slots.pendingSlot.append(buildQuestionCard(q));
   }
   syncComposerButtons();
-  maybeFocusNewPendingCard();
 }
 
 function renderQueueChips() {
@@ -4048,8 +4195,8 @@ function syncMonitor() {
   }
   slots.stage.dataset.tone = pending || state.streamError || state.reconnecting ? "warn"
     : state.connected && isLiveSession(s) ? "live" : "idle";
-  slots.reviewBtn.hidden = !pending;
-  const review = "Review (" + pending + ")";
+  slots.reviewBtn.hidden = !pending && !slots.bannerSlot.childElementCount;
+  const review = pending ? "Review (" + pending + ")" : "See issue";
   if (slots.reviewBtn.textContent !== review) slots.reviewBtn.textContent = review;
   slots.retryBtn.hidden = !state.streamError;
 }
@@ -4073,6 +4220,8 @@ function syncComposerButtons() {
     state.pendingQuestions.length > 0 || state.pendingApprovals.some((a) => !a.irreversible);
 
   slots.composerInput.disabled = closed || state.composerBusy || state.resumeBusy;
+  slots.composerInput.hidden = ended && !hasText;
+  slots.composerActions.hidden = ended;
   slots.composerInput.placeholder = ended
     ? "This session has ended."
     : closed
@@ -4107,10 +4256,10 @@ function syncComposerButtons() {
   slots.stopBtn.hidden = !busy || !canInterrupt;
   slots.stopBtn.disabled = Boolean(state.headerActionBusy);
 
-  if (ended) {
-    slots.composerHint.textContent = "Start a new session from Work to keep going.";
-  } else if (closed) {
+  if (closed) {
     slots.composerHint.textContent = "";
+  } else if (blocked && isSignIn(s.model_connection)) {
+    slots.composerHint.textContent = "Check your sign-in in Models before sending.";
   } else if (resumable) {
     slots.composerHint.textContent = "Sending a message resumes the session first.";
   } else if (busy) {
@@ -4775,11 +4924,12 @@ async function handleComposerSubmit(mode) {
     if (isLiveSession(state.session) && !state.streamAbort) startSessionStream(state.sessionId);
     slots.composerInput.focus({ preventScroll: true });
   } catch (err) {
+    const blocked = await refreshRejectedSignIn(slots, err);
     if (state.sessionSlots !== slots) return;
     state.composerBusy = false;
-    state.composerError = (err && err.message) || "Could not send the message.";
+    state.composerError = blocked ? "" : (err && err.message) || "Could not send the message.";
     syncComposerButtons();
-    if (resuming) renderSessionBanner();
+    if (resuming || blocked) renderSessionBanner();
   }
 }
 
@@ -4803,9 +4953,10 @@ async function handleResumeSession() {
     await loadSessionData(state.sessionId, { quiet: true });
     if (slots === state.sessionSlots) slots.composerInput.focus({ preventScroll: true });
   } catch (err) {
+    const blocked = await refreshRejectedSignIn(slots, err);
     if (state.sessionSlots !== slots) return;
     state.resumeBusy = false;
-    state.resumeError = (err && err.message) || "Could not resume the session.";
+    state.resumeError = blocked ? "" : (err && err.message) || "Could not resume the session.";
     if (err && (err.code === "not_resumable" || err.code === "session_ended")) {
       await loadSessionData(state.sessionId, { quiet: true });
       if (slots !== state.sessionSlots) return;

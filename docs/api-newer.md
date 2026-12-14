@@ -1944,7 +1944,7 @@ Revokes one specific allowance (when `allow_key` is given) or clears all session
 
 ## Persistent Work Sessions, Presets, and Chat Stop
 
-Feature flags: `work_sessions`, `chat_stop`, `model_connections` (named accounts).
+Feature flags: `work_sessions`, `chat_stop`, `model_connections` (API connections), `agent_profiles` (agent sign-ins).
 
 - `GET /api/local/presets` — returns secret-free OMP `modelPresets` & capabilities, FreeHand connections & existence-only readiness, live OS sandbox backend detection (`bubblewrap`, `seatbelt`, or `unavailable`), and `trust_modes` (see [Trust modes](#trust-modes)).
 - `GET /api/local/work-hub` — returns aggregated `needs_you` items, projects (with `sandbox_enabled`, git branch/dirty status, and saved profile), and active/recent sessions.
@@ -1961,6 +1961,26 @@ Feature flags: `work_sessions`, `chat_stop`, `model_connections` (named accounts
 - `POST /api/local/work-sessions/{id}/approval/{request_id}` — decides a pending tool approval (`allow`, `allow_session`, or `deny`). `allow_session` lets later calls of the same tool run without asking when nothing in them is risky; risky and irreversible steps still ask. Eva answers OMP with its one-time option either way, so OMP keeps sending every call to Eva.
 - `POST /api/local/work-sessions/{id}/end` — cleanly terminates the session.
 - `POST /api/dots/{dot_id}/stop` — cancels an active streamed Chat turn on the server (`chat_stop`).
+
+### Agent sign-ins and chat destinations
+
+Use the `agent_profiles` capability to detect this interface. The local owner can read `vendor_profiles` in `GET /api/local/model-connections`. Each row includes an opaque `id`, display `label`, `agent`, `existing`, `installed`, `ready`, `in_use`, `state`, `detail`, `billing` and `checked_at`. An OMP row includes its profile name. The optional `program_id` is a local installation comparison tag for the CLI. Never use it to start a program. Listing reports the last check and current lock state. The `chat_allowed` field reports whether the platform and current safety level permit this agent in Chat. Require both `ready` and `chat_allowed`. The server rechecks both at send time. Shared readers can be ready and in use together. An exclusive sign-in or edit temporarily sets `state` to `busy` and `ready` to false.
+
+Send one JSON object with an `action` to `POST /api/local/agent-profiles`. The owner check applies to each request. Responses use `Cache-Control: no-store`. Keep the short-lived challenge and request ID on the sign-in screen only.
+
+| Action | Additional fields | Result |
+| --- | --- | --- |
+| `add` | `agent` (codex, claude, omp or freehand), `label`, optional `existing` or OMP `profile` | `profile` with a new ID. A named OMP profile links an existing sign-in. |
+| `check` | `id` | Updated `profile`. Check `ready` before using it. |
+| `remove` | `id` | `removed: true`. Leaves vendor files and chat history intact. |
+| `sign_in` | New Codex profile `id`, `method` of `browser` or `device` | `request_id`, `method`, `url`, `expires_in` in seconds and a `user_code` for device sign-in only. |
+| `poll` or `cancel` | `request_id` from the same owner | `state` is `pending`, `cancelled` or `complete`. A completed request includes the checked profile. Expired requests return 410. |
+
+For a Work session send the exact profile ID as `model_connection` with its matching harness and the default preset. See [agent requirements](agent-sign-ins.md).
+
+For Chat use `POST /api/dots/{id}/chat/routed` or the streaming variant `/chat/routed/stream`. Provide `X-Eva-Latest-Message-Id` with the last saved message ID for this thread (0 if empty). Include the usual `message`, `thread_id` and `chat_engine` fields and a `route` object. Set `route.agent` to the same engine, `route.profile_id` to the exact profile ID or `default`, and `route.confirm_history` to a boolean. Only set it to true after the user has reviewed a change of destination.
+
+A stale conversation, missing confirmation or oversized transfer stops before saving the question. Preserve the draft for `chat_changed` or `chat_route`, including an error event on a stream. Refresh the conversation and ask the user to review it again. A routed client must never retry through the legacy endpoint. The server rejects unqualified messages on a thread whose last question selected a named account.
 
 ### Named model connections
 

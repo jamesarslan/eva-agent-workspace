@@ -1,0 +1,239 @@
+// Synthetic loopback preview. Never open a provider link or use the system clipboard.
+(async () => {
+  const original = window.fetch;
+  const $ = selector => document.querySelector(selector);
+  const card = () => $("#agent-profiles");
+  const modal = () => $("#agent-profile-dialog[open]");
+  const row = name => [...card().querySelectorAll(".row")].find(node => node.querySelector(".row-title").textContent === name);
+  const btn = (root, text) => [...root.querySelectorAll("button")].find(b => b.textContent === text);
+  const click = text => btn(modal(), text).click();
+  const check = (ok, message) => { if (!ok) throw new Error(message); };
+  const wait = async (probe, message) => {
+    const end = performance.now() + 8000;
+    while (!probe()) {
+      if (performance.now() > end) throw new Error(message);
+      await new Promise(resolve => requestAnimationFrame(resolve));
+    }
+  };
+  const settled = () => card() && !card().inert && !modal();
+  const noOverflow = () => {
+    for (const n of [document.documentElement, card(), modal()?.querySelector(".dialog-body")]) {
+      if (n) check(n.scrollWidth <= n.clientWidth + 1, "horizontal overflow");
+    }
+  };
+  const json = (body, status = 200) => Response.json(body, { status });
+  const result = (agent, label, n, existing = false, state = "saved") => ({
+    id: "vp_" + String(n).padStart(32, "0"), agent, label, existing, state,
+    ready: state === "ready", installed: true, in_use: false,
+    billing: agent === "omp" ? "OMP profile" : agent === "claude" ? "Claude account" : "ChatGPT account",
+  });
+  const codex = result("codex", "Studio", 1);
+  const rows = [codex, result("claude", "Notes", 2),
+    { ...result("freehand", "Active", 3, true, "ready"), in_use: true },
+    { ...result("claude", "Older", 4, false, "claude_update"),
+      detail: "Use Claude Code 2.1.268 or newer and check again." },
+    { ...result("codex", "Updating", 5, false, "busy"), in_use: true }];
+  const sent = [], cancelled = [];
+  let old = true, copied = "", polls = 0, attempt = 0, release, gate, invalid, expires, failed, unexpected = false;
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
+    writeText: async value => { copied = value; },
+  } });
+  const code = "TEST-1234";
+  const requestId = () => String(attempt).padStart(32, "a");
+  const noChallenge = () => {
+    const visible = [document.body.innerText, location.href, JSON.stringify(localStorage), JSON.stringify(sessionStorage)].join(" ");
+    check(!visible.includes(code) && !visible.includes(requestId()) && !visible.includes("sample-error") &&
+      !document.querySelector("#agent-profile-dialog a"), "sign-in details survived the dialog");
+  };
+  window.fetch = async (input, init = {}) => {
+    const u = new URL(input.url || input, location.href);
+    if (u.origin !== location.origin) throw new Error("external request");
+    if (u.pathname === "/api/local/model-connections" && init.method === "GET") {
+      return json({ model_connections: [], connection_support: {}, ...(old ? {} : { vendor_profiles: rows }) });
+    }
+    if (u.pathname !== "/api/local/agent-profiles") {
+      if ((init.method || "GET") !== "GET") {
+        unexpected = true;
+        throw new Error("unexpected write");
+      }
+      return original.call(window, input, init);
+    }
+    if (u.search || init.method !== "POST" || init.redirect !== "error") unexpected = true;
+    const body = JSON.parse(init.body);
+    sent.push(body);
+    const target = rows.find(p => p.id === body.id);
+    switch (body.action) {
+      case "add": {
+        const profile = result(body.agent, body.label, rows.length + 1, body.existing);
+        if (body.agent === "omp") profile.profile = body.profile || (body.existing ? "default" : "eva-" + profile.id.slice(3));
+        rows.push(profile);
+        return json({ profile });
+      }
+      case "check":
+        target.state = target.existing ? "changed" : "ready";
+        target.ready = !target.existing;
+        return json({ profile: target });
+      case "remove":
+        rows.splice(rows.indexOf(target), 1);
+        return json({ removed: true });
+      case "sign_in":
+        if (target !== codex) unexpected = true;
+        attempt++;
+        if (gate) await gate;
+        return json({ method: body.method, request_id: requestId(), expires_in: expires || 600,
+          url: invalid ? "https://example.com/invalid" : "https://auth.openai.com/codex/device",
+          ...(body.method === "device" ? { user_code: code } : {}) });
+      case "poll":
+        if (body.request_id !== requestId()) unexpected = true;
+        if (failed) return json({ code: "agent_profile", error: "sample-error" }, 504);
+        if (++polls === 1) return json({ state: "pending" });
+        Object.assign(codex, { ready: true, state: "ready" });
+        return json({ state: "complete", profile: codex });
+      case "cancel":
+        cancelled.push(body.request_id);
+        return json({ state: "cancelled" });
+      default:
+        unexpected = true;
+        return json({ error: "sample-error" }, 400);
+    }
+  };
+  const start = method => {
+    btn(row("Studio"), "Sign in").click();
+    click(method);
+  };
+  try {
+    location.hash = "#/models";
+    await wait(settled, "older daemon");
+    check(card().hidden, "older host showed unsupported sign-ins");
+    old = false;
+    location.hash = "#/settings";
+    await wait(() => !card(), "left Models");
+    location.hash = "#/models";
+    await wait(() => settled() && row("Studio"), "accounts loaded");
+    check(!btn(row("Active"), "Sign in") && btn(row("Active"), "Check").disabled &&
+      btn(row("Active"), "Remove").disabled, "allowed an in-use account to change");
+    check(row("Active").innerText.includes("In use") && row("Updating").innerText.includes("Busy") &&
+      !btn(row("Updating"), "Sign in") && btn(row("Updating"), "Check").disabled &&
+      btn(row("Updating"), "Remove").disabled, "account changes looked like an active session");
+    check(!btn(row("Older"), "Sign in") && !btn(row("Older"), "Check").disabled &&
+      row("Older").innerText.includes("Check version") && row("Older").innerText.includes("2.1.268"),
+      "older Claude Code sent the user back to sign-in");
+    check(card().innerText.includes("OpenRouter") && card().innerText.includes("limits"), "missing plan guidance");
+    noOverflow();
+    $("#agent-profile-add").click();
+    $("#agent-profile-label").value = "Unsaved";
+    click("Cancel");
+    check(!modal() && sent.length === 0, "cancel saved a draft");
+    $("#agent-profile-add").click();
+    check(!$("#agent-profile-label").value, "reopened a private draft");
+    const agent = modal().querySelector("select");
+    agent.value = "freehand";
+    agent.dispatchEvent(new Event("change"));
+    check(btn(modal(), "Save profile").disabled && modal().innerText.includes("already linked"), "duplicate native account");
+    agent.value = "omp";
+    agent.dispatchEvent(new Event("change"));
+    $("#agent-profile-label").value = "Personal";
+    $("#agent-omp-profile").value = "../invalid";
+    click("Save profile");
+    check(!sent.length && modal().querySelector("[role=alert]").textContent, "accepted a path");
+    $("#agent-omp-profile").value = "daily";
+    noOverflow();
+    click("Save profile");
+    await wait(() => settled() && row("Personal"), "saved existing OMP");
+    check(sent[0].existing && sent[0].profile === "daily" && row("Personal").innerText.includes("daily") &&
+      !btn(row("Personal"), "Sign in"),
+      "changed existing sign-in");
+    btn(row("Personal"), "Check").click();
+    await wait(() => settled() && row("Personal").textContent.includes("Account changed"), "changed identity");
+    $("#agent-profile-add").click();
+    const field = modal().querySelector("select");
+    field.value = "omp";
+    field.dispatchEvent(new Event("change"));
+    $("#agent-omp-profile").value = "daily";
+    click("New profile");
+    $("#agent-profile-label").value = "Separate";
+    click("Save profile");
+    await wait(() => settled() && row("Separate"), "saved new OMP");
+    check(sent.length === 3 && !sent[2].existing && !("profile" in sent[2]), "leaked existing OMP profile");
+    btn(row("Notes"), "Sign in").click();
+    noOverflow();
+    click("Copy");
+    check(copied === "eva accounts login " + rows[1].id && !modal().querySelector("a"), "wrong agent login command");
+    click("Check");
+    await wait(() => settled() && row("Notes").textContent.includes("Checked"), "CLI sign-in check");
+    btn(row("Notes"), "Remove").click();
+    click("Cancel");
+    check(row("Notes") && !sent.some(b => b.action === "remove"), "removed without confirmation");
+    btn(row("Notes"), "Remove").click();
+    click("Remove profile");
+    await wait(() => settled() && !row("Notes"), "remove");
+    start("Browser");
+    await wait(() => modal()?.querySelector("a"), "browser challenge");
+    const link = modal().querySelector("a");
+    check(link.target === "_blank" && link.rel.includes("noreferrer") && !modal().innerText.includes(code) &&
+      sent.at(-1).method === "browser", "unsafe browser action");
+    click("Cancel sign-in");
+    await wait(() => settled() && cancelled.includes(requestId()), "browser cancellation");
+    noChallenge();
+    invalid = true;
+    start("Device code");
+    await wait(() => settled() && cancelled.includes(requestId()), "invalid provider link not discarded");
+    invalid = false;
+    noChallenge();
+    expires = 0.1;
+    start("Device code");
+    await wait(() => settled() && cancelled.includes(requestId()), "expiry");
+    expires = 0;
+    noChallenge();
+    failed = true;
+    start("Device code");
+    await wait(() => settled() && card().innerText.includes("did not respond"), "failed terminal poll");
+    check(!cancelled.includes(requestId()), "cancelled an already consumed flow");
+    failed = false;
+    noChallenge();
+    start("Device code");
+    await wait(() => modal()?.innerText.includes(code), "device challenge");
+    noOverflow();
+    check(sent.at(-1).method === "device" && !JSON.stringify(localStorage).includes(code) &&
+      !JSON.stringify(sessionStorage).includes(code), "persisted a device code");
+    await wait(() => settled() && row("Studio").innerText.includes("Checked"), "poll and finish");
+    check(polls === 2 && !cancelled.includes(requestId()), "wrong poll or completion");
+    noChallenge();
+    codex.ready = false;
+    codex.state = "sign_in";
+    card().querySelector('[aria-label="Refresh agent sign-ins"]').click();
+    await wait(() => settled() && btn(row("Studio"), "Sign in"), "reload");
+    gate = new Promise(resolve => { release = resolve; });
+    start("Device code");
+    click("Cancel sign-in");
+    $("#agent-profile-add").click();
+    check(card().inert && !modal(), "second action overlapped cancellation");
+    gate = null;
+    release();
+    await wait(() => settled() && cancelled.includes(requestId()), "could not cancel pending challenge");
+    noChallenge();
+    gate = new Promise(resolve => { release = resolve; });
+    start("Device code");
+    location.hash = "#/settings";
+    await wait(() => !modal() && !card(), "navigate away while starting");
+    gate = null;
+    release();
+    await wait(() => cancelled.includes(requestId()), "late start not cancelled");
+    noChallenge();
+    location.hash = "#/models";
+    await wait(() => settled() && row("Studio"), "return");
+    start("Device code");
+    await wait(() => modal()?.innerText.includes(code), "device start before sign out");
+    $("#signout-btn").click();
+    await wait(() => cancelled.includes(requestId()) && !modal(), "cancel on sign out");
+    noChallenge();
+    check(!unexpected && cancelled.length === 6 && new Set(cancelled).size === cancelled.length,
+      "unexpected write or duplicate cancellation");
+    return "ok";
+  } catch (error) {
+    return error.stack || error.message;
+  } finally {
+    release?.();
+    window.fetch = original;
+  }
+})()

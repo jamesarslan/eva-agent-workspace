@@ -53,6 +53,7 @@ const ACP_CANCEL_GRACE: Duration = Duration::from_secs(2);
 /// Runtime context for running a FreeHand chat turn.
 #[derive(Clone, Default)]
 pub struct FreehandTurnContext {
+    pub(crate) selected: Option<Arc<crate::agent_profiles::Selected>>,
     pub chat_mode: Option<String>,
     pub local_mcp_url: Option<String>,
     pub api_bearer: Option<Arc<str>>,
@@ -2570,6 +2571,7 @@ fn write_json_line(stdin: &mut impl Write, val: &Value) -> Result<(), String> {
 #[allow(clippy::too_many_arguments)]
 fn run_acp_turn(
     bin: &Path,
+    selected: Option<&crate::agent_profiles::Selected>,
     launch: &PreparedLaunch,
     ws_path: &Path,
     dot_id: &str,
@@ -2585,6 +2587,12 @@ fn run_acp_turn(
     cancel: &AtomicBool,
 ) -> Result<TransportOutcome, AcpAttemptError> {
     let mut cmd = Command::new(bin);
+    if let Some(selected) = selected {
+        selected.bind(&mut cmd).map_err(|e| AcpAttemptError::Failed(e.into()))?;
+        if !cmd.get_envs().any(|(k, v)| k == "FREEHAND_HOME" && v == Some(launch.freehand_home.as_os_str())) {
+            return Err(AcpAttemptError::Failed("FreeHand profile changed.".into()));
+        }
+    }
     // Coding tools never get Eva's own sign-in token.
     cmd.env_remove("EVA_API_BEARER_TOKEN");
     cmd.args(build_acp_cli_args(launch, existing_session_id));
@@ -2785,6 +2793,16 @@ fn run_acp_turn(
         ));
     };
 
+    if selected.is_some() {
+        if let Err(e) = crate::work_sessions::verify_freehand_route(&launch.freehand_home, ws_path, &sid) {
+            terminate_child(&mut child);
+            return Err(AcpAttemptError::Failed(e.into()));
+        }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        terminate_child(&mut child);
+        return Err(AcpAttemptError::Cancelled(String::new()));
+    }
     // 3. `session/prompt`
     let prompt_id = next_id;
     let prompt_req = json!({
@@ -3509,6 +3527,7 @@ fn run_freehand_attempt(
 ) -> Result<TransportOutcome, AttemptError> {
     match run_acp_turn(
         bin,
+        None,
         launch,
         ws_path,
         ids.dot_id,
@@ -3732,7 +3751,8 @@ pub fn run_freehand_turn(
     };
 
     let fh_cfg = cfg.effective_freehand();
-    let bin = resolve_freehand_bin(&fh_cfg).ok_or_else(|| {
+    let bin = ctx.selected.as_ref().map(|s| s.bin().to_path_buf())
+        .or_else(|| resolve_freehand_bin(&fh_cfg)).ok_or_else(|| {
         format!("FreeHand is not installed on this machine. Install it with: {FREEHAND_INSTALL_HINT}")
     })?;
 
@@ -3753,14 +3773,39 @@ pub fn run_freehand_turn(
     db.turn_history(dot_id, thread_id, user_text, 0, false)?;
     let pre_turn_images = crate::artifacts_api::snapshot_artifact_images(&data_dir);
 
-    let mcp_servers = build_acp_mcp_servers(
+    let mcp_servers = if ctx.selected.is_some() { Vec::new() } else { build_acp_mcp_servers(
         &data_dir,
         ctx.local_mcp_url.as_deref(),
         ctx.api_bearer.as_deref(),
-    );
-    let effective_prompt = format_prompt_for_mode(dot, &mode, user_text);
+    ) };
+    let request = match db.handoff() {
+        Some(history) => format!("{history}\n\nCurrent request:\n{user_text}"),
+        None => user_text.to_owned(),
+    };
+    let effective_prompt = format_prompt_for_mode(dot, &mode, &request);
 
-    let run = match run_freehand_turn_attempts(
+    // Never import a default session or try another billing source for an
+    // explicit profile. Only the approved text crosses this boundary.
+    let result = if let Some(selected) = ctx.selected.as_deref() {
+        if work_level != eva_worklevel::WorkLevel::Turbo {
+            return Err("FreeHand cannot ask before running commands. Choose another agent.".into());
+        }
+        let launch = PreparedLaunch {
+            provider: "openai-responses".into(), model: None, effort: String::new(),
+            freehand_home: selected.freehand_home()?, use_isolated_home: true,
+        };
+        match run_acp_turn(&bin, Some(selected), &launch, &ws_path, dot_id, thread_id, turn_id,
+            &mode, work_level, None, &[], &effective_prompt, progress, on_delta, cancel) {
+            Ok(outcome) => Ok(FreehandTurnRun { outcome, launch, active_connection: None }),
+            Err(AcpAttemptError::Cancelled(partial)) => Err(AttemptError::Cancelled {
+                partial, model_used: "freehand".into(),
+            }),
+            Err(AcpAttemptError::Limited { .. }) => Err(AttemptError::Failed(
+                "FreeHand reached a limit. No other account was tried.".into())),
+            Err(_) => Err(AttemptError::Failed(
+                "FreeHand stopped. Check the selected account in Models. No other account was tried.".into())),
+        }
+    } else { run_freehand_turn_attempts(
         cfg,
         &data_dir,
         &default_user_freehand_home(),
@@ -3778,7 +3823,8 @@ pub fn run_freehand_turn(
         progress,
         on_delta,
         cancel,
-    ) {
+    ) };
+    let run = match result {
         Ok(run) => run,
         Err(AttemptError::Cancelled {
             partial,
@@ -3805,7 +3851,7 @@ pub fn run_freehand_turn(
         active_connection: current_active_connection,
     } = run;
 
-    if let Some(ref sid) = outcome.session_id {
+    if let Some(sid) = outcome.session_id.as_ref().filter(|_| ctx.selected.is_none()) {
         let _ = save_freehand_session(
             &data_dir,
             dot_id,

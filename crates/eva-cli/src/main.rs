@@ -123,6 +123,10 @@ const COMMAND_GROUPS: &[HelpCommandGroup] = &[
                 summary: "See active work sessions and start a new one in a project",
             },
             HelpCommandEntry {
+                name: "accounts",
+                summary: "Manage local agent sign-ins for Chat and Work",
+            },
+            HelpCommandEntry {
                 name: "session",
                 summary: "Inspect, attach to, steer, or answer a live work session",
             },
@@ -269,6 +273,7 @@ Chat (start here):
 
 More (work and automation):
   work        See active work sessions and start a new one in a project
+  accounts    Manage local agent sign-ins for Chat and Work
   session     Inspect, attach to, steer, or answer a live work session
   preset      List ready model presets and coding tool setups
   packs       List, inspect, plan, set up, or remove use-case packs
@@ -550,6 +555,12 @@ enum Command {
     Work {
         #[command(subcommand)]
         action: Option<work_cmd::WorkAction>,
+    },
+
+    /// Manage local agent sign-ins for Chat and Work.
+    Accounts {
+        #[command(subcommand)]
+        action: Option<work_cmd::profiles::Action>,
     },
 
     /// Inspect, attach to, steer, or answer a live work session.
@@ -933,6 +944,8 @@ fn run_main() -> io::Result<ExitCode> {
         program_lookup::disable_fixed_paths();
     }
     let style = Style::detect(cli.json);
+    // Account changes must distinguish the caller from the children we mark below.
+    let started_by_eva = eva_worklevel::started_by_eva();
 
     // Everything except the two commands that may raise the safety level marks itself, so whatever
     // it starts (chat commands, workers, checks) cannot raise the level through `eva level`.
@@ -1034,6 +1047,7 @@ fn run_main() -> io::Result<ExitCode> {
         Command::Today => today_cmd::run_today(cli.json, &style),
         Command::Routines { action } => routines_cmd::run_routines(action, cli.json, &style),
         Command::Work { action } => work_cmd::run_work(action, cli.json, &style),
+        Command::Accounts { action } => work_cmd::profiles::run(action, cli.json, started_by_eva),
         Command::Session { action } => work_cmd::run_session(action, cli.json, &style),
         Command::Preset { action } => preset_cmd::run_preset(action, cli.json, &style),
         Command::Project { action } => project_cmd::run_project(action, cli.json, &style),

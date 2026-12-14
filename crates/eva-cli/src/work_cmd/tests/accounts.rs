@@ -202,3 +202,371 @@ fn wrong_connection_echo_is_reported_once_and_status_distinguishes_saved_account
         .join("\n")
         .contains("lane:demo"));
 }
+
+const VENDOR_ID: &str = "vp_0123456789abcdef0123456789abcdef";
+const OTHER_ID: &str = "vp_fedcba9876543210fedcba9876543210";
+const PROFILES: &str = "/api/local/agent-profiles";
+
+fn profile(agent: &str) -> Value {
+    let mut row = json!({
+        "id": VENDOR_ID, "label":"Studio", "agent":agent, "installed":true, "ready":true,
+        "billing":"not displayed", "detail":"not displayed","extra":"not displayed"
+    });
+    if agent == "omp" {
+        row["profile"] = json!("eva-0123456789abcdef0123456789abcdef");
+    }
+    row
+}
+
+fn profiles_report(agent: &str) -> Value {
+    let mut report = inventory();
+    report["vendor_profiles"] = json!([profile(agent)]);
+    report
+}
+
+fn parse_accounts(args: &[&str]) -> (profiles::Action, bool) {
+    let cli =
+        crate::Cli::try_parse_from(["eva", "accounts"].into_iter().chain(args.iter().copied()))
+            .unwrap();
+    let crate::Command::Accounts { action } = cli.command else {
+        panic!("expected accounts")
+    };
+    (action.unwrap_or(profiles::Action::List), cli.json)
+}
+
+fn accounts(api: &FakeWorkApi, args: &[&str]) -> Result<Value, &'static str> {
+    let (action, json) = parse_accounts(args);
+    action.validate(json, false, true)?;
+    let result = profiles::execute(api, &action, |_, _| panic!("unexpected login"))?;
+    Ok(serde_json::to_value(result).unwrap())
+}
+
+#[test]
+fn agent_accounts_use_exact_requests_and_redact_all_output() {
+    let api = FakeWorkApi::new();
+    let mut report = profiles_report("omp");
+    report["vendor_profiles"][0]["profile"] = json!("studio-main");
+    report["vendor_profiles"][0]["existing"] = json!(true);
+    report["vendor_profiles"][0]["program_id"] = json!("not displayed");
+    let row = report["vendor_profiles"][0].clone();
+    let public = json!({"id":VENDOR_ID,"label":"Studio","agent":"omp","installed":true,"ready":true,"existing":true});
+    api.get_answers
+        .lock()
+        .unwrap()
+        .extend([Ok(report.clone()), Ok(report), Ok(inventory())]);
+    assert_eq!(
+        accounts(&api, &["list", "--json"]).unwrap(),
+        json!({"vendor_profiles":[public]})
+    );
+    let safe = serde_json::to_value(connections::read(&api).unwrap()).unwrap();
+    assert_eq!(safe["vendor_profiles"], json!([public]));
+    assert_eq!(safe["model_connections"].as_array().unwrap().len(), 2);
+    assert!(
+        accounts(&api, &[]).is_err(),
+        "old daemon cannot confirm agent accounts"
+    );
+    api.post_answers.lock().unwrap().extend([
+        Ok(json!({"profile":row,"extra":"not displayed"})),
+        Ok(json!({"profile":row})),
+        Ok(json!({"removed":true,"extra":"not displayed"})),
+    ]);
+    for args in [
+        vec![
+            "add",
+            "--agent",
+            "omp",
+            "--name",
+            " Studio ",
+            "--profile",
+            "studio-main",
+            "--json",
+        ],
+        vec!["check", VENDOR_ID, "--json"],
+    ] {
+        assert_eq!(accounts(&api, &args).unwrap(), json!({"profile":public}));
+    }
+    assert_eq!(
+        accounts(&api, &["remove", VENDOR_ID, "--confirm", "--json"]).unwrap(),
+        json!({"removed":true})
+    );
+    assert_eq!(
+        posts(&api),
+        vec![
+            (
+                PROFILES.into(),
+                Some(
+                    json!({"action":"add","agent":"omp","label":"Studio","profile":"studio-main"})
+                )
+            ),
+            (
+                PROFILES.into(),
+                Some(json!({"action":"check","id":VENDOR_ID}))
+            ),
+            (
+                PROFILES.into(),
+                Some(json!({"action":"remove","id":VENDOR_ID}))
+            ),
+        ]
+    );
+    for agent in ["codex", "claude", "omp", "freehand"] {
+        let api = FakeWorkApi::new();
+        api.post_answers
+            .lock()
+            .unwrap()
+            .push(Ok(json!({"profile":profile(agent)})));
+        let reply = accounts(
+            &api,
+            &["add", "--agent", agent, "--name", "Studio", "--json"],
+        )
+        .unwrap();
+        assert_eq!(reply["profile"]["agent"], agent);
+        assert!(reply["profile"].get("profile").is_none());
+        assert_eq!(
+            posts(&api),
+            vec![(
+                PROFILES.into(),
+                Some(json!({"action":"add","agent":agent,"label":"Studio"}))
+            )]
+        );
+    }
+}
+
+#[test]
+fn account_changes_refuse_workers_paths_and_unconfirmed_removal() {
+    let api = FakeWorkApi::new();
+    for args in [
+        vec!["remove", VENDOR_ID],
+        vec!["remove", ACCOUNT, "--confirm"],
+        vec!["check", "vp_0123456789ABCDEF0123456789ABCDEF"],
+        vec!["check", "Studio"],
+        vec!["login", VENDOR_ID, "--json"],
+        vec!["add", "--agent", "eva", "--name", "Studio"],
+        vec![
+            "add",
+            "--agent",
+            "codex",
+            "--name",
+            "Studio",
+            "--profile",
+            "studio",
+        ],
+    ] {
+        assert!(accounts(&api, &args).is_err());
+    }
+    for name in [
+        "../other",
+        r"C:\temp\demo",
+        "/tmp/demo",
+        "default",
+        "con",
+        "com1.txt",
+        "name.",
+        "eva-demo",
+    ] {
+        assert!(accounts(
+            &api,
+            &[
+                "add",
+                "--agent",
+                "omp",
+                "--name",
+                "Studio",
+                "--profile",
+                name
+            ]
+        )
+        .is_err());
+    }
+    assert!(api.calls.lock().unwrap().is_empty());
+    for args in [
+        vec!["remove", VENDOR_ID, "--confirm"],
+        vec!["login", VENDOR_ID],
+        vec!["add", "--agent", "claude", "--name", "Studio"],
+    ] {
+        assert!(parse_accounts(&args).0.validate(false, true, true).is_err());
+    }
+    assert!(parse_accounts(&["login", VENDOR_ID])
+        .0
+        .validate(false, false, false)
+        .is_err());
+    assert!(parse_accounts(&["check", VENDOR_ID])
+        .0
+        .validate(true, true, false)
+        .is_ok());
+}
+
+#[test]
+fn terminal_status_distinguishes_an_exclusive_update_from_shared_readers() {
+    let mut row = profile("codex");
+    row["in_use"] = json!(true);
+    for ready in [true, false] {
+        row["ready"] = json!(ready);
+        let account: profiles::Profile = serde_json::from_value(row.clone()).unwrap();
+        assert!(account.valid());
+        assert!(account
+            .line()
+            .ends_with(if ready { "ready · in use" } else { "busy" }));
+        let detail = serde_json::to_value(account).unwrap();
+        assert_eq!(detail["in_use"], true);
+        assert_eq!(detail["ready"], ready);
+        assert!(detail.get("profile").is_none());
+        assert!(detail.get("program_id").is_none());
+    }
+}
+
+#[test]
+fn foreground_login_checks_the_same_account_only_after_success() {
+    let login = parse_accounts(&["login", VENDOR_ID, "--device"]).0;
+    for (agent, success, changed) in [
+        ("codex", true, false),
+        ("codex", false, false),
+        ("codex", true, true),
+        ("omp", true, false),
+        ("claude", true, false),
+        ("freehand", true, false),
+    ] {
+        let api = FakeWorkApi::new();
+        let mut after = profile(agent);
+        if changed {
+            after["id"] = json!(OTHER_ID);
+        }
+        api.get_answers
+            .lock()
+            .unwrap()
+            .push(Ok(profiles_report(agent)));
+        api.post_answers
+            .lock()
+            .unwrap()
+            .push(Ok(json!({"profile":after})));
+        let mut invoked = false;
+        let result = profiles::execute(&api, &login, |row, device| {
+            assert_eq!(row.id, VENDOR_ID);
+            assert!(device && row.agent == "codex");
+            assert!(posts(&api).is_empty());
+            invoked = true;
+            if success {
+                Ok(())
+            } else {
+                Err("cancelled")
+            }
+        });
+        assert_eq!(invoked, agent == "codex");
+        assert_eq!(result.is_ok(), invoked && success && !changed);
+        assert_eq!(posts(&api).len(), if invoked && success { 1 } else { 0 });
+        if invoked && success {
+            assert_eq!(
+                posts(&api)[0].1,
+                Some(json!({"action":"check","id":VENDOR_ID}))
+            );
+        }
+    }
+    let mut different = profile("codex");
+    different["id"] = json!(OTHER_ID);
+    let mut existing = profile("codex");
+    existing["existing"] = json!(true);
+    let mut spoofed = profile("omp");
+    spoofed["profile"] = json!("other");
+    for reply in [
+        json!({"profile":existing}),
+        json!({"profile":spoofed}),
+        json!({"profile":{"id":VENDOR_ID}}),
+        json!(false),
+        json!({"profile":different}),
+    ] {
+        api_login_refuses_reply(reply);
+    }
+}
+
+fn api_login_refuses_reply(reply: Value) {
+    let api = FakeWorkApi::new();
+    let mut report = inventory();
+    report["vendor_profiles"] = json!([reply["profile"]]);
+    api.get_answers.lock().unwrap().push(Ok(report));
+    assert!(accounts(&api, &["login", VENDOR_ID]).is_err());
+    assert!(posts(&api).is_empty());
+}
+
+#[test]
+fn vendor_work_start_requires_matching_ready_agent_and_never_switches() {
+    for agent in ["codex", "claude", "omp", "freehand"] {
+        let api = Arc::new(FakeWorkApi::new());
+        let mut report = profiles_report(agent);
+        report["connection_support"]["freehand"]["supported"] = json!(true);
+        api.get_answers.lock().unwrap().push(Ok(report));
+        api.post_answers.lock().unwrap().push(Ok(
+            json!({"session":{"id":"ws_demo", "model_connection":VENDOR_ID,"harness":agent}}),
+        ));
+        let args = [
+            "start",
+            "demo-repo",
+            "--harness",
+            agent,
+            "--connection",
+            VENDOR_ID,
+            "--trust",
+            "experienced_engineer",
+            "Hello",
+        ];
+        assert_eq!(run(&api, &args), ExitCode::SUCCESS);
+        let requests = posts(&api);
+        assert_eq!(requests.len(), 1);
+        let body = requests[0].1.as_ref().unwrap();
+        assert_eq!(body["model_connection"], VENDOR_ID);
+        assert_eq!(body["harness"], agent);
+    }
+    let mut missing = profiles_report("codex");
+    missing["vendor_profiles"][0]["ready"] = json!(false);
+    let mut duplicate = profiles_report("codex");
+    duplicate["vendor_profiles"] = json!([profile("codex"), profile("codex")]);
+    let mut wrong_profile = profiles_report("omp");
+    wrong_profile["vendor_profiles"][0]["profile"] = json!("eva-fedcba9876543210fedcba9876543210");
+    let mut freehand = profiles_report("freehand");
+    freehand["connection_support"]["freehand"]["supported"] = json!(true);
+    for (report, flags) in [
+        (inventory(), vec!["--harness", "codex"]),
+        (missing, vec!["--harness", "codex"]),
+        (duplicate, vec!["--harness", "codex"]),
+        (wrong_profile, vec!["--harness", "omp"]),
+        (profiles_report("codex"), vec![]),
+        (profiles_report("codex"), vec!["--harness", "claude"]),
+        (
+            profiles_report("codex"),
+            vec!["--harness", "codex", "--advisor"],
+        ),
+        (
+            profiles_report("codex"),
+            vec!["--harness", "codex", "--preset", "fast"],
+        ),
+        (freehand, vec!["--harness", "freehand", "--trust", "ask"]),
+    ] {
+        let api = Arc::new(FakeWorkApi::new());
+        api.get_answers.lock().unwrap().push(Ok(report));
+        let mut args = vec!["start", "demo-repo", "--connection", VENDOR_ID];
+        args.extend(flags);
+        assert_eq!(run(&api, &args), ExitCode::FAILURE);
+        assert!(posts(&api).is_empty());
+    }
+    let api = Arc::new(FakeWorkApi::new());
+    api.get_answers
+        .lock()
+        .unwrap()
+        .push(Ok(profiles_report("codex")));
+    api.post_answers.lock().unwrap().push(Ok(
+        json!({"session":{"id":"ws_demo","model_connection":VENDOR_ID,"harness":"claude"}}),
+    ));
+    assert_eq!(
+        run(
+            &api,
+            &[
+                "start",
+                "demo-repo",
+                "--connection",
+                VENDOR_ID,
+                "--harness",
+                "codex"
+            ]
+        ),
+        ExitCode::FAILURE
+    );
+    assert_eq!(posts(&api).len(), 1);
+}

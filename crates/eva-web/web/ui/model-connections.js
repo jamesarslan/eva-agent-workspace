@@ -1,6 +1,30 @@
 // Named API accounts are independent of the agent's usual model and permissions.
 import { el } from "./dom.js";
 
+// A sign-in names the installed agent. Never treat a duplicate identifier as
+// a usable account, even if the labels or agents disagree.
+export const hasSignIns = (report) => Array.isArray(report?.vendor_profiles);
+export const usesSignIns = (agent) => ["codex", "claude", "omp", "freehand"].includes(agent);
+export const checkedSignIn = (row) => row?.installed === true && row.ready === true && row.state === "ready";
+// Account status and permission to use this agent in Chat are independent.
+export const chatSignIn = (row) => checkedSignIn(row) &&
+  (row.chat_allowed === true || (!("chat_allowed" in row) && row.agent !== "freehand"));
+
+export function signIns(report) {
+  if (!hasSignIns(report)) return [];
+  const found = new Map();
+  for (const row of report.vendor_profiles) {
+    if (typeof row?.id !== "string" || !/^vp_[a-f0-9]{32}$/.test(row.id)) continue;
+    if (found.has(row.id) || !usesSignIns(row.agent) ||
+        typeof row.label !== "string" || !row.label.trim()) {
+      found.set(row.id, null);
+    } else {
+      found.set(row.id, row);
+    }
+  }
+  return [...found.values()].filter(Boolean);
+}
+
 export function hasModelConnections(report) {
   return Array.isArray(report?.model_connections) && Boolean(report.connection_support);
 }

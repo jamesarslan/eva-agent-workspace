@@ -1,0 +1,636 @@
+//! Personal, host-local accounts. Only the installed agent can sign in or
+//! read its credential store. Eva persists a label and a one-way identity
+//! comparison, never account output, a browser link or a sign-in code.
+
+mod codex;
+mod status;
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::{
+    body::Bytes,
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use eva_plugins::profiles as native;
+use eva_worklevel::WorkLevel;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::{
+    config::EvaConfig, db::EvaDb, model_connections::Accounts, route::BinEnv,
+    work_sessions::TrustMode,
+};
+
+pub(crate) use codex::Logins;
+type Result<T> = std::result::Result<T, &'static str>;
+const INVALID: &str = "Check the account and agent in Models, then try again.";
+const MISSING: &str =
+    "This account is unavailable. Check it in Models or choose a different account.";
+const NOT_INSTALLED: &str = "Install this agent on the computer running Eva first.";
+const BUSY: &str = "This account is in use. Finish the running session or sign-in first.";
+const DUPLICATE: &str = "That name or profile is already connected. Choose another one.";
+const STORAGE: &str = "Could not update accounts. Check Models before trying again.";
+const SIGN_IN: &str = "Sign in with the agent on the Eva host, then check this account.";
+const CLAUDE_UPDATE: &str =
+    "Claude Code did not report its profile folder. Use version 2.1.268 or newer and check again.";
+const CHANGED: &str =
+    "The signed-in account changed. Restore the original sign-in or add a new account.";
+const MANY: &str = "Choose an OMP profile with exactly one signed-in provider account.";
+const LOGIN_FAILED: &str = "Could not complete sign-in. Try again or use the agent in a terminal.";
+const EXPIRED: &str = "Sign-in cancelled or expired. Start again from Models.";
+const TIMEOUT: &str = "The agent did not respond. Check the installation and try again.";
+
+pub(crate) fn init(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS agent_profiles(
+        id TEXT PRIMARY KEY, label TEXT NOT NULL, agent TEXT NOT NULL,
+        profile TEXT UNIQUE, fingerprint BLOB, state TEXT NOT NULL DEFAULT 'saved',
+        checked_at TEXT, existing INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS unique_host_account ON agent_profiles(agent)
+    WHERE existing=1 AND agent <> 'omp';",
+    )
+    .map_err(|_| STORAGE)
+}
+
+pub(crate) fn is_vendor(id: &str) -> bool {
+    native::valid_id(id)
+}
+
+pub(crate) fn compatible(
+    agent: &str,
+    preset: &str,
+    advisor: bool,
+    sandbox: bool,
+    trust: TrustMode,
+    level: WorkLevel,
+) -> Result<()> {
+    if sandbox {
+        return Err("This project requires a sandbox. Keep Agent default.");
+    }
+    if advisor || !matches!(preset, "" | "default") {
+        return Err("Use the default preset with Advisor off for a named sign-in.");
+    }
+    if trust.required_work_level() > level {
+        return Err("The session exceeds the current safety level. Start a new session.");
+    }
+    match agent {
+        "codex" | "claude" | "omp" => Ok(()),
+        "freehand" if !cfg!(unix) => Err("Run Eva and FreeHand together in Linux or WSL."),
+        "freehand" if trust == TrustMode::ExperiencedEngineer && level == WorkLevel::Turbo => {
+            Ok(())
+        }
+        "freehand" => Err(
+            "FreeHand cannot ask before running commands. Choose an agent with approval support.",
+        ),
+        _ => Err(INVALID),
+    }
+}
+
+fn binary(cfg: &EvaConfig, agent: &str, injected: Option<PathBuf>) -> Result<PathBuf> {
+    #[cfg(not(test))]
+    if injected.is_some() {
+        return Err(INVALID);
+    }
+    let env = BinEnv::from_process();
+    let path = injected
+        .or_else(|| match agent {
+            "freehand" if cfg!(unix) => {
+                crate::freehand_chat::resolve_freehand_bin_with_env(&cfg.freehand, &env)
+            }
+            "omp" | "claude" | "codex" => {
+                #[cfg(windows)]
+                {
+                    env.resolve(agent)
+                        .filter(|p| p.extension().is_some_and(|s| s.eq_ignore_ascii_case("exe")))
+                        .or_else(|| env.resolve(&format!("{agent}.exe")))
+                }
+                #[cfg(not(windows))]
+                crate::freehand_chat::resolve_cli_bin(&env, agent)
+            }
+            _ => None,
+        })
+        .filter(|p| p.is_absolute() && p.is_file())
+        .ok_or(NOT_INSTALLED)?;
+    if cfg!(windows)
+        && !path
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("exe"))
+    {
+        return Err(NOT_INSTALLED);
+    }
+    Ok(path)
+}
+
+#[derive(Clone)]
+struct Row {
+    id: String,
+    label: String,
+    agent: String,
+    profile: Option<String>,
+    fingerprint: Option<Vec<u8>>,
+    state: String,
+    checked_at: Option<String>,
+    existing: bool,
+}
+impl Row {
+    fn read(r: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: r.get(0)?,
+            label: r.get(1)?,
+            agent: r.get(2)?,
+            profile: r.get(3)?,
+            fingerprint: r.get(4)?,
+            state: r.get(5)?,
+            checked_at: r.get(6)?,
+            existing: r.get(7)?,
+        })
+    }
+    fn valid(&self) -> bool {
+        native::matches_link(
+            &self.id,
+            &self.agent,
+            self.profile.as_deref(),
+            self.existing,
+        ) && native::valid_label(&self.label)
+    }
+    fn public(&self, cfg: &EvaConfig, db: &EvaDb) -> Value {
+        let program = binary(cfg, &self.agent, None);
+        let installed = program.is_ok();
+        let program_id = program
+            .ok()
+            .and_then(|path| native::program_id(&path, &db.data_dir(), &self.id));
+        let private = native::profile_dir(&db.data_dir(), &self.id, false).is_ok();
+        let occupied = in_use(db, &self.id);
+        // A running reader may share the account. An exclusive sign-in,
+        // readiness check or unlink temporarily prevents starting new work.
+        let state = if occupied && native::profile_guard(&db.data_dir(), &self.id, false).is_err() {
+            "busy"
+        } else if !installed {
+            "missing"
+        } else if !private {
+            "unavailable"
+        } else {
+            self.state.as_str()
+        };
+        let detail = match state {
+            "busy" => "An account change is in progress. Refresh when it finishes.",
+            "missing" => NOT_INSTALLED,
+            "changed" => CHANGED,
+            "multiple" => MANY,
+            "claude_update" => CLAUDE_UPDATE,
+            "sign_in" => SIGN_IN,
+            "unavailable" => MISSING,
+            "timeout" => TIMEOUT,
+            "ready" => "Checked with the agent. Eva checks again before use.",
+            _ => "Saved. Sign in or check an existing sign-in.",
+        };
+        let billing = match self.agent.as_str() {
+            "omp" => "OMP profile",
+            "claude" => "Claude account",
+            "freehand" | "codex" => "ChatGPT account",
+            _ => "",
+        };
+        let mut out = json!({"id":self.id,"label":self.label,"agent":self.agent,"installed":installed,
+            "chat_allowed":chat_allowed(db, &self.agent),
+            "ready":state=="ready" && self.fingerprint.is_some(),"state":state,"detail":detail,
+            "billing":billing,"program_id":program_id,"checked_at":self.checked_at,"in_use":occupied,"existing":self.existing});
+        if let Some(name) = &self.profile {
+            out["profile"] = json!(name);
+        }
+        out
+    }
+    fn command(&self, db: &EvaDb, bin: &Path) -> Result<Command> {
+        let mut cmd = Command::new(bin);
+        let path = self.bind(db, &mut cmd)?;
+        cmd.current_dir(path);
+        Ok(cmd)
+    }
+    fn bind(&self, db: &EvaDb, cmd: &mut Command) -> Result<PathBuf> {
+        let bind = if self.existing {
+            native::bind_existing
+        } else {
+            native::bind
+        };
+        bind(
+            cmd,
+            &db.data_dir(),
+            &self.id,
+            &self.agent,
+            self.profile.as_deref(),
+        )
+    }
+}
+const SELECT: &str =
+    "SELECT id,label,agent,profile,fingerprint,state,checked_at,existing FROM agent_profiles";
+fn conn(db: &EvaDb) -> Result<Connection> {
+    db.open_conn().map_err(|_| STORAGE)
+}
+fn lookup(db: &EvaDb, id: &str) -> Result<Row> {
+    if !native::valid_id(id) {
+        return Err(INVALID);
+    }
+    conn(db)?
+        .query_row(&format!("{SELECT} WHERE id=?1"), [id], Row::read)
+        .optional()
+        .map_err(|_| STORAGE)?
+        .filter(Row::valid)
+        .ok_or(MISSING)
+}
+pub(crate) fn chat_allowed(db: &EvaDb, agent: &str) -> bool {
+    match agent {
+        "codex" | "omp" | "claude" => true,
+        "freehand" => {
+            !cfg!(windows) && eva_worklevel::current_level(&db.data_dir()) == WorkLevel::Turbo
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn list(cfg: &EvaConfig, db: &EvaDb, c: &Connection) -> Result<Vec<Value>> {
+    let mut stmt = c
+        .prepare(&format!("{SELECT} ORDER BY label COLLATE NOCASE,id"))
+        .map_err(|_| STORAGE)?;
+    let rows = stmt.query_map([], Row::read).map_err(|_| STORAGE)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let row = row.map_err(|_| STORAGE)?;
+        if row.valid() {
+            out.push(row.public(cfg, db));
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+fn add(db: &EvaDb, agent: String, label: String, profile: Option<String>) -> Result<Row> {
+    register(db, agent, label, profile, false)
+}
+fn register(
+    db: &EvaDb,
+    agent: String,
+    label: String,
+    profile: Option<String>,
+    existing: bool,
+) -> Result<Row> {
+    let id = format!("vp_{}", Uuid::new_v4().simple());
+    if !native::valid_label(&label)
+        || profile
+            .as_deref()
+            .is_some_and(|p| !native::valid_profile(p))
+    {
+        return Err(INVALID);
+    }
+    let existing = existing || profile.is_some();
+    let profile = profile.or_else(|| {
+        (agent == "omp").then(|| {
+            if existing {
+                "default".to_owned()
+            } else {
+                format!("eva-{}", &id[3..])
+            }
+        })
+    });
+    if !native::matches_link(&id, &agent, profile.as_deref(), existing) {
+        return Err(INVALID);
+    }
+    let mut c = conn(db)?;
+    let tx = c
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| STORAGE)?;
+    {
+        let mut query = tx
+            .prepare("SELECT label,profile FROM agent_profiles")
+            .map_err(|_| STORAGE)?;
+        let rows = query
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })
+            .map_err(|_| STORAGE)?;
+        let folded = label.to_lowercase();
+        for r in rows {
+            let (name, p) = r.map_err(|_| STORAGE)?;
+            if name.to_lowercase() == folded || (profile.is_some() && p == profile) {
+                return Err(DUPLICATE);
+            }
+        }
+    }
+    if existing
+        && agent != "omp"
+        && tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM agent_profiles WHERE existing=1 AND agent=?1)",
+                [&agent],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(|_| STORAGE)?
+    {
+        return Err(DUPLICATE);
+    }
+    tx.execute(
+        "INSERT INTO agent_profiles(id,label,agent,profile,existing) VALUES(?,?,?,?,?)",
+        params![id, label, agent, profile, existing],
+    )
+    .map_err(|_| STORAGE)?;
+    native::profile_dir(&db.data_dir(), &id, true)?;
+    drop(native::profile_guard(&db.data_dir(), &id, true)?);
+    tx.commit().map_err(|_| STORAGE)?;
+    lookup(db, &id)
+}
+
+// Every process uses the same per-account lock. Readers can run together.
+// An interactive terminal holds the writer lock while a user signs in.
+pub(crate) fn in_use(db: &EvaDb, id: &str) -> bool {
+    native::profile_guard(&db.data_dir(), id, true).is_err()
+}
+struct Lease {
+    _guard: std::fs::File,
+}
+impl Lease {
+    fn claim(db: &EvaDb, id: &str, edit: bool) -> Result<Self> {
+        // Do not create a lock for an unknown account. The caller reads the
+        // row again while holding the lock so an intervening unlink wins.
+        lookup(db, id)?;
+        native::profile_guard(&db.data_dir(), id, edit)
+            .map(|_guard| Self { _guard })
+            .map_err(|_| BUSY)
+    }
+}
+
+struct Identity {
+    provider: String,
+    key: String,
+}
+impl Identity {
+    fn fingerprint(&self, id: &str) -> Vec<u8> {
+        let mut h = Sha256::new();
+        for part in [id, &self.provider, &self.key] {
+            h.update((part.len() as u64).to_be_bytes());
+            h.update(part.as_bytes());
+        }
+        h.finalize().to_vec()
+    }
+}
+fn state(db: &EvaDb, row: &Row, name: &str, fingerprint: Option<&[u8]>) -> Result<Row> {
+    let saved = conn(db)?
+        .execute(
+            "UPDATE agent_profiles SET state=?1,checked_at=?2,fingerprint=coalesce(fingerprint,?3)
+         WHERE id=?4 AND (fingerprint IS NULL OR ?3 IS NULL OR fingerprint=?3)",
+            params![name, chrono::Utc::now().to_rfc3339(), fingerprint, row.id],
+        )
+        .map_err(|_| STORAGE)?;
+    if saved != 1 {
+        return Err(CHANGED);
+    }
+    lookup(db, &row.id)
+}
+fn record(db: &EvaDb, row: &Row, check: Result<Identity>) -> Result<(Row, String)> {
+    match check {
+        Ok(identity) => {
+            let hash = identity.fingerprint(&row.id);
+            if row.fingerprint.as_ref().is_some_and(|old| *old != hash) {
+                state(db, row, "changed", None)?;
+                return Err(CHANGED);
+            }
+            Ok((state(db, row, "ready", Some(&hash))?, identity.provider))
+        }
+        Err(e) => {
+            let name = match e {
+                MANY => "multiple",
+                CLAUDE_UPDATE => "claude_update",
+                TIMEOUT => "timeout",
+                NOT_INSTALLED => "missing",
+                _ => "sign_in",
+            };
+            state(db, row, name, None)?;
+            Err(e)
+        }
+    }
+}
+
+pub(crate) struct Selected {
+    db: EvaDb,
+    row: Row,
+    bin: PathBuf,
+    provider: String,
+    _lease: Lease,
+}
+impl std::fmt::Debug for Selected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Selected")
+            .field("agent", &self.row.agent)
+            .finish_non_exhaustive()
+    }
+}
+impl Selected {
+    pub(crate) fn agent(&self) -> &str {
+        &self.row.agent
+    }
+    pub(crate) fn id(&self) -> &str {
+        &self.row.id
+    }
+    pub(crate) fn freehand_home(&self) -> Result<PathBuf> {
+        let mut cmd = Command::new(&self.bin);
+        self.bind(&mut cmd)?;
+        cmd.get_envs()
+            .find_map(|(k, v)| {
+                (k == "FREEHAND_HOME")
+                    .then_some(v)
+                    .flatten()
+                    .map(PathBuf::from)
+            })
+            .ok_or(INVALID)
+    }
+    pub(crate) fn bin(&self) -> &Path {
+        &self.bin
+    }
+    pub(crate) fn omp_provider(&self) -> Option<&str> {
+        (self.row.agent == "omp").then_some(&self.provider)
+    }
+    pub(crate) fn bind(&self, cmd: &mut Command) -> Result<()> {
+        if cmd.get_program() != self.bin.as_os_str() || cmd.get_args().next().is_some() {
+            return Err(INVALID);
+        }
+        self.row.bind(&self.db, cmd)?;
+        if let Some(provider) = self.omp_provider() {
+            cmd.args(["--offline", "--provider", provider]);
+        }
+        Ok(())
+    }
+    pub(crate) async fn recheck(&self) -> Result<()> {
+        let row = lookup(&self.db, &self.row.id)?;
+        if row.fingerprint != self.row.fingerprint || row.state != "ready" {
+            return Err(MISSING);
+        }
+        let check = status::probe(&self.db, &row, &self.bin).await;
+        record(&self.db, &row, check).map(|_| ())
+    }
+}
+pub(crate) async fn acquire(
+    cfg: &EvaConfig,
+    db: &EvaDb,
+    id: &str,
+    agent: &str,
+    injected: Option<PathBuf>,
+) -> Result<Arc<Selected>> {
+    let lease = Lease::claim(db, id, false)?;
+    let row = lookup(db, id)?;
+    if row.agent != agent || row.fingerprint.is_none() || row.state != "ready" {
+        return Err(MISSING);
+    }
+    let bin = binary(cfg, agent, injected)?;
+    let (row, provider) = record(db, &row, status::probe(db, &row, &bin).await)?;
+    Ok(Arc::new(Selected {
+        db: db.clone(),
+        row,
+        provider,
+        bin,
+        _lease: lease,
+    }))
+}
+
+#[cfg(test)]
+pub(crate) fn seed_test(db: &EvaDb, id: &str, agent: &str, provider: &str, identity: &str) {
+    assert!(native::valid_id(id));
+    let name = (agent == "omp").then(|| format!("eva-{}", &id[3..]));
+    native::profile_dir(&db.data_dir(), id, true).unwrap();
+    let fp = Identity {
+        provider: provider.into(),
+        key: identity.into(),
+    }
+    .fingerprint(id);
+    conn(db).unwrap().execute("INSERT INTO agent_profiles(id,label,agent,profile,fingerprint,state) VALUES(?1,?2,?3,?4,?5,'ready')",params![id,format!("Test {agent} {}",&id[3..]),agent,name,fp]).unwrap();
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum Request {
+    Add {
+        agent: String,
+        label: String,
+        profile: Option<String>,
+        #[serde(default)]
+        existing: bool,
+    },
+    Check {
+        id: String,
+    },
+    Remove {
+        id: String,
+    },
+    SignIn {
+        id: String,
+        method: String,
+    },
+    Poll {
+        request_id: String,
+    },
+    Cancel {
+        request_id: String,
+    },
+}
+
+async fn change(accounts: Arc<Accounts>, owner: String, action: Request) -> Result<Value> {
+    let db = &accounts.db;
+    let cfg = &accounts.cfg;
+    let profile = match action {
+        Request::Add {
+            agent,
+            label,
+            profile,
+            existing,
+        } => register(db, agent, label, profile, existing)?,
+        Request::Check { id } => {
+            let _lease = Lease::claim(db, &id, true)?;
+            let row = lookup(db, &id)?;
+            let result = match binary(cfg, &row.agent, None) {
+                Ok(bin) => status::probe(db, &row, &bin).await,
+                Err(e) => Err(e),
+            };
+            match record(db, &row, result) {
+                Ok((updated, _)) => updated,
+                Err(STORAGE) => return Err(STORAGE),
+                Err(_) => lookup(db, &id)?,
+            }
+        }
+        Request::Remove { id } => {
+            let _lease = Lease::claim(db, &id, true)?;
+            lookup(db, &id)?;
+            if conn(db)?
+                .execute("DELETE FROM agent_profiles WHERE id=?1", [&id])
+                .map_err(|_| STORAGE)?
+                != 1
+            {
+                return Err(MISSING);
+            }
+            // The folder, history and vendor sign-in belong to the agent.
+            return Ok(json!({"removed":true}));
+        }
+        Request::SignIn { id, method } => {
+            return codex::begin(accounts, &owner, &id, &method).await
+        }
+        Request::Poll { request_id } => {
+            return codex::progress(&accounts, &owner, &request_id, false)
+        }
+        Request::Cancel { request_id } => {
+            return codex::progress(&accounts, &owner, &request_id, true)
+        }
+    };
+    Ok(json!({"profile":profile.public(cfg,db)}))
+}
+
+pub(crate) async fn act(
+    State(accounts): State<Arc<Accounts>>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let mut res = match crate::work_sessions_api::check_owner(&accounts.cfg, &headers) {
+        Err(r) => r,
+        Ok(who) => {
+            let json = headers
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split(';').next())
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"));
+            let parsed = if json {
+                serde_json::from_slice::<Request>(&bytes).ok()
+            } else {
+                None
+            };
+            let result = match parsed {
+                Some(a) => change(accounts, who.to_ascii_lowercase(), a).await,
+                None => Err(INVALID),
+            };
+            match result {
+                Ok(v) => Json(v).into_response(),
+                Err(error) => {
+                    let status = match error {
+                        BUSY | DUPLICATE | CHANGED | MISSING => StatusCode::CONFLICT,
+                        EXPIRED => StatusCode::GONE,
+                        STORAGE => StatusCode::SERVICE_UNAVAILABLE,
+                        TIMEOUT => StatusCode::GATEWAY_TIMEOUT,
+                        _ => StatusCode::BAD_REQUEST,
+                    };
+                    (status, Json(json!({"error":error,"code":"agent_profile"}))).into_response()
+                }
+            }
+        }
+    };
+    res.headers_mut().insert(
+        "cache-control",
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    res
+}

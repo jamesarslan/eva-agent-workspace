@@ -10,7 +10,7 @@ import {
   isHeldBack,
   needsAttention,
 } from "./dom.js";
-import { modelConnectionPicker } from "./model-connections.js";
+import { chatSignIn, checkedSignIn, hasSignIns, modelConnectionPicker, signIns, usesSignIns } from "./model-connections.js";
 import { isSettingsCommand } from "./settings-guide.js";
 import {
   buildQuestionBatchCard,
@@ -2834,6 +2834,42 @@ function activeLocalModelName(lanesData, serversData) {
   return "";
 }
 
+function accountWelcome(choices, selected, choose, dismiss, busy) {
+  const extra = choices.length > 3 ? el("details", {
+    class: "chat-start-extra", open: choices.slice(3).some(p => p.id === selected),
+  }, el("summary", { text: "More accounts (" + (choices.length - 3) + ")" })) : null;
+  const list = el("div", {
+    class: "chat-start-choices",
+    attrs: { role: "group", "aria-label": "Signed-in accounts" },
+  });
+  for (const [index, p] of choices.entries()) {
+    const name = ENGINE_FALLBACK_LABELS[p.agent];
+    (index < 3 ? list : extra).append(el("button", {
+      id: "chat-use-" + p.id, class: "chat-start-choice", type: "button", disabled: busy,
+      attrs: { "aria-pressed": selected === p.id },
+      on: { click: () => choose(p.id) },
+    },
+    el("span", { class: "chat-start-copy" },
+      el("strong", { text: p.label }),
+      el("span", { text: p.agent === "freehand" ? "FreeHand · Runs commands without asking" : name })),
+    el("span", { class: "chat-start-action", text: selected === p.id ? "Selected" : "Choose" })));
+  }
+  if (extra) list.append(extra);
+  return el("section", {
+    class: "panel chat-welcome chat-signins", id: "chat-welcome",
+    attrs: { "aria-labelledby": "chat-welcome-title" },
+  },
+  el("div", { class: "chat-welcome-head" },
+    el("div", { class: "chat-welcome-intro" },
+      el("h2", { class: "chat-welcome-title", id: "chat-welcome-title", text: "Who should answer?" }),
+      el("p", { class: "chat-welcome-lede", text: "You can switch before each message." })),
+    dismiss && el("button", { class: "btn icon sm quiet chat-welcome-close", type: "button",
+      attrs: { "aria-label": "Close welcome" }, on: { click: dismiss } }, icon("close"))),
+  list,
+  el("div", { class: "chat-start-more" },
+    el("a", { class: "link", href: "#/models", text: "Manage accounts" })));
+}
+
 function buildFirstRunWelcome({
   lanesData,
   lanesUnavailable,
@@ -3103,6 +3139,11 @@ export function renderChat(
     chatEngine = "",
     chatAccounts = null,
     chatConnection = "",
+    chatProfile = "",
+    chatNeedsReview = false,
+    chatProfileIssue = "",
+    chatProfileChecking = false,
+    chatSendIssue = "",
     chatReviewProject = null,
     onChangeChatConnection = null,
     onChangeReviewProject = null,
@@ -3298,6 +3339,10 @@ export function renderChat(
     on: { click: handleArtifactClick },
   });
 
+  const profiles = signIns(chatAccounts);
+  const checked = profiles.filter(chatSignIn);
+  const usableAccounts = !lanesUnavailable && lanesData && !findReadyLane(lanesData) && checked.length > 0;
+
   if (loading && !msgList.length && !visibleApprovals.length && !streaming) {
     thread.append(skeleton(4, "conversation"));
   } else {
@@ -3312,7 +3357,10 @@ export function renderChat(
     }
 
     if (!msgList.length && !streaming) {
-      if (showFirstRunWelcome) {
+      if (showFirstRunWelcome && usableAccounts && onChangeChatConnection) {
+        thread.append(accountWelcome(checked, chatProfile,
+          (id) => onChangeChatConnection(id, projectSelect.value), onDismissWelcome, creatingThread));
+      } else if (showFirstRunWelcome) {
         thread.append(
           buildFirstRunWelcome({
             lanesData,
@@ -3445,6 +3493,7 @@ export function renderChat(
   const input = el("textarea", {
     class: "chat-input",
     id: "chat-input",
+    readOnly: Boolean(creatingThread),
     rows: 1,
     placeholder: "Ask " + agentName + " anything…",
     value: draft || "",
@@ -3523,7 +3572,7 @@ export function renderChat(
     {
       class: "chat-composer-select",
       id: "chat-composer-project",
-      disabled: Boolean(streaming),
+      disabled: Boolean(streaming || creatingThread),
       attrs: { "aria-label": "Project" },
       on: {
         change: (ev) => {
@@ -3553,7 +3602,7 @@ export function renderChat(
     {
       class: "chat-composer-select",
       id: "chat-composer-engine",
-      disabled: Boolean(streaming),
+      disabled: Boolean(streaming || creatingThread),
       attrs: { "aria-label": "Harness or model" },
       on: {
         change: (ev) => {
@@ -3564,7 +3613,8 @@ export function renderChat(
     agents.map((eng) =>
       el("option", {
         value: eng.id,
-        text: eng.kind === "cli" && !eng.ready && !chatConnection ? eng.label + " (sign-in)" : eng.label,
+        text: eng.kind === "cli" && !eng.ready && !chatConnection &&
+          !checked.some(p => p.agent === eng.id) ? eng.label + " (sign-in)" : eng.label,
         selected: eng.id === activeEngine,
       }),
     ),
@@ -3580,6 +3630,69 @@ export function renderChat(
     report: chatAccounts, harness: activeEngine, value: chatConnection, chat: true,
     locked: Boolean(streaming), onChange: (value) => onChangeChatConnection(value, projectSelect.value),
   });
+  // Keep Work-only API keys and actual vendor sign-ins in distinct option groups.
+  const vendorCapable = usesSignIns(activeEngine);
+  // When the native model is offline, offer a checked agent and account in
+  // one choice. Never automatically redirect a message to another provider.
+  const offerAgent = !vendorCapable && selectedAgent.kind === "native" && !chatConnection && usableAccounts;
+  if (chatProfile || offerAgent || (vendorCapable && hasSignIns(chatAccounts))) {
+    const id = "chat-model-connection";
+    const choices = offerAgent ? checked : profiles.filter(p => p.agent === activeEngine);
+    const selection = choices.find(p => p.id === chatProfile);
+    const previous = picker.select;
+    const select = el("select", {
+      id, class: "chat-composer-select", disabled: Boolean(streaming || creatingThread),
+      attrs: { "aria-label": "Account for this message", "aria-describedby": id + "-hint",
+        "aria-busy": chatProfileChecking ? "true" : null,
+        "aria-invalid": !chatProfileChecking && (chatProfileIssue || picker.blocked) ? "true" : null },
+      on: { change: ev => {
+        const choice = ev.target.value;
+        if (choice === "manage") {
+          ev.target.value = chatProfile || chatConnection;
+          window.location.hash = "#/models";
+          return;
+        }
+        onChangeChatConnection(choice, projectSelect.value);
+      } },
+    }, el("option", {
+      value: "", selected: !chatConnection && !chatProfile, text: offerAgent ? "Choose an account…" : "Agent default",
+    }));
+    if (chatProfile && !selection) {
+      select.append(el("option", { value: chatProfile, selected: true, disabled: true,
+        text: chatProfileChecking ? "Checking sign-in…" : "Unavailable sign-in" }));
+    }
+    if (choices.length) {
+      select.append(el("optgroup", { label: "Chat · Signed-in accounts" },
+        choices.map(p => el("option", {
+          value: p.id, text: (offerAgent ? ENGINE_FALLBACK_LABELS[p.agent] + " · " : "") +
+            p.label + (p.state === "busy" ? " (busy)" :
+            p.state === "claude_update" ? " (check version)" : !checkedSignIn(p) ? " (check sign-in)" :
+            !chatSignIn(p) ? " (unavailable in Chat)" : ""),
+          selected: chatProfile === p.id, disabled: !chatSignIn(p),
+        }))));
+    }
+    if (!offerAgent && previous?.options?.length > 1) {
+      select.append(el("optgroup", { label: "Work · API connections" },
+        Array.from(previous.options).slice(1).map(o => el("option", {
+          value: o.value, text: o.textContent, disabled: o.disabled, selected: chatConnection === o.value,
+        }))));
+    }
+    select.append(el("option", { value: "manage", text: "Add or manage accounts…" }));
+    picker.select = select;
+    if (!chatConnection) {
+      const billing = selection?.billing || "";
+      const note = chatProfileIssue || (offerAgent ? "Choose an account to send." : "") || [
+        billing, chatProfile && activeEngine === "freehand" ? "Commands run without approval" : "",
+        chatNeedsReview ? "Review what this account will receive before sending" : "",
+      ].filter(Boolean).join(" · ");
+      picker.hint = note ? el("span", { id: id + "-hint",
+        class: "hint model-connection-hint" + (chatProfileIssue && !chatProfileChecking ? " is-blocked" : ""),
+        attrs: { "aria-live": "polite" } }, note, " ",
+        chatProfileIssue && !chatProfileChecking
+          ? el("a", { class: "link", text: "Manage accounts", href: "#/models" }) : null) : null;
+    }
+    if (!picker.hint) select.removeAttribute("aria-describedby");
+  }
   if (chatConnection && !streaming) {
     if (!projectSelect.value) picker.hint.prepend("Choose a project first. ");
   }
@@ -3587,10 +3700,12 @@ export function renderChat(
   function syncLocalCommand() {
     if (streaming) return;
     const local = isSettingsCommand(input.value);
-    actionBtn.disabled = retryReview ? Boolean(retryReview.blocked || retryReview.checking || chatConnection || local)
-      : !local && Boolean(chatConnection && (picker.blocked || !projectSelect.value));
+    const navigation = ["/today", "/watch-factory"].includes(input.value.trim()) && !chatConnection;
+    actionBtn.disabled = Boolean(creatingThread || (!local && !navigation && (chatProfileIssue || offerAgent))) ||
+      (retryReview ? Boolean(retryReview.blocked || retryReview.checking || chatConnection || local)
+        : !local && Boolean(chatConnection && (picker.blocked || !projectSelect.value)));
     actionBtn.textContent = retryReview ? (retryReview.checking ? "Checking…" : "Send again")
-      : local ? "Settings guide" : chatConnection ? "Review in Work" : "Send";
+      : local ? "Settings guide" : chatConnection ? "Review in Work" : chatNeedsReview ? "Review switch" : "Send";
     if (retryReview) {
       actionBtn.setAttribute("aria-describedby", "chat-retry-note");
       return;
@@ -3652,7 +3767,7 @@ export function renderChat(
       projectSelect,
       engineSelect,
       picker.select,
-      chatConnection ? null : signInNote,
+      chatConnection || chatProfile ? null : signInNote,
     ),
     el("div", { class: "chat-composer-actions" }, chatConnection ? null : openWorkLink, actionBtn),
   );
@@ -3674,17 +3789,19 @@ export function renderChat(
     retryReview ? el("div", { class: "chat-retry-review" },
       el("span", { id: "chat-retry-note", attrs: { role: "status" },
         text: retryReview.warning || (chatConnection
-          ? "Choose Agent default to retry in this chat. A named account starts separate work."
+          ? "Choose Agent default or an available Chat sign-in to retry. API connections use Work."
           : "Review the agent, account and question. Sending again can repeat earlier actions."),
       }),
       el("button", { class: "btn sm quiet", type: "button", text: "Cancel retry", on: { click: onCancelRetry } }),
     ) : null,
     input,
     footer,
+    chatSendIssue ? el("div", { class: "chat-send-issue", attrs: { role: "alert" }, text: chatSendIssue }) : null,
     picker.hint,
   );
 
-  const noModelBar = chatConnection ? null : buildNoModelBar(lanesData, lanesUnavailable);
+  const noModelBar = chatConnection || chatProfile || offerAgent || selectedAgent.kind === "cli"
+    ? null : buildNoModelBar(lanesData, lanesUnavailable);
 
   view.append(
     el(

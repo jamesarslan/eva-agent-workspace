@@ -29,6 +29,7 @@ use tokio::process::Command as TokioCommand;
 use tokio::sync::{broadcast, mpsc, Mutex, Notify};
 use uuid::Uuid;
 
+use crate::agent_profiles;
 use crate::config::EvaConfig;
 use crate::db::{now_iso, EvaDb};
 use crate::freehand_chat::resolve_cli_bin;
@@ -40,6 +41,11 @@ use crate::omp_rpc::{
 use crate::projects::{self, Project};
 use crate::route::BinEnv;
 use crate::router::{Lane, LaneKind, ModelPurpose};
+
+mod vendor;
+pub(crate) use vendor::verify_freehand_route;
+#[cfg(test)]
+mod vendor_tests;
 
 /// Only direct model providers belong in Eva's Work selector. A CLI has its
 /// own session driver, sign-in and approval rules.
@@ -964,6 +970,9 @@ fn compute_resumable(s: &WorkSession) -> bool {
         return false;
     }
     let kind = HarnessKind::parse(&s.harness).unwrap_or(HarnessKind::Eva);
+    if agent_profiles::is_vendor(&s.model_connection) {
+        return vendor::known_session(kind, s.harness_session_id.as_deref());
+    }
     if !kind.capabilities().resume {
         return false;
     }
@@ -1232,6 +1241,7 @@ pub struct LiveWorkSession {
     pub preset: String,
     pub model_connection: String,
     bridge: std::sync::OnceLock<Bridge>,
+    vendor: vendor::Binding,
     pub trust_mode: TrustMode,
     pub advisor: bool,
     pub worktree: bool,
@@ -1823,6 +1833,15 @@ impl WorkSessionManager {
         resolve_cli_bin(env, name)
     }
 
+    async fn acquire_vendor(&self, id: &str, harness: HarnessKind) -> Result<vendor::Lease, &'static str> {
+        #[cfg(test)]
+        let injected = self.bin_overrides.lock().ok()
+            .and_then(|bins| bins.get(harness.as_str()).cloned());
+        #[cfg(not(test))]
+        let injected = None;
+        agent_profiles::acquire(&self.cfg, &self.db, id, harness.as_str(), injected).await
+    }
+
     /// A live session that accepts input (status starting, running, needs_you or idle).
     fn live_handle(&self, id: &str) -> Option<Arc<LiveWorkSession>> {
         self.get_live(id).filter(|l| l.is_live())
@@ -1881,6 +1900,7 @@ impl WorkSessionManager {
             preset: row.preset.clone(),
             model_connection: row.model_connection.clone(),
             bridge: std::sync::OnceLock::new(),
+            vendor: vendor::Binding::default(),
             trust_mode,
             advisor: row.advisor,
             worktree: row.worktree,
@@ -2008,6 +2028,9 @@ impl WorkSessionManager {
             s.pending_approvals_count = g.pending_approvals.len();
             s.pending_questions_count = g.pending_questions.len();
             s.queue_len = g.queue.len();
+        }
+        if s.harness == "codex" && agent_profiles::is_vendor(&s.model_connection) {
+            s.capabilities.resume = s.harness_session_id.as_deref().is_some_and(vendor::id_ok);
         }
         s.resumable = compute_resumable(&s);
         s
@@ -2219,6 +2242,7 @@ impl WorkSessionManager {
                     .map(|p| p.model_connection.clone())
             })
             .unwrap_or_default();
+        let mut selected = None;
         let revision = if !model_connection.is_empty() {
             if req
                 .prompt
@@ -2233,21 +2257,34 @@ impl WorkSessionManager {
                     "Use Resume on the original Eva session.",
                 ));
             }
-            model_connections::compatible(
-                harness,
-                &preset,
-                advisor,
-                sandbox_enabled,
-                trust_mode,
-                work_level,
-            )
-            .map_err(|m| WorkSessionError::bad_request("model_incompatible", m))?;
-            Some(
-                self.accounts
-                    .verify(&model_connection, None)
-                    .await
-                    .map_err(|m| WorkSessionError::conflict("model_unavailable", m))?,
-            )
+            if agent_profiles::is_vendor(&model_connection) {
+                agent_profiles::compatible(
+                    harness.as_str(), &preset, advisor, sandbox_enabled, trust_mode, work_level,
+                )
+                .map_err(|m| WorkSessionError::bad_request("model_incompatible", m))?;
+                selected = Some(
+                    self.acquire_vendor(&model_connection, harness)
+                        .await
+                        .map_err(|m| WorkSessionError::conflict("model_unavailable", m))?,
+                );
+                None
+            } else {
+                model_connections::compatible(
+                    harness,
+                    &preset,
+                    advisor,
+                    sandbox_enabled,
+                    trust_mode,
+                    work_level,
+                )
+                .map_err(|m| WorkSessionError::bad_request("model_incompatible", m))?;
+                Some(
+                    self.accounts
+                        .verify(&model_connection, None)
+                        .await
+                        .map_err(|m| WorkSessionError::conflict("model_unavailable", m))?,
+                )
+            }
         } else {
             None
         };
@@ -2356,7 +2393,7 @@ impl WorkSessionManager {
         // Start harness driver.
         self.insert_live(&live);
         if let Err(err) = self
-            .start_driver(&live, req.resume_session_id.as_deref(), false, revision)
+            .start_driver(&live, req.resume_session_id.as_deref(), false, revision, selected)
             .await
         {
             live.mark_failed(&err, None, &[]);
@@ -2467,7 +2504,7 @@ impl WorkSessionManager {
         let live = self.build_live(&row)?;
         live.set_status_text("starting", Some("Resuming the session"), None);
         self.insert_live(&live);
-        if let Err(err) = self.start_driver(&live, None, true, None).await {
+        if let Err(err) = self.start_driver(&live, None, true, None, None).await {
             live.mark_failed(&err, None, &[]);
             self.remove_live(&live);
             return Err(WorkSessionError::conflict("driver_start_failed", err));
@@ -2489,6 +2526,7 @@ impl WorkSessionManager {
         resume_session_id: Option<&str>,
         resuming: bool,
         verified: Option<model_connections::Revision>,
+        selected: Option<vendor::Lease>,
     ) -> Result<(), String> {
         let work_level = self.current_work_level();
         let env = BinEnv::from_process();
@@ -2498,7 +2536,29 @@ impl WorkSessionManager {
             .ok()
             .and_then(|g| g.harness_session_id.clone());
         let prior_turns = resuming && db_has_prior_turns(&self.db, &live.id);
-        let mut bridge = if live.model_connection.is_empty() {
+        let selected = if agent_profiles::is_vendor(&live.model_connection) {
+            agent_profiles::compatible(
+                live.harness.as_str(), &live.preset, live.advisor,
+                live.sandbox_enabled, live.trust_mode, work_level,
+            )?;
+            if (resuming || matches!(live.harness, HarnessKind::Claude | HarnessKind::Omp))
+                && !vendor::known_session(live.harness, hsid.as_deref())
+            {
+                return Err(vendor::CONTEXT.into());
+            }
+            let account = match selected {
+                Some(held) => held,
+                None => self.acquire_vendor(&live.model_connection, live.harness).await?,
+            };
+            if !live.is_live() || live.harness == HarnessKind::Eva {
+                return Err(vendor::CHANGED.into());
+            }
+            live.vendor.attach(&account)?;
+            Some(account)
+        } else {
+            None
+        };
+        let mut bridge = if live.model_connection.is_empty() || selected.is_some() {
             None
         } else {
             model_connections::compatible(
@@ -2538,7 +2598,9 @@ impl WorkSessionManager {
 
         match live.harness {
             HarnessKind::Omp => {
-                let bin = if bridge.is_some() {
+                let bin = if let Some(account) = &selected {
+                    account.bin().to_path_buf()
+                } else if bridge.is_some() {
                     let injected = self
                         .bin_overrides
                         .lock()
@@ -2552,7 +2614,7 @@ impl WorkSessionManager {
                 };
                 let opts = OmpLaunchOptions {
                     cwd: live.cwd.clone(),
-                    preset: (!live.preset.is_empty() && bridge.is_none())
+                    preset: (!live.preset.is_empty() && live.model_connection.is_empty())
                         .then(|| live.preset.clone()),
                     advisor: live.advisor,
                     // Always run OMP in `always-ask` so Eva's Policy Engine governs and audits every tool approval!
@@ -2566,14 +2628,7 @@ impl WorkSessionManager {
                     resume_session_id: resume_session_id.map(str::to_string),
                 };
                 let args = build_omp_rpc_args(&opts);
-                let mut cmd = build_sandboxed_command(
-                    &bin,
-                    &args,
-                    &live.cwd,
-                    live.sandbox_enabled,
-                    "omp",
-                    work_level,
-                )?;
+                let mut cmd = vendor::command(live, &bin, &args, work_level, selected.as_ref())?;
                 let (client, ev_rx) = if let Some(b) = bridge.as_mut() {
                     b.run = Some(model_connections::omp::prepare(
                         &mut cmd,
@@ -2584,6 +2639,8 @@ impl WorkSessionManager {
                         live.advisor,
                     )?);
                     OmpRpcClient::spawn_connected_command(cmd, &b.base).await?
+                } else if selected.is_some() {
+                    OmpRpcClient::spawn_command(cmd).await.map_err(|_| vendor::FAILED)?
                 } else {
                     OmpRpcClient::spawn_command(cmd).await?
                 };
@@ -2607,6 +2664,14 @@ impl WorkSessionManager {
                         .set(b)
                         .map_err(|_| "This model connection is already in use.")?;
                     Some(state)
+                } else if let Some(account) = &selected {
+                    match vendor::omp_state(account, &client, hsid.as_deref(), prior_turns).await {
+                        Ok(state) => Some(state),
+                        Err(error) => {
+                            client.kill().await;
+                            return Err(error.into());
+                        }
+                    }
                 } else {
                     client.get_state().await.ok()
                 };
@@ -2655,11 +2720,12 @@ impl WorkSessionManager {
                     }
                     *driver = Some(DriverControl::Omp(Arc::clone(&client)));
                 }
-                self.spawn_omp_event_pump(Arc::clone(live), client, ev_rx);
+                self.spawn_omp_event_pump(Arc::clone(live), client, ev_rx, selected);
                 Ok(())
             }
             HarnessKind::Freehand => {
-                let bin = match self.bin_overrides.lock().ok().and_then(|m| m.get("freehand").cloned()) {
+                let bin = match selected.as_ref().map(|p| p.bin().to_path_buf())
+                    .or_else(|| self.bin_overrides.lock().ok().and_then(|m| m.get("freehand").cloned())) {
                     Some(p) => p,
                     None => crate::freehand_chat::resolve_freehand_bin(&self.cfg.freehand)
                         .ok_or_else(|| {
@@ -2676,26 +2742,29 @@ impl WorkSessionManager {
                         .set(b)
                         .map_err(|_| "This model connection is already in use.")?;
                 }
-                self.start_freehand_persistent_driver(live, bin, load_id.as_deref())
+                let named = selected.is_some();
+                self.start_freehand_persistent_driver(live, bin, load_id.as_deref(), selected)
                     .await
+                    .map_err(|err| if named {
+                        "FreeHand could not confirm this conversation and its ChatGPT connection. Check the original session before retrying.".into()
+                    } else { err })
             }
-            HarnessKind::Claude => {
-                let bin = self.harness_bin(&env, "claude").ok_or_else(|| {
-                    "Claude Code CLI (`claude`) is not installed on this computer.".to_string()
-                })?;
-                // A Claude session id that already ran a turn must be continued with `--resume`.
-                let continue_existing = prior_turns || resume_session_id.is_some();
-                self.start_queued_cli_driver(live, bin, HarnessKind::Claude, continue_existing)
-                    .await;
-                Ok(())
-            }
-            HarnessKind::Codex => {
-                let bin = self.harness_bin(&env, "codex").ok_or_else(|| {
-                    "Codex CLI (`codex`) is not installed on this computer.".to_string()
-                })?;
-                self.start_queued_cli_driver(live, bin, HarnessKind::Codex, false)
-                    .await;
-                Ok(())
+            HarnessKind::Claude | HarnessKind::Codex => {
+                let name = live.harness.as_str();
+                let bin = if let Some(account) = &selected {
+                    account.bin().to_path_buf()
+                } else {
+                    self.harness_bin(&env, name).ok_or_else(|| {
+                        match live.harness {
+                            HarnessKind::Claude => "Claude Code CLI (`claude`) is not installed on this computer.",
+                            _ => "Codex CLI (`codex`) is not installed on this computer.",
+                        }.to_string()
+                    })?
+                };
+                let continue_existing = prior_turns || resume_session_id.is_some()
+                    || selected.is_some() && resuming && live.harness == HarnessKind::Codex;
+                self.start_queued_cli_driver(live, bin, live.harness, continue_existing, selected)
+                    .await
             }
             HarnessKind::Eva => {
                 if resuming && live.preset.starts_with("lane:") {
@@ -2712,10 +2781,27 @@ impl WorkSessionManager {
         live: Arc<LiveWorkSession>,
         client: Arc<OmpRpcClient>,
         mut ev_rx: mpsc::UnboundedReceiver<NormalizedEvent>,
+        selected: Option<vendor::Lease>,
     ) {
         let mgr = Arc::clone(self);
         tokio::spawn(async move {
             while let Some(ev) = ev_rx.recv().await {
+                if let Some(account) = &selected {
+                    if ev.kind == "status" && ev.payload["state"] == "model_changed" {
+                        if ev.payload["model"]["provider"].as_str() != account.omp_provider() {
+                            client.kill().await;
+                            mgr.handle_harness_exit(&live, vendor::CHANGED, None, &[]).await;
+                            return;
+                        }
+                        // A model frame can contain endpoint and account details.
+                        continue;
+                    }
+                    if ev.kind == "error" {
+                        client.kill().await;
+                        mgr.handle_harness_exit(&live, vendor::FAILED, None, &[]).await;
+                        return;
+                    }
+                }
                 if let Some(reason) = live.bridge.get().and_then(Bridge::reason) {
                     if live.status() != "ended" {
                         client.kill().await;
@@ -3017,6 +3103,10 @@ impl WorkSessionManager {
             if client.stopped_by_owner() || live.status() == "ended" {
                 return;
             }
+            if selected.is_some() {
+                mgr.handle_harness_exit(&live, vendor::FAILED, exit.status.and_then(|s| s.code()), &[]).await;
+                return;
+            }
             let reason = match exit.protocol_error.as_deref() {
                 _ if live.bridge.get().and_then(Bridge::reason).is_some() => live
                     .bridge
@@ -3037,17 +3127,23 @@ impl WorkSessionManager {
         live: &Arc<LiveWorkSession>,
         bin: PathBuf,
         resume_session_id: Option<&str>,
+        selected: Option<vendor::Lease>,
     ) -> Result<(), String> {
+        let pinned = !live.model_connection.is_empty();
         let work_level = self.current_work_level();
         let args = vec!["acp".to_string()];
-        let mut std_cmd = build_sandboxed_command(
-            &bin,
-            &args,
-            &live.cwd,
-            live.sandbox_enabled,
-            "freehand",
-            work_level,
-        )?;
+        let mut std_cmd = vendor::command(live, &bin, &args, work_level, selected.as_ref())?;
+        let native_home = if selected.is_some() {
+            let home = std_cmd.get_envs()
+                .find(|(k, _)| *k == "FREEHAND_HOME")
+                .and_then(|(_, v)| v).map(PathBuf::from).ok_or(vendor::CHANGED)?;
+            if let Some(sid) = resume_session_id {
+                verify_freehand_route(&home, &live.cwd, sid)?;
+            }
+            Some(home)
+        } else {
+            None
+        };
         if let Some(b) = live.bridge.get() {
             model_connections::freehand::prepare(
                 &mut std_cmd,
@@ -3092,7 +3188,7 @@ impl WorkSessionManager {
         });
         write_ndjson_async(&mut stdin, &init_req).await?;
         let init_resp = read_acp_response(&mut reader, 1, None).await?;
-        if live.bridge.get().is_some()
+        if pinned
             && (init_resp["jsonrpc"] != "2.0"
                 || init_resp.get("error").is_some()
                 || init_resp["result"]["protocolVersion"] != 1
@@ -3126,7 +3222,7 @@ impl WorkSessionManager {
             if write_ndjson_async(&mut stdin, &load_req).await.is_ok() {
                 if let Ok(resp) = read_acp_response(&mut reader, req_id, None).await {
                     if resp.get("error").is_none()
-                        && (live.bridge.get().is_none()
+                        && (!pinned
                             || model_connections::freehand::loaded(&resp, prev))
                     {
                         sid = Some(prev.to_string());
@@ -3134,7 +3230,7 @@ impl WorkSessionManager {
                 }
             }
             load_failed = sid.is_none();
-            if load_failed && live.bridge.get().is_some() {
+            if load_failed && pinned {
                 return Err(
                     "FreeHand could not reopen this conversation. No prompt was sent.".into(),
                 );
@@ -3152,7 +3248,7 @@ impl WorkSessionManager {
             });
             write_ndjson_async(&mut stdin, &new_req).await?;
             let resp = read_acp_response(&mut reader, req_id, None).await?;
-            if live.bridge.get().is_some()
+            if pinned
                 && (resp.get("error").is_some() || resp["jsonrpc"] != "2.0")
             {
                 return Err(
@@ -3181,6 +3277,10 @@ impl WorkSessionManager {
         };
         if let Some(b) = live.bridge.get() {
             model_connections::freehand::verify(&b.home, &b.base, &live.cwd, &acp_sid)?;
+        }
+        if let Some(home) = native_home {
+            verify_freehand_route(&home, &live.cwd, &acp_sid)?;
+            live.vendor.freehand.set((home, acp_sid.clone())).map_err(|_| vendor::CHANGED)?;
         }
         live.set_harness_session_id(acp_sid.clone());
         if load_failed {
@@ -3222,6 +3322,10 @@ impl WorkSessionManager {
                     tokio::select! {
                         _ = wake.notified() => continue,
                         _ = stop_rx.recv() => break,
+                        _ = child.wait(), if selected.is_some() => {
+                            failure = Some(vendor::FAILED.into());
+                            break;
+                        }
                     }
                 };
                 // A Stop pressed while nothing ran must not cancel this new turn.
@@ -3273,6 +3377,17 @@ impl WorkSessionManager {
                         break;
                     }
                 }
+                if let Some(account) = &selected {
+                    match vendor::dispatch(&session, account, &mut stop_rx, &mut interrupt_rx).await {
+                        vendor::Dispatch::Ready => {}
+                        vendor::Dispatch::Stopped => break,
+                        vendor::Dispatch::Cancelled => continue,
+                        vendor::Dispatch::Failed(reason) => {
+                            failure = Some(reason.to_string());
+                            break;
+                        }
+                    }
+                }
                 let prompt_req = json!({
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -3283,7 +3398,8 @@ impl WorkSessionManager {
                     }
                 });
                 if let Err(e) = write_ndjson_async(&mut stdin, &prompt_req).await {
-                    failure = Some(format!("FreeHand stopped accepting messages: {e}"));
+                    failure = Some(if selected.is_some() { vendor::FAILED.into() }
+                        else { format!("FreeHand stopped accepting messages: {e}") });
                     break;
                 }
 
@@ -3302,6 +3418,11 @@ impl WorkSessionManager {
                                 }
                                 Ok(_) => {
                                     let Ok(mut v) = serde_json::from_str::<Value>(line.trim()) else { continue };
+                                    if selected.is_some() && !vendor::acp_update(&v, &acp_sid, req_id) {
+                                        failure = Some(vendor::FAILED.into());
+                                        stop_loop = true;
+                                        break;
+                                    }
                                     if let Some(b) = session.bridge.get() {
                                         if let Some(reason) = b.reason() {
                                             failure = Some(reason.to_owned());
@@ -3335,7 +3456,8 @@ impl WorkSessionManager {
                                     }
                                 }
                                 Err(e) => {
-                                    failure = Some(format!("FreeHand ACP read error: {e}"));
+                                    failure = Some(if selected.is_some() { vendor::FAILED.into() }
+                                        else { format!("FreeHand ACP read error: {e}") });
                                     stop_loop = true;
                                     break;
                                 }
@@ -3370,7 +3492,7 @@ impl WorkSessionManager {
             if let Some(b) = session.bridge.get() {
                 b.close();
             }
-            let status = if failure.is_some() {
+            let status = if failure.is_some() && selected.is_none() {
                 // Give a crashing process a moment to finish writing stderr and exit.
                 match tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
                     Ok(Ok(s)) => Some(s),
@@ -3387,7 +3509,7 @@ impl WorkSessionManager {
                 let _ = tokio::time::timeout(Duration::from_millis(500), h).await;
             }
             match failure {
-                Some(e) if session.bridge.get().is_some() && session.status() != "ended" => {
+                Some(e) if pinned && session.status() != "ended" => {
                     mgr.handle_harness_exit(&session, &e, status.and_then(|s| s.code()), &[])
                         .await;
                 }
@@ -3417,21 +3539,29 @@ impl WorkSessionManager {
         bin: PathBuf,
         kind: HarnessKind,
         continue_existing: bool,
-    ) {
+        selected: Option<vendor::Lease>,
+    ) -> Result<(), String> {
         let wake = Arc::new(Notify::new());
         let (interrupt_tx, mut interrupt_rx) = mpsc::unbounded_channel::<()>();
         let (stop_tx, mut stop_rx) = mpsc::unbounded_channel::<()>();
-        *live.driver.lock().await = Some(DriverControl::Queued {
+        let mut driver = live.driver.lock().await;
+        if !live.is_live() {
+            return Err("The session ended before the agent was ready.".into());
+        }
+        *driver = Some(DriverControl::Queued {
             wake: Arc::clone(&wake),
             interrupt_tx,
             stop_tx,
         });
 
+        drop(driver);
+        let mgr = Arc::downgrade(self);
         let session = Arc::clone(live);
         let db = self.db.clone();
         tokio::spawn(async move {
             // Turns already run under this harness session id (a resumed Claude session has some).
             let mut turn_num: u64 = u64::from(continue_existing);
+            let mut failure = None;
             loop {
                 let next_msg = {
                     let mut g = session.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -3447,6 +3577,17 @@ impl WorkSessionManager {
                 while interrupt_rx.try_recv().is_ok() {}
                 session.emit_queue_update();
                 session.set_status("running", None);
+                if let Some(account) = &selected {
+                    match vendor::dispatch(&session, account, &mut stop_rx, &mut interrupt_rx).await {
+                        vendor::Dispatch::Ready => {}
+                        vendor::Dispatch::Stopped => break,
+                        vendor::Dispatch::Cancelled => continue,
+                        vendor::Dispatch::Failed(reason) => {
+                            failure = Some(reason);
+                            break;
+                        }
+                    }
+                }
                 turn_num += 1;
 
                 let work_level = eva_worklevel::current_level(&db.data_dir());
@@ -3485,25 +3626,31 @@ impl WorkSessionManager {
                             a.push("--sandbox".to_string());
                             a.push("read-only".to_string());
                         }
+                        if selected.is_some() && turn_num > 1 {
+                            let Some(sid) = hsid.as_deref().filter(|s| vendor::id_ok(s)) else {
+                                failure = Some(vendor::CONTEXT);
+                                break;
+                            };
+                            a.extend(["resume".to_string(), sid.to_string()]);
+                        }
                         a.push("-".to_string());
                         a
                     }
                     _ => Vec::new(),
                 };
 
-                let std_cmd = match build_sandboxed_command(
-                    &bin,
-                    &args,
-                    &session.cwd,
-                    session.sandbox_enabled,
-                    kind.as_str(),
-                    work_level,
+                let std_cmd = match vendor::command(
+                    &session, &bin, &args, work_level, selected.as_ref(),
                 ) {
                     Ok(mut c) => {
                         c.stdin(Stdio::piped())
                             .stdout(Stdio::piped())
                             .stderr(Stdio::piped());
                         c
+                    }
+                    Err(_) if selected.is_some() => {
+                        failure = Some(vendor::CHANGED);
+                        break;
                     }
                     Err(e) => {
                         session.append_event("error", json!({ "message": e }));
@@ -3517,6 +3664,10 @@ impl WorkSessionManager {
                 tcmd.kill_on_drop(true);
                 let mut child = match tcmd.spawn() {
                     Ok(c) => c,
+                    Err(_) if selected.is_some() => {
+                        failure = Some(vendor::FAILED);
+                        break;
+                    }
                     Err(e) => {
                         let msg = format!("Failed starting {}: {e}", kind.as_str());
                         session.append_event("error", json!({ "message": msg }));
@@ -3543,6 +3694,7 @@ impl WorkSessionManager {
                 let mut line = String::new();
                 let mut aborted = false;
                 let mut stopped = false;
+                let mut conversation = vendor::Conversation::default();
 
                 loop {
                     line.clear();
@@ -3552,6 +3704,13 @@ impl WorkSessionManager {
                                 Ok(0) => break,
                                 Ok(_) => {
                                     if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
+                                        if selected.is_some() {
+                                            if let Err(reason) = conversation.accept(&session, hsid.as_deref(), &v) {
+                                                failure = Some(reason);
+                                                let _ = child.kill().await;
+                                                break;
+                                            }
+                                        }
                                         emit_cli_stream_event(&session, kind, &v);
                                     }
                                 }
@@ -3577,6 +3736,15 @@ impl WorkSessionManager {
                 if stopped {
                     break;
                 }
+                if selected.is_some() {
+                    if failure.is_some() {
+                        break;
+                    }
+                    if let Err(reason) = conversation.finish(aborted, exit.is_some_and(|s| s.success())) {
+                        failure = Some(reason);
+                        break;
+                    }
+                }
                 let failed = !aborted && exit.is_some_and(|s| !s.success());
                 if failed {
                     // The turn's process exited with an error: say why instead of ending quietly.
@@ -3600,9 +3768,13 @@ impl WorkSessionManager {
                     session.set_status("idle", None);
                 }
             }
-            // Only `end_session` (already ended) and a daemon stop (recovered as
-            // `interrupted` at the next boot) stop this loop; neither changes the status here.
+            if let (Some(reason), Some(mgr)) = (failure, mgr.upgrade()) {
+                if session.status() != "ended" {
+                    mgr.handle_harness_exit(&session, reason, None, &[]).await;
+                }
+            }
         });
+        Ok(())
     }
 
     async fn start_eva_fallback_driver(&self, live: &Arc<LiveWorkSession>) {
@@ -3768,8 +3940,17 @@ impl WorkSessionManager {
         }
 
         let admission = live.bridge.get().map(|b| (b, b.ticket()));
-        if let Some((b, ticket)) = admission {
-            let checked = async {
+        let named = agent_profiles::is_vendor(&live.model_connection);
+        let epoch = live.vendor.ticket();
+        if named && driver_guard.is_none() {
+            return Err(WorkSessionError::conflict("session_not_live", "Wait for the agent to be ready."));
+        }
+        let checked = if named {
+            live.vendor.admit(&live, driver_guard.as_ref())
+                .await
+                .map_err(str::to_string)
+        } else if let Some((b, ticket)) = admission {
+            async {
                 model_connections::compatible(
                     live.harness,
                     &live.preset,
@@ -3800,33 +3981,39 @@ impl WorkSessionManager {
                 }
                 Ok::<(), String>(())
             }
-            .await;
-            if !b.current(ticket) || !live.is_live() {
+            .await
+        } else {
+            Ok(())
+        };
+        let cancelled = || admission.is_some_and(|(b, t)| !b.current(t))
+            || named && epoch != live.vendor.ticket();
+        if let Err(reason) = checked {
+            if cancelled() || !live.is_live() {
                 return Err(WorkSessionError::conflict(
                     "input_cancelled",
                     "The session stopped before the message was sent.",
                 ));
             }
-            if let Err(reason) = checked {
+            if let Some(b) = live.bridge.get() {
                 b.close();
-                if let Some(DriverControl::Omp(client)) = driver_guard.as_ref() {
-                    client.kill().await;
-                }
-                if let Some(DriverControl::Queued { stop_tx, .. }) = driver_guard.as_ref() {
-                    let _ = stop_tx.send(());
-                }
-                drop(driver_guard);
-                if live.status() != "ended" {
-                    self.handle_harness_exit(&live, &reason, None, &[]).await;
-                }
-                return Err(WorkSessionError::conflict("model_unavailable", reason));
             }
+            if let Some(DriverControl::Omp(client)) = driver_guard.as_ref() {
+                client.kill().await;
+            }
+            if let Some(DriverControl::Queued { stop_tx, .. }) = driver_guard.as_ref() {
+                let _ = stop_tx.send(());
+            }
+            drop(driver_guard);
+            if live.status() != "ended" {
+                self.handle_harness_exit(&live, &reason, None, &[]).await;
+            }
+            return Err(WorkSessionError::conflict("model_unavailable", reason));
         }
         {
             // Serialize final admission with End. A cancelled preflight must
             // not append a message or become a future queued prompt.
             let g = live.inner.lock().unwrap_or_else(|p| p.into_inner());
-            if !status_is_live(&g.status) || admission.is_some_and(|(b, t)| !b.current(t)) {
+            if !status_is_live(&g.status) || cancelled() {
                 return Err(WorkSessionError::conflict(
                     "input_cancelled",
                     "The session stopped before the message was sent.",
@@ -3844,7 +4031,16 @@ impl WorkSessionManager {
         }
 
         let delivered: Result<(), WorkSessionError> = match driver_guard.as_ref() {
-            Some(DriverControl::Omp(client)) => deliver_omp(&live, client, norm_mode, msg).await,
+            Some(DriverControl::Omp(client)) => {
+                let delivered = deliver_omp(&live, client, norm_mode, msg).await;
+                if named && delivered.is_err() {
+                    client.kill().await;
+                    drop(driver_guard);
+                    self.handle_harness_exit(&live, vendor::FAILED, None, &[]).await;
+                    return Err(WorkSessionError::conflict("rpc_error", vendor::FAILED));
+                }
+                delivered
+            }
             Some(DriverControl::Queued {
                 wake, interrupt_tx, ..
             }) => {
@@ -3993,6 +4189,7 @@ impl WorkSessionManager {
         })?;
         let running = live.running_turn();
         // Invalidate a pending preflight without waiting behind the sender.
+        live.vendor.cancel();
         if let Some(b) = live.bridge.get() {
             b.disable();
         }
@@ -4285,6 +4482,7 @@ impl WorkSessionManager {
             .map(|mut m| m.drain().map(|(_, v)| v).collect())
             .unwrap_or_default();
         for s in sessions {
+            s.vendor.cancel();
             if let Some(b) = s.bridge.get() {
                 b.close();
             }

@@ -12,9 +12,11 @@
 mod activity;
 mod agent;
 mod agent_cli_chat;
+mod agent_profiles;
 mod approvals_exec;
 mod artifacts_api;
 mod auth_limit;
+mod chat_route;
 mod config;
 mod connectors;
 mod custom_routines;
@@ -416,6 +418,7 @@ fn health_features(local_socket: bool, cfg: &EvaConfig) -> Vec<&'static str> {
     f.push("session_tool_allows");
     f.push("work_sessions");
     f.push("model_connections");
+    f.push("agent_profiles");
     f.push("chat_stop");
     f.push("freehand_connection_switch");
     f.push("freehand_callback_relay");
@@ -625,6 +628,8 @@ struct ChatInput {
     chat_engine: Option<String>,
     #[serde(default)]
     chat_mode: Option<String>,
+    #[serde(default)]
+    route: Option<chat_route::Choice>,
 }
 
 /// A guarded retry names the latest message the user reviewed, or 0 for an
@@ -791,6 +796,7 @@ async fn api_list_messages(
 
 async fn api_chat_dot(
     State(st): State<AppState>,
+    routed: Option<axum::Extension<chat_route::Endpoint>>,
     headers: HeaderMap,
     Path(dot_id): Path<String>,
     Json(body): Json<ChatInput>,
@@ -812,11 +818,16 @@ async fn api_chat_dot(
         Ok(id) => id,
         Err(resp) => return resp,
     };
+    let route = match chat_route::prepare(&st, &headers, routed.is_some(), body.route, chat_engine, latest_message_id).await {
+        Ok(route) => route,
+        Err(resp) => return resp,
+    };
     let cfg = Arc::clone(&st.cfg);
     let db = st.db.clone();
     let tid = body.thread_id.clone();
     let turn_opts = agent::TurnRunOptions {
         latest_message_id,
+        route,
         chat_engine,
         chat_mode,
         questions: Some(Arc::clone(&st.questions)),
@@ -856,6 +867,9 @@ async fn api_chat_dot(
         }
         Err(e) if e == db::CHAT_CHANGED => {
             (StatusCode::CONFLICT, Json(json!({ "code": "chat_changed", "error": e }))).into_response()
+        }
+        Err(e) if e == chat_route::REVIEW || e == chat_route::TOO_LONG => {
+            (StatusCode::CONFLICT, Json(json!({ "code": "chat_route", "error": e }))).into_response()
         }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
@@ -930,6 +944,7 @@ fn flush_filtered_delta(
 /// activity changes, the first one before any `status` and the last one just before the terminal event.
 async fn api_chat_dot_stream(
     State(st): State<AppState>,
+    routed: Option<axum::Extension<chat_route::Endpoint>>,
     headers: HeaderMap,
     Path(dot_id): Path<String>,
     Json(body): Json<ChatInput>,
@@ -951,6 +966,10 @@ async fn api_chat_dot_stream(
         Ok(id) => id,
         Err(resp) => return resp,
     };
+    let route = match chat_route::prepare(&st, &headers, routed.is_some(), body.route, chat_engine, latest_message_id).await {
+        Ok(route) => route,
+        Err(resp) => return resp,
+    };
     let (tx, rx) = mpsc::unbounded_channel::<Event>();
     let cfg = Arc::clone(&st.cfg);
     let db = st.db.clone();
@@ -958,6 +977,7 @@ async fn api_chat_dot_stream(
     let questions = Arc::clone(&st.questions);
     let turn_opts = agent::TurnRunOptions {
         latest_message_id,
+        route,
         chat_engine,
         chat_mode,
         questions: Some(Arc::clone(&questions)),
@@ -1069,6 +1089,7 @@ async fn api_chat_dot_stream(
                 sse_event("reply", &payload)
             }
             Err(e) if e == db::CHAT_CHANGED => sse_event("error", &json!({ "code": "chat_changed", "error": e })),
+            Err(e) if e == chat_route::REVIEW || e == chat_route::TOO_LONG => sse_event("error", &json!({ "code": "chat_route", "error": e })),
             Err(e) => sse_event("error", &json!({ "error": e })),
         };
         let _ = tx.send(terminal);
@@ -2034,6 +2055,9 @@ fn build_router(state: AppState) -> Router {
         .route("/api/dots/{id}/messages", get(api_list_messages))
         .route("/api/dots/{id}/chat", post(api_chat_dot))
         .route("/api/dots/{id}/chat/stream", post(api_chat_dot_stream))
+        // A server that predates account selection must not ignore the user's choice.
+        .route("/api/dots/{id}/chat/routed", post(api_chat_dot).layer(axum::Extension(chat_route::Endpoint)))
+        .route("/api/dots/{id}/chat/routed/stream", post(api_chat_dot_stream).layer(axum::Extension(chat_route::Endpoint)))
         .route("/api/dots/{id}/activity", get(api_thread_activity))
         .route("/api/dots/{id}/stop", post(api_stop_dot_turn))
         .route(
@@ -2243,6 +2267,8 @@ mod tests {
             thread_id: String::new(),
             turn_id: None,
             turn_outcome: None,
+            route_engine: None,
+            route_profile: None,
             sender: "assistant".into(),
             model_used: "vertex/gemini-4-hydrogen".into(),
             content: "pong".into(),
@@ -4175,6 +4201,55 @@ mod tests {
         assert!(msgs.contains("Earlier answer about apples"));
         assert!(msgs.contains("Follow-up question"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn chat_route_transport_rejects_missing_stale_and_unconfirmed_selections() {
+        let dir = std::env::temp_dir().join(format!("eva-route-{}", uuid::Uuid::new_v4().simple()));
+        let state = offline_state(&dir);
+        let db = state.db.clone();
+        let id = db.append_message("eva", "user", "", "An earlier question").unwrap().id;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+        tokio::task::spawn_blocking(move || {
+            let chat = format!("{base}/api/dots/eva/chat");
+            let routed = format!("{chat}/routed");
+            let mut body = json!({
+                "message":"Next", "chat_engine":"omp",
+                "route":{"agent":"omp","profile_id":"default","confirm_history":false}
+            });
+            let send = |url: &str, pos:i64, data:&Value| authed_post(url)
+                .set("X-Eva-Latest-Message-Id", &pos.to_string()).send_json(data);
+            assert!(matches!(send(&chat,id,&body), Err(ureq::Error::Status(400,_))));
+            assert!(matches!(authed_post(&routed).send_json(&body), Err(ureq::Error::Status(400,_))));
+            assert!(matches!(send(&routed,id,&json!({"message":"Next","chat_engine":"omp"})),
+                Err(ureq::Error::Status(400,_))));
+            for (position, code) in [(0,"chat_changed"),(id,"chat_route")] {
+                let Err(ureq::Error::Status(409,response)) = send(&routed,position,&body)
+                    else { panic!("expected a conflict") };
+                assert_eq!(response.into_json::<Value>().unwrap()["code"],code);
+                let stream = send(&format!("{routed}/stream"),position,&body).unwrap()
+                    .into_string().unwrap();
+                let frames=sse_frames(&stream);
+                assert_eq!(frames.last().unwrap().0,"error");
+                assert_eq!(frames.last().unwrap().1["code"],code);
+            }
+            body["route"]["confirm_history"]=json!(true);
+            body["route"]["agent"]=json!("codex");
+            assert!(matches!(send(&routed,id,&body), Err(ureq::Error::Status(400,_))));
+            body["route"]["agent"]=json!("omp");
+            for value in ["", "Default", "vp_typo", "api-account"] {
+                body["route"]["profile_id"]=json!(value);
+                assert!(matches!(send(&routed,id,&body), Err(ureq::Error::Status(400,_))), "{value}");
+            }
+            body["route"]["profile_id"]=json!("vp_11111111111111111111111111111111");
+            assert!(matches!(send(&routed,id,&body), Err(ureq::Error::Status(409,_))));
+        }).await.unwrap();
+        assert_eq!(db.list_messages("eva",10).unwrap().len(),1);
+        assert!(activity::thread_snapshot(&db,"eva","").unwrap().is_none());
+        server.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

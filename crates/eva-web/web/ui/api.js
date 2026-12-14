@@ -5,6 +5,7 @@ const TOKEN_KEY = "eva.session.token";
 let unauthorizedHandler = null;
 let connectionHandler = null;
 let sessionRevision = 0;
+export function currentSessionRevision() { return sessionRevision; }
 
 export function getToken() {
   try {
@@ -450,7 +451,7 @@ function dispatchSseBlock(block, handlers) {
 
 export async function streamChat(
   dotId = "eva",
-  { message, thread_id = "", chat_mode = "", chat_engine = "", latest_message_id = null },
+  { message, thread_id = "", chat_mode = "", chat_engine = "", latest_message_id = null, route = null },
   { onActivity, onStatus, onChunk, onQuestions, onTodo, signal } = {},
 ) {
   const base = "/api/dots/" + encodeURIComponent(dotId);
@@ -458,12 +459,13 @@ export async function streamChat(
   const guard = latest_message_id == null ? null : { "X-Eva-Latest-Message-Id": String(latest_message_id) };
   const headers = buildHeaders({ accept: "text/event-stream", hasBody: true, extra: guard });
   const reqBody = { message, thread_id, notices: "separate" };
+  if (route) reqBody.route = route;
   if (chat_mode && typeof chat_mode === "string") reqBody.chat_mode = chat_mode;
   if (chat_engine && typeof chat_engine === "string") reqBody.chat_engine = chat_engine;
 
   let response;
   try {
-    response = await fetch(base + "/chat/stream", {
+    response = await fetch(base + (route ? "/chat/routed/stream" : "/chat/stream"), {
       method: "POST",
       headers,
       body: JSON.stringify(reqBody),
@@ -481,6 +483,10 @@ export async function streamChat(
 
   // Fallback to non-streaming POST /api/dots/{id}/chat if streaming is unavailable.
   if (response.status === 404 || response.status === 405) {
+    if (route) {
+      // Older daemons ignore unknown JSON fields. Never resend on their default agent.
+      throw new ApiError("Update Eva on this computer to choose an account in Chat.", { code: "chat_route" });
+    }
     return request(base + "/chat", {
       method: "POST",
       body: reqBody,
