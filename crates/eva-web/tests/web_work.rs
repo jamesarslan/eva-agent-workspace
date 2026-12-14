@@ -2307,6 +2307,120 @@ fn model_connections_recover_without_redirecting_session_or_losing_draft() {
 }
 
 #[test]
+fn work_api_handoff_returns_to_the_named_chat_account() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("Skipping Chat handoff test. No headless browser installed.");
+        return;
+    };
+    let driver = concat!(
+        include_str!("fixtures/model-connections.js"),
+        r##"
+    const chat = "#chat-model-connection";
+    const pin = "#work-launch-connection";
+    const selected = { id: "vp_" + "1".repeat(32), agent: "omp", label: "Writing",
+      installed: true, ready: true, state: "ready", chat_allowed: true, billing: "OMP profile" };
+    const separate = { ...selected, id: "vp_" + "2".repeat(32), label: "Workshop" };
+    report.vendor_profiles = [selected, separate];
+    const history = [
+      { id: 11, sender: "user", content: "Check headings", route_engine: "omp", route_profile: selected.id },
+      { id: 12, sender: "assistant", content: "Original answer" },
+    ];
+    const posts = [];
+    const preview = window.fetch;
+    window.fetch = async (target, options = {}) => {
+      const url = new URL(target, location.href);
+      if (url.origin !== location.origin) throw new Error("Expected local preview");
+      if (url.pathname.endsWith("/threads")) return json(options.method === "POST"
+        ? { thread: { id: "th-created", title: "Test" } }
+        : { threads: populated ? [{ id: "th-main", title: "General" }] : [] });
+      if (url.pathname.endsWith("/messages")) {
+        return json({ messages: populated && url.searchParams.get("thread_id") === "th-main" ? history : [] });
+      }
+      if (url.pathname.includes("/chat") && options.method === "POST") {
+        posts.push({ path: url.pathname, body: JSON.parse(options.body) });
+        return json({}, 409);
+      }
+      return preview(target, options);
+    };
+    const type = (value) => {
+      query("#chat-input").value = value;
+      query("#chat-input").dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    location.hash = "#/";
+    await ready('#chat-composer-engine option[value="omp"]');
+    if (populated) {
+      await waitForState(() => query(chat)?.value === selected.id && document.body.innerText.includes("Original answer"),
+        "inherited sign-in");
+    } else {
+      choose("#chat-composer-engine", "omp");
+      await ready(chat + ' option[value="' + selected.id + '"]');
+      choose(chat, selected.id);
+    }
+    choose(chat, cliId);
+    await ready('#chat-composer-project option[value="p_notes"]');
+    choose("#chat-composer-project", "p_notes");
+    type("Review the example");
+    query("#chat-send-btn").click();
+    await ready(pin);
+    expect(query(pin).value === cliId && !posts.length && !creates.length, "review did not send");
+    if (!populated) {
+      query('dialog[data-work-dialog="launcher"]').close();
+      location.hash = "#/";
+      await waitForState(() => query(chat)?.value === cliId && !query("#chat-send-btn").disabled, "review after cancel");
+      expect(query("#chat-input").value === "Review the example" && !creates.length && !posts.length,
+        "cancel lost the draft or sent a request");
+      query("#chat-send-btn").click();
+      await ready(pin);
+    }
+    choose("#work-launch-preset", "default");
+    if (query("#work-launch-advisor").checked) query("#work-launch-advisor").click();
+    if (populated) choose(pin, separate.id);
+    (await ready("[data-launcher-submit]:enabled")).click();
+    await waitForState(() => location.hash.startsWith("#/work/s/"), "Work session");
+    expect(creates.length === 1 && creates[0].model_connection === (populated ? separate.id : cliId) &&
+      creates[0].prompt === "Review the example" && !posts.length, "wrong Work destination or prompt");
+    if (olderHost) {
+      old = true;
+      location.hash = "#/";
+      await waitForState(() => query(chat)?.getAttribute("aria-invalid") === "true", "account check unavailable");
+      expect(query(chat)?.value === selected.id && query("#chat-send-btn")?.disabled &&
+        !posts.length, "older host switched the Chat account");
+      location.hash = "#/settings";
+      await ready("#settings-guide-open");
+      old = false;
+    }
+    location.hash = "#/";
+    await ready(chat + ' option[value="' + selected.id + '"]');
+    await waitForState(() => !query("#chat-send-btn").disabled &&
+      (!populated || document.body.innerText.includes("Original answer")), "Chat restored");
+    expect(!query("#chat-input").value && query(chat).value === selected.id,
+      "Work draft cleared but Chat shows " + query(chat).selectedOptions[0].text);
+    const form = query("#chat-composer-form");
+    expect(form.scrollWidth <= form.clientWidth + 1, "composer overflow");
+    type("Check the draft");
+    query("#chat-send-btn").click();
+    await waitForState(() => posts.length || query("#chat-handoff[open]"), "next Chat request");
+    const route = posts[0]?.body?.route;
+    expect(posts.length === 1 && posts[0].path.endsWith("/chat/routed/stream") &&
+      posts[0].body.thread_id === (populated ? "th-main" : "th-created") &&
+      route?.agent === "omp" && route.profile_id === selected.id && route.confirm_history === false,
+      query("#chat-handoff[open]") ? "unexpected history switch" : "wrong Chat account: " + route?.profile_id);
+    "##
+    );
+    for (populated, older_host) in [(false, false), (true, false), (true, true)] {
+        run_headless_driver_for_scenario(
+            browser_bin,
+            PreviewScenario::Default,
+            "#/today",
+            "/test-work-to-chat.js",
+            &format!("const populated = {populated}, olderHost = {older_host};\n{driver}"),
+            "work-to-chat-result",
+            &[("1280,800", false), ("390,844", true), ("320,640", false)],
+        );
+    }
+}
+
+#[test]
 fn work_vendor_sign_ins_keep_the_agent_account_and_unsent_draft_across_recovery() {
     let Some(browser_bin) = find_headless_browser() else {
         eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
