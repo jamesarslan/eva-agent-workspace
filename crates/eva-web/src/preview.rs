@@ -141,6 +141,8 @@ struct PreviewState {
     factories: Vec<Value>,
     pending_factory_confirms: std::collections::HashMap<String, Value>,
     next_factory_confirm_id: u64,
+    // Synthetic generation for this in-memory preview. No worker is launched.
+    factory_revision: u64,
     local_checks: u64,
     route_policy: String,
     route_source: String,
@@ -757,6 +759,7 @@ impl PreviewState {
             },
             pending_factory_confirms: std::collections::HashMap::new(),
             next_factory_confirm_id: 1,
+            factory_revision: 1,
             local_checks: 1,
             route_policy: "default".to_string(),
             route_source: "config".to_string(),
@@ -3618,6 +3621,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         });
         st.factories.retain(|f| f["name"].as_str() != Some(name.as_str()));
         st.factories.push(summary);
+        st.factory_revision += 1;
         return write_json(
             &mut stream,
             "201 Created",
@@ -3705,6 +3709,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                     "deliver": factory["deliver"],
                     "repair_passes": if autonomous { 3 } else { 1 }
                 });
+                st.factory_revision += 1;
                 add_effective_level(&mut resp, &work_level);
                 return write_json(&mut stream, "200 OK", &resp, false);
             }
@@ -3723,6 +3728,16 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                         false,
                     );
                 };
+                if let Some(expected) = parsed.get("expected_recipe_revision") {
+                    if expected != &json!(format!("{:064x}", st.factory_revision)) {
+                        return write_json(
+                            &mut stream,
+                            "409 Conflict",
+                            &json!({ "code": "recipe_changed", "error": "Review the changed factory before starting." }),
+                            false,
+                        );
+                    }
+                }
                 let folder = factory["folder"].as_str().unwrap_or("/home/user/demo-repo");
                 let worker = factory["worker"].as_str().unwrap_or("auto");
                 let level = factory["level"].as_str().unwrap_or("guarded");
@@ -3753,6 +3768,8 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                 let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(factory) = st.factories.iter().find(|f| f["name"].as_str() == Some(name.as_str())) {
                     let mut detail = json!({
+                            "recipe_revision": format!("{:064x}", st.factory_revision),
+                            "active_runs": [],
                             "recipe": {
                                 "version": 1,
                                 "name": factory["name"],
@@ -7067,6 +7084,7 @@ fn set_preview_work_level(st: &mut PreviewState, level: &str, set_from: &str) {
     }
     let at = format!("2026-12-04T10:{:02}:00Z", st.next_work_level_change % 60);
     st.next_work_level_change += 1;
+    st.factory_revision += 1;
     let previous = std::mem::replace(&mut st.work_level, level.to_string());
     st.work_level_history.insert(
         0,

@@ -143,6 +143,7 @@ export class ApiError extends Error {
       command = "",
       needs = "",
       serverError = "",
+      activeRunId = "",
       retryAfterSeconds = 0,
     } = {},
   ) {
@@ -159,6 +160,7 @@ export class ApiError extends Error {
     this.needs = needs;
     // The daemon's own sentence, kept even for a 5xx answer (the message above is then generic).
     this.serverError = serverError;
+    this.activeRunId = activeRunId;
     this.retryAfterSeconds = retryAfterSeconds;
   }
 }
@@ -261,6 +263,9 @@ export async function request(
       command,
       needs,
       serverError,
+      activeRunId: response.status === 409 && path.startsWith("/api/local/factories/") &&
+        ((method === "POST" && code === "task_in_progress") || (method === "DELETE" && code === "factory_active")) &&
+        typeof data.active_run_id === "string" ? data.active_run_id : "",
       retryAfterSeconds: Number.isInteger(data?.retry_after_seconds) && data.retry_after_seconds > 0 &&
         data.retry_after_seconds <= 86400 ? data.retry_after_seconds : 0,
     });

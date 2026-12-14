@@ -64,6 +64,7 @@ import {
   confirmLocalFactory,
   deleteLocalFactory,
   fetchLocalFactories,
+  fetchLocalFactory,
   importLocalFactory,
   fetchLocalFactoryGraph,
   fetchLocalLook,
@@ -404,14 +405,7 @@ const state = {
   factoryGraphData: null,
   factoryGraphZoom: 1,
   factorySelectedNodeId: "",
-  factoryRunPanelName: "",
-  factoryRunState: {
-    task: "",
-    dryRun: true,
-    loading: false,
-    error: "",
-    result: null,
-  },
+  factoryRunState: null,
   factoryLevelPanelName: "",
   factoryLevelState: {
     choice: "guarded",
@@ -1394,7 +1388,7 @@ function dynamicPaletteItems() {
       ? state.factoriesData.factories
       : [];
   for (const f of factories.slice(0, 12)) {
-    if (!f || !f.name) continue;
+    if (!f?.name || f.machine) continue;
     dynamic.push({
       id: "fac-" + f.name,
       group: "Factory",
@@ -2694,7 +2688,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       graphData: state.factoryGraphData,
       graphZoom: state.factoryGraphZoom,
       selectedNodeId: state.factorySelectedNodeId,
-      runPanelName: state.factoryRunPanelName,
+      runPanelName: state.factoryRunState?.name,
       runState: state.factoryRunState,
       levelPanelName: state.factoryLevelPanelName,
       levelState: state.factoryLevelState,
@@ -2702,7 +2696,14 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       deletingName: state.factoryDeletingName,
       onRetry: () => loadFactories(),
       onMachineChange: (nextMachine) => {
+        if (nextMachine === state.factoriesMachine) return;
         state.factoriesMachine = nextMachine;
+        state.factoriesData = { machines: state.factoriesData?.machines, factories: [] };
+        state.factoryRunState = null;
+        state.factoryLevelPanelName = "";
+        state.factoryConfirmDeleteName = "";
+        state.factoryGraphName = "";
+        state.factoryGraphData = null;
         loadFactories();
       },
       onToggleImport: () => {
@@ -2784,20 +2785,26 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
         state.factorySelectedNodeId = nodeId;
         renderCurrentRoute();
       },
-      onToggleRunPanel: (factoryName) => {
-        if (state.factoryRunPanelName === factoryName) {
-          state.factoryRunPanelName = "";
-        } else {
-          state.factoryRunPanelName = factoryName;
-          state.factoryRunState = { task: "", dryRun: true, loading: false, error: "", result: null };
-        }
+      onToggleRunPanel: (name) => {
+        if (state.factoryRunState?.name !== name) return openFactoryTasks(name);
+        state.factoryRunState = null;
         renderCurrentRoute();
       },
-      onRunField: (field, value) => {
-        state.factoryRunState[field] = value;
-        if (field === "dryRun") renderCurrentRoute();
+      onRunField: (run, field, value) => {
+        if (run !== state.factoryRunState || run.loading) return;
+        // The daemon ignores only outer whitespace when matching a claim.
+        const sameTask = field === "task" && run.task.trim() === value.trim();
+        const redraw = !sameTask && (field === "dryRun" || run.result || run.error);
+        run[field] = value;
+        if (!sameTask && !run.changed) {
+          run.result = null;
+          run.error = run.conflict = "";
+        }
+        if (redraw) renderKeepingFocus();
       },
-      onSubmitRun: (factoryName) => handleFactoryRun(factoryName),
+      onRefreshTasks: refreshFactoryTasks,
+      onReviewChange: reviewFactoryChange,
+      onSubmitRun: handleFactoryRun,
       onToggleLevelPanel: (factory) => {
         if (state.factoryLevelPanelName === factory.name) {
           state.factoryLevelPanelName = "";
@@ -5573,7 +5580,10 @@ async function loadProofs({ silent = false } = {}) {
   }
 }
 
+let factoriesSeq = 0;
+let factoryGraphSeq = 0;
 async function loadFactories({ silent = false } = {}) {
+  const seq = ++factoriesSeq;
   loadProofs({ silent: Boolean(state.proofsData) });
   if (!state.projects || !state.projects.length) {
     fetchProjectsSettled().then((settled) => {
@@ -5588,14 +5598,20 @@ async function loadFactories({ silent = false } = {}) {
   }
   try {
     const data = await fetchLocalFactories(state.factoriesMachine);
+    if (seq !== factoriesSeq) return;
     state.factoriesData = data || { factories: [] };
     state.factoriesError = "";
+    const run = state.factoryRunState;
+    if (run && !localFactory(run.name)) state.factoryRunState = null;
+    else if (run && !run.loading) refreshFactoryTasks(run);
   } catch (err) {
-    if (err && err.unauthorized) return;
-    state.factoriesError = err && err.message ? err.message : "Could not load code factories.";
+    if (seq !== factoriesSeq || err?.unauthorized) return;
+    state.factoriesError = err?.message || "Could not load code factories.";
   } finally {
-    state.factoriesLoading = false;
-    if (state.route.name === "factories") renderCurrentRoute();
+    if (seq === factoriesSeq) {
+      state.factoriesLoading = false;
+      if (state.route.name === "factories") renderKeepingFocus();
+    }
   }
 }
 
@@ -5869,6 +5885,8 @@ async function handleFactoryConfirm() {
 }
 
 async function openFactoryGraph(name) {
+  const seq = ++factoryGraphSeq;
+  const current = () => seq === factoryGraphSeq && state.factoryGraphName === name;
   state.factoryGraphName = name;
   state.factoryGraphLoading = true;
   state.factoryGraphError = "";
@@ -5878,40 +5896,154 @@ async function openFactoryGraph(name) {
   if (state.route.name === "factories") renderCurrentRoute();
   try {
     const graph = await fetchLocalFactoryGraph(name);
+    if (!current()) return;
     state.factoryGraphData = graph;
     state.factoryGraphError = "";
   } catch (err) {
-    if (err && err.unauthorized) return;
-    state.factoryGraphError = err && err.message ? err.message : "Could not load the pipeline graph.";
+    if (!current() || err?.unauthorized) return;
+    state.factoryGraphError = err?.message || "Could not load the pipeline graph.";
   } finally {
-    state.factoryGraphLoading = false;
-    if (state.route.name === "factories") renderCurrentRoute();
+    if (current()) {
+      state.factoryGraphLoading = false;
+      if (state.route.name === "factories") renderKeepingFocus();
+    }
   }
 }
 
-async function handleFactoryRun(name) {
-  const task = String(state.factoryRunState.task || "").trim();
-  if (!task) {
-    state.factoryRunState.error = "Describe the task before running.";
-    renderCurrentRoute();
+// A panel is its own request owner. Reopening the same name makes a new
+// owner. Neither an old detail read nor a late command can populate it.
+function localFactory(name) {
+  if (!["local", "all"].includes(state.factoriesMachine)) return null;
+  const rows = state.factoriesData?.factories?.filter((item) => item.name === name && !item.machine);
+  return rows?.length === 1 ? rows[0] : null;
+}
+
+function factoryTarget(recipe, effective = recipe?.effective_level) {
+  if (!recipe?.folder || !recipe.worker || !recipe.level) return "";
+  return JSON.stringify([recipe.name, recipe.folder, recipe.worker, recipe.level, effective || recipe.level, recipe.checks]);
+}
+
+function openFactoryTasks(name, draft = "", requirePin = false) {
+  const target = factoryTarget(localFactory(name));
+  if (!target || state.route.name !== "factories") return;
+  const run = { name, target, task: draft, dryRun: true, requirePin, version: 0 };
+  state.factoryRunState = run;
+  refreshFactoryTasks(run);
+  $("factory-run-task-input")?.focus({ preventScroll: true });
+}
+
+function markFactoryChanged(run) {
+  run.changed = true;
+  run.result = null;
+  run.active = null;
+  run.conflict = "";
+  run.error = "This factory changed. Review the current setup before starting.";
+}
+
+async function refreshFactoryTasks(run) {
+  if (!run || run !== state.factoryRunState || run.changed || state.needsSignIn || state.route.name !== "factories") return;
+  const version = ++run.version;
+  run.checking = true;
+  run.checkedAt = null;
+  run.active = null;
+  renderKeepingFocus();
+  try {
+    const data = await fetchLocalFactory(run.name);
+    if (run !== state.factoryRunState || version !== run.version || state.needsSignIn) return;
+    if (run.target !== factoryTarget(localFactory(run.name)) ||
+        run.target !== factoryTarget(data?.recipe, data?.effective_level)) {
+      markFactoryChanged(run);
+      return;
+    }
+    const rev = data.recipe_revision;
+    if (rev !== undefined && (typeof rev !== "string" || !/^[0-9a-f]{64}$/.test(rev))) return;
+    if (!rev && !run.revision && !run.requirePin &&
+        (data.recipe.version !== 1 || data.active_runs !== undefined || data.recipe.machine)) return;
+    // Older hosts can only compare the recipe immediately before a real run.
+    // Never let a successful read replace a pin the user already reviewed.
+    const fingerprint = rev || JSON.stringify(data.recipe);
+    if ((run.requirePin && !rev) || (run.fingerprint && run.fingerprint !== fingerprint)) {
+      markFactoryChanged(run);
+      return;
+    }
+    run.fingerprint = fingerprint;
+    run.revision = rev;
+    run.checkedAt = Date.now();
+    const rows = data.active_runs;
+    if (Array.isArray(rows) && rows.every((r) =>
+      r?.status === "running" && typeof r.id === "string" && r.id && typeof r.task_summary === "string"
+    )) run.active = rows;
+    return true;
+  } catch {
+    // An unavailable ledger is different from an empty one.
+    return false;
+  } finally {
+    if (run === state.factoryRunState && version === run.version) {
+      run.checking = false;
+      if (state.route.name === "factories") renderKeepingFocus();
+    }
+  }
+}
+
+async function reviewFactoryChange(run) {
+  if (run !== state.factoryRunState || run.loading) return;
+  await loadFactories();
+  if (state.factoryRunState === run && !state.factoriesError) {
+    openFactoryTasks(run.name, run.task, Boolean(run.revision || run.requirePin));
+  }
+}
+
+async function handleFactoryRun(run) {
+  if (run !== state.factoryRunState || run.loading || run.checking || !run.checkedAt ||
+      run.changed || state.route.name !== "factories" || state.needsSignIn) return;
+  if (run.conflict && run.active?.some((row) => row.id === run.conflict)) return;
+  const task = run.task.trim();
+  const dryRun = run.dryRun;
+  if (!task || run.target !== factoryTarget(localFactory(run.name))) {
+    if (!task) run.error = "Describe the task before running.";
+    else markFactoryChanged(run);
+    renderKeepingFocus();
     return;
   }
-  state.factoryRunState.loading = true;
-  state.factoryRunState.error = "";
-  state.factoryRunState.result = null;
-  renderCurrentRoute();
+  run.loading = true;
+  run.error = run.conflict = "";
+  run.result = null;
+  renderKeepingFocus();
+  let sent = false;
+  let timer;
   try {
-    const res = await runLocalFactory(name, {
-      task,
-      dry_run: Boolean(state.factoryRunState.dryRun),
-    });
-    state.factoryRunState.result = res;
+    if (!dryRun && !run.revision && !(await refreshFactoryTasks(run))) return;
+    if (run !== state.factoryRunState || state.route.name !== "factories" || state.needsSignIn) return;
+    const payload = { task, dry_run: dryRun };
+    if (run.revision) payload.expected_recipe_revision = run.revision;
+    // The run request waits for the worker. Take one snapshot during long runs.
+    if (!dryRun) timer = setTimeout(() => refreshFactoryTasks(run), 1500);
+    sent = true;
+    const res = await runLocalFactory(run.name, payload);
+    if (run.changed) return;
+    if (res?.name !== run.name || res.dry_run !== dryRun) {
+      run.error = "Eva could not confirm the response for this task. Check activity and worker output before starting again.";
+    } else {
+      run.result = res;
+    }
   } catch (err) {
-    if (err && err.unauthorized) return;
-    state.factoryRunState.error = err && err.message ? err.message : "Could not run that task.";
+    if (run.changed || err?.unauthorized) return;
+    if (err?.status === 409 && err.code === "recipe_changed") {
+      markFactoryChanged(run);
+    } else if (err?.status === 409 && err.code === "task_in_progress") {
+      run.conflict = err.activeRunId;
+      run.error = "This task was already claimed" + (run.conflict ? " by " + run.conflict : "") + ". No second run started.";
+    } else {
+      run.error = err?.message || "Could not run that task.";
+      if (!dryRun && (!err?.status || err.status >= 500)) run.error += " Check activity and worker output before starting again.";
+    }
   } finally {
-    state.factoryRunState.loading = false;
-    if (state.route.name === "factories") renderCurrentRoute();
+    clearTimeout(timer);
+    run.loading = false;
+    if (run === state.factoryRunState && state.route.name === "factories") {
+      if (sent && !dryRun && !run.changed) refreshFactoryTasks(run);
+      else renderKeepingFocus();
+    }
   }
 }
 
@@ -5931,7 +6063,7 @@ async function handleFactoryLevelSubmit(factory) {
   renderCurrentRoute();
   try {
     await updateLocalFactoryLevel(factory.name, payload);
-    state.factoryLevelPanelName = "";
+    if (ls === state.factoryLevelState) state.factoryLevelPanelName = "";
     await loadFactories({ silent: true });
     if (state.factoryGraphName === factory.name) {
       await openFactoryGraph(factory.name);
@@ -5948,24 +6080,31 @@ async function handleFactoryLevelSubmit(factory) {
 }
 
 async function handleFactoryDelete(name) {
+  if (state.factoryDeletingName || state.factoryConfirmDeleteName !== name || !localFactory(name)) return;
+  const errors = state.factoriesActionErrorsByName;
   state.factoryDeletingName = name;
   delete state.factoriesActionErrorsByName[name];
   renderCurrentRoute();
   try {
     await deleteLocalFactory(name);
-    state.factoryConfirmDeleteName = "";
+    if (state.factoriesActionErrorsByName !== errors) return;
+    if (state.factoryConfirmDeleteName === name) state.factoryConfirmDeleteName = "";
     if (state.factoryGraphName === name) {
       state.factoryGraphName = "";
       state.factoryGraphData = null;
       state.factorySelectedNodeId = "";
     }
-    if (state.factoryRunPanelName === name) state.factoryRunPanelName = "";
+    if (state.factoryRunState?.name === name) state.factoryRunState = null;
     if (state.factoryLevelPanelName === name) state.factoryLevelPanelName = "";
     await loadFactories({ silent: true });
   } catch (err) {
     if (err && err.unauthorized) return;
-    state.factoriesActionErrorsByName[name] =
-      err && err.message ? err.message : "Could not delete that factory.";
+    if (state.factoriesActionErrorsByName !== errors) return;
+    const active = err?.status === 409 && err.code === "factory_active";
+    state.factoriesActionErrorsByName[name] = active
+      ? "Delete blocked" + (err.activeRunId ? " by " + err.activeRunId : "") + ". Open Tasks and runs to check activity."
+      : err?.message || "Could not delete that factory.";
+    if (active && state.factoryRunState?.name === name) refreshFactoryTasks(state.factoryRunState);
   } finally {
     state.factoryDeletingName = "";
     if (state.route.name === "factories") renderCurrentRoute();
@@ -9044,7 +9183,9 @@ function performSignOut({ expired = false } = {}) {
   state.factoryGraphError = "";
   state.factoryGraphZoom = 1;
   state.factorySelectedNodeId = "";
-  state.factoryRunPanelName = "";
+  state.factoryRunState = null;
+  factoriesSeq++;
+  factoryGraphSeq++;
   state.factoryLevelPanelName = "";
   state.factoryConfirmDeleteName = "";
   state.factoryDeletingName = "";

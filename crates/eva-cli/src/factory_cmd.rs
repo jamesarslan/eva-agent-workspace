@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use chrono::Utc;
+use eva_factory::store::RunError;
 use clap::{Args, Subcommand};
 use eva_factory::{
     build_graph_at_level, build_wb_run_plan, default_protected_paths,
@@ -1231,7 +1232,7 @@ fn run_remove(
         return emit_error("Removal cancelled.", json, 1);
     }
     if let Err(err) = store.remove(name) {
-        return emit_error(&err.0, json, 1);
+        return emit_run_error(err, "factory_active", json);
     }
     if json {
         return print_json(&FactoryRemovedOutput {
@@ -1371,6 +1372,19 @@ fn run_level(
     Ok(ExitCode::SUCCESS)
 }
 
+fn emit_run_error(error: RunError, conflict: &str, json: bool) -> io::Result<ExitCode> {
+    match error {
+        RunError::Active { run_id, message } if json => {
+            let _ = print_json(&serde_json::json!({
+                "code": conflict, "active_run_id": run_id, "error": message
+            }))?;
+            Ok(ExitCode::from(2))
+        }
+        RunError::Failed(e) => emit_error(&e.0, json, 1),
+        other => emit_error(&other.into_error().0, json, 2),
+    }
+}
+
 fn run_execute(
     eva_home: &Path,
     store: &FactoryStore,
@@ -1406,19 +1420,16 @@ fn run_execute(
         Err(e) => return emit_error(&e.0, json, 2),
     };
 
-    let mut ledger = match store.load_runs(&recipe.name) {
-        Ok(l) => l,
-        Err(e) => return emit_error(&e.0, json, 1),
+    let result = match store.run_checked(&recipe, task, work, dry_run, || {
+        host.run_wb(&wb_bin, &plan.args)
+    }) {
+        Ok(out) => out,
+        Err(e) => return emit_run_error(e, "task_in_progress", json),
     };
-    let now = Utc::now();
-    if let Err(e) = ledger.check_limits(&recipe.name, &recipe.limits, now) {
-        return emit_error(&e.0, json, 2);
-    }
 
     let autonomous = recipe.level == FactoryLevel::Autonomous;
     let command_line = plan.command_line();
-
-    if dry_run {
+    let Some(out) = result else {
         if json {
             return print_json(&FactoryRunOutput {
                 effective_level: recipe.level.capped(work),
@@ -1444,26 +1455,8 @@ fn run_execute(
         }
         out_line(&command_line)?;
         return Ok(ExitCode::SUCCESS);
-    }
-
-    // Record run start in ledger before spawning wb.
-    let run_id = ledger.start_run(task, now);
-    if let Err(e) = store.save_runs(&recipe.name, &ledger) {
-        return emit_error(&e.0, json, 1);
-    }
-
-    let result = host.run_wb(&wb_bin, &plan.args);
-    let (success, exit_code, stdout, stderr) = match result {
-        Ok(out) => (out.success, out.exit_code, out.stdout, out.stderr),
-        Err(err) => {
-            ledger.finish_run(&run_id, false, Utc::now());
-            let _ = store.save_runs(&recipe.name, &ledger);
-            return emit_error(&err.0, json, 1);
-        }
     };
-
-    ledger.finish_run(&run_id, success, Utc::now());
-    let _ = store.save_runs(&recipe.name, &ledger);
+    let eva_factory::CommandOutput { success, exit_code, stdout, stderr } = out;
 
     if json {
         let code = if success { 0 } else { 1 };

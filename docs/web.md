@@ -121,7 +121,9 @@ Only a run that is waiting takes a reply; for any other run the server refuses. 
 
 ## Factories
 
-In **Build** (`#/factories`), open **Setup** to inspect a factory’s folder, worker and checks. Choose **Run a task** to enter a task. Leave **Preview command only (dry run)** checked to see the command before running it.
+In **Build** (`#/factories`), open **Setup** to inspect a factory’s folder, worker and checks. Choose **Tasks and runs** to check existing runs or enter a task. Leave **Preview command only (dry run)** checked to see the command before running it.
+
+Use **Refresh** to check the latest recorded tasks. If someone already started the same task, Eva shows their run ID and keeps your draft. Other tasks can still start. A record can outlive an interrupted worker. Check the worker and its output before retrying. If the recipe changed, review the new setup and preview the command again. Eva never retries a launch on its own.
 
 - **Guided wizard & Server Folder Picker**: walks through picking a folder via **Browse folders…** (showing registered project chips and live home-folder browsing on the server), read-only inspection of languages, Git status, rules files, and proposed checks, configuring **Proof checking** (require proof artifacts, loopback browser URLs, protected path globs, fresh-context verifier), and choosing a worker/autonomy level (`Guarded` by default).
 - **Proof ledger** lists proof bundles for each candidate commit (`GET /api/local/proofs`, health feature `proofs`). Filter by **Failed**, **Unproven** or **Verified**. Expand a record to inspect command checks, artifacts and the verifier’s verdict.

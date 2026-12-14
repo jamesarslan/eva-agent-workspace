@@ -683,3 +683,172 @@ fn wb_run_plan_forwards_proof_flags_and_notices_old_wb() {
         .iter()
         .any(|n| n.contains("--proof-verify")));
 }
+
+mod run_claims {
+    use super::*;
+    use eva_factory::{store::RunError, RunStatus};
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    fn output() -> Result<CommandOutput, FactoryError> {
+        Ok(CommandOutput {
+            success: true,
+            exit_code: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    }
+
+    fn wait_for(file: &Path) {
+        let until = Instant::now() + Duration::from_secs(15);
+        while !file.exists() {
+            assert!(Instant::now() < until, "timed out waiting for {file:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    // Re-enter this test binary in separate processes so a process-local
+    // mutex cannot accidentally satisfy the concurrency test.
+    #[test]
+    fn child() {
+        let Some(home) = std::env::var_os("EVA_FACTORY_TEST_HOME") else { return };
+        let home = PathBuf::from(home);
+        assert!(home.starts_with(std::env::temp_dir()));
+        let index = std::env::var("EVA_FACTORY_TEST_INDEX").unwrap();
+        let store = FactoryStore::new(&home);
+        let recipe = store.load("demo").unwrap().0;
+        let task = match index.as_str() {
+            "0" => " same task ",
+            "1" => "\tsame task\n",
+            "2" => "same  task",
+            "3" => "interrupted",
+            _ => panic!("unexpected worker"),
+        };
+        fs::write(home.join(format!("ready-{index}")), "").unwrap();
+        wait_for(&home.join("start"));
+        let signal = home.join(format!("decision-{index}"));
+        let result = store.run_checked(&recipe, task, WorkLevel::Safe, false, || {
+            if index == "3" {
+                std::process::exit(73);
+            }
+            fs::write(&signal, "claimed").unwrap();
+            wait_for(&home.join(format!("finish-{index}")));
+            output()
+        });
+        match result {
+            Ok(Some(_)) => {}
+            Err(RunError::Active { run_id, .. }) => fs::write(&signal, run_id).unwrap(),
+            other => panic!("unexpected decision {other:?}"),
+        }
+    }
+
+    #[test]
+    fn processes_claim_one_copy_allow_distinct_work_and_keep_both_results() {
+        let tmp = TempDir::new("claims");
+        let home = tmp.path();
+        let store = FactoryStore::new(home);
+        let recipe = sample_recipe(home);
+        store.save(&recipe, &mut FactoryState::default()).unwrap();
+        let spawn = |index: i32| {
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "run_claims::child"])
+                .stdout(std::process::Stdio::null())
+                .env("EVA_FACTORY_TEST_HOME", home)
+                .env("EVA_FACTORY_TEST_INDEX", index.to_string())
+                .spawn().unwrap()
+        };
+        let mut children = [spawn(0), spawn(1), spawn(2)];
+        for i in 0..3 {
+            wait_for(&home.join(format!("ready-{i}")));
+        }
+        fs::write(home.join("start"), "").unwrap();
+        for i in 0..3 {
+            wait_for(&home.join(format!("decision-{i}")));
+        }
+        let ledger = store.load_runs("demo").unwrap();
+        assert_eq!(ledger.active_count(), 2);
+        let id = &ledger.runs.iter().find(|r| r.task.trim() == "same task").unwrap().id;
+        let mut decisions: Vec<_> = (0..2).map(|i| {
+            fs::read_to_string(home.join(format!("decision-{i}"))).unwrap()
+        }).collect();
+        decisions.sort();
+        assert_eq!(decisions, ["claimed", id.as_str()]);
+        assert!(matches!(
+            store.run_checked(&recipe, "third", WorkLevel::Safe, false, || panic!("over limit")),
+            Err(RunError::Limit(_))
+        ));
+        assert!(matches!(store.remove("demo"), Err(RunError::Active { .. })));
+        // Finish a different task first. A stale whole-ledger write would
+        // either erase its peer or put a finished task back in Running.
+        for i in [2, 1, 0] {
+            fs::write(home.join(format!("finish-{i}")), "").unwrap();
+            assert!(children[i].wait().unwrap().success());
+        }
+        let finished = store.load_runs("demo").unwrap();
+        assert_eq!(finished.runs.len(), 2);
+        assert!(finished.runs.iter().all(|r| r.status == RunStatus::Finished && r.finished_at.is_some()));
+        assert_ne!(finished.runs[0].id, finished.runs[1].id);
+        store.run_checked(&recipe, "same task", WorkLevel::Safe, false, output).unwrap();
+        assert_eq!(store.load_runs("demo").unwrap().runs.len(), 3);
+
+        // A terminated caller must leave a visible claim. Never expire it
+        // merely because that caller has exited.
+        assert_eq!(spawn(3).wait().unwrap().code(), Some(73));
+        let held = store.load_runs("demo").unwrap();
+        assert_eq!(held.active_count(), 1);
+        assert!(matches!(
+            store.run_checked(&recipe, "interrupted", WorkLevel::Safe, false, || panic!("restarted")),
+            Err(RunError::Active { run_id, .. }) if run_id == held.runs.last().unwrap().id
+        ));
+    }
+
+    #[test]
+    fn feedback_requires_the_original_active_record_and_a_readable_ledger() {
+        let tmp = TempDir::new("feedback");
+        let store = FactoryStore::new(tmp.path());
+        let recipe = sample_recipe(tmp.path());
+        store.save(&recipe, &mut FactoryState::default()).unwrap();
+        let path = store.runs_path("demo");
+        store.run_checked(&recipe, "dry", WorkLevel::Safe, true, || panic!("launched")).unwrap();
+        assert!(!path.exists());
+        let failure = store.run_checked(&recipe, "first", WorkLevel::Safe, false, || {
+            Err(FactoryError::new("stand-in failed"))
+        }).unwrap_err();
+        assert_eq!(failure.into_error().0, "stand-in failed");
+        assert_eq!(store.load_runs("demo").unwrap().runs[0].status, RunStatus::Failed);
+
+        let error = store.run_checked(&recipe, "second", WorkLevel::Safe, false, || {
+            let mut rows = store.load_runs("demo").unwrap();
+            rows.runs[1].status = RunStatus::Failed;
+            fs::write(&path, toml::to_string(&rows).unwrap()).unwrap();
+            output()
+        }).unwrap_err();
+        assert!(error.into_error().0.contains("could not record the result"));
+        assert_eq!(store.load_runs("demo").unwrap().runs[1].status, RunStatus::Failed);
+        for bad in ["", "broken ["] {
+            fs::write(&path, bad).unwrap();
+            assert!(store.run_checked(&recipe, "third", WorkLevel::Safe, false, || panic!("overwrote")).is_err());
+            assert!(store.remove("demo").is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), bad);
+        }
+    }
+
+    #[test]
+    fn changed_recipe_or_safety_setting_prevents_launch() {
+        let tmp = TempDir::new("revision");
+        let store = FactoryStore::new(tmp.path());
+        let original = sample_recipe(tmp.path());
+        let mut changed = original.clone();
+        changed.worker = "other".into();
+        store.save(&changed, &mut FactoryState::default()).unwrap();
+        for (recipe, level) in [(&original, WorkLevel::Safe), (&changed, WorkLevel::Balanced)] {
+            for dry in [false, true] {
+                assert!(matches!(
+                    store.run_checked(recipe, "task", level, dry, || panic!("stale plan")),
+                    Err(RunError::Changed)
+                ));
+            }
+        }
+        assert!(!store.runs_path("demo").exists());
+    }
+}

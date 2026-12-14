@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -9,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::recipe::{validate_factory_name, FactoryRecipe, SharedFolderRecipe};
-use crate::FactoryError;
+use crate::{CommandOutput, FactoryError};
 
 /// Eva-owned metadata stored alongside `factory.toml` in `<EVA_HOME>/factories/<name>/state.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +108,9 @@ pub enum RunStatus {
 pub struct RunRecord {
     pub id: String,
     pub task: String,
+    /// Configured worker profile at launch. Older ledgers have no profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<String>,
     pub started_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<DateTime<Utc>>,
@@ -116,7 +120,6 @@ pub struct RunRecord {
 /// Run ledger for enforcing `runs_at_once` and `runs_per_day`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct RunLedger {
-    #[serde(default)]
     pub runs: Vec<RunRecord>,
 }
 
@@ -170,6 +173,7 @@ impl RunLedger {
         self.runs.push(RunRecord {
             id: id.clone(),
             task: task.to_string(),
+            worker: None,
             started_at: now,
             finished_at: None,
             status: RunStatus::Running,
@@ -187,6 +191,33 @@ impl RunLedger {
             };
             rec.finished_at = Some(now);
         }
+    }
+}
+
+/// A live claim and a capacity limit are different from a failed launch.
+#[derive(Debug)]
+pub enum RunError {
+    Active { run_id: String, message: String },
+    Changed,
+    Limit(FactoryError),
+    Failed(FactoryError),
+}
+
+impl RunError {
+    pub fn into_error(self) -> FactoryError {
+        match self {
+            Self::Active { message, .. } => FactoryError::new(message),
+            Self::Changed => {
+                FactoryError::new("This factory changed. Review it again before starting.")
+            }
+            Self::Limit(e) | Self::Failed(e) => e,
+        }
+    }
+}
+
+impl From<FactoryError> for RunError {
+    fn from(error: FactoryError) -> Self {
+        Self::Failed(error)
     }
 }
 
@@ -239,12 +270,7 @@ impl FactoryStore {
         recipe: &FactoryRecipe,
         state: &mut FactoryState,
     ) -> Result<(), FactoryError> {
-        recipe.validate()?;
-        let dir = self.factory_dir(&recipe.name);
-        fs::create_dir_all(&dir)?;
-
-        let recipe_toml = recipe.to_toml_string()?;
-        fs::write(self.recipe_path(&recipe.name), recipe_toml)?;
+        self.write_recipe(recipe)?;
 
         if state.keep_in_folder {
             let shared_path = Self::folder_recipe_path(Path::new(&recipe.folder));
@@ -268,11 +294,7 @@ impl FactoryStore {
         recipe: &FactoryRecipe,
         state: &FactoryState,
     ) -> Result<(), FactoryError> {
-        recipe.validate()?;
-        let dir = self.factory_dir(&recipe.name);
-        fs::create_dir_all(&dir)?;
-        let recipe_toml = recipe.to_toml_string()?;
-        fs::write(self.recipe_path(&recipe.name), recipe_toml)?;
+        self.write_recipe(recipe)?;
         let state_toml = toml::to_string_pretty(state)
             .map_err(|e| FactoryError::new(format!("Could not serialize factory state: {e}.")))?;
         fs::write(self.state_path(&recipe.name), state_toml)?;
@@ -356,15 +378,26 @@ impl FactoryStore {
 
     /// Remove a saved factory recipe directory under `<EVA_HOME>/factories/<name>/`.
     /// Never touches the code folder or any git branch.
-    pub fn remove(&self, name: &str) -> Result<(), FactoryError> {
-        validate_factory_name(name)?;
+    pub fn remove(&self, name: &str) -> Result<(), RunError> {
+        let _lock = self.run_lock(name)?;
         let dir = self.factory_dir(name);
         if !dir.is_dir() {
-            return Err(FactoryError::new(format!(
-                "Factory '{name}' was not found."
-            )));
+            return Err(FactoryError::new(format!("Factory '{name}' was not found.")).into());
         }
-        fs::remove_dir_all(&dir)?;
+        if let Some(run) = self
+            .load_runs(name)?
+            .runs
+            .iter()
+            .find(|r| r.status == RunStatus::Running)
+        {
+            return Err(RunError::Active {
+                run_id: run.id.clone(),
+                message: format!(
+                    "Cannot remove factory '{name}' while run {} is marked active. Check the run first.", run.id
+                ),
+            });
+        }
+        fs::remove_dir_all(&dir).map_err(FactoryError::from)?;
         Ok(())
     }
 
@@ -388,25 +421,158 @@ impl FactoryStore {
         Ok(())
     }
 
-    /// Load a factory's run ledger.
-    pub fn load_runs(&self, name: &str) -> Result<RunLedger, FactoryError> {
-        let path = self.runs_path(name);
-        if !path.is_file() {
-            return Ok(RunLedger::default());
-        }
-        let raw = fs::read_to_string(&path)?;
-        toml::from_str(&raw)
-            .map_err(|e| FactoryError::new(format!("Could not parse runs.toml for '{name}': {e}.")))
+    // Serialize recipe changes with the final check and slot reservation.
+    fn write_recipe(&self, recipe: &FactoryRecipe) -> Result<(), FactoryError> {
+        let raw = recipe.to_toml_string()?;
+        let _lock = self.run_lock(&recipe.name)?;
+        fs::create_dir_all(self.factory_dir(&recipe.name))?;
+        fs::write(self.recipe_path(&recipe.name), raw)?;
+        Ok(())
     }
 
-    /// Save a factory's run ledger.
-    pub fn save_runs(&self, name: &str, ledger: &RunLedger) -> Result<(), FactoryError> {
-        let dir = self.factory_dir(name);
-        fs::create_dir_all(&dir)?;
+    fn check_plan(&self, recipe: &FactoryRecipe, work: crate::WorkLevel) -> Result<(), RunError> {
+        let home = self
+            .root
+            .parent()
+            .expect("factory root is a child of Eva home");
+        if self.load(&recipe.name)?.0 != *recipe || eva_worklevel::current_level(home) != work {
+            return Err(RunError::Changed);
+        }
+        Ok(())
+    }
+
+    /// Never lock runs.toml itself: atomic replacement changes its identity.
+    /// Keep the sidecar outside the removable directory and never unlink it.
+    fn run_lock(&self, name: &str) -> Result<fs::File, FactoryError> {
+        validate_factory_name(name)?;
+        fs::create_dir_all(&self.root)?;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.root.join(format!(".{name}.runs.lock")))?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    /// Reading a snapshot does not take a slot. Only a missing file is empty.
+    pub fn load_runs(&self, name: &str) -> Result<RunLedger, FactoryError> {
+        validate_factory_name(name)?;
+        let raw = match fs::read_to_string(self.runs_path(name)) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(RunLedger::default()),
+            Err(e) => return Err(e.into()),
+        };
+        toml::from_str(&raw).map_err(|_| {
+            FactoryError::new(format!(
+                "Check runs.toml for factory '{name}'. Eva could not read the run records."
+            ))
+        })
+    }
+
+    // Only called while holding this factory's lock. A failed write must
+    // leave the previous complete snapshot visible, including on Windows.
+    fn save_runs(&self, name: &str, ledger: &RunLedger) -> Result<(), FactoryError> {
+        let path = self.runs_path(name);
         let raw = toml::to_string_pretty(ledger)
             .map_err(|e| FactoryError::new(format!("Could not serialize runs.toml: {e}.")))?;
-        fs::write(self.runs_path(name), raw)?;
+        let temp = path.with_extension(format!(
+            "toml.{}-{}.tmp",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let mut file = fs::File::create_new(&temp)?;
+        let written = file.write_all(raw.as_bytes()).and_then(|_| file.sync_all());
+        drop(file);
+        if let Err(e) = written.and_then(|_| fs::rename(&temp, &path)) {
+            let _ = fs::remove_file(temp);
+            return Err(e.into());
+        }
         Ok(())
+    }
+
+    /// Dry runs only check capacity. A real launch claims one slot before
+    /// starting the worker and never holds the ledger lock during its work.
+    pub fn run_checked(
+        &self,
+        recipe: &FactoryRecipe,
+        task: &str,
+        work: crate::WorkLevel,
+        dry_run: bool,
+        launch: impl FnOnce() -> Result<CommandOutput, FactoryError>,
+    ) -> Result<Option<CommandOutput>, RunError> {
+        let name = &recipe.name;
+        if dry_run {
+            self.check_plan(recipe, work)?;
+            self.load_runs(name)?
+                .check_limits(name, &recipe.limits, Utc::now())
+                .map_err(RunError::Limit)?;
+            return Ok(None);
+        }
+        let id = self.reserve_run(recipe, task, work)?;
+        let result = launch();
+        let success = result.as_ref().is_ok_and(|out| out.success);
+        if let Err(e) = self.complete_run(name, &id, success) {
+            let outcome = match &result {
+                Ok(_) if success => "reported success".to_owned(),
+                Ok(_) => "reported failure".to_owned(),
+                Err(error) => format!("returned an error ({error})"),
+            };
+            return Err(FactoryError::new(format!(
+                "Factory run {id} {outcome}, but Eva could not record the result. Check the run before retrying. {e}"
+            )).into());
+        }
+        Ok(Some(result?))
+    }
+
+    fn reserve_run(
+        &self,
+        recipe: &FactoryRecipe,
+        task: &str,
+        work: crate::WorkLevel,
+    ) -> Result<String, RunError> {
+        let name = &recipe.name;
+        let _lock = self.run_lock(name)?;
+        self.check_plan(recipe, work)?;
+        let mut ledger = self.load_runs(name)?;
+        if let Some(active) = ledger
+            .runs
+            .iter()
+            .find(|r| r.status == RunStatus::Running && r.task.trim() == task.trim())
+        {
+            return Err(RunError::Active {
+                run_id: active.id.clone(),
+                message: format!(
+                    "This task is already marked active as factory run {}. Check that run before starting another.", active.id
+                ),
+            });
+        }
+        let now = Utc::now();
+        ledger
+            .check_limits(name, &recipe.limits, now)
+            .map_err(RunError::Limit)?;
+        let id = ledger.start_run(task, now);
+        if let Some(run) = ledger.runs.last_mut() {
+            run.worker = Some(recipe.worker.clone());
+        }
+        self.save_runs(name, &ledger)?;
+        Ok(id)
+    }
+
+    fn complete_run(&self, name: &str, id: &str, success: bool) -> Result<(), FactoryError> {
+        let _lock = self.run_lock(name)?;
+        let mut ledger = self.load_runs(name)?;
+        let mut matches = ledger.runs.iter().filter(|r| r.id == id);
+        if !matches!(matches.next(), Some(r) if r.status == RunStatus::Running)
+            || matches.next().is_some()
+        {
+            return Err(FactoryError::new(
+                "The original active record is missing or changed.",
+            ));
+        }
+        ledger.finish_run(id, success, Utc::now());
+        self.save_runs(name, &ledger)
     }
 }
 

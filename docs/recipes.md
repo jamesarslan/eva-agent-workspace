@@ -59,6 +59,12 @@ the resulting diff and logs. For this example, a useful record would show
 test passing after the fix, and `cargo test --locked` passing. If the test
 never reproduced the bug, ask for a smaller input before accepting a fix.
 
+### If a task is already active
+
+The CLI and web app share the same run records when they use the same Eva home. An identical active task in the same factory returns its existing factory run ID. Extra spaces at either end do not make a new task. With `--json`, look for `task_in_progress` and `active_run_id` (exit 2). A different task can start if there is capacity. A preview uses no slot.
+
+After an interruption, check the worker and the original run before trying again. Eva keeps an unresolved record active and refuses to remove the factory. A factory record ID differs from a Workbench run ID.
+
 ## Check a release candidate
 
 Paste the revision, change and actual check results from the reviewed run.

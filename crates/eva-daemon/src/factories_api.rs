@@ -16,6 +16,7 @@ use axum::routing::{get, post, put};
 use axum::Router;
 use chrono::Utc;
 use eva_factory::engine::run_baseline_checks;
+use eva_factory::store::RunError;
 use eva_factory::{
     build_graph_at_level, build_wb_run_plan, default_protected_paths, import_factory_from_folder,
     parse_wb_capabilities, validate_factory_name, DeliverConfig, DeliverMode, ExtraStages,
@@ -401,6 +402,8 @@ struct SetLevelResponse {
 struct RunFactoryRequest {
     task: String,
     #[serde(default)]
+    expected_recipe_revision: Option<String>,
+    #[serde(default)]
     dry_run: bool,
 }
 
@@ -605,6 +608,48 @@ async fn api_import_factory(
     }
 }
 
+// This identifies the parsed recipe and safety setting that will be used to
+// build the command. History, claims and formatting never change the revision.
+fn recipe_revision(recipe: &FactoryRecipe, work: WorkLevel) -> Result<String, FactoryError> {
+    let source = format!("{}\n{}", work.as_str(), recipe.to_toml_string()?);
+    Ok(eva_factory::store::sha256_hex(source.as_bytes()))
+}
+
+#[derive(Serialize)]
+struct ActiveRun {
+    id: String,
+    status: eva_factory::RunStatus,
+    started_at: chrono::DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worker: Option<String>,
+    task_summary: String,
+}
+
+fn active_runs(store: &FactoryStore, name: &str) -> Option<Vec<ActiveRun>> {
+    let ledger = store.load_runs(name).ok()?;
+    Some(ledger.runs.into_iter()
+        .filter(|run| run.status == eva_factory::RunStatus::Running)
+        .map(|run| ActiveRun {
+            id: run.id,
+            status: run.status,
+            started_at: run.started_at,
+            worker: run.worker,
+            task_summary: if crate::evidence_gate::scan_deterministic_secrets(&run.task).is_empty() {
+                run.task.trim().lines().next().unwrap_or("").chars().take(100).collect()
+            } else {
+                "Task details hidden".to_owned()
+            },
+        }).collect())
+}
+
+#[derive(Serialize)]
+struct FactoryInspection {
+    #[serde(flatten)]
+    detail: FactoryDetailResponse,
+    recipe_revision: String,
+    active_runs: Option<Vec<ActiveRun>>,
+}
+
 async fn api_get_factory(
     State(st): State<FactoriesState>,
     headers: HeaderMap,
@@ -617,13 +662,16 @@ async fn api_get_factory(
     match tokio::task::spawn_blocking(move || {
         let store = FactoryStore::new(&eva_home);
         let (recipe, state) = store.load(&name)?;
-        Ok::<_, FactoryError>((recipe, state, work_level(&eva_home)))
+        let work = work_level(&eva_home);
+        Ok::<_, FactoryError>(FactoryInspection {
+            recipe_revision: recipe_revision(&recipe, work)?,
+            active_runs: active_runs(&store, &name),
+            detail: FactoryDetailResponse::new(recipe, state, work),
+        })
     })
     .await
     {
-        Ok(Ok((recipe, state, work))) => {
-            Json(FactoryDetailResponse::new(recipe, state, work)).into_response()
-        }
+        Ok(Ok(detail)) => ([(axum::http::header::CACHE_CONTROL, "no-store")], Json(detail)).into_response(),
         Ok(Err(e)) => factory_err_response(e),
         Err(_) => err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1132,7 +1180,7 @@ async fn api_run_factory(
     enum RunOutcome {
         Ok(RunFactoryResponse),
         NotFound(String),
-        LimitReached(String),
+        Rejected(RunError),
         BadRequest(String),
         Failed(String),
     }
@@ -1145,6 +1193,14 @@ async fn api_run_factory(
             Err(e) => return RunOutcome::BadRequest(e.0),
         };
 
+        let work = work_level(&eva_home);
+        if let Some(expected) = &req.expected_recipe_revision {
+            match recipe_revision(&recipe, work) {
+                Ok(current) if &current == expected => {}
+                Ok(_) => return RunOutcome::Rejected(RunError::Changed),
+                Err(e) => return RunOutcome::Failed(e.0),
+            }
+        }
         let help_text = match host.probe_wb_run_help(&wb_bin) {
             Ok(h) => h,
             Err(e) => return RunOutcome::Failed(e.0),
@@ -1156,7 +1212,6 @@ async fn api_run_factory(
             None
         };
 
-        let work = work_level(&eva_home);
         let plan = match build_wb_run_plan(
             &wb_bin,
             &recipe,
@@ -1169,19 +1224,15 @@ async fn api_run_factory(
             Err(e) => return RunOutcome::BadRequest(e.0),
         };
 
-        let mut ledger = match store.load_runs(&recipe.name) {
-            Ok(l) => l,
-            Err(e) => return RunOutcome::Failed(e.0),
+        let output = match store.run_checked(&recipe, &req.task, work, req.dry_run, || {
+            host.run_wb(&wb_bin, &plan.args)
+        }) {
+            Ok(out) => out,
+            Err(e) => return RunOutcome::Rejected(e),
         };
-        let now = Utc::now();
-        if let Err(e) = ledger.check_limits(&recipe.name, &recipe.limits, now) {
-            return RunOutcome::LimitReached(e.0);
-        }
-
         let autonomous = recipe.level == FactoryLevel::Autonomous;
         let command_line = plan.command_line();
-
-        if req.dry_run {
+        let Some(out) = output else {
             return RunOutcome::Ok(RunFactoryResponse {
                 effective_level: recipe.level.capped(work),
                 name: recipe.name,
@@ -1197,25 +1248,8 @@ async fn api_run_factory(
                 stdout: None,
                 stderr: None,
             });
-        }
-
-        let run_id = ledger.start_run(&req.task, now);
-        if let Err(e) = store.save_runs(&recipe.name, &ledger) {
-            return RunOutcome::Failed(e.0);
-        }
-
-        let run_res = host.run_wb(&wb_bin, &plan.args);
-        let (success, exit_code, stdout, stderr) = match run_res {
-            Ok(out) => (out.success, out.exit_code, out.stdout, out.stderr),
-            Err(e) => {
-                ledger.finish_run(&run_id, false, Utc::now());
-                let _ = store.save_runs(&recipe.name, &ledger);
-                return RunOutcome::Failed(e.0);
-            }
         };
-
-        ledger.finish_run(&run_id, success, Utc::now());
-        let _ = store.save_runs(&recipe.name, &ledger);
+        let eva_factory::CommandOutput { exit_code, stdout, stderr, .. } = out;
 
         RunOutcome::Ok(RunFactoryResponse {
             effective_level: recipe.level.capped(work),
@@ -1238,9 +1272,16 @@ async fn api_run_factory(
     match result {
         Ok(RunOutcome::Ok(resp)) => Json(resp).into_response(),
         Ok(RunOutcome::NotFound(msg)) => err(StatusCode::NOT_FOUND, "not_found", msg),
-        Ok(RunOutcome::LimitReached(msg)) => {
-            err(StatusCode::TOO_MANY_REQUESTS, "limit_reached", msg)
+        Ok(RunOutcome::Rejected(RunError::Limit(e))) => {
+            err(StatusCode::TOO_MANY_REQUESTS, "limit_reached", e.0)
         }
+        Ok(RunOutcome::Rejected(RunError::Changed)) => {
+            err(StatusCode::CONFLICT, "recipe_changed", RunError::Changed.into_error().0)
+        }
+        Ok(RunOutcome::Rejected(RunError::Active { run_id, message })) => {
+            active_conflict("task_in_progress", run_id, message)
+        }
+        Ok(RunOutcome::Rejected(RunError::Failed(e))) => err(StatusCode::BAD_GATEWAY, "run_failed", e.0),
         Ok(RunOutcome::BadRequest(msg)) => err(StatusCode::BAD_REQUEST, "invalid_request", msg),
         Ok(RunOutcome::Failed(msg)) => err(StatusCode::BAD_GATEWAY, "run_failed", msg),
         Err(_) => err(
@@ -1249,6 +1290,13 @@ async fn api_run_factory(
             "Running factory failed.",
         ),
     }
+}
+
+fn active_conflict(code: &str, run_id: String, message: String) -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({ "code": code, "active_run_id": run_id, "error": message })),
+    ).into_response()
 }
 
 async fn api_delete_factory(
@@ -1268,7 +1316,8 @@ async fn api_delete_factory(
     .await
     {
         Ok(Ok(())) => Json(json!({ "removed": true, "name": name_for_resp })).into_response(),
-        Ok(Err(e)) => factory_err_response(e),
+        Ok(Err(RunError::Active { run_id, message })) => active_conflict("factory_active", run_id, message),
+        Ok(Err(e)) => factory_err_response(e.into_error()),
         Err(_) => err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal",
@@ -1710,6 +1759,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn active_run_details_are_scoped_to_the_owner_and_current_claim() {
+        let home = TempDir::new("claim-detail");
+        seed_factory(&home.0, &home.0, "demo", FactoryLevel::Guarded);
+        let state = |cfg| FactoriesState::with_test_seams(
+            Arc::new(cfg), home.0.clone(),
+            Arc::new(StubHost { wb_help: "wb run --safety <level>".into() }),
+            Arc::new(Instant::now), Duration::from_secs(300),
+        );
+        let mut restricted = EvaConfig::default();
+        restricted.server.cf_access_allowed_emails = vec!["operator@example.com".into()];
+        let denied = spawn_app(state(restricted)).await;
+        let base = spawn_app(state(EvaConfig::default())).await;
+        tokio::task::spawn_blocking(move || {
+            let store = FactoryStore::new(&home.0);
+            let recipe = store.load("demo").unwrap().0;
+            let path = "/api/local/factories/demo";
+            let url = format!("{base}{path}");
+            let task = format!("{}\nextra notes", "X".repeat(150));
+            store.run_checked(&recipe, &task, WorkLevel::Safe, false, || {
+                let (code, body) = http_req("GET", &format!("{denied}{path}"), None);
+                assert_eq!(code, 403);
+                assert!(body.get("active_runs").is_none());
+                let (code, body) = http_req("GET", &url, None);
+                assert_eq!(code, 200);
+                let row = &body["active_runs"][0];
+                assert_eq!(row["worker"], "auto");
+                assert_eq!(row["task_summary"], "X".repeat(100));
+                assert!(row.get("task").is_none());
+                Ok(CommandOutput {
+                    success: true, exit_code: Some(0), stdout: String::new(), stderr: String::new()
+                })
+            }).unwrap();
+            assert_eq!(http_req("GET", &url, None).1["active_runs"], json!([]));
+            fs::write(store.runs_path("demo"), "broken [").unwrap();
+            let (code, body) = http_req("GET", &url, None);
+            assert_eq!(code, 200);
+            assert_eq!(body["active_runs"], Value::Null);
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn run_and_dry_run_with_standin_wb_and_limits() {
         let home = TempDir::new("run-home");
         let repo = TempDir::new("run-repo");
@@ -1759,11 +1849,34 @@ mod tests {
         let home_path = home.0.clone();
 
         tokio::task::spawn_blocking(move || {
+            let detail = format!("{base}/api/local/factories/demo-run");
+            let run = format!("{detail}/run");
+            let (st, before) = http_req("GET", &detail, None);
+            assert_eq!(st, 200);
+            assert_eq!(before["active_runs"], json!([]));
+            let original = before["recipe_revision"].as_str().unwrap();
+            assert_eq!(original.len(), 64);
+            let store = FactoryStore::new(&home_path);
+            let (mut current, _) = store.load("demo-run").unwrap();
+            assert_ne!(recipe_revision(&current, WorkLevel::Safe).unwrap(), original);
+            current.worker = "demo-worker".into();
+            store.save(&current, &mut FactoryState::default()).unwrap();
+            for dry_run in [true, false] {
+                let (st, body) = http_req("POST", &run, Some(json!({
+                    "task": "Review", "dry_run": dry_run, "expected_recipe_revision": original
+                })));
+                assert_eq!(st, 409);
+                assert_eq!(body["code"], "recipe_changed");
+            }
+            assert!(!wb_marker.exists() && !store.runs_path("demo-run").exists());
+            let revision = http_req("GET", &detail, None).1["recipe_revision"].clone();
+            assert_ne!(revision, original);
+
             // 1. Dry run returns exact command and does NOT invoke wb.
             let (st, dry) = http_req(
                 "POST",
                 &format!("{base}/api/local/factories/demo-run/run"),
-                Some(json!({ "task": "Add unit tests", "dry_run": true })),
+                Some(json!({ "task": "Add unit tests", "dry_run": true, "expected_recipe_revision": revision })),
             );
             assert_eq!(st, 200, "dry body: {dry}");
             assert_eq!(dry["dry_run"], true);
@@ -1775,7 +1888,7 @@ mod tests {
             let (st, live) = http_req(
                 "POST",
                 &format!("{base}/api/local/factories/demo-run/run"),
-                Some(json!({ "task": "Add unit tests", "dry_run": false })),
+                Some(json!({ "task": "Add unit tests", "dry_run": false, "expected_recipe_revision": revision })),
             );
             assert_eq!(st, 200, "live body: {live}");
             assert_eq!(live["dry_run"], false);
@@ -1794,10 +1907,32 @@ mod tests {
             assert!(lim["error"].as_str().unwrap().contains("runs_per_day"));
 
             // 4. Active run hits runs_at_once = 1 limit.
-            let store = FactoryStore::new(&home_path);
-            let mut ledger = eva_factory::RunLedger::default();
-            ledger.start_run("in-flight", Utc::now());
-            store.save_runs("demo-run", &ledger).unwrap();
+            let mut ledger = store.load_runs("demo-run").unwrap();
+            let id = ledger.start_run("in-flight\nextra context", Utc::now());
+            fs::write(store.runs_path("demo-run"), toml::to_string(&ledger).unwrap()).unwrap();
+            let (_, inspect) = http_req("GET", &detail, None);
+            assert_eq!(inspect["recipe_revision"], revision);
+            let records = inspect["active_runs"].as_array().unwrap();
+            assert_eq!(records.len(), 1);
+            let active = &records[0];
+            assert_eq!(active["id"], id);
+            assert_eq!(active["status"], "running");
+            assert!(active["started_at"].is_string());
+            assert_eq!(active["task_summary"], "in-flight");
+            assert!(active.get("worker").is_none());
+            assert!(!inspect.to_string().contains("extra context"));
+            let marker = fs::read(&wb_marker).unwrap();
+            let (status, dup) = http_req("POST", &run, Some(json!({
+                "task": " in-flight\nextra context ", "dry_run": false, "expected_recipe_revision": revision
+            })));
+            assert_eq!(status, 409);
+            assert_eq!(dup["code"], "task_in_progress");
+            assert_eq!(dup["active_run_id"], id);
+            assert_eq!(fs::read(&wb_marker).unwrap(), marker);
+            let (status, conflict) = http_req("DELETE", &detail, None);
+            assert_eq!(status, 409);
+            assert_eq!(conflict["code"], "factory_active");
+            assert_eq!(conflict["active_run_id"], id);
             let (st_conc, conc) = http_req(
                 "POST",
                 &format!("{base}/api/local/factories/demo-run/run"),
