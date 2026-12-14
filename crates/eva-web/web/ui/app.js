@@ -4369,6 +4369,10 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
       onStarted: (sent) => {
         if (sent !== text || draft.trim() !== text || source !== composerKey() ||
             state.chatDraft !== draft || state.chatConnection !== account) return;
+        // A Work account is only for the reviewed draft. Restore this agent's
+        // Chat sign-in even if the user chose a different account in Work.
+        const profile = state.chatTarget?.accounts.get(harness);
+        if (profile) selectChatTarget(harness, profile);
         state.chatDraft = "";
         state.chatConnection = "";
         state.chatReviewProject = null;

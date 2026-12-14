@@ -28,7 +28,7 @@ Choose the agent and account below the draft. The choice applies when you send. 
 - **New chat** starts without the earlier conversation. Use it if the earlier text should stay with the original provider.
 - If another tab changes the conversation, refresh and review it again. Eva refuses an oversized handoff instead of silently omitting messages. A named handoff can include up to 200 prior messages and 64 KiB of formatted text.
 
-The account picker separates chat sign-ins from Work API connections. Choosing a Work connection prepares a draft for review. Starting the Work session sends the draft. Earlier Chat messages stay in Chat.
+The account picker separates chat sign-ins from Work API connections. Choosing a Work connection prepares a draft for review. Starting the Work session sends the draft. Earlier Chat messages stay in Chat. When you return, Chat keeps the sign-in you chose for that agent, even if you changed accounts in Work.
 
 ## Keep a Work session on one account
 
