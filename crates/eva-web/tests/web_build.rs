@@ -1146,3 +1146,79 @@ fn run_details_distinguish_unknown_partial_and_estimated_usage() {
     }
     handle.stop();
 }
+
+#[test]
+fn queued_and_paused_run_activity_never_implies_execution_or_an_approval() {
+    let Some(browser) = find_headless_browser() else {
+        eprintln!("Skipping run state test: no headless browser found");
+        return;
+    };
+    let mut session = launch_cdp_session(browser);
+    let handle = spawn_preview_ready(PreviewScenario::Default);
+    let url = format!("http://{}/#/runs/run-20261203-120550-6724", handle.addr());
+    for (width, height, dark) in [(1280, 800, false), (390, 844, true), (320, 740, false)] {
+        session
+            .open_and_wait(
+                &url,
+                width,
+                height,
+                dark,
+                r##"!!document.querySelector('.back-link[href="#/runs"]')"##,
+                "opened run",
+                DEFAULT_STATE_WAIT_TIMEOUT,
+            )
+            .expect("open fixture run");
+        let result = session.eval_promise(r##"
+(async () => {
+  const { renderRunDetail, renderRunsList } = await import("/ui/view-runs.js");
+  const { projectRows } = await import("/ui/watch-sources.js");
+  const { needsAttention, runMarkState } = await import("/ui/dom.js");
+  const host = document.querySelector(".back-link[href='#/runs']").closest(".view").parentElement;
+  const project = { id: "p", name: "test", folder: "/project" };
+  const blank = { text: "Unsaved reply", busy: false, confirming: true };
+  const stale = { title: "Short task", repo: "/project", progress_pct: 75,
+    live: { line: "Old live step", stalled: true }, stage: { id: "build", title: "Building" },
+    plan: { text: "Earlier plan" }, questions: [{id:"before", prompt:"Historical question"}],
+    needs: { kind: "input", summary: "Old input request" },
+    timeline: [{ id: "build", title: "Building", state: "running" }, { id: "plan", title: "Plan", state: "waiting" }] };
+  const queue = { ...stale, id: "queue", state: "running", status: "queued", state_label: "Running" };
+  const pause = { ...stale, id: "pause", state: "waiting", status: "paused", state_label: "Waiting for you" };
+  const check = (v, label) => { if (!v) throw new Error(label); };
+  const controls = "#run-reply-panel, #run-reply-jump, #run-questions-panel";
+  for (const [run,label] of [[queue,"Queued"],[pause,"Paused"]]) {
+    renderRunDetail(host, { run, reply: blank });
+    check(host.querySelector(".detail-chips")?.textContent.includes(label), "missing " + label);
+    check(!host.querySelector(controls), "stale owner action for " + label);
+    check(!/Old live step|In progress|Waiting for you|Old input request|Earlier plan|Historical question|75%|Stage: Building/.test(host.innerText),
+      "stale progress for " + label);
+    check(host.scrollWidth <= host.clientWidth + 1, "overflow on " + label);
+  }
+  check(!needsAttention(queue) && runMarkState(queue) === "idle" && needsAttention(pause), "wrong attention level");
+  const runs = [pause, queue];
+  renderRunsList(host, { data: { runs } });
+  check(host.innerText.includes("Queued") && host.innerText.includes("Paused") &&
+        !/Old live step|Old input request/.test(host.innerText), "list labels");
+  const rows = projectRows(project, [project], {}, { runs }, {}, {});
+  check(rows.length === 2 && rows.some(r => r.state === "queued" && r.stage === "Queued") &&
+        rows.some(r => r.state === "paused" && r.stage === "Paused"), "Watch treated a wait as live work");
+  const plan = { ...pause, status: "awaiting_approval", stage: { id: "spec_review", title: "Plan" },
+                 needs: { kind: "approval", summary: "Please review" } };
+  const guard = { ...plan, stage: { id: "guardrails", title: "Review" } };
+  renderRunDetail(host, { run: guard, reply: blank });
+  check(!host.querySelector(controls) && host.innerText.includes("approval"), "guard review was a reply");
+  renderRunDetail(host, { run: { ...plan, stage: null, needs: { kind: "approval", separate_review: true } }, reply: blank });
+  check(!host.querySelector(controls) && host.innerText.includes("wb inbox"), "missing stage hid separate review");
+  renderRunDetail(host, { run: plan, reply: { ...blank, confirming: false } });
+  check(host.querySelector("#run-reply-text")?.value === blank.text && host.querySelector("#run-plan-panel"), "plan reply unavailable");
+  for (const other of [{ ...plan, machine: "remote" }, { ...plan, status: "blocked" },
+                       { ...plan, state: "done" }]) {
+    renderRunDetail(host, { run: other, reply: blank });
+    check(!host.querySelector(controls), "unexpected reply action");
+  }
+  return "ok";
+})()
+"##, Instant::now() + DEFAULT_STATE_WAIT_TIMEOUT, "run states").expect("evaluate run states");
+        assert_eq!(result, "ok");
+    }
+    handle.stop();
+}

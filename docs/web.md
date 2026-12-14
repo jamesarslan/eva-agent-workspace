@@ -116,12 +116,16 @@ The Runs view lists background Workbench runs grouped by All, Active, Needs atte
 
 ### Replying to a run
 
-A run that waits for you shows what the agent wrote under **Plan and questions**, with **Your reply** under it. The reply box is shown when the daemon lists `run_reply`.
+A **Queued** run is waiting to start. A **Paused** run may need attention on the computer running Eva. Neither state asks for a reply. **Watch factory** uses a clock for queued runs, two bars for paused runs and a question mark for requests.
 
-- **Reply** sends your answer. The agent reads it and comes back with a new plan, without changing anything.
-- **Reply and do it** asks once more, then sends your answer and tells the agent to go ahead and make the changes.
+Open an input request or plan review in **Runs**. Read **Plan and questions** when available. **Your reply** appears for supported local requests when the host advertises `run_reply`.
 
-Only a run that is waiting takes a reply; for any other run the server refuses. A run on another machine has no reply box. A plan can still be approved or declined from its approval card.
+- **Reply** sends feedback. In a plan review, this asks for a revision. Other workflows may continue making changes.
+- **Reply and do it** asks once more before requesting the changes.
+
+If the plan changes while you are reading, Eva keeps your draft and cancels any open confirmation. Review the updated request before sending. Answer remote runs on their own computer.
+
+For a safety finding, open the matching approval or check `wb inbox` on the host. Review the finding and use its dedicated approval or rejection action.
 
 ## Factories
 

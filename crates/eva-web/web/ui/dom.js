@@ -171,9 +171,32 @@ export function isHeldBack(run) {
   return Boolean(run && (run.status === "blocked" || run.state_label === "Held back"));
 }
 
+// Older hosts grouped queued jobs with running ones and every pause with a reply request.
+export const runQueued = r => r?.state === "running" && r.status === "queued";
+export const runPaused = r => r?.state === "waiting" && r.status === "paused";
+export const runGuardReview = r => r?.state === "waiting" &&
+  r.status === "awaiting_approval" && (r.stage?.id === "guardrails" || r.needs?.separate_review === true);
+
+export function runWantsReply(run) {
+  if (!run || run.state !== "waiting" || isHeldBack(run) || runGuardReview(run)) return false;
+  if (run.status) return ["needs_input", "awaiting_approval"].includes(run.status);
+  // A legacy waiting state needs a plan or an explicit request before offering a reply.
+  return Boolean(run.plan?.text?.trim?.() || ["approval", "input"].includes(run.needs?.kind));
+}
+
+export function runStageState(run, state) {
+  if (state !== "running" && state !== "waiting") return state;
+  if (runQueued(run)) return "queued";
+  if (runPaused(run)) return "paused";
+  return state;
+}
+
 export function runStateLabel(run) {
   if (!run) return "Unknown";
   if (isHeldBack(run)) return "Held back";
+  if (runQueued(run)) return "Queued";
+  if (runPaused(run)) return "Paused";
+  if (run.state === "waiting" && !runWantsReply(run) && !runGuardReview(run)) return "Waiting";
   if (run.state_label) return run.state_label;
   switch (run.state) {
     case "running":
@@ -192,7 +215,7 @@ export function runStateLabel(run) {
 }
 
 export function runMarkState(run) {
-  if (!run) return "idle";
+  if (!run || runQueued(run)) return "idle";
   if (isHeldBack(run)) return "warn";
   switch (run.state) {
     case "running":
@@ -211,7 +234,7 @@ export function runMarkState(run) {
 }
 
 export function runChipKind(run) {
-  if (!run) return "";
+  if (!run || runQueued(run)) return "";
   if (isHeldBack(run)) return "warn";
   switch (run.state) {
     case "running":
@@ -228,7 +251,7 @@ export function runChipKind(run) {
 }
 
 export function needsAttention(run) {
-  if (!run) return false;
+  if (!run || runQueued(run)) return false;
   if (run.state === "waiting") return true;
   if (isHeldBack(run)) return true;
   if (run.state === "failed") return true;
@@ -251,6 +274,9 @@ export function heldBackReason(run) {
 
 export function currentActivity(run) {
   if (!run) return "";
+  if (runQueued(run)) return "Waiting to start.";
+  if (runPaused(run)) return "Check the computer running Eva for details.";
+  if (runGuardReview(run)) return "Review the safety approval separately. On the computer running Eva, use wb inbox to see the finding.";
   if (run.state === "running") {
     if (run.live && run.live.line) {
       return run.live.stalled ? "Quiet for a while: " + run.live.line : run.live.line;
@@ -259,6 +285,7 @@ export function currentActivity(run) {
     return "Working";
   }
   if (run.state === "waiting") {
+    if (!runWantsReply(run)) return "No request for you was reported.";
     if (run.needs && run.needs.summary) return run.needs.summary;
     return "Waiting for your approval or reply.";
   }

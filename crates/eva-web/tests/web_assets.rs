@@ -10480,11 +10480,22 @@ fn new_run_form_and_reply_box_in_headless_browser() {
     let runListReads = 0;
     let forceRepo = "";
     let forceReplyRun = "";
+    let revisedQuestion = "";
     const origFetch = window.fetch.bind(window);
     window.fetch = (input, init) => {
       let url = typeof input === "string" ? input : input.url;
       const method = (init && init.method) || "GET";
       if (method === "GET" && url.startsWith("/api/runs?")) runListReads += 1;
+      if (revisedQuestion && method === "GET" && url === "/api/runs/" + WAITING) {
+        return origFetch(input, init).then(r => r.json()).then(data => {
+          // A different plan can arrive in the same clock tick.
+          if (data.run.plan) {
+            data.run.plan.text = revisedQuestion;
+            if (phone) data.run.reply_revision = "b".repeat(64);
+          }
+          return Response.json(data);
+        });
+      }
       if (method === "POST" && (url === "/api/wb/launch" || url.endsWith("/reply"))) {
         let body = JSON.parse(init.body);
         sent.push({ url, body });
@@ -10681,6 +10692,20 @@ fn new_run_form_and_reply_box_in_headless_browser() {
     if (byId("run-reply-text").value !== "-x keep the old key names") issues.push("the reply text must be kept");
     if (sent.length) issues.push("nothing may be sent before a choice is made");
 
+    press("run-reply-do");
+    await waitForState(() => byId("run-reply-confirm"), "confirm the original plan");
+    const obsolete = byId("run-reply-confirm");
+    revisedQuestion = "Keep the old theme for existing users?";
+    press("refresh-btn");
+    // Keep focus inside the panel, as during an automatic refresh.
+    obsolete.focus();
+    await waitForState(() => text("run-plan-panel").includes(revisedQuestion), "updated plan while confirming");
+    if (byId("run-reply-confirm") || !byId("run-reply-note")) issues.push("changed plan kept confirmation");
+    if (byId("run-reply-text").value !== "-x keep the old key names") issues.push("lost draft on revised plan");
+    obsolete.click();
+    if (sent.length) issues.push("an old confirmation sent the revised plan");
+    if (!text("run-reply-hint").includes("may continue")) issues.push("reply hint hid the possibility of changes");
+
     // 9. The server refuses: its sentence is shown and the text is kept.
     forceReplyRun = "run-20261203-000000-zzzz";
     press("run-reply-send");
@@ -10689,7 +10714,7 @@ fn new_run_form_and_reply_box_in_headless_browser() {
     if (!text("run-reply-error").includes("There is no run with that id.")) issues.push("reply refusal: " + text("run-reply-error"));
     if (focusId() !== "run-reply-send" || byId("run-reply-text").value !== "-x keep the old key names") issues.push("after a refusal the text and focus stay");
 
-    // 10. Send it: read-only on the desktop, "do it" (after Yes) on the phone.
+    // 10. Send a plain reply on the desktop or "do it" (after Yes) on the phone.
     sent.length = 0;
     if (phone) {
       press("run-reply-do");
@@ -10700,10 +10725,11 @@ fn new_run_form_and_reply_box_in_headless_browser() {
     }
     await waitForState(() => byId("run-reply-sent") && !byId("run-reply-panel"), "reply sent");
     const wantReply = { text: "-x keep the old key names", execute: phone, dot_id: "eva" };
+    if (phone) wantReply.expected_reply_revision = "b".repeat(64);
     if (sent.length !== 1 || sent[0].url !== "/api/runs/" + WAITING + "/reply" || JSON.stringify(sent[0].body) !== JSON.stringify(wantReply)) {
       issues.push("reply body: " + JSON.stringify(sent));
     }
-    if (!text("run-reply-sent").includes(phone ? "going ahead with the changes" : "come back with a new plan")) issues.push("sent notice: " + text("run-reply-sent"));
+    if (!text("run-reply-sent").includes(phone ? "asked to make the changes" : "current instructions")) issues.push("sent notice: " + text("run-reply-sent"));
     if (document.activeElement?.tagName !== "H1") issues.push("focus after sending must be on the heading");
     await waitForState(() => (document.querySelector(".detail-chips")?.textContent || "").includes("Running"), "the run is working again");
     if (byId("run-reply-panel")) issues.push("no reply box while the run works");

@@ -113,7 +113,7 @@ import {
   switchFreehandConnection,
   relayFreehandCallback,
 } from "./api.js";
-import { $, announce, clear, el, needsAttention, prefersReducedMotion, shortRunTitle } from "./dom.js";
+import { $, announce, clear, el, needsAttention, prefersReducedMotion, runWantsReply, shortRunTitle } from "./dom.js";
 import { commandBox, notice, setMark, workLevelTitle } from "./components.js";
 import {
   LEVEL_META,
@@ -166,6 +166,7 @@ import {
   checkSubfolder,
   renderRunDetail,
   renderRunsList,
+  replyStillOnItsWay,
   runAgentChoices,
   runFolderChoices,
 } from "./view-runs.js";
@@ -278,6 +279,7 @@ function runReplyDefaults() {
     text: "",
     busy: false,
     confirming: false,
+    changed: false,
     error: "",
     errorField: "",
     sentRunId: "",
@@ -296,6 +298,7 @@ const state = {
   runsError: "",
   runsLoading: false,
   detailRun: null,
+  detailRequest: null,
   detailId: "",
   detailError: "",
   detailLoading: false,
@@ -2516,6 +2519,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
   } else if (name === "run-detail") {
     const title = state.detailRun && state.detailRun.title ? shortRunTitle(state.detailRun.title) : "Run";
     const runId = params.id || "";
+    const requestKey = replyRequestKey(state.detailId === runId ? state.detailRun : null);
     updatePageChrome(title, "Runs");
     renderRunDetail(host, {
       loading: state.detailLoading,
@@ -2530,10 +2534,11 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       // Older daemons do not list "run_reply"; then there is no reply box.
       reply: healthHasFeature("run_reply") ? runReplyFor(runId) : null,
       onReplyInput: (value) => {
+        if (!canAnswerRun(runId, requestKey)) return;
         runReplyFor(runId).text = value;
       },
-      onReply: (execute) => sendRunReply(runId, execute),
-      onAskReplyExecute: () => askRunReplyExecute(runId),
+      onReply: (execute) => sendRunReply(runId, requestKey, execute),
+      onAskReplyExecute: () => askRunReplyExecute(runId, requestKey),
       onCancelReplyExecute: () => {
         runReplyFor(runId).confirming = false;
         renderCurrentRoute();
@@ -2545,7 +2550,9 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       onChangeQuestionDraft: (batchId, nextDraft) => {
         state.chatQuestionDrafts = { ...state.chatQuestionDrafts, [batchId]: nextDraft };
       },
-      onSubmitRunQuestions: (batchId, payload) => handleAnswerQuestionBatch(batchId, payload),
+      onSubmitRunQuestions: (batchId, payload) => {
+        if (canAnswerRun(runId, requestKey)) return handleAnswerQuestionBatch(batchId, payload);
+      },
     });
   } else if (name === "routines") {
     updatePageChrome("Routines", "Routines");
@@ -3490,7 +3497,24 @@ function replyTextProblem(reply) {
   return true;
 }
 
-function askRunReplyExecute(runId) {
+// Compare the visible prompt even on older hosts or two updates in the same clock tick.
+function replyRequestKey(run) {
+  if (!runWantsReply(run)) return "";
+  return JSON.stringify([run.id, run.machine, run.reply_revision, run.status, run.stage?.id,
+    run.updated_at, run.needs, run.plan, run.questions]);
+}
+
+function canAnswerRun(runId, requestKey) {
+  const run = state.detailRun;
+  return !state.needsSignIn && !state.detailError && !state.detailLoading &&
+    state.route.name === "run-detail" && state.route.params.id === runId &&
+    state.detailId === runId && run?.id === runId && !run.machine &&
+    healthHasFeature("run_reply") && Boolean(requestKey) && requestKey === replyRequestKey(run) &&
+    !replyStillOnItsWay(run, state.runReply);
+}
+
+function askRunReplyExecute(runId, requestKey) {
+  if (!canAnswerRun(runId, requestKey)) return;
   const reply = runReplyFor(runId);
   if (reply.busy || replyTextProblem(reply)) return;
   reply.error = "";
@@ -3500,19 +3524,24 @@ function askRunReplyExecute(runId) {
   focusById("run-reply-confirm");
 }
 
-async function sendRunReply(runId, execute) {
+async function sendRunReply(runId, requestKey, execute) {
+  if (!canAnswerRun(runId, requestKey)) return;
   const reply = runReplyFor(runId);
-  if (reply.busy || state.needsSignIn || replyTextProblem(reply)) return;
+  if (reply.busy || reply.confirming !== Boolean(execute) || replyTextProblem(reply)) return;
   const run = state.detailId === runId ? state.detailRun : null;
   reply.busy = true;
   reply.error = "";
   reply.errorField = "";
   renderKeepingFocus();
   let sent = false;
+  let recheck = false;
   try {
-    await replyToRun(runId, String(reply.text).trim(), { execute: Boolean(execute), dotId: RUNS_DOT_ID });
+    await replyToRun(runId, String(reply.text).trim(), {
+      execute: Boolean(execute), dotId: RUNS_DOT_ID, revision: run?.reply_revision || undefined,
+    });
     sent = true;
     reply.text = "";
+    reply.changed = false;
     reply.sentRunId = runId;
     reply.sentUpdatedAt = (run && run.updated_at) || "";
     reply.sentAt = Date.now();
@@ -3523,6 +3552,8 @@ async function sendRunReply(runId, execute) {
       return;
     }
     reply.error = serverSentence(err, "Could not send your reply.");
+    recheck = err?.code === "request_changed" || err?.code === "not_waiting";
+    if (recheck) reply.changed = true;
   } finally {
     reply.busy = false;
     reply.confirming = false;
@@ -3537,15 +3568,20 @@ async function sendRunReply(runId, execute) {
   announce(
     sent
       ? execute
-        ? "Reply sent. The agent is going ahead with the changes."
-        : "Reply sent. The agent will come back with a new plan."
+        ? "Reply sent. The agent was asked to make the changes."
+        : "Reply sent. Check the run for progress."
       : reply.error,
   );
-  if (sent && onPage) loadRunDetail(runId, { silent: true });
+  if (onPage && (sent || recheck)) loadRunDetail(runId, { silent: true, force: true });
 }
 
-async function loadRunDetail(id, { silent = false } = {}) {
+async function loadRunDetail(id, { silent = false, force = false } = {}) {
   if (state.needsSignIn || !id) return;
+  if (silent && !force && state.detailRequest?.id === id) return;
+  state.detailRequest?.controller.abort();
+  const controller = new AbortController();
+  const request = { id, controller };
+  state.detailRequest = request;
   if (!silent) {
     state.detailLoading = true;
     state.detailError = "";
@@ -3555,19 +3591,38 @@ async function loadRunDetail(id, { silent = false } = {}) {
     }
     renderCurrentRoute();
   }
+  const timeout = setTimeout(() => controller.abort(), 15000);
+  let unchanged = false;
   try {
-    const body = await fetchRunDetail(id);
-    state.detailId = id;
-    state.detailRun = body && body.run ? body.run : null;
+    const body = await fetchRunDetail(id, { signal: controller.signal });
+    if (state.detailRequest !== request || state.needsSignIn) return;
+    if (body?.run?.id !== id) throw new Error("Could not verify this run. Refresh to try again.");
+    const previous = replyRequestKey(state.detailRun);
+    unchanged = previous === replyRequestKey(body.run);
+    const reply = state.runReply;
+    if (!unchanged && reply.runId === id) {
+      reply.confirming = false;
+      if (reply.text) reply.changed = true;
+      if (previous && runWantsReply(body.run)) reply.sentRunId = "";
+    }
+    state.detailRun = body.run;
     state.detailError = "";
   } catch (err) {
-    if (err && err.unauthorized) return;
-    state.detailError = err && err.message ? err.message : "Could not load that run.";
+    if (state.detailRequest !== request || err?.unauthorized) return;
+    if (state.runReply.runId === id) state.runReply.confirming = false;
+    state.detailError = controller.signal.aborted
+      ? "The run took too long to load. Refresh to try again."
+      : err?.message || "Could not load that run.";
   } finally {
-    state.detailLoading = false;
-    if (!state.needsSignIn && state.route.name === "run-detail" && state.route.params.id === id) {
-      // As in the Runs list: fresh data in the background waits while the reply box is in use.
-      if (!(silent && focusIsInside("run-reply-panel"))) renderKeepingFocus();
+    clearTimeout(timeout);
+    if (state.detailRequest === request) {
+      state.detailRequest = null;
+      state.detailLoading = false;
+      if (!state.needsSignIn && state.route.name === "run-detail" && state.route.params.id === id) {
+        // Keep typing uninterrupted only while this is still the same actionable run.
+        if (!(silent && unchanged && canAnswerRun(id, replyRequestKey(state.detailRun)) &&
+              focusIsInside("run-reply-panel"))) renderKeepingFocus();
+      }
     }
   }
 }
@@ -9393,6 +9448,8 @@ function performSignOut({ expired = false } = {}) {
   showRunsBadge([]);
   state.projects = null;
   state.detailRun = null;
+  state.detailRequest = null;
+  state.detailLoading = false;
   state.expandedRunTasks = {};
   state.newRun = newRunDefaults();
   state.chatQuickRun = chatQuickRunDefaults();

@@ -153,7 +153,9 @@ fn run_block(launch: &LaunchRecord, inst: Option<&Value>, wb_ok: bool, now: f64,
     let started_at = wb_plugin::json_secs(&inst["started_at"]);
     let updated_at = wb_plugin::json_secs(&inst["updated_at"]);
 
+    let idle = matches!(status, "queued" | "paused");
     let state_line = match state {
+        _ if idle => status.to_string(),
         "running" => "still running".to_string(),
         "waiting" => "waiting for you (wb wants an approval or an answer before it goes on)".to_string(),
         "done" => match checked {
@@ -174,7 +176,7 @@ fn run_block(launch: &LaunchRecord, inst: Option<&Value>, wb_ok: bool, now: f64,
     }
     let mut when = format!("Started {started}");
     match (state, started_at, updated_at) {
-        ("running" | "waiting", Some(s), _) if now > s => when.push_str(&format!("; going for {} so far", crate::runs::duration_words((now - s) as u64))),
+        ("running" | "waiting", Some(s), _) if now > s && !idle => when.push_str(&format!("; going for {} so far", crate::runs::duration_words((now - s) as u64))),
         ("done" | "failed" | "stopped", Some(s), Some(u)) if u > s => when.push_str(&format!("; it took {}", crate::runs::duration_words((u - s) as u64))),
         _ => {}
     }
@@ -187,7 +189,7 @@ fn run_block(launch: &LaunchRecord, inst: Option<&Value>, wb_ok: bool, now: f64,
                 lines.push("The change was merged.".to_string());
             }
         }
-        "running" | "waiting" => lines.push("Its checks have not run yet.".to_string()),
+        "running" | "waiting" if !idle => lines.push("Its checks have not run yet.".to_string()),
         "failed" | "stopped" => {
             if checked == Checked::Failed {
                 lines.push("Its check did not pass.".to_string());
@@ -642,6 +644,17 @@ pub(crate) mod test_uploads {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn job_status_does_not_call_a_queued_or_paused_run_live() {
+        let launch = LaunchRecord { repo: "demo-repo".into(), ..Default::default() };
+        for status in ["queued", "paused"] {
+            let inst = serde_json::json!({"status":status, "started_at":1});
+            let text = run_block(&launch, Some(&inst), true, 600.0, &[]);
+            assert_eq!(text.lines().next(), Some(status));
+            assert!(!text.contains("going for") && !text.contains("checks have not run"));
+        }
+    }
 
     fn tmp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("eva-job-files-{tag}-{}", uuid::Uuid::new_v4().simple()));

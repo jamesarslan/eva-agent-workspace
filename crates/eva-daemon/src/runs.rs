@@ -195,11 +195,13 @@ pub fn title_of(task: &str) -> String {
     if t.is_empty() { "Untitled run".into() } else { clip(&t, TITLE_MAX) }
 }
 
-/// (state, label) for a wb status.
+/// Keep the list and active-scope buckets stable. Only raw status establishes a request.
 pub fn state_of(status: &str) -> (&'static str, &'static str) {
     match status {
-        "running" | "queued" => ("running", "Running"),
-        "awaiting_approval" | "needs_input" | "paused" => ("waiting", "Waiting for you"),
+        "running" => ("running", "Running"),
+        "queued" => ("running", "Queued"),
+        "paused" => ("waiting", "Paused"),
+        "awaiting_approval" | "needs_input" => ("waiting", "Waiting for you"),
         "completed" | "merged" => ("done", "Finished"),
         "failed" => ("failed", "Failed"),
         "blocked" => ("failed", "Held back"),
@@ -244,9 +246,17 @@ pub fn stage_title(id: &str) -> String {
     }
 }
 
-fn stage_json(stages: &[&str], cur: &str) -> Value {
+fn stage_label(id: &str, status: &str) -> String {
+    if id == "spec_review" && status != "awaiting_approval" && !is_terminal(state_of(status).0) {
+        "Plan review".into()
+    } else {
+        stage_title(id)
+    }
+}
+
+fn stage_json(stages: &[&str], cur: &str, status: &str) -> Value {
     let idx = stages.iter().position(|s| *s == cur).map(|i| json!(i + 1)).unwrap_or(Value::Null);
-    json!({ "id": cur, "title": stage_title(cur), "index": idx, "count": stages.len() })
+    json!({ "id": cur, "title": stage_label(cur, status), "index": idx, "count": stages.len() })
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -362,6 +372,9 @@ pub fn parse_distil_tag(text: &str) -> Option<DistilTag> {
 
 pub fn verification(state: &str, stage_label: &str, tag: Option<&DistilTag>) -> Value {
     let v = |s: &str, label: &str, detail: &str| json!({ "state": s, "label": label, "detail": detail });
+    if state == "unknown" {
+        return v("unverified", "Not verified", "Workbench did not report a known run status.");
+    }
     if !is_terminal(state) {
         return v("pending", "Not finished", "The run has not finished yet, so there is nothing to verify.");
     }
@@ -490,8 +503,8 @@ pub fn plain_bubble(b: &str) -> String {
     if p.is_empty() { "Working".into() } else { clip(&p, 120) }
 }
 
-pub fn live_json(inst: &Value, state: &str, now: f64, stall_secs: u64) -> Value {
-    if state != "running" {
+pub fn live_json(inst: &Value, status: &str, now: f64, stall_secs: u64) -> Value {
+    if status != "running" {
         return Value::Null;
     }
     let bubble = st(&inst["bubble"]);
@@ -961,10 +974,13 @@ pub fn build_timeline(stages: &[&str], inst: &Value, evs: &[Ev], now: f64) -> Ve
     for (i, id) in stages.iter().enumerate() {
         let info = infos.get(id).cloned().unwrap_or_default();
         let position = cur.map(|c| i.cmp(&c));
-        let mut s: &str = match position {
+        let s: &str = match position {
+            Some(std::cmp::Ordering::Less) if status == "queued" || state == "unknown" => info.outcome.unwrap_or("pending"),
             Some(std::cmp::Ordering::Less) => info.outcome.unwrap_or("done"),
             Some(std::cmp::Ordering::Equal) => match state {
-                "running" | "unknown" => "running",
+                "running" if status == "queued" => "pending",
+                "unknown" => "pending",
+                "running" => "running",
                 "waiting" => "waiting",
                 "done" => info.outcome.unwrap_or("done"),
                 "failed" => "failed",
@@ -978,10 +994,6 @@ pub fn build_timeline(stages: &[&str], inst: &Value, evs: &[Ev], now: f64) -> Ve
                 }
             }
         };
-        // The current stage of a running run is in progress even if an older pass finished it.
-        if position == Some(std::cmp::Ordering::Equal) && state == "running" {
-            s = "running";
-        }
         let reached = !matches!(s, "pending" | "skipped") || info.outcome == Some("skipped");
         let started = if reached {
             info.started.or(prev_finished).or_else(|| if i == 0 { num(&inst["started_at"]) } else { None })
@@ -999,10 +1011,13 @@ pub fn build_timeline(stages: &[&str], inst: &Value, evs: &[Ev], now: f64) -> Ve
             _ => None,
         };
         let mut detail = if reached { info.detail.clone() } else { None };
-        if detail.is_none() && position == Some(std::cmp::Ordering::Equal) {
+        if position == Some(std::cmp::Ordering::Equal) && (detail.is_none() || state == "waiting") {
             detail = match s {
+                "waiting" if status == "paused" => Some("Paused.".into()),
+                "waiting" if status == "needs_input" => Some("Waiting for your answer.".into()),
+                "waiting" if *id == "guardrails" => Some(guard_approval(st(&inst["instance_id"]))),
                 "waiting" if *id == "spec_review" => Some("The plan is ready and waiting for your approval or reply.".into()),
-                "waiting" => Some("Waiting for your answer.".into()),
+                "waiting" => Some("Waiting for approval.".into()),
                 "failed" => {
                     let b = st(&inst["bubble"]);
                     if status == "blocked" {
@@ -1026,7 +1041,7 @@ pub fn build_timeline(stages: &[&str], inst: &Value, evs: &[Ev], now: f64) -> Ve
         }
         out.push(json!({
             "id": id,
-            "title": stage_title(id),
+            "title": stage_label(id, status),
             "state": s,
             "started_at": iso_opt(started),
             "finished_at": iso_opt(finished),
@@ -1692,7 +1707,6 @@ pub fn snapshot(cfg: &EvaConfig) -> Value {
 #[derive(Clone)]
 struct DetailEntry {
     at: Instant,
-    updated: f64,
     status: Value,
     envelopes: Vec<Value>,
     steps: Option<Vec<Value>>,
@@ -1713,14 +1727,23 @@ fn detail_cache() -> &'static Mutex<HashMap<String, DetailEntry>> {
 
 /// `wb status <id> --json`, `wb events --run <id> --json` and the run's `step` events
 /// (`wb events --run <id> --json --kind step --newest`), cached briefly.
-fn run_raw(cfg: &EvaConfig, id: &str, updated: f64, active: bool) -> Result<RunRaw, String> {
-    let ttl = if active { ACTIVE_DETAIL_TTL } else { FINISHED_DETAIL_TTL };
+fn run_raw(cfg: &EvaConfig, id: &str, row: &Value) -> Result<RunRaw, String> {
+    let ttl = if is_terminal(state_of(st(&row["status"])).0) { FINISHED_DETAIL_TTL } else { ACTIVE_DETAIL_TTL };
     // Keyed by wb binary too, so two wb sources (tests run side by side) never share an entry.
     let key = format!("{}\u{0}{id}", cfg.workbench.wb_bin);
     {
         let c = detail_cache().lock().unwrap_or_else(|p| p.into_inner());
         if let Some(e) = c.get(&key) {
-            if e.at.elapsed() < ttl && (e.updated - updated).abs() < 1e-6 {
+            // A transition can share the previous timestamp. Never reuse an earlier prompt
+            // against a different status or stage, or without a usable update time.
+            let cached = &e.status["instance"];
+            if e.at.elapsed() < ttl
+                && num(&row["updated_at"]).is_some_and(|t| t > 0.0)
+                && cached["updated_at"] == row["updated_at"]
+                && cached["status"] == row["status"]
+                && cached["stage_id"] == row["stage_id"]
+                && cached["checkpoint_json"] == row["checkpoint_json"]
+            {
                 return Ok(RunRaw { status: e.status.clone(), envelopes: e.envelopes.clone(), steps: e.steps.clone() });
             }
         }
@@ -1741,7 +1764,7 @@ fn run_raw(cfg: &EvaConfig, id: &str, updated: f64, active: bool) -> Result<RunR
         .map(|v| v.into_iter().filter(|e| e["kind"] == "step" && e["run_id"].as_str().map_or(true, |r| r == id)).collect());
     let mut c = detail_cache().lock().unwrap_or_else(|p| p.into_inner());
     c.retain(|_, e| e.at.elapsed() < Duration::from_secs(600));
-    c.insert(key, DetailEntry { at: Instant::now(), updated, status: status.clone(), envelopes: envelopes.clone(), steps: steps.clone() });
+    c.insert(key, DetailEntry { at: Instant::now(), status: status.clone(), envelopes: envelopes.clone(), steps: steps.clone() });
     Ok(RunRaw { status, envelopes, steps })
 }
 
@@ -1807,10 +1830,43 @@ pub fn pending_cards(db: &EvaDb) -> HashMap<String, String> {
     m
 }
 
+fn guard_approval(id: &str) -> String {
+    let command = if valid_run_id(id) { format!("wb status {id}") } else { "wb inbox".into() };
+    format!("Review the safety finding with `{command}` on the Eva host. Approve or reject it separately.")
+}
+
+fn accepts_reply(inst: &Value, cp: &Value) -> bool {
+    match st(&inst["status"]) {
+        "needs_input" => true,
+        "awaiting_approval" => inst["stage_id"] != "guardrails" && cp["awaiting_guard_approval"] != true,
+        _ => false,
+    }
+}
+
+// Pin the decision to the direct status read. The event window is intentionally
+// excluded: detail and the pre-dispatch check request different event counts.
+fn reply_revision(status: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    let inst = &status["instance"];
+    let mut digest = Sha256::new();
+    for field in [
+        &inst["instance_id"],
+        &inst["status"],
+        &inst["stage_id"],
+        &inst["updated_at"],
+        &inst["checkpoint_json"],
+        &status["plan_preview"],
+    ] {
+        digest.update(field.to_string().as_bytes());
+        digest.update([0]);
+    }
+    format!("{:x}", digest.finalize())
+}
+
 pub fn needs_json(id: &str, status: &str, cards: &HashMap<String, String>) -> Value {
     let (kind, summary) = match status {
-        "awaiting_approval" => ("approval", "wb wrote a plan and is waiting for your approval or reply before it changes anything."),
-        "needs_input" | "paused" => ("input", "The run is waiting for your answer."),
+        "awaiting_approval" => ("approval", "Workbench is waiting for your approval."),
+        "needs_input" => ("input", "The run is waiting for your answer."),
         _ => return Value::Null,
     };
     json!({ "kind": kind, "approval_id": cards.get(id), "summary": summary })
@@ -2044,6 +2100,11 @@ pub fn summary_json(inst: &Value, cp: &Value, d: &Derived, tag_text: Option<&str
     let elapsed = started.map(|s| (finished.unwrap_or(ctx.now) - s).max(0.0).round() as u64);
     let tag = parse_distil_tag(tag_text.unwrap_or_else(|| st(&inst["bubble"])));
     let listing = d.listing.as_ref();
+    let mut needs = needs_json(id, status, &ctx.cards);
+    if status == "awaiting_approval" && !accepts_reply(inst, cp) {
+        needs["summary"] = json!(guard_approval(id));
+        needs["separate_review"] = json!(true);
+    }
     json!({
         "id": id,
         "title": title_of(&task),
@@ -2057,7 +2118,7 @@ pub fn summary_json(inst: &Value, cp: &Value, d: &Derived, tag_text: Option<&str
         "state": state,
         "state_label": state_label,
         "verification": verification_for(status, state, st(&inst["stage_label"]), tag.as_ref(), Some(tag_text.unwrap_or_else(|| st(&inst["bubble"])))),
-        "stage": if cur.is_empty() { Value::Null } else { stage_json(&stages, cur) },
+        "stage": if cur.is_empty() { Value::Null } else { stage_json(&stages, cur, status) },
         "progress_pct": inst["progress_pct"],
         "started_at": iso_opt(started),
         "updated_at": iso_opt(updated),
@@ -2065,8 +2126,8 @@ pub fn summary_json(inst: &Value, cp: &Value, d: &Derived, tag_text: Option<&str
         "elapsed_s": elapsed,
         "cost_usd": inst["cost_usd"],
         "tokens": { "prompt": inst["prompt_tokens"], "completion": inst["completion_tokens"] },
-        "live": live_json(inst, state, ctx.now, ctx.stall_secs),
-        "needs": needs_json(id, status, &ctx.cards),
+        "live": live_json(inst, status, ctx.now, ctx.stall_secs),
+        "needs": needs,
         "origin": origin_for(id, inst, task.chars().count(), &ctx.launches),
         "route": route_for(id, inst, task.chars().count(), &ctx.route_launches),
         "workspace_files": listing.map(|l| json!(l.total)).unwrap_or(Value::Null),
@@ -2252,8 +2313,8 @@ fn sort_newest(v: &mut [Value]) {
 pub fn list_runs(cfg: &EvaConfig, db: &EvaDb, scope: &str, limit: usize) -> Value {
     let snap = snapshot(cfg);
     let as_of = now_iso();
-    if let Some(e) = snap.get("error") {
-        return json!({ "available": false, "error": runs_unavailable(e), "wb_version": null, "as_of": as_of, "runs": [] });
+    if snap.get("error").is_some() || !snap["instances"].is_array() {
+        return json!({ "available": false, "error": runs_unavailable(&snap["error"]), "wb_version": null, "as_of": as_of, "runs": [] });
     }
     let ctx = ctx_for(cfg, db);
     let instances = snap["instances"].as_array().cloned().unwrap_or_default();
@@ -2283,20 +2344,23 @@ fn runs_unavailable(e: &Value) -> String {
 pub fn overview_block(cfg: &EvaConfig, db: &EvaDb) -> Value {
     let snap = snapshot(cfg);
     let route = crate::route::overview_route(cfg, db);
-    if snap.get("error").is_some() {
-        return json!({ "available": false, "active": [], "waiting": 0, "running": 0, "recent": [], "route": route });
+    if snap.get("error").is_some() || !snap["instances"].is_array() {
+        return json!({ "available": false, "active": [], "waiting": 0, "running": 0, "queued": 0, "paused": 0, "recent": [], "route": route });
     }
     let ctx = ctx_for(cfg, db);
     let instances = snap["instances"].as_array().cloned().unwrap_or_default();
     let mut runs = summaries(cfg, &instances, &ctx);
     sort_newest(&mut runs);
+    // Subsets of the legacy counters, computed before the active preview is trimmed.
+    let queued = runs.iter().filter(|r| r["status"] == "queued").count();
+    let paused = runs.iter().filter(|r| r["status"] == "paused").count();
     let waiting = runs.iter().filter(|r| r["state"] == "waiting").count();
     let running = runs.iter().filter(|r| r["state"] == "running").count();
     let active: Vec<Value> = runs.iter().filter(|r| matches!(st(&r["state"]), "running" | "waiting")).take(5).cloned().collect();
     let mut recent: Vec<Value> = runs.iter().filter(|r| is_terminal(st(&r["state"]))).cloned().collect();
     recent.sort_by(|a, b| st(&b["finished_at"]).cmp(st(&a["finished_at"])));
     recent.truncate(5);
-    json!({ "available": true, "active": active, "waiting": waiting, "running": running, "recent": recent, "route": route })
+    json!({ "available": true, "active": active, "waiting": waiting, "running": running, "queued": queued, "paused": paused, "recent": recent, "route": route })
 }
 
 /// The instance for a run id: from the list snapshot, else straight from `wb status <id>`.
@@ -2319,14 +2383,13 @@ fn find_instance(cfg: &EvaConfig, id: &str) -> Result<Value, (StatusCode, &'stat
 /// `GET /api/runs/{id}` body (`{"run": ...}`).
 pub fn run_detail(cfg: &EvaConfig, db: &EvaDb, id: &str) -> Result<Value, (StatusCode, &'static str, String)> {
     let inst0 = find_instance(cfg, id)?;
-    let (state0, _) = state_of(st(&inst0["status"]));
-    let RunRaw { status, envelopes, steps } = match run_raw(cfg, id, num(&inst0["updated_at"]).unwrap_or(0.0), !is_terminal(state0)) {
+    let RunRaw { status, envelopes, steps } = match run_raw(cfg, id, &inst0) {
         Ok(x) => x,
         Err(e) if e == "not_found" => return Err((StatusCode::NOT_FOUND, "not_found", "There is no run with that id.".into())),
         Err(e) => return Err((StatusCode::SERVICE_UNAVAILABLE, "wb_unavailable", e)),
     };
-    // `wb status <id>` is the newer read; use its instance row.
-    let inst = if status["instance"].is_object() { status["instance"].clone() } else { inst0 };
+    // run_raw has verified the instance id on the direct read.
+    let inst = status["instance"].clone();
     let cp = checkpoint(&inst);
     let task = full_task(&inst, &cp);
     let (state, _) = state_of(st(&inst["status"]));
@@ -2344,7 +2407,7 @@ pub fn run_detail(cfg: &EvaConfig, db: &EvaDb, id: &str) -> Result<Value, (Statu
     let workflow = workflow_of(&cp);
     let mode = mode_of(&inst, &cp);
     let stages = workflow_stages(&workflow, &mode, has_review(&inst, &evs));
-    run["stage"] = if st(&inst["stage_id"]).is_empty() { Value::Null } else { stage_json(&stages, st(&inst["stage_id"])) };
+    run["stage"] = if st(&inst["stage_id"]).is_empty() { Value::Null } else { stage_json(&stages, st(&inst["stage_id"]), status_str) };
     let chars = task.chars().count();
     run["task"] = json!({ "text": task.chars().take(TASK_MAX).collect::<String>(), "chars": chars, "truncated": chars > TASK_MAX });
     run["timeline"] = json!(build_timeline(&stages, &inst, &evs, ctx.now));
@@ -2354,10 +2417,16 @@ pub fn run_detail(cfg: &EvaConfig, db: &EvaDb, id: &str) -> Result<Value, (Statu
     };
     run["workspace"] = workspace_json(id, &d);
     run["result"] = result_json(state, st(&status["plan_preview"]), &d);
-    run["plan"] = plan_json(state, st(&status["plan_preview"]));
     let raw_steps_slice = steps.as_deref().unwrap_or(&[]);
-    let run_questions = extract_run_questions(st(&status["plan_preview"]), &envelopes, raw_steps_slice);
-    run["questions"] = json!(run_questions);
+    // A previous question in the event stream is not a request for another reply.
+    if accepts_reply(&inst, &cp) {
+        run["reply_revision"] = json!(reply_revision(&status));
+        run["plan"] = plan_json(state, st(&status["plan_preview"]));
+        run["questions"] = json!(extract_run_questions(st(&status["plan_preview"]), &envelopes, raw_steps_slice));
+    } else {
+        run["plan"] = Value::Null;
+        run["questions"] = json!([]);
+    }
     run["evidence"] = json!(evidence_for_run(db, id));
     // `steps_total`: how many step events wb still holds for the run; null when this wb does not
     // record steps.
@@ -2474,8 +2543,10 @@ pub fn telegram_runs_text(list: &Value) -> String {
             if let Some(s) = stage_words(r) {
                 parts.push(s);
             }
-            if r["state"] == "waiting" {
-                parts.push(if r["needs"]["kind"] == "approval" { "waiting for your approval".into() } else { "waiting for your answer".into() });
+            if r["needs"]["kind"] == "approval" {
+                parts.push("waiting for your approval".into());
+            } else if r["needs"]["kind"] == "input" {
+                parts.push("waiting for your answer".into());
             } else if r["live"]["stalled"] == true {
                 parts.push(format!("Quiet for {} min", r["live"]["quiet_s"].as_u64().unwrap_or(0) / 60));
             } else if let Some(l) = r["live"]["line"].as_str() {
@@ -2751,24 +2822,29 @@ type ReplyRefusal = (StatusCode, &'static str, String);
 /// Checks the run against wb (it must exist and be waiting for its owner), then hands wb the
 /// reply. Returns wb's own line. A run that is not waiting is refused: wb would treat a reply to
 /// a finished or stopped run as "do it now", even without `-x`.
-pub fn send_reply(cfg: &EvaConfig, id: &str, text: &str, execute: bool) -> Result<String, ReplyRefusal> {
+fn send_reply_checked(cfg: &EvaConfig, id: &str, text: &str, execute: bool, expected: Option<&str>) -> Result<String, ReplyRefusal> {
     let not_found = || (StatusCode::NOT_FOUND, "not_found", "There is no run with that id.".to_string());
     if !valid_run_id(id) {
         return Err(not_found());
     }
     // A fresh read of this one run, not the shared list: the list may be a moment old.
-    let inst = match wb_json(cfg, &["status", id, "--json", "--limit", "1"]) {
-        Ok(v) if st(&v["instance"]["instance_id"]) == id => v["instance"].clone(),
+    let status = match wb_json(cfg, &["status", id, "--json", "--limit", "1"]) {
+        Ok(v) if st(&v["instance"]["instance_id"]) == id => v,
         Ok(_) => return Err(not_found()),
         Err(e) if snapshot(cfg).get("error").is_some() => return Err((StatusCode::SERVICE_UNAVAILABLE, "wb_unavailable", e)),
         Err(_) => return Err(not_found()),
     };
-    match state_of(st(&inst["status"])).0 {
-        "waiting" => {}
+    let inst = &status["instance"];
+    match st(&inst["status"]) {
+        _ if accepts_reply(inst, &checkpoint(inst)) => {}
+        "awaiting_approval" => return Err((StatusCode::CONFLICT, "not_waiting", guard_approval(id))),
         "running" => {
             return Err((StatusCode::CONFLICT, "not_waiting", "This run is still working and is not waiting for an answer, so Eva did not send your reply.".into()))
         }
         _ => return Err((StatusCode::CONFLICT, "not_waiting", "This run is not waiting for an answer, so Eva did not send your reply.".into())),
+    }
+    if expected.is_some_and(|rev| rev != reply_revision(&status)) {
+        return Err((StatusCode::CONFLICT, "request_changed", "The request changed. Review it before sending your reply again.".into()));
     }
     let limit = Duration::from_secs(cfg.approvals.command_timeout_secs.max(1));
     let (end, out, err) = crate::approvals_exec::run_bounded(&reply_argv(&cfg.workbench.wb_bin, id, text, execute), limit);
@@ -2789,6 +2865,8 @@ pub fn send_reply(cfg: &EvaConfig, id: &str, text: &str, execute: bool) -> Resul
 
 #[derive(Deserialize)]
 pub struct ReplyInput {
+    #[serde(default)]
+    expected_reply_revision: Option<String>,
     #[serde(default)]
     text: String,
     #[serde(default)]
@@ -2829,7 +2907,7 @@ async fn api_reply(State(s): State<RunsState>, headers: HeaderMap, AxPath(id): A
         return err(StatusCode::UNPROCESSABLE_ENTITY, "reply_too_long", format!("A reply can be at most {REPLY_MAX_CHARS} characters; this one has {chars}."));
     }
     let (cfg, run_id, execute) = (Arc::clone(&s.cfg), id.clone(), body.execute);
-    match tokio::task::spawn_blocking(move || send_reply(&cfg, &run_id, &text, execute)).await {
+    match tokio::task::spawn_blocking(move || send_reply_checked(&cfg, &run_id, &text, execute, body.expected_reply_revision.as_deref())).await {
         Ok(Ok(output)) => {
             s.db.append_audit(&actor, "run_reply", &format!("dot={} run={id} execute={execute} chars={chars}", dot.id));
             Json(json!({ "ok": true, "run_id": id, "execute": execute, "output": output })).into_response()
@@ -2863,6 +2941,11 @@ pub fn routes_with_state<S: Clone + Send + Sync + 'static>(s: RunsState) -> Rout
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn send_reply(cfg: &EvaConfig, id: &str, text: &str, execute: bool) -> Result<String, ReplyRefusal> {
+        send_reply_checked(cfg, id, text, execute, None)
+    }
 
     const LIST: &str = include_str!("../tools/testdata/runs/list.json");
     const D_COMPLETED: &str = include_str!("../tools/testdata/runs/detail_completed.json");
@@ -3734,6 +3817,130 @@ pub(crate) mod tests {
             ),
         );
         (bin, data)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn queued_and_paused_keep_active_totals_without_inventing_requests() {
+        let f = Fixture::new();
+        let cfg = cfg_for(&f, &fake_wb(&f));
+        let db = temp_db();
+        let mut rows = Vec::new();
+        for status in ["queued", "paused", "running", "awaiting_approval", "needs_input", "paused", "queued", "other"] {
+            rows.push(json!({"instance_id":format!("run-demo-{}", rows.len()), "status":status, "updated_at":1}));
+        }
+        let list = f.dir.join("wbdata/list.json");
+        std::fs::write(&list, json!({"instances":rows}).to_string()).unwrap();
+        let active = list_runs(&cfg, &db, "active", 100);
+        let rows = active["runs"].as_array().unwrap();
+        assert_eq!(rows.len(), 7);
+        let overview = overview_block(&cfg, &db);
+        assert_eq!(overview["active"].as_array().unwrap().len(), 5);
+        assert_eq!((overview["running"].as_u64(), overview["waiting"].as_u64()), (Some(3), Some(4)));
+        assert_eq!((overview["queued"].as_u64(), overview["paused"].as_u64()), (Some(2), Some(2)));
+        let text = telegram_runs_text(&active);
+        assert_eq!(text.matches("waiting for your answer").count(), 1);
+        assert_eq!(text.matches("waiting for your approval").count(), 1);
+        for (status, state, label) in [("queued", "running", "Queued"), ("paused", "waiting", "Paused")] {
+            let r = rows.iter().find(|r| r["status"] == status).unwrap();
+            assert_eq!(r["state"], state);
+            assert_eq!(r["state_label"], label);
+            assert!(r["live"].is_null() && r["needs"].is_null());
+            assert!(text.contains(label));
+        }
+        std::fs::write(&list, r#"{"instances":[]}"#).unwrap();
+        crate::agent::wb_status_cached_within(&cfg.workbench, Duration::ZERO);
+        let empty = overview_block(&cfg, &db);
+        assert_eq!((empty["available"].as_bool(), empty["queued"].as_u64(), empty["paused"].as_u64()), (Some(true), Some(0), Some(0)));
+        std::fs::write(list, "{}").unwrap();
+        crate::agent::wb_status_cached_within(&cfg.workbench, Duration::ZERO);
+        assert_eq!(overview_block(&cfg, &db)["available"], false);
+        assert_eq!(list_runs(&cfg, &db, "all", 100)["available"], false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_detail_follows_active_transitions_even_with_the_same_timestamp() {
+        let f = Fixture::new();
+        let cfg = cfg_for(&f, &fake_wb(&f));
+        let db = temp_db();
+        let data = f.dir.join("wbdata");
+        let mut detail = f.v(D_WAITING);
+        detail["plan_preview"] = json!(r#"{"questions":[{"id":"size","question":"Which size?","options":[{"label":"A"},{"label":"B"}]}]}"#);
+        for (status, stage, requests) in [
+            ("needs_input", "spec", true), ("paused", "spec_review", false), ("queued", "build", false),
+            ("awaiting_approval", "spec_review", true), ("awaiting_approval", "guardrails", false), ("", "build", false),
+        ] {
+            detail["instance"]["status"] = json!(status);
+            if status.is_empty() {
+                detail["instance"].as_object_mut().unwrap().remove("status");
+            }
+            detail["instance"]["stage_id"] = json!(stage);
+            std::fs::write(data.join("detail_waiting.json"), detail.to_string()).unwrap();
+            std::fs::write(data.join("list.json"), json!({"instances":[detail["instance"]]}).to_string()).unwrap();
+            crate::agent::wb_status_cached_within(&cfg.workbench, Duration::ZERO);
+            let d = run_detail(&cfg, &db, WAITING_ID).unwrap();
+            let run = &d["run"];
+            assert_eq!(run["status"], status);
+            assert_eq!(run["stage"]["id"], stage);
+            assert_eq!(run["plan"].is_object(), requests);
+            assert_eq!(run["questions"].as_array().unwrap().len(), usize::from(requests));
+            let here = run["timeline"].as_array().unwrap().iter().find(|s| s["id"] == stage).unwrap();
+            assert_ne!(here["state"], "running");
+            if !requests {
+                assert_ne!(run["stage"]["title"], "Your approval");
+                assert_eq!(here["title"], run["stage"]["title"]);
+            }
+            if stage == "guardrails" {
+                assert_eq!(run["needs"]["kind"], "approval");
+                assert!(run["needs"]["summary"].as_str().unwrap().contains("safety"));
+            } else if !requests {
+                assert!(run["needs"].is_null() && run["live"].is_null());
+                assert!(!here["detail"].as_str().unwrap_or("").contains("your answer"));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_explicit_requests_allow_replies_even_with_a_pending_card() {
+        let f = Fixture::new();
+        let (bin, data) = fake_wb_that_acts(&f);
+        let cfg = cfg_for(&f, &bin);
+        let db = temp_db();
+        db.enqueue_approval_if_new("test", "sentinel", "wb_approval", "Review", "", &json!({"wb_run_id":WAITING_ID}).to_string()).unwrap();
+        let card = db.list_approvals(1).unwrap().pop().unwrap();
+        let mut detail = f.v(D_WAITING);
+        for (status, stage) in [("paused", "spec_review"), ("queued", "build"), ("", "spec_review"), ("awaiting_approval", "guardrails")] {
+            detail["instance"]["status"] = json!(status);
+            detail["instance"]["stage_id"] = json!(stage);
+            detail["instance"]["stage_label"] = json!("AWAITING_APPROVAL");
+            std::fs::write(data.join("detail_waiting.json"), detail.to_string()).unwrap();
+            std::fs::write(data.join("list.json"), json!({"instances":[detail["instance"]]}).to_string()).unwrap();
+            let checked = crate::approvals_exec::check_run(&cfg, &card);
+            assert_eq!(checked["still_waiting_for_approval"], status == "awaiting_approval");
+            if status != "awaiting_approval" {
+                assert!(needs_json(WAITING_ID, status, &pending_cards(&db)).is_null());
+            }
+            for execute in [false, true] {
+                let (code, reason, message) = send_reply(&cfg, WAITING_ID, "A", execute).unwrap_err();
+                assert_eq!((code, reason), (StatusCode::CONFLICT, "not_waiting"));
+                if stage == "guardrails" {
+                    assert!(message.contains(&format!("wb status {WAITING_ID}")));
+                }
+            }
+        }
+        // The checkpoint can also record a separate decision even if the stage is missing.
+        detail["instance"]["stage_id"] = Value::Null;
+        detail["instance"]["checkpoint_json"] = json!({"awaiting_guard_approval":true});
+        std::fs::write(data.join("detail_waiting.json"), detail.to_string()).unwrap();
+        assert_eq!(send_reply(&cfg, WAITING_ID, "A", true).unwrap_err().1, "not_waiting");
+        assert!(!data.join("reply.args").exists());
+        detail["instance"]["status"] = json!("needs_input");
+        detail["instance"]["checkpoint_json"] = Value::Null;
+        std::fs::write(data.join("detail_waiting.json"), detail.to_string()).unwrap();
+        send_reply(&cfg, WAITING_ID, "A", false).unwrap();
+        assert_eq!(std::fs::read_to_string(data.join("reply.args")).unwrap(), format!("4\nreply\n{WAITING_ID}\n--\nA\n"));
     }
 
     /// The reply box needs something to answer: a waiting run's detail carries wb's plan or question.

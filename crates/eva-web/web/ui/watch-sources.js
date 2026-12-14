@@ -1,6 +1,6 @@
 // A project is identified by its registered id or a complete path segment.
 // Never infer a live terminal from a session file, a title, or a nearby PID.
-import { el } from "./dom.js";
+import { el, runPaused, runQueued, runStateLabel } from "./dom.js";
 
 const preferences = {
   outside: ["Discover agents started outside Eva", true],
@@ -39,6 +39,7 @@ export function inside(path, folder) {
 }
 
 function stateOf(status) {
+  if (status === "queued" || status === "paused") return status;
   if (["running", "starting"].includes(status)) return "active";
   if (["needs_you", "waiting", "blocked"].includes(status)) return "waiting";
   if (["ended", "done", "completed"].includes(status)) return "done";
@@ -80,9 +81,11 @@ export function projectRows(project, projects, hub, runs, external, history) {
     const short = !run.repo?.includes("/") && projects.filter(p =>
       p.folder?.replace(/\/+$/, "").split("/").pop() === run.repo);
     if (!belongs(run.repo) && !(short && short.length === 1 && short[0].id === project.id)) continue;
-    rows.push(entry("Run", run, run.state, run.stage?.title || run.state_label));
+    const waiting = runQueued(run) || runPaused(run);
+    rows.push(entry("Run", run, waiting ? run.status : run.state,
+      waiting ? runStateLabel(run) : run.stage?.title || runStateLabel(run)));
   }
-  const rank = { waiting: 0, active: 1, idle: 2, failed: 3, done: 4 };
+  const rank = { waiting: 0, active: 1, paused: 2, queued: 3, idle: 4, failed: 5, done: 6 };
   rows.sort((a, b) => rank[a.state] - rank[b.state] ||
     String(b.data.updated_at || "").localeCompare(String(a.data.updated_at || "")));
   if (!belongs(history.folder)) return rows;

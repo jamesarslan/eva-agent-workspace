@@ -66,6 +66,8 @@
 .wf-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--border-control); }
 .wf-row[data-state=active] .wf-dot { background: #15a887; }
 .wf-row[data-state=waiting] .wf-dot { background: #d78a29; }
+.wf-row[data-state=queued] .wf-dot { background: #6984a6; }
+.wf-row[data-state=paused] .wf-dot { background: #a578ca; }
 .wf-row[data-state=done] .wf-dot { background: #4a93bf; }
 .wf-row[data-state=failed] .wf-dot { background: #de6161; }
 .wf-stages { display: flex; flex-wrap: wrap; gap: 6px; font-size: 12px; }

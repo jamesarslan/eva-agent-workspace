@@ -1,6 +1,6 @@
 // Built-in watch view. No new credentials, session import, or background jobs.
 // A single selection owns its stream. Switching projects discards its draft.
-import { el, clear } from "./dom.js";
+import { el, clear, runPaused, runQueued, runStageState, runStateLabel } from "./dom.js";
 import {
   request, fetchWorkSessions, fetchWorkSession, streamWorkSessionEvents,
   sendWorkSessionInput, interruptWorkSession, fetchLocalSessions,
@@ -18,7 +18,8 @@ const box = (cls, ...children) => el("div", { class: "wf-" + cls }, ...children)
 const note = text => el("span", { class: "wf-note", text });
 const option = (value, text) => el("option", { value, text });
 const param = encodeURIComponent;
-const states = { active: "Running", waiting: "Needs you", done: "Done", idle: "Idle", failed: "Failed" };
+const states = { active: "Running", waiting: "Needs you", done: "Done", idle: "Idle", failed: "Failed",
+  queued: "Queued", paused: "Paused" };
 let mounted;
 
 export function stopWatch() {
@@ -314,8 +315,12 @@ export function renderWatch(host, params, { onTerminal }) {
     selectedId = next?.id || "";
     const running = visible.filter(r => r.state === "active").length;
     const waiting = visible.filter(r => r.state === "waiting").length;
+    const onHold = ["paused", "queued"].map(name => {
+      const n = visible.filter(r => r.state === name).length;
+      return n ? " · " + n + " " + name : "";
+    }).join("");
     count.replaceChildren(el("strong", { text: visible.length + (visible.length === 1 ? " session" : " sessions") }),
-      note(running + " active · " + waiting + " waiting"));
+      note(running + " active · " + waiting + " waiting" + onHold));
     const focus = list.contains(document.activeElement) ? document.activeElement.dataset.row : null;
     const scroll = list.scrollTop;
     list.replaceChildren(...visible.map((row, i) => {
@@ -439,11 +444,14 @@ export function renderWatch(host, params, { onTerminal }) {
     try {
       const { run } = await fetchRunDetail(row.data.id);
       if (detail !== d) return;
-      d.meta.textContent = [run.harness, run.stage?.title, run.state_label].filter(Boolean).join(" · ");
-      stages(d, run.timeline || []);
-      const activity = (run.live?.recent || []).map(s => ({ name: "Step", text: s.line }));
-      if (run.live?.line) activity.push({ name: run.live.stalled ? "Quiet" : "Now", text: run.live.line });
-      lines(d, activity.length ? activity : (run.timeline || []).filter(s => !["pending", "next", "upcoming"].includes(s.state))
+      const waiting = runPaused(run) || runQueued(run);
+      d.meta.textContent = [run.harness, !waiting && run.stage?.title, runStateLabel(run)].filter(Boolean).join(" · ");
+      const timeline = (run.timeline || []).map(step => ({ ...step, state: runStageState(run, step.state) }));
+      stages(d, timeline);
+      const live = waiting ? null : run.live;
+      const activity = (live?.recent || []).map(s => ({ name: "Step", text: s.line }));
+      if (live?.line) activity.push({ name: live.stalled ? "Quiet" : "Now", text: live.line });
+      lines(d, activity.length ? activity : timeline.filter(s => !["pending", "next", "upcoming"].includes(s.state))
         .map(s => ({ name: s.title, text: s.state })));
     } catch { if (d === detail) d.meta.textContent = "Timeline unavailable"; }
     finally { d.busy = false; }
