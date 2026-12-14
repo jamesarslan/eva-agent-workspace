@@ -160,7 +160,7 @@ import { stopConnectionAccounts } from "./connection-accounts.js";
 import { stopAgentProfiles } from "./agent-profiles.js";
 import { chatSignIn, checkedSignIn, modelConnectionInfo, signIns } from "./model-connections.js";
 import { renderPacks } from "./view-packs.js";
-import { pluginAccountsList, pluginToolsExpanded, renderPlugins } from "./view-plugins.js";
+import { pluginAccountsList, pluginToolsExpanded, renderCustomMcpSection, renderPlugins } from "./view-plugins.js";
 import { renderRoutines } from "./view-routines.js";
 import {
   RUN_MODES,
@@ -3219,42 +3219,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
         if (state.pluginsTab === "kits") loadKits({ fresh: true });
         else loadPlugins({ fresh: true });
       },
-      mcpLoading: state.mcpLoading,
-      mcpUnavailable: state.mcpUnavailable,
-      mcpError: state.mcpError,
-      mcpServers: state.mcpServers || [],
-      mcpForm: state.mcpForm,
-      mcpAdding: state.mcpAdding,
-      mcpFormError: state.mcpFormError,
-      mcpNotice: state.mcpNotice,
-      mcpTogglingId: state.mcpTogglingId,
-      mcpDeletingId: state.mcpDeletingId,
-      mcpConfirmValidateId: state.mcpConfirmValidateId,
-      mcpValidatingId: state.mcpValidatingId,
-      mcpValidationById: state.mcpValidationById,
-      mcpValidationErrorById: state.mcpValidationErrorById,
-      mcpActionErrorById: state.mcpActionErrorById,
-      onMcpFormChange: (field, val) => {
-        state.mcpForm = { ...state.mcpForm, [field]: val };
-      },
-      onMcpKindChange: (kind) => {
-        state.mcpForm = { ...state.mcpForm, kind: kind === "http" ? "http" : "stdio" };
-        state.mcpFormError = "";
-        renderCurrentRoute();
-      },
-      onMcpAddSubmit: () => handleAddCustomMcpServer(),
-      onMcpToggleEnabled: (id, enabled) => handleToggleCustomMcpServer(id, enabled),
-      onMcpRequestValidate: (id) => {
-        state.mcpConfirmValidateId = id;
-        state.mcpValidationErrorById = { ...state.mcpValidationErrorById, [id]: "" };
-        renderCurrentRoute();
-      },
-      onMcpCancelValidate: () => {
-        state.mcpConfirmValidateId = "";
-        renderCurrentRoute();
-      },
-      onMcpConfirmValidate: (id) => handleValidateCustomMcpServer(id),
-      onMcpDelete: (id) => handleDeleteCustomMcpServer(id),
+      ...customMcpSectionProps(),
     });
   } else if (name === "terminal") {
     updatePageChrome("Terminal", "Terminal");
@@ -7904,12 +7869,62 @@ async function loadTerminalView({ preset = "", refresh = false } = {}) {
   }
 }
 
+function customMcpSectionProps() {
+  return {
+    mcpLoading: state.mcpLoading,
+    mcpUnavailable: state.mcpUnavailable,
+    mcpError: state.mcpError,
+    mcpServers: state.mcpServers || [],
+    mcpForm: state.mcpForm,
+    mcpAdding: state.mcpAdding,
+    mcpFormError: state.mcpFormError,
+    mcpNotice: state.mcpNotice,
+    mcpTogglingId: state.mcpTogglingId,
+    mcpDeletingId: state.mcpDeletingId,
+    mcpConfirmValidateId: state.mcpConfirmValidateId,
+    mcpValidatingId: state.mcpValidatingId,
+    mcpValidationById: state.mcpValidationById,
+    mcpValidationErrorById: state.mcpValidationErrorById,
+    mcpActionErrorById: state.mcpActionErrorById,
+    onMcpFormChange: (field, val) => {
+      state.mcpForm = { ...state.mcpForm, [field]: val };
+    },
+    onMcpKindChange: (kind) => {
+      state.mcpForm = { ...state.mcpForm, kind: kind === "http" ? "http" : "stdio" };
+      state.mcpFormError = "";
+      renderCurrentRoute();
+    },
+    onMcpAddSubmit: () => handleAddCustomMcpServer(),
+    onMcpToggleEnabled: (id, enabled) => handleToggleCustomMcpServer(id, enabled),
+    onMcpRequestValidate: (id) => {
+      state.mcpConfirmValidateId = id;
+      state.mcpValidationErrorById = { ...state.mcpValidationErrorById, [id]: "" };
+      renderCurrentRoute();
+    },
+    onMcpCancelValidate: () => {
+      state.mcpConfirmValidateId = "";
+      renderCurrentRoute();
+    },
+    onMcpConfirmValidate: (id) => handleValidateCustomMcpServer(id),
+    onMcpDelete: (id) => handleDeleteCustomMcpServer(id),
+  };
+}
+
+function rerenderPluginsMcpSection() {
+  if (state.needsSignIn || state.route.name !== "plugins" || state.pluginsTab !== "plugins") return;
+  const host = $("main-content");
+  const slot = host && host.querySelector(".mcp-section");
+  if (slot) {
+    renderCustomMcpSection(slot, customMcpSectionProps());
+  }
+}
+
 async function loadCustomMcpServers({ silent = false } = {}) {
   if (state.needsSignIn) return;
   if (!silent) {
     state.mcpLoading = true;
     state.mcpError = "";
-    if (state.route.name === "plugins") renderCurrentRoute();
+    rerenderPluginsMcpSection();
   }
   try {
     const report = await fetchCustomMcpServers();
@@ -7933,9 +7948,7 @@ async function loadCustomMcpServers({ silent = false } = {}) {
     }
   } finally {
     state.mcpLoading = false;
-    if (!state.needsSignIn && state.route.name === "plugins") {
-      renderCurrentRoute();
-    }
+    rerenderPluginsMcpSection();
   }
 }
 

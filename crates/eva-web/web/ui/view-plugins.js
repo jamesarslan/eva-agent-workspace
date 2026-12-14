@@ -1854,3 +1854,9 @@ export function renderPlugins(
     }
   }
 }
+
+export function renderCustomMcpSection(container, props) {
+  if (!container) return;
+  clear(container);
+  container.append(buildCustomMcpSection(props));
+}
