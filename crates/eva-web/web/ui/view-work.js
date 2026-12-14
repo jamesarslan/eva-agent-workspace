@@ -5319,7 +5319,13 @@ export function renderWork(host, ctx = {}) {
 }
 
 export function stopWork() {
-  if (location.hash !== "#/models") pausedLauncher = null;
+  if (
+    location.hash !== "#/models" &&
+    !location.hash.startsWith("#/models?") &&
+    !location.hash.startsWith("#/work")
+  ) {
+    pausedLauncher = null;
+  }
   stopWatch();
   teardownRuntime();
   state.root = null;

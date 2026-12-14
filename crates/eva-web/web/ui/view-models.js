@@ -1695,6 +1695,9 @@ export function renderModels(
     }
 
     if (loading && !recommendation && !models && !modelsHubState.router) {
+      if (currentTab === "routing") {
+        page.append(agentProfiles(), connectionAccounts());
+      }
       const loadPanel = panel("Loading models");
       loadPanel.body.append(skeleton(4, "models"));
       page.append(loadPanel.el);
