@@ -3750,7 +3750,7 @@ pub fn run_freehand_turn(
     }
 
     progress("context", "Preparing FreeHand workspace", None);
-    let _ = db.append_message_in_thread(dot_id, thread_id, "user", "", user_text);
+    db.turn_history(dot_id, thread_id, user_text, 0, false)?;
     let pre_turn_images = crate::artifacts_api::snapshot_artifact_images(&data_dir);
 
     let mcp_servers = build_acp_mcp_servers(
@@ -3800,7 +3800,7 @@ pub fn run_freehand_turn(
         Err(AttemptError::Limited { error: err, .. } | AttemptError::Failed(err)) => return Err(err),
     };
     let FreehandTurnRun {
-        outcome,
+        mut outcome,
         launch,
         active_connection: current_active_connection,
     } = run;
@@ -3821,6 +3821,7 @@ pub fn run_freehand_turn(
     }
 
     let mut final_answer = if outcome.answer.trim().is_empty() {
+        outcome.notices.push(MessageNotice::new("empty_answer", "FreeHand returned no answer."));
         "FreeHand finished without returning text.".to_string()
     } else {
         outcome.answer.trim().to_string()

@@ -87,6 +87,12 @@ pub struct ChatMessage {
     pub dot_id: String,
     #[serde(default)]
     pub thread_id: String,
+    /// Stable pairing even when a detached turn finishes after a newer question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    /// On the question, so the outcome survives even without an assistant row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_outcome: Option<String>,
     pub sender: String, // user | assistant | system
     pub model_used: String,
     pub content: String,
@@ -181,9 +187,20 @@ pub(crate) fn upsert_chat_session_allow_on_conn(
     Ok(())
 }
 
+pub(crate) const CHAT_CHANGED: &str = "The conversation changed. Review the latest messages before sending again.";
+
+#[derive(Clone)]
+struct RecordedTurn {
+    dot: String,
+    thread: String,
+    id: String,
+    question: i64,
+}
+
 #[derive(Clone)]
 pub struct EvaDb {
     path: PathBuf,
+    turn: Option<RecordedTurn>,
     // Per-fixture signals shared only by clones of this test database. Never global:
     // independent daemons can use identical assistant and thread names concurrently.
     #[cfg(test)]
@@ -199,6 +216,7 @@ impl EvaDb {
         }
         let db = Self {
             path,
+            turn: None,
             #[cfg(test)]
             approval_ready: tokio::sync::broadcast::channel(16).0,
             #[cfg(test)]
@@ -304,6 +322,15 @@ impl EvaDb {
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN notices TEXT NOT NULL DEFAULT '[]'", []);
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN tools_used TEXT NOT NULL DEFAULT '[]'", []);
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN tools_used_omitted INTEGER NOT NULL DEFAULT 0", []);
+        for column in ["turn_id", "turn_outcome"] {
+            let present: bool = conn
+                .query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name=?1)", [column], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            if !present {
+                conn.execute(&format!("ALTER TABLE messages ADD COLUMN {column} TEXT"), [])
+                    .map_err(|e| format!("Could not add chat {column}: {e}"))?;
+            }
+        }
         crate::memory::init_memory_schema(&conn)?;
         crate::memory::seed_default_core_state(&conn)?;
         crate::notes::init_schema(&conn)?;
@@ -591,12 +618,19 @@ impl EvaDb {
     }
 
     pub fn list_messages_for_thread(&self, dot_id: &str, thread_id: &str, limit: usize) -> Result<Vec<ChatMessage>, String> {
+        self.messages_before(dot_id, thread_id, limit, i64::MAX)
+    }
+
+    fn messages_before(&self, dot_id: &str, thread_id: &str, limit: usize, before: i64) -> Result<Vec<ChatMessage>, String> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let conn = self.conn()?;
         let mut stmt = conn
-            .prepare("SELECT id, dot_id, COALESCE(thread_id,''), sender, model_used, content, COALESCE(notices,'[]'), COALESCE(tools_used,'[]'), COALESCE(tools_used_omitted,0), created_at FROM messages WHERE dot_id = ?1 AND COALESCE(thread_id,'') = ?2 ORDER BY id DESC LIMIT ?3")
+            .prepare("SELECT id, dot_id, COALESCE(thread_id,''), sender, model_used, content, COALESCE(notices,'[]'), COALESCE(tools_used,'[]'), COALESCE(tools_used_omitted,0), created_at, turn_id, turn_outcome FROM messages WHERE dot_id = ?1 AND COALESCE(thread_id,'') = ?2 AND id < ?4 ORDER BY id DESC LIMIT ?3")
             .map_err(|e| e.to_string())?;
         let mut out: Vec<ChatMessage> = stmt
-            .query_map(params![dot_id, thread_id, limit as i64], |r| {
+            .query_map(params![dot_id, thread_id, limit as i64, before], |r| {
                 let raw_notices: String = r.get(6)?;
                 let notices: Vec<MessageNotice> =
                     serde_json::from_str(&raw_notices).unwrap_or_default();
@@ -615,13 +649,80 @@ impl EvaDb {
                     tools_used,
                     tools_used_omitted: omitted.max(0) as u32,
                     created_at: r.get(9)?,
+                    turn_id: r.get(10)?,
+                    turn_outcome: r.get(11)?,
                 })
             })
             .map_err(|e| e.to_string())?
-            .flatten()
-            .collect();
+            .collect::<Result<_, _>>()
+            .map_err(|e| e.to_string())?;
         out.reverse();
         Ok(out)
+    }
+
+    /// Scope just this clone to the recorder. Save before invoking a provider, including
+    /// setup errors and early Stop. Other turns on the same thread get their own clone.
+    pub(crate) fn for_turn(
+        &self, dot: &str, thread: &str, id: &str, text: &str, latest_message_id: Option<i64>,
+    ) -> Result<Self, String> {
+        if self.get_dot(dot)?.is_none() {
+            return Err(format!("Dot `{dot}` not found"));
+        }
+        // Verify and claim the reviewed position in one SQLite write. Two tabs
+        // reviewing the same history cannot both start work from it.
+        let conn = self.conn()?;
+        let inserted = conn.execute(
+            "INSERT INTO messages (dot_id, thread_id, sender, model_used, content, created_at, turn_id, turn_outcome)
+             SELECT ?1, ?2, 'user', '', ?3, ?4, ?5, 'running'
+             WHERE ?6 IS NULL OR (
+                ?6 = COALESCE((SELECT MAX(id) FROM messages WHERE dot_id=?1 AND COALESCE(thread_id,'')=?2), 0)
+                AND NOT EXISTS (SELECT 1 FROM messages WHERE dot_id=?1 AND COALESCE(thread_id,'')=?2 AND turn_outcome='running')
+             )",
+            params![dot, thread, text, now_iso(), id, latest_message_id],
+        ).map_err(|e| e.to_string())?;
+        if inserted == 0 {
+            return Err(CHAT_CHANGED.into());
+        }
+        if !thread.is_empty() {
+            self.touch_thread_title_if_default(thread, text);
+        }
+        let mut scoped = self.clone();
+        scoped.turn = Some(RecordedTurn {
+            dot: dot.into(), thread: thread.into(), id: id.into(), question: conn.last_insert_rowid(),
+        });
+        Ok(scoped)
+    }
+
+    /// Engines may also be called directly, outside a TurnRecorder. Keep their existing
+    /// save-on-entry behavior. A recorded fallback must never replay its question twice.
+    pub(crate) fn turn_history(
+        &self, dot: &str, thread: &str, text: &str, limit: usize, already_saved: bool,
+    ) -> Result<Vec<ChatMessage>, String> {
+        if let Some(turn) = self.turn.as_ref().filter(|t| t.dot == dot && t.thread == thread) {
+            return self.messages_before(dot, thread, limit, turn.question);
+        }
+        if already_saved {
+            let mut rows = self.list_messages_for_thread(dot, thread, limit + 1)?;
+            if rows.last().is_some_and(|m| m.sender == "user" && m.content == text) {
+                rows.pop();
+            }
+            rows.drain(..rows.len().saturating_sub(limit));
+            return Ok(rows);
+        }
+        let question = self.append_message_in_thread(dot, thread, "user", "", text)?;
+        self.messages_before(dot, thread, limit, question.id)
+    }
+
+    pub(crate) fn finish_question(&self, outcome: &str) -> Result<(), String> {
+        let Some(turn) = &self.turn else { return Ok(()) };
+        let changed = self.conn()?.execute(
+            "UPDATE messages SET turn_outcome=?1 WHERE id=?2 AND turn_id=?3 AND sender='user'",
+            params![outcome, turn.question, turn.id],
+        ).map_err(|e| e.to_string())?;
+        if changed != 1 {
+            return Err("The original question could not be updated.".into());
+        }
+        Ok(())
     }
 
     #[allow(dead_code)]
@@ -668,9 +769,12 @@ impl EvaDb {
         let now = now_iso();
         let notices_json = serde_json::to_string(notices).unwrap_or_else(|_| "[]".to_string());
         let tools_json = serde_json::to_string(tools_used).unwrap_or_else(|_| "[]".to_string());
+        let turn_id = self.turn.as_ref()
+            .filter(|t| t.dot == dot_id && t.thread == thread_id && sender == "assistant")
+            .map(|t| t.id.clone());
         conn.execute(
-            "INSERT INTO messages (dot_id, thread_id, sender, model_used, content, notices, tools_used, tools_used_omitted, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-            params![dot_id, thread_id, sender, model_used, content, notices_json, tools_json, i64::from(tools_used_omitted), now],
+            "INSERT INTO messages (dot_id, thread_id, sender, model_used, content, notices, tools_used, tools_used_omitted, created_at, turn_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![dot_id, thread_id, sender, model_used, content, notices_json, tools_json, i64::from(tools_used_omitted), now, turn_id],
         )
         .map_err(|e| e.to_string())?;
         if !thread_id.is_empty() && sender == "user" {
@@ -680,6 +784,8 @@ impl EvaDb {
             id: conn.last_insert_rowid(),
             dot_id: dot_id.into(),
             thread_id: thread_id.into(),
+            turn_id,
+            turn_outcome: None,
             sender: sender.into(),
             model_used: model_used.into(),
             content: content.into(),
@@ -1120,6 +1226,66 @@ mod tests {
         let db = EvaDb::open(tmp.clone()).unwrap();
         assert_eq!(db.list_threads("forge", 40).unwrap().len(), 1);
         let _ = std::fs::remove_file(tmp);
+    }
+
+    #[test]
+    fn simultaneous_reviewed_retries_claim_the_same_history_only_once() {
+        let dir = std::env::temp_dir().join(format!("eva-retry-{}", Uuid::new_v4()));
+        let db = EvaDb::open(dir.join("eva.db")).unwrap();
+        let old = db.append_message("eva", "user", "", "Again").unwrap();
+        db.append_message("forge", "user", "", "Other assistant").unwrap();
+        db.append_message_in_thread("eva", "other", "user", "", "Other chat").unwrap();
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let joins = ["first", "second"].map(|turn| {
+            let db = db.clone();
+            let gate = gate.clone();
+            std::thread::spawn(move || {
+                gate.wait();
+                db.for_turn("eva", "", turn, "Again", Some(old.id))
+            })
+        });
+        let mut results = joins.map(|join| join.join().unwrap());
+        results.sort_by_key(Result::is_err);
+        assert!(results[0].is_ok());
+        assert_eq!(results[1].as_ref().err().map(String::as_str), Some(CHAT_CHANGED));
+        let rows = db.list_messages("eva", 10).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(db.for_turn("eva", "", "another", "Again", Some(rows[1].id)).is_err(), "still running");
+        results[0].as_ref().unwrap().finish_question("stopped").unwrap();
+        assert!(db.for_turn("eva", "", "another", "Again", Some(rows[1].id)).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn upgrades_legacy_questions_and_recovers_only_the_interrupted_turn() {
+        let dir = std::env::temp_dir().join(format!("eva-question-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("eva.db");
+        Connection::open(&path).unwrap().execute_batch(
+            "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, dot_id TEXT NOT NULL,
+                thread_id TEXT NOT NULL DEFAULT '', sender TEXT NOT NULL, model_used TEXT NOT NULL DEFAULT '',
+                content TEXT NOT NULL, created_at TEXT NOT NULL);
+             INSERT INTO messages VALUES (1,'eva','','user','','Again','2026-01-01T00:00:00Z');"
+        ).unwrap();
+        let db = EvaDb::open(path.clone()).unwrap();
+        let first = db.for_turn("eva", "", "earlier", "Again", None).unwrap();
+        let next = db.for_turn("eva", "", "later", "Again", None).unwrap();
+        assert_eq!(first.turn_history("eva", "", "Again", 6, false).unwrap().len(), 1);
+        assert_eq!(next.turn_history("eva", "", "Again", 6, true).unwrap().len(), 2);
+        next.append_message("eva", "assistant", "demo", "Second answer").unwrap();
+        next.finish_question("done").unwrap();
+        let other = next.append_message("forge", "assistant", "demo", "Separate").unwrap();
+        assert!(other.turn_id.is_none());
+        let db = EvaDb::open(path).unwrap();
+        crate::activity::recover_interrupted(&db).unwrap();
+        crate::activity::recover_interrupted(&db).unwrap();
+        let rows = db.list_messages("eva", 10).unwrap();
+        assert_eq!(rows.len(), 4);
+        assert!(rows[0].turn_outcome.is_none() && rows[0].turn_id.is_none());
+        assert_eq!(rows[1].turn_outcome.as_deref(), Some("interrupted"));
+        assert_eq!(rows[2].turn_outcome.as_deref(), Some("done"));
+        assert_eq!(rows[3].turn_id.as_deref(), Some("later"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
