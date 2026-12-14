@@ -9,7 +9,7 @@ Open **Today** to see what needs your input, return to a live session or check a
 From the repository root, run `cargo run -p eva-web --example preview`. Open [Today in the preview](http://127.0.0.1:8787/#/today) and look for **Sample data**. This works without a model, account or project.
 
 1. Choose **Play demo** in **Watch factory** to see how a run moves through its stages.
-2. Return to **Today**. Open a question in **Needs you** to see its conversation. Open a waiting run to see its stage.
+2. Return to **Today**. Open a question in **Needs you** to see its conversation. Select a run in **Waiting** to inspect a run’s stage and current status.
 3. Choose **Proofs** and select a result to inspect the revision and checks. A passing check covers only what it tested.
 4. Choose **Reproduce a bug** to try a [worked example](recipes.md). Enter the report and expected outcome, then preview the instructions. Editing an answer clears the old preview. **Review in Runs** opens a draft where supported. Check the folder and worker before starting a real run.
 
@@ -25,15 +25,20 @@ Select **Start here** to open Today first in this browser. Select it again to re
 | --- | --- |
 | Decide whether to allow an action | **Needs you**. Inspect the request in its original Chat, Work session or run. |
 | Answer a question or steer a worker | The matching thread or [Work session](work.md). |
-| See what else is running | **Live**. Waiting items appear under **Needs you**. |
-| Revisit a finished local run | **Recent**, then the row you want. |
+| Check a queued or paused run | **Waiting**. Open the run to see why it stopped or what comes next. |
+| See what else is running | **Live**. An idle session is still open. |
+| Revisit a finished local run | **Recent** marks how many local runs failed or were held back. Choose a row to inspect it. |
 | Check a specific revision | **Proofs**. Open a result to see the evidence before relying on it. |
 | Check a scheduled task | **Routines**. Open the [routine](routines.md) to review its schedule and last outcome. |
 | Start from notes, a report or a release candidate | **Start a task** or [All templates](templates.md). |
 
 ## What the numbers mean
 
-A waiting run may also have an approval card. A chat can contain several questions. Tool approvals appear under the conversation that asked. Follow the links to the source before counting separate decisions.
+**Needs you** groups questions and approvals by where you can act. **Review** opens the request in its original context. **Answer** takes you to the question. A run can have an approval card too, so counting rows can count the same decision twice.
+
+**Waiting** shows queued and paused runs. If an older computer only reports that a run is waiting, look here and open the run to check who needs to act. On computers that report the queue separately, `eva today` also counts queued runs as waiting. Older computers can report queued runs as running.
+
+**Asked** shows the oldest known open request in a Work session. **Updated** shows the last recorded change to a session or run. The worker name appears when known. A long gap alone cannot tell you whether work has stalled. **Recent** lists the latest recorded updates first.
 
 Today refreshes about every 20 seconds while visible. It reads up to 50 recent Work sessions. Local runs come from the daemon’s health check. If the check failed or is over 90 seconds old, Today marks that source unavailable. Choose **Refresh** to retry. An unavailable source is different from an empty queue.
 

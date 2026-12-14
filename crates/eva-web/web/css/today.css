@@ -126,7 +126,7 @@
   border-radius: 0;
 }
 
-.td-row + .td-row {
+.td-row + .td-row, .td-waiting {
   border-top: 1px solid var(--border);
 }
 
@@ -157,9 +157,35 @@
   border-radius: 10px;
 }
 
-.td-needs .td-icon {
+.td-requests .td-icon {
   color: var(--accent-soft-text);
   background: var(--accent-soft);
+}
+
+.td-waiting .td-section {
+  background: var(--surface-sunken);
+  padding-block: var(--space-4);
+}
+
+.td-queue .td-row:focus-visible, .td-feed .td-row:focus-visible {
+  outline: 2px solid var(--link);
+  outline-offset: -3px;
+}
+
+.td-sub {
+  display: flex;
+  gap: 0 var(--space-3);
+  flex-wrap: wrap;
+  align-items: baseline;
+}
+
+.td-sub time {
+  font-size: var(--text-xs);
+}
+
+.td-sub time::before {
+  content: "·";
+  margin-inline-end: var(--space-3);
 }
 
 .td-copy {
@@ -220,6 +246,16 @@
 .td-tabs button[aria-pressed="true"] {
   color: var(--text);
   border-bottom-color: var(--link);
+}
+
+.td-tabs button[data-issues]::after {
+  content: attr(data-issues);
+  margin-inline-start: var(--space-2);
+  padding: 2px var(--space-3);
+  border-radius: var(--radius-pill);
+  font-size: var(--text-xs);
+  color: var(--danger-text);
+  background: var(--danger-soft);
 }
 
 .td-tabs button:hover, .td-expand:hover { color: var(--link); }
@@ -323,7 +359,9 @@
   .td-link, .td-pin { min-height: 44px; display: inline-flex; align-items: center; }
   .td-section, .td-footer { padding-block: var(--space-3); min-height: 54px; }
   .td-section .td-status { font-size: var(--text-xs); }
-  .td-row { gap: var(--space-4); }
+  .td-row { gap: var(--space-4); padding-block: var(--space-4); }
+  .td-sub time { flex-basis: 100%; }
+  .td-sub time::before { content: none; }
   .td-tabs { justify-content: space-between; gap: var(--space-3); }
 }
 
@@ -331,6 +369,9 @@
   .td-heading { column-gap: var(--space-3); }
   .td-card { --inset: var(--space-5); }
   .td-primary .td-row > .icon { display: none; }
+  .td-primary .td-row { gap: var(--space-3); }
+  .td-primary .td-icon { width: 28px; height: 28px; }
+  .td-tabs { column-gap: var(--space-2); }
   .td-tag { padding-inline: var(--space-3); }
   .td-tabs button { font-size: var(--text-md); }
   .td-footer { gap: var(--space-2); }

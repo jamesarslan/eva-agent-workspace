@@ -22,9 +22,34 @@ fn recent_runs(cache: &CachedSystemHealth) -> (Option<u64>, Option<Vec<Value>>) 
             .iter()
             .map(|r| {
                 let id = r["instance_id"].as_str().filter(|s| !s.is_empty())?;
-                let state = runs::state_of(r["status"].as_str()?).0;
+                let status = r["status"].as_str()?;
+                let state = runs::state_of(status).0;
                 let stage = r["stage_id"].as_str().unwrap_or_default();
-                Some(json!({"id": id, "state": state, "stage": stage}))
+                let mut row = json!({"id": id, "state": state, "stage": stage});
+                // Keep the shared state machine. Only disambiguate states that
+                // change the next step, never copy a task, path or log message.
+                if matches!(
+                    status,
+                    "queued" | "paused" | "awaiting_approval" | "needs_input" | "blocked"
+                ) {
+                    row["status"] = json!(status);
+                }
+                if let Some(at) = r["updated_at"].as_f64().filter(|n| *n > 0.0) {
+                    let stamp = runs::iso(at);
+                    if !stamp.is_empty() {
+                        row["updated_at"] = json!(stamp);
+                    }
+                }
+                if let Some(name) = r["harness"].as_str() {
+                    let worker = name.to_ascii_lowercase();
+                    if matches!(
+                        worker.as_str(),
+                        "omp" | "codex" | "agy" | "claude" | "deepseek" | "pi+qwen"
+                    ) {
+                        row["harness"] = json!(worker);
+                    }
+                }
+                Some(row)
             })
             .collect()
     });
@@ -41,7 +66,8 @@ fn read_snapshot(st: &AppState) -> Value {
                 .map(|s| {
                     json!({
                         "id": s.id, "status": s.status, "live": s.live,
-                        "project_name": s.project_name, "harness": s.harness
+                        "project_name": s.project_name, "harness": s.harness,
+                        "updated_at": s.updated_at
                     })
                 })
                 .collect::<Vec<_>>(),
@@ -50,7 +76,12 @@ fn read_snapshot(st: &AppState) -> Value {
     let requests = st.work_sessions.as_ref().map(|m| {
         m.list_needs_you()
             .iter()
-            .map(|n| json!({"session_id": n.session_id, "kind": n.kind}))
+            .map(|n| {
+                json!({
+                    "session_id": n.session_id, "kind": n.kind,
+                    "harness": n.harness, "created_at": n.created_at
+                })
+            })
             .collect::<Vec<_>>()
     });
     let (age, runs) = st
@@ -167,9 +198,45 @@ mod tests {
         assert_eq!(
             recent_runs(&cache).1.unwrap(),
             vec![
-                json!({"id":"one","state":"waiting","stage":"spec"}),
+                json!({"id":"one","state":"waiting","status":"needs_input","stage":"spec"}),
                 json!({"id":"two","state":"done","stage":""})
             ]
         );
+    }
+
+    #[test]
+    fn today_distinguishes_direct_requests_from_paused_and_queued_runs() {
+        let cache = CachedSystemHealth {
+            workbench: json!({"instances":[
+                {"instance_id":"a", "status":"awaiting_approval", "updated_at":60.5, "harness":"OMP"},
+                {"instance_id":"b", "status":"paused", "updated_at":0, "harness":"hidden label"},
+                {"instance_id":"c", "status":"queued", "updated_at":"unavailable"},
+                {"instance_id":"d", "status":"blocked"},
+                {"instance_id":"e", "status":"unknown detail"}
+            ]}),
+            refreshed_at: Some(Instant::now()),
+            ..Default::default()
+        };
+        let rows = recent_runs(&cache).1.unwrap();
+        assert_eq!(
+            rows[0],
+            json!({
+                "id":"a","state":"waiting","status":"awaiting_approval","stage":"",
+                "updated_at":"1970-01-01T00:01:00Z","harness":"omp"
+            })
+        );
+        assert_eq!(
+            rows[1],
+            json!({"id":"b","state":"waiting","status":"paused","stage":""})
+        );
+        assert_eq!(
+            rows[2],
+            json!({"id":"c","state":"running","status":"queued","stage":""})
+        );
+        assert_eq!(
+            rows[3],
+            json!({"id":"d","state":"failed","status":"blocked","stage":""})
+        );
+        assert_eq!(rows[4], json!({"id":"e","state":"unknown","stage":""}));
     }
 }
