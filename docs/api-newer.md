@@ -327,7 +327,7 @@ Response (`200 OK`):
 
 ### `GET /api/local/factories/{name}`
 
-Read one saved factory recipe and its Eva-owned state. Never returns secrets.
+Read a saved recipe and its Eva-owned state. This owner-only response also includes a recipe revision and summaries of active factory runs. Treat the response as private. It can contain task text and is served with `Cache-Control: no-store`.
 
 Request:
 
@@ -360,11 +360,15 @@ Response (`200 OK`):
     "keep_in_folder": false
   },
   "autonomous": false,
-  "effective_level": "guarded"
+  "effective_level": "guarded",
+  "recipe_revision": "4b9e8d77f9d83ebbef1802a7fdf94f92815401ad077e6448031106bd0801683f",
+  "active_runs": []
 }
 ```
 
-`effective_level` and `level_note` work as in the list above.
+`effective_level` and `level_note` work as in the list above. Use the returned `recipe_revision` unchanged. The 64-character lowercase SHA-256 covers the parsed recipe and computer safety level. Adding a run leaves it unchanged.
+
+Each entry in `active_runs` has the factory record `id`, `status` of `running`, UTC `started_at`, and `task_summary` of up to 100 characters from the first line. `worker` is the configured profile at launch when recorded. These records cannot prove a process is still alive. Their IDs are separate from Workbench instance IDs. An empty list means no recorded active runs. A null or absent field means the information is unavailable.
 
 ---
 
@@ -596,11 +600,15 @@ Response (`200 OK`, dry run):
 
 When `"dry_run": false`, the response also includes `exit_code`, `stdout`, and `stderr`.
 
+Pass the same optional `expected_recipe_revision` from the reviewed detail to both preview and launch. A changed recipe or safety level returns `409 recipe_changed`. Fetch the detail again and review the change before submitting. Older clients may omit the field. A dry run checks limits without reserving a slot.
+
+The CLI and HTTP share each factory’s active records in the same Eva home. A real request for a task already marked active returns `409 task_in_progress` with `active_run_id` and a short `error`. Only leading and trailing whitespace are ignored. Other tasks can run in parallel within both limits. If Eva cannot record a worker result, inspect the existing run before trying again. A crash can leave a claim active.
+
 ---
 
 ### `DELETE /api/local/factories/{name}`
 
-Remove a saved factory recipe from Eva. Never touches the code folder or any git branch.
+Remove a saved factory recipe from Eva. An active run prevents removal and returns `409 factory_active` with `active_run_id`. The code folder and Git branches stay untouched.
 
 Request:
 

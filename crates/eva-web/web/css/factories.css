@@ -168,6 +168,8 @@
 
 .factory-subpanel {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
   gap: var(--space-3);
   padding: var(--space-4);
   border: 1px solid var(--border);
@@ -181,6 +183,56 @@
   font-weight: var(--weight-strong);
   color: var(--text);
 }
+
+.factory-run-target, .factory-activity, .factory-active-list, .factory-active-list li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+}
+
+.factory-activity {
+  padding: var(--space-3) var(--space-5);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  font-size: var(--text-md);
+}
+
+.factory-activity-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.factory-active-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  max-height: 36dvh;
+  overflow: auto;
+}
+
+.factory-active-list li {
+  padding-block: var(--space-3);
+  border-top: 1px solid var(--border);
+}
+
+.factory-active-list li[data-conflict] {
+  border-inline-start: var(--space-2) solid var(--warn);
+  padding-inline-start: var(--space-4);
+}
+
+.factory-active-title { font-weight: var(--weight-medium); }
+.factory-subpanel .notice { padding: var(--space-4); font-size: var(--text-md); }
+
+@media (max-width: 500px) {
+  .factory-card { padding: var(--space-5); }
+  .factory-activity { padding: var(--space-2) var(--space-4); }
+  .factory-run-target { gap: var(--space-1); }
+  form.factory-subpanel .field { margin-bottom: 0; }
+  form.factory-subpanel { scroll-margin-block: var(--space-6) calc(var(--bottom-bar-h) + var(--space-4)); }
+}
+.factory-task-meta, .factory-active-list code { font-size: var(--text-sm); color: var(--text-muted); }
 
 .factory-inline-row {
   display: flex;
@@ -1189,6 +1241,8 @@
   .machine-switcher.segmented .seg-btn,
   .factories-head-actions .btn,
   .factory-card-actions .btn,
+  .factories-view .factory-subpanel .btn,
+  .factories-view .factory-subpanel input[type="text"],
   .factory-settings-actions .btn,
   .factory-settings summary,
   .factory-project-chip,

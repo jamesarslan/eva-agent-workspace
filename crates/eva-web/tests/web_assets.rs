@@ -13142,3 +13142,222 @@ fn today_opens_the_right_review_without_launching_work_in_headless_browser() {
         5000,
     );
 }
+
+#[test]
+fn preview_factory_run_binds_the_reviewed_recipe_revision() {
+    let handle = spawn_preview_ready(PreviewScenario::Default);
+    let addr = handle.addr();
+    let factory = "/api/local/factories/demo-app";
+    let (_, _, raw) = http_get(addr, factory);
+    let detail: Value = serde_json::from_str(&raw).expect("factory detail");
+    let revision = detail["recipe_revision"].as_str().expect("recipe revision");
+    assert_eq!(revision.len(), 64);
+    assert_eq!(detail["active_runs"], serde_json::json!([]));
+    let payload = serde_json::json!({
+        "task": "Check the example", "dry_run": true, "expected_recipe_revision": revision,
+    });
+    let path = format!("{factory}/run");
+    let (status, _, _) = http_post(addr, &path, &payload.to_string());
+    assert!(status.contains("200 OK"), "{status}");
+    let (status, _, _) = http_put(addr, &format!("{factory}/level"), r#"{"level":"assisted"}"#);
+    assert!(status.contains("200 OK"), "{status}");
+    let (status, _, raw) = http_post(addr, &path, &payload.to_string());
+    assert!(status.contains("409 Conflict"), "{status}");
+    let body: Value = serde_json::from_str(&raw).expect("conflict");
+    assert_eq!(body["code"], "recipe_changed");
+    handle.stop();
+}
+
+#[test]
+fn factory_task_launch_pins_target_shows_active_records_and_rejects_stale_results() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("skipping headless factories test: no chromium/chrome binary in PATH");
+        return;
+    };
+    let driver = r##"
+    const q = (s) => document.querySelector(s);
+    const list = "#factories-list";
+    const field = "#factory-run-task-input";
+    const dry = "#factory-run-dry-run";
+    const send = 'form.factory-subpanel button[type="submit"]';
+    const choose = (name) => q('[data-action="run-task"][data-factory="' + name + '"]').click();
+    const open = (name) => q('[data-factory-name="' + name + '"]');
+    const edit = (value) => {
+      q(field).value = value;
+      q(field).dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    const check = (v, why) => { if (!v) throw new Error(why); };
+    const wait = (fn, why) => waitForState(fn, why, 3000);
+    const switchTo = (name) => Array.from(document.querySelectorAll(".machine-switcher button"))
+      .find((button) => button.textContent === name).click();
+    const local = (name) => ({
+      name, version: 1, folder: "/home/user/" + name, worker: "review", level: "guarded", checks: ["cargo test"], checks_proven: true,
+    });
+    const first = local("notes");
+    const second = local("calendar");
+    const remote = { ...first, machine: "build-box", folder: "/home/user/other-copy" };
+    const json = (v, status = 200) =>
+      new Response(JSON.stringify(v), { status, headers: { "content-type": "application/json" } });
+    const nativeFetch = window.fetch;
+    const posts = [];
+    let release, response, detail, active = [], revision = "a".repeat(64), detailCount = 0;
+    let deletes = 0;
+    const base = "/api/local/factories";
+    window.fetch = async (target, options = {}) => {
+      const { pathname, searchParams } = new URL(target, location.href);
+      if (pathname === base) {
+        const scope = searchParams.get("machine");
+        const factories = scope === "build-box" ? [remote] : scope === "all" ? [first, remote, second] : [first, second];
+        return json({ factories, machines: ["build-box"] });
+      }
+      if (!pathname.startsWith(base + "/")) return nativeFetch(target, options);
+      const [name, action] = pathname.slice(base.length + 1).split("/");
+      const recipe = name === first.name ? first : second;
+      if (action === "run" && options.method === "POST") {
+        posts.push({ name, ...JSON.parse(options.body) });
+        return response ? response() : new Promise((ok) => { release = ok; });
+      }
+      if (options.method === "DELETE") {
+        deletes++;
+        return json({ code: "factory_active", active_run_id: "run-532", error: "In use" }, 409);
+      }
+      detailCount++;
+      return detail ? detail(recipe) : json({ recipe, recipe_revision: revision, active_runs: active });
+    };
+    location.hash = "#/factories";
+    await wait(() => open("notes"), "factory list");
+    const buttonReady = () => q(send) && !q(send).disabled;
+    const activity = ".factory-activity";
+    const refresh = "#factory-tasks-refresh";
+    const submit = async () => { await wait(buttonReady, "reviewed setup"); q(send).click(); };
+    const seen = (text) => q("form.factory-subpanel")?.textContent.includes(text);
+    const settle = () => new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok)));
+    switchTo("All machines");
+    await wait(() => q(list)?.textContent.includes("build-box"), "same-name remote");
+    choose("notes");
+    check(document.querySelectorAll(field).length === 1, "same-name remote duplicated local task form");
+    edit("Add notes coverage");
+    await submit();
+    check(posts.length === 1 && posts[0].name === "notes" && posts[0].expected_recipe_revision === revision &&
+      posts[0].dry_run && q(field).disabled && q(dry).disabled, "submitted one pinned preview, controls held");
+    choose("calendar");
+    edit("Review reminder settings");
+    release(json({ name: "notes", dry_run: true, command_line: "old target output" }));
+    await settle();
+    check(!open("calendar").textContent.includes("old target output") && q(field).value === "Review reminder settings",
+      "late notes preview displayed under calendar");
+    await wait(buttonReady, "calendar ready");
+    check(seen("No active tasks recorded") && seen(second.folder), "known empty ledger and local destination");
+    let late;
+    detail = () => new Promise((ok) => { late = ok; });
+    q(refresh).click();
+    detail = null;
+    choose("notes");
+    await wait(buttonReady, "reopened notes");
+    late(json({ recipe: second, active_runs: [], recipe_revision: "b".repeat(64) }));
+    await settle();
+    check(seen(first.folder) && !seen(second.folder) && buttonReady(), "stale detail must not change the new target");
+    const existing = {
+      id: "run-184", status: "running", task_summary: "Check headings <b>unchanged</b>",
+      started_at: new Date(Date.now() - 150000).toISOString(), worker: "docs",
+    };
+    active = [existing, { ...existing, id: "run-205", worker: null, task_summary: "x".repeat(100) }];
+    q(refresh).click();
+    await wait(() => q('[data-active-id="run-205"]'), "active tasks");
+    check(!q(activity + " b") && seen(existing.task_summary) && seen("Worker profile docs") &&
+      seen("Worker profile unknown") && seen("Started") && seen("at refresh") &&
+      !q(activity + " a"), "activity text, captured profile, time and distinct record IDs");
+    check(q(activity).scrollWidth <= q(activity).clientWidth + 1 && document.documentElement.scrollWidth <= innerWidth + 1,
+      "active tasks overflow");
+    edit("  Check headings  ");
+    q(dry).click();
+    response = () => json({ code: "task_in_progress", active_run_id: "run-184", error: "Already running" }, 409);
+    await submit();
+    await wait(() => q('[data-active-id="run-184"][data-conflict]'), "exact conflicting record");
+    check(posts.length === 2 && !posts[1].dry_run && posts[1].task === "Check headings" &&
+      posts[1].expected_recipe_revision === revision && seen("No second run started") && q(send).disabled &&
+      q(field).value.trim() === posts[1].task,
+      "no duplicate or automatic retry");
+    edit("Check headings ");
+    check(q(send).disabled && q("[data-conflict]"), "outer space still describes the same claimed task");
+    active = [];
+    q(field).focus();
+    edit("Other task");
+    check(!seen("No second run started") && !q("[data-conflict]") && document.activeElement === q(field),
+      "edited task clears stale status without losing focus");
+    response = () => json({ code: "limit_reached", error: "Daily limit reached." }, 429);
+    await submit();
+    await wait(() => buttonReady() && seen("Daily limit reached"), "separate capacity error");
+    check(!seen("No second run started"), "capacity does not imply a duplicate");
+    response = () => json({ name: first.name, dry_run: false, exit_code: 3, stderr: "Check failed." });
+    await submit();
+    await wait(() => q("form.factory-subpanel .notice.danger") && seen("exit code 3"), "command failed despite HTTP 200");
+    check(!q("form.factory-subpanel .notice.ok"), "failed command cannot be green");
+    await wait(buttonReady, "post-run refresh");
+    response = () => json({ code: "recipe_changed", error: "Changed" }, 409);
+    await submit();
+    await wait(() => q("#factory-tasks-review"), "stale revision refused");
+    check(q(send).disabled && posts.length === 5 && !q(".factory-output-pre"), "stale recipe never resubmits");
+    revision = "b".repeat(64);
+    q("#factory-tasks-review").click();
+    await wait(buttonReady, "new review");
+    check(q(dry).checked && q(field).value === "Other task", "new review requires explicit run and keeps draft");
+    response = () => json({ name: first.name, dry_run: true, command_line: "preview output" });
+    await submit();
+    await wait(() => seen("preview output"), "preview on new revision");
+    check(posts[5].expected_recipe_revision === revision, "only new revision sent after review");
+    revision = undefined;
+    q(refresh).click();
+    await wait(() => q("#factory-tasks-review"), "support disappeared");
+    check(q(send).disabled && !seen("preview output") && posts.length === 6, "a missing revision cannot cause fallback");
+
+    // A genuinely older local host can still preview. An explicit real start rechecks first.
+    active = undefined;
+    choose("calendar");
+    await wait(buttonReady, "legacy target");
+    check(seen("Activity unavailable") && !seen("No active tasks recorded"), "unknown is never empty");
+    edit("Review reminders");
+    response = () => json({ name: second.name, dry_run: true, command_line: "legacy preview" });
+    await submit();
+    await wait(() => seen("legacy preview"), "legacy preview");
+    q(dry).click();
+    check(q(send).textContent.includes("Recheck") && seen("older host"), "legacy limitation visible");
+    const reads = detailCount;
+    response = () => json({ name: second.name, dry_run: false, exit_code: 0 });
+    await submit();
+    await wait(() => buttonReady() && seen("exit code 0"), "confirmed legacy result");
+    check(posts.length === 8 && posts[6].dry_run && !posts[7].dry_run && !("expected_recipe_revision" in posts[7]) && detailCount >= reads + 2,
+      "explicit legacy recheck and completion refresh");
+    response = () => json({ code: "run_failed", error: "Uncertain result" }, 502);
+    await submit();
+    await wait(() => buttonReady() && seen("worker output before starting again"), "ambiguous result");
+    check(posts.length === 9 && !seen("exit code 0"), "ambiguous run is not a success or retry");
+    detail = (recipe) => json({ recipe: { ...recipe, folder: "/home/user/replaced" } });
+    await submit();
+    await wait(() => q("#factory-tasks-review"), "changed destination");
+    check(posts.length === 9 && q(send).disabled, "changed legacy destination never launched");
+    detail = null;
+    detail = (recipe) => json({ recipe, recipe_revision: "bad", active_runs: [] });
+    choose("notes");
+    await wait(() => seen("Could not check"), "invalid revision");
+    check(q(send).disabled, "invalid revision cannot be treated as an older server");
+    const clickAction = (name) => q('[data-factory="calendar"][data-action="' + name + '"]').click();
+    clickAction("delete-factory");
+    clickAction("confirm-delete-factory");
+    await wait(() => open("calendar")?.textContent.includes("Delete blocked by run-532"), "active deletion conflict");
+    check(deletes === 1, "delete conflict did not retry");
+    switchTo("build-box");
+    await wait(() => open("notes")?.textContent.includes("build-box"), "remote listing");
+    check(!q(field) && !q('[data-action="run-task"]') && !q("[data-level-panel]"), "remote remains read-only");
+"##;
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::Default,
+        "#/today",
+        "/factory-task-test.js",
+        driver,
+        "factory-task-result",
+        &[("1280,800", false), ("375,812", true), ("320,640", false)],
+        8000,
+    );
+}

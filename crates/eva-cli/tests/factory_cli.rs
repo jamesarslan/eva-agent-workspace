@@ -942,3 +942,53 @@ fn level_command_shows_and_turbo_needs_the_phrase_without_a_terminal() {
     let dout = stdout_str(&doc);
     assert!(dout.contains("[warn]") && dout.contains("Eva never asks before changing or deleting anything"), "{dout}");
 }
+
+#[test]
+fn cli_observes_an_active_claim_and_can_finish_an_independent_task() {
+    use eva_factory::{CommandOutput, FactoryStore, RunStatus, WorkLevel};
+
+    let s = Scratch::new("claims");
+    let created = s.run(
+        &[
+            "factory", "new", "--folder", s.repo.to_str().unwrap(), "--name", "shared",
+            "--check", "echo ok", "--runs-at-once", "2", "--runs-per-day", "4", "--trust-folder", "--yes",
+        ],
+        false,
+        None,
+    );
+    assert!(created.status.success(), "{}", stderr_str(&created));
+    let store = FactoryStore::new(&s.eva_home);
+    let recipe = store.load("shared").unwrap().0;
+    store.run_checked(&recipe, "Check notes", WorkLevel::Turbo, false, || {
+        let id = store.load_runs("shared").unwrap().runs[0].id.clone();
+        let same = s.run(&["factory", "run", "shared", " Check notes ", "--json"], false, None);
+        assert_eq!(same.status.code(), Some(2));
+        let body: Value = serde_json::from_slice(&same.stdout).unwrap();
+        assert_eq!(body["code"], "task_in_progress");
+        assert_eq!(body["active_run_id"], id);
+        assert!(body["error"].as_str().unwrap().contains(&id));
+        assert!(!stdout_str(&same).contains("FAKE_WB_CALLED"));
+        let remove = s.run(&["factory", "remove", "shared", "--yes", "--json"], false, None);
+        assert_eq!(remove.status.code(), Some(2));
+        let conflict: Value = serde_json::from_slice(&remove.stdout).unwrap();
+        assert_eq!(conflict["code"], "factory_active");
+        assert_eq!(conflict["active_run_id"], id);
+
+        let other = s.run(&["factory", "run", "shared", "Check dates"], false, None);
+        assert!(other.status.success(), "{}", stderr_str(&other));
+        assert!(stdout_str(&other).contains("FAKE_WB_CALLED"));
+        let during = store.load_runs("shared").unwrap();
+        assert_eq!(during.runs.len(), 2);
+        assert_eq!(during.active_count(), 1);
+        assert_eq!(during.runs[1].status, RunStatus::Finished);
+        Ok(CommandOutput {
+            success: true,
+            exit_code: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    }).unwrap();
+    let final_rows = store.load_runs("shared").unwrap();
+    assert_eq!(final_rows.runs.len(), 2);
+    assert_eq!(final_rows.active_count(), 0);
+}

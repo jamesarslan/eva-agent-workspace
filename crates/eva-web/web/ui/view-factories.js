@@ -1,6 +1,6 @@
 // Code Factories view: list, guided creation wizard, and interactive SVG pipeline node view.
 
-import { clear, el, formatDateTime } from "./dom.js";
+import { clear, el, formatClockTime, formatDateTime, formatDuration } from "./dom.js";
 import { chip, commandBox, errorWithCommand, factoryLevelBlock, notice, panel, skeleton } from "./components.js";
 import { openFolderPickerDialog } from "./folder-picker.js";
 
@@ -1044,6 +1044,49 @@ function buildGraphPanel(props) {
   return p.el;
 }
 
+function buildFactoryActivity(run, onRefresh) {
+  const panel = el("section", { class: "factory-activity", attrs: { "aria-label": "Active tasks" } });
+  const rows = run.active;
+  const summary = run.checking ? "Checking activity…" : !rows ? "Activity unavailable"
+    : rows.length ? "Active tasks (" + rows.length + ")" : "No active tasks recorded";
+  panel.append(el("div", { class: "factory-activity-head" },
+    el("strong", { text: summary, attrs: { role: "status" } }),
+    el("button", {
+      id: "factory-tasks-refresh", type: "button", class: "btn sm quiet", text: "Refresh",
+      disabled: run.checking || (run.loading && !run.revision),
+      on: { click: () => onRefresh(run) },
+    }),
+  ));
+  if (rows?.length) {
+    const list = el("ul", { class: "factory-active-list" });
+    for (const row of rows) {
+      const started = formatClockTime(row.started_at);
+      const seconds = Math.floor((run.checkedAt - Date.parse(row.started_at)) / 1000);
+      const age = seconds < 86400 ? formatDuration(seconds) : "";
+      list.append(el("li", {
+        attrs: { "data-active-id": row.id, "data-conflict": row.id === run.conflict ? "true" : null },
+      },
+        el("span", { class: "factory-active-title", text: row.task_summary || "Task summary unavailable" }),
+        el("span", { class: "factory-task-meta", text: [
+          row.worker ? "Worker profile " + row.worker : "Worker profile unknown",
+          started ? "Started " + started : "Start time unknown",
+          age && age + " at refresh",
+        ].filter(Boolean).join(" · ") }),
+        el("code", { text: row.id }),
+      ));
+    }
+    panel.append(list);
+  }
+  if (!run.checking) {
+    const note = !run.checkedAt ? "Could not check the local setup. Refresh before starting."
+      : !rows ? "Eva did not return task records."
+        : "Checked " + formatClockTime(run.checkedAt) + "." +
+          (rows.length ? " A worker may have stopped." : "");
+    panel.append(el("span", { class: "factory-task-meta", text: note }));
+  }
+  return panel;
+}
+
 function buildFactoryCard(factory, props) {
   const {
     uiLevel,
@@ -1057,7 +1100,7 @@ function buildFactoryCard(factory, props) {
     actionError,
   } = props;
 
-  const isGraphOpen = graphName === factory.name;
+  const isGraphOpen = !factory.machine && graphName === factory.name;
   const card = el("article", {
     class: "factory-card" + (isGraphOpen ? " selected" : ""),
     attrs: { "data-factory-name": factory.name },
@@ -1092,7 +1135,7 @@ function buildFactoryCard(factory, props) {
           el("button", {
             class: "btn sm primary",
             type: "button",
-            text: runPanelName === factory.name ? "Hide task" : "Run a task",
+            text: runPanelName === factory.name ? "Hide tasks" : "Tasks and runs",
             attrs: { "data-action": "run-task", "data-factory": factory.name, "aria-expanded": String(runPanelName === factory.name) },
             on: { click: () => props.onToggleRunPanel(factory.name) },
           }),
@@ -1165,25 +1208,29 @@ function buildFactoryCard(factory, props) {
     card.append(cardLevelNote);
   }
 
-  if (actionError) {
+  if (!isRemote && actionError) {
     card.append(notice("danger", actionError));
   }
 
   // Inline Run a task panel
-  if (runPanelName === factory.name) {
+  if (!isRemote && runState && runPanelName === factory.name) {
     const taskInput = el("input", {
       id: "factory-run-task-input",
       type: "text",
       value: runState.task || "",
+      disabled: runState.loading,
       attrs: { placeholder: "Describe the coding task to run…", autocomplete: "off" },
-      on: { input: (ev) => props.onRunField("task", ev.target.value) },
+      on: { input: (ev) => props.onRunField(runState, "task", ev.target.value) },
     });
     const dryRunCheck = el("input", {
       id: "factory-run-dry-run",
       type: "checkbox",
+      disabled: runState.loading,
       attrs: { checked: runState.dryRun ? "" : null },
-      on: { change: (ev) => props.onRunField("dryRun", Boolean(ev.target.checked)) },
+      on: { change: (ev) => props.onRunField(runState, "dryRun", Boolean(ev.target.checked)) },
     });
+    const claimed = runState.conflict && runState.active?.some((row) => row.id === runState.conflict);
+    const legacy = runState.checkedAt && !runState.revision;
     const runForm = el(
       "form",
       {
@@ -1191,11 +1238,24 @@ function buildFactoryCard(factory, props) {
         on: {
           submit: (ev) => {
             ev.preventDefault();
-            props.onSubmitRun(factory.name);
+            props.onSubmitRun(runState);
           },
         },
       },
       el("h3", { class: "factory-subpanel-title", text: "Run a task in " + factory.name }),
+      el("div", { class: "factory-run-target" },
+        el("code", { text: factory.folder }),
+        el("span", { class: "factory-task-meta", text: [
+          "Local", "Profile " + factory.worker, levelLabel(factory.effective_level || factory.level),
+        ].join(" · ") }),
+      ),
+      runState.error && !runState.changed ? notice(runState.conflict ? "warn" : "danger", runState.error) : null,
+      runState.changed ? notice("warn", runState.error, {
+        actions: [el("button", {
+          type: "button", class: "btn sm", text: "Review changes", id: "factory-tasks-review",
+          disabled: runState.loading || props.loading, on: { click: () => props.onReviewChange(runState) },
+        })],
+      }) : buildFactoryActivity(runState, props.onRefreshTasks),
       el(
         "div",
         { class: "field" },
@@ -1208,26 +1268,28 @@ function buildFactoryCard(factory, props) {
         dryRunCheck,
         el("span", { text: "Preview command only (dry run)" }),
       ),
+      legacy && !runState.changed ? notice("warn",
+        "This older host cannot lock the reviewed setup. Eva will recheck it before running. Changes are still possible.",
+      ) : null,
       el(
         "div",
         { class: "actions" },
         el("button", {
           class: "btn sm primary",
           type: "submit",
-          text: runState.loading ? "Running…" : runState.dryRun ? "Preview command" : "Run task",
-          attrs: { disabled: runState.loading ? "" : null },
+          id: "factory-run-submit",
+          text: runState.loading ? (runState.dryRun ? "Previewing…" : "Waiting for result…")
+            : runState.dryRun ? "Preview command" : legacy ? "Recheck and run" : "Run task",
+          disabled: Boolean(claimed || runState.loading || runState.changed || !runState.checkedAt),
         }),
         el("button", {
           class: "btn sm quiet",
           type: "button",
-          text: "Close",
+          text: runState.loading && !runState.dryRun ? "Hide" : "Close",
           on: { click: () => props.onToggleRunPanel(factory.name) },
         }),
       ),
     );
-    if (runState.error) {
-      runForm.append(notice("danger", runState.error));
-    }
     if (runState.result) {
       const res = runState.result;
       const lines = [];
@@ -1237,11 +1299,13 @@ function buildFactoryCard(factory, props) {
       }
       if (res.stdout) lines.push(res.stdout);
       if (res.stderr) lines.push(res.stderr);
+      const failed = Number.isInteger(res.exit_code) && res.exit_code !== 0;
+      const message = res.dry_run ? "Preview only. No run started."
+        : failed ? "Run failed with exit code " + res.exit_code + "."
+          : res.exit_code === 0 ? "Command finished with exit code 0."
+            : "No exit code returned. Check the result before starting again.";
       runForm.append(
-        notice(
-          "ok",
-          res.dry_run ? "Previewed the exact command without starting a run." : "Run completed.",
-        ),
+        notice(failed ? "danger" : res.dry_run || res.exit_code === 0 ? "ok" : "warn", message),
         el("pre", { class: "factory-output-pre", text: lines.join("\n") }),
       );
     }
@@ -1249,7 +1313,7 @@ function buildFactoryCard(factory, props) {
   }
 
   // Inline Change level panel
-  if (levelPanelName === factory.name) {
+  if (!isRemote && levelPanelName === factory.name) {
     const sub = el("div", {
       class: "factory-subpanel",
       attrs: { "data-level-panel": factory.name },
@@ -2282,7 +2346,7 @@ export function renderFactories(host, props) {
     root.append(buildGraphPanel(props));
   }
 
-  if (props.loading && !props.data) {
+  if (props.loading && !props.data?.factories?.length) {
     root.append(skeleton(3, "code factories"));
     host.append(root);
     return;
@@ -2336,7 +2400,8 @@ export function renderFactories(host, props) {
         actionError: (props.actionErrorsByName && props.actionErrorsByName[factory.name]) || "",
       });
       card.querySelector(".factory-settings").open =
-        previous.setup.has(factory.name) || props.confirmDeleteName === factory.name || props.levelPanelName === factory.name;
+        previous.setup.has(factory.name) || (!factory.machine &&
+          (props.confirmDeleteName === factory.name || props.levelPanelName === factory.name));
       list.append(card);
     }
     root.append(list);
