@@ -446,6 +446,85 @@
   color: var(--text-muted);
 }
 
+/* Give the project picker space without widening the other project dialogs. */
+.dialog.project-dialog:has(.proj-add-content) {
+  max-height: min(91dvh, 780px);
+}
+
+@media (min-width: 720px) {
+  .dialog.project-dialog:has(.proj-add-content) {
+    width: min(680px, 92vw);
+  }
+}
+
+.proj-add-content {
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+
+.proj-add-content .proj-section-title {
+  color: var(--text);
+  font-size: var(--text-base);
+}
+
+.proj-browse-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.proj-add-content .proj-suggest-list {
+  max-height: 9rem;
+  overflow-y: auto;
+}
+
+.proj-add-content .proj-folder-list {
+  grid-template-columns: minmax(0, 1fr);
+  max-height: min(32vh, 260px);
+  padding: var(--space-2);
+}
+
+.proj-add-content .proj-folder-item {
+  min-height: var(--control-h);
+  gap: var(--space-4);
+}
+
+.proj-add-content .proj-folder-item .icon {
+  color: var(--link);
+}
+
+.proj-add-content .proj-crumbs:has(.proj-crumb:only-child) {
+  display: none;
+}
+
+.proj-add-content .proj-folder-line {
+  font-size: var(--text-md);
+}
+
+.proj-documents-hint {
+  padding: var(--space-4) var(--space-5);
+  background: var(--surface-sunken);
+  border-radius: var(--radius-md);
+}
+
+.proj-add-content .proj-crumb,
+.proj-add-content .proj-add-here {
+  white-space: normal;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 719px) {
+  .proj-add-content .proj-folder-item,
+  .proj-add-content .btn {
+    min-height: var(--row-h);
+  }
+}
+
 /* Shared server folder picker dialog */
 .folder-pick-chips {
   display: flex;

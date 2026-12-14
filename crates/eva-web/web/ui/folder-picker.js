@@ -9,6 +9,7 @@ import { chip, icon } from "./components.js";
 const PICKER_ID = "folder-picker-dialog";
 
 function errorText(err, fallback) {
+  if (err?.code === "outside_home") return "This folder points outside the home folder on Eva’s computer.";
   return err && err.message ? err.message : fallback;
 }
 
@@ -58,16 +59,17 @@ export function createFolderBrowser({ idPrefix = "proj", onChange, onUnauthorize
         if (onUnauthorized) onUnauthorized();
         return;
       }
-      if (path) {
+      state.listing = null;
+      if (path && err?.status !== 403) {
         // The folder may be gone or outside the home folder: go back to the home folder.
         if (!quiet) state.error = errorText(err, "Could not open that folder.");
-        state.listing = null;
         try {
           const home = await fetchFolders("");
           state.listing = home;
           state.homePath = home.path;
-        } catch (_err) {
-          // Keep the error above.
+        } catch (fallback) {
+          if (fallback?.unauthorized && onUnauthorized) onUnauthorized();
+          state.error = errorText(fallback, "Could not list your folders.");
         }
       } else {
         state.error = errorText(err, "Could not list your folders.");
@@ -77,7 +79,9 @@ export function createFolderBrowser({ idPrefix = "proj", onChange, onUnauthorize
       changed();
       if (focusList) {
         const container = getContainer ? getContainer() : null;
-        focusFirst(container, "." + "proj-folder-item:not([disabled]), .proj-crumb[aria-current]");
+        const first = container?.querySelector(".proj-folder-item:not([disabled])");
+        if (first) first.focus();
+        else focusFirst(container, ".proj-crumb[aria-current], #proj-refresh");
       }
     }
   }
@@ -114,7 +118,7 @@ export function createFolderBrowser({ idPrefix = "proj", onChange, onUnauthorize
   }
 
   /** Nodes for the breadcrumbs and the folder list, ready to append. */
-  function render({ disabled = false } = {}) {
+  function render({ disabled = false, visible = null } = {}) {
     const listing = state.listing;
     if (!listing) {
       return [el("p", { class: "muted", text: state.loading ? "Opening your home folder…" : "" })];
@@ -138,7 +142,8 @@ export function createFolderBrowser({ idPrefix = "proj", onChange, onUnauthorize
       );
     });
 
-    const folders = Array.isArray(listing.folders) ? listing.folders : [];
+    const entries = Array.isArray(listing.folders) ? listing.folders : [];
+    const folders = visible ? entries.filter(visible) : entries;
     const list = el("div", {
       class: "proj-folder-list",
       attrs: {
@@ -149,7 +154,7 @@ export function createFolderBrowser({ idPrefix = "proj", onChange, onUnauthorize
       on: { keydown: listKeys },
     });
     if (!folders.length) {
-      list.append(el("p", { class: "muted proj-folder-empty", text: state.loading ? "Opening…" : "No folders here." }));
+      list.append(el("p", { class: "muted proj-folder-empty", text: state.loading ? "Opening…" : "No visible subfolders." }));
     }
     folders.forEach((f, i) => {
       list.append(
@@ -169,6 +174,7 @@ export function createFolderBrowser({ idPrefix = "proj", onChange, onUnauthorize
               },
               on: { click: () => load(f.path, { focusList: true }) },
             },
+            idPrefix === "proj" ? icon("folder") : null,
             el("span", { class: "proj-folder-name", text: f.name }),
             f.is_repo ? chip("code") : null,
             f.is_project ? chip("project", "accent") : null,

@@ -679,8 +679,8 @@ export function checkLocalMachine(name) {
   });
 }
 
-export function fetchLocalPlugins({ fresh = false } = {}) {
-  return request(withFresh("/api/local/plugins", fresh));
+export function fetchLocalPlugins({ fresh = false, signal } = {}) {
+  return request(withFresh("/api/local/plugins", fresh), { signal });
 }
 
 export function fetchLocalKits({ fresh = false } = {}) {
@@ -806,9 +806,10 @@ export function deletePluginAccount(accountId) {
   });
 }
 
-export function testPluginAccount(accountId) {
+export function testPluginAccount(accountId, { signal } = {}) {
   return request("/api/local/plugins/accounts/" + encodeURIComponent(accountId) + "/test", {
     method: "POST",
+    signal,
     body: {},
   });
 }

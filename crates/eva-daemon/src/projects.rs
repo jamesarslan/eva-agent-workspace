@@ -612,6 +612,10 @@ pub fn list_folders(
                 found.push((name, target));
             }
         }
+    } else {
+        return Err(FolderError::NotAllowed(
+            "Eva could not list this folder. Check that the account running Eva can read it, then refresh.".into(),
+        ));
     }
     found.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()).then_with(|| a.0.cmp(&b.0)));
     let truncated = found.len() > MAX_FOLDER_ENTRIES;
@@ -890,6 +894,26 @@ mod tests {
         fs::create_dir_all(&outside).unwrap();
         assert_eq!(resolve_anywhere(&outside.to_string_lossy(), &home).unwrap(), outside);
         assert_eq!(resolve_anywhere("/no/such/place", &home), Err(FolderError::Missing));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_folder_is_not_an_empty_listing() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new("unreadable");
+        let dir = tmp.0.join("restricted");
+        fs::create_dir(&dir).unwrap();
+        let home = Home::new(tmp.0.clone());
+        let permissions = fs::metadata(&dir).unwrap().permissions();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o100)).unwrap();
+        let denied = fs::read_dir(&dir).is_err(); // A privileged test account may still read it.
+        let result = list_folders(Some("restricted"), &home, &HashSet::new());
+        fs::set_permissions(&dir, permissions).unwrap();
+        if denied {
+            assert!(matches!(result, Err(FolderError::NotAllowed(_))));
+        } else {
+            assert!(result.unwrap().folders.is_empty());
+        }
     }
 
     #[test]
