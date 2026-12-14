@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-## [0.20.0] - 2026-12-14
+## [0.20.1] - 2026-12-14
 
 Unified model routing across agents, folder-boundary sandboxing by default, opt-in workspace memory, pasted secrets protection, and a redesigned **Chat · Work · Build** workspace.
 

@@ -6,15 +6,15 @@
 
 - [Overview](https://jamesarslan.github.io/eva-agent-workspace/index.md) explains the workflow, version boundaries and permissions.
 - [Install and run Eva](https://jamesarslan.github.io/eva-agent-workspace/guide/) covers macOS, Linux, Windows, Docker and source builds.
-- [Current release](https://github.com/jamesarslan/eva-agent-workspace/releases/latest) has the downloads and SHA256SUMS. The install guide covers v0.20.0.
-- [Released documentation](https://github.com/jamesarslan/eva-agent-workspace/tree/v0.20.0/docs) applies to that version.
+- [Current release](https://github.com/jamesarslan/eva-agent-workspace/releases/latest) has the downloads and SHA256SUMS. The install guide covers v0.20.1.
+- [Released documentation](https://github.com/jamesarslan/eva-agent-workspace/tree/v0.20.1/docs) applies to that version.
 - [Development source](https://github.com/jamesarslan/eva-agent-workspace) includes newer changes. Check the changelog before describing a feature as released.
 
 ## Workflow references on main
 
 - [Agent sign-ins & Model Router](https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/agent-sign-ins.md) covers unified model routing, shared API keys across agents, headless OAuth link relay, switching agents in Chat and keeping a Work session on one account. [First chat](https://jamesarslan.github.io/eva-agent-workspace/guide/#sign-ins) explains setup and what **Share and send** shares. [Try the switch](https://jamesarslan.github.io/eva-agent-workspace/#chat) with sample messages.
-- [Model connections](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.20.0/docs/model-connections.md) covers shared OpenRouter/OpenAI-compatible providers, local inference engines and **Review in Work**.
-- [Settings guide](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.20.0/docs/guide.md) and [starter templates](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.20.0/docs/templates.md#a-first-run-in-english-or-swedish) let you preview changes before connecting a model, manage opt-in workspace memory (with SSH remote folder browsing) and control pasted secret vaulting. [Try a start page change](https://jamesarslan.github.io/eva-agent-workspace/#settings) with `/settings` in English or Swedish.
+- [Model connections](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.20.1/docs/model-connections.md) covers shared OpenRouter/OpenAI-compatible providers, local inference engines and **Review in Work**.
+- [Settings guide](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.20.1/docs/guide.md) and [starter templates](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.20.1/docs/templates.md#a-first-run-in-english-or-swedish) let you preview changes before connecting a model, manage opt-in workspace memory (with SSH remote folder browsing) and control pasted secret vaulting. [Try a start page change](https://jamesarslan.github.io/eva-agent-workspace/#settings) with `/settings` in English or Swedish.
 - [Today](https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/today.md) covers the overview at `#/today` and the read-only `eva today` summary.
 - [Worked recipes](https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/recipes.md) walks through meeting actions, a regression test and release evidence.
 - [Build](https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/web.md#factories) describes repeatable checks and the proof ledger.
