@@ -1373,6 +1373,9 @@ function buildModelOrderPanel({
   });
   p.el.dataset.level = "work";
   p.el.dataset.orderChangeable = "true";
+  p.body.append(el("p", { class: "hint" },
+    "This order applies to Eva’s own replies. To choose a ChatGPT model or default sign-in, open ",
+    el("a", { attrs: { href: "#/models" }, text: "Models → Agent sign-ins" }), "."));
 
   if (loading && !data) {
     p.body.append(skeleton(3, "models"));

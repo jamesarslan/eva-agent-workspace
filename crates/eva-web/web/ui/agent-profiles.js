@@ -61,6 +61,47 @@ function problem(err, action) {
   return "Couldn’t confirm the result. Refresh the profiles and check the sign-in before trying again.";
 }
 
+async function chooseModel(scope, row, controls, trigger) {
+  trigger.disabled = true;
+  const box = actions();
+  const status = hint("Checking available models…");
+  status.setAttribute("role", "status");
+  const cancel = button("Cancel", () => {
+    box.remove();
+    trigger.disabled = false;
+    trigger.focus();
+  });
+  box.append(status, cancel);
+  controls.append(box);
+  const active = () => current(scope) && box.isConnected;
+  try {
+    const { models } = await post({ action: "models", id: row.id });
+    if (!active()) return;
+    if (!Array.isArray(models) || !models.length) throw new Error();
+    const select = el("select", { attrs: { "aria-label": "Model for " + row.label } });
+    select.style.maxWidth = "100%";
+    select.add(new Option("Codex default", ""));
+    for (const name of models) select.add(new Option(name, name));
+    select.value = models.includes(row.model) ? row.model : "";
+    status.textContent = row.model && !models.includes(row.model)
+      ? "Saved model unavailable. Choose a replacement." : "Use this model in Chat and Work.";
+    const save = button("Save", async () => {
+      save.disabled = select.disabled = cancel.disabled = true;
+      try {
+        await post({ action: "set_model", id: row.id, model: select.value });
+        if (active()) await load(scope, "Model saved.", false, row.id);
+      } catch (e) {
+        status.textContent = problem(e);
+        save.disabled = select.disabled = cancel.disabled = false;
+      }
+    }, "btn sm primary");
+    box.replaceChildren(status, select, save, cancel);
+    select.focus();
+  } catch (e) {
+    if (active()) status.textContent = "Couldn’t load models. Check this Codex sign-in and retry.";
+  }
+}
+
 // A closed dialog can still have a write or a cancellation in flight.
 function busy(scope, active) {
   scope.panel.el.inert = active;
@@ -85,7 +126,7 @@ async function load(scope, message = "", warning = false, focusId = "") {
     card.countNode.textContent = String(profiles.length);
     add.hidden = false;
     card.body.replaceChildren(el("p", { class: "model-account-intro",
-      text: "Use a subscription or OMP profile on Eva’s computer. Check verifies sign-in. Plan limits apply. OpenRouter API keys stay separate.",
+      text: "Choose a default for new chats and projects without a saved choice. Existing chats keep their account. Model order applies separately to Eva’s own replies. OpenRouter API keys stay separate. Plan limits apply.",
     }));
     if (message) {
       card.body.append(notice(warning ? "warn" : "info", message));
@@ -101,12 +142,27 @@ async function load(scope, message = "", warning = false, focusId = "") {
           controls.append(button("Sign in", () => signIn(scope, row), "btn sm primary"));
         }
         checkBtn.disabled = remove.disabled = Boolean(row.in_use);
+        if (row.agent === "codex" && ready(row)) {
+          const picker = button("Choose model", () => chooseModel(scope, row, controls, picker));
+          picker.disabled = Boolean(row.in_use);
+          controls.append(picker);
+        }
+        if (row.preferred || (ready(row) && row.chat_allowed !== false)) {
+          const prefer = button(row.preferred ? "Clear default" : "Make default", async () => {
+            prefer.disabled = true;
+            try {
+              await post({action: "prefer", id: row.id, enabled: !row.preferred});
+              await load(scope, row.preferred ? "Agent default restored." : "Default saved for new chats and projects.", false, row.id);
+            } catch (e) { await load(scope, problem(e), true, row.id); }
+          });
+          controls.append(prefer);
+        }
         controls.append(checkBtn, remove);
         if (row.id === focusId) next = row.in_use ? add : controls.firstElementChild;
         const state = row.state === "busy" ? "Busy" : row.in_use ? "In use" : ready(row) ? "Checked"
           : Object.hasOwn(states, row.state) ? states[row.state] : "Check needed";
         const account = agent === "omp" ? (row.existing && row.profile) : row.billing;
-        const meta = [name, account, row.existing ? "Existing sign-in" : "Separate profile"];
+        const meta = [name, row.preferred && "Default", row.agent === "codex" && (row.model || "Codex default model"), account, row.existing ? "Existing sign-in" : "Separate profile"];
         let detail = ready(row) ? "" : row.detail;
         if (row.state === "busy") detail = "This account is being updated. Refresh when it finishes.";
         else if (row.in_use) detail = "Finish the session to edit or remove this account.";

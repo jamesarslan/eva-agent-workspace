@@ -59,6 +59,12 @@ pub(crate) fn init(conn: &Connection) -> Result<()> {
         profile TEXT UNIQUE, fingerprint BLOB, state TEXT NOT NULL DEFAULT 'saved',
         checked_at TEXT, existing INTEGER NOT NULL DEFAULT 0
     );
+    CREATE TABLE IF NOT EXISTS agent_choices(
+        id TEXT PRIMARY KEY, model TEXT NOT NULL DEFAULT '', preferred INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS one_preferred_agent ON agent_choices(preferred) WHERE preferred=1;
+    CREATE TRIGGER IF NOT EXISTS delete_agent_choice AFTER DELETE ON agent_profiles
+    BEGIN DELETE FROM agent_choices WHERE id=OLD.id; END;
     CREATE UNIQUE INDEX IF NOT EXISTS unique_host_account ON agent_profiles(agent)
     WHERE existing=1 AND agent <> 'omp';",
     )
@@ -259,6 +265,12 @@ pub(crate) fn chat_allowed(db: &EvaDb, agent: &str) -> bool {
     }
 }
 
+fn choice(c: &Connection, id: &str) -> Result<(String, bool)> {
+    c.query_row("SELECT model,preferred FROM agent_choices WHERE id=?1", [id],
+        |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(|_| STORAGE)
+        .map(Option::unwrap_or_default)
+}
+
 pub(crate) fn list(cfg: &EvaConfig, db: &EvaDb, c: &Connection) -> Result<Vec<Value>> {
     let mut stmt = c
         .prepare(&format!("{SELECT} ORDER BY label COLLATE NOCASE,id"))
@@ -268,7 +280,11 @@ pub(crate) fn list(cfg: &EvaConfig, db: &EvaDb, c: &Connection) -> Result<Vec<Va
     for row in rows {
         let row = row.map_err(|_| STORAGE)?;
         if row.valid() {
-            out.push(row.public(cfg, db));
+            let mut view = row.public(cfg, db);
+            let (model, preferred) = choice(c, &row.id)?;
+            view["model"] = json!(model);
+            view["preferred"] = json!(preferred);
+            out.push(view);
         }
     }
     Ok(out)
@@ -469,6 +485,19 @@ impl Selected {
         }
         Ok(())
     }
+    // Scope --model to exec, before resume or the stdin marker.
+    pub(crate) fn apply_model(&self, args: &mut Vec<String>) -> Result<()> {
+        if self.row.agent == "codex" {
+            let (model, _) = choice(&conn(&self.db)?, &self.row.id)?;
+            if !model.is_empty() {
+                if !codex::valid_model(&model) || args.first().map(String::as_str) != Some("exec") {
+                    return Err(INVALID);
+                }
+                args.splice(1..1, ["--model".into(), model]);
+            }
+        }
+        Ok(())
+    }
     pub(crate) async fn recheck(&self) -> Result<()> {
         let row = lookup(&self.db, &self.row.id)?;
         if row.fingerprint != self.row.fingerprint || row.state != "ready" {
@@ -517,6 +546,9 @@ pub(crate) fn seed_test(db: &EvaDb, id: &str, agent: &str, provider: &str, ident
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    Models { id: String },
+    SetModel { id: String, model: String },
+    Prefer { id: String, enabled: bool },
     Add {
         agent: String,
         label: String,
@@ -542,10 +574,49 @@ enum Request {
     },
 }
 
+async fn profile_models(cfg: &EvaConfig, db: &EvaDb, row: &Row) -> Result<Vec<String>> {
+    if row.agent != "codex" || row.state != "ready" { return Err(MISSING); }
+    let bin = binary(cfg, "codex", None)?;
+    record(db, row, status::probe(db, row, &bin).await)?;
+    codex::models(row.command(db, &bin)?).await
+}
+
 async fn change(accounts: Arc<Accounts>, owner: String, action: Request) -> Result<Value> {
     let db = &accounts.db;
     let cfg = &accounts.cfg;
     let profile = match action {
+        Request::Prefer { id, enabled } => {
+            let row = lookup(db, &id)?;
+            if enabled && (row.state != "ready" || !chat_allowed(db, &row.agent)) {
+                return Err(MISSING);
+            }
+            let mut c = conn(db)?;
+            let tx = c.transaction().map_err(|_| STORAGE)?;
+            if enabled {
+                tx.execute("UPDATE agent_choices SET preferred=0 WHERE preferred=1", []).map_err(|_| STORAGE)?;
+            }
+            tx.execute("INSERT INTO agent_choices(id,preferred) SELECT id,?2 FROM agent_profiles WHERE id=?1
+                ON CONFLICT(id) DO UPDATE SET preferred=excluded.preferred", params![id,enabled]).map_err(|_| STORAGE)?;
+            tx.commit().map_err(|_| STORAGE)?;
+            row
+        }
+        Request::Models { id } => {
+            let _lease = Lease::claim(db, &id, true)?;
+            let row = lookup(db, &id)?;
+            let models = profile_models(cfg, db, &row).await?;
+            return Ok(json!({"models":models}));
+        }
+        Request::SetModel { id, model } => {
+            let _lease = Lease::claim(db, &id, true)?;
+            let row = lookup(db, &id)?;
+            if row.agent != "codex" || (!model.is_empty() &&
+                (!codex::valid_model(&model) || !profile_models(cfg, db, &row).await?.contains(&model))) {
+                return Err(INVALID);
+            }
+            conn(db)?.execute("INSERT INTO agent_choices(id,model) VALUES(?1,?2)
+                ON CONFLICT(id) DO UPDATE SET model=excluded.model", params![id,model]).map_err(|_| STORAGE)?;
+            row
+        }
         Request::Add {
             agent,
             label,

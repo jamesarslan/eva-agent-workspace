@@ -1316,10 +1316,11 @@ fn invoke_cli_once(
     on_delta: DeltaSink<'_>,
     cancel: &AtomicBool,
 ) -> Result<CliInvocationOutcome, String> {
-    let (argv, stdin_payload) = build_cli_command_args(engine, bin, mode, work_level, prompt);
+    let (mut argv, stdin_payload) = build_cli_command_args(engine, bin, mode, work_level, prompt);
     let mut cmd = Command::new(bin);
     if let Some(selected) = selected {
         selected.bind(&mut cmd)?;
+        selected.apply_model(&mut argv)?;
     }
     if cancel.load(Ordering::Relaxed) {
         return Err(STOPPED_ERR.to_string());

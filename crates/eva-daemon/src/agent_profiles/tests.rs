@@ -33,6 +33,49 @@ impl Drop for Scratch {
 }
 
 #[test]
+fn codex_model_is_scoped_to_exec_for_start_and_resume() {
+    let f = Scratch::new();
+    let db = &f.accounts.db;
+    let row = f.add("codex", "Design");
+    let selected = Selected {
+        db: db.clone(), bin: PathBuf::from("codex"), provider: "chatgpt".into(),
+        _lease: Lease::claim(db, &row.id, false).unwrap(), row,
+    };
+    let mut args = vec!["exec".into(), "--json".into(), "-".into()];
+    selected.apply_model(&mut args).unwrap();
+    assert_eq!(args.len(), 3);
+    conn(db).unwrap().execute("INSERT INTO agent_choices(id,model) VALUES(?1,'sample-model')", [selected.id()]).unwrap();
+    selected.apply_model(&mut args).unwrap();
+    assert_eq!(args, ["exec", "--model", "sample-model", "--json", "-"]);
+    let mut resume = vec!["exec".into(), "resume".into(), "sample".into(), "-".into()];
+    selected.apply_model(&mut resume).unwrap();
+    assert_eq!(resume, ["exec", "--model", "sample-model", "resume", "sample", "-"]);
+}
+
+#[tokio::test]
+async fn preferred_agent_switches_and_removal_clears_the_choice() {
+    let f = Scratch::new();
+    let db = &f.accounts.db;
+    let c = conn(db).unwrap();
+    let mut ids = Vec::new();
+    for label in ["Design", "Support"] {
+        let row = f.add("codex", label);
+        record(db, &row, status::subject("chatgpt", Some(label), None)).unwrap();
+        change(f.accounts.clone(), "owner".into(), Request::Prefer {
+            id: row.id.clone(), enabled: true
+        }).await.unwrap();
+        ids.push(row.id);
+    }
+    assert!(!choice(&c, &ids[0]).unwrap().1);
+    assert!(choice(&c, &ids[1]).unwrap().1);
+    assert!(change(f.accounts.clone(), "owner".into(), Request::SetModel {
+        id: ids[1].clone(), model: "--bad".into()
+    }).await.is_err());
+    change(f.accounts.clone(), "owner".into(), Request::Remove { id: ids[1].clone() }).await.unwrap();
+    assert_eq!(choice(&c, &ids[1]).unwrap(), (String::new(), false));
+}
+
+#[test]
 fn profile_checks_pin_an_identity_without_displaying_or_storing_it() {
     let f = Scratch::new();
     let db = &f.accounts.db;

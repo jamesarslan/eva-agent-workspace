@@ -20,6 +20,12 @@ On a new installation with a checked account and no available native model, Chat
 
 Eva runs the agent's own tool. A named profile selects that tool and its account. The provider controls plan eligibility, billing, model availability and limits. OMP uses its own profile settings. A successful check doesn't guarantee a particular model or remaining quota. A connected OpenRouter API key is a [separate Work option](model-connections.md).
 
+## Choose a model and a default
+
+In **Models → Agent sign-ins**, choose **Choose model** beside a checked Codex account. Eva asks the installed Codex app-server for the models it offers. Select one and save, or select **Codex default** to return control to Codex. The choice applies when Eva launches Codex for that profile in Chat and Work. Eva leaves your standalone Codex settings alone. Availability and plan limits can change.
+
+**Make default** selects the sign-in for new chats and Work projects without a remembered choice. **Clear default** restores normal agent selection. This is separate from **Who answers** and the model order used by Eva’s own router. Changing the default does not move earlier messages or retry a request through a different subscription.
+
 ## Switch in Chat
 
 Choose the agent and account below the draft. The choice applies when you send. It doesn't change your computer's default. To test, open a new chat, write `My example color is teal.` and wait for an answer. Switch accounts, ask `What color did I name?` and read the review.

@@ -3670,7 +3670,7 @@ export function renderChat(
       select.append(el("optgroup", { label: "Chat · Signed-in accounts" },
         choices.map(p => el("option", {
           value: p.id, text: (offerAgent ? ENGINE_FALLBACK_LABELS[p.agent] + " · " : "") +
-            p.label + (p.state === "busy" ? " (busy)" :
+            p.label + (p.model ? " · " + p.model : "") + (p.state === "busy" ? " (busy)" :
             p.state === "claude_update" ? " (check version)" : !checkedSignIn(p) ? " (check sign-in)" :
             !chatSignIn(p) ? " (unavailable in Chat)" : ""),
           selected: chatProfile === p.id, disabled: !chatSignIn(p),

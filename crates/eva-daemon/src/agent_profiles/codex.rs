@@ -110,6 +110,34 @@ pub(super) async fn status(cmd: Command) -> Result<Identity> {
     Client::start(cmd).await?.read().await
 }
 
+pub(super) fn valid_model(id: &str) -> bool {
+    id.len() <= 128 && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && id.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.:".contains(&c))
+}
+
+pub(super) async fn models(cmd: Command) -> Result<Vec<String>> {
+    timeout(START, async {
+        let mut client = Client::start(cmd).await?;
+        let mut cursor = Value::Null;
+        let mut models = Vec::new();
+        for id in 3..35 {
+            let result = client.request(id, "model/list", json!({
+                "cursor": cursor, "limit": 25, "includeHidden": false
+            })).await?;
+            for row in result["data"].as_array().ok_or(LOGIN_FAILED)? {
+                let Some(name) = row["model"].as_str().or_else(||row["id"].as_str()) else {continue};
+                if row["hidden"] != true && valid_model(name) && !models.iter().any(|m| m == name) {
+                    models.push(name.to_owned());
+                }
+            }
+            cursor = result["nextCursor"].clone();
+            if cursor.is_null() || cursor == "" { return Ok(models); }
+            if !cursor.is_string() { return Err(LOGIN_FAILED); }
+        }
+        Err(LOGIN_FAILED)
+    }).await.map_err(|_| TIMEOUT)?
+}
+
 fn challenge(v: &Value, device: bool) -> Result<Value> {
     let kind = if device {
         "chatgptDeviceCode"

@@ -1217,7 +1217,7 @@ fn git_for(project_id: &str) -> (Value, Value) {
 fn work_level_json(level: &str) -> Value {
     let tagline = match level {
         "safe" => "Eva only reads and asks before every change.",
-        "turbo" => "Eva never asks before changing or deleting anything.",
+        "turbo" => "workers can change or delete files without asking. Work sessions and agents may still ask.",
         _ => "Eva works, and stops at risky steps.",
     };
     json!({ "level": level, "title": level_title(level), "tagline": tagline })

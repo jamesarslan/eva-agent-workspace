@@ -9123,7 +9123,7 @@ fn work_level_ui_uses_daemon_route_names_and_plain_words() {
     let html = read("index.html");
     assert!(html.contains("id=\"work-level-banner\""));
     assert!(html.contains(
-        "This computer is in Turbo: Eva never asks before changing or deleting anything."
+        "This computer is in Turbo: workers can change or delete files without asking. Work sessions and agents may still ask."
     ));
     for path in [
         "ui/view-settings.js",

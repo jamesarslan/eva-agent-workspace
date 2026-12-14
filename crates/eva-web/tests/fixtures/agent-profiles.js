@@ -63,6 +63,9 @@
     sent.push(body);
     const target = rows.find(p => p.id === body.id);
     switch (body.action) {
+      case "models": return json({models: ["sample-model"]});
+      case "set_model": codex.model = body.model; return json({profile: codex});
+      case "prefer": codex.preferred = body.enabled; return json({profile: codex});
       case "add": {
         const profile = result(body.agent, body.label, rows.length + 1, body.existing);
         if (body.agent === "omp") profile.profile = body.profile || (body.existing ? "default" : "eva-" + profile.id.slice(3));
@@ -199,6 +202,17 @@
     await wait(() => settled() && row("Studio").innerText.includes("Checked"), "poll and finish");
     check(polls === 2 && !cancelled.includes(requestId()), "wrong poll or completion");
     noChallenge();
+    btn(row("Studio"), "Choose model").click();
+    await wait(() => row("Studio").querySelector("select"), "catalog");
+    const picker = row("Studio").querySelector("select");
+    picker.value = "sample-model";
+    noOverflow();
+    btn(row("Studio"), "Save").click();
+    await wait(() => settled() && row("Studio").innerText.includes("sample-model"), "saved model");
+    btn(row("Studio"), "Make default").click();
+    await wait(() => settled() && btn(row("Studio"), "Clear default"), "preferred account");
+    btn(row("Studio"), "Clear default").click();
+    await wait(() => settled() && btn(row("Studio"), "Make default"), "restore default");
     codex.ready = false;
     codex.state = "sign_in";
     card().querySelector('[aria-label="Refresh agent sign-ins"]').click();

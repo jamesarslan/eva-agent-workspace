@@ -114,7 +114,9 @@ pub(super) fn command(
         if live.harness == HarnessKind::Omp {
             cmd.arg("--no-extensions");
         }
-        cmd.args(args)
+        let mut launch_args = args.to_vec();
+        selected.apply_model(&mut launch_args)?;
+        cmd.args(launch_args)
             .current_dir(&live.cwd)
             .env(eva_worklevel::STARTED_BY_EVA_ENV, "1")
             .env("EVA_WORK_LEVEL", level.as_str());

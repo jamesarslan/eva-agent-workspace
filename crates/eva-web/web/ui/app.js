@@ -6767,9 +6767,11 @@ function chatDestination() {
   const rows = state.chatNewDraft ? [] : state.chatMessages;
   const prev = rows.findLast(m => m.sender === "user");
   const connected = Array.isArray(state.chatAccounts?.vendor_profiles) || healthHasFeature("agent_profiles");
-  const agent = state.chatTarget?.agent || prev?.route_engine || (!connected && state.chatLegacyAgent) || state.chatEngine ||
+  const preferred = !rows.length && !state.chatTarget && !state.chatConnection
+    ? signIns(state.chatAccounts).find(r => r.preferred) : null;
+  const agent = state.chatTarget?.agent || prev?.route_engine || preferred?.agent || (!connected && state.chatLegacyAgent) || state.chatEngine ||
     state.harnessData?.chat_engine || "harness";
-  const profile = state.chatTarget?.profile ?? prev?.route_profile ?? "";
+  const profile = state.chatTarget?.profile ?? prev?.route_profile ?? preferred?.id ?? "";
   const guarded = Boolean(profile || prev?.route_profile || (connected && (state.chatTarget || prev?.route_engine)));
   const review = Boolean(guarded && rows.length &&
     (prev?.route_engine !== agent || (prev?.route_profile || "") !== profile));

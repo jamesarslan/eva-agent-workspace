@@ -1362,7 +1362,7 @@ function workConnectionPicker({ report, harness, value, trust, conflict, onChang
       const source = row.existing ? "linked" : "separate";
       return el("option", {
         value: row.id, disabled: Boolean(issue),
-        text: row.label + " · " + source + (row.state === "busy" ? " (busy)" :
+        text: row.label + (row.model ? " · " + row.model : "") + " · " + source + (row.state === "busy" ? " (busy)" :
           row.state === "claude_update" ? " (check version)" : issue ? " (needs attention)" : ""),
       });
     })));
@@ -1412,7 +1412,10 @@ async function handleQuickStart(project) {
   renderHubIntoSlots();
   try {
     const payload = { project_id: project.id };
-    const profile = project.last_profile;
+    const preferred = signIns(state.presets).find(row => row.preferred);
+    const profile = project.last_profile || (preferred && {
+      harness: preferred.agent, model_connection: preferred.id, preset: "default",
+    });
     if (supportsAccounts(state.presets)) payload.model_connection = "";
     if (profile?.model_connection) {
       const report = await fetchModelConnections().catch(() => null);
@@ -1495,11 +1498,13 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   const initProj = findProject();
   const initProf = options || choice?.sourceProfile || initProj?.last_profile;
 
-  const defaultHarness = () => state.presets?.preferred_harness === "eva" ? "eva" : "omp";
+  const preferred = () => signIns(state.presets).find(row => row.preferred);
+  const defaultHarness = () => preferred()?.agent || fallbackHarness();
+  const fallbackHarness = () => state.presets?.preferred_harness === "eva" ? "eva" : "omp";
   let selectedHarness = String(options?.harness || choice?.harness || initProf?.harness || defaultHarness()).toLowerCase();
   let modelTouched = Boolean(options || choice);
   let selectedPreset = initProf?.harness === selectedHarness ? String(initProf.preset || "") : "";
-  let connection = options?.model_connection ?? choice?.model_connection ?? initProf?.model_connection ?? "";
+  let connection = options?.model_connection ?? choice?.model_connection ?? initProf?.model_connection ?? (!initProf && !choice ? preferred()?.id : null) ?? "";
   let connectionReport = state.presets;
   let explicitDefault = false;
   let refreshing = true;
@@ -1533,7 +1538,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
           modelTouched = Boolean(choice);
           selectedHarness = String(choice?.harness || profile.harness || defaultHarness()).toLowerCase();
           selectedPreset = profile.harness === selectedHarness ? String(profile.preset || "") : "";
-          connection = choice?.model_connection ?? profile.model_connection ?? "";
+          connection = choice?.model_connection ?? profile.model_connection ?? (!profile.harness && !choice ? preferred()?.id : null) ?? "";
           explicitDefault = false;
           savedTrust = String(profile.trust_mode || "").toLowerCase();
           advisorCheck.checked = advisor = Boolean(profile.advisor);
@@ -2057,6 +2062,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       state.presets = res;
       if (!modelTouched && !findProject()?.last_profile?.harness) {
         selectedHarness = defaultHarness();
+        connection = preferred()?.id || "";
         selectedPreset = "";
         syncHarnessButtons();
       }
