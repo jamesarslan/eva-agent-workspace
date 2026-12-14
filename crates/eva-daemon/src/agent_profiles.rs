@@ -356,7 +356,7 @@ pub(crate) fn in_use(db: &EvaDb, id: &str) -> bool {
     native::profile_guard(&db.data_dir(), id, true).is_err()
 }
 struct Lease {
-    _guard: std::fs::File,
+    _guard: native::ProfileGuard,
 }
 impl Lease {
     fn claim(db: &EvaDb, id: &str, edit: bool) -> Result<Self> {

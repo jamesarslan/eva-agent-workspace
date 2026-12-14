@@ -125,10 +125,24 @@ pub fn profile_dir(root: &Path, id: &str, create: bool) -> Result<PathBuf, &'sta
     Ok(dir)
 }
 
+/// An independent lock for one operation. Only this guard owns the lease.
+#[derive(Debug)]
+#[must_use]
+pub struct ProfileGuard(fs::File);
+
+impl Drop for ProfileGuard {
+    fn drop(&mut self) {
+        // A concurrent fork may keep a duplicate descriptor until exec. Closing
+        // just our handle would let an unrelated child prolong the old lock.
+        // The OS still closes our handle on error or process exit.
+        let _ = self.0.unlock();
+    }
+}
+
 /// A separate terminal and a daemon can both use a local profile. Keep the
 /// returned handle for the entire invocation. The lock is released by the OS
 /// if the process exits, so cancelling a sign-in never leaves a stale flag.
-pub fn profile_guard(root: &Path, id: &str, exclusive: bool) -> Result<fs::File, &'static str> {
+pub fn profile_guard(root: &Path, id: &str, exclusive: bool) -> Result<ProfileGuard, &'static str> {
     if !valid_id(id) || !root.is_absolute() {
         return Err(INVALID);
     }
@@ -179,7 +193,7 @@ pub fn profile_guard(root: &Path, id: &str, exclusive: bool) -> Result<fs::File,
         file.try_lock_shared()
     };
     lock.map_err(|_| "This account is in use. Finish the running session or sign-in first.")?;
-    Ok(file)
+    Ok(ProfileGuard(file))
 }
 
 /// Compare installations without exposing an executable path to a web client.
@@ -429,6 +443,27 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["--profile", &name, "login"]
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn profile_lease_ends_even_while_a_child_holds_a_duplicate_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        profile_dir(root, A, true).unwrap();
+        // A concurrent process launch can inherit the open file description
+        // until exec. Keep a duplicate alive to reproduce that window exactly.
+        for edit in [false, true] {
+            let guard = profile_guard(root, A, edit).unwrap();
+            let inherited = guard.0.try_clone().unwrap();
+            assert!(profile_guard(root, A, true).is_err());
+            drop(guard);
+            let next = profile_guard(root, A, true).expect("a finished operation releases its lease");
+            drop(inherited);
+            assert!(profile_guard(root, A, false).is_err());
+            drop(next);
+            assert!(profile_guard(root, A, false).is_ok());
+        }
     }
 
     #[test]
