@@ -12,7 +12,12 @@ import {
   needsAttention,
   runChipKind,
   runMarkState,
+  runGuardReview,
+  runPaused,
+  runQueued,
+  runStageState,
   runStateLabel,
+  runWantsReply,
   shortRunTitle,
 } from "./dom.js";
 import {
@@ -30,7 +35,7 @@ import { formatNonHttpTarget, renderMarkdown } from "./markdown.js";
 
 const FILTERS = [
   { id: "all", label: "All" },
-  { id: "active", label: "Active" },
+  { id: "active", label: "Open" },
   { id: "attention", label: "Needs attention" },
   { id: "finished", label: "Finished" },
 ];
@@ -569,6 +574,10 @@ function stageMarkState(stageState) {
 
 function stageStateWords(stageState) {
   switch (stageState) {
+    case "queued":
+      return "Queued";
+    case "paused":
+      return "Paused";
     case "done":
       return "Done";
     case "running":
@@ -634,17 +643,18 @@ function buildTimelinePanel(run) {
 
   const list = el("ol", { class: "timeline" });
   for (const stage of stages) {
+    const state = runStageState(run, stage.state);
     const failed = stage.state === "failed";
     const metaParts = [];
     if (typeof stage.seconds === "number") metaParts.push(formatDuration(stage.seconds));
     if (stage.model) metaParts.push(friendlyWorkerName(stage.model));
-    const detail = stageDetailText(run, stage);
+    const detail = state === stage.state ? stageDetailText(run, stage) : "";
 
     list.append(
       el(
         "li",
         { class: "stage-item" + (failed ? " is-failed" : "") },
-        el("div", { class: "stage-mark-col" }, mark(stageMarkState(stage.state))),
+        el("div", { class: "stage-mark-col" }, mark(stageMarkState(state))),
         el(
           "div",
           null,
@@ -652,7 +662,7 @@ function buildTimelinePanel(run) {
             "div",
             null,
             el("span", { class: "stage-title", text: stage.title || stage.id || "Stage" }),
-            el("span", { class: "stage-state", text: stageStateWords(stage.state) }),
+            el("span", { class: "stage-state", text: stageStateWords(state) }),
           ),
           detail ? el("div", { class: "stage-detail", text: detail }) : null,
         ),
@@ -935,7 +945,7 @@ function buildChecksPanel(run) {
 // What a waiting run wrote for its owner: the plan, and any questions it has.
 function buildPlanPanel(run) {
   const plan = run.plan;
-  if (run.state !== "waiting" || !plan || typeof plan.text !== "string" || !plan.text.trim()) return null;
+  if (!runWantsReply(run) || !plan || typeof plan.text !== "string" || !plan.text.trim()) return null;
   const p = panel("Plan and questions", { id: "run-plan-panel" });
   const body = el("div", { class: "result-body md-body" });
   body.append(renderMarkdown(plan.text));
@@ -976,6 +986,9 @@ function buildReplyPanel(run, reply, { onInput, onSend, onAskExecute, onCancelEx
         },
       },
     },
+    reply.changed
+      ? el("div", { class: "field", id: "run-reply-note" }, notice("warn", "The request changed. Check the new question and your saved draft before replying."))
+      : null,
     reply.error && !textErr
       ? el("div", { class: "field", id: "run-reply-error" }, notice("danger", reply.error, { title: "Your reply was not sent" }))
       : null,
@@ -1002,7 +1015,7 @@ function buildReplyPanel(run, reply, { onInput, onSend, onAskExecute, onCancelEx
       el("small", {
         class: "hint",
         id: "run-reply-hint",
-        text: "Reply: the agent reads your answer and comes back with a new plan, without changing anything. Reply and do it: the agent goes ahead and makes the changes.",
+        text: "Reply sends feedback. A plan review asks for a revision. Other runs may continue work. Reply and do it asks the agent to make the changes.",
       }),
     ),
   );
@@ -1015,7 +1028,7 @@ function buildReplyPanel(run, reply, { onInput, onSend, onAskExecute, onCancelEx
         el("p", {
           class: "run-reply-confirm-text",
           id: "run-reply-confirm-text",
-          text: "The agent will read your reply and then make the changes, without asking again. Go ahead?",
+          text: "Ask the agent to make the changes using this reply?",
         }),
         el(
           "div",
@@ -1146,7 +1159,7 @@ function buildRunQuestionsPanel(
     onReply = null,
   } = {},
 ) {
-  if (!run || run.state !== "waiting") return null;
+  if (!runWantsReply(run) || run.machine) return null;
   const batches = runQuestionBatches(run);
   if (!batches.length) return null;
   const p = panel("Clarifying questions", { id: "run-questions-panel" });
@@ -1235,6 +1248,7 @@ export function renderRunDetail(
 
   const held = isHeldBack(run);
   const stateLabel = runStateLabel(run);
+  const stoppedProgress = runPaused(run) || runQueued(run);
 
   const head = el(
     "div",
@@ -1250,7 +1264,7 @@ export function renderRunDetail(
         run.verification && run.verification.label
           ? chip(run.verification.label, verificationChipKind(run.verification))
           : null,
-        run.stage && run.stage.title
+        !stoppedProgress && run.stage && run.stage.title
           ? chip("Stage: " + run.stage.title)
           : null,
       ),
@@ -1259,11 +1273,13 @@ export function renderRunDetail(
   page.append(head);
 
   // A run on another machine is answered there; this box talks to the Workbench on this computer.
-  const canReply = Boolean(reply) && !held && run.state === "waiting" && !run.machine;
+  const canReply = Boolean(reply) && runWantsReply(run) && !run.machine;
   const replySent = Boolean(reply) && reply.sentRunId === run.id && (run.state !== "waiting" || replyStillOnItsWay(run, reply));
   const showReplyBox = canReply && !replySent;
 
-  if (replySent && Date.now() - (reply.sentAt || 0) < 60000) {
+  if (stoppedProgress || runGuardReview(run)) {
+    page.append(el("div", { class: "field" }, notice(runQueued(run) ? "info" : "warn", currentActivity(run))));
+  } else if (replySent && Date.now() - (reply.sentAt || 0) < 60000) {
     page.append(
       el(
         "div",
@@ -1271,8 +1287,8 @@ export function renderRunDetail(
         notice(
           "ok",
           reply.sentExecute
-            ? "The agent has your reply and is going ahead with the changes. It can take a moment before this page shows it."
-            : "The agent has your reply and will come back with a new plan. It can take a moment before this page shows it.",
+            ? "The agent was asked to make the changes. Check progress here."
+            : "The agent will use your reply within its current instructions. Check progress here.",
           { title: "Reply sent" },
         ),
       ),
@@ -1286,9 +1302,7 @@ export function renderRunDetail(
       ),
     );
   } else if (run.state === "waiting") {
-    const waitingText =
-      (run.needs && run.needs.summary) ||
-      "This run paused and is waiting for your approval or reply.";
+    const waitingText = currentActivity(run);
     const jump = showReplyBox
       ? [
           el("button", {
@@ -1312,13 +1326,13 @@ export function renderRunDetail(
       el(
         "div",
         { class: "field" },
-        notice("warn", waitingText, { title: "Waiting for you", actions: jump }),
+        notice("warn", waitingText, { title: stateLabel, actions: jump }),
       ),
     );
   }
 
   if (
-    (run.state === "running" || run.state === "waiting") &&
+    !stoppedProgress && (run.state === "running" || run.state === "waiting") &&
     typeof run.progress_pct === "number"
   ) {
     const pct = Math.max(0, Math.min(100, Math.round(run.progress_pct)));
@@ -1346,7 +1360,7 @@ export function renderRunDetail(
     onToggleExpand: onToggleTask,
   });
   const timelinePanel = buildTimelinePanel(run);
-  const livePanel = run.live ? buildLiveStepsPanel(run) : null;
+  const livePanel = run.live && !stoppedProgress ? buildLiveStepsPanel(run) : null;
   const resultPanel = buildResultPanel(run);
 
   const replyPanel = showReplyBox
@@ -1361,7 +1375,7 @@ export function renderRunDetail(
   // A waiting run has no result yet; what it wrote for its owner stands in that place, with the
   // reply box right under it.
   const planPanel = buildPlanPanel(run);
-  const questionsPanel = buildRunQuestionsPanel(run, {
+  const questionsPanel = showReplyBox ? buildRunQuestionsPanel(run, {
     questionDrafts,
     submittingQuestionId,
     questionErrors,
@@ -1369,7 +1383,7 @@ export function renderRunDetail(
     onSubmitRunQuestions,
     onReplyInput,
     onReply,
-  });
+  }) : null;
 
   const mainCol = el(
     "div",

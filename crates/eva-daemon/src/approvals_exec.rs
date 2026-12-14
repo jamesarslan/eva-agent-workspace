@@ -1227,10 +1227,12 @@ pub fn check_run(cfg: &EvaConfig, card: &ApprovalCard) -> Value {
         Some(r) => {
             let status = r["status"].as_str().unwrap_or("").to_string();
             let stage = r["stage_label"].as_str().unwrap_or("").to_string();
-            let still_waiting = matches!(status.as_str(), "awaiting_approval" | "pending_approval" | "needs_approval" | "paused")
-                || matches!(stage.to_uppercase().as_str(), "AWAITING_APPROVAL" | "PENDING_APPROVAL");
+            // A stale stage label or generic pause cannot confirm a pending decision.
+            let still_waiting = matches!(status.as_str(), "awaiting_approval" | "pending_approval" | "needs_approval");
             let detail = if still_waiting {
-                format!("Run {run} is still waiting for approval ({status}). The command most likely did not take effect; running it again is reasonable.")
+                format!("Run {run} is waiting for approval. Check the current request before deciding again.")
+            } else if matches!(status.as_str(), "" | "paused" | "queued") {
+                format!("Run {run} does not confirm an approval request. Check Workbench before deciding what to do.")
             } else {
                 format!("Run {run} is now {status}{}. If that matches the decision, mark it as done.", if stage.is_empty() { String::new() } else { format!(" (stage {stage})") })
             };

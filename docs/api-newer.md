@@ -1735,13 +1735,26 @@ On success the answer is the usual decision answer. Its `card` already shows the
 
 Feature flag: `run_reply`.
 
-A run that waits for its owner (`state` is `waiting`) carries what the agent wrote in `GET /api/runs/{id}`:
+Use the raw Workbench `status` on list and detail rows to decide what to show. The older `state` groups remain compatible. In `GET /api/overview`, `runs.running` includes the `runs.queued` subset and `runs.waiting` includes the `runs.paused` subset. These counts cover the full snapshot, even when `active` shows only five runs. Subtract each subset once for the exact counts. Older servers can omit the subsets. If `available` is false the counts are unavailable.
+
+| Workbench status | State | Next step |
+| --- | --- | --- |
+| `queued` | `running` | Queued. No live activity or reply prompt. |
+| `paused` | `waiting` | Paused. A previous question or plan does not establish a current request. |
+| `needs_input` | `waiting` | Review the question before replying. |
+| `awaiting_approval` | `waiting` | Review the decision. A plan may take feedback. A safety finding needs separate approval. |
+
+For a safety finding (`stage.id` is `guardrails`), review `wb status <run-id>` or `wb inbox` on the Eva host. A linked pending card is identified by `needs.approval_id`. Check the current finding before using that card or choosing `wb approve <run-id>` or `wb reject <run-id>`. The reply endpoint refuses this decision even with `execute: true`.
+
+A run that accepts a reply carries what the agent wrote in `GET /api/runs/{id}`:
 
 ```json
-{ "run": { "id": "run-20261203-150000-c3d4", "state": "waiting", "plan": { "text": "## Plan\n1. ...", "truncated": false } } }
+{ "run": { "id": "run-20261203-150000-c3d4", "status": "awaiting_approval", "state": "waiting", "plan": { "text": "## Plan\n1. ...", "truncated": false } } }
 ```
 
-`plan` is `null` for a run that is not waiting, and for one that has written nothing yet. The run list does not carry it.
+`plan` is `null` if a run does not take a reply or has written nothing yet. The run list does not carry it.
+
+When `needs.separate_review` is true the decision requires a dedicated review even if the stage is absent. A replyable detail can include an opaque `reply_revision`. Read it again after a change. Older hosts may omit both fields.
 
 ### `POST /api/runs/{id}/reply`
 
@@ -1754,10 +1767,11 @@ Content-Type: application/json
 ```
 
 - `text`: the reply, at most 8000 characters.
-- `execute`: `false` (the default) for another round in which the agent answers and changes nothing; `true` to tell the agent to go ahead and make the changes.
+- `expected_reply_revision` is optional for older clients. Send the value from the reviewed detail when available. A changed question returns HTTP 409 with `request_changed`. Refresh and ask the user to review before sending again. The host checks the revision before dispatch. The check and the worker command are separate operations.
+- `execute` defaults to `false`, which sends feedback. In an explain-loop plan review this requests another plan. In other workflows a reply may continue the work. Set `true` only to explicitly proceed.
 - `dot_id` (optional): the assistant whose capability is checked, as for `POST /api/wb/launch`. `eva` when left out.
 
-Eva looks the run up with `wb status <id> --json`, refuses unless it is waiting, and then runs `wb reply <id> -- <text>` (with `-x` before the `--` when `execute` is true). The arguments are passed one by one, never through a shell, and everything after `--` is text to `wb`, so a reply that starts with `-x` is not read as an option. A run that is not waiting is refused because `wb` treats a reply to a finished or stopped run as "do it now".
+Eva looks the run up with `wb status <id> --json`, checks whether it currently accepts replies, and then runs `wb reply <id> -- <text>` (with `-x` before the `--` when `execute` is true). The arguments are passed one by one, never through a shell, and everything after `--` is text to `wb`, so a reply that starts with `-x` is not read as an option. A run that is not waiting is refused because `wb` treats a reply to a finished or stopped run as "do it now".
 
 Response (`200 OK`):
 
@@ -1774,7 +1788,7 @@ Response (`200 OK`):
 | `422` | `empty_reply` | `text` is empty. |
 | `422` | `reply_too_long` | `text` has more than 8000 characters. |
 | `404` | `not_found` | There is no run with that id on this computer. |
-| `409` | `not_waiting` | The run is working, finished or stopped. |
+| `409` | `not_waiting` | Workbench did not report a current request for a reply, or the run needs a separate safety decision. |
 | `503` | `wb_unavailable` | `wb` could not be started. |
 | `502` | `wb_failed` | `wb` refused the reply; `error` carries what it said. |
 | `504` | `wb_timeout` | `wb` did not answer in time; the reply may or may not have arrived. |

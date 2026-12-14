@@ -327,8 +327,8 @@ export function fetchRuns(scope = "all", limit = 100, machine = "") {
   return request("/api/runs?" + params.toString());
 }
 
-export function fetchRunDetail(id) {
-  return request("/api/runs/" + encodeURIComponent(id));
+export function fetchRunDetail(id, { signal } = {}) {
+  return request("/api/runs/" + encodeURIComponent(id), { signal });
 }
 
 // Starts a run in a folder on the server. `dotId` names the assistant whose permission to start
@@ -341,10 +341,10 @@ export function startRun({ dotId = "eva", repo, profile, workflow, task }) {
 }
 
 // Answers a run that waits for its owner. With `execute` the agent goes ahead and makes the changes.
-export function replyToRun(id, text, { execute = false, dotId = "eva" } = {}) {
+export function replyToRun(id, text, { execute = false, dotId = "eva", revision } = {}) {
   return request("/api/runs/" + encodeURIComponent(id) + "/reply", {
     method: "POST",
-    body: { text, execute: Boolean(execute), dot_id: dotId },
+    body: { text, execute: Boolean(execute), dot_id: dotId, expected_reply_revision: revision },
   });
 }
 

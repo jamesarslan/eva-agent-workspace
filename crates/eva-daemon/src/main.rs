@@ -561,7 +561,7 @@ async fn api_overview(State(st): State<AppState>, headers: HeaderMap) -> impl In
     let (rcfg, rdb) = (Arc::clone(&st.cfg), st.db.clone());
     let runs = tokio::task::spawn_blocking(move || runs::overview_block(&rcfg, &rdb))
         .await
-        .unwrap_or_else(|_| json!({ "available": false, "active": [], "waiting": 0, "running": 0, "recent": [] }));
+        .unwrap_or_else(|_| json!({ "available": false, "active": [], "waiting": 0, "running": 0, "queued": 0, "paused": 0, "recent": [] }));
 
     Json(json!({
         "version": VERSION,
@@ -2979,13 +2979,35 @@ mod tests {
             assert_eq!((code, body["code"].as_str()), (409, Some("not_waiting")), "{body}");
             let (code, body) = reply("run-20261203-000000-zzzz", json!({ "text": "hello" }));
             assert_eq!((code, body["code"].as_str()), (404, Some("not_found")), "{body}");
+            // A stale plan in the UI is not permission to answer a pause or approve a safety finding.
+            let detail = d2.join("detail_waiting.json");
+            let plan = std::fs::read(&detail).unwrap();
+            let (code, current) = call("GET", &format!("/api/runs/{WAITING_ID}"), true, None);
+            assert_eq!(code, 200);
+            let revision = current["run"]["reply_revision"].as_str().expect("waiting plan revision");
+            assert_eq!(revision.len(), 64);
+            // Same run, stage, timestamp and status, but the question has changed.
+            let mut revised: Value = serde_json::from_slice(&plan).unwrap();
+            revised["plan_preview"] = json!("Choose a different migration step");
+            std::fs::write(&detail, revised.to_string()).unwrap();
+            for execute in [false, true] {
+                let (code, body) = reply(WAITING_ID, json!({"text":"Go ahead", "execute":execute, "expected_reply_revision":revision}));
+                assert_eq!((code, body["code"].as_str()), (409, Some("request_changed")), "{body}");
+            }
+            for (status, stage) in [("queued", "build"), ("paused", "spec_review"), ("awaiting_approval", "guardrails")] {
+                let row = json!({"instance": {"instance_id":WAITING_ID, "status":status, "stage_id":stage}});
+                std::fs::write(&detail, row.to_string()).unwrap();
+                let (code, body) = reply(WAITING_ID, json!({"text":"Update the plan", "execute":true}));
+                assert_eq!((code, body["code"].as_str()), (409, Some("not_waiting")), "{body}");
+            }
+            std::fs::write(detail, plan).unwrap();
             assert_eq!(args("reply"), "", "a refused reply must not reach wb");
 
             let (code, body) = reply(WAITING_ID, json!({ "text": "  -x please also update the docs  ", "execute": false }));
             assert_eq!(code, 200, "{body}");
             assert_eq!(body, json!({ "ok": true, "run_id": WAITING_ID, "execute": false, "output": format!("Iterating explain-loop on {WAITING_ID} in background (pid=4242).") }));
             assert_eq!(args("reply"), format!("4\nreply\n{WAITING_ID}\n--\n-x please also update the docs\n"));
-            let (code, body) = reply(WAITING_ID, json!({ "text": "Yes, go ahead.", "execute": true, "dot_id": "forge" }));
+            let (code, body) = reply(WAITING_ID, json!({ "text": "Yes, go ahead.", "execute": true, "dot_id": "forge", "expected_reply_revision":revision }));
             assert_eq!((code, body["execute"].as_bool()), (200, Some(true)), "{body}");
             assert_eq!(args("reply"), format!("5\nreply\n{WAITING_ID}\n-x\n--\nYes, go ahead.\n"));
         })

@@ -9,6 +9,9 @@ import {
   friendlyWorkerName,
   isHeldBack,
   needsAttention,
+  runGuardReview,
+  runPaused,
+  runWantsReply,
 } from "./dom.js";
 import { chatSignIn, checkedSignIn, hasSignIns, modelConnectionPicker, signIns, usesSignIns } from "./model-connections.js";
 import { isSettingsCommand } from "./settings-guide.js";
@@ -676,11 +679,13 @@ export function buildThreadsPanelContent({
 
 function attentionSummaryText(runs) {
   const list = Array.isArray(runs) ? runs : [];
-  const waiting = list.filter((r) => r.state === "waiting").length;
+  const waiting = list.filter(r => runWantsReply(r) || runGuardReview(r)).length;
+  const paused = list.filter(runPaused).length;
   const held = list.filter(isHeldBack).length;
   const failed = list.filter((r) => r.state === "failed" && !isHeldBack(r)).length;
   const parts = [];
   if (waiting) parts.push(waiting === 1 ? "1 waiting for you" : waiting + " waiting for you");
+  if (paused) parts.push(paused + " paused");
   if (held) parts.push(held === 1 ? "1 held back" : held + " held back");
   if (failed) parts.push(failed === 1 ? "1 failed" : failed + " failed");
   if (!parts.length) return "";

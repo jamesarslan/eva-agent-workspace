@@ -9,6 +9,8 @@ const CORAL = "#d4554c";
 const STATUS = {
   active: ["#92efc7", "#176d60"],
   waiting: ["#ffd76c", "#804127"],
+  queued: ["#cddbf1", "#374962"],
+  paused: ["#d9baf9", "#5a3978"],
   done: ["#a0e9fe", "#1a526a"],
   failed: ["#ff9286", "#7d2d3e"],
   idle: ["#e1e6e5", "#52596e"],
@@ -309,8 +311,20 @@ function badge(p, x, y, state, time) {
       const height = 3 + (time + i * 2) % 6;
       box(x + i * 4 - 5, y + 4 - height, 2, height, dark);
     }
-  } else if (state === "waiting") {
+  } else if (state === "queued") {
+    // Clock hands distinguish this desk from the idle ellipsis.
+    box(x - 1, y - 4, 2, 5, dark);
+    box(x - 1, y, 6, 2, dark);
+  } else if (state === "paused") {
     for (const a of [-3, 1]) box(x + a, y - 4, 3, 8, dark);
+  } else if (state === "waiting") {
+    // A question for the operator. Reserve the exclamation mark for failures.
+    box(x - 3, y - 5, 6, 2, dark);
+    box(x - 4, y - 4, 2, 2, dark);
+    box(x + 2, y - 4, 2, 4, dark);
+    box(x, y - 1, 3, 2, dark);
+    box(x - 1, y, 2, 2, dark);
+    box(x - 1, y + 3, 3, 2, dark);
   } else if (state === "idle") {
     for (const a of [-5, -1, 3]) box(x + a, y - 1, 2, 2, dark);
   } else if (state === "done") {
