@@ -1442,6 +1442,7 @@ progress::-moz-progress-bar {
 }
 @media (max-width: 640px) {
   .settings-view #settings-map-filter { width: 100%; }
+  .settings-view .row:has(#settings-first-steps-link) > * { grid-column: 1 / -1; }
   .first-steps-view .first-steps-hero-actions { flex-wrap: wrap; }
   .settings-guide .btn,
   .guide-more .disclosure-summary,

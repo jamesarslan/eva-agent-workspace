@@ -3,7 +3,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -346,7 +346,98 @@ fn posix_single_quote(text: &str) -> String {
     out
 }
 
-/// Run a subprocess with stdin closed, combined output, and a deadline.
+enum Chunk {
+    Stdout(Vec<u8>),
+    Stderr(Vec<u8>),
+    ReadError,
+}
+
+fn read_pipe(
+    mut pipe: impl Read + Send + 'static,
+    stream: fn(Vec<u8>) -> Chunk,
+    tx: std::sync::mpsc::SyncSender<Chunk>,
+) {
+    thread::spawn(move || loop {
+        let mut buf = vec![0; 8192];
+        let count = match pipe.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                let _ = tx.send(Chunk::ReadError);
+                break;
+            }
+        };
+        buf.truncate(count);
+        if tx.send(stream(buf)).is_err() {
+            break;
+        }
+    });
+}
+
+// A helper can inherit an output pipe and outlive the command. Wait for both the
+// direct child and EOF against one deadline. Keep the output here, so a reader
+// blocked until the next write or EOF cannot retain it after a timeout.
+fn collect_output(mut child: Child, timeout: Duration, stderr_limit: u64) -> Option<Output> {
+    use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+
+    // These are short version and status probes. Reject oversized responses
+    // instead of treating a partial JSON document or version as trustworthy.
+    const MAX_OUTPUT: usize = 1024 * 1024;
+    let deadline = Instant::now() + timeout;
+    let (tx, rx) = sync_channel(2);
+    if let Some(pipe) = child.stdout.take() {
+        read_pipe(pipe, Chunk::Stdout, tx.clone());
+    }
+    if let Some(pipe) = child.stderr.take() {
+        read_pipe(pipe.take(stderr_limit), Chunk::Stderr, tx.clone());
+    }
+    drop(tx);
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut status = None;
+    let mut eof = false;
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(result) => status = result,
+                Err(_) => break,
+            }
+        }
+        let wait = left.min(Duration::from_millis(10));
+        if eof {
+            if let Some(status) = status {
+                return Some(Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            thread::sleep(wait);
+            continue;
+        }
+        match rx.recv_timeout(wait) {
+            Ok(Chunk::Stdout(bytes)) if stdout.len() + stderr.len() + bytes.len() <= MAX_OUTPUT => {
+                stdout.extend(bytes)
+            }
+            Ok(Chunk::Stderr(bytes)) if stdout.len() + stderr.len() + bytes.len() <= MAX_OUTPUT => {
+                stderr.extend(bytes)
+            }
+            Ok(_) => break,
+            Err(RecvTimeoutError::Disconnected) => eof = true,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+    if status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    None
+}
+
+/// Run a diagnostic with stdin closed. Exceeding the deadline or 1 MiB of
+/// combined output discards the result.
 pub fn run_command(argv: &[&str], timeout: Duration) -> (Option<i32>, String) {
     let Some((program, args)) = argv.split_first() else {
         return (None, String::new());
@@ -364,55 +455,14 @@ pub fn run_command(argv: &[&str], timeout: Duration) -> (Option<i32>, String) {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(_) => return (None, String::new()),
+    let Ok(child) = cmd.spawn() else {
+        return (None, String::new());
     };
-
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-
-    let out_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stdout_pipe {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let err_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stderr_pipe {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
-    });
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = out_handle.join();
-                    let _ = err_handle.join();
-                    return (None, String::new());
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = out_handle.join();
-                let _ = err_handle.join();
-                return (None, String::new());
-            }
-        }
+    let Some(output) = collect_output(child, timeout, u64::MAX) else {
+        return (None, String::new());
     };
-
-    let mut combined = out_handle.join().unwrap_or_default();
-    let err_bytes = err_handle.join().unwrap_or_default();
+    let mut combined = output.stdout;
+    let err_bytes = output.stderr;
     if !err_bytes.is_empty() {
         if !combined.is_empty() && !combined.ends_with(b"\n") {
             combined.push(b'\n');
@@ -424,8 +474,7 @@ pub fn run_command(argv: &[&str], timeout: Duration) -> (Option<i32>, String) {
         .replace('\0', "")
         .trim()
         .to_string();
-    let code = status.and_then(|s| s.code());
-    (code, cleaned)
+    (output.status.code(), cleaned)
 }
 
 /// Run a subprocess with stdin closed, stdout discarded (`Stdio::null()`), stderr captured,
@@ -449,7 +498,7 @@ pub fn run_command_discard_stdout(argv: &[&str], timeout: Duration) -> CommandOu
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let mut child = match cmd.spawn() {
+    let child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return CommandOutcome::NotFound;
@@ -462,42 +511,16 @@ pub fn run_command_discard_stdout(argv: &[&str], timeout: Duration) -> CommandOu
         }
     };
 
-    let stderr_pipe = child.stderr.take();
-    let err_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(pipe) = stderr_pipe {
-            let _ = pipe.take(MAX_STDERR_BYTES).read_to_end(&mut buf);
-        }
-        buf
-    });
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return CommandOutcome::TimedOut;
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return CommandOutcome::TimedOut;
-            }
-        }
+    let Some(output) = collect_output(child, timeout, MAX_STDERR_BYTES) else {
+        return CommandOutcome::TimedOut;
     };
-
-    let err_bytes = err_handle.join().unwrap_or_default();
+    let err_bytes = output.stderr;
     let stderr = String::from_utf8_lossy(&err_bytes)
         .replace('\0', "")
         .trim()
         .to_string();
     CommandOutcome::Exited {
-        code: status.code().unwrap_or(-1),
+        code: output.status.code().unwrap_or(-1),
         stderr,
     }
 }
@@ -979,6 +1002,38 @@ fn real_process_identity(pid: u32) -> Option<ProcessIdentity> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn exited_child_still_needs_pipe_eof_before_deadline() {
+        // Model the extra copy of a write handle without leaving a helper running.
+        let mut child = Command::new(env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(b"partial").unwrap();
+        #[cfg(unix)]
+        let handle = std::os::fd::OwnedFd::from(reader);
+        #[cfg(windows)]
+        let handle = std::os::windows::io::OwnedHandle::from(reader);
+        child.stdout = Some(handle.into());
+
+        let (release, signal) = std::sync::mpsc::channel::<()>();
+        let holder = thread::spawn(move || {
+            let _ = signal.recv_timeout(Duration::from_secs(3));
+            drop(writer);
+        });
+        let start = Instant::now();
+        let result = collect_output(child, Duration::from_millis(100), u64::MAX);
+        drop(release);
+        holder.join().unwrap();
+        assert!(result.is_none());
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
 
     #[test]
     fn find_executable_in_dirs_prefers_pathext_shim_over_extensionless_file() {

@@ -7100,6 +7100,7 @@ fn first_steps_three_states_skip_settings_and_responsive_in_headless_browser() {
         "First steps link in Settings",
       );
       if (link) {
+        checkNoOverflow("Settings setup guide");
         link.click();
         await waitForState(() => document.getElementById("first-step-model"), "reopened First steps from Settings");
       }
@@ -7117,6 +7118,7 @@ fn first_steps_three_states_skip_settings_and_responsive_in_headless_browser() {
             ("1280,800", true),
             ("390,844", false),
             ("390,844", true),
+            ("320,640", false),
         ],
         7000,
     );

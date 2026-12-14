@@ -1515,9 +1515,11 @@ fn collect_sources(
         #[cfg(all(test, unix))]
         let start = start_gates.remove(&i);
         thread::spawn(move || {
+            // The collector already bounds the wait. If the fixture drops its
+            // sender without releasing this worker, do not start a child.
             #[cfg(all(test, unix))]
-            if let Some(start) = start {
-                start.recv_timeout(Duration::from_secs(8)).expect("source start gate was never released");
+            if start.is_some_and(|gate| gate.recv().is_err()) {
+                return;
             }
             let t0 = Instant::now();
             let hop_tx = tx.clone();
@@ -2414,8 +2416,8 @@ esac"#,
     #[cfg(unix)]
     #[test]
     fn first_success_after_the_partial_deadline_still_cancels_the_straggler() {
-        // A failed check cannot trigger cancellation. Start the answering source only
-        // after the collector has observed that failure past the partial deadline.
+        // A failed check cannot trigger cancellation. Start both remaining clocks
+        // only after the collector observes that failure past the partial deadline.
         let (bin, log) = fake_omp_bin(&format!(
             r#"p=$(cat)
 case "$p" in
@@ -2433,15 +2435,17 @@ esac"#,
             SourceTask { name: "Slow".into(), job: omp("SRC_SLOW") },
             SourceTask { name: "Last".into(), job: omp("SRC_OK") },
         ];
-        let (release, gate) = mpsc::channel();
+        let (start_slow, slow) = mpsc::channel();
+        let (start_ok, ok) = mpsc::channel();
         let progress = |_stage: &str, text: &str, _model: Option<&str>| {
             if text.starts_with("First unavailable after ") {
-                release.send(()).unwrap();
+                start_slow.send(()).unwrap();
+                start_ok.send(()).unwrap();
             }
         };
         let out = collect_sources(
             &cfg_with_omp(&bin), "", tasks, Some(Duration::ZERO), &progress, &NEVER_CANCELLED,
-            [(2, gate)].into(),
+            [(1, slow), (2, ok)].into(),
         );
         let _ = std::fs::remove_file(bin.with_extension("sh.pid"));
         let _ = std::fs::remove_file(bin);
