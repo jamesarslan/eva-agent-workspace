@@ -555,6 +555,10 @@ pub fn thread_snapshot_with_broker(
 pub fn recover_interrupted(db: &EvaDb) -> Result<usize, String> {
     init_schema(db)?;
     let conn = db.open_conn()?;
+    // A restart can happen before the first model call, or after the reply was
+    // committed. Leave any reply intact. Clients pair it by turn_id.
+    conn.execute("UPDATE messages SET turn_outcome='interrupted' WHERE turn_outcome='running'", [])
+        .map_err(|e| e.to_string())?;
     let cutoff = now_ms() - RETENTION_DAYS * 86_400_000;
     let _ = conn.execute("DELETE FROM turn_events WHERE ts_ms < ?1", params![cutoff]);
     let mut stmt = conn
@@ -653,6 +657,18 @@ impl TurnRecorder {
 
     /// [`TurnRecorder::start`] with a cancel flag the caller already holds (Telegram `/stop`).
     pub fn start_with_cancel(db: &EvaDb, dot_id: &str, thread_id: &str, sink: ActivitySink, cancel: Arc<AtomicBool>) -> Self {
+        let rec = Self::reserve(db, dot_id, thread_id, sink, cancel);
+        rec.queue();
+        rec
+    }
+
+    /// Keep Stop available while saving, but do not publish an activity for
+    /// a rejected retry. It could hide the other tab's real running turn.
+    pub fn pending_chat(db: &EvaDb, dot_id: &str, thread_id: &str, sink: ActivitySink) -> Self {
+        Self::reserve(db, dot_id, thread_id, sink, Arc::new(AtomicBool::new(false)))
+    }
+
+    fn reserve(db: &EvaDb, dot_id: &str, thread_id: &str, sink: ActivitySink, cancel: Arc<AtomicBool>) -> Self {
         let rec = Self {
             db: db.clone(),
             turn_id: uuid::Uuid::new_v4().to_string(),
@@ -668,8 +684,13 @@ impl TurnRecorder {
                 RunningTurn { dot_id: rec.dot_id.clone(), thread_id: rec.thread_id.clone(), cancel: rec.cancel.clone() },
             );
         }
-        rec.push(vec![Draft::new("queued", "Queued")]);
         rec
+    }
+
+    fn queue(&self) {
+        if self.state.lock().unwrap_or_else(|p| p.into_inner()).events.is_empty() {
+            self.push(vec![Draft::new("queued", "Queued")]);
+        }
     }
 
     #[cfg(test)]
@@ -737,7 +758,7 @@ impl TurnRecorder {
     fn finish(&self, kind: &str, label: String, model: Option<&str>) {
         let secs = {
             let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if st.finished {
+            if st.finished || st.events.is_empty() {
                 return;
             }
             st.events.first().map(|e| ((now_ms() - e.ts_ms) / 1000).max(0))
@@ -845,6 +866,17 @@ pub fn run_turn_recorded_with_options(
         rec.progress(stage, text, model);
     };
     let cancel = rec.cancel_flag();
+    let db = match db.for_turn(dot_id, thread_id, rec.id(), user_text, opts.latest_message_id) {
+        Ok(scoped) => scoped,
+        Err(e) => {
+            rec.finish_failed(if e == crate::db::CHAT_CHANGED { &e } else { "Could not save this question." });
+            return Err(e);
+        }
+    };
+    if let Some(questions) = &opts.questions {
+        questions.set_active_thread(dot_id, thread_id);
+    }
+    rec.queue();
     // A panic inside the turn must still end with an answer. Unwind safety: the turn shares only
     // the read-only config, the database (each call opens its own connection), the cancel flag and
     // the recorder, whose lock is taken poison-tolerant; nothing half-written is read afterwards
@@ -853,18 +885,34 @@ pub fn run_turn_recorded_with_options(
         #[cfg(test)]
         test_hooks::panic_if_asked(user_text);
         agent::run_dot_turn_with_options(
-            cfg, db, dot_id, thread_id, rec.id(), actor, user_text, &progress, on_delta, &cancel,
+            cfg, &db, dot_id, thread_id, rec.id(), actor, user_text, &progress, on_delta, &cancel,
             opts,
         )
     }));
-    let res = match run {
+    let mut res = match run {
         Ok(res) => res,
-        Err(payload) => return crashed_turn_reply(db, dot_id, thread_id, actor, rec, payload.as_ref()),
+        Err(payload) => {
+            db.finish_question("failed")?;
+            return crashed_turn_reply(&db, dot_id, thread_id, actor, rec, payload.as_ref());
+        }
     };
+    // Keep raw provider errors out of the transcript and its model history.
+    // The activity protocol still reports completion of a delivered fallback.
+    let stopped = cancel.load(Ordering::Relaxed) || matches!(&res, Err(e) if e == agent::STOPPED_ERR);
+    let outcome = match &res {
+        _ if stopped => "stopped",
+        Err(_) => "failed",
+        Ok((msg, _)) if msg.content.trim().is_empty() || msg.notices.iter().any(|n| n.kind == "empty_answer") => "empty",
+        Ok((msg, _)) if msg.model_used == "offline-router" => "failed",
+        Ok(_) => "done",
+    };
+    db.finish_question(outcome)?;
+    if let Ok((msg, _)) = &mut res {
+        msg.turn_outcome = Some(outcome.into());
+    }
     match &res {
-        Ok(_) if cancel.load(Ordering::Relaxed) => rec.finish_stopped(),
+        _ if stopped => rec.finish_stopped(),
         Ok((msg, _)) => rec.finish_done(&msg.model_used),
-        Err(_) if cancel.load(Ordering::Relaxed) => rec.finish_stopped(),
         Err(e) => rec.finish_failed(e),
     }
     res

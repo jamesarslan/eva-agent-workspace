@@ -1527,14 +1527,11 @@ pub fn run_agent_cli_turn(
         Some(engine.id()),
     );
 
-    let history_rows = db
-        .list_messages_for_thread(dot_id, thread_id, 4)
-        .unwrap_or_default();
+    let history_rows = db.turn_history(dot_id, thread_id, user_text, 4, false)?;
     let recent_history: Vec<(String, String)> = history_rows
         .into_iter()
         .map(|m| (m.sender, m.content))
         .collect();
-    let _ = db.append_message_in_thread(dot_id, thread_id, "user", "", user_text);
     let pre_turn_images = crate::artifacts_api::snapshot_artifact_images(&data_dir);
 
     let prompt = build_cli_prompt(

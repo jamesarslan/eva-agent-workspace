@@ -3795,11 +3795,8 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         role = ToolRole::ReadOnly;
     }
 
-    // Load earlier messages BEFORE saving the new user message so first-time replay has prior turns only.
-    let earlier_messages = db
-        .list_messages_for_thread(dot_id, thread_id, 200)
-        .unwrap_or_default();
-    let _ = db.append_message_in_thread(dot_id, thread_id, "user", "", user_text);
+    // First-time replay includes only messages before this question.
+    let earlier_messages = db.turn_history(dot_id, thread_id, user_text, 200, false)?;
 
     let data_dir = db.data_dir();
     // Only the folder changes for a chat in a project: the agent's tools and approval policy

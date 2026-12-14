@@ -131,6 +131,7 @@ import {
   initQuestionDraft,
   patchChatAttentionStrip,
   patchChatStreaming,
+  questionOutcome,
   quickRunFolderChoices,
   quickRunProfileChoices,
   quickRunWorkflowChoices,
@@ -444,6 +445,7 @@ const state = {
   chatLoading: false,
   chatLoaded: false,
   chatReview: null,
+  chatRetry: null,
   chatError: "",
   chatDraft: "",
   chatConnection: "",
@@ -1158,6 +1160,8 @@ function showSignIn(message = "") {
   state.chatAccounts = null;
   state.chatConnection = "";
   state.chatReviewProject = null;
+  state.chatRetry = null;
+  chatLoadSeq++;
   state.chatDraft = "";
   state.chatComposers.clear();
   stopWatch();
@@ -2322,8 +2326,12 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
         if (val.trim()) state.firstStepsChecked = true;
       },
       onSend: (text, project) => sendChatMessage(text, project),
+      retryReview: state.chatRetry,
+      onReviewRetry: reviewChatRetry,
+      onCancelRetry: cancelChatRetry,
+      onCheckReply: refreshChatReply,
       onStop: () => stopChatStream(),
-      onContinue: state.chatConnection ? null : () => {
+      onContinue: state.chatConnection || state.chatRetry ? null : () => {
         if (!state.chatConnection) sendChatMessage("Please continue from where you left off.", undefined, true);
       },
       onOpenApprovals: () => scrollToApprovals(),
@@ -3646,9 +3654,12 @@ function switchComposer(dot, thread = "", isNew = false) {
   const previous = composerKey();
   const next = composerKey(dot, thread, isNew);
   if (previous === next) return;
-  if (state.chatDraft || state.chatConnection) {
+  chatLoadSeq++;
+  state.chatLoading = false;
+  if (state.chatDraft || state.chatConnection || state.chatRetry) {
     state.chatComposers.set(previous, {
       draft: state.chatDraft, connection: state.chatConnection, project: state.chatReviewProject,
+      retry: state.chatRetry,
     });
   }
   const saved = state.chatComposers.get(next);
@@ -3656,6 +3667,7 @@ function switchComposer(dot, thread = "", isNew = false) {
   state.chatDraft = saved?.draft || "";
   state.chatConnection = saved?.connection || "";
   state.chatReviewProject = saved?.project ?? null;
+  state.chatRetry = saved?.retry || null;
 }
 
 async function selectChatDot(dotId) {
@@ -3723,8 +3735,10 @@ function startNewChat(projectId) {
   }
 }
 
+let chatLoadSeq = 0;
 async function loadChatData({ silent = false, refreshOverview = false } = {}) {
   if (state.needsSignIn) return;
+  let seq = ++chatLoadSeq;
   const review = state.chatReview;
   state.chatReview = null;
   if (!silent) {
@@ -3736,6 +3750,7 @@ async function loadChatData({ silent = false, refreshOverview = false } = {}) {
     if (!state.dots.length || refreshOverview) {
       try {
         const overview = await fetchOverview();
+        if (seq !== chatLoadSeq) return;
         applyOverviewRuns(overview);
         const dots = Array.isArray(overview && overview.dots) ? overview.dots : [];
         if (dots.length) {
@@ -3743,6 +3758,7 @@ async function loadChatData({ silent = false, refreshOverview = false } = {}) {
           const enabled = dots.filter((d) => d && d.enabled !== false);
           if (!review && enabled.length && !enabled.some((d) => d.id === state.chatDotId)) {
             switchComposer(enabled[0].id);
+            seq = chatLoadSeq;
             state.chatDotId = enabled[0].id;
             state.chatThreadId = "";
             state.chatNewDraft = false;
@@ -3754,6 +3770,7 @@ async function loadChatData({ silent = false, refreshOverview = false } = {}) {
       }
     }
 
+    if (seq !== chatLoadSeq) return;
     if (review && state.dots.length && !state.dots.some(d => d.id === review.dot && d.enabled !== false)) {
       throw new Error("This assistant is no longer available.");
     }
@@ -3767,6 +3784,7 @@ async function loadChatData({ silent = false, refreshOverview = false } = {}) {
       ),
       fetchProjectsSettled(),
     ]);
+    if (seq !== chatLoadSeq) return;
     applyProjectsResult(projectsSettled);
 
     if (lanesSettled.ok) {
@@ -3830,6 +3848,7 @@ async function loadChatData({ silent = false, refreshOverview = false } = {}) {
       }
     }
 
+    if (seq !== chatLoadSeq) return;
     let serverMsgs = [];
     if (state.chatNewDraft) {
       serverMsgs = [];
@@ -3843,6 +3862,7 @@ async function loadChatData({ silent = false, refreshOverview = false } = {}) {
         const next = threads[0]?.id || (state.chatHasDefaultMessages ? DEFAULT_THREAD_ID : "");
         if (state.chatThreadId || state.chatConnection || state.chatComposers.has(composerKey(state.chatDotId, next))) {
           switchComposer(state.chatDotId, next);
+          seq = chatLoadSeq;
         }
         state.chatThreadId = next;
       }
@@ -3852,6 +3872,7 @@ async function loadChatData({ silent = false, refreshOverview = false } = {}) {
         serverMsgs = defaultMsgs;
       } else if (state.chatThreadId) {
         const msgRes = await fetchMessages(state.chatDotId, state.chatThreadId);
+        if (seq !== chatLoadSeq) return;
         serverMsgs = Array.isArray(msgRes && msgRes.messages) ? msgRes.messages : [];
       }
     }
@@ -3862,6 +3883,7 @@ async function loadChatData({ silent = false, refreshOverview = false } = {}) {
     }
     try {
       const qRes = await fetchQuestions(state.chatDotId, apiThreadId);
+      if (seq !== chatLoadSeq) return;
       const qBatches = Array.isArray(qRes && qRes.batches) ? qRes.batches : [];
       state.chatPendingQuestions = qBatches;
       for (const batch of qBatches) {
@@ -3871,6 +3893,7 @@ async function loadChatData({ silent = false, refreshOverview = false } = {}) {
       }
     } catch (_err) {
       // Older daemons do not serve /api/questions; leave pending questions empty.
+      if (seq !== chatLoadSeq) return;
       state.chatPendingQuestions = [];
     }
     if (
@@ -3900,12 +3923,14 @@ async function loadChatData({ silent = false, refreshOverview = false } = {}) {
       sessionAllowsSeq += 1;
       state.chatSessionAllows = [];
     }
+    if (seq !== chatLoadSeq) return;
     const hasPendingHarness = state.approvals.some(
       (a) => a && a.status === "pending" && String(a.kind || "").toLowerCase() === "harness_tool",
     );
     if (hasPendingHarness) {
       try {
         const actRes = await fetchActivity(state.chatDotId, apiThreadId);
+        if (seq !== chatLoadSeq) return;
         const snap = actRes && actRes.running ? actRes.activity || actRes : null;
         state.activeTurnApprovalId =
           snap &&
@@ -4021,13 +4046,15 @@ async function loadChatData({ silent = false, refreshOverview = false } = {}) {
       }
     }
 
+    if (seq !== chatLoadSeq || state.chatStreaming) return;
     state.chatMessages = nextMessages;
     state.chatLoaded = true;
     state.chatError = "";
   } catch (err) {
-    if (err && err.unauthorized) return;
+    if (seq !== chatLoadSeq || (err && err.unauthorized)) return;
     state.chatError = err && err.message ? err.message : "Could not load conversation.";
   } finally {
+    if (seq !== chatLoadSeq) return;
     state.chatLoading = false;
     if (!state.needsSignIn && state.route.name === "chat") {
       renderCurrentRoute();
@@ -4049,7 +4076,7 @@ async function loadChatData({ silent = false, refreshOverview = false } = {}) {
 
 function stopChatStream({ notify = true } = {}) {
   const dotId = state.chatDotId || "eva";
-  const threadId = state.chatThreadId || "";
+  const threadId = activeApiThreadId();
   if (notify && state.chatStreaming && healthHasFeature("chat_stop")) {
     stopChat(dotId, threadId).catch(() => {});
   }
@@ -4069,9 +4096,131 @@ async function loadChatAccounts() {
   renderKeepingFocus();
 }
 
+// A dropped stream does not stop the daemon. Reconcile only the selected
+// conversation, and never replay a POST to discover whether it succeeded.
+async function savedChatMessages(dot, thread) {
+  const result = await fetchMessages(dot, thread);
+  if (!Array.isArray(result?.messages) || (result.dot_id != null && result.dot_id !== dot) ||
+      (result.thread_id != null && result.thread_id !== thread) ||
+      result.messages.some(m => !m || (m.dot_id != null && m.dot_id !== dot) ||
+        (m.thread_id != null && m.thread_id !== thread))) {
+    throw new Error("Could not verify this conversation.");
+  }
+  return result.messages;
+}
+
+function savedQuestion(rows, source) {
+  return rows.find(m => m.sender === "user" &&
+    (source.turn_id ? m.turn_id === source.turn_id : m.id === source.id));
+}
+
+let replyCheck = 0;
+async function refreshChatReply(question) {
+  if (state.chatStreaming || state.needsSignIn || state.route.name !== "chat" ||
+      !state.chatMessages.includes(question)) return;
+  const key = composerKey();
+  const seq = ++replyCheck;
+  const current = () => seq === replyCheck && key === composerKey() && !state.needsSignIn &&
+    !state.chatStreaming && state.route.name === "chat" && state.chatMessages.includes(question);
+  try {
+    const rows = await savedChatMessages(state.chatDotId, activeApiThreadId());
+    if (!current()) return;
+    const found = savedQuestion(rows, question);
+    // Without even a first activity frame, only an unambiguous new row
+    // can replace the provisional question. Never pick an older duplicate.
+    const newQuestions = rows.filter(m => m.sender === "user" && m.id > question.after);
+    const appended = !question.turn_id && question.local && newQuestions.length === 1 &&
+      newQuestions[0].content === question.content;
+    if (!found && !appended) {
+      question.turn_outcome = question.local && !newQuestions.length ? "unsaved" : "unverified";
+    } else {
+      state.chatMessages = rows;
+      state.chatError = "";
+    }
+  } catch (_err) {
+    if (!current()) return;
+    question.turn_outcome = "unverified";
+  }
+  renderKeepingFocus();
+}
+
+function reviewChatRetry(question) {
+  if (state.chatRetry || state.chatLoading || state.needsSignIn || state.chatStreaming || !state.chatThreadId ||
+      !state.chatMessages.includes(question) || !questionOutcome(state.chatMessages, question)) return;
+  // A silent refresh from opening this chat may still have the older rows.
+  // It must not replace the result of the retry's newer history check.
+  chatLoadSeq++;
+  replyCheck++;
+  state.chatRetry = {
+    question, key: composerKey(), priorDraft: state.chatDraft,
+    lastId: state.chatMessages.at(-1)?.id,
+  };
+  state.chatDraft = question.content;
+  renderCurrentRoute();
+  $("chat-input")?.focus();
+}
+
+function cancelChatRetry() {
+  if (!state.chatRetry) return;
+  state.chatDraft = state.chatRetry.priorDraft;
+  state.chatRetry = null;
+  renderCurrentRoute();
+  $("chat-input")?.focus();
+}
+
+async function checkChatRetry(text) {
+  const retry = state.chatRetry;
+  if (retry.checking || retry.key !== composerKey() || state.chatConnection || state.chatNewDraft) return false;
+  const dot = state.chatDotId;
+  const thread = activeApiThreadId();
+  const engine = state.chatEngine;
+  const mode = state.chatMode;
+  const seq = chatLoadSeq;
+  const current = () => retry === state.chatRetry && retry.key === composerKey() && !state.needsSignIn &&
+    seq === chatLoadSeq && state.route.name === "chat" && !state.chatStreaming && !state.chatConnection &&
+    state.chatEngine === engine && state.chatMode === mode && state.chatDraft.trim() === text;
+  retry.checking = true;
+  retry.warning = "";
+  renderKeepingFocus();
+  try {
+    const [rows, activity] = await Promise.all([savedChatMessages(dot, thread), fetchActivity(dot, thread)]);
+    if (!current()) return false;
+    const original = savedQuestion(rows, retry.question);
+    if (activity?.running !== false || (activity.dot_id != null && activity.dot_id !== dot) ||
+        (activity.thread_id != null && activity.thread_id !== thread) || rows.some(m => m.turn_outcome === "running")) {
+      retry.warning = "Eva may still be working. Check the conversation before sending again.";
+      return false;
+    }
+    const unsaved = retry.question.local && retry.question.turn_outcome === "unsaved" &&
+      !original && !rows.some(m => m.id > retry.question.after);
+    if ((!unsaved && (!original || original.content !== retry.question.content || !questionOutcome(rows, original))) ||
+        (typeof retry.lastId === "number" && rows.at(-1)?.id !== retry.lastId)) {
+      state.chatMessages = rows;
+      retry.blocked = true;
+      retry.warning = "The conversation changed. Cancel this retry and check the latest reply.";
+      return false;
+    }
+    retry.latestId = rows.length ? rows.at(-1).id : 0;
+    if (!Number.isSafeInteger(retry.latestId) || retry.latestId < 0) {
+      retry.warning = "Couldn’t verify the latest saved message. Refresh the chat first.";
+      return false;
+    }
+    return true;
+  } catch (_err) {
+    if (current()) retry.warning = "Couldn’t check for a late reply. Reconnect and try again.";
+    return false;
+  } finally {
+    retry.checking = false;
+    if (state.chatRetry === retry && state.route.name === "chat" && !state.needsSignIn) renderKeepingFocus();
+  }
+}
+
 async function sendChatMessage(rawText, project = state.chatReviewProject ?? activeChatProjectId(), continuing = false) {
   const text = String(rawText || "").trim();
   if (!text || state.chatStreaming || state.needsSignIn) return;
+  const retry = state.chatRetry;
+  if (retry && (retry.blocked || continuing || isSettingsCommand(text) || !(await checkChatRetry(text)))) return;
+  if (retry && (retry !== state.chatRetry || retry.key !== composerKey() || state.chatConnection || state.needsSignIn)) return;
   // Handle local commands before any Chat activity or Work handoff.
   if (isSettingsCommand(text)) {
     state.chatDraft = "";
@@ -4116,7 +4265,10 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
     writeStorage(WELCOME_DISMISSED_STORAGE_KEY, "1");
   }
 
-  if (!continuing) state.chatDraft = "";
+  if (!continuing) state.chatDraft = retry?.priorDraft || "";
+  state.chatRetry = null;
+  chatLoadSeq++;
+  state.chatLoading = false;
   state.chatError = "";
 
   // If starting a new chat (or no thread exists yet), create a titled thread first so it appears immediately and persists.
@@ -4154,7 +4306,10 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
     id: "local-user-" + Date.now(),
     sender: "user",
     content: text,
+    local: true,
+    after: Math.max(0, ...state.chatMessages.map(m => Number(m.id) || 0)),
   };
+  const turnKey = composerKey();
   state.chatMessages = [...state.chatMessages, userMsg];
 
   const FINISHED_STEP_KINDS = new Set([
@@ -4268,6 +4423,7 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
   scrollViewToBottom();
 
   let lastOutcome = "";
+  let reconcile = false;
   try {
     const activeEngine =
       state.chatEngine ||
@@ -4279,6 +4435,7 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
       {
         message: text,
         thread_id: apiThreadId,
+        latest_message_id: retry?.latestId,
         chat_mode: state.chatMode || "",
         chat_engine: activeEngine,
       },
@@ -4286,6 +4443,7 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
         signal: controller.signal,
         onActivity: (snap) => {
           if (!state.chatStreaming || !snap) return;
+          if (snap.turn_id) userMsg.turn_id = snap.turn_id;
           if (typeof snap.outcome === "string" && snap.outcome) {
             lastOutcome = snap.outcome;
           }
@@ -4368,8 +4526,19 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
     if (pendingApprovalPromises.length) {
       await Promise.allSettled(pendingApprovalPromises);
     }
+    if (turnKey !== composerKey() || state.needsSignIn) return;
     const steps = Array.from(finishedStepsMap.values());
     const replyObj = result && result.reply ? result.reply : null;
+    if (!replyObj || (replyObj.turn_id && userMsg.turn_id && replyObj.turn_id !== userMsg.turn_id)) {
+      reconcile = true;
+      return;
+    }
+    if (replyObj.turn_id) userMsg.turn_id = replyObj.turn_id;
+    userMsg.turn_outcome = replyObj.turn_outcome || lastOutcome;
+    if (!String(replyObj.content || "").trim()) {
+      userMsg.turn_outcome = "empty";
+      reconcile = true;
+    }
     const toolsUsed =
       Array.isArray(replyObj && replyObj.tools_used) && replyObj.tools_used.length
         ? replyObj.tools_used
@@ -4394,10 +4563,7 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
       state.chatStreaming && Array.isArray(state.chatStreaming.questions) && state.chatStreaming.questions.length
         ? state.chatStreaming.questions.map((b) => ({ ...b }))
         : null;
-    const finalContent =
-      (replyObj && typeof replyObj.content === "string" && replyObj.content) ||
-      (state.chatStreaming && state.chatStreaming.text) ||
-      "";
+    const finalContent = typeof replyObj.content === "string" ? replyObj.content : "";
     const outcomeLower = String(lastOutcome || (replyObj && replyObj.outcome) || "").toLowerCase();
     const finishReason = String((replyObj && replyObj.finish_reason) || "").toLowerCase();
     const stopped = Boolean((replyObj && replyObj.stopped) || outcomeLower === "stopped");
@@ -4415,6 +4581,7 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
         {
           id: (replyObj && replyObj.id) || "local-eva-" + Date.now(),
           sender: "assistant",
+          turn_id: userMsg.turn_id,
           content: finalContent,
           steps: steps.length ? steps : null,
           tools_used: toolsUsed,
@@ -4429,6 +4596,25 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
       ];
     }
   } catch (err) {
+    if (turnKey !== composerKey() || state.needsSignIn) return;
+    if (retry && err?.code === "chat_changed") {
+      // Another tab won the guarded insert. This provisional turn never ran.
+      state.chatMessages = state.chatMessages.filter(m => m !== userMsg);
+      if (state.chatDraft === retry.priorDraft) {
+        state.chatDraft = text;
+        state.chatRetry = retry;
+        retry.blocked = true;
+        retry.warning = "Another message arrived. Cancel this retry and review the chat.";
+      }
+      try {
+        const rows = await savedChatMessages(state.chatDotId, apiThreadId);
+        if (turnKey === composerKey() && !state.needsSignIn) state.chatMessages = rows;
+      } catch (_err) {
+        if (turnKey === composerKey() && !state.needsSignIn) state.chatError = "Refresh to see the latest messages.";
+      }
+      return;
+    }
+    reconcile = true;
     if (err && err.name === "AbortError") {
       const partial = state.chatStreaming && state.chatStreaming.text;
       const steps = Array.from(finishedStepsMap.values());
@@ -4450,6 +4636,7 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
           {
             id: "local-eva-" + Date.now(),
             sender: "assistant",
+            turn_id: userMsg.turn_id,
             content: partial || "",
             steps: steps.length ? steps : null,
             approval: inlineApproval,
@@ -4459,19 +4646,19 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
           },
         ];
       }
-    } else if (!(err && err.unauthorized)) {
-      state.chatError = err && err.message ? err.message : "Could not send your message.";
     }
   } finally {
     state.chatStreaming = null;
     state.chatAbort = null;
+    if (reconcile) userMsg.turn_outcome = "checking";
     updateChatBadge();
     if (!state.needsSignIn && state.route.name === "chat") {
       renderCurrentRoute();
       scrollViewToBottom();
+      if (reconcile) refreshChatReply(userMsg);
       fetchThreads(state.chatDotId, { limit: THREADS_LIMIT })
         .then((res) => {
-          if (res && Array.isArray(res.threads)) {
+          if (turnKey === composerKey() && !state.needsSignIn && res && Array.isArray(res.threads)) {
             state.chatThreads = res.threads;
             state.chatThreadsHasMore = Boolean(res.has_more);
             if (state.route.name === "chat") renderCurrentRoute();
@@ -8998,6 +9185,10 @@ function startPolling() {
     if (state.needsSignIn) return;
     if (state.route.name === "today") return; // Owns one cancellable refresh while visible.
     if (state.route.name === "work") refreshWorkActivity();
+    if (state.route.name === "chat" && !state.chatStreaming && !state.chatLoading && !state.chatRetry) {
+      const pending = state.chatMessages.find(m => m.turn_outcome === "running");
+      if (pending) refreshChatReply(pending);
+    }
     if (state.route.name === "chat" || state.route.name === "runs") {
       loadRuns({ silent: true });
     } else if (state.route.name === "run-detail" && state.route.params.id) {

@@ -529,12 +529,25 @@
   font-size: var(--text-sm);
 }
 
-.chat-no-answer {
-  margin: calc(var(--space-3) * -1) 0 0;
-  padding: 0 var(--space-2);
+.chat-turn-status,
+.chat-retry-review {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
   font-size: var(--text-sm);
   color: var(--text-muted);
   line-height: 1.45;
+}
+
+.chat-turn-status {
+  margin: calc(var(--space-3) * -1) 0 0;
+  padding: 0 var(--space-2);
+}
+
+.chat-retry-review span {
+  flex: 1 1 15rem;
+  overflow-wrap: anywhere;
 }
 
 /* Live quiet activity line + folded steps */

@@ -233,6 +233,8 @@ pub(crate) fn run_classic_fallback_turn(
 /// Per-turn options forwarded from HTTP chat handlers (`chat_engine`, `chat_mode`, `QuestionBroker`, MCP details).
 #[derive(Clone, Default)]
 pub struct TurnRunOptions {
+    /// Optional optimistic concurrency check for a reviewed retry or handoff.
+    pub latest_message_id: Option<i64>,
     pub chat_engine: Option<crate::config::ChatEngine>,
     pub chat_mode: Option<String>,
     pub questions: Option<std::sync::Arc<crate::questions_api::QuestionBroker>>,
@@ -379,18 +381,7 @@ fn run_classic_turn_inner(
 
     // Tier 1 Working Memory: keep only the last 6 messages in THIS thread to stay compact!
     let already_saved = fallback.as_ref().is_some_and(|o| o.user_message_already_saved);
-    let mut history_rows = db.list_messages_for_thread(dot_id, thread_id, if already_saved { 7 } else { 6 }).unwrap_or_default();
-    if already_saved {
-        if history_rows.last().is_some_and(|m| m.sender == "user" && m.content == user_text) {
-            history_rows.pop();
-        }
-        if history_rows.len() > 6 {
-            let drop_n = history_rows.len() - 6;
-            history_rows.drain(..drop_n);
-        }
-    } else {
-        let _ = db.append_message_in_thread(dot_id, thread_id, "user", "", user_text);
-    }
+    let history_rows = db.turn_history(dot_id, thread_id, user_text, 6, already_saved)?;
     let history: Vec<(String, String)> = history_rows.into_iter().map(|m| (m.sender, m.content)).collect();
     // Tier 2 Compact Core State YAML (strictly <= 500 tokens)
     let core_memory_yaml = db.render_core_memory_yaml();

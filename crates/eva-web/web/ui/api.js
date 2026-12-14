@@ -445,12 +445,13 @@ function dispatchSseBlock(block, handlers) {
 
 export async function streamChat(
   dotId = "eva",
-  { message, thread_id = "", chat_mode = "", chat_engine = "" },
+  { message, thread_id = "", chat_mode = "", chat_engine = "", latest_message_id = null },
   { onActivity, onStatus, onChunk, onQuestions, onTodo, signal } = {},
 ) {
   const base = "/api/dots/" + encodeURIComponent(dotId);
   const revision = sessionRevision;
-  const headers = buildHeaders({ accept: "text/event-stream", hasBody: true });
+  const guard = latest_message_id == null ? null : { "X-Eva-Latest-Message-Id": String(latest_message_id) };
+  const headers = buildHeaders({ accept: "text/event-stream", hasBody: true, extra: guard });
   const reqBody = { message, thread_id, notices: "separate" };
   if (chat_mode && typeof chat_mode === "string") reqBody.chat_mode = chat_mode;
   if (chat_engine && typeof chat_engine === "string") reqBody.chat_engine = chat_engine;
@@ -478,6 +479,7 @@ export async function streamChat(
     return request(base + "/chat", {
       method: "POST",
       body: reqBody,
+      headers: guard,
       signal,
     });
   }
@@ -490,7 +492,7 @@ export async function streamChat(
       errBody = null;
     }
     reportConnection("warn", "Problem connecting");
-    throw new ApiError(plainErrorMessage(response.status, errBody), { status: response.status });
+    throw new ApiError(plainErrorMessage(response.status, errBody), { status: response.status, code: errBody?.code });
   }
 
   reportConnection("ok", "Connected");
@@ -524,7 +526,7 @@ export async function streamChat(
             result.payload && typeof result.payload.error === "string"
               ? result.payload.error
               : "Eva could not finish that answer.";
-          throw new ApiError(msg);
+          throw new ApiError(msg, { code: result.payload?.code });
         }
         if (result && result.type === "reply") {
           terminalReply = result.payload;
@@ -539,7 +541,7 @@ export async function streamChat(
           result.payload && typeof result.payload.error === "string"
             ? result.payload.error
             : "Eva could not finish that answer.";
-        throw new ApiError(msg);
+        throw new ApiError(msg, { code: result.payload?.code });
       }
       if (result && result.type === "reply") {
         terminalReply = result.payload;

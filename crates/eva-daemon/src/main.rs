@@ -627,6 +627,22 @@ struct ChatInput {
     chat_mode: Option<String>,
 }
 
+/// A guarded retry names the latest message the user reviewed, or 0 for an
+/// empty chat. Ordinary turns and older clients send no precondition.
+fn latest_chat_message_id(headers: &HeaderMap) -> Result<Option<i64>, Response> {
+    let mut values = headers.get_all("x-eva-latest-message-id").iter();
+    let Some(value) = values.next() else { return Ok(None) };
+    if values.next().is_none() {
+        if let Some(id) = value.to_str().ok()
+            .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse().ok())
+        {
+            return Ok(Some(id));
+        }
+    }
+    Err((StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid latest message ID." }))).into_response())
+}
+
 fn parse_chat_turn_overrides(
     body: &ChatInput,
 ) -> Result<(Option<config::ChatEngine>, Option<String>), Response> {
@@ -762,10 +778,11 @@ async fn api_list_messages(
         return e.into_response();
     }
     let separate = is_separate_notices(tq.notices.as_deref());
-    let msgs: Vec<db::ChatMessage> = st
-        .db
-        .list_messages_for_thread(&dot_id, &tq.thread_id, 60)
-        .unwrap_or_default()
+    let messages = match st.db.list_messages_for_thread(&dot_id, &tq.thread_id, 60) {
+        Ok(rows) => rows,
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "Could not read the conversation." }))).into_response(),
+    };
+    let msgs: Vec<db::ChatMessage> = messages
         .into_iter()
         .map(|m| m.for_notices_mode(separate))
         .collect();
@@ -791,11 +808,15 @@ async fn api_chat_dot(
         Err(resp) => return resp,
     };
     let separate = is_separate_notices(body.notices.as_deref());
+    let latest_message_id = match latest_chat_message_id(&headers) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
     let cfg = Arc::clone(&st.cfg);
     let db = st.db.clone();
     let tid = body.thread_id.clone();
-    st.questions.set_active_thread(&dot_id, &tid);
     let turn_opts = agent::TurnRunOptions {
+        latest_message_id,
         chat_engine,
         chat_mode,
         questions: Some(Arc::clone(&st.questions)),
@@ -803,7 +824,7 @@ async fn api_chat_dot(
         api_bearer: st.api_bearer.clone(),
     };
     let res = tokio::task::spawn_blocking(move || {
-        let rec = activity::TurnRecorder::start(&db, &dot_id, &tid, Box::new(|_| {}));
+        let rec = activity::TurnRecorder::pending_chat(&db, &dot_id, &tid, Box::new(|_| {}));
         activity::run_turn_recorded_with_options(
             &cfg,
             &db,
@@ -832,6 +853,9 @@ async fn api_chat_dot(
                 payload["tools_used_omitted"] = json!(view.tools_used_omitted);
             }
             Json(payload).into_response()
+        }
+        Err(e) if e == db::CHAT_CHANGED => {
+            (StatusCode::CONFLICT, Json(json!({ "code": "chat_changed", "error": e }))).into_response()
         }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
@@ -923,13 +947,17 @@ async fn api_chat_dot_stream(
         Err(resp) => return resp,
     };
     let separate = is_separate_notices(body.notices.as_deref());
+    let latest_message_id = match latest_chat_message_id(&headers) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
     let (tx, rx) = mpsc::unbounded_channel::<Event>();
     let cfg = Arc::clone(&st.cfg);
     let db = st.db.clone();
     let tid = body.thread_id;
     let questions = Arc::clone(&st.questions);
-    questions.set_active_thread(&dot_id, &tid);
     let turn_opts = agent::TurnRunOptions {
+        latest_message_id,
         chat_engine,
         chat_mode,
         questions: Some(Arc::clone(&questions)),
@@ -988,7 +1016,7 @@ async fn api_chat_dot_stream(
         let snap_dot = dot_id.clone();
         let snap_tid = tid.clone();
         let res = tokio::task::spawn_blocking(move || {
-            let rec = activity::TurnRecorder::start(
+            let rec = activity::TurnRecorder::pending_chat(
                 &db,
                 &dot_id,
                 &tid,
@@ -1040,6 +1068,7 @@ async fn api_chat_dot_stream(
                 }
                 sse_event("reply", &payload)
             }
+            Err(e) if e == db::CHAT_CHANGED => sse_event("error", &json!({ "code": "chat_changed", "error": e })),
             Err(e) => sse_event("error", &json!({ "error": e })),
         };
         let _ = tx.send(terminal);
@@ -2212,6 +2241,8 @@ mod tests {
             id: 7,
             dot_id: "scout".into(),
             thread_id: String::new(),
+            turn_id: None,
+            turn_outcome: None,
             sender: "assistant".into(),
             model_used: "vertex/gemini-4-hydrogen".into(),
             content: "pong".into(),
@@ -4148,6 +4179,140 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_chat_review_rejects_both_transports_before_any_new_question() {
+        let dir = std::env::temp_dir().join(format!("eva-stale-{}", uuid::Uuid::new_v4().simple()));
+        let state = offline_state(&dir);
+        let db = state.db.clone();
+        db.append_message("eva", "user", "", "An earlier question").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+        tokio::task::spawn_blocking(move || {
+            let chat = format!("{base}/api/dots/eva/chat");
+            let send = |url: &str, id: &str| authed_post(url).set("X-Eva-Latest-Message-Id", id)
+                .send_json(json!({"message":"An earlier question"}));
+            for value in ["", "-1", "abc", "1, 2", "18446744073709551615"] {
+                assert!(matches!(send(&chat, value), Err(ureq::Error::Status(400, _))), "{value:?}");
+            }
+            let Err(ureq::Error::Status(409, response)) = send(&chat, "0") else { panic!("expected a conflict") };
+            assert_eq!(response.into_json::<Value>().unwrap()["code"], "chat_changed");
+            let stream = send(&format!("{chat}/stream"), "0").unwrap().into_string().unwrap();
+            let frames = sse_frames(&stream);
+            assert_eq!(frames.last().unwrap().0, "error");
+            assert_eq!(frames.last().unwrap().1["code"], "chat_changed");
+        }).await.unwrap();
+        assert_eq!(db.list_messages("eva", 10).unwrap().len(), 1);
+        assert!(activity::thread_snapshot(&db, "eva", "").unwrap().is_none());
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn disconnected_chat_finishes_once_and_reloads_the_exact_question() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = std::env::temp_dir().join(format!("eva-disconnected-{}", uuid::Uuid::new_v4().simple()));
+        let model = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model_url = format!("http://{}/v1", model.local_addr().unwrap());
+        let mut state = offline_state(&dir);
+        let cfg = Arc::make_mut(&mut state.cfg);
+        cfg.chat_engine = config::ChatEngine::Harness;
+        cfg.chat.fallback_to_classic = false;
+        cfg.lanes = vec![make_openai_lane("demo", "Demo", &model_url, "demo", false)];
+        let db = state.db.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+        let client = base.clone();
+        tokio::task::spawn_blocking(move || {
+            use std::io::Read;
+            let mut reader = authed_post(&format!("{client}/api/dots/eva/chat/stream"))
+                .timeout(Duration::from_secs(20))
+                .send_json(json!({"message":"İlk soru", "thread_id":"late"}))
+                .unwrap().into_reader();
+            reader.read_exact(&mut [0]).unwrap();
+            // Drop this connection before the provider can possibly answer.
+        }).await.unwrap();
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(20), model.accept()).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let mut request = Vec::new();
+            loop {
+                let mut bytes = [0; 4096];
+                let n = socket.read(&mut bytes).await.unwrap();
+                assert_ne!(n, 0);
+                request.extend_from_slice(&bytes[..n]);
+                if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    if serde_json::from_slice::<Value>(&request[pos + 4..]).is_ok() {
+                        break;
+                    }
+                }
+            }
+        }).await.expect("provider request did not finish");
+        let before = db.list_messages_for_thread("eva", "late", 20).unwrap();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].turn_outcome.as_deref(), Some("running"));
+        let turn = before[0].turn_id.clone().unwrap();
+        // A different incoming turn, stopped even before its first model call.
+        let rec = activity::TurnRecorder::start(&db, "eva", "late", Box::new(|_| {}));
+        rec.cancel_flag().store(true, std::sync::atomic::Ordering::Relaxed);
+        let cfg = EvaConfig { chat_engine: config::ChatEngine::Harness, ..Default::default() };
+        let stopped = activity::run_turn_recorded(&cfg, &db, "eva", "late", "test", "Second question", &router::no_progress, &rec);
+        assert_eq!(stopped.unwrap_err(), agent::STOPPED_ERR);
+        let body = openai_sse_text(&["Only the first answer"]);
+        let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        socket.write_all(reply.as_bytes()).await.unwrap();
+        drop(socket);
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while activity::is_running(&turn) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let after: Value = tokio::task::spawn_blocking(move || {
+            authed_get(&format!("{base}/api/dots/eva/messages?thread_id=late")).call().unwrap().into_json().unwrap()
+        }).await.unwrap();
+        let rows = after["messages"].as_array().unwrap();
+        assert_eq!(rows.len(), 3, "{after}");
+        assert_eq!(rows[0]["turn_outcome"], "done");
+        assert_eq!(rows[0]["content"], "İlk soru");
+        assert_eq!(rows[1]["turn_outcome"], "stopped");
+        assert_eq!(rows[1]["turn_id"], rec.id());
+        assert_eq!(rows[2]["turn_id"], turn);
+        assert_eq!(rows[2]["content"], "Only the first answer");
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn chat_provider_failure_is_durable_without_inventing_an_assistant_answer() {
+        let dir = std::env::temp_dir().join(format!("eva-failed-{}", uuid::Uuid::new_v4().simple()));
+        let (url, calls) = spawn_mock_openai(|_, _| MockReply::Immediate {
+            status: 400,
+            content_type: "application/json",
+            body: json!({"error":{"message":"synthetic upstream diagnostic"}}).to_string(),
+        }).await;
+        let mut state = offline_state(&dir);
+        let cfg = Arc::make_mut(&mut state.cfg);
+        cfg.chat_engine = config::ChatEngine::Harness;
+        cfg.chat.fallback_to_classic = false;
+        cfg.lanes = vec![make_openai_lane("demo", "Demo", &url, "demo", false)];
+        tokio::task::spawn_blocking(move || {
+            let rec = activity::TurnRecorder::start(&state.db, "eva", "failed", Box::new(|_| {}));
+            let result = activity::run_turn_recorded(
+                &state.cfg, &state.db, "eva", "failed", "test", "Explain the example", &router::no_progress, &rec,
+            );
+            assert!(result.is_err());
+        }).await.unwrap();
+        assert!(!calls.lock().unwrap().is_empty());
+        let db = EvaDb::open(dir.join("eva.db")).unwrap();
+        activity::recover_interrupted(&db).unwrap();
+        let rows = db.list_messages_for_thread("eva", "failed", 20).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].content, "Explain the example");
+        assert_eq!(rows[0].turn_outcome.as_deref(), Some("failed"));
+        assert!(!json!(rows).to_string().contains("upstream diagnostic"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn harness_stop_cancels_within_one_second_and_stores_partial_answer() {
         let dir = std::env::temp_dir().join(format!("eva-harness-stop-{}", uuid::Uuid::new_v4().simple()));
         let first_chunk = format!(
@@ -4228,6 +4393,8 @@ mod tests {
 
         let stored = db.list_messages_for_thread("eva", "th-stop", 10).unwrap();
         let assistant = stored.iter().find(|m| m.sender == "assistant").unwrap();
+        assert_eq!(stored[0].turn_outcome.as_deref(), Some("stopped"));
+        assert_eq!(stored[0].turn_id, assistant.turn_id);
         assert!(assistant.content.starts_with("Partial answer so far"));
 
         let snap = activity::thread_snapshot(&db, "eva", "th-stop").unwrap().unwrap();
@@ -7841,6 +8008,10 @@ for raw in sys.stdin:
         let last = frames.last().expect("expected terminal SSE event");
         assert_eq!(last.0, "reply");
         assert_eq!(last.1["reply"]["content"], router::EMPTY_ANSWER_FALLBACK_TEXT);
+        assert_eq!(last.1["reply"]["turn_outcome"], "empty");
+        let saved = EvaDb::open(dir.join("eva.db")).unwrap().list_messages_for_thread("eva", "th-len-2", 20).unwrap();
+        assert_eq!(saved[0].turn_outcome.as_deref(), Some("empty"));
+        assert_eq!(saved[0].turn_id, saved[1].turn_id);
         assert!(
             last.1["notices"]
                 .as_array()

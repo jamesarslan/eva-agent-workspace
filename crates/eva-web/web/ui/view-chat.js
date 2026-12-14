@@ -2505,6 +2505,47 @@ function streamingQuestionsList(streaming) {
   return collectUniqueById(streaming && streaming.questions, null);
 }
 
+// Old transcripts have no turn IDs. Never pair a tagged reply by position
+// or by prompt text, even when two consecutive questions are identical.
+export function questionOutcome(messages, question) {
+  const index = messages.indexOf(question);
+  if (index < 0 || question.sender !== "user") return "";
+  let answer;
+  for (const row of messages.slice(index + 1)) {
+    if (row.sender === "user" && (!question.turn_id || row.turn_id === question.turn_id)) break;
+    if (row.sender === "assistant" && (row.turn_id || "") === (question.turn_id || "")) {
+      answer = row;
+      break;
+    }
+  }
+  const outcome = question.turn_outcome;
+  if (["checking", "running", "unverified", "unsaved", "stopped", "failed", "empty"].includes(outcome)) return outcome;
+  if (answer?.stopped) return "stopped";
+  if (answer?.notices?.some((notice) => notice.kind === "empty_answer")) return "empty";
+  if (answer?.model_used === "offline-router") return "failed";
+  if (answer) return String(answer.content || "").trim() ? "" : "empty";
+  return outcome === "interrupted" ? outcome : "legacy";
+}
+
+// Show a late completion directly under its own question. Preserve the order
+// of unpaired older rows and never change the underlying history.
+function pairChatReplies(messages) {
+  const rows = [];
+  for (const msg of messages) {
+    if (msg.turn_id && msg.sender === "assistant") {
+      // Some streams reuse IDs. Keep their replies with the most recent
+      // matching question so a new approval stays below the old decision.
+      const question = rows.findLastIndex(m => m.sender === "user" && m.turn_id === msg.turn_id);
+      if (question >= 0) {
+        rows.splice(question + 1, 0, msg);
+        continue;
+      }
+    }
+    rows.push(msg);
+  }
+  return rows;
+}
+
 function buildMessageItem(
   msg,
   agentName = "Eva",
@@ -3032,6 +3073,10 @@ export function renderChat(
     onSend,
     onStop,
     onContinue,
+    retryReview = null,
+    onReviewRetry = null,
+    onCancelRetry = null,
+    onCheckReply = null,
     onOpenApprovals,
     onRequestConfirmApproval,
     onCancelConfirmApproval,
@@ -3164,7 +3209,7 @@ export function renderChat(
   });
   if (sessionAllowsBar) view.append(sessionAllowsBar);
 
-  const msgList = Array.isArray(messages) ? messages : [];
+  const msgList = pairChatReplies(Array.isArray(messages) ? messages : []);
   const inlineApprovalIds = new Set();
   for (const m of msgList) {
     for (const a of messageApprovalsList(m)) {
@@ -3305,6 +3350,7 @@ export function renderChat(
       }
     }
 
+    const recovering = msgList.some((m) => ["running", "checking"].includes(m.turn_outcome));
     for (let i = 0; i < msgList.length; i += 1) {
       const msg = msgList[i];
       thread.append(
@@ -3312,17 +3358,39 @@ export function renderChat(
           hasPendingApprovals,
           onOpenApprovals,
           streaming: Boolean(streaming),
-          onContinue,
+          onContinue: msg.turn_id && msg.stopped ? null : onContinue,
           approvalProps,
           questionProps,
         }),
       );
       if (msg && msg.sender === "user") {
-        const next = msgList[i + 1];
-        const hasReply = Boolean(next && next.sender === "assistant");
-        const isLastAndPending = !next && Boolean(streaming || activeWaitingCard || standaloneQuestions.length);
-        if (!hasReply && !isLastAndPending) {
-          thread.append(el("p", { class: "chat-no-answer", text: "No answer was written" }));
+        const status = questionOutcome(msgList, msg);
+        const pending = i === msgList.length - 1 && (streaming || activeWaitingCard || standaloneQuestions.length);
+        if (status && !pending) {
+          const label = {
+            legacy: "No answer was written",
+            interrupted: "Eva restarted before the answer was saved.",
+            failed: "Eva couldn’t finish this answer.",
+            stopped: "Stopped. Any saved text may be incomplete.",
+            empty: "The model returned no answer.",
+            running: "Eva is still working on this answer.",
+            checking: "Checking for a saved answer…",
+            unverified: "Connection lost. This question may still be running.",
+            unsaved: "This question hasn’t appeared in the saved chat.",
+          }[status];
+          const refresh = status === "running" || status === "unverified";
+          const review = !refresh && status !== "checking" && msg.id && msg.content?.trim() && onReviewRetry;
+          thread.append(el("div", { class: "chat-turn-status" },
+            el("span", { class: "chat-no-answer", text: label }),
+            refresh && onCheckReply ? el("button", {
+              class: "btn sm quiet", type: "button", text: "Check for reply",
+              on: { click: () => onCheckReply(msg) },
+            }) : review ? el("button", {
+              class: "btn sm quiet chat-review-retry", type: "button", text: "Review retry",
+              disabled: Boolean(streaming || recovering || retryReview || loading),
+              on: { click: () => onReviewRetry(msg) },
+            }) : null,
+          ));
         }
       }
     }
@@ -3519,8 +3587,14 @@ export function renderChat(
   function syncLocalCommand() {
     if (streaming) return;
     const local = isSettingsCommand(input.value);
-    actionBtn.disabled = !local && Boolean(chatConnection && (picker.blocked || !projectSelect.value));
-    actionBtn.textContent = local ? "Settings guide" : chatConnection ? "Review in Work" : "Send";
+    actionBtn.disabled = retryReview ? Boolean(retryReview.blocked || retryReview.checking || chatConnection || local)
+      : !local && Boolean(chatConnection && (picker.blocked || !projectSelect.value));
+    actionBtn.textContent = retryReview ? (retryReview.checking ? "Checking…" : "Send again")
+      : local ? "Settings guide" : chatConnection ? "Review in Work" : "Send";
+    if (retryReview) {
+      actionBtn.setAttribute("aria-describedby", "chat-retry-note");
+      return;
+    }
     if (local) actionBtn.removeAttribute("aria-describedby");
     else if (chatConnection) actionBtn.setAttribute("aria-describedby", picker.hint.id);
   }
@@ -3597,6 +3671,14 @@ export function renderChat(
         },
       },
     },
+    retryReview ? el("div", { class: "chat-retry-review" },
+      el("span", { id: "chat-retry-note", attrs: { role: "status" },
+        text: retryReview.warning || (chatConnection
+          ? "Choose Agent default to retry in this chat. A named account starts separate work."
+          : "Review the agent, account and question. Sending again can repeat earlier actions."),
+      }),
+      el("button", { class: "btn sm quiet", type: "button", text: "Cancel retry", on: { click: onCancelRetry } }),
+    ) : null,
     input,
     footer,
     picker.hint,
