@@ -1540,8 +1540,7 @@ fn collect_sources(
     drop(tx);
 
     let start = Instant::now();
-    let hard_end = start + collect_for;
-    let mut soft_end = partial_deadline.map(|d| start + d);
+    let mut collect_end = start + collect_for;
     // Set once stragglers are cancelled: the short wait for their teardown to report back.
     let mut grace_end: Option<Instant> = None;
     // Seconds into the fan-out at which a source was cancelled.
@@ -1559,7 +1558,7 @@ fn collect_sources(
         }
     };
     while pending > 0 {
-        let until = grace_end.unwrap_or_else(|| soft_end.map_or(hard_end, |s| s.min(hard_end)));
+        let until = grace_end.unwrap_or(collect_end);
         let wait = until.saturating_duration_since(Instant::now()).min(EXTERNAL_CANCEL_POLL);
         match rx.recv_timeout(wait) {
             Ok(FanoutMsg::Hop(i, text, model)) => {
@@ -1577,6 +1576,13 @@ fn collect_sources(
                     Err(_) if stopped[i].is_some() => (Err(stopped_err(stopped[i].unwrap_or(0))), None),
                     Err(e) => (Err(e), None),
                 };
+                // Only a usable remote answer enables the partial deadline. Keep it
+                // relative to the original start even when that answer arrives late.
+                if is_omp[i] && result.is_ok() {
+                    if let Some(after) = partial_deadline {
+                        collect_end = start + collect_for.min(after);
+                    }
+                }
                 match &result {
                     Ok(_) => progress("source", &format!("{} done · {}s", names[i], secs(elapsed)), model.as_deref()),
                     Err(_) if stopped[i].is_some() => {}
@@ -1601,13 +1607,6 @@ fn collect_sources(
                 }
                 if now < until {
                     continue; // only the cancel poll interval elapsed
-                }
-                let any_omp_ok = outcomes.iter().zip(&is_omp).any(|(o, omp)| *omp && o.as_ref().is_some_and(|o| o.result.is_ok()));
-                if soft_end.is_some_and(|s| now >= s) && now < hard_end {
-                    soft_end = None;
-                    if !any_omp_ok {
-                        continue; // nothing to answer from yet: let each source run to its own cap
-                    }
                 }
                 // Partial deadline with something in hand, or the hard collection limit: stop the rest.
                 for (i, o) in outcomes.iter().enumerate() {
@@ -2410,6 +2409,50 @@ esac"#,
         let m = single_source_prompt(LiveSource::Mail, "any mail from the bank", None, &["gmail"], &[]);
         assert!(m.contains("time window: last 24h") && m.contains("`gmail`") && m.contains("(`gmail-hosted`) is NOT connected"), "{m}");
         assert!(single_source_prompt(LiveSource::Gleap, "new tickets?", None, &[], &[]).contains("time window: last 48h"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_success_after_the_partial_deadline_still_cancels_the_straggler() {
+        // A failed check cannot trigger cancellation. Start the answering source only
+        // after the collector has observed that failure past the partial deadline.
+        let (bin, log) = fake_omp_bin(&format!(
+            r#"p=$(cat)
+case "$p" in
+    *SRC_FAIL*) echo '{}';;
+    *SRC_SLOW*) echo $$ > "$0.pid"; exec sleep 30;;
+    *SRC_OK*) while [ ! -s "$0.pid" ]; do sleep 0.01; done; echo '{}';;
+esac"#,
+            err_end("no reply"),
+            ok_end("late answer")
+        ));
+        let policy = test_policy(8000, 8000, 0, 200);
+        let omp = |prompt: &str| SourceJob::Omp { prompt: prompt.into(), policy };
+        let tasks = vec![
+            SourceTask { name: "First".into(), job: omp("SRC_FAIL") },
+            SourceTask { name: "Slow".into(), job: omp("SRC_SLOW") },
+            SourceTask { name: "Last".into(), job: omp("SRC_OK") },
+        ];
+        let (release, gate) = mpsc::channel();
+        let progress = |_stage: &str, text: &str, _model: Option<&str>| {
+            if text.starts_with("First unavailable after ") {
+                release.send(()).unwrap();
+            }
+        };
+        let out = collect_sources(
+            &cfg_with_omp(&bin), "", tasks, Some(Duration::ZERO), &progress, &NEVER_CANCELLED,
+            [(2, gate)].into(),
+        );
+        let _ = std::fs::remove_file(bin.with_extension("sh.pid"));
+        let _ = std::fs::remove_file(bin);
+        let calls = invocations(&log);
+        let _ = std::fs::remove_file(log);
+        assert!(out[0].result.as_ref().unwrap_err().contains("no reply"));
+        assert_eq!(out[2].result.as_deref(), Ok("late answer"));
+        let err = out[1].result.as_ref().unwrap_err();
+        assert!(err.starts_with("still running after ") && err.contains("stopped"), "{err}");
+        assert!(!out[1].crashed && out[1].elapsed < policy.total_cap);
+        assert_eq!(calls.len(), 3, "no retries after cancellation");
     }
 
     #[cfg(unix)]
