@@ -1513,3 +1513,58 @@ echo "Repaired missing mock key {secret}"
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn run_cost_labels_keep_unpriced_and_small_amounts_distinct_without_changing_json() {
+    let home = temp_profile("usage");
+    let run = |args: &[&str]| {
+        let out = run_wb_isolated(&home, &home, args);
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run(&["list", "--json"]);
+    let db = rusqlite::Connection::open(home.join(".workbench-cli/instances.db")).unwrap();
+    let cases = [
+        ("demo-unpriced", 0.0, "unavailable"),
+        ("demo-small", 0.000001, "under $0.0001"),
+        ("demo-first", 0.0001, "$0.0001"),
+        ("demo-priced", 0.0003, "$0.0003"),
+        ("demo-normal", 0.35, "$0.3500"),
+    ];
+    for (id, usd, _) in cases {
+        db.execute(
+            "INSERT INTO instances (instance_id, pid, repo, task, harness, profile_id, status,
+             started_at, updated_at, cost_usd) VALUES (?1, 0, 'demo', 'Review', 'replay', 'demo',
+             'awaiting_approval', 1, 1, ?2)",
+            rusqlite::params![id, usd],
+        )
+        .unwrap();
+    }
+    db.execute("UPDATE instances SET prompt_tokens = 41 WHERE instance_id = 'demo-unpriced'", []).unwrap();
+    drop(db);
+    let attached = run(&["attach", "demo-unpriced"]);
+    assert!(attached.contains("41 in / unavailable out"), "{attached}");
+    let list = run(&["list"]);
+    let inbox = run(&["inbox"]);
+    assert!(list.contains("EST. COST"));
+    for (command, key) in [("list", "instances"), ("inbox", "sessions")] {
+        let json: serde_json::Value = serde_json::from_str(&run(&[command, "--json"])).unwrap();
+        let rows = json[key].as_array().unwrap();
+        for (id, usd, _) in cases {
+            let row = rows.iter().find(|row| row["instance_id"] == id).unwrap();
+            assert_eq!(row["cost_usd"], usd);
+        }
+    }
+    for (id, usd, label) in cases {
+        assert!(list.lines().any(|line| line.contains(id) && line.contains(label)), "{list}");
+        let estimate = format!("Estimated cost {label}");
+        assert!(inbox.lines().any(|line| line.contains(id) && line.contains(&estimate)), "{inbox}");
+        for cmd in ["status", "logs"] {
+            let text = run(&[cmd, id]);
+            assert!(text.contains(&estimate), "{text}");
+            let json: serde_json::Value = serde_json::from_str(&run(&[cmd, id, "--json"])).unwrap();
+            assert_eq!(json["instance"]["cost_usd"], usd);
+        }
+    }
+    std::fs::remove_dir_all(&home).unwrap();
+}

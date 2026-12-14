@@ -75,7 +75,6 @@ pub struct LiveInstance {
     pub completion_tokens: i64,
     pub tok_per_s: f64,
     pub cost_usd: f64,
-    pub local_saved_usd: f64,
     pub bubble: String,
     pub branch: String,
     pub diff_sha: String,
@@ -108,8 +107,8 @@ pub struct ProofScoreRow {
     pub total: usize,
     pub pass_rate_pct: f64,
     pub total_duration_s: f64,
-    pub total_tokens: i64,
-    pub total_cost_usd: f64,
+    pub total_tokens: Option<i64>,
+    pub total_cost_usd: Option<f64>,
     #[serde(default)]
     pub models_seen: Vec<String>,
 }
@@ -120,7 +119,7 @@ pub struct ProofCell {
     pub case_id: String,
     pub solved: bool,
     pub duration_s: f64,
-    pub cost_usd: f64,
+    pub cost_usd: Option<f64>,
     pub diff_lines: usize,
     #[serde(default)]
     pub patch_diff: String,
@@ -208,7 +207,7 @@ impl App {
         if let Ok(mut stmt) = conn.prepare(
             "SELECT instance_id, repo, task, harness, status, stage_id, stage_label, \
              progress_pct, prompt_tokens, completion_tokens, tok_per_s, cost_usd, \
-             local_saved_usd, bubble, branch, diff_sha \
+             bubble, branch, diff_sha \
              FROM instances \
              ORDER BY CASE WHEN status IN ('running','awaiting_approval','needs_input','paused','queued') THEN 0 ELSE 1 END, \
              updated_at DESC LIMIT 30",
@@ -230,14 +229,13 @@ impl App {
                     stage_id: r.get(5)?,
                     stage_label: r.get(6)?,
                     progress_pct: r.get::<_, i64>(7)?.clamp(0, 100) as u16,
-                    prompt_tokens: r.get(8)?,
-                    completion_tokens: r.get(9)?,
+                    prompt_tokens: r.get::<_, Option<i64>>(8)?.unwrap_or_default(),
+                    completion_tokens: r.get::<_, Option<i64>>(9)?.unwrap_or_default(),
                     tok_per_s: r.get(10)?,
-                    cost_usd: r.get(11)?,
-                    local_saved_usd: r.get(12)?,
-                    bubble: r.get(13)?,
-                    branch: r.get::<_, String>(14).unwrap_or_default(),
-                    diff_sha: r.get::<_, String>(15).unwrap_or_default(),
+                    cost_usd: r.get::<_, Option<f64>>(11)?.unwrap_or_default(),
+                    bubble: r.get(12)?,
+                    branch: r.get::<_, String>(13).unwrap_or_default(),
+                    diff_sha: r.get::<_, String>(14).unwrap_or_default(),
                 })
             }) {
                 self.instances = rows.flatten().collect();
@@ -277,10 +275,7 @@ impl App {
 
     pub fn focused_instance(&self) -> Option<&LiveInstance> {
         let vis = self.visible_instances();
-        if vis.is_empty() {
-            return self.instances.first();
-        }
-        vis.get(self.selected_instance.min(vis.len() - 1)).copied()
+        vis.get(self.selected_instance.min(vis.len().saturating_sub(1))).copied()
     }
 
     pub fn archive_selected(&mut self, restore: bool) {
@@ -362,7 +357,6 @@ impl App {
                 completion_tokens: 1850 + (step as i64 * 210),
                 tok_per_s: 74.2,
                 cost_usd: 0.2981,
-                local_saved_usd: 0.0,
                 bubble: format!("Claude Opus 5.5 active at stage `{stage}` in isolated worktree"),
                 branch: "wb/run-tenant-01".into(),
                 diff_sha: "a03b28b8".into(),
@@ -381,7 +375,6 @@ impl App {
                 completion_tokens: 3200 + (step as i64 * 240),
                 tok_per_s: 89.4,
                 cost_usd: 0.0,
-                local_saved_usd: 0.142,
                 bubble: "Google Antigravity verifying hidden FAIL_TO_PASS eval suite".into(),
                 branch: "wb/run-ledger-02".into(),
                 diff_sha: "9f4c2a1e".into(),
@@ -400,8 +393,7 @@ impl App {
                 completion_tokens: 510,
                 tok_per_s: 118.4,
                 cost_usd: 0.0003,
-                local_saved_usd: 0.271,
-                bubble: "Pi + DeepSeek V4.1 Flash solved in 11.5s ($0.0003)".into(),
+                bubble: "Pi + DeepSeek V4.1 Flash solved in 11.5s".into(),
                 branch: "wb/run-cron-03".into(),
                 diff_sha: "4e8a9c12".into(),
             },
@@ -419,8 +411,7 @@ impl App {
                 completion_tokens: 4767,
                 tok_per_s: 56.5,
                 cost_usd: 0.0,
-                local_saved_usd: 0.096,
-                bubble: "Local Qwen3.8-27B Pi LoRA (RTX 5090) shipped ($0.00)".into(),
+                bubble: "Local Qwen3.8-27B Pi LoRA (RTX 5090) shipped".into(),
                 branch: "wb/run-utils-04".into(),
                 diff_sha: "bd9ec06a".into(),
             },
@@ -438,7 +429,6 @@ impl App {
                 completion_tokens: 2940,
                 tok_per_s: 57.1,
                 cost_usd: 0.0,
-                local_saved_usd: 0.062,
                 bubble: "Archived completed run (press u to restore)".into(),
                 branch: "wb/archive-00".into(),
                 diff_sha: "3d67966a".into(),
@@ -453,7 +443,7 @@ impl App {
             StreamEvent {
                 instance_id: "JOB-03".into(),
                 style: "green".into(),
-                message: "[SOLVED] Pi + DeepSeek V4.1 Flash finished in 11.5s ($0.0003, 1,100x cheaper)".into(),
+                message: "[SOLVED] Pi + DeepSeek V4.1 Flash finished in 11.5s".into(),
             },
             StreamEvent {
                 instance_id: "JOB-01".into(),

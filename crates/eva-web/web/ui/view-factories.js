@@ -760,7 +760,7 @@ function buildGraphPanel(props) {
       "div",
       { class: "factory-graph-meta" },
       chip(levelLabel(graphData.level), levelChipKind(graphData.level)),
-      chip(graphData.checks_proven ? "Checks proven" : "Checks not proven", graphData.checks_proven ? "ok" : "warn"),
+      chip(graphData.checks_proven ? "Setup checks proven" : "Setup checks unproven", graphData.checks_proven ? "ok" : "warn"),
       el("span", { text: "Worker: " + (graphData.worker || "auto") }),
       el("code", { class: "factory-folder-code", text: graphData.folder || "" }),
       levelNote(graphData.level_note, "factory-graph-level-note"),
@@ -1045,7 +1045,7 @@ function buildGraphPanel(props) {
 }
 
 function buildFactoryActivity(run, onRefresh) {
-  const panel = el("section", { class: "factory-activity", attrs: { "aria-label": "Active tasks" } });
+  const panel = el("section", { class: "factory-activity", attrs: { "aria-label": "Factory activity" } });
   const rows = run.active;
   const summary = run.checking ? "Checking activity…" : !rows ? "Activity unavailable"
     : rows.length ? "Active tasks (" + rows.length + ")" : "No active tasks recorded";
@@ -1077,6 +1077,19 @@ function buildFactoryActivity(run, onRefresh) {
     }
     panel.append(list);
   }
+  if (run.latest) {
+    const { id, status, finished_at: ended } = run.latest;
+    const failed = status === "failed";
+    panel.append(el("div", { class: "factory-latest-result", attrs: { role: "status" } },
+      el("div", { class: "factory-inline-row" },
+        el("strong", { text: "Last recorded result" }),
+        chip(failed ? "Command failed" : "Command finished", failed ? "danger" : ""),
+        el("time", { class: "factory-task-meta", attrs: { datetime: ended }, text: formatClockTime(ended) }),
+      ),
+      el("span", { class: "factory-task-meta" }, "Factory record ", el("code", { text: id })),
+      el("span", { text: failed ? "Check the worker output before retrying." : "Check the output and any required proof." }),
+    ));
+  }
   if (!run.checking) {
     const note = !run.checkedAt ? "Could not check the local setup. Refresh before starting."
       : !rows ? "Eva did not return task records."
@@ -1106,7 +1119,7 @@ function buildFactoryCard(factory, props) {
     attrs: { "data-factory-name": factory.name },
   });
 
-  const checksText = factory.checks_proven ? "checks proven" : "checks not proven";
+  const checksText = factory.checks_proven ? "Setup checks proven" : "Setup checks unproven";
   const isRemote = Boolean(factory.machine);
   const head = el(
     "div",

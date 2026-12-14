@@ -1067,28 +1067,42 @@ function buildReplyPanel(run, reply, { onInput, onSend, onAskExecute, onCancelEx
   return p.el;
 }
 
+// Workbench also stores zero when a harness omits usage or has no known price.
+function runCostText(usd) {
+  if (!Number.isFinite(usd) || usd <= 0) return "Unavailable";
+  return (usd < 0.01 ? "Under $0.01" : "$" + usd.toFixed(2)) + " (estimate)";
+}
+
+function runTokenText(tokens) {
+  const count = (n) => Number.isSafeInteger(n) && n > 0 ? n : 0;
+  const input = count(tokens?.prompt);
+  const output = count(tokens?.completion);
+  if (!Number.isSafeInteger(input + output)) return "Unavailable";
+  if (input && output) return (input + output).toLocaleString();
+  if (input) return input.toLocaleString() + " input · output unavailable";
+  if (output) return output.toLocaleString() + " output · input unavailable";
+  return "Unavailable";
+}
+
 function buildDetailsPanel(run) {
   const p = panel("Details");
-  const tokenTotal =
-    run.tokens &&
-    typeof run.tokens.prompt === "number" &&
-    typeof run.tokens.completion === "number"
-      ? (run.tokens.prompt + run.tokens.completion).toLocaleString()
-      : "";
-  const costText =
-    typeof run.cost_usd === "number" ? "$" + run.cost_usd.toFixed(2) : "";
-
   const pairs = [
     ["Repository", run.repo || ""],
     ["Started", run.started_at ? formatDateTime(run.started_at) : ""],
     ["Updated", run.updated_at ? formatDateTime(run.updated_at) : ""],
     ["Elapsed", typeof run.elapsed_s === "number" ? formatDuration(run.elapsed_s) : ""],
     ["Workflow", run.workflow || ""],
-    ["Cost", costText],
-    ["Tokens", tokenTotal],
+    ["Cost", runCostText(run.cost_usd)],
+    ["Tokens", runTokenText(run.tokens)],
   ];
 
-  p.body.append(kv(pairs));
+  p.body.append(
+    kv(pairs),
+    el("p", {
+      class: "hint",
+      text: "Counts may be estimates. Check your provider for charges and plan coverage.",
+    }),
+  );
   return p.el;
 }
 
