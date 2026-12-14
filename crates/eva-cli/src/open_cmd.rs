@@ -28,6 +28,14 @@ pub(crate) struct OpenArgs {
     /// Open the web interface in its own window without browser controls when supported.
     #[arg(long)]
     pub(crate) app: bool,
+
+    /// Start the daemon in the background if it is not already answering.
+    #[arg(long)]
+    pub(crate) start: bool,
+
+    /// Use a specific Eva data folder instead of the default EVA_HOME.
+    #[arg(long, value_name = "DIR")]
+    pub(crate) home: Option<PathBuf>,
 }
 
 #[derive(Serialize)]
@@ -55,6 +63,7 @@ struct PartialServerConfig {
 /// Host abstraction for probing the daemon and launching the browser.
 pub(crate) trait OpenHost {
     fn check_health(&self, host: &str, port: u16) -> Result<(), String>;
+    fn start_daemon(&self, daemon_bin: &Path, data_dir: &Path) -> Result<(), String>;
     fn open_browser(&self, url: &str) -> Result<(), String>;
     /// Try to open `url` in an app-mode window (no browser controls).
     /// Returns `Ok(Some(browser_name))` when launched, `Ok(None)` when no supported browser is installed.
@@ -116,6 +125,26 @@ fn app_browser_candidates(platform: Platform) -> &'static [(&'static str, &'stat
             ("brave", "Brave"),
             ("chromium", "Chromium"),
             ("vivaldi", "Vivaldi"),
+            (
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                "Microsoft Edge",
+            ),
+            (
+                r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+                "Microsoft Edge",
+            ),
+            (
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                "Google Chrome",
+            ),
+            (
+                r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+                "Google Chrome",
+            ),
+            (
+                r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
+                "Brave",
+            ),
         ],
     }
 }
@@ -143,6 +172,27 @@ where
 impl OpenHost for SystemOpenHost {
     fn check_health(&self, host: &str, port: u16) -> Result<(), String> {
         probe_daemon_health(host, port)
+    }
+
+    fn start_daemon(&self, daemon_bin: &Path, data_dir: &Path) -> Result<(), String> {
+        let mut cmd = Command::new(daemon_bin);
+        cmd.arg("--home")
+            .arg(data_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // CREATE_NO_WINDOW (0x08000000) | DETACHED_PROCESS (0x00000008)
+            cmd.creation_flags(0x0800_0008);
+        }
+        cmd.spawn().map(|_| ()).map_err(|e| {
+            format!(
+                "Could not start Eva daemon '{}': {e}",
+                daemon_bin.display()
+            )
+        })
     }
 
     fn open_browser(&self, url: &str) -> Result<(), String> {
@@ -196,7 +246,9 @@ impl OpenHost for SystemOpenHost {
 
 pub(crate) fn run_open(args: OpenArgs, json: bool, style: &Style) -> io::Result<ExitCode> {
     let setup_host = RealHost::new();
-    let data_dir = daemon_data_dir(&setup_host.home_dir());
+    let data_dir = args
+        .home
+        .unwrap_or_else(|| daemon_data_dir(&setup_host.home_dir()));
     let daemon_bin = resolve_daemon_bin(setup_host.platform());
     let on_path = daemon_on_path(setup_host.platform());
     let open_host = SystemOpenHost::new(setup_host.platform());
@@ -207,6 +259,7 @@ pub(crate) fn run_open(args: OpenArgs, json: bool, style: &Style) -> io::Result<
         on_path,
         args.print,
         args.app,
+        args.start,
         &open_host,
         json,
         style,
@@ -232,6 +285,7 @@ pub(crate) fn run_open_with(
         on_path,
         print_only,
         app_mode,
+        false,
         host,
         json,
         style,
@@ -246,6 +300,7 @@ pub(crate) fn run_open_with_host(
     on_path: bool,
     print_only: bool,
     app_mode: bool,
+    start_if_stopped: bool,
     host: &dyn OpenHost,
     json: bool,
     style: &Style,
@@ -274,8 +329,27 @@ pub(crate) fn run_open_with_host(
     }
 
     if host.check_health(&connect_host, port).is_err() {
-        let msg = daemon_not_answering_message(&url, setup_host, data_dir, daemon_bin, on_path);
-        return emit_error(&msg, json, 1);
+        let mut ready = false;
+        if start_if_stopped {
+            if let Err(err) = host.start_daemon(daemon_bin, data_dir) {
+                return emit_error(&err, json, 1);
+            }
+            if host.check_health(&connect_host, port).is_ok() {
+                ready = true;
+            } else {
+                for _ in 0..20 {
+                    std::thread::sleep(Duration::from_millis(150));
+                    if host.check_health(&connect_host, port).is_ok() {
+                        ready = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !ready {
+            let msg = daemon_not_answering_message(&url, setup_host, data_dir, daemon_bin, on_path);
+            return emit_error(&msg, json, 1);
+        }
     }
 
     if app_mode {
@@ -478,7 +552,9 @@ mod tests {
     }
 
     struct FakeOpenHost {
-        health_ok: bool,
+        health_ok: std::cell::Cell<bool>,
+        start_flips_health: bool,
+        started: RefCell<Option<(PathBuf, PathBuf)>>,
         opened: RefCell<Option<String>>,
         app_browser: Option<String>,
         app_opened: RefCell<Option<String>>,
@@ -487,7 +563,9 @@ mod tests {
     impl FakeOpenHost {
         fn new(health_ok: bool) -> Self {
             Self {
-                health_ok,
+                health_ok: std::cell::Cell::new(health_ok),
+                start_flips_health: false,
+                started: RefCell::new(None),
                 opened: RefCell::new(None),
                 app_browser: None,
                 app_opened: RefCell::new(None),
@@ -497,11 +575,19 @@ mod tests {
 
     impl OpenHost for FakeOpenHost {
         fn check_health(&self, _host: &str, _port: u16) -> Result<(), String> {
-            if self.health_ok {
+            if self.health_ok.get() {
                 Ok(())
             } else {
                 Err("connection refused".to_string())
             }
+        }
+
+        fn start_daemon(&self, daemon_bin: &Path, data_dir: &Path) -> Result<(), String> {
+            *self.started.borrow_mut() = Some((daemon_bin.to_path_buf(), data_dir.to_path_buf()));
+            if self.start_flips_health {
+                self.health_ok.set(true);
+            }
+            Ok(())
         }
 
         fn open_browser(&self, url: &str) -> Result<(), String> {
@@ -644,5 +730,45 @@ mod tests {
         let res = probe_daemon_health("127.0.0.1", port);
         handle.join().unwrap();
         assert!(res.is_ok(), "expected ok health probe, got: {res:?}");
+    }
+
+    #[test]
+    fn open_start_launches_daemon_before_opening_browser() {
+        let dir = TempDir::new("auto-start");
+        fs::write(
+            dir.0.join(CONFIG_FILE_NAME),
+            "[server]\nbind = \"127.0.0.1:4323\"\n",
+        )
+        .unwrap();
+        let style = Style { color: false };
+        let setup_host = RealHost::new();
+        let daemon_bin = PathBuf::from("eva-d");
+
+        let mut host = FakeOpenHost::new(false);
+        host.start_flips_health = true;
+        host.app_browser = Some("Microsoft Edge".to_string());
+
+        let code = run_open_with_host(
+            &setup_host,
+            &dir.0,
+            &daemon_bin,
+            true,
+            false,
+            true,
+            true,
+            &host,
+            false,
+            &style,
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(
+            *host.started.borrow(),
+            Some((daemon_bin, dir.0.clone()))
+        );
+        assert_eq!(
+            host.app_opened.borrow().as_deref(),
+            Some("http://127.0.0.1:4323/app/")
+        );
     }
 }

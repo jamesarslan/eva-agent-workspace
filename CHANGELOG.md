@@ -31,6 +31,7 @@ Unified model routing across agents, folder-boundary sandboxing by default, opt-
 - Codex Work and Chat sessions outside a `.git` repository now pass `--skip-git-repo-check` cleanly instead of failing before confirmation.
 - Shared OpenRouter/OpenAI-compatible providers sync cross-agent defaults and pass API keys cleanly into OMP Chat/Work and Eva Native sessions.
 - Enabling global memory now activates the `global` scope consistently instead of continuing to display `Off`.
+- **Windows hardening**: Registered Windows sign-in tasks run `eva-d.exe --home "<dir>"` directly without a `cmd.exe /c` wrapper, desktop shortcuts run `eva.exe open --app --start --home "<dir>"` directly without generating a `wscript.exe` / `Eva-launcher.vbs` script, and all shipped Windows binaries (`eva`, `eva-d`, `wb`, `eva-evals`) embed `VERSIONINFO` metadata and an `asInvoker` application manifest.
 
 **Updating a bundle?** [Back up your data and update all four tools together](docs/maintenance.md). Restart the daemon and run `eva service status`.
 

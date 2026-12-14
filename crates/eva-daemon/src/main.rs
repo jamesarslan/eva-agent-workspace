@@ -1790,13 +1790,54 @@ async fn evidence_check(st: AppState, actor: String, via: &'static str, body: ev
     Json(json!({ "ok": true, "result": verdict, "check": check }))
 }
 
+fn parse_home_arg(args: &[String]) -> Result<(Option<std::path::PathBuf>, Vec<String>), String> {
+    let mut home_override = None;
+    let mut remaining = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--home" {
+            let Some(val) = args.get(i + 1) else {
+                return Err("eva-d: --home requires a non-empty directory path".to_string());
+            };
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                return Err("eva-d: --home requires a non-empty directory path".to_string());
+            }
+            home_override = Some(std::path::PathBuf::from(trimmed));
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--home=") {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                return Err("eva-d: --home requires a non-empty directory path".to_string());
+            }
+            home_override = Some(std::path::PathBuf::from(trimmed));
+            i += 1;
+        } else {
+            remaining.push(arg.clone());
+            i += 1;
+        }
+    }
+    Ok((home_override, remaining))
+}
+
 #[tokio::main]
 async fn main() {
     // Everything the daemon starts (chat commands, workers, lookups) carries this mark, so none of
     // it can raise the safety level through `eva level`. First thing, before any work is started.
     eva_worklevel::mark_started_by_eva();
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let (home_override, args) = match parse_home_arg(&raw_args) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            eprintln!("{msg}");
+            std::process::exit(2);
+        }
+    };
+    if let Some(dir) = home_override {
+        config::set_home_override(dir);
+    }
     // v0.9.2: `eva-d evidence-check ...` is a client of the local socket, not a daemon.
-    let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("evidence-check") {
         std::process::exit(local_socket::evidence_check_cli(&args[1..]));
     }
@@ -11412,5 +11453,31 @@ for raw in sys.stdin:
         .unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_home_arg_extracts_override_and_preserves_subcommands() {
+        let (home, rest) = parse_home_arg(&[
+            "--home".to_string(),
+            r"C:\Eva Data".to_string(),
+            "evidence-check".to_string(),
+            "--title".to_string(),
+            "test".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(home, Some(std::path::PathBuf::from(r"C:\Eva Data")));
+        assert_eq!(rest, vec!["evidence-check", "--title", "test"]);
+
+        let (home_eq, rest_eq) =
+            parse_home_arg(&[r"--home=/tmp/eva-home".to_string()]).unwrap();
+        assert_eq!(home_eq, Some(std::path::PathBuf::from("/tmp/eva-home")));
+        assert!(rest_eq.is_empty());
+
+        let (none, rest_none) = parse_home_arg(&["evidence-check".to_string()]).unwrap();
+        assert_eq!(none, None);
+        assert_eq!(rest_none, vec!["evidence-check"]);
+
+        assert!(parse_home_arg(&["--home".to_string()]).is_err());
+        assert!(parse_home_arg(&["--home=".to_string()]).is_err());
     }
 }

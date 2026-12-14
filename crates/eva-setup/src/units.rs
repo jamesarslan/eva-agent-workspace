@@ -337,7 +337,17 @@ pub fn parse_launchd_plist_target(content: &str) -> UnitTarget {
     target
 }
 
-/// Parse `EVA_HOME` and the `eva-d` binary path from `schtasks /Query` output or a `/TR` command.
+fn unquote_windows_arg(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix("\\\"")
+        .and_then(|s| s.strip_suffix("\\\""))
+        .or_else(|| trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+        .unwrap_or(trimmed)
+}
+
+/// Parse `eva-d` binary path and data folder (`--home` or legacy `EVA_HOME=`) from `schtasks /Query`
+/// output or a `/TR` command.
 pub fn parse_windows_task_target(content: &str) -> UnitTarget {
     let mut target = UnitTarget::default();
     let mut candidate_line = None;
@@ -347,7 +357,7 @@ pub fn parse_windows_task_target(content: &str) -> UnitTarget {
             candidate_line = Some(rest.trim());
             break;
         }
-        if trimmed.contains("EVA_HOME=") {
+        if trimmed.contains("EVA_HOME=") || trimmed.contains("--home") {
             candidate_line = Some(trimmed);
             break;
         }
@@ -377,6 +387,27 @@ pub fn parse_windows_task_target(content: &str) -> UnitTarget {
             if !bin_part.is_empty() {
                 target.daemon_bin = Some(PathBuf::from(bin_part));
             }
+        }
+        return target;
+    }
+
+    if let Some((bin_raw, home_raw)) = cmd.split_once("--home") {
+        let bin_part = unquote_windows_arg(bin_raw);
+        if !bin_part.is_empty() {
+            target.daemon_bin = Some(PathBuf::from(bin_part));
+        }
+        let after_flag = home_raw.trim_start();
+        let after_eq = after_flag
+            .strip_prefix('=')
+            .map(str::trim_start)
+            .unwrap_or(after_flag);
+        let home_val = if let Some(quoted) = after_eq.strip_prefix('"') {
+            quoted.split('"').next().unwrap_or("").trim()
+        } else {
+            after_eq.trim_matches('"').trim()
+        };
+        if !home_val.is_empty() {
+            target.data_dir = Some(PathBuf::from(home_val));
         }
     }
     target
@@ -484,11 +515,20 @@ pub fn render_launchd_plist_with_label(
     )
 }
 
+fn sanitize_windows_quoted_path(path: &Path) -> String {
+    let mut clean = path.to_string_lossy().replace('"', "");
+    // Avoid ending a quoted argument with `\"`, while keeping bare drive roots like `C:\`.
+    while clean.ends_with('\\') && !(clean.len() <= 3 && clean.ends_with(":\\")) {
+        clean.pop();
+    }
+    clean
+}
+
 /// Build the `/TR` command string for the per-user Windows sign-in scheduled task.
 pub fn windows_task_tr(daemon_bin: &Path, data_dir: &Path) -> String {
-    let bin = daemon_bin.to_string_lossy().replace('"', "");
-    let home = data_dir.to_string_lossy().replace('"', "");
-    format!("cmd.exe /c \"set \\\"EVA_HOME={home}\\\" && \\\"{bin}\\\"\"")
+    let bin = sanitize_windows_quoted_path(daemon_bin);
+    let home = sanitize_windows_quoted_path(data_dir);
+    format!("\"{bin}\" --home \"{home}\"")
 }
 
 /// Build the `schtasks` argument list to query whether Eva's default Windows sign-in task exists.
@@ -899,12 +939,31 @@ WantedBy=default.target
                 "/TN",
                 WINDOWS_TASK_NAME,
                 "/TR",
-                r#"cmd.exe /c "set \"EVA_HOME=C:\Users\user\.eva-runtime\" && \"C:\Program Files\Eva\eva-d.exe\"""#,
+                r#""C:\Program Files\Eva\eva-d.exe" --home "C:\Users\user\.eva-runtime""#,
             ]
         );
         assert_eq!(
             windows_delete_task_args(),
             vec!["/Delete", "/TN", WINDOWS_TASK_NAME, "/F"]
         );
+    }
+
+    #[test]
+    fn parse_windows_task_target_accepts_direct_and_legacy_formats() {
+        let bin = Path::new(r"C:\Program Files\Eva\eva-d.exe");
+        let data = Path::new(r"C:\Users\user\Eva Data");
+
+        let direct = format!("Task To Run:     {}\n", windows_task_tr(bin, data));
+        assert!(parse_windows_task_target(&direct).matches_both(bin, data));
+
+        let raw_tr = windows_task_tr(bin, data);
+        assert!(parse_windows_task_target(&raw_tr).matches_both(bin, data));
+
+        let legacy = format!(
+            "Task To Run: cmd.exe /c \"set \\\"EVA_HOME={}\\\" && \\\"{}\\\"\"\n",
+            data.display(),
+            bin.display()
+        );
+        assert!(parse_windows_task_target(&legacy).matches_both(bin, data));
     }
 }

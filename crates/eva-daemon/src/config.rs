@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -1734,7 +1734,19 @@ pub fn expand_tilde(path: &str) -> PathBuf {
     }
 }
 
+static HOME_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+
+/// Set the CLI `--home` override for the daemon's data directory.
+pub fn set_home_override(dir: PathBuf) {
+    let _ = HOME_OVERRIDE.set(dir);
+}
+
 pub fn default_data_dir() -> PathBuf {
+    if let Some(d) = HOME_OVERRIDE.get() {
+        if !d.as_os_str().is_empty() {
+            return d.clone();
+        }
+    }
     if let Ok(d) = std::env::var("EVA_HOME") {
         if !d.trim().is_empty() {
             return PathBuf::from(d);
