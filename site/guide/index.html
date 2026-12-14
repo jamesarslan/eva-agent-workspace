@@ -151,12 +151,12 @@ eva setup token --copy</code></pre>
         <p>Once you have sessions, switch to <strong>Live</strong> and pick a project. Select a desk to follow a session. Open Work to answer questions and review approvals. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/web.md#watch-factory">See what Live can show</a>.</p>
       </section>
       <section id="sign-ins">
-        <h2>Choose who answers in Chat</h2>
-        <p>Install a <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/first-steps.md#6-pick-who-answers">supported agent</a> on the computer running Eva. <strong>Agent default</strong> keeps its usual setup. To pick an account by name, try this with Codex.</p>
+        <h2>Connect models and sign-ins</h2>
+        <p>Install a <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/first-steps.md#6-pick-who-answers">supported agent</a> on the computer running Eva, or add a shared OpenRouter or OpenAI-compatible key in <strong>Models</strong> so all installed agents can use one default model. You can also manage local inference engines in <strong>Models → Local Models &amp; Engines</strong> or relay OAuth callback URLs from a browser when signing in remotely.</p>
         <ol>
-          <li>Open <strong>Models → Agent sign-ins → Add profile</strong>. Choose <strong>Codex</strong> and give the profile a name such as <strong>Studio</strong>.</li>
-          <li>For an account already signed in there, choose <strong>Existing sign-in → Save profile → Check</strong>. For a separate account, choose <strong>New profile → Save profile → Sign in</strong>. Finish with the provider. Keep sign-in codes out of Chat.</li>
-          <li>Open <strong>Chat → New chat</strong>. Choose Codex and Studio below your draft. If Eva asks <strong>Who should answer?</strong>, just pick Studio. Send this question.</li>
+          <li>Open <strong>Models → Routing &amp; Accounts → + Add account or provider</strong>. Choose a shared API key (usable across coding agents) or sign in to Codex, Claude Code, OMP or FreeHand.</li>
+          <li>For a separate CLI sign-in on another computer, paste the OAuth redirect callback link into Eva’s callback relay or finish with the provider. Pasted API keys in Chat, Work or Memory are automatically vaulted in memory.</li>
+          <li>Open <strong>Chat → New chat</strong>, pick a mode and model below your draft, and send a question.</li>
         </ol>
         <pre class="copyable"><code>I pick Friday, but after a refresh I see Thursday. What would you check first?</code></pre>
         <h3>Review a switch</h3>
@@ -165,17 +165,16 @@ eva setup token --copy</code></pre>
       </section>
       <section id="work">
         <h2>Start a Work session</h2>
-        <p>Work starts a separate conversation in a project. Cloud tools may send project context to their providers. Review the <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/safety.md">safety settings</a> first.</p>
+        <p>Work starts a separate conversation inside a project’s folder boundary sandbox by default, keeping files outside the workspace behind a prompt. Cloud tools may send project context to their providers. Review the <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/safety.md">safety settings</a> first.</p>
         <ol>
-          <li>In <strong>Chat</strong>, choose <strong>Add project</strong>. Pick a trusted test repository on the computer running Eva.</li>
-          <li>Open <strong>Work → Start session</strong>. Choose your project, agent and account. For a named sign-in, use the default preset with Advisor off. If the project requires an OS sandbox, keep <strong>Agent default</strong>.</li>
-          <li>Review the prompt and permissions before starting. To try approvals with <strong>OMP</strong>, choose <strong>Ask for everything</strong>.</li>
+          <li>In <strong>Work</strong> or <strong>Chat</strong>, add a local folder or browse a connected SSH computer. Optionally enable workspace memory in <strong>Settings → Memory &amp; Best Practices</strong>.</li>
+          <li>Open <strong>Work → Start session</strong>. Choose your project, agent, preset or shared provider, and trust level.</li>
+          <li>Review requests in Work or <strong>Watch</strong>. If the agent asks to read outside the workspace folder, choose <strong>Approve once</strong>, <strong>Allow for session</strong> or <strong>Skip</strong>. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/work.md">Work controls and permissions</a>.</li>
         </ol>
         <pre class="copyable"><code>Find one test for a user-facing feature. Give me the file path, what it checks and the command to run it. Leave all files unchanged.</code></pre>
-        <p>Requests depend on the tool and its settings. If a request appears in Work, review the exact command. Choose <strong>Approve</strong> to allow it once or <strong>Deny</strong> to refuse it. Check the answer against the test file. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/work.md">Work controls and permissions</a>.</p>
-        <p>Use the session preview in Work to check the current task. A session keeps its account. To use another one, start a new session. <a href="#today">Find requests in Today →</a></p>
-        <h3>Using an API connection instead?</h3>
-        <p>A named <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.20.0/docs/model-connections.md">OpenRouter Free connection</a> is a separate Work option for OMP or FreeHand. In Chat, choose the project and connection, then <strong>Review in Work</strong>. Eva brings your draft into Work. Earlier messages stay in Chat. Starting the session sends your draft.</p>
+        <p>Use the session preview in Work to check tasks, live approvals and file previews. A session keeps its account. To use another one, start a new session. <a href="#today">Find requests in Today →</a></p>
+        <h3>Using a shared API connection or studio Build?</h3>
+        <p>A shared <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.20.0/docs/model-connections.md">OpenRouter or API connection</a> works across Chat, Work and <strong>Build</strong>’s 4-step studio. Review a Chat draft in Work before sending when handing off a task.</p>
         <p>Named FreeHand sessions require Turbo and <strong>Experienced engineer</strong>. FreeHand can run commands without asking.</p>
       </section>
       <section id="checks">

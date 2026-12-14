@@ -218,7 +218,7 @@ if [ "$*" = "app-server --listen stdio://" ]; then
     case "$line" in *account/read*) echo '{"id":2,"result":{"userId":"subject-two","account":{"type":"chatgpt","planType":"plus"}}}';; *) exit 4;; esac
     exit 0
 fi
-test "$*" = "exec --json --sandbox read-only -"
+test "$*" = "exec --json --sandbox read-only --skip-git-repo-check -" || test "$*" = "exec --json --sandbox read-only -"
 cat > "$CODEX_HOME/request.txt"
 echo '{"type":"thread.started","thread_id":"t"}'
 echo '{"type":"turn.started"}'

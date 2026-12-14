@@ -7,7 +7,7 @@
   <meta name="referrer" content="no-referrer">
   <meta name="color-scheme" content="light dark">
   <title>Eva — Run AI coding agents on your own computer</title>
-  <meta name="description" content="Run coding agents on your computer. Choose an account for Chat, review what you share and follow project work from your phone. Try the sample workflow.">
+  <meta name="description" content="Run coding agents on your computer. Connect accounts or shared API providers, review outside-folder access, enable workspace memory and follow work from your phone.">
   <meta name="robots" content="index, follow, max-image-preview:large">
   <link rel="canonical" href="https://jamesarslan.github.io/eva-agent-workspace/">
   <link rel="alternate" type="text/markdown" href="index.md" title="Eva in Markdown">
@@ -120,10 +120,10 @@
 
         <div class="example split" id="chat">
           <div>
-            <h3>Choose who answers.</h3>
-            <p>“I pick Friday, but after a refresh I see Thursday.” You’ve asked OMP about the bug. Now you want a second opinion from Codex.</p>
-            <p>Below your follow-up, pick a different agent or account. Choose <strong>Review switch</strong> to see what you’ll share.</p>
-            <a class="more" href="guide/#sign-ins">Set up an agent sign-in →</a>
+            <h3>Choose your model or agent.</h3>
+            <p>“I pick Friday, but after a refresh I see Thursday.” Start with a shared API provider, local engine or signed-in agent. You’ve asked OMP about the bug and want a second opinion from Codex.</p>
+            <p>Below your follow-up, pick a different agent or account. Choose <strong>Review switch</strong> to see what you’ll share, while pasted keys stay vaulted in memory.</p>
+            <a class="more" href="guide/#sign-ins">Set up models and sign-ins →</a>
           </div>
           <div class="sample">
             <div class="sample-bar"><span>Sample chat</span><strong>Codex · Studio</strong></div>
@@ -143,9 +143,9 @@
 
         <div class="example split" id="work">
           <div>
-            <h3>Decide what runs.</h3>
-            <p>Start a separate session in Work and describe the date bug. Your agent wants to run a test to reproduce it.</p>
-            <p>Try approving or denying the sample command. You can also queue a follow-up or interrupt a running turn.</p>
+            <h3>Decide what runs and what’s read.</h3>
+            <p>Start a separate session in Work inside a folder-boundary sandbox by default. Your agent asks before reading outside the project or running unapproved checks.</p>
+            <p>Try approving once, allowing for the session or denying the sample command. Queue a follow-up or interrupt a running turn anytime.</p>
             <a class="more" href="guide/#work">Start your first session →</a>
           </div>
           <div class="sample">
@@ -166,8 +166,8 @@
         <div class="example split" id="factory">
           <div>
             <h3>Keep the test for the next fix.</h3>
-            <p>The bug came from converting a calendar day into a timestamp. Save the date test in Build so the next run checks that Friday stays Friday.</p>
-            <p>Review the changes in a separate Git worktree. If proof checking is on, open the Proof ledger to see what each check covered.</p>
+            <p>The bug came from converting a calendar day into a timestamp. Use the 4-step Build studio and embedded Watch view to save the date check so the next run keeps Friday selected.</p>
+            <p>Opt in to folder memory to carry verified lessons across runs, review in a Git worktree and open the Proof ledger to see what each check covered.</p>
             <a class="more" href="guide/#checks">Save a project check →</a>
           </div>
           <div class="sample">
@@ -294,14 +294,14 @@
         <a class="more" href="https://github.com/jamesarslan/eva-agent-workspace/tree/main/docs">All documentation ↗</a>
       </div>
       <div class="questions">
-        <details id="models" open><summary>Which agents can I use?</summary>
-          <p>Work supports Oh My Pi (OMP), Microsoft FreeHand, Claude Code and Codex. Keep your tool’s default or <a href="guide/#sign-ins">name a sign-in for Chat and Work</a>. You can also use a separate <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.20.0/docs/model-connections.md">OpenRouter Free account</a> for OMP or FreeHand. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/work.md">Work sessions</a></p></details>
+        <details id="models" open><summary>Which agents and providers can I use?</summary>
+          <p>Chat and Work support Eva Native, Oh My Pi (OMP), Microsoft FreeHand, Claude Code and Codex. Add a shared OpenRouter or OpenAI-compatible API key in <strong>Models</strong> to route across installed agents, sign in per profile (including headless OAuth link relay), or run a local model engine. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/work.md">Work sessions</a></p></details>
         <details id="live"><summary>How do I see my own agents on the factory floor?</summary>
-          <p>Enter <code>/watch-factory</code> in Chat and choose Live. Pick a project to see Work sessions and staged runs. Some outside agents show only their process details. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/web.md#watch-factory">Watch factory</a></p></details>
-        <details id="local-model"><summary>Can I keep a project local?</summary>
-          <p>Eva stores conversations and run history on your computer. A cloud agent can send context to its provider. For local inference, connect a local model and check which tools have network access. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/local-models.md">Local models</a></p></details>
+          <p>Enter <code>/watch-factory</code> in Chat or open <strong>Watch</strong> in Work and Build. Pick a project to see Work sessions, staged runs and supported outside agents. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/web.md#watch-factory">Watch factory</a></p></details>
+        <details id="local-model"><summary>Can I keep a project and memory local?</summary>
+          <p>Eva stores conversations, run history and opt-in global or folder-scoped memory on your computer, while pasted secrets are vaulted in memory rather than echoed back. A cloud agent still sends prompts and tool outputs to its provider. Connect a local inference engine or keep network tools disabled for local work. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/local-models.md">Local models</a></p></details>
         <details id="safety"><summary>When does Eva ask for approval?</summary>
-          <p id="approvals">Safe mode asks before the build starts. Balanced pauses for steps it identifies as risky. Turbo lets workers act with your account’s permissions. Project sandboxing is optional on Linux and macOS. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/safety.md">Safety levels</a></p></details>
+          <p id="approvals">Work sessions stay inside the project folder by default and ask before reading outside files (<strong>Approve once</strong>, <strong>Allow for session</strong> or <strong>Skip</strong>). Safe asks before building, Balanced pauses for risky steps, and Turbo lets workers act with your account’s permissions. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/safety.md">Safety levels</a></p></details>
         <details id="phone"><summary>Can I check a run from my phone?</summary>
           <p id="from-phone">Yes. Eva listens only on its own computer by default. Set up a trusted connection, then open Eva in your phone browser and sign in. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/server.md#step-by-step">Connect a browser</a></p></details>
         <details id="machines"><summary>Can I use a second computer?</summary>
