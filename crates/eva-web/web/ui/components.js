@@ -7,10 +7,7 @@ const MARKS = new Set(["ok", "idle", "warn", "down", "busy"]);
 export function icon(name, { large = false } = {}) {
   const tpl = $("icon-tpl");
   if (!tpl || !tpl.content || !tpl.content.firstElementChild) {
-    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-    svg.setAttribute("class", large ? "icon lg" : "icon");
-    svg.setAttribute("aria-hidden", "true");
-    return svg;
+    return el("span", { class: large ? "icon lg" : "icon", attrs: { "aria-hidden": "true" } });
   }
   const svg = tpl.content.firstElementChild.cloneNode(true);
   if (large) svg.classList.add("lg");
