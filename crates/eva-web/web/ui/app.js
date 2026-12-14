@@ -1710,6 +1710,11 @@ async function handleSetWorkLevel(id) {
 function scrollToWorkLevelSetting({ smooth = true } = {}) {
   const target = $("settings-work-level-panel");
   if (!target) return false;
+  const cat = target.dataset.settingsCategory;
+  if (cat) {
+    const catBtn = $("settings-cat-" + cat);
+    if (catBtn) catBtn.click();
+  }
   try {
     target.scrollIntoView({
       behavior: smooth && !prefersReducedMotion() ? "smooth" : "auto",
@@ -1725,6 +1730,11 @@ function scrollToWorkLevelSetting({ smooth = true } = {}) {
 function scrollToModelOrderSetting() {
   const target = $("settings-models-order-panel");
   if (!target) return false;
+  const cat = target.dataset.settingsCategory;
+  if (cat) {
+    const catBtn = $("settings-cat-" + cat);
+    if (catBtn) catBtn.click();
+  }
   try {
     target.scrollIntoView({ behavior: "auto", block: "start" });
   } catch (_err) {

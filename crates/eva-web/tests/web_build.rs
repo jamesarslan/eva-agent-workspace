@@ -597,7 +597,10 @@ function checkNoOverflow(screen) {
 
     let driver_body = r##"
     // 1. Factories screen: Proof Ledger + Folder Picker + 4-step Studio
-    const setup = document.querySelector('[data-factory-name="demo-app"] .factory-settings');
+    const setup = await waitForState(
+      () => document.querySelector('[data-factory-name="demo-app"] .factory-settings'),
+      "demo-app setup disclosure",
+    );
     if (!setup) {
       issues.push("setup disclosure missing");
     } else {
@@ -793,6 +796,8 @@ function checkNoOverflow(screen) {
 
     // 3. FreeHand connection switcher in Settings
     window.location.hash = "#/settings";
+    const modelsCat = await waitForState(() => document.getElementById("settings-cat-models"), "Settings categories rendered");
+    modelsCat?.click();
     await waitForState(
       () => document.querySelector('#settings-freehand-connections [data-freehand-connection="chatgpt"]'),
       "FreeHand connections rendered in Settings",
@@ -1023,6 +1028,7 @@ console.error = (...a) => { logs.push(a.map(String).join(" ")); origErr(...a); }
     // 404 fallback on Proof Ledger (one plain sentence, no error styling)
     renderFactories(mount, {
       uiLevel: "build",
+      activeTab: "proofs",
       loading: false,
       error: "",
       data: { factories: [] },
@@ -1116,7 +1122,7 @@ fn run_details_distinguish_unknown_partial_and_estimated_usage() {
                 width,
                 height,
                 dark,
-                r##"!!document.querySelector('.back-link[href="#/runs"]')"##,
+                r##"!!document.querySelector('.back-link[href="#/runs"]') && !!document.querySelector('.kv dt')"##,
                 "opened run",
                 DEFAULT_STATE_WAIT_TIMEOUT,
             )
@@ -1174,7 +1180,7 @@ fn queued_and_paused_run_activity_never_implies_execution_or_an_approval() {
                 width,
                 height,
                 dark,
-                r##"!!document.querySelector('.back-link[href="#/runs"]')"##,
+                r##"!!document.querySelector('.back-link[href="#/runs"]') && !!document.querySelector('.kv dt')"##,
                 "opened run",
                 DEFAULT_STATE_WAIT_TIMEOUT,
             )

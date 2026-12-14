@@ -4858,7 +4858,7 @@ window.fetch = async (url, init) => {
     const isPhone = window.innerWidth < 720;
 
     // 1. Models view uses decimal 1-decimal-place sizes (9_126_805_504 -> 9.1 GB, 3_435_973_836 -> 3.4 GB)
-    window.location.hash = "#/models";
+    window.location.hash = "#/models?tab=local";
     await waitFor(() => document.querySelector(".rec-card") && document.querySelector(".model-meta-row"), "models view");
     const modelsText = document.getElementById("main-content")?.textContent || "";
     if (!modelsText.includes("Size: 9.1 GB") || !modelsText.includes("Size: 3.4 GB")) {
@@ -6370,7 +6370,7 @@ fn brand_mark_renders_with_nonzero_size_in_light_dark_and_phone_in_headless_brow
       const dot = mark.querySelector(".brand-mark-dot");
       const fill = dot ? getComputedStyle(dot).fill : "";
       const isDark = document.documentElement.dataset.theme === "dark";
-      const expectedFill = isDark ? "rgb(56, 189, 248)" : "rgb(0, 104, 204)";
+      const expectedFill = isDark ? "rgb(90, 176, 255)" : "rgb(2, 132, 199)";
       if (fill !== expectedFill) {
         issues.push("sidebar dot fill mismatch (dark=" + isDark + "): got " + fill + ", expected " + expectedFill);
       }
@@ -6451,7 +6451,7 @@ function waitForState(fn, label, maxMs = 25000) {
     const dot = mark.querySelector(".brand-mark-dot");
     const fill = dot ? getComputedStyle(dot).fill : "";
     const isDark = document.documentElement.dataset.theme === "dark";
-    const expectedFill = isDark ? "rgb(56, 189, 248)" : "rgb(0, 104, 204)";
+    const expectedFill = isDark ? "rgb(90, 176, 255)" : "rgb(2, 132, 199)";
     if (fill !== expectedFill) {
       issues.push("sign-in dot fill mismatch (dark=" + isDark + "): got " + fill + ", expected " + expectedFill);
     }
@@ -7748,6 +7748,8 @@ fn three_levels_chat_work_build_in_headless_browser() {
       }
       window.location.hash = "#/models";
       await waitForState(() => document.getElementById("models-who-answers"), "Models at Build after reload");
+      document.querySelector('#models-tabs [data-tab="local"]')?.click();
+      await waitForState(() => document.querySelector(".models-library-hint"), "Models local folder hint at Build");
       const visibleBuildHints = Array.from(document.querySelectorAll('#main-content [data-level="build"]'))
         .filter((el) => !el.hidden);
       if (visibleBuildHints.length === 0) {
@@ -10010,6 +10012,7 @@ fn model_order_and_first_pick_change_from_settings_in_headless_browser() {
     await waitForState(() => document.getElementById("settings-level-panel"), "Settings loaded");
     document.querySelector('button[data-level-choice="work"]').click();
     await waitForState(() => document.documentElement.dataset.level === "work", "Work level");
+    document.getElementById("settings-cat-models")?.click();
     await waitForState(() => P() && P().dataset.orderChangeable === "true" && !P().hidden && rowIds().length === 4, "order panel at Work");
     await waitForState(() => (row("vertex-main")?.textContent || "").includes("Sign-in expired"), "reachability from lanes");
 

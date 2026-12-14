@@ -3758,6 +3758,7 @@ export function renderChat(
     for (const p of choices) {
       connOpts.push({
         value: p.id,
+        group: "Chat · Signed-in accounts",
         label:
           (offerAgent ? ENGINE_FALLBACK_LABELS[p.agent] + " · " : "") +
           p.label +
@@ -3779,6 +3780,7 @@ export function renderChat(
       for (const o of Array.from(previous.options).slice(1)) {
         connOpts.push({
           value: o.value,
+          group: "Work · API connections",
           label: o.textContent,
           subtitle: "Work connection",
           disabled: o.disabled,
@@ -3789,6 +3791,9 @@ export function renderChat(
     const connSelectControl = customSelect({
       id,
       ariaLabel: "Account for this message",
+      ariaDescribedby: id + "-hint",
+      ariaBusy: Boolean(chatProfileChecking),
+      ariaInvalid: Boolean(!chatProfileChecking && (chatProfileIssue || picker.blocked)),
       compact: true,
       dropUp: true,
       disabled: Boolean(streaming || creatingThread),
@@ -3820,6 +3825,7 @@ export function renderChat(
   } else if (picker.select) {
     const rawOpts = Array.from(picker.select.options || []).map((o) => ({
       value: o.value,
+      group: o.parentElement && o.parentElement.tagName === "OPTGROUP" ? o.parentElement.label : "",
       label: o.textContent,
       disabled: o.disabled,
     }));
@@ -3827,9 +3833,12 @@ export function renderChat(
       const wrapped = customSelect({
         id: picker.select.id || undefined,
         ariaLabel: "Account for this message",
+        ariaDescribedby: picker.select.getAttribute("aria-describedby") || "",
+        ariaBusy: picker.select.getAttribute("aria-busy") === "true",
+        ariaInvalid: picker.select.getAttribute("aria-invalid") === "true",
         compact: true,
         dropUp: true,
-        disabled: Boolean(streaming || creatingThread),
+        disabled: Boolean(streaming || creatingThread || picker.select.disabled),
         value: chatConnection || "",
         options: rawOpts,
         onChange: (choice) => onChangeChatConnection(choice, projectSelect.value),

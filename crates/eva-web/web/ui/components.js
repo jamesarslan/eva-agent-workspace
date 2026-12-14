@@ -6,6 +6,12 @@ const MARKS = new Set(["ok", "idle", "warn", "down", "busy"]);
 
 export function icon(name, { large = false } = {}) {
   const tpl = $("icon-tpl");
+  if (!tpl || !tpl.content || !tpl.content.firstElementChild) {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("class", large ? "icon lg" : "icon");
+    svg.setAttribute("aria-hidden", "true");
+    return svg;
+  }
   const svg = tpl.content.firstElementChild.cloneNode(true);
   if (large) svg.classList.add("lg");
   svg.querySelector("use").setAttribute("href", "#i-" + name);
@@ -782,11 +788,12 @@ function normalizeSelectOptions(options) {
         value: opt.value !== undefined ? String(opt.value) : String(opt.id || opt.label || ""),
         label: String(opt.label || opt.value || opt.id || ""),
         subtitle: opt.subtitle ? String(opt.subtitle) : "",
+        group: opt.group ? String(opt.group) : "",
         disabled: Boolean(opt.disabled),
       };
     }
     const text = String(opt ?? "");
-    return { value: text, label: text, subtitle: "", disabled: false };
+    return { value: text, label: text, subtitle: "", group: "", disabled: false };
   });
 }
 
@@ -801,6 +808,9 @@ export function customSelect({
   compact = false,
   disabled = false,
   ariaLabel = "",
+  ariaBusy = false,
+  ariaInvalid = false,
+  ariaDescribedby = "",
 } = {}) {
   let opts = normalizeSelectOptions(options);
   let current = value !== undefined && value !== null ? String(value) : "";
@@ -815,16 +825,19 @@ export function customSelect({
     (dropUp ? " is-drop-up" : "");
   const root = el("div", { class: baseRootClass });
 
-  let nativeSelect = null;
-  if (id) {
-    nativeSelect = el("select", {
-      id,
-      class: "sr-only",
-      attrs: { "aria-hidden": "true", tabindex: "-1" },
-    });
-    if (disabled) nativeSelect.disabled = true;
-    root.append(nativeSelect);
-  }
+  const nativeSelect = el("select", {
+    id: id || undefined,
+    class: "sr-only",
+    attrs: {
+      "aria-hidden": "true",
+      tabindex: "-1",
+      ...(ariaBusy ? { "aria-busy": "true" } : {}),
+      ...(ariaInvalid ? { "aria-invalid": "true" } : {}),
+      ...(ariaDescribedby ? { "aria-describedby": ariaDescribedby } : {}),
+    },
+  });
+  if (disabled) nativeSelect.disabled = true;
+  root.append(nativeSelect);
 
   const labelNode = el("span", { class: "custom-select-label" });
   const chevron = el("span", { class: "custom-select-chevron" }, icon("chevron"));
@@ -839,6 +852,9 @@ export function customSelect({
         "aria-haspopup": "listbox",
         "aria-expanded": "false",
         "aria-label": ariaLabel || label || "Select option",
+        ...(ariaBusy ? { "aria-busy": "true" } : {}),
+        ...(ariaInvalid ? { "aria-invalid": "true" } : {}),
+        ...(ariaDescribedby ? { "aria-describedby": ariaDescribedby } : {}),
       },
     },
     labelNode,
@@ -857,24 +873,55 @@ export function customSelect({
   const syncDisplay = () => {
     const picked = opts.find((o) => o.value === current) || opts[0];
     labelNode.textContent = picked ? picked.label : "Select…";
-    if (nativeSelect) {
-      const optNodes = opts.map((o) =>
-        el("option", { value: o.value, text: o.label, disabled: o.disabled, selected: o.value === current }),
-      );
-      if (typeof nativeSelect.replaceChildren === "function") {
-        nativeSelect.replaceChildren(...optNodes);
+    const builtNodes = [];
+    let currentGroup = "";
+    let groupEl = null;
+    for (const o of opts) {
+      const optNode = el("option", {
+        value: o.value,
+        text: o.label,
+        disabled: o.disabled,
+        selected: o.value === current,
+      });
+      if (o.group) {
+        if (!groupEl || currentGroup !== o.group) {
+          currentGroup = o.group;
+          groupEl = el("optgroup", { attrs: { label: o.group } });
+          builtNodes.push(groupEl);
+        }
+        groupEl.append(optNode);
       } else {
-        nativeSelect.textContent = "";
-        optNodes.forEach((n) => nativeSelect.append(n));
+        currentGroup = "";
+        groupEl = null;
+        builtNodes.push(optNode);
       }
-      nativeSelect.value = current;
     }
+    if (typeof nativeSelect.replaceChildren === "function") {
+      nativeSelect.replaceChildren(...builtNodes);
+    } else {
+      nativeSelect.textContent = "";
+      builtNodes.forEach((n) => nativeSelect.append(n));
+    }
+    nativeSelect.value = current;
   };
 
   const renderList = () => {
     if (typeof listbox.replaceChildren === "function") listbox.replaceChildren();
     else listbox.textContent = "";
+    let lastGroup = "";
     opts.forEach((opt, idx) => {
+      if (opt.group && opt.group !== lastGroup) {
+        lastGroup = opt.group;
+        listbox.append(
+          el("div", {
+            class: "select-group-label",
+            text: opt.group,
+            attrs: { role: "presentation" },
+          }),
+        );
+      } else if (!opt.group) {
+        lastGroup = "";
+      }
       const selected = opt.value === current;
       const btn = el(
         "button",
@@ -1016,7 +1063,10 @@ export function customSelect({
 
   syncDisplay();
   root.append(trigger, listbox);
-  root.getValue = () => current;
+  root.getValue = () =>
+    nativeSelect && nativeSelect.options && nativeSelect.options.length && nativeSelect.value !== undefined
+      ? String(nativeSelect.value)
+      : current;
   root.setValue = (nextVal) => {
     current = String(nextVal ?? "");
     syncDisplay();

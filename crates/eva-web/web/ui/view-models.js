@@ -225,6 +225,7 @@ function groupAndFilterModels(rawModels, hwReport, recReport) {
 let activePollTimer = 0;
 let activeEngineJobId = "";
 let modelsChangedHandler = null;
+let modelsVisitToken = 0;
 let modelsHubState = {
   router: null,
   routerError: "",
@@ -244,6 +245,7 @@ let modelsHubState = {
 };
 
 export function stopModels() {
+  modelsVisitToken += 1;
   if (activePollTimer) {
     clearTimeout(activePollTimer);
     activePollTimer = 0;
@@ -1573,6 +1575,14 @@ function buildLocalTab({ hardware, recommendation, models, onRefresh }) {
     }
     libPanel.body.append(list);
   }
+  if (models && models.library) {
+    const libHint = el("p", {
+      class: "hint models-library-hint",
+      text: "Local models folder: " + models.library,
+    });
+    libHint.dataset.level = "build";
+    libPanel.body.append(libHint);
+  }
   frag.append(libPanel.el);
   return frag;
 }
@@ -1593,11 +1603,13 @@ export function renderModels(
     onRetry,
   },
 ) {
+  const visitToken = ++modelsVisitToken;
   clear(root);
   const currentTab = normalizeModelsTab(activeTab);
 
   let hydrated = false;
   const refreshHub = async (reloadAsync = false) => {
+    if (visitToken !== modelsVisitToken || !root.isConnected) return;
     if (reloadAsync && typeof fetch === "function") {
       try {
         const [router, defaults, presets, machines, eng, srv, dls] = await Promise.all([
@@ -1609,6 +1621,7 @@ export function renderModels(
           fetchLocalServers().catch(() => null),
           fetchLocalModelDownloads().catch(() => null),
         ]);
+        if (visitToken !== modelsVisitToken || !root.isConnected) return;
         if (router) modelsHubState.router = router;
         if (defaults) modelsHubState.defaultsData = defaults;
         if (presets) modelsHubState.presetsData = presets;
@@ -1618,11 +1631,13 @@ export function renderModels(
         if (dls && dls.jobs) modelsHubState.downloads = dls.jobs;
         if (activeEngineJobId) {
           const jobRes = await fetchLocalEngineJob(activeEngineJobId).catch(() => null);
+          if (visitToken !== modelsVisitToken || !root.isConnected) return;
           if (jobRes?.job) modelsHubState.lastEngineJob = jobRes.job;
         }
       } catch (_err) {
         // Non-fatal in preview or restricted mode.
       }
+      if (visitToken !== modelsVisitToken || !root.isConnected) return;
       const hasActiveDl = Object.values(modelsHubState.downloads || {}).some((j) =>
         j && ["downloading", "verifying", "queued"].includes(j.phase),
       );
@@ -1630,7 +1645,7 @@ export function renderModels(
       if ((hasActiveDl || jobRunning) && !activePollTimer && root.isConnected) {
         activePollTimer = setTimeout(() => {
           activePollTimer = 0;
-          if (root.isConnected) refreshHub(true);
+          if (visitToken === modelsVisitToken && root.isConnected) refreshHub(true);
         }, 2000);
       }
     }
@@ -1638,6 +1653,7 @@ export function renderModels(
   };
 
   const paint = () => {
+    if (visitToken !== modelsVisitToken || !root.isConnected) return;
     clear(root);
     const tabs = tabBar({
       id: "models-tabs",
@@ -1729,7 +1745,7 @@ export function renderModels(
       window.removeEventListener("eva:models-changed", modelsChangedHandler);
     }
     modelsChangedHandler = () => {
-      if (root.isConnected) refreshHub(true);
+      if (visitToken === modelsVisitToken && root.isConnected) refreshHub(true);
     };
     window.addEventListener("eva:models-changed", modelsChangedHandler);
   }
