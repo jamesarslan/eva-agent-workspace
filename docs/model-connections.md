@@ -7,10 +7,12 @@ Save a model once in **Models** and use it with **Eva Native** or **OMP** in Cha
 1. Open **Models → Routing & Accounts → Add account or provider**. On a phone, use **Accounts → Add account**.
 2. Choose **OpenRouter API** or **OpenAI & compatible APIs**. For the latter, select a **Service**. Name the connection and enter a model ID your account can use.
 3. For OpenRouter, choose **Sign in with OpenRouter**, paste a key or choose its text file. For a hosted service, enter its own API key. For **Local or custom server**, enter the API base URL and key. **Auto** leaves reasoning effort to the model.
-4. Choose **Use by default with compatible agents** before starting sign-in, or before **Save & connect** when using a key. To give one agent a different default, use **Models → Agents & Defaults**.
+4. Choose **Use as default** before starting sign-in, or before **Save & connect** when using a key. To give one agent a different default, use **Models → Agents & Defaults**.
 5. Check the selected account in Chat or Work. Send a short message. Changing accounts in a conversation can share its history with a different provider. Review the destination when Eva asks.
 
 The model ID determines which model the provider receives. The same model can appear under two accounts. Eva keeps their identities separate. Paid models may use your provider credits. Choose `openrouter/free` for the free router or follow the example below.
+
+If someone changes defaults while the form or sign-in is open, Eva saves the new connection and keeps the newer choices. Review them in **Models**. You can still select the new account for one chat or choose **Make default**.
 
 ### Use another model on the same account
 

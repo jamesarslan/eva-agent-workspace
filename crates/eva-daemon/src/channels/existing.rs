@@ -54,6 +54,7 @@ impl Hub {
             },
             peer: owner.to_string(),
             project_ids,
+            show_progress: false,
             scope_revision: 0,
             created: Utc::now().timestamp(),
         })

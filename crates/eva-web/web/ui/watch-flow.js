@@ -2,7 +2,7 @@
 // execution. A Work exchange is scoped to the already-open session's events.
 // No import from the API, no clock and no linkage by title, folder or model.
 import { currentActivity, formatClockTime, formatDuration, friendlyWorkerName,
-  heldBackReason, isHeldBack, runPaused, runQueued, runStageState, runStateLabel, shortRunTitle } from "./dom.js";
+  heldBackReason, isHeldBack, runPaused, runQueued, runStageState, runStateLabel, runWantsReply, shortRunTitle } from "./dom.js";
 import { handoff } from "./watch-sources.js";
 
 const rows = value => Array.isArray(value) ? value.filter(row => row && typeof row === "object") : [];
@@ -22,6 +22,7 @@ const join = (...parts) => parts.filter(Boolean).join(" · ");
 export function stagedFlow(run) {
   const stopped = runQueued(run) || runPaused(run);
   const held = isHeldBack(run);
+  const request = runWantsReply(run);
   const active = !held && !stopped && run.state === "running";
   const activity = held ? heldBackReason(run) : currentActivity(run);
   const nodes = [], links = [], events = [];
@@ -61,7 +62,7 @@ export function stagedFlow(run) {
       !stopped && run.state !== "waiting" && formatDuration(run.elapsed_s),
       run.harness !== "agent" && friendlyWorkerName(run.harness)), activity, current: current?.id, nodes, links,
     events: events.reverse(), relation: "Stage order", log: "Run activity",
-    action: { href: "#/runs/" + encodeURIComponent(run.id), label: "Open run" },
+    request, action: { href: "#/runs/" + encodeURIComponent(run.id), label: request ? "Review in Runs" : "Open run" },
   };
 }
 
@@ -177,6 +178,8 @@ export function batchFlow(report) {
   return {
     kind: "batch", title: report.name, caption: verified + " of " + nodes.length + " verified",
     relation: status, activity, current: current.id, nodes, links, events: events.reverse(),
+    // This is a recorded request. Only the run itself can confirm that it's still open.
+    requestedRun: current.request ? current.run : null,
     log: "Task activity", empty: "No tasks have started.", action: { href: "#/factories?" + target, label: "Manage in Build" },
   };
 }
@@ -239,6 +242,7 @@ export function helperFlow(session, events) {
       const who = [relay.from, relay.to].filter(Boolean).join(" → ");
       const n = { id, seq: e.seq, title: kind || "Message", worker: who, note: relay.text,
         symbol: "message", state: "recorded", metadata: stamp };
+      if (relay.from && relay.to) n.parties = [relay.from, relay.to];
       n.exchange = ["question", "message", "answer"].includes(relay.kind);
       if (n.exchange && text(d.message_id)) {
         const key = "msg:" + d.message_id;
@@ -255,10 +259,11 @@ export function helperFlow(session, events) {
   for (const id of parents) if (tools.has(id)) nodes.push(tools.get(id));
   // Counts describe the session. Do not assign a person's decision to a
   // particular helper or copy the raw approval payload onto the map.
-  const pending = session.live &&
-    (session.status === "needs_you" || session.pending_approvals_count > 0 || session.pending_questions_count > 0);
+  const count = (n, kind) => Number.isSafeInteger(n) && n > 0 && n + " " + kind + (n === 1 ? "" : "s");
+  const requests = join(count(session.pending_questions_count, "question"), count(session.pending_approvals_count, "approval"));
+  const pending = Boolean(session.live && (session.status === "needs_you" || requests));
   if (pending) nodes.push({ id: "request", seq: Number.MAX_SAFE_INTEGER, title: "Needs you", symbol: "approval",
-    worker: "Work session", state: "waiting", note: "Open the session to review the request." });
+    worker: "Work session", state: "waiting", metadata: requests, note: "Open the session to review the request." });
   // Bound DOM work on a streaming tail. Do not draw arrows to missing events.
   const shown = nodes.sort((a, b) => (a.latest || a.seq) - (b.latest || b.seq)).slice(-12).sort((a, b) => a.seq - b.seq);
   for (const child of shown) {
@@ -277,8 +282,8 @@ export function helperFlow(session, events) {
   const active = shown.filter(n => n.state === "running").length;
   const period = lastTurn < 0 ? "Recent events" : session.live && ["starting", "running", "needs_you"].includes(session.status) ? "Current turn" : "Latest turn";
   return {
-    kind: "work", title: "Agent activity", caption: active ? active + " working" : period,
-    relation: active || pending ? period : "Calls & replies",
+    kind: "work", title: "Agent activity", request: pending, caption: active ? active + " working" : period,
+    relation: pending ? requests || "Needs you" : active ? period : "Calls & replies",
     activity: "Arrows show matched tool calls and replies.",
     current: pending ? "request" : exchange?.id || shown.find(n => n.state === "running")?.id || shown.at(-1).id,
     nodes: shown, links,
@@ -336,6 +341,9 @@ export function replayFlow(index) {
       if (changes[node.id]) {
         node.began ??= at;
         node.state = changes[node.id];
+        // The script explicitly identifies who asked and who can answer.
+        // Clear the pair on the reply without changing the task owner.
+        node.parties = node.state === "waiting" && from && to ? [from, to] : null;
         if (node.state === "done") node.ended = at;
       }
       node.elapsed = formatDuration((node.ended ?? at) - node.began);

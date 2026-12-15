@@ -213,12 +213,19 @@ export function layoutFlow(sheet, flow, studio) {
   sheet.dataset.columns = cols;
   const points = new Map(), height = sheet.clientHeight;
   const tight = buttons[0].offsetWidth < 125;
+  sheet.classList.toggle("is-tight", tight);
+  const sheetTop = studio && sheet.getBoundingClientRect().top;
   flow.nodes.forEach(({ id, state }, i) => {
     const node = buttons[i];
     const left = node.offsetLeft, top = node.offsetTop, w = node.offsetWidth, h = node.offsetHeight;
     const row = Math.floor(i / cols), col = row % 2 ? cols - i % cols - 1 : i % cols;
+    // Actor labels can change the illustration height. Join the platform at
+    // y=66 on its square viewBox, keeping tracks clear of the text below it.
+    const art = studio && node.querySelector(".fa-station").getBoundingClientRect();
+    const side = art && Math.min(art.width, art.height);
     points.set(id, { id, row, col, top, pad: phone ? 10 : 20, state, cx: left + w / 2,
-      cy: top + (studio ? h * .41 : h * .5), half: studio ? phone ? 26 : 48 : w * .49, bottom: top + h });
+      cy: art ? art.top - sheetTop + art.height / 2 + side * .16 : top + h / 2,
+      half: art ? side * .48 : w * .49, bottom: top + h });
   });
   const lines = plate("lines", "0 0 " + width + " " + height);
   printedGrid(lines, studio);
@@ -228,6 +235,5 @@ export function layoutFlow(sheet, flow, studio) {
   }
   sheet.querySelector(".fa-lines")?.remove();
   sheet.prepend(lines);
-  sheet.classList.toggle("is-tight", tight);
   if (focus && focus !== document.activeElement) focus.focus({ preventScroll: true });
 }

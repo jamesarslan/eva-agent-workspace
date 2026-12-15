@@ -99,8 +99,8 @@ pub(super) fn save(ctx: &ServerContext, dot: &str, id: Option<&str>, body: &[u8]
             return bad("Send a new title, or a project_id (null for no project).");
         }
         if moving && state.threads[idx]["project_id"] != project {
-            if busy(&state, idx) {
-                return conflict();
+            if let Some(reason) = blocked(&state, idx) {
+                return reason;
             }
             move_to(&mut state, idx, project);
         }
@@ -130,12 +130,22 @@ fn conflict() -> Reply {
     )
 }
 
-fn busy(state: &PreviewState, idx: usize) -> bool {
+fn blocked(state: &PreviewState, idx: usize) -> Option<Reply> {
     let thread = &state.threads[idx];
-    state
+    if state
         .active_plugin_turns
         .keys()
         .any(|(dot, id)| thread["dot_id"] == *dot && thread["id"] == *id)
+    {
+        return Some(conflict());
+    }
+    state.pending_tools()
+        .any(|(dot, id, _)| thread["dot_id"] == dot && thread["id"] == id)
+        .then(|| (
+            "409 Conflict",
+            json!({"code":"active_chat","error":
+            "Finish or stop the current Eva Native reply before moving the chat or removing its project."}),
+        ))
 }
 
 fn vendor_tools(engine: &Value, plugins: &Value) -> bool {
@@ -146,6 +156,9 @@ fn vendor_tools(engine: &Value, plugins: &Value) -> bool {
 fn move_to(state: &mut PreviewState, idx: usize, project: Value) {
     let thread = &mut state.threads[idx];
     thread["project_id"] = project;
+    state
+        .session_allows
+        .retain(|(dot, id), _| thread["dot_id"] != *dot || thread["id"] != *id);
     // The marker applies only to earlier choices. Preserve the recorded tool
     // list and leave all subsequent messages untouched.
     for msg in &mut state.messages {
@@ -166,8 +179,8 @@ pub(super) fn detach_project(state: &mut PreviewState, id: &str) -> Result<usize
         .enumerate()
         .filter_map(|(i, t)| (t["project_id"] == id).then_some(i))
         .collect();
-    if indices.iter().any(|&i| busy(state, i)) {
-        return Err(conflict());
+    if let Some(reason) = indices.iter().find_map(|&i| blocked(state, i)) {
+        return Err(reason);
     }
     for &i in &indices {
         move_to(state, i, Value::Null);

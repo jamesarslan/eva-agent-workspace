@@ -23,7 +23,7 @@ Response (`200 OK`):
 ```json
 {
   "service": "eva-d",
-  "version": "0.20.1",
+  "version": "0.21.0",
   "status": "ok",
   "features": [
     "chat_stream",
@@ -1998,7 +1998,7 @@ The owner sends JSON to `POST /api/local/channels` to manage up to eight connect
 | Confirm the private sender after pairing | `action` = `approve`, `id`, `peer_hint` from the current confirmation |
 | Share an existing bot | `action` = `existing`, `expected_bot` and `expected_peer` from `existing_telegram`, `project_ids`, `confirm` = true |
 | Add a WhatsApp Business number | `kind` = `whatsapp`, `label`, `token`, `phone_id`, `owner_number`, `app_secret`, `verify_token`, `project_ids`, `confirm` = true |
-| Change project access | `action` = `projects`, `id`, original `expected_project_ids`, replacement `project_ids` |
+| Change project access | `action` = `projects`, `id`, original `expected_project_ids`, replacement `project_ids`, original `expected_show_progress` and new `show_progress` (both default to false). Counts require a linked project. |
 | Remove one connection | `action` = `disconnect`, `id` |
 
 For WhatsApp, only the separately returned loopback callback path handles the verification challenge and signed deliveries. Never expose the dashboard for this callback. Eva ignores other senders, duplicate deliveries, forwarded and group messages. Disconnecting stops queued replies. A request already delivered to a provider may finish.
@@ -2169,6 +2169,15 @@ objects with exactly the listed fields. Account labels are for display. Send
 the ID returned by Eva when choosing the account. Keep keys and codes out of
 query strings, logs and message text.
 
+When adding an account with `set_default: true`, pass the opaque `defaults_revision`
+from `GET /api/local/model-router` as `expected_defaults` to
+`POST /api/local/model-router/provider` or `POST /api/local/model-connections/authorize`.
+The router also reports `has_agent_defaults` for local per-agent choices. If
+the revision is null, save with `set_default: false` and review defaults later.
+On a mismatch the provider save or sign-in completion succeeds with
+`defaults_changed: true` and keeps the current routing choices. Older clients
+that omit the revision still get this check from the start of browser sign-in.
+
 To save another model on an existing API account, send `label`, `model` and
 `reasoning_effort` as strings to `POST /api/local/model-router/provider/{id}/models`.
 Use the original account ID. The request creates a choice without another key
@@ -2194,7 +2203,7 @@ To look up a public model, send `{}` to `POST /api/local/model-router/openrouter
 | `POST /{id}/check` | Empty body or `{}`. Checks the credential with the provider. |
 | `POST /{id}/reconnect` | `api_key`. Replaces the credential for a managed account after checking it. |
 | `DELETE /{id}` | Empty body or `{}`. Removes a managed account. |
-| `POST /authorize` | `label` for a free account or `id` to reconnect. For a chosen OpenRouter model, send `label`, `model`, `reasoning_effort` and `set_default` together. Returns `url`, `request_id` and `expires_in` in seconds. |
+| `POST /authorize` | `label` for a free account or `id` to reconnect. For a chosen OpenRouter model, send `label`, `model`, `reasoning_effort` and `set_default` together, with optional `expected_defaults`. Returns `url`, `request_id` and `expires_in` in seconds. |
 | `POST /complete` | `request_id` and the one-time `code` from OpenRouter. The same owner must finish the attempt. The model and defaults from authorization cannot be changed here. |
 | `POST /cancel` | `request_id`. Discards an unfinished sign-in. A restart also discards pending sign-ins. |
 

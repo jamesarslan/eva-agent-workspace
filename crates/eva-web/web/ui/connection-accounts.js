@@ -690,7 +690,9 @@ function editAccount(scope, account = null, removing = false, initialLabel = "",
       else result = await addModelConnection(label.value.trim(), value);
       if (!result) throw new Error("Unconfirmed change");
       dismiss();
-      const message = child ? "Model removed. The account is still saved." : example ? "Example added to this preview." : removing ? "Account removed." : account ? "Account reconnected." : "Account added.";
+      const message = result.defaults_changed ? "Account added. Defaults changed during sign-in, so we kept the newer choices."
+        : child ? "Model removed. The account is still saved." : example ? "Example added to this preview."
+        : removing ? "Account removed." : account ? "Account reconnected." : "Account added.";
       await refresh(scope, message, false, child ? "shared:" + child : removing ? "" : result.id || account?.id);
       if (typeof window !== "undefined" && typeof CustomEvent === "function") {
         window.dispatchEvent(new CustomEvent("eva:models-changed"));

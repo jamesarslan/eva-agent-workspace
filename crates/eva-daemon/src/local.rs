@@ -2232,8 +2232,15 @@ const MODEL_ROUTER_PROVIDERS_KEY: &str = "model_router.providers";
 const MODEL_ROUTER_DEFAULT_PROVIDER_KEY: &str = "model_router.default_provider";
 mod shared;
 pub(crate) use shared::{checked_provider_default, clear_shared_default};
-pub(crate) use shared::{unique_connection_name, new_openrouter_sign_in, save_shared_provider, clear_provider_defaults, default_harnesses, native_lanes, provider_default, shareable_providers};
+pub(crate) use shared::{unique_connection_name, new_openrouter_sign_in, save_reviewed_provider, DefaultsRevision, clear_provider_defaults, default_harnesses, native_agent_lanes, native_lanes, provider_default, shareable_providers};
 use shared::{provider_vault, set_provider_default, SHARED_HARNESSES};
+
+#[cfg(test)]
+pub(crate) fn save_shared_provider(
+    db: &EvaDb, actor: &str, rec: &SharedProviderRecord, key: &str, set_default: bool, apply: bool,
+) -> Result<(), eva_local::LocalError> {
+    save_reviewed_provider(db, actor, rec, key, set_default, apply, None).map(drop)
+}
 
 pub(crate) fn connection_vault(db: &EvaDb) -> Box<dyn eva_plugins::Vault> {
     provider_vault(db, false)
@@ -2279,6 +2286,8 @@ struct AddSharedProviderInput {
     set_default: bool,
     #[serde(default = "default_true_flag")]
     apply_to_all_agents: bool,
+    #[serde(default, deserialize_with = "DefaultsRevision::parse")]
+    expected_defaults: Option<DefaultsRevision>,
 }
 
 impl std::fmt::Debug for AddSharedProviderInput {
@@ -2649,6 +2658,9 @@ async fn api_model_router(
         let lanes_report = provider.lanes(fresh);
         let order = crate::model_order::order_json(&cfg);
         let servers = provider.servers(fresh);
+        let (defaults_revision, has_agent_defaults) = db.as_ref().and_then(|db| {
+            DefaultsRevision::read(&db.open_conn().ok()?).ok()
+        }).unzip();
         let vendor_profiles = match db.as_ref() {
             Some(db) => crate::agent_profiles::list_all(&cfg, db).unwrap_or_default(),
             None => Vec::new(),
@@ -2874,6 +2886,8 @@ async fn api_model_router(
 
         json!({
             "active_default": active_default,
+            "defaults_revision": defaults_revision,
+            "has_agent_defaults": has_agent_defaults,
             "provider_presets": provider_presets(),
             "routes": routes,
             "shared_providers": shared_providers,
@@ -3095,11 +3109,12 @@ async fn api_model_router_provider_add(
     if !rec.supported() {
         return err(StatusCode::BAD_REQUEST, "bad_request", "Check the model ID, reasoning effort and URL. Use HTTPS or a local server on this computer.");
     }
-    let set_default = input.set_default;
-    let apply_to_all = set_default && input.apply_to_all_agents;
-
     match tokio::task::spawn_blocking(move || {
-        save_shared_provider(&db, &actor, &rec, &api_key, set_default, apply_to_all)?;
+        let set_default = save_reviewed_provider(
+            &db, &actor, &rec, &api_key, input.set_default,
+            input.apply_to_all_agents, input.expected_defaults.as_ref(),
+        )?;
+        let apply_to_all = set_default && input.apply_to_all_agents;
         let preset_id = shared_provider_preset_id(&rec);
         Ok::<_, eva_local::LocalError>(json!({
             "ok": true,
@@ -3113,6 +3128,7 @@ async fn api_model_router_provider_add(
             "has_key": !rec.keyless,
             "keyless": rec.keyless,
             "set_default": set_default,
+            "defaults_changed": input.set_default && !set_default,
             "applied_to_all_agents": false,
             "applied_to_harnesses": if apply_to_all { SHARED_HARNESSES } else { &[] },
         }))
@@ -3425,7 +3441,6 @@ pub fn routes_with_provider_and_db<S: Clone + Send + Sync + 'static>(
     provider: Arc<dyn LocalProvider>,
     db: Option<EvaDb>,
 ) -> Router<S> {
-    let factories_cfg = Arc::clone(&cfg);
     Router::new()
         .route("/api/local/doctor", get(api_doctor))
         .route(
@@ -3524,8 +3539,7 @@ pub fn routes_with_provider_and_db<S: Clone + Send + Sync + 'static>(
         .route("/api/local/packs/jobs/{job}/stop", post(api_pack_job_stop))
         .route("/api/local/packs/{id}", delete(api_pack_remove))
         .route("/api/local/update-status", get(api_update_status))
-        .with_state(LocalState { cfg, provider, db: db.clone() })
-        .merge(crate::factories_api::routes(factories_cfg, db))
+        .with_state(LocalState { cfg, provider, db })
 }
 
 #[cfg(test)]

@@ -138,6 +138,15 @@ pub(crate) fn compatible(
     }
 }
 
+#[cfg(any(windows, test))]
+fn windows_profile_binary(env: &BinEnv, agent: &str) -> Option<PathBuf> {
+    let exe = env.resolve(agent)
+        .filter(|p| p.extension().is_some_and(|s| s.eq_ignore_ascii_case("exe")));
+    // OMP's resolver already searches for standalone executables on Windows.
+    // Looking up "omp.exe" separately would ignore a pinned WB_OMP_BIN.
+    if agent == "omp" { exe } else { exe.or_else(|| env.resolve(&format!("{agent}.exe"))) }
+}
+
 fn binary(cfg: &EvaConfig, agent: &str, injected: Option<PathBuf>) -> Result<PathBuf> {
     #[cfg(not(test))]
     if injected.is_some() {
@@ -153,9 +162,7 @@ fn binary(cfg: &EvaConfig, agent: &str, injected: Option<PathBuf>) -> Result<Pat
             "omp" | "claude" | "codex" => {
                 #[cfg(windows)]
                 {
-                    env.resolve(agent)
-                        .filter(|p| p.extension().is_some_and(|s| s.eq_ignore_ascii_case("exe")))
-                        .or_else(|| env.resolve(&format!("{agent}.exe")))
+                    windows_profile_binary(&env, agent)
                 }
                 #[cfg(not(windows))]
                 crate::freehand_chat::resolve_cli_bin(&env, agent)

@@ -224,6 +224,31 @@ fn legacy_sessions_and_profiles_keep_their_agent_default_on_reopen() {
 }
 
 #[tokio::test]
+async fn pending_model_sign_in_keeps_a_new_preferred_profile() {
+    exercise(|api| {
+        let start = api.exact("POST", "/authorize", json!({
+            "label":"Studio","model":"demo/coder","reasoning_effort":"auto","set_default":true
+        }));
+        let db = &api.accounts.db;
+        // A separate owner picked a CLI profile while the browser was open.
+        let conn = db.open_conn().unwrap();
+        conn.execute_batch(
+            "INSERT INTO agent_profiles(id,label,agent) VALUES('sample','Design','omp');
+             INSERT INTO agent_choices(id,preferred) VALUES('sample',1);"
+        ).unwrap();
+        let complete = json!({"code":"approved","request_id":start["request_id"]});
+        let result = api.exact("POST", "/complete", complete.clone());
+        api.send(OWNER, "POST", "/complete", Some(complete), 410);
+        assert_eq!(crate::agent_profiles::preferred_for(db, "omp").unwrap().as_deref(), Some("sample"));
+        assert!(crate::local::read_default_provider_id(db).is_none());
+        assert_eq!(result["defaults_changed"], true);
+        let (key, saved) = api.accounts.current(result["id"].as_str().unwrap()).unwrap();
+        assert!(key == A);
+        assert_eq!(saved.model(), "demo/coder");
+    }).await;
+}
+
+#[tokio::test]
 async fn model_sign_in_binds_reviewed_effort_and_defaults_without_exposing_credentials() {
     exercise(|api| {
         let start = json!({"label":"Studio", "model":"demo/coder", "reasoning_effort":"max", "set_default":true});

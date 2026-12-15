@@ -26,6 +26,7 @@ fn link() -> Link {
         remote_id: "1".into(),
         bot_name: "ExampleBot".into(),
         project_ids: vec![],
+        show_progress: false,
         scope_revision: 0,
         created: Utc::now().timestamp(),
         peer: "123".into(),

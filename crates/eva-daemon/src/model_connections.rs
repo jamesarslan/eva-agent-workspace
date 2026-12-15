@@ -121,7 +121,11 @@ struct Pending {
 }
 enum Authorization {
     Account(Target),
-    Model { connection: crate::local::SharedProviderRecord, set_default: bool },
+    Model {
+        connection: crate::local::SharedProviderRecord,
+        set_default: bool,
+        reviewed: Option<crate::local::DefaultsRevision>,
+    },
 }
 
 enum Target {
@@ -138,7 +142,11 @@ enum Input {
     Reconnect { api_key: String },
     Existing { id: String },
     New { label: String },
-    Model { label: String, model: String, reasoning_effort: String, set_default: bool },
+    Model {
+        label: String, model: String, reasoning_effort: String, set_default: bool,
+        #[serde(default, deserialize_with = "crate::local::DefaultsRevision::parse")]
+        expected_defaults: Option<crate::local::DefaultsRevision>,
+    },
     Complete { request_id: String, code: String },
     Cancel { request_id: String },
     Empty {},
@@ -815,7 +823,7 @@ impl Accounts {
             (Action::Authorize, Input::New { label }) => {
                 return self.begin(who, Authorization::Account(self.target(&label, "")?))
             }
-            (Action::Authorize, Input::Model { label, model, reasoning_effort, set_default }) => {
+            (Action::Authorize, Input::Model { label, model, reasoning_effort, set_default, expected_defaults }) => {
                 let name = account_name(&label)?;
                 let conn = self.db.open_conn().map_err(|_| STORAGE)?;
                 unique_name(&conn, &name)?;
@@ -825,7 +833,16 @@ impl Accounts {
                 if !connection.supported() {
                     return Err(BAD_INPUT);
                 }
-                return self.begin(who, Authorization::Model { connection, set_default });
+                // Remember an already stale form even if another tab later
+                // restores its choices. Older clients get the same protection
+                // from the moment they start the browser sign-in.
+                let reviewed = if set_default {
+                    let (current, _) = crate::local::DefaultsRevision::read(&conn).map_err(|_| STORAGE)?;
+                    expected_defaults.is_none_or(|old| old == current).then_some(current)
+                } else {
+                    None
+                };
+                return self.begin(who, Authorization::Model { connection, set_default, reviewed });
             }
             (Action::Cancel, Input::Cancel { request_id }) => {
                 self.take(who, &request_id)?;
@@ -851,13 +868,17 @@ impl Accounts {
                         };
                         (event, self.save(target, &key)?)
                     }
-                    Authorization::Model { connection, set_default } => {
+                    Authorization::Model { connection, set_default, reviewed } => {
                         if !key_valid(&key) { return Err(AUTH); }
                         self.provider.check(&key)?;
-                        crate::local::save_shared_provider(
-                            &self.db, who, &connection, &key, set_default, set_default,
+                        let selected = crate::local::save_reviewed_provider(
+                            &self.db, who, &connection, &key, reviewed.is_some(), true, reviewed.as_ref(),
                         ).map_err(|_| BUSY)?;
-                        return Ok(json!({"ok":true,"id":connection.connection_id()}));
+                        let mut saved = json!({"ok":true,"id":connection.connection_id()});
+                        if set_default && !selected {
+                            saved["defaults_changed"] = true.into();
+                        }
+                        return Ok(saved);
                     }
                 }
             }

@@ -2204,6 +2204,7 @@ fn build_router_with_channels(state: AppState, hub: channels::Hub) -> Router {
             Some(model_order_hook(Arc::clone(&state.cfg), Arc::clone(&state.health_cache))),
         ))
         .merge(local::routes_with_db(Arc::clone(&state.cfg), state.db.clone()))
+        .merge(factories_api::routes(Arc::clone(&state.cfg), state.db.clone(), hub.batches.clone()))
         .merge(memory::routes(Arc::clone(&state.cfg), state.db.clone()))
         .merge(secrets::routes(
             state.db.clone(),

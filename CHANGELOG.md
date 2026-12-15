@@ -6,6 +6,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-15
+
+### Added
+
+- **Named accounts and models.** Connect a supported plan through its own agent, or save an API account once and add model and effort choices. Chat and Work show which combinations are available.
+- **Project tools.** Pick which plugin tools each agent can use. Install supported browser and Blender tools from Plugins, and review optional DeepSeek computer actions on the host.
+- **Task lists.** Review the folder, worker, checks and limits once. Each task needs a verified result before the next starts. Choose **Stop after current** to finish the current task and skip the rest.
+- **Watch.** Follow a project or a factory list in Map or animated Studio view. See who is waiting, open the matching run and try the offline replay.
+- **Private messaging.** Set up Telegram or WhatsApp Business for read-only chats. Choose allowed projects and optionally share progress counts with `/watch`. Existing Telegram users can keep their bot.
+- **Personal templates and memory.** Save reusable prompts, insert them as drafts and opt in to memory by folder. Practice setup with offline checks before sending anything to a provider.
+
+### Changed
+
+- Start in Chat and carry a draft into Work. First steps, folder selection, settings and account setup have simpler layouts on desktops and phones.
+- Chat approvals show what they cover. Revoke one permission or clear them all. Moving a chat to a different project clears the old permissions.
+
+### Fixed
+
+- A pending sign-in keeps newer account choices made in another tab. An unavailable explicit agent or preset now stops the affected launch instead of silently choosing a replacement.
+- Undoing a plugin selection restores the original approval choices. OMP refreshes the available tools between turns.
+- Failed tasks without a verified receipt point to Runs without guessing which result belongs to the task.
+
 ## [0.20.1] - 2026-12-14
 
 Unified model routing across agents, folder-boundary sandboxing by default, opt-in workspace memory, pasted secrets protection, and a redesigned **Chat · Work · Build** workspace.

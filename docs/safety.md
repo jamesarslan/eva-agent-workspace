@@ -254,7 +254,9 @@ In the web interface, review the request in its chat before you approve or decli
 
 ### Allowing a tool for one chat
 
-When a chat turn pauses on a repeatable tool, the approval card offers **Allow for this chat** next to **Approve** and **Decline** (and as a matching **Allow in this chat** button on Telegram). Choosing it lets that tool type run without re-prompting in the same chat thread, while keeping every other chat thread and every broad shell safe:
+When Eva Native asks about a repeatable action, choose **Approve** for one call or **Allow for this chat** to remember the tool shown on the card. For example, allowing `cargo` covers later Cargo commands in that chat, even with different arguments. The choice survives a restart. It leaves other chats, saved plugin permissions and the computer’s safety level unchanged.
+
+Open **Review** beside the allowed tool count and choose **Ask again** for one tool. **Reset all** clears the chat’s remembered choices. Moving the chat to a different project, moving it to **No project** or removing its project also clears them. Finish or stop an active Eva Native reply before moving the chat.
 
 - **Offered for**:
   - A specific plugin tool (`plugin:<plugin>:<tool>`, for example Blender's `execute_blender_code` while iterating on one 3D scene).
@@ -264,7 +266,7 @@ When a chat turn pauses on a repeatable tool, the approval card offers **Allow f
   - Broad shells (`sh`, `bash`, `zsh`, `fish`, `dash`, `ash`, `cmd`, `powershell`, `pwsh`) or generic runners (`eval`, `exec`, `env`, `xargs`).
   - Privileged or destructive commands (`sudo`, `su`, `doas`, `rm`, `rmdir`, `dd`, `mkfs`, `shutdown`, `reboot`, `kill`, `pkill`, `chmod`, `chown`).
   - Starting Workbench runs (`start_workbench_run`), unattended routines, or turns answered by a read-only backup lane.
-- **Thread-scoped and revocable**: allowances are stored per `(agent, thread)` in SQLite, recorded in the audit log (`approval_session_allowed`), and deleted when the thread is deleted. A new chat always asks again. When any tool is allowed in the current chat, a chip in Chat lets you reset it in one click (via `GET` / `DELETE /api/dots/{dot}/session-allows`; see [Newer API](api-newer.md#session-scoped-tool-approvals)).
+- Eva stores these approvals per agent and chat in SQLite and records `approval_session_allowed` in the audit log. See the [API for listing and clearing approvals](api-newer.md#session-scoped-tool-approvals).
 
 When a step is skipped in chat after a "no" or a timeout, the step summary uses one of three plain wordings (with `<action>` describing the step in plain words, such as `running git status` or `writing notes.txt`):
 

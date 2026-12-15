@@ -1868,6 +1868,8 @@ fn work_chat_routes_preserve_account_model_and_explicit_access() {
     const report = await fetch("/api/preview/shared-model", {method:"POST", body:"{}"}).then(r => r.json());
     const shared = report.model_connections[0].id;
     const managed = "mc_" + "e".repeat(32);
+    expect(routeFromChat("harness", "", report)?.sourceProfile.preset === "agent-default",
+      "Agent default must exclude the Work model order's shared account");
     report.model_connections.push({...report.model_connections[0], id: managed, managed: true, shared: false});
     report.vendor_profiles = ["omp", "freehand", "codex", "claude"].map((agent, index) =>
       ({ agent, label: "Personal", id: "vp_" + String(index).repeat(32) }));
@@ -1894,7 +1896,7 @@ fn work_chat_routes_preserve_account_model_and_explicit_access() {
 
     const real = window.fetch;
     const creates = [];
-    let shadow = false, noStrict = false;
+    let shadow = false, noStrict = false, legacy = false;
     window.fetch = async (target, options = {}) => {
       const path = new URL(target.url || target, location.href).pathname;
       if (path === "/api/local/work-sessions" && options.method === "POST") {
@@ -1911,6 +1913,7 @@ fn work_chat_routes_preserve_account_model_and_explicit_access() {
       if (path !== "/api/local/presets") return response;
       const data = await response.json();
       if (noStrict) data.trust_modes = data.trust_modes.filter(m => m.id !== "strict");
+      if (legacy) data.presets = data.presets.filter(p => p.id !== "eva:agent-default");
       if (shadow) {
         data.model_connections = [];
         // A local lane now has exactly the id of the vanished Chat provider.
@@ -1949,13 +1952,20 @@ fn work_chat_routes_preserve_account_model_and_explicit_access() {
     noStrict = true;
     await review("");
     await waitForState(() => !q('[data-trust="strict"]') && q('[data-trust="ask"]'), "daemon without strict");
-    expect(preset() === "local" && submit().disabled && q(".work-access").open &&
+    expect(preset() === "agent-default" && submit().disabled && q(".work-access").open &&
       !q("[data-trust]:checked"), "silent trust or model fallback");
     q('[data-trust="ask"]').click();
     await waitForState(() => !submit().disabled, "explicit access");
+    legacy = true;
+    submit().click();
+    await waitForState(() => submit().disabled && q("#work-launch-preset-uses button"), "missing agent default");
+    expect(creates.length === 1 && preset() === "agent-default", "older host switched to a shared account");
+    legacy = false;
+    q("#work-launch-preset-uses button").click();
+    await waitForState(() => !submit().disabled, "verified agent default");
     submit().click();
     await waitForState(() => creates.length === 2, "explicit native order");
-    expect(creates[1].preset === "local" && creates[1].model_connection === "" &&
+    expect(creates[1].preset === "agent-default" && creates[1].model_connection === "" &&
       creates[1].trust_mode === "ask", "agent default used the saved project profile");
     "##;
     run_headless_driver_for_scenario(
@@ -3552,12 +3562,18 @@ fn model_connections_import_one_device_key_only_on_save_and_keep_model_effort() 
     const model = "deepseek/deepseek-v4.1-flash-1214";
     const fileName = "private-test-name.txt";
     const sent = [];
+    const formRevision = "a".repeat(64);
     let listReads = 0;
     let reads = 0;
     const fakeFetch = window.fetch;
     window.fetch = (input, options={}) => {
       const url = new URL(input, location.href);
       const path = url.pathname;
+      if (path === "/api/local/model-router") {
+        return fakeFetch(input,options).then(async response =>
+          json({ ...await response.json(), defaults_revision: formRevision }));
+      }
+      if (path === "/api/local/harness-defaults") return Promise.resolve(json({ defaults: { local: {} } }));
       if (path === "/api/local/model-router/openrouter/models") {
         expect(options.method === "POST" && !url.search && options.body === "{}" && url.origin === location.origin,
           "only a local catalog request without form data");
@@ -3573,10 +3589,12 @@ fn model_connections_import_one_device_key_only_on_save_and_keep_model_effort() 
         expect(body.api_key === token && !options.body.includes(fileName), "send one trimmed key without filename");
         if (path !== accountPath) {
           expect(body.model === model && body.reasoning_effort === "max","model and reasoning effort preserved");
+          expect(body.set_default && body.expected_defaults === formRevision, "key signup sends reviewed defaults");
         }
         sent.push(path);
         if (sent.length === 2) return Promise.resolve(json({error:token},400));
-        return Promise.resolve(json({ ok:true,id:"test-fixture",label:body.label,model }));
+        return Promise.resolve(json({ ok:true,id:"test-fixture",label:body.label,model,
+          defaults_changed: path !== accountPath }));
       }
       return fakeFetch(input,options);
     };
@@ -3677,6 +3695,8 @@ fn model_connections_import_one_device_key_only_on_save_and_keep_model_effort() 
       privateCheck();
     }
     expect(query(wizard).innerText.includes("Saved"),"wizard confirms account");
+    expect(query(wizard).innerText.includes("kept the newer choices") &&
+      !query(wizard).innerText.includes("Selected for new sessions"), "stale key form reports preserved defaults");
     expect(query(wizard).scrollWidth <= query(wizard).clientWidth + 1,"import fits wizard");
     query(wizard + " .dialog-head button").click();
     (await ready("#models-add-provider-btn")).click();
@@ -3691,7 +3711,7 @@ fn model_connections_import_one_device_key_only_on_save_and_keep_model_effort() 
         const body = JSON.parse(options.body);
         actions.push([url.pathname,body]);
         return json(actions.length === 1 ? {request_id:"attempt", url:signInUrl, expires_in:600}
-          : {ok:true,id:"shared:connected"});
+          : {ok:true,id:"shared:connected",defaults_changed:true});
       }
       return orig(target,options);
     };
@@ -3712,7 +3732,7 @@ fn model_connections_import_one_device_key_only_on_save_and_keep_model_effort() 
       "headless sign-in doesn't transfer the key");
     const start = actions[0]?.[1];
     expect(start && start.label==="Budget" && start.model===model && start.set_default===true &&
-      start.reasoning_effort==="max" && Object.keys(start).length===4 && reads===before,
+      start.reasoning_effort==="max" && start.expected_defaults===formRevision && Object.keys(start).length===5 && reads===before,
       "the selection is bound at authorization, without reading the user's key");
     expect(query(".account-review").innerText.includes(model) && query(".account-review").innerText.includes("credits") &&
       query(".account-review").innerText.includes("Default"), "review the cost and default before approval");
@@ -3722,6 +3742,7 @@ fn model_connections_import_one_device_key_only_on_save_and_keep_model_effort() 
     await waitForState(()=>actions.length===2 && !query(dialog),"complete login");
     expect(actions[1][1].request_id==="attempt" && actions[1][1].code==="sample-code" &&
       Object.keys(actions[1][1]).length===2 && !otp.value,"single use code, no model override");
+    await waitForState(()=>query("#model-accounts")?.innerText.includes("kept the newer choices"), "stale browser login reports preserved defaults");
     privateCheck();
     "##
     );

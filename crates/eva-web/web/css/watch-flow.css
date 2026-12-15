@@ -245,6 +245,15 @@
 .fa-role { color: var(--fa-status); gap: 6px; }
 .fa-role .fa-glyph { width: 20px; height: 20px; }
 .fa-worker { color: var(--text-muted); }
+.fa-parties {
+  display: flex;
+  min-width: 0;
+  gap: 3px;
+  align-items: baseline;
+  color: var(--fa-status);
+}
+.fa-parties .fa-worker { min-width: 2em; unicode-bidi: isolate; }
+.fa-node[data-state=waiting] .fa-parties .fa-worker { color: inherit; }
 /* Keep the whole status on line one. If the time won't fit, it wraps
    below the visible line and stays in the button name and step details. */
 .fa-progress { gap: 4px; max-width: 100%; max-height: 1.28em; flex: none; flex-wrap: wrap; overflow: hidden; }
@@ -272,6 +281,7 @@
 }
 .fa-sheet.is-tight .fa-node { padding-inline: 9px; font-size: var(--text-sm); }
 .fa-sheet.is-tight .fa-role { gap: 4px; }
+.fa-sheet.is-tight .fa-parties { gap: 1px; letter-spacing: -.02em; }
 .fa-sheet.is-tight .fa-glyph { width: 16px; height: 16px; }
 
 /* Studio uses the same nodes, edges and accessible actions as Map. Only
@@ -287,6 +297,11 @@
   max-width: 100%;
   border-radius: 6px;
   padding: 1px 6px;
+  background: var(--fa-sheet);
+}
+.fa-board[data-view=studio] .fa-role {
+  flex: none;
+  max-width: 100%;
   background: var(--fa-sheet);
 }
 .fa-board[data-view=studio] .fa-node[aria-pressed=true] strong { background: var(--ink); color: var(--on-ink); }

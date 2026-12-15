@@ -145,6 +145,11 @@ fn switch_shared_model_defaults_then_remove_only_the_reviewed_connection() {
 }
 
 #[test]
+fn chat_tool_approvals_show_scope_and_reset_individually_or_on_project_move() {
+    check_viewports(include_str!("fixtures/chat-tool-approvals.js"), "chat tool approvals");
+}
+
+#[test]
 fn chat_plugin_limits_follow_just_one_thread_and_only_narrow_saved_permissions() {
     check_viewports(
         include_str!("fixtures/chat-plugin-scope.js"),

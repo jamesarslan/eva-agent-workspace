@@ -16,6 +16,12 @@ You can read paired chats in Eva. If you send a follow-up from the desktop, your
 
 When you select a project, Eva can give the model the project name, a count of the files sampled and up to six programming languages with their file counts. The local scan is limited to 1,500 files and two seconds. Full paths, file contents and Git remotes stay out of this summary. Text you type into the chat is still sent, so leave out sensitive details. With an Eva-managed API account, Eva sends the planning instructions, recent paired conversation and this summary. When OMP or Pi uses its own sign-in, its client may also include the temporary working directory in the model request.
 
+## Check progress from your phone
+
+After pairing, open **Settings → Messaging → Edit projects**. Select the projects, check **Share Work and Factory counts**, then save. This is off by default. In your private chat choose a project with `/project Orbit`, then send `/watch`. If you linked an existing Telegram bot, send `/chat /watch`.
+
+Eva returns running, waiting and ready Work counts and the status and verified task count of the active or most recent list in that exact folder since Eva started. Each command checks current access. There are no task names, paths, files or messages in the response. The command never calls a model, starts a run or approves a change. Removing all projects also turns off progress sharing.
+
 ## Pair Telegram
 
 1. In Telegram, send `/newbot` to **@BotFather** and follow [Telegram’s bot setup instructions](https://core.telegram.org/bots/tutorial#obtain-your-bot-token). Use a dedicated bot. Another service using the same bot can interfere with delivery.
@@ -62,6 +68,7 @@ A dedicated bot accepts questions as ordinary text. If you linked your existing 
 | `/projects` and `/project Orbit` | List allowed projects and start a chat in one by name. |
 | `/project none` | Start a chat without a project. |
 | `/new` | Start another empty chat with the current assistant and project. |
+| `/watch` | See Work and Factory counts for the selected project if you enabled sharing. Use `/chat /watch` with an existing bot. |
 | `/where` | Check the current assistant, project and chat. |
 | `/chats` and `/switch 1` | List up to 12 recent chats for this connection and return to chat #1. The newest appears first. Chat numbers stay the same. |
 | `/stop` | Ask Eva to cancel only the reply in progress. Other sessions continue. |

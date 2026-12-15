@@ -9,6 +9,10 @@ use rusqlite::OptionalExtension;
 pub(super) const COMMANDS: &[(&str, &str)] = &[
     ("help", "See the shortcuts"),
     ("where", "Check the assistant and folder"),
+    (
+        "watch",
+        "See Work and Factory counts for the selected project",
+    ),
     ("agents", "List available assistants"),
     ("agent", "Start with an assistant, e.g. /agent scout"),
     ("projects", "List linked projects"),
@@ -212,6 +216,7 @@ fn exact<'a, T>(all: impl Iterator<Item = &'a T>, why: &'static str) -> Result<&
 
 enum Action {
     Answer(String),
+    Progress(Project),
     Ask(Chat),
 }
 fn command(st: &AppState, link: &Link, text: &str, busy: bool) -> Result<Action> {
@@ -235,7 +240,8 @@ fn command(st: &AppState, link: &Link, text: &str, busy: bool) -> Result<Action>
                 COMMANDS
                     .iter()
                     .map(|(key, desc)| {
-                        let prefix = if link.existing && matches!(*key, "help" | "stop" | "status")
+                        let prefix = if link.existing
+                            && matches!(*key, "help" | "stop" | "status" | "watch")
                         {
                             "/chat "
                         } else {
@@ -251,6 +257,13 @@ fn command(st: &AppState, link: &Link, text: &str, busy: bool) -> Result<Action>
                     "Send text to ask."
                 }
             ))
+        }
+        "/watch" => {
+            if !link.show_progress {
+                return Err("Progress is off. Choose Settings → Messaging → Edit projects in Eva to enable counts.");
+            }
+            let (_, project) = chat.context(st, link)?;
+            return Ok(Action::Progress(project.ok_or(MISSING_PROJECT)?));
         }
         "/where" | "/status" => {
             return answer(format!(
@@ -379,6 +392,35 @@ fn command(st: &AppState, link: &Link, text: &str, busy: bool) -> Result<Action>
     ))
 }
 
+// No model request or message history. Never enumerate agents or other projects.
+fn progress(hub: &Hub, project: &Project) -> Result<String> {
+    let folder =
+        crate::projects::canonicalize_clean(&project.folder).map_err(|_| MISSING_PROJECT)?;
+    if folder != std::path::Path::new(&project.folder) {
+        return Err(MISSING_PROJECT);
+    }
+    let db = hub.st.db.open_conn().map_err(|_| NO_STORAGE)?;
+    let (running, waiting, ready) = db
+        .query_row(
+            "SELECT count(*) FILTER(WHERE status IN ('starting','running')),
+                count(*) FILTER(WHERE status='needs_you'), count(*) FILTER(WHERE status='idle')
+         FROM work_sessions WHERE project_id=?1 AND ended_at IS NULL",
+            [&project.id],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .map_err(|_| NO_STORAGE)?;
+    let factory = hub.batches.project_progress(&folder);
+    Ok(format!(
+        "Work · {running} running · {waiting} waiting · {ready} ready\nFactory · {factory}"
+    ))
+}
+
 pub(super) fn dispatch(
     hub: &Hub,
     session: &Arc<Session>,
@@ -398,6 +440,9 @@ pub(super) fn dispatch(
     let busy = session.lock().active.is_some();
     let chat = match command(&hub.st, link, text, busy) {
         Ok(Action::Answer(output)) => return Some(output),
+        Ok(Action::Progress(project)) => {
+            return Some(progress(hub, &project).unwrap_or_else(String::from))
+        }
         Err(e) if link.existing => {
             return Some(
                 e.replace("/help", "/chat /help")

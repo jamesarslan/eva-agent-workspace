@@ -5,7 +5,7 @@ use eva_factory::CommandOutput;
 use serde_json::Value;
 
 pub(super) const MISSING: &str =
-    "The Workbench result could not be verified. Check the run before retrying.";
+    "The Workbench result could not be verified. Check Runs and your project files before retrying.";
 const HELD: &str = "Workbench needs a decision. Review this run before starting more work.";
 const UNPROVEN: &str =
     "Checks, delivery or a requested review were not verified. Inspect this run.";
@@ -34,7 +34,7 @@ impl Receipt {
     pub fn failed() -> Self {
         Self {
             status: TaskStatus::Failed,
-            message: "Workbench failed. Check this run before retrying.",
+            message: "Workbench failed. Check Runs for activity and verify your worker setup before retrying.",
             run_id: None,
             worker: None,
             request: None,
@@ -135,7 +135,10 @@ pub(super) fn check(
             "awaiting_approval" | "awaiting_input" | "needs_input" | "paused" | "blocked"
             | "waiting",
         ) => Receipt::blocked(HELD),
-        Some("failed" | "rejected" | "stopped" | "cancelled") => Receipt::failed(),
+        Some("failed" | "rejected" | "stopped" | "cancelled") => Receipt {
+            message: "Workbench did not finish this task. Review the linked run before retrying.",
+            ..Receipt::failed()
+        },
         Some("completed" | "merged") if verified(recipe, &summary, &status, &cp) => Receipt {
             status: TaskStatus::Completed,
             message: match summary["delivery_state"].as_str() {

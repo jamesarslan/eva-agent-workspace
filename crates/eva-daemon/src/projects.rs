@@ -395,17 +395,27 @@ pub fn update_project_with_sandbox(
 
 pub(crate) const ACTIVE_PLUGIN_CHAT: &str =
     "Wait for the active plugin request to finish or stop it before moving the chat or removing its project.";
+pub(crate) const ACTIVE_NATIVE_CHAT: &str =
+    "Finish or stop the current Eva Native reply before moving the chat or removing its project.";
 
-// Call under the same write transaction as the move. A vendor CLI keeps the
-// folder and plugin selection from launch until this turn has ended.
-fn check_plugin_turns(conn: &Connection, thread: Option<&str>, project: Option<&str>) -> Result<(), String> {
-    let active: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM threads t JOIN messages m ON m.thread_id=t.id AND m.dot_id=t.dot_id
+// Keep this in the move transaction. A vendor CLI retains its plugin selection
+// at launch, and a pending Native approval could restore access after a move.
+fn reset_chat_access(conn: &Connection, thread: Option<&str>, project: Option<&str>) -> Result<(), String> {
+    let active: Option<String> = conn.query_row(
+        "SELECT m.route_engine FROM threads t JOIN messages m ON m.thread_id=t.id AND m.dot_id=t.dot_id
          WHERE (t.id=?1 OR t.project_id=?2) AND m.sender='user' AND m.turn_outcome='running'
-           AND m.route_engine IN ('codex','claude') AND m.route_plugins IS NOT NULL AND m.route_plugins <> '[]')",
+           AND (m.route_engine='harness' OR (m.route_engine IN ('codex','claude')
+             AND m.route_plugins IS NOT NULL AND m.route_plugins <> '[]')) LIMIT 1",
         params![thread, project], |r| r.get(0),
+    ).optional().map_err(|e| e.to_string())?;
+    if let Some(engine) = active {
+        return Err(if engine == "harness" { ACTIVE_NATIVE_CHAT } else { ACTIVE_PLUGIN_CHAT }.into());
+    }
+    conn.execute(
+        "DELETE FROM chat_session_allows WHERE (dot_id, thread_id) IN
+         (SELECT dot_id, id FROM threads WHERE id=?1 OR project_id=?2)",
+        params![thread, project],
     ).map_err(|e| e.to_string())?;
-    if active { return Err(ACTIVE_PLUGIN_CHAT.into()); }
     Ok(())
 }
 
@@ -419,7 +429,7 @@ pub fn remove_project(db: &EvaDb, id: &str) -> Result<Option<Vec<(String, String
     let mut db_conn = db.open_conn()?;
     let conn = db_conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    check_plugin_turns(&conn, None, Some(id))?;
+    reset_chat_access(&conn, None, Some(id))?;
     let chats: Vec<(String, String)> = {
         let mut stmt = conn
             .prepare("SELECT dot_id, id FROM threads WHERE project_id = ?1")
@@ -446,10 +456,13 @@ pub fn set_thread_project(db: &EvaDb, thread_id: &str, project_id: Option<&str>)
     let mut db_conn = db.open_conn()?;
     let conn = db_conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    check_plugin_turns(&conn, Some(thread_id), None)?;
-    conn.execute("UPDATE threads SET project_id = ?1, plugin_reset_through = (SELECT MAX(id) FROM messages)
+    let moved = conn.execute("UPDATE threads SET project_id = ?1, plugin_reset_through = (SELECT MAX(id) FROM messages)
                   WHERE id = ?2 AND project_id IS NOT ?1", params![project_id, thread_id])
         .map_err(|e| e.to_string())?;
+    if moved > 0 {
+        // A conflict rolls back the move as well. Saving the same folder keeps its approvals.
+        reset_chat_access(&conn, Some(thread_id), None)?;
+    }
     conn.commit().map_err(|e| e.to_string())
 }
 

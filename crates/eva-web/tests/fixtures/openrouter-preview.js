@@ -48,6 +48,11 @@
     $('[data-provider="openrouter"]').click();
     await wait(() => $(model), "OpenRouter model");
     check(Boolean($("#wizard-provider-key")) === mock, "wrong account surface");
+    const action = $("#wizard-provider-sign-in");
+    const bounds = action.getBoundingClientRect();
+    check(action.closest(".wizard-foot-actions") && bounds.top >= 0 && bounds.bottom <= innerHeight &&
+      bounds.left >= 0 && bounds.right <= innerWidth && action.contains(document.elementFromPoint(
+        bounds.x + bounds.width / 2, bounds.y + bounds.height / 2)), "account action hidden on first open");
   };
   const review = async () => {
     $("#wizard-provider-sign-in").click();

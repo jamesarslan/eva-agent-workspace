@@ -38,6 +38,33 @@ impl Drop for Scratch {
 }
 
 #[test]
+fn windows_profile_respects_explicit_omp_executable_over_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, "fixture only").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        path
+    };
+    let fallback = file("omp.exe");
+    let pinned = file("selected.EXE");
+    let env = |path: &std::path::Path| BinEnv {
+        path: Some(dir.path().as_os_str().to_owned()),
+        overrides: [("WB_OMP_BIN".into(), path.to_str().unwrap().into())].into(),
+        ..Default::default()
+    };
+    assert_eq!(env(&pinned).resolve("omp.exe"), Some(fallback));
+    assert_eq!(windows_profile_binary(&env(&pinned), "omp"), Some(pinned));
+    for path in [file("omp.cmd"), dir.path().join("missing.exe"), "relative.exe".into()] {
+        assert!(windows_profile_binary(&env(&path), "omp").is_none());
+    }
+}
+
+#[test]
 fn codex_model_is_scoped_to_exec_for_start_and_resume() {
     let f = Scratch::new();
     let db = &f.accounts.db;

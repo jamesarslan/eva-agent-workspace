@@ -82,6 +82,9 @@ struct Link {
     remote_id: String,
     bot_name: String,
     project_ids: Vec<String>,
+    /// Optional counts for the selected project. Older connections stay private.
+    #[serde(default)]
+    show_progress: bool,
     // In-flight replies live only in this process. Removing and re-adding a
     // folder must invalidate messages queued under its previous permissions.
     #[serde(skip)]
@@ -267,6 +270,7 @@ impl Live {
 
 #[derive(Clone)]
 pub(crate) struct Hub {
+    pub(crate) batches: crate::factories_api::Batches,
     existing_id: Option<String>,
     st: AppState,
     sessions: Arc<Mutex<BTreeMap<String, Arc<Session>>>>,
@@ -281,6 +285,7 @@ impl Hub {
     fn new(st: AppState, clients: Arc<dyn transport::Clients>, port: u16) -> Self {
         Self {
             st,
+            batches: Default::default(),
             existing_id: None,
             sessions: Default::default(),
             clients,

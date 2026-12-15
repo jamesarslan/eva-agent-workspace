@@ -158,6 +158,17 @@ impl Batch {
         if result.run_id.is_some() && self.tasks.iter().any(|t| t.run_id == result.run_id) {
             result = Receipt::blocked(receipt::MISSING);
         }
+        // A failed command can have no registered run. Never guess its ID or
+        // forward process output. Use only the profile the owner reviewed.
+        if result.status == TaskStatus::Failed
+            && result.run_id.is_none()
+            && self
+                .worker
+                .as_deref()
+                .is_some_and(|p| p.starts_with("omp-preset:"))
+        {
+            result.message = "Workbench failed. Check Runs for activity and verify your OMP preset and account before retrying.";
+        }
         let now = Utc::now();
         let task = &mut self.tasks[index];
         task.status = result.status;
@@ -211,7 +222,7 @@ impl Slots {
 }
 
 #[derive(Clone)]
-pub(super) struct Batches {
+pub(crate) struct Batches {
     epoch: String,
     slots: Arc<Mutex<Slots>>,
 }
@@ -251,6 +262,34 @@ impl Batches {
         let slot = (recipe.name.clone(), folder);
         book.singles.push(slot.clone());
         Some(SingleGuard(self.clone(), slot))
+    }
+
+    /// One exact project only. This is intentionally a projection, never a task,
+    /// worker name, path, receipt or text from a running agent.
+    pub(crate) fn project_progress(&self, folder: &Path) -> String {
+        let book = self.lock();
+        let Some(list) = book
+            .lists
+            .values()
+            .filter(|b| b.folder == folder)
+            .max_by_key(|b| (b.active(), b.updated_at))
+        else {
+            return "No list since Eva started".to_owned();
+        };
+        let status = match list.status {
+            Status::Running => "Running",
+            Status::Stopping => "Stopping",
+            Status::Stopped => "Stopped",
+            Status::Completed => "Complete",
+            Status::Blocked => "Blocked",
+            Status::Failed => "Failed",
+        };
+        let done = list
+            .tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::Completed)
+            .count();
+        format!("{status} · {done} of {} verified", list.tasks.len())
     }
 
     pub(super) fn summary(&self, recipe: &FactoryRecipe) -> Option<Value> {

@@ -35,6 +35,7 @@ use crate::remote_machines::{
 };
 
 mod batch;
+pub(crate) use batch::Batches;
 
 /// Default lifetime of a one-time creation confirmation id (5 minutes).
 pub const DEFAULT_CONFIRM_TTL_SECS: u64 = 300;
@@ -157,9 +158,10 @@ fn cached_wb_capabilities(
 /// Mount `/api/local/look` and `/api/local/factories*` using the real host.
 pub fn routes<S: Clone + Send + Sync + 'static>(
     cfg: Arc<EvaConfig>,
-    db: Option<crate::db::EvaDb>,
+    db: crate::db::EvaDb,
+    batches: Batches,
 ) -> Router<S> {
-    routes_with_state(FactoriesState::new(cfg, db))
+    routes_with_state(FactoriesState { batches, ..FactoriesState::new(cfg, Some(db)) })
 }
 
 /// Mount `/api/local/look` and `/api/local/factories*` with explicit [`FactoriesState`].

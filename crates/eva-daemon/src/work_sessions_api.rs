@@ -24,7 +24,7 @@ use crate::db::now_iso;
 use crate::projects;
 use crate::work_sessions::{
     db_list_profiles, eva_work_lanes, inspect_git_status, status_is_live, CreateWorkSessionRequest,
-    WorkSessionError, WorkSessionEvent, WorkSessionManager,
+    native_chat_default_lanes, WorkSessionError, WorkSessionEvent, WorkSessionManager, NATIVE_CHAT_DEFAULT,
 };
 
 const DEFAULT_SESSIONS_LIMIT: usize = 50;
@@ -238,6 +238,14 @@ async fn api_presets(
                 } else {
                     "Use Eva’s default model or the model order in Settings.".into()
                 };
+                let mut agent = auto.clone();
+                agent.name = NATIVE_CHAT_DEFAULT.into();
+                agent.id = format!("eva:{NATIVE_CHAT_DEFAULT}");
+                agent.label = "Agent default from Chat".into();
+                agent.active = false;
+                agent.ready = native_chat_default_lanes(&st.cfg, &st.manager.db).is_ok();
+                agent.detail = "Uses Eva Native’s configured models without a shared API account.".into();
+                report.presets.push(agent);
             }
             report.presets.extend(native);
             if default.is_some() {
@@ -1242,6 +1250,10 @@ mod tests {
         let native = presets_body["presets"].as_array().unwrap().iter()
             .find(|row| row["id"] == "eva:local").unwrap();
         assert_eq!(native["ready"], false);
+        let from_chat = presets_body["presets"].as_array().unwrap().iter()
+            .find(|row| row["id"] == "eva:agent-default").unwrap();
+        assert_eq!(from_chat["ready"], false);
+        assert_eq!(from_chat["active"], false);
         assert_eq!(presets_body["native_work_configured"], false);
         // Trust modes come with the presets; at Safe only "Ask for everything" is allowed.
         let modes = presets_body["trust_modes"].as_array().expect("trust_modes array");

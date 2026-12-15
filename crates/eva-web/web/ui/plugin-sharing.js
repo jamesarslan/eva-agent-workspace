@@ -149,6 +149,10 @@ export function reviewSharing(account, tools, save, describe, service) {
   const expected = Object.fromEntries(fields.map((f) => [f, [...account[f]].sort()]));
   if (extended) expected.enabled_projects = [...account.enabled_projects];
   const selected = fields.map((f) => new Set(expected[f]));
+  // Saved and manually selected approvals survive an agent toggle. An approval
+  // added only for Chat lasts while at least one selected agent needs it.
+  const explicit = new Set(expected.allowed_tools);
+  const agents = selected.slice(1);
   const names = new Set(tools.map((t) => t.name));
   const hiddenCount = expected.allowed_tools.filter((n) => !names.has(n)).length;
   const button = (text, click, attrs, style = "") =>
@@ -193,13 +197,14 @@ export function reviewSharing(account, tools, save, describe, service) {
   const visible = () => tools.filter((t) => !rows.get(t.name).row.hidden);
   function set(name, col, checked) {
     if (checked && !supportsSharedTool(name, col)) return;
-    if (checked) {
-      selected[col].add(name);
-      selected[0].add(name);
-    } else {
-      selected[col].delete(name);
-      if (col === 0) for (const set of selected) set.delete(name);
+    const choices = col === 0 ? explicit : selected[col];
+    if (checked) choices.add(name);
+    else {
+      choices.delete(name);
+      if (col === 0) for (const agent of agents) agent.delete(name);
     }
+    if (explicit.has(name) || agents.some(agent => agent.has(name))) selected[0].add(name);
+    else selected[0].delete(name);
   }
   function update() {
     const filter = search.value.toLowerCase().trim();

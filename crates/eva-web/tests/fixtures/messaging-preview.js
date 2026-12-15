@@ -36,7 +36,7 @@
       !panel().querySelector("input,form,a") && !find("Disconnect"), "preview asked for credentials");
     find("Practice commands").click();
     check(panel().innerText.includes("Offline example"), "example missing its boundary");
-    const commands = ["/agents", "/agent scout", "/projects", "/project Orbit", "/new", "/where",
+    const commands = ["/agents", "/agent scout", "/projects", "/project Orbit", "/watch", "/new", "/where",
       "/chats", "/switch 1", "/stop"];
     for (const command of commands) {
       const go = find("Try " + command);
@@ -45,6 +45,7 @@
       check($(".msg-line code").textContent === command && !panel().querySelector("input,form,a,textarea"), "example data entry");
       check(panel().scrollWidth <= panel().clientWidth + 1 && document.documentElement.scrollWidth <= innerWidth + 1,
         "messaging overflow");
+      if (command === "/watch") check($(".msg-line p").innerText.includes("1 of 3 verified"), "project progress");
       if (command === "/chats") check($(".msg-line p").innerText.startsWith("#3") && $(".msg-line p").innerText.includes("#1"),
         "chat numbers changed order");
     }

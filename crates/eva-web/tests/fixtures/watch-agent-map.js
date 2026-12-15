@@ -38,6 +38,8 @@
     "latest message missing or mistaken for a blocked agent");
   check(helperFlow(task, [...log, reply]).current === "event-7", "reply hidden behind a helper");
   check(helperFlow({ ...task, status: "needs_you" }, log).current === "request", "lost a session request without counts");
+  check(helperFlow({ ...task, pending_questions_count: 2, pending_approvals_count: 1 }, log).relation ===
+    "2 questions · 1 approval", "combined request counts");
   check(full.links.length === 2 && full.nodes.length === 4 && full.nodes[1].elapsed === "8s", "helper lifecycle or reply lost");
   check(!JSON.stringify(full).includes("Private arguments") && !JSON.stringify(full).includes("Old message"),
     "internal or unrelated text in map");
@@ -108,6 +110,9 @@
     check($(".fa-detail").textContent.includes("Does zoom fit") && $(".fa-detail").textContent.includes("No linked reply") &&
       $(".fa-board .fa-ref")?.hash === "#/work/s/one" && !$('.fa-node[data-state=waiting]'), "unanswered message or Work link");
     $('.fa-switch button[aria-label="Studio"]').click();
+    const parties = seq => all('.fa-node[data-step="event-' + seq + '"] .fa-parties .fa-worker').map(n => n.textContent).join(" → ");
+    check(parties(6) === "Layout → Controls" && !$(".fa-heading [data-request=true]"),
+      "Studio hid the participants or treated a message as a request");
     const pause = $('.fa-display button[aria-label="Pause animation"]');
     if (!pause.hidden) pause.click();
     const progress = all(".fa-log button").find(b => b.textContent.includes("read"));
@@ -121,6 +126,9 @@
       "live insert moved keyboard focus onto a different event");
     check(!$(".fa-board").textContent.includes("Unrelated") && !$(".fa-log b") &&
       $(".fa-log").textContent.includes("<b>All controls fit.</b>") && all(".fa-route").length === 2, "mixed or unsafe reply");
+    check(parties(6) === "Layout → Controls" && parties(7) === "Controls → Layout" &&
+      all(".fa-parties .fa-worker").every(n => n.clientWidth >= 28 && n.clientHeight >= 10) &&
+      !$(".fa-node[data-state=waiting]"), "Studio lost the reply direction or invented a wait");
     $('.fa-node[data-step="event-6"]').click();
     check(!$(".fa-detail").textContent.includes("No linked reply") &&
       $(".fa-jump").textContent.includes("Controls → Layout"), "matched reply not identified");
@@ -131,8 +139,11 @@
     request = true;
     $('.wf-bar [aria-label="Refresh"]').click();
     await wait(() => $('.fa-board[data-view=studio] .fa-node[data-state=waiting]'), "lost map on waiting state");
-    check($(".fa-heading .fa-ref")?.hash === "#/work/s/one" && !$(".fa-route[data-to=request]") && !$(".fa-detail .fa-ref"),
+    check($(".fa-heading [data-request=true] .fa-ref")?.hash === "#/work/s/one" &&
+      $(".fa-heading .fa-ref").textContent.includes("Review in Work") && !$(".fa-route[data-to=request]") && !$(".fa-detail .fa-ref"),
       "approval falsely linked or offered outside Work");
+    check($(".fa-relation").textContent === "Current turn · 1 question" && $(".fa-detail").textContent.includes("1 question"),
+      "request count missing or period repeated");
     check($(".fa-board.fa-still"), "motion restarted while waiting for review");
     const footer = document.querySelector("#bottom-bar").getBoundingClientRect();
     if (footer.height) {
@@ -140,7 +151,14 @@
       check($(".fa-detail .fa-jump").getBoundingClientRect().bottom <= footer.top + 1,
         "message link under the phone navigation");
     }
-    packet(entry(9, "user_message", { message: "Next prompt" }));
+    const longName = "AlwaysVerifyTheExpandedKeyboardAccessibleControls";
+    packet(status(9, "helper_message", "A note", { from: "QA", to: longName, message_id: "m3" }));
+    await wait(() => $('.fa-node[data-step="event-9"] .fa-parties'), "long name handoff");
+    const [qa, peer] = all('.fa-node[data-step="event-9"] .fa-worker');
+    check(qa.clientWidth >= qa.scrollWidth && peer.clientWidth >= 20 &&
+      qa.closest("button").getAttribute("aria-label").includes("QA → " + longName),
+      "long recipient hid its sender");
+    packet(entry(10, "user_message", { message: "Next prompt" }));
     await wait(() => !$(".fa-board") && !agentButton(), "orphaned map on new turn");
     check(!siblingReads && streams === 2 && closed === 1, "unexpected session access");
     slow = new Promise(resolve => { unblock = resolve; });

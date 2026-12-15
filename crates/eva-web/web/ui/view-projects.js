@@ -991,7 +991,7 @@ export function openProjectOptionsDialog({ project, chatCount = 0, sandboxInfo =
             "”? The folder is not touched and its " +
             chatsText(n).replace("no chats", "chats") +
             (n === 1 ? " is" : " are") +
-            " kept under No project.",
+            " kept under No project." + (n ? " Eva clears tool approvals for these chats." : ""),
         }),
         el("p", {
           class: "hint",
@@ -1264,7 +1264,7 @@ export function openChatOptionsDialog({ dotId, thread, projects, openerId = "", 
         },
         el("label", { class: "field-label", attrs: { for: "chat-move" }, text: "Project" }),
         el("div", { class: "proj-inline" }, select, el("button", { class: "btn", type: "submit", disabled: view.busy, text: "Move" })),
-        el("p", { class: "hint", text: "The chat's next answers work in the folder of the project you choose." }),
+        el("p", { class: "hint", text: "Moving this chat changes its working folder and resets its tool approvals." }),
       ),
     );
   };

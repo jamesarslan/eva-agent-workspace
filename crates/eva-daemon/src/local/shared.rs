@@ -166,7 +166,7 @@ pub(crate) fn shareable_providers(db: &EvaDb) -> Vec<SharedProviderRecord> {
 mod models;
 pub(super) use models::{add_model, all, remove_model, MODELS_ATTACHED};
 mod storage;
-pub(crate) use storage::{clear_shared_default, unique_connection_name, new_openrouter_sign_in, save_shared_provider};
+pub(crate) use storage::{clear_shared_default, unique_connection_name, new_openrouter_sign_in, save_reviewed_provider, DefaultsRevision};
 pub(super) use storage::{begin_edit, check_preferred, conflict, prefer_lane, read_setting, remove_default, set_provider_default, write_setting};
 
 pub(crate) fn clear_provider_defaults(
@@ -304,8 +304,23 @@ pub(crate) fn native_lanes(cfg: &EvaConfig, db: &EvaDb) -> Vec<eva_router::Lane>
             read_only: false,
         }];
     }
+    if !db.chat_agent_default() {
+        match checked_provider_default(db, "eva") {
+            Ok(Some(rec)) => return shared_provider_to_lane(db, &rec).into_iter().collect(),
+            Ok(None) => {}
+            Err(_) => return Vec::new(),
+        }
+    }
+    native_agent_lanes(cfg, db)
+}
+
+/// An explicit Native agent default has the same meaning after a handoff
+/// to Work. It excludes shared API accounts, even if an old file mirrors one.
+pub(crate) fn native_agent_lanes(cfg: &EvaConfig, db: &EvaDb) -> Vec<eva_router::Lane> {
     let mut lanes = cfg.ready_lanes();
-    let saved = list_shared_providers(db);
+    let Some(saved) = db.open_conn().ok().and_then(|conn| all(&conn).ok()) else {
+        return Vec::new();
+    };
     lanes.retain(|lane| !saved.iter().any(|p| p.id == lane.id));
     // Guarded follow-ups choose Agent default too. A native lane selected in
     // Models is part of that default. An API account needs its own route.
@@ -318,14 +333,6 @@ pub(crate) fn native_lanes(cfg: &EvaConfig, db: &EvaDb) -> Vec<eva_router::Lane>
         .and_then(|e| e.default_preset.strip_prefix("lane:"))
     {
         lanes.retain(|l| l.enabled && l.id == id && !matches!(l.kind, eva_router::LaneKind::Cli { .. }));
-        return lanes;
-    }
-    if !db.chat_agent_default() {
-        match checked_provider_default(db, "eva") {
-            Ok(Some(rec)) => return shared_provider_to_lane(db, &rec).into_iter().collect(),
-            Ok(None) => {}
-            Err(_) => return Vec::new(),
-        }
     }
     lanes
 }

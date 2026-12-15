@@ -88,6 +88,8 @@
     await refresh();
     check(current() === "task-10" && $(".fa-detail details").open && $(".fa-caption").textContent === "1 of 10 verified",
       "poll lost pinned task");
+    check(step(1).querySelector(".fa-worker")?.textContent === "Offline replay" &&
+      !step(2).querySelector(".fa-worker") && !$(".fa-activity a"), "Studio mislabeled workers or linked a live guess");
     click("Follow current step");
     check(current() === "task-2" && document.activeElement === step(2) &&
       !links().length && !details().includes("guess"), "follow guessed a live result");
@@ -101,6 +103,12 @@
     await refresh();
     check(broad === before && current() === "task-1" && document.activeElement === $(".fa-detail a"),
       "poll fetched all runs or moved focus");
+    check($(".fa-activity a")?.hash === "#/runs/run-question" && $(".fa-activity").textContent.includes("review requested approval") &&
+      $(".fa-scope > .fa-ref")?.hash === "#/factories?factory=notes&batch=list-1",
+      "pinned step hid the stopped task's reviewed run or displaced Build");
+    $(".fa-activity a").focus();
+    await refresh();
+    check(document.activeElement === $(".fa-activity a"), "poll moved focus away from the requested run");
     click("Follow current step");
     check($(".fa-scope").textContent.includes("review requested approval") &&
       step(2).dataset.state === "waiting" && details().includes("Approval") && links()[0] === "#/runs/run-question",
@@ -134,7 +142,7 @@
     check(!batchFlow(report), "accepted duplicate proof");
     tasks[1].run_id = "../bad";
     const uncertain = batchFlow(report);
-    check(!uncertain.nodes[1].run && !uncertain.nodes[1].worker && uncertain.nodes[1].state === "blocked",
+    check(!uncertain.requestedRun && !uncertain.nodes[1].run && !uncertain.nodes[1].worker && uncertain.nodes[1].state === "blocked",
       "unmatched result identified a worker");
     const partial = { ...report, batch: { ...batch, status: "completed", message: "All tasks verified",
       tasks: [tasks[0], { task: "New", status: "completed" }] } };

@@ -1735,7 +1735,6 @@ button.pick-row.is-selected .choice-radio {
 .wizard-key-entry:not([open]) .wizard-key-fields { display: none; }
 .wizard-key-entry summary { cursor: pointer; font-size: var(--text-sm); font-weight: var(--weight-medium); }
 .wizard-key-entry[open] summary { margin-bottom: var(--space-3); }
-.wizard-login { flex-wrap: wrap; }
 .wizard-account-form .hint { margin: 0; overflow-wrap: anywhere; }
 #models-add-wizard .wizard-foot[hidden] { display: none; }
 @media (max-width: 640px) {

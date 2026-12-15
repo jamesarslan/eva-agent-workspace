@@ -41,6 +41,7 @@ const SANDBOX_COPY =
   "Agents can then change files only in this project folder and cannot see your SSH keys or other projects. Off by default.";
 const NATIVE_AUTO_ACCESS = "Automatic order may run a command-line tool with its configured arguments and access.";
 const NATIVE_DIRECT_ACCESS = "A direct provider has no agent tools.";
+const NATIVE_CHAT_DEFAULT = "agent-default";
 
 // How many events a session screen loads first, and how many each "Show earlier" adds.
 const TAIL_SIZE = 300;
@@ -344,6 +345,7 @@ function presetsForHarness(harness) {
 }
 
 function missingWorkPreset(harness, preset, connection) {
+  if (harness === "eva" && preset === NATIVE_CHAT_DEFAULT) return !nativeChatPresetAvailable(state.presets, preset);
   if (harness === "freehand" && preset && preset !== "default") return true;
   if (harness === "eva" && preset?.startsWith("lane:")) {
     return !presetsForHarness("eva").some(p => p.name === preset && p.ready !== false);
@@ -358,7 +360,7 @@ function missingWorkPreset(harness, preset, connection) {
 
 // Old daemons don't report Native readiness. A named lane has its own check.
 function followsNativeOrder(harness, preset) {
-  return harness === "eva" && !String(preset || "").startsWith("lane:");
+  return harness === "eva" && preset !== NATIVE_CHAT_DEFAULT && !String(preset || "").startsWith("lane:");
 }
 function needsNativeModel(harness, preset, report = state.presets) {
   return followsNativeOrder(harness, preset) && (report?.native_work_configured === false ||
@@ -558,7 +560,7 @@ let preparedLaunch = null;
 export function routeFromChat(agent, profile, accountReport) {
   const harness = agent === "harness" ? "eva" : agent;
   if ((harness !== "eva" && !usesSignIns(harness)) || typeof profile !== "string") return null;
-  let preset = harness === "eva" ? "local" : "default";
+  let preset = harness === "eva" ? NATIVE_CHAT_DEFAULT : "default";
   let model_connection = profile;
   if (profile && isSignIn(profile)) {
     if (!signIns(accountReport).some(row => row.id === profile && row.agent === harness)) return null;
@@ -587,7 +589,7 @@ function nativeChatPresetAvailable(report, preset) {
   if (!Array.isArray(report?.presets)) return false;
   const choices = report.presets.filter(row => row?.harness === "eva" && row.name === preset);
   if (choices.length !== 1 || choices[0].ready !== true) return false;
-  if (preset === "local") return report.native_work_configured !== false;
+  if (preset === NATIVE_CHAT_DEFAULT) return choices[0].id === "eva:" + preset && choices[0].source === "builtin";
   // A removed provider can expose a previously shadowed local lane of the
   // same name. Require both the original account and a provider-backed preset.
   const id = nativeChatAccount(preset.slice("lane:".length));
@@ -2081,7 +2083,9 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   }
 
   function syncPresets() {
-    const list = presetsForHarness(selectedHarness);
+    const list = presetsForHarness(selectedHarness).filter(p =>
+      selectedHarness !== "eva" || p.name !== NATIVE_CHAT_DEFAULT ||
+      selectedPreset === NATIVE_CHAT_DEFAULT || reviewedProfile?.preset === NATIVE_CHAT_DEFAULT);
     if (reviewedProfile && selectedPreset === "default" && !list.some(p => p.name === "default")) {
       list.unshift({ name: "default", label: "Agent default" });
     }

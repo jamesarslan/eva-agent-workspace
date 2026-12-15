@@ -4299,6 +4299,14 @@ function pinChatPlugins(ids, project = activeChatProjectId()) {
 
 function resetProjectPlugins(nextId) {
   if ((nextId || "") === activeChatProjectId()) return;
+  if (state.chatThreadId && !state.chatNewDraft) {
+    sessionAllowsSeq += 1;
+    state.chatSessionAllows = [];
+    state.chatSessionAllowsResetting = false;
+    refreshChatSessionAllows().then(() => {
+      if (!state.needsSignIn && state.route.name === "chat") renderKeepingFocus();
+    });
+  }
   const target = chatDestination();
   if (isVendorEngine(target.agent) && target.plugins?.length) {
     pinChatPlugins(NO_CHAT_PLUGINS);
@@ -5561,31 +5569,36 @@ async function refreshChatSessionAllows({ dotId = state.chatDotId, threadId = ac
 }
 
 async function handleResetSessionAllows(allowKey = "") {
-  if (state.needsSignIn || state.chatSessionAllowsResetting) return;
+  if (state.needsSignIn || state.chatSessionAllowsResetting || state.chatNewDraft || !state.chatThreadId) return;
   const dotId = state.chatDotId;
   const threadId = activeApiThreadId();
-  sessionAllowsSeq += 1;
-  state.chatSessionAllowsResetting = true;
+  const revision = currentSessionRevision();
+  const problem = "Couldn’t confirm the tool approval reset. Refresh this chat to check.";
+  if (state.chatSendIssue === problem) state.chatSendIssue = "";
+  // A second chat can start its own reset while this one is still waiting.
+  const reset = ++sessionAllowsSeq;
+  state.chatSessionAllowsResetting = reset;
+  const current = () => state.chatSessionAllowsResetting === reset && revision === currentSessionRevision() &&
+    dotId === state.chatDotId && threadId === activeApiThreadId() && !state.needsSignIn;
   if (state.route.name === "chat") renderCurrentRoute();
   try {
-    await clearSessionAllows(dotId, threadId, allowKey);
-    if (dotId === state.chatDotId && threadId === activeApiThreadId()) {
-      if (allowKey) {
-        state.chatSessionAllows = state.chatSessionAllows.filter(
-          (a) => a && a.allow_key !== allowKey,
-        );
-      } else {
-        state.chatSessionAllows = [];
-      }
-      announce("Cleared tools allowed for this chat.");
+    const result = await clearSessionAllows(dotId, threadId, allowKey);
+    if (!current()) return;
+    if (!result?.ok || result.unsupported || result.dot_id !== dotId || result.thread_id !== threadId ||
+        !Array.isArray(result.allows)) {
+      throw new Error(problem);
     }
+    sessionAllowsSeq += 1;
+    state.chatSessionAllows = result.allows;
+    if (result.allows.some(a => !allowKey || a.allow_key === allowKey)) state.chatSendIssue = problem;
+    else announce(allowKey ? "Reset this tool’s chat approval." : "Reset this chat’s tool approvals.");
   } catch (err) {
-    if (err && err.unauthorized) return;
-    state.chatError = err && err.message ? err.message : "Could not reset allowed tools.";
+    if (!current() || err?.unauthorized) return;
+    state.chatSendIssue = problem;
   } finally {
-    state.chatSessionAllowsResetting = false;
-    if (!state.needsSignIn && state.route.name === "chat") {
-      renderCurrentRoute();
+    if (current()) {
+      state.chatSessionAllowsResetting = false;
+      if (state.route.name === "chat") renderKeepingFocus();
     }
   }
 }
@@ -5609,7 +5622,7 @@ async function handleDecideApproval(id, decision, note = "", overrides = null, o
       allowSession ? { allowSession: true } : null,
     );
     const updatedCard = res && (res.card || res.approval) ? res.card || res.approval : null;
-    const sessionAllowed = Boolean(allowSession || (res && res.session_allowed));
+    const sessionAllowed = res?.session_allowed === true;
     const applyUpdate = (card) => {
       if (!card || card.id !== id) return card;
       if (updatedCard) {
@@ -5634,15 +5647,6 @@ async function handleDecideApproval(id, decision, note = "", overrides = null, o
         _shownInChat: true,
       };
     };
-    const existingCard =
-      updatedCard ||
-      state.approvals.find((a) => a && a.id === id) ||
-      (state.chatStreaming &&
-        Array.isArray(state.chatStreaming.approvals) &&
-        state.chatStreaming.approvals.find((a) => a && a.id === id)) ||
-      (state.chatStreaming && state.chatStreaming.approval && state.chatStreaming.approval.id === id
-        ? state.chatStreaming.approval
-        : null);
     state.approvals = state.approvals.map(applyUpdate);
     if (state.approvalRunChoices[id]) {
       const { [id]: _done, ...rest } = state.approvalRunChoices;
@@ -5668,22 +5672,7 @@ async function handleDecideApproval(id, decision, note = "", overrides = null, o
       };
     });
     if (sessionAllowed) {
-      const payload = parseApprovalPayloadSafe(existingCard);
-      const allowKey =
-        (res && typeof res.session_allow_key === "string" && res.session_allow_key.trim()) ||
-        (payload && typeof payload.session_allow_key === "string" && payload.session_allow_key.trim()) ||
-        "";
-      const allowLabel =
-        (res && typeof res.session_allow_label === "string" && res.session_allow_label.trim()) ||
-        (payload && typeof payload.session_allow_label === "string" && payload.session_allow_label.trim()) ||
-        allowKey;
-      if (allowKey) {
-        const filtered = state.chatSessionAllows.filter((a) => a && a.allow_key !== allowKey);
-        state.chatSessionAllows = [
-          ...filtered,
-          { allow_key: allowKey, label: allowLabel, created_at: new Date().toISOString() },
-        ];
-      }
+      // The person may already be viewing a different chat. Read its own grants.
       refreshChatSessionAllows().then(() => {
         if (!state.needsSignIn && state.route.name === "chat") {
           renderCurrentRoute();

@@ -1046,7 +1046,6 @@ body:not(.keyboard-open) .chat-view:has(.chat-prompts) .chat-composer-wrap {
 /* Active session-scoped tool allowances chip */
 .chat-session-allows {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
   min-width: 0;
@@ -1059,7 +1058,8 @@ body:not(.keyboard-open) .chat-view:has(.chat-prompts) .chat-composer-wrap {
   align-items: center;
   gap: 6px;
   max-width: 100%;
-  padding: 4px 11px;
+  min-height: 32px;
+  padding: 4px 8px;
   border: 1px solid var(--border);
   border-radius: var(--radius-pill);
   background: var(--surface);
@@ -1108,6 +1108,26 @@ body:not(.keyboard-open) .chat-view:has(.chat-prompts) .chat-composer-wrap {
 .chat-session-allows-action {
   color: var(--link);
   font-weight: var(--weight-medium);
+}
+
+#chat-session-allows-review {
+  min-height: 32px;
+  font-size: var(--text-xs);
+}
+
+.chat-allow-note {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.chat-allow-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-3);
+  padding-block: var(--space-3);
+  border-top: 1px solid var(--border);
+  overflow-wrap: anywhere;
 }
 
 .approval-confirm {

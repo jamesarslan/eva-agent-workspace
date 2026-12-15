@@ -16,6 +16,14 @@ fn plugin_access_reviews_agents_and_omp_grants_without_automatic_sharing() {
 }
 
 #[test]
+fn undoing_chat_tool_choices_restores_automatic_approvals() {
+    check_plugins(
+        include_str!("fixtures/plugin-sharing-undo.js"),
+        PreviewScenario::Default,
+    );
+}
+
+#[test]
 fn desktop_review_stays_local_and_requires_explicit_actions() {
     check_plugins(
         include_str!("fixtures/desktop-review.js"),

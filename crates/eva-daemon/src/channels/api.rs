@@ -44,6 +44,10 @@ enum Edit {
         id: String,
         expected_project_ids: Vec<String>,
         project_ids: Vec<String>,
+        #[serde(default)]
+        expected_show_progress: bool,
+        #[serde(default)]
+        show_progress: bool,
     },
     Disconnect {
         id: String,
@@ -111,6 +115,7 @@ impl Form {
             remote_id: String::new(),
             bot_name: String::new(),
             project_ids: ids,
+            show_progress: false,
             scope_revision: 0,
             created: Utc::now().timestamp(),
             peer: String::new(),
@@ -194,7 +199,7 @@ impl Hub {
             } else {
                 link.peer.clone()
             };
-            let mut data = json!({"id":link.id, "kind":link.kind, "label":link.label, "project_ids":link.project_ids});
+            let mut data = json!({"id":link.id, "kind":link.kind, "label":link.label, "project_ids":link.project_ids,"show_progress":link.show_progress});
             if link.existing {
                 data["existing"] = json!(true);
             }
@@ -314,7 +319,8 @@ impl Hub {
     }
 
     async fn edit_link(&self, action: Edit) -> Result<()> {
-        let id = match &action {
+        let session_for = |id: &str| self.links().get(id).cloned().ok_or(MISSING);
+        match action {
             Edit::Existing {
                 expected_peer,
                 expected_bot,
@@ -324,18 +330,12 @@ impl Hub {
                 if !confirm {
                     return Err(CONFIRM);
                 }
-                let allowed = checked_folders(self, project_ids)?;
-                let link = self.existing_link(expected_bot, expected_peer, allowed)?;
+                let allowed = checked_folders(self, &project_ids)?;
+                let link = self.existing_link(&expected_bot, &expected_peer, allowed)?;
                 return self.connect(link, Keys::default()).await;
             }
-            Edit::Approve { id, .. } | Edit::Disconnect { id } | Edit::Projects { id, .. } => {
-                id.clone()
-            }
-        };
-        let session = self.links().get(&id).cloned().ok_or(MISSING)?;
-        match action {
-            Edit::Existing { .. } => return Err(INVALID),
-            Edit::Approve { peer_hint, .. } => {
+            Edit::Approve { id, peer_hint } => {
+                let session = session_for(&id)?;
                 let mut live = session.lock();
                 if live.expired()
                     || live.offline
@@ -353,21 +353,27 @@ impl Hub {
                 self.st.db.append_audit("messaging", "paired", &id);
             }
             Edit::Projects {
+                id,
                 expected_project_ids,
                 project_ids,
-                ..
+                expected_show_progress,
+                show_progress,
             } => {
+                let session = session_for(&id)?;
                 let _guard = session.serial.lock().await;
                 let allowed = checked_folders(self, &project_ids)?;
                 let mut live = session.lock();
                 if session.closed()
                     || !live.link.enabled()
                     || live.link.project_ids != expected_project_ids
+                    || live.link.show_progress != expected_show_progress
                 {
                     return Err(MISSING);
                 }
-                if allowed != live.link.project_ids {
+                let show_progress = show_progress && !allowed.is_empty();
+                if allowed != live.link.project_ids || show_progress != live.link.show_progress {
                     let mut next = live.link.clone();
+                    next.show_progress = show_progress;
                     next.project_ids = allowed;
                     live.link.replace(&self.st.db, next)?;
                     // A request already handed to a provider may finish. Suppress
@@ -380,7 +386,8 @@ impl Hub {
                         .append_audit("messaging", "projects_changed", &id);
                 }
             }
-            Edit::Disconnect { .. } => {
+            Edit::Disconnect { id } => {
+                let session = session_for(&id)?;
                 session.close();
                 let _guard = session.serial.lock().await;
                 let db = self.st.db.clone();

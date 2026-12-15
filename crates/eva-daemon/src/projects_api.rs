@@ -376,6 +376,7 @@ async fn api_remove_project(
         }
         Ok(None) => no_such_project(),
         Err(e) if e == projects::ACTIVE_PLUGIN_CHAT => err(StatusCode::CONFLICT, "active_plugin_chat", e),
+        Err(e) if e == projects::ACTIVE_NATIVE_CHAT => err(StatusCode::CONFLICT, "active_chat", e),
         Err(e) => internal(e),
     }
 }
@@ -473,6 +474,9 @@ async fn api_patch_thread(
             if let Err(e) = projects::set_thread_project(&st.db, &thread_id, next.as_deref()) {
                 if e == projects::ACTIVE_PLUGIN_CHAT {
                     return err(StatusCode::CONFLICT, "active_plugin_chat", e);
+                }
+                if e == projects::ACTIVE_NATIVE_CHAT {
+                    return err(StatusCode::CONFLICT, "active_chat", e);
                 }
                 return internal(e);
             }
@@ -826,6 +830,46 @@ mod tests {
             assert_eq!(call("PATCH", url, Some(change)).await.0, 200);
             assert_eq!(call("DELETE", project, None).await.0, 200);
         }
+    }
+
+    #[tokio::test]
+    async fn moving_a_chat_or_removing_a_project_resets_only_affected_tool_approvals() {
+        let f = fixture("move-approvals");
+        let AddOutcome::Added(a) = projects::add_project(&f.db, &f.home.join("dev/web-app"), None).unwrap() else { panic!() };
+        let AddOutcome::Added(b) = projects::add_project(&f.db, &f.home.join("dev/api-service"), None).unwrap() else { panic!() };
+        let chat = f.db.create_thread_in_project("eva", "Guide", Some(&a.id)).unwrap();
+        let other = f.db.create_thread_in_project("eva", "Other", Some(&a.id)).unwrap();
+        let unrelated = f.db.create_thread_in_project("eva", "Elsewhere", Some(&b.id)).unwrap();
+        let base = spawn(state(&f, false), false).await;
+        let url = format!("{base}/api/dots/eva/threads/{}", chat.id);
+        let project = format!("{base}/api/local/projects/{}", a.id);
+        let remember = |id: &str| f.db.add_chat_session_allow("eva", id, "cmd:cargo", "cargo commands").unwrap();
+        let allowed = |id: &str| f.db.has_chat_session_allow("eva", id, "cmd:cargo");
+        for id in [&chat.id, &other.id, &unrelated.id, ""] {
+            remember(id);
+        }
+        let unchanged = json!({"title":"Renamed", "project_id":a.id});
+        assert_eq!(call("PATCH", url.clone(), Some(unchanged)).await.0, 200);
+        assert!(allowed(&chat.id));
+        let turn = f.db.for_turn("eva", &chat.id, "current", "Check the folder", None).unwrap();
+        let change = json!({"project_id":b.id});
+        for (method, endpoint, body) in [("PATCH", url.clone(), Some(change.clone())), ("DELETE", project.clone(), None)] {
+            let (code, response) = call(method, endpoint, body).await;
+            assert_eq!((code, response["code"].as_str()), (409, Some("active_chat")), "{response}");
+        }
+        assert_eq!(f.db.get_thread(&chat.id).unwrap().unwrap().project_id.as_ref(), Some(&a.id));
+        assert!(allowed(&chat.id) && allowed(&other.id));
+        turn.finish_question("done").unwrap();
+        assert_eq!(call("PATCH", url.clone(), Some(change)).await.0, 200);
+        assert!(!allowed(&chat.id) && allowed(&other.id) && allowed(&unrelated.id));
+        projects::set_thread_project(&f.db, &chat.id, Some(&a.id)).unwrap();
+        assert!(!allowed(&chat.id));
+        remember(&chat.id);
+        projects::set_thread_project(&f.db, &chat.id, Some(&a.id)).unwrap();
+        assert!(allowed(&chat.id));
+        assert_eq!(call("DELETE", project, None).await.0, 200);
+        assert!(!allowed(&chat.id) && !allowed(&other.id));
+        assert!(allowed(&unrelated.id) && allowed(""));
     }
 
     #[tokio::test]

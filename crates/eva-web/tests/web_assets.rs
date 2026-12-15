@@ -11133,6 +11133,8 @@ fn run_approval_card_folder_and_agent_in_headless_browser() {
         if (s.getBoundingClientRect().right > window.innerWidth + 1) issues.push(step + ": a select runs past the window");
       }
     }
+    let runId = "";
+    const live = () => document.querySelector(`.approval-card.is-inline[data-approval-id="${runId}"]`);
     async function askForRun() {
       const input = await waitForState(
         () => document.querySelector(".chat-thread-item") && byId("chat-input"),
@@ -11143,19 +11145,23 @@ fn run_approval_card_folder_and_agent_in_headless_browser() {
       await waitForState(() => byId("chat-send-btn")?.disabled === false, "account ready to request a run");
       if (byId("chat-input")?.value !== input.value) issues.push("run prompt lost before sending");
       byId("chat-send-btn").click();
-      return waitForState(
+      const card = await waitForState(
         () => {
-          const card = document.querySelector('.approval-card.is-inline[data-approval-id="apr-run-wait-01"][data-approval-status="pending"]');
+          const card = document.querySelector('.approval-card.is-inline[data-approval-id^="apr-run-wait-01"][data-approval-status="pending"]');
           return card && card.querySelector("select.approval-run-folder") ? card : null;
         },
         "run card with its choices",
       );
+      if (card) {
+        // A second run has its own approval, independent of the first decision.
+        const id = card.dataset.approvalId;
+        if (runId ? id === runId || !/^apr-run-wait-01-\d+$/.test(id) : id !== "apr-run-wait-01") {
+          issues.push("unexpected run approval id: " + id);
+        }
+        runId = id;
+      }
+      return card;
     }
-    // The preview asks with the same card each time: the newest answer holds the card that counts.
-    const live = () => {
-      const all = document.querySelectorAll('.approval-card.is-inline[data-approval-id="apr-run-wait-01"]');
-      return all.length ? all[all.length - 1] : null;
-    };
 
     // 1. The card offers the folder and the agent, chosen as the run would use them.
     let card = await askForRun();
@@ -11183,7 +11189,7 @@ fn run_approval_card_folder_and_agent_in_headless_browser() {
       approve?.click();
       await waitForState(() => live()?.getAttribute("data-approval-status") === "approved", "approved");
       const want = { decision: "approve", overrides: { repo: "/home/user/web-app", profile: "claude-cli" } };
-      if (sent.length !== 1 || JSON.stringify(sent[0].body) !== JSON.stringify(want)) issues.push("decide body: " + JSON.stringify(sent));
+      if (sent.length !== 1 || !sent[0].url.endsWith("/api/approvals/" + runId + "/decide") || JSON.stringify(sent[0].body) !== JSON.stringify(want)) issues.push("decide request: " + JSON.stringify(sent));
       const after = live()?.textContent || "";
       if (!after.includes("Start a Workbench run in web-app") || !after.includes("You changed the folder and the agent before approving.")) {
         issues.push("the decided card must show the final values: " + after);
@@ -11197,7 +11203,7 @@ fn run_approval_card_folder_and_agent_in_headless_browser() {
     if (card) {
       Array.from(card.querySelectorAll("button")).find((b) => b.textContent.trim() === "Approve")?.click();
       await waitForState(() => live()?.getAttribute("data-approval-status") === "approved", "approved unchanged");
-      if (sent.length !== 1 || JSON.stringify(sent[0].body) !== JSON.stringify({ decision: "approve" })) issues.push("unchanged decide body: " + JSON.stringify(sent));
+      if (sent.length !== 1 || !sent[0].url.endsWith("/api/approvals/" + runId + "/decide") || JSON.stringify(sent[0].body) !== JSON.stringify({ decision: "approve" })) issues.push("unchanged decide request: " + JSON.stringify(sent));
       if (!(live()?.textContent || "").includes("Start a Workbench run in demo-repo")) issues.push("unchanged card title");
     }
     noOverflow("after deciding");

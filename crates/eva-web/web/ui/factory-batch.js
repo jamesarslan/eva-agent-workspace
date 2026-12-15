@@ -56,6 +56,21 @@ function validReport(data, name) {
       batch.tasks.every(row => typeof row?.task === "string" && Object.hasOwn(steps, row.status))));
 }
 
+function resultLink(row, i) {
+  if (!["completed", "failed", "blocked"].includes(row.status)) return null;
+  if (typeof row.run_id === "string" && /^run-[A-Za-z0-9_-]{5,76}$/.test(row.run_id)) {
+    return el("a", {
+      id: "batch-run-" + i,
+      href: "#/runs/" + row.run_id, class: "link", text: "View run",
+      attrs: { "aria-label": "View run for task " + (i + 1) },
+    });
+  }
+  if (row.status === "failed" || (row.status === "blocked" && row.started_at)) {
+    return el("a", { href: "#/runs", class: "link", text: "Browse all runs" });
+  }
+  return null;
+}
+
 function listRows(tasks) {
   return el("ol", { class: "factory-batch-rows" }, tasks.map((row, i) => el("li", {
     attrs: { "data-step": row.status },
@@ -64,11 +79,7 @@ function listRows(tasks) {
     el("span", { class: "factory-batch-task", dir: "auto", text: row.task }),
     row.status ? el("strong", { text: steps[row.status] }) : null,
     row.message && row.status !== "skipped" ? note(row.message) : null,
-    /^run-[A-Za-z0-9_-]{5,76}$/.test(row.run_id) ? el("a", {
-      id: "batch-run-" + i,
-      href: "#/runs/" + row.run_id, class: "link", text: "View run",
-      attrs: { "aria-label": "View run for task " + (i + 1) },
-    }) : null,
+    resultLink(row, i),
   ))));
 }
 

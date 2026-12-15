@@ -5303,41 +5303,33 @@ fn stream_canned_chat(
             })
         }
         .to_string();
-        {
+        let card_id = {
             let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = st
-                .approvals
-                .iter_mut()
-                .find(|a| a["id"].as_str() == Some(card_id))
-            {
-                if should_wait {
-                    existing["status"] = json!("pending");
-                    existing["source_dot"] = json!(dot_id);
-                    existing["action_payload_json"] = json!(payload_json);
-                    existing["decided_at"] = Value::Null;
-                    existing["decision_note"] = Value::Null;
-                    existing["title"] = json!(card_title);
-                    existing["body"] = json!(card_body);
-                }
+            // Repeat requests need distinct cards. A previous decision belongs
+            // to its original turn, even when the new prompt uses the same tool.
+            let id = if st.approvals.iter().any(|a| a["id"] == card_id) {
+                format!("{card_id}-{}", st.approvals.len())
             } else {
-                st.approvals.push(json!({
-                    "id": card_id,
-                    "dedupe_key": format!("harness-tool:{card_id}"),
-                    "source_dot": dot_id,
-                    "kind": "harness_tool",
-                    "title": card_title,
-                    "body": card_body,
-                    "action_payload_json": payload_json,
-                    "status": "pending",
-                    "created_at": "2026-12-03T16:39:00Z",
-                    "decided_at": null,
-                    "decision_note": null,
-                    "decided_by": null,
-                    "decided_via": null,
-                    "execution": null
-                }));
-            }
-        }
+                card_id.to_owned()
+            };
+            st.approvals.push(json!({
+                "id": id,
+                "dedupe_key": format!("harness-tool:{id}"),
+                "source_dot": dot_id,
+                "kind": "harness_tool",
+                "title": card_title,
+                "body": card_body,
+                "action_payload_json": payload_json,
+                "status": "pending",
+                "created_at": "2026-12-03T16:39:00Z",
+                "decided_at": null,
+                "decision_note": null,
+                "decided_by": null,
+                "decided_via": null,
+                "execution": null
+            }));
+            id
+        };
         let approval_activity = json!({
             "turn_id": turn_id,
             "dot_id": dot_id,
@@ -5365,7 +5357,7 @@ fn stream_canned_chat(
                     let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.approvals
                         .iter()
-                        .find(|a| a["id"].as_str() == Some(card_id))
+                        .find(|a| a["id"] == card_id)
                         .and_then(|a| a["status"].as_str())
                         .is_some_and(|s| s != "pending")
                 };

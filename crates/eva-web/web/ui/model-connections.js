@@ -157,9 +157,15 @@ export function directChatAccounts(report, agent) {
     if (typeof row?.id !== "string" || !/^(?:shared:|mc_).+/.test(row.id)) continue;
     found.set(row.id, found.has(row.id) ? null : row);
   }
-  return [...found.values()].filter((row) =>
+  const choices = [...found.values()].filter((row) =>
     typeof row?.label === "string" && row.label.trim() &&
     Array.isArray(row.chat_agents) && row.chat_agents.includes(agent));
+  // An npm launcher can run OMP itself on Windows but cannot host the
+  // isolated API route. Keep the saved identity visible and block sending.
+  const support = agent === "omp" && report?.connection_support?.omp;
+  if (support?.supported !== false) return choices;
+  return choices.map(row => ({ ...row, ready: false,
+    detail: support.detail || "This OMP installation cannot use a shared API account." }));
 }
 
 export function defaultChatAccount(report, agent) {

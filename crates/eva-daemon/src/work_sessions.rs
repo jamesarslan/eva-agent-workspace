@@ -74,11 +74,25 @@ fn work_lanes_for_preset(cfg: &EvaConfig, preset: &str) -> Result<Vec<Lane>, Str
         .ok_or_else(|| format!("Eva model '{id}' is unavailable. Choose a ready model in Work."))
 }
 
+pub(crate) const NATIVE_CHAT_DEFAULT: &str = "agent-default";
+
+pub(crate) fn native_chat_default_lanes(cfg: &EvaConfig, db: &EvaDb) -> Result<Vec<Lane>, String> {
+    let lanes = crate::local::native_agent_lanes(cfg, db);
+    if lanes.iter().any(|lane| lane.enabled && lane.matches_purpose(ModelPurpose::Reasoning)) {
+        Ok(lanes)
+    } else {
+        Err("Eva Native’s Chat default is unavailable for Work. Choose a model before starting.".into())
+    }
+}
+
 fn work_lanes_for_preset_with_db(
     cfg: &EvaConfig,
     db: &EvaDb,
     preset: &str,
 ) -> Result<Vec<Lane>, String> {
+    if preset == NATIVE_CHAT_DEFAULT {
+        return native_chat_default_lanes(cfg, db);
+    }
     let Some(id) = preset.strip_prefix("lane:") else {
         return Ok(crate::local::native_lanes(cfg, db));
     };
@@ -2388,7 +2402,7 @@ impl WorkSessionManager {
                 preset = format!("lane:{}", rec.id);
             }
         }
-        if harness == HarnessKind::Eva && preset.starts_with("lane:") {
+        if harness == HarnessKind::Eva && (preset == NATIVE_CHAT_DEFAULT || preset.starts_with("lane:")) {
             work_lanes_for_preset_with_db(&self.cfg, &self.db, &preset)
                 .map_err(|msg| WorkSessionError::bad_request("model_unavailable", msg))?;
         }
@@ -2992,7 +3006,7 @@ impl WorkSessionManager {
                     .await
             }
             HarnessKind::Eva => {
-                if resuming && live.preset.starts_with("lane:") {
+                if resuming && (live.preset == NATIVE_CHAT_DEFAULT || live.preset.starts_with("lane:")) {
                     work_lanes_for_preset_with_db(&self.cfg, &self.db, &live.preset)?;
                 }
                 self.start_eva_fallback_driver(live).await;
@@ -4110,7 +4124,7 @@ impl WorkSessionManager {
 
                 // Recheck because models may have been switched off mid-session.
                 let lanes = work_lanes_for_preset_with_db(&cfg, &db, &session.preset);
-                let pinned = session.preset.starts_with("lane:");
+                let pinned = session.preset == NATIVE_CHAT_DEFAULT || session.preset.starts_with("lane:");
                 let prompt = queued.message.clone();
                 let cwd_display = session.cwd.display().to_string();
                 // This driver only sends the current message. Avoid including the
@@ -6531,6 +6545,47 @@ done
         let err = manager.resume_session("owner", "old").await.unwrap_err();
         assert!(matches!(err, WorkSessionError::Conflict { code:"not_resumable", message }
             if message.contains("FreeHand default")));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_chat_agent_default_excludes_the_work_api_default_even_after_reopening() {
+        let home = TestHome::new("agent-default");
+        let (_, db, project_id) = test_manager(&home);
+        let mut cfg: EvaConfig = toml::from_str(r#"
+            [[lanes]]
+            id = "desk"
+            kind = "openai"
+            base_url = "http://127.0.0.1:8080/v1"
+            model = "local-model"
+        "#).unwrap();
+        let rec = crate::local::SharedProviderRecord {
+            account_id: None, id: "shared-demo".into(), label: "Other account".into(),
+            provider: "openai_compat".into(), base_url: "http://127.0.0.1:8081/v1".into(),
+            model: "different-model".into(), reasoning_effort: String::new(),
+            vault_slot: String::new(), keyless: true, enabled: true, created_at: now_iso(),
+        };
+        crate::local::save_shared_provider(&db, "test", &rec, "", true, true).unwrap();
+        let routes = |cfg: &EvaConfig, preset| work_lanes_for_preset_with_db(cfg, &db, preset)
+            .map(|v| v.into_iter().map(|lane| lane.id).collect::<Vec<_>>());
+        assert_eq!(routes(&cfg, "local").unwrap(), ["shared-demo"]);
+        assert_eq!(routes(&cfg, "agent-default").unwrap(), ["desk"]);
+        let manager = Arc::new(WorkSessionManager::new(Arc::new(cfg.clone()), db.clone()));
+        let request = CreateWorkSessionRequest {
+            project_id: Some(project_id.clone()), harness: Some("eva".into()),
+            preset: Some("agent-default".into()), model_connection: Some(String::new()),
+            trust_mode: Some("strict".into()), ..Default::default()
+        };
+        let session = manager.create_session("owner", request).await.unwrap();
+        manager.end_session("owner", &session.id).await.unwrap();
+        let saved = db_get_profile(&db, &project_id).unwrap().unwrap();
+        assert_eq!(saved.preset, "agent-default");
+        cfg.lanes[0].enabled = false;
+        assert!(routes(&cfg, &saved.preset).is_err());
+        assert_eq!(routes(&cfg, "local").unwrap(), ["shared-demo"]);
+        let manager = Arc::new(WorkSessionManager::new(Arc::new(cfg), db.clone()));
+        let request = CreateWorkSessionRequest { project_id: Some(project_id), ..Default::default() };
+        assert!(matches!(manager.create_session("owner", request).await,
+            Err(WorkSessionError::BadRequest { code: "model_unavailable", .. })));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

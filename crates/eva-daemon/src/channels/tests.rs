@@ -286,6 +286,7 @@ async fn existing_telegram_projects_share_one_receiver_without_replacing_bot_com
         "/help",
         "/status",
         "/runs",
+        "/watch",
         "/stop",
         "/approve 1",
         "/wb example",
@@ -320,6 +321,8 @@ async fn existing_telegram_projects_share_one_receiver_without_replacing_bot_com
         ("/project Sample", "/chat "),
         ("/agent scout", "Scout"),
         ("/chat /where", "Sample"),
+        ("/chat /help", "/chat /watch"),
+        ("/chat /watch", "Edit projects"),
         ("/chat /approve 1", "No message was sent to a model."),
         ("/chat /stop", "Nothing"),
         ("/chats", "current"),
@@ -335,6 +338,7 @@ async fn existing_telegram_projects_share_one_receiver_without_replacing_bot_com
         assert!(c.last().contains(contains), "{cmd} {}", c.last());
     }
     assert!(c.sent.lock().unwrap().iter().all(|(p, _)| p == "1111"));
+    let replies = c.len();
     s.close();
     for change in ["disabled", "owner", "allowlist", "bot", "ok"] {
         let mut fresh = Hub::new(h.st.clone(), c.clone(), 0);
@@ -358,7 +362,7 @@ async fn existing_telegram_projects_share_one_receiver_without_replacing_bot_com
                 .existing_message(&tg(54, 1111, "/where"), Some("12345"))
                 .await
         );
-        assert_eq!(c.len(), 8 + usize::from(active));
+        assert_eq!(c.len(), replies + usize::from(active));
         if active {
             assert!(c.last().contains("Scout"));
             remove(&fresh, &only(&fresh)).await;
@@ -367,6 +371,79 @@ async fn existing_telegram_projects_share_one_receiver_without_replacing_bot_com
                 .unwrap());
         }
     }
+}
+
+#[tokio::test]
+async fn phone_watch_is_opt_in_read_only_and_limited_to_the_selected_project() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (h, c) = setup(tmp.path());
+    let p = conversation::tests::project(&h.st.db, &tmp.path().join("one"), "Sample");
+    let q = conversation::tests::project(&h.st.db, &tmp.path().join("two"), "Other");
+    let s = pair(&h, &c).await;
+    let id = s.lock().link.id.clone();
+    let ask = |n, t| direct(&tg(n, 1111, t)).unwrap();
+    let edit = |old: Value, next: Value, before: bool, show: bool| {
+        json!({"action":"projects","id":id,
+        "expected_project_ids":old,"project_ids":next,"expected_show_progress":before, "show_progress":show})
+    };
+    receive(&h, &s, ask(200, "/watch")).await.unwrap();
+    assert!(c.last().contains("Edit projects"), "{}", c.last());
+    h.apply(edit(json!([]), json!([p]), false, true))
+        .await
+        .unwrap();
+    assert_eq!(h.report().unwrap()["accounts"][0]["show_progress"], true);
+    assert!(h.read().unwrap()[0].show_progress);
+    receive(&h, &s, ask(201, "/watch")).await.unwrap();
+    assert!(c.last().contains("/project"));
+    receive(&h, &s, ask(202, "/project Sample")).await.unwrap();
+    let conn = h.st.db.open_conn().unwrap();
+    for (i, (project, status, ended)) in [
+        (&p, "starting", None),
+        (&p, "running", None),
+        (&p, "needs_you", None),
+        (&p, "idle", None),
+        (&p, "running", Some("yesterday")),
+        (&p, "ended", None),
+        (&q, "needs_you", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        conn.execute("INSERT INTO work_sessions (id, project_id, cwd, harness, title, status, created_at, updated_at, ended_at)
+            VALUES (?1, ?2, '/private', 'agent', 'Unshared title', ?3, 'a', 'b', ?4)",
+            rusqlite::params![format!("s{i}"),project,status,ended]).unwrap();
+    }
+    let busy = Arc::new(AtomicBool::new(false));
+    s.lock().active = Some(busy.clone());
+    receive(&h, &s, ask(203, "/watch")).await.unwrap();
+    assert_eq!(
+        c.last(),
+        "Work · 2 running · 1 waiting · 1 ready\nFactory · No list since Eva started"
+    );
+    assert!(!busy.load(Ordering::Acquire));
+    receive(&h, &s, ask(204, "/watch Other")).await.unwrap();
+    assert!(c.last().contains("No message was sent"));
+    assert!(h
+        .apply(edit(json!([p]), json!([p]), false, false))
+        .await
+        .is_err());
+    let previous = s.lock().link.clone();
+    h.apply(edit(json!([p]), json!([p]), true, false))
+        .await
+        .unwrap();
+    assert!(busy.load(Ordering::Acquire));
+    s.lock().active = None;
+    let count = c.len();
+    transport::reply(h.clone(), s.clone(), previous, "Dropped".into()).await;
+    assert_eq!(c.len(), count);
+    receive(&h, &s, ask(205, "/watch")).await.unwrap();
+    assert!(c.last().contains("Edit projects"));
+    h.apply(edit(json!([p]), json!([]), false, true))
+        .await
+        .unwrap();
+    assert_eq!(h.report().unwrap()["accounts"][0]["show_progress"], false);
+    assert!(!h.read().unwrap()[0].show_progress);
+    remove(&h, &s).await;
 }
 
 #[tokio::test]
@@ -745,6 +822,7 @@ async fn provider_transports_handle_actual_api_shapes_only_against_loopback() {
                 remote_id: "12345".into(),
                 bot_name: String::new(),
                 project_ids: vec![],
+                show_progress: false,
                 scope_revision: 0,
                 created: 0,
                 peer: "1111".into(),

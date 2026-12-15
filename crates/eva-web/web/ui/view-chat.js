@@ -1097,8 +1097,33 @@ export function sessionAllowInfo(card, payload = null) {
   return { key, label };
 }
 
+function reviewChatAllows(button, list, onReset) {
+  const dialog = el("dialog", { class: "dialog", id: "chat-allow-review",
+    attrs: { "aria-labelledby": "chat-allow-heading" } },
+    el("div", { class: "dialog-head" },
+      el("h2", { id: "chat-allow-heading", class: "dialog-title", text: "Allowed in this chat" }),
+      el("button", { class: "btn sm quiet", type: "button", text: "Close", on: { click: () => dialog.close() } })),
+    el("div", { class: "dialog-body" },
+      el("p", { class: "hint", text: "Eva Native remembers these choices until you reset them or change projects. Saved plugin permissions stay the same." }),
+      list.map(item => {
+        const label = item.label || item.allow_key;
+        return el("div", { class: "chat-allow-row" }, el("strong", { text: label }),
+          el("button", { class: "btn sm", type: "button", text: "Ask again",
+            attrs: { "aria-label": "Ask again for " + label },
+            on: { click: () => {
+              if (!dialog.open || !button.isConnected) return;
+              dialog.close();
+              onReset(item.allow_key);
+            } } }));
+      })));
+  dialog.addEventListener("close", () => dialog.remove(), { once: true });
+  // The dialog belongs to this render of this chat. Switching chats removes it.
+  button.parentElement.append(dialog);
+  dialog.showModal();
+}
+
 export function buildSessionAllowsBar(allows, { resetting = false, onReset = null } = {}) {
-  const list = Array.isArray(allows) ? allows.filter((a) => a && a.allow_key) : [];
+  const list = Array.isArray(allows) ? allows.filter(a => typeof a?.allow_key === "string" && a.allow_key.trim()) : [];
   if (!list.length) return null;
   const count = list.length;
   const summary =
@@ -1126,7 +1151,7 @@ export function buildSessionAllowsBar(allows, { resetting = false, onReset = nul
         disabled: Boolean(resetting),
         attrs: {
           title: tooltip,
-          "aria-label": summary + ". Reset",
+          "aria-label": summary + ". Reset all",
           "data-session-allow-count": String(count),
         },
         on: {
@@ -1140,9 +1165,12 @@ export function buildSessionAllowsBar(allows, { resetting = false, onReset = nul
       el("span", { class: "chat-session-allows-sep", text: "·", attrs: { "aria-hidden": "true" } }),
       el("span", {
         class: "chat-session-allows-action",
-        text: resetting ? "Resetting…" : "Reset",
+        text: resetting ? "Resetting…" : "Reset all",
       }),
     ),
+    onReset && el("button", { class: "link", type: "button", id: "chat-session-allows-review",
+      text: "Review", disabled: Boolean(resetting), attrs: { "aria-haspopup": "dialog" },
+      on: { click: e => reviewChatAllows(e.currentTarget, list, onReset) } }),
   );
 }
 
@@ -1374,6 +1402,11 @@ export function buildApprovalCard(
       if (noteGuard) root.append(noteGuard.warning);
     } else {
       const sessionAllow = isHarness ? sessionAllowInfo(card, payload) : null;
+      if (sessionAllow && !isOutsideFolder) {
+        root.append(el("p", { class: "hint chat-allow-note" },
+          "“Allow for this chat” covers ", el("strong", { text: sessionAllow.label }),
+          " on later visits until you reset it or change projects."));
+      }
       root.append(
         el(
           "div",

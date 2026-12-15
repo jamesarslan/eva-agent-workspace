@@ -864,6 +864,101 @@ async fn grok_shortcut_pins_its_api_without_sending_a_model_request() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_model_sign_in_keeps_a_new_per_agent_choice() {
+    let scratch = Scratch::new();
+    let mut state = crate::tests::offline_state(&scratch.0.join("data"));
+    let fixture = Arc::new(super::Fixture::default());
+    let manager = Arc::get_mut(state.work_sessions.as_mut().unwrap()).unwrap();
+    Arc::get_mut(&mut manager.accounts).unwrap().provider = fixture.clone();
+    let db = state.db.clone();
+    let (server, send) = serve_api(state).await;
+    tokio::task::spawn_blocking(move || {
+        for agent in ["omp", "pi", "freehand", "eva"] {
+            let auth = send("POST", "/api/local/model-connections/authorize", Some(json!({
+                "label":format!("Studio {agent}"),"model":"demo/base",
+                "reasoning_effort":"auto","set_default":true
+            })), 200);
+            send("PUT", "/api/local/harness-defaults", Some(json!({
+                "harness":agent,"default_preset":"default"
+            })), 200);
+            let before = crate::local::default_harnesses(&db);
+            let result = send("POST", "/api/local/model-connections/complete", Some(json!({
+                "code":"approved","request_id":auth["request_id"]
+            })), 200);
+            assert_eq!(crate::local::default_harnesses(&db), before);
+            assert_eq!(result["defaults_changed"], true);
+            assert!(crate::local::read_default_provider_id(&db).is_none());
+        }
+        assert_eq!(crate::local::list_shared_providers(&db).len(), 4);
+    }).await.unwrap();
+    server.abort();
+    assert_eq!(fixture.calls(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provider_forms_keep_defaults_changed_before_submission() {
+    let scratch = Scratch::new();
+    let mut state = crate::tests::offline_state(&scratch.0.join("data"));
+    let fixture = Arc::new(super::Fixture::default());
+    let manager = Arc::get_mut(state.work_sessions.as_mut().unwrap()).unwrap();
+    Arc::get_mut(&mut manager.accounts).unwrap().provider = fixture.clone();
+    let db = state.db.clone();
+    let (server, send) = serve_api(state).await;
+    tokio::task::spawn_blocking(move || {
+        let router = || send("GET", "/api/local/model-router", None, 200);
+        let original = router();
+        let reviewed = &original["defaults_revision"];
+        assert_eq!(reviewed.as_str().unwrap().len(), 64);
+        assert_eq!(original["has_agent_defaults"], false);
+        for bad in [Value::Null, json!("invalid"), json!(true)] {
+            let mut fields = json!({"label":"Invalid","model":"demo/base","reasoning_effort":"auto",
+                "set_default":true,"expected_defaults":bad});
+            send("POST", "/api/local/model-connections/authorize", Some(fields.clone()), 400);
+            fields["api_key"] = json!(A);
+            send("POST", "/api/local/model-router/provider", Some(fields), 400);
+        }
+        let post = |label| send("POST", "/api/local/model-router/provider", Some(json!({
+            "label":label,"model":"demo/model","api_key":A,
+            "set_default":true,"expected_defaults":reviewed
+        })), 201);
+        let first = post("Studio");
+        assert_eq!(first["set_default"], true);
+        let current = router();
+        assert_eq!(current["has_agent_defaults"], true);
+        let other = post("Other");
+        assert_eq!(other["set_default"], false);
+        assert_eq!(other["defaults_changed"], true);
+        assert_eq!(other["applied_to_harnesses"], json!([]));
+        assert_ne!(reviewed, &current["defaults_revision"]);
+        let auth = send("POST", "/api/local/model-connections/authorize", Some(json!({
+            "label":"Delayed","model":"demo/small","reasoning_effort":"auto",
+            "set_default":true,"expected_defaults":reviewed
+        })), 200);
+        let result = send("POST", "/api/local/model-connections/complete", Some(json!({
+            "code":"approved","request_id":auth["request_id"]
+        })), 200);
+        assert_eq!(result["defaults_changed"], true);
+        assert_eq!(router()["defaults_revision"], current["defaults_revision"]);
+        assert_eq!(crate::local::read_default_provider_id(&db).as_deref(), first["id"].as_str());
+        assert_eq!(crate::local::list_shared_providers(&db).len(), 3);
+        let auth = send("POST", "/api/local/model-connections/authorize", Some(json!({
+            "label":"Accepted","model":"demo/current","reasoning_effort":"auto",
+            "set_default":true,"expected_defaults":current["defaults_revision"]
+        })), 200);
+        send("POST", "/api/local/model-router/provider", Some(json!({
+            "label":"Unrelated","model":"demo/model","api_key":A,"set_default":false
+        })), 201);
+        let accepted = send("POST", "/api/local/model-connections/complete", Some(json!({
+            "code":"approved","request_id":auth["request_id"]
+        })), 200);
+        assert!(accepted.get("defaults_changed").is_none());
+        assert_eq!(crate::local::default_harnesses(&db)["omp"]["connection_id"], accepted["id"]);
+    }).await.unwrap();
+    server.abort();
+    assert_eq!(fixture.calls(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn saved_models_follow_one_immutable_api_account_without_copying_keys() {
     let scratch = Scratch::new();
     let state = crate::tests::offline_state(&scratch.0.join("data"));

@@ -14,6 +14,17 @@ const action = (title, click, ...children) => el("button", {
   type: "button", class: "btn sm quiet", title, attrs: { "aria-label": title }, on: { click },
 }, ...children);
 const reference = (href, label) => el("a", { href, class: "fa-ref" }, label, icon("forward"));
+// Keep both ends of a handoff visible, even when either name is long.
+// The original names stay in the button's accessible label and details.
+function roleLine(node, studio, batch, index) {
+  const worker = node.worker !== node.title && node.worker;
+  const role = studio ? (!batch || node.run) && worker : node.role || worker || "Step " + (index + 1);
+  if (!node.parties && !role) return null;
+  const owner = node.parties
+    ? box("parties", line("worker", node.parties[0]), " → ", line("worker", node.parties[1]))
+    : line("worker", role);
+  return box("role", !studio && !node.parties && flowIcon(node.symbol), owner);
+}
 const rename = (button, text) => {
   button.title = text;
   button.setAttribute("aria-label", text);
@@ -130,7 +141,7 @@ function board(host, { studio = false, stopped = false, onMotion, onSeek, onInsp
   function detail() {
     const node = data.nodes.find(n => n.id === selected);
     const batch = data.kind === "batch";
-    const action = data.action && !batch && data.kind !== "work" && reference(data.action.href, data.action.label);
+    const action = data.action && !batch && !data.request && data.kind !== "work" && reference(data.action.href, data.action.label);
     if (!node) {
       card.replaceChildren(el("h3", { text: "No stages reported" }), line("note", data.activity));
       if (action) card.append(action);
@@ -227,9 +238,10 @@ function board(host, { studio = false, stopped = false, onMotion, onSeek, onInsp
     sheet.hidden = !data.nodes.length;
     sheet.replaceChildren(...data.nodes.map((node, i) => {
       const badge = node.badge || phase(node.state);
-      const label = join(node.short, node.title, node.worker !== node.title && node.worker, badge, node.elapsed);
-      const owner = node.role || (node.worker !== node.title && node.worker) || "Step " + (i + 1);
-      const labelLine = box("role", flowIcon(node.symbol), line("worker", owner));
+      const owner = node.worker !== node.title && node.worker;
+      const label = data.kind === "example" && node.parties
+        ? join(node.title, node.parties.join(" is waiting for "), node.elapsed && node.elapsed + " in this step")
+        : join(node.short, node.title, owner, badge, node.elapsed);
       const elapsed = line("duration", node.elapsed);
       return el("button", {
         type: "button", class: "fa-node", title: label, attrs: { "aria-label": label,
@@ -238,7 +250,7 @@ function board(host, { studio = false, stopped = false, onMotion, onSeek, onInsp
           select(node.id);
           if (!controls && sheet.clientWidth < 651) card.scrollIntoView({ block: "nearest", behavior: "instant" });
         } },
-      }, studio ? station(node.symbol) : sketch(i), !studio && labelLine,
+      }, studio ? station(node.symbol) : sketch(i), roleLine(node, studio, data.kind === "batch", i),
       el("strong", { text: studio && node.short ? (i + 1) + ". " + node.title : node.title }),
       box("progress", line("state", badge), elapsed));
     }));
@@ -254,16 +266,17 @@ function board(host, { studio = false, stopped = false, onMotion, onSeek, onInsp
       data = flow;
       if (!pinned || !data.nodes.some(n => n.id === selected)) selected = data.current;
       title.textContent = data.title;
-      // The Work destination belongs to the whole session, even when
-      // inspecting an unrelated step. A human request always takes priority.
-      if (data.kind === "work") {
-        const request = String(data.current === "request");
+      // Requests belong to the run or session, even when inspecting another
+      // step. Keep the one review destination above long maps on phones.
+      if (data.kind === "work" || data.request) {
+        const request = String(data.request);
         if (caption.dataset.request !== request || caption.firstElementChild?.getAttribute("href") !== data.action.href) {
           caption.dataset.request = request;
           caption.replaceChildren(reference(data.action.href, data.action.label));
         }
-        relation.textContent = join(data.caption, data.relation);
+        relation.textContent = data.kind === "work" ? join(data.caption, data.relation) : data.caption;
       } else {
+        delete caption.dataset.request;
         caption.textContent = data.caption;
         relation.textContent = data.relation;
       }
@@ -273,7 +286,13 @@ function board(host, { studio = false, stopped = false, onMotion, onSeek, onInsp
           activity.setAttribute("role", "status");
           scope.replaceChildren(activity, reference(data.action.href, data.action.label));
         }
-        scope.firstElementChild.textContent = data.activity;
+        const activity = scope.firstElementChild;
+        if (data.requestedRun) {
+          const href = "#/runs/" + encodeURIComponent(data.requestedRun);
+          if (activity.firstElementChild?.getAttribute("href") !== href || activity.textContent !== data.activity) {
+            activity.replaceChildren(reference(href, data.activity));
+          }
+        } else if (activity.firstElementChild || activity.textContent !== data.activity) activity.textContent = data.activity;
       } else {
         scope.textContent = data.kind === "factory" || data.kind === "work" ? data.activity : "";
       }

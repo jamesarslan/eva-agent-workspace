@@ -2,6 +2,7 @@
 //! connection. Keep names, routing and account metadata in one transaction.
 use super::*;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
+use sha2::{Digest, Sha256};
 
 pub(in crate::local) fn conflict(_: rusqlite::Error) -> LocalError {
     LocalError::Conflict("Could not update model settings. Refresh and try again.".into())
@@ -74,6 +75,49 @@ pub(crate) fn new_openrouter_sign_in(
         enabled: true,
         keyless: false,
         created_at: now_iso(),
+    }
+}
+
+/// Only choices affected by selecting a shared account. Ignore unrelated
+/// account additions, project pins and historical entries for other machines.
+#[derive(PartialEq, Eq, Serialize)]
+pub(crate) struct DefaultsRevision(String);
+
+impl DefaultsRevision {
+    // Older clients omit the field. A malformed or null revision must not
+    // silently downgrade a reviewed request to an unconditional update.
+    pub(crate) fn parse<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Self>, D::Error> {
+        let value = String::deserialize(d)?;
+        if value.len() != 64 || !value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(serde::de::Error::custom("Invalid model defaults revision"));
+        }
+        Ok(Some(Self(value)))
+    }
+
+    pub(crate) fn read(conn: &Connection) -> Result<(Self, bool), LocalError> {
+        let tx = conn.unchecked_transaction().map_err(conflict)?;
+        Self::current(&tx)
+    }
+
+    fn current(tx: &Transaction<'_>) -> Result<(Self, bool), LocalError> {
+        let mut defaults: HarnessDefaults = read_setting(tx, HARNESS_DEFAULTS_KEY)?;
+        let mut local = defaults.remove("local").unwrap_or_default();
+        local.retain(|name, _| SHARED_HARNESSES.contains(&name.as_str()));
+        let preferred: Option<(String, String)> = tx
+            .query_row("SELECT id, model FROM agent_choices WHERE preferred=1", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()
+            .map_err(conflict)?;
+        let reviewed = (
+            setting(tx, MODEL_ROUTER_DEFAULT_PROVIDER_KEY)?,
+            setting(tx, crate::model_order::SETTING_KEY)?,
+            preferred,
+            &local,
+        );
+        let bytes = serde_json::to_vec(&reviewed)
+            .map_err(|_| LocalError::Conflict("Could not read model choices.".into()))?;
+        Ok((Self(format!("{:x}", Sha256::digest(bytes))), !local.is_empty()))
     }
 }
 
@@ -245,14 +289,15 @@ pub(super) fn unique_label(conn: &Connection, label: &str, providers: &[SharedPr
     Ok(true)
 }
 
-pub(crate) fn save_shared_provider(
+pub(crate) fn save_reviewed_provider(
     db: &EvaDb,
     actor: &str,
     rec: &SharedProviderRecord,
     key: &str,
     set_default: bool,
     apply: bool,
-) -> Result<(), LocalError> {
+    expected: Option<&DefaultsRevision>,
+) -> Result<bool, LocalError> {
     if rec.account_id.is_some()
         || !rec.supported()
         || !rec.stored_slot_valid()
@@ -275,9 +320,15 @@ pub(crate) fn save_shared_provider(
             "Choose a different name for this connection.".into(),
         ));
     }
+    // Under the same lock as select(), save a newly approved account even if
+    // another tab picked a different default while the form was open.
+    let selected = match expected {
+        Some(revision) if set_default => *revision == DefaultsRevision::current(&tx)?.0,
+        _ => set_default,
+    };
     providers.insert(0, rec.clone());
     write_setting(&tx, MODEL_ROUTER_PROVIDERS_KEY, &providers, actor)?;
-    if set_default {
+    if selected {
         select(&tx, rec, actor, apply)?;
     }
     // Never hold the write lock during a request to an external provider.
@@ -298,12 +349,60 @@ pub(crate) fn save_shared_provider(
         "model_router_provider_added",
         &format!("id={} provider={}", rec.id, rec.provider),
     );
-    Ok(())
+    Ok(selected)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_reviewed_saves_keep_both_connections_and_select_only_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = EvaDb::open(dir.path().join("eva.db")).unwrap();
+        let start = std::sync::Barrier::new(2);
+        let (initial, _) = DefaultsRevision::read(&db.open_conn().unwrap()).unwrap();
+        let selected = std::thread::scope(|scope| {
+            let (db, start, initial) = (&db, &start, &initial);
+            let saves = ["Studio", "Test"].map(|name| {
+                scope.spawn(move || {
+                    let rec = new_openrouter_sign_in(name.into(), "demo/fast".into(), "low".into());
+                    start.wait();
+                    let chosen = save_reviewed_provider(
+                        db, "owner", &rec, "fake-value", true, true, Some(initial),
+                    ).unwrap();
+                    chosen.then_some(rec.id)
+                })
+            });
+            saves.into_iter().filter_map(|s| s.join().unwrap()).collect::<Vec<_>>()
+        });
+        assert_eq!(list_shared_providers(&db).len(), 2);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(read_default_provider_id(&db).as_ref(), selected.first());
+        for agent in SHARED_HARNESSES {
+            assert_eq!(provider_default(&db, agent).unwrap().id, selected[0]);
+        }
+    }
+
+    #[test]
+    fn defaults_revision_tracks_local_lanes_and_preferred_models_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = EvaDb::open(dir.path().join("eva.db")).unwrap();
+        let conn = db.open_conn().unwrap();
+        let revision = || DefaultsRevision::read(&conn).unwrap().0;
+        let initial = revision();
+        put(&conn, HARNESS_DEFAULTS_KEY, r#"{"paired":{"omp":{"default_preset":"default"}}}"#, "owner").unwrap();
+        assert!(revision() == initial);
+        put(&conn, crate::model_order::SETTING_KEY, r#"{"order":["demo"]}"#, "owner").unwrap();
+        let lane = revision();
+        assert!(lane != initial);
+        conn.execute("INSERT INTO agent_choices(id,model,preferred) VALUES('sample','small',1)", []).unwrap();
+        let profile = revision();
+        assert!(profile != lane);
+        conn.execute("UPDATE agent_choices SET model='large' WHERE id='sample'", []).unwrap();
+        assert!(revision() != profile);
+    }
+
     #[test]
     fn concurrent_account_saves_preserve_both_providers_and_reject_case_variants() {
         let dir = tempfile::tempdir().unwrap();

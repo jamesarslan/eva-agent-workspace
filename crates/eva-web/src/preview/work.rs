@@ -1149,6 +1149,17 @@ fn presets_json(sandbox: Value, level: &str) -> Value {
         "detail": "Eva can try the next model in Settings if the first one cannot answer.",
     }));
     presets.push(json!({
+        "id": "eva:agent-default",
+        "name": "agent-default",
+        "label": "Agent default from Chat",
+        "harness": "eva",
+        "source": "builtin",
+        "provider": "eva",
+        "ready": true,
+        "active": false,
+        "detail": "Uses Eva Native’s configured models without a shared API account.",
+    }));
+    presets.push(json!({
         "id": "eva:lane:free",
         "name": "lane:free",
         "label": "OpenRouter Free (openrouter/free)",

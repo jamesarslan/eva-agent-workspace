@@ -71,7 +71,9 @@
       else if (data.action === "existing") report.accounts = [{ id, kind: "telegram", label: "@example_bot", state: "ready",
         existing: true, bot_name: "example_bot", project_ids: data.project_ids, peer_hint: peer }];
       else if (data.action === "approve") report.accounts = [{ ...bot, state: "ready" }];
-      else if (data.action === "projects") report.accounts[0].project_ids = data.project_ids;
+      else if (data.action === "projects") Object.assign(report.accounts[0], {
+        project_ids: data.project_ids, show_progress: data.show_progress,
+      });
       else if (data.action === "disconnect") report.accounts = [];
     }
     return Response.json(report);
@@ -176,13 +178,19 @@
     check(writes.length === 4 && find("Edit projects") && !$(".msg-projects"), "cancel leaked changes");
     click("Edit projects");
     check(!edit()[0].checked && edit()[31].checked, "retained cancelled project");
+    const progress = $("#msg-progress");
+    check(progress && !progress.checked && !progress.disabled, "activity is opt-in");
     edit()[31].click();
+    check(progress.disabled && !progress.checked, "no counts outside the selected projects");
     edit()[18].click();
+    progress.click();
     click("Save projects");
     await wait(() => find("Edit projects"), "update project access");
     check(writes.length === 5 && writes[4].action === "projects" && writes[4].id === id &&
       writes[4].expected_project_ids.join() === "p31" && writes[4].project_ids.join() === "p18" &&
-      Object.keys(writes[4]).length === 4 && $(".msg-account").innerText.includes("Area 18"),
+      writes[4].expected_show_progress === false && writes[4].show_progress === true &&
+      Object.keys(writes[4]).length === 6 && $(".msg-account").innerText.includes("Area 18") &&
+      $(".msg-account").innerText.includes("/watch"),
       "project update lost scope or resent credentials");
     report.accounts[0].webhook_url = callback + "?unexpected=1";
     await refresh();

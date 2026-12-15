@@ -42,6 +42,7 @@ const steps = [
   ["/agent scout", "Start a chat with Scout.", "#1 · Scout · No project"],
   ["/projects", "Check which folders this connection can use.", "Orbit is available."],
   ["/project Orbit", "Start a chat with the Orbit project selected.", "#2 · Scout · Orbit"],
+  ["/watch", "See counts for Orbit when sharing is on. No task text or files.", "Work · 1 running · 0 waiting · 1 ready\nFactory · Running · 1 of 3 verified"],
   ["/new", "Start fresh with the same assistant and project.", "#3 · Scout · Orbit"],
   ["/where", "Check the current assistant, project and chat.", "#3 · Scout · Orbit\nPlan · Ready."],
   ["/chats", "List your chats, newest first.", "#3 · Scout · Orbit · Current\n#2 · Scout · Orbit\n#1 · Scout · No project"],
@@ -135,14 +136,26 @@ function editProjects(account, projects, save, cancel) {
   const expected = account.project_ids;
   const access = allowlist(projects, expected);
   access.view.open = true;
+  const wasShared = account.show_progress === true;
+  const progress = el("input", { type: "checkbox", id: "msg-progress", autocomplete: "off", checked: wasShared });
+  const sync = () => {
+    progress.disabled = !access.selected().length;
+    if (progress.disabled) progress.checked = false;
+  };
+  sync();
+  access.view.addEventListener("change", sync);
   const missing = expected.filter(id => !projects.some(p => p.id === id)).length;
   return box("setup",
     box("bar", el("h3", { text: account.label + " · Projects" }), button("Cancel", cancel)),
     hint("Eva shares the project name, file count and languages. A change stops any reply in progress."),
     missing > 0 && hint("Saving will also remove unavailable projects (" + missing + ")."),
     access.view,
+    el("label", { class: "msg-agree" }, progress, el("span", { text:
+      "Share Work and Factory counts with " + (account.existing ? "/chat /watch" : "/watch") })),
+    hint("Only the selected project. No task names, files or approval actions."),
     box("bar", button("Save projects", () => save({
       action: "projects", id: account.id, expected_project_ids: expected, project_ids: access.selected(),
+      expected_show_progress: wasShared, show_progress: progress.checked,
     }), "primary")),
   );
 }
@@ -257,6 +270,7 @@ function accountRow(account, status, editable, currentAccount, act, openProjects
   const identity = account.existing ? "Project chats" : telegram && /^[a-z0-9_]{5,32}$/i.test(text(account.bot_name)) ? "@" + account.bot_name :
     !telegram && /^•••[0-9]{4}$/.test(text(account.peer_hint)) ? account.peer_hint : "";
   entry.append(hint([identity, folders.length ? "Projects · " + folders.join(", ") : "No project access"].filter(Boolean).join(" · ")));
+  if (account.show_progress && folders.length) entry.append(hint("Progress counts · " + (account.existing ? "/chat /watch" : "/watch")));
   if (text(account.detail) && !["expired", "pairing", "confirm"].includes(state)) entry.append(hint(text(account.detail)));
   if (!editable || !text(account.id)) return entry;
 

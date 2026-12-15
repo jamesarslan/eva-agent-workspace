@@ -188,6 +188,20 @@
     await wait(() => seen("Blocked") && seen("Host approval") && seen("needs attention"), "host block");
     check(!q("#batch-start") && !q("#batch-new"), "host block ignored");
     check(q(".factory-batch-rows a")?.getAttribute("href") === "#/runs/run-81706", "missing blocked run link");
+    state.batch.status = state.batch.tasks[1].status = "failed";
+    state.batch.tasks[1].message = "Review the linked run.";
+    await click("#batch-refresh:enabled");
+    await wait(() => seen("Review the linked run."), "confirmed failure");
+    check(q("#batch-run-1")?.hash === "#/runs/run-81706" && !seen("Browse all runs"), "lost verified link");
+    for (const id of [undefined, ["run-81706"], "run-81706?other"]) {
+      state.batch.tasks[1].run_id = id;
+      state.batch.tasks[1].message = "Check Runs. " + JSON.stringify(id);
+      await click("#batch-refresh:enabled");
+      await wait(() => seen(state.batch.tasks[1].message), "missing or invalid run ID");
+      check(!q("#batch-run-1") && q(".factory-batch-rows a")?.hash === "#/runs" &&
+        seen("Browse all runs") && !seen("View run"), "inferred a failed run ID");
+      fits();
+    }
     const last = state.batch;
     state.batch = null;
     await click("#batch-refresh:enabled");

@@ -87,6 +87,17 @@ impl FactoryHost for StandIn {
         match self.case {
             "error" => return Err(FactoryError::new("hidden machine failure")),
             "invalid" => return Ok(output(json!({"ok":true}))),
+            "omp_failure" => {
+                return Ok(CommandOutput {
+                    success: false,
+                    exit_code: Some(1),
+                    ..output(json!({
+                        "error": "private provider message",
+                        "run_id": "run-20261215-110000-feed", "status": "failed",
+                        "workflow": "sdlc", "profile": "omp-preset:Review.v2"
+                    }))
+                })
+            }
             "exit" => {
                 return Ok(CommandOutput {
                     success: true,
@@ -183,7 +194,12 @@ impl Fixture {
             rules_file: None,
             protected_paths: default_protected_paths(&checks, None),
             checks,
-            worker: "auto".into(),
+            worker: if case == "omp_failure" {
+                "omp-preset:Review.v2"
+            } else {
+                "auto"
+            }
+            .into(),
             level: FactoryLevel::Autonomous,
             repair_passes: 1,
             deliver: DeliverConfig::own_branch(),
@@ -325,6 +341,40 @@ async fn task_worker_labels_exclude_commands_and_paths() {
     ] {
         assert!(worker_label(&f.state, bad).is_none());
     }
+}
+
+#[test]
+fn phone_progress_prefers_running_lists_and_shares_only_the_exact_folder_counts() {
+    let dir = TempDir::new().unwrap();
+    let folder = dir.path();
+    let other = folder.join("child");
+    let batches = Batches::default();
+    let mut list = Batch::new(
+        folder.to_owned(),
+        Some("Private worker".into()),
+        vec!["Private task".into(), "Second".into()],
+    );
+    list.tasks[0].status = TaskStatus::Completed;
+    batches.lock().lists.insert("Private name".into(), list);
+    assert_eq!(
+        batches.project_progress(&other),
+        "No list since Eva started"
+    );
+    let mut later = Batch::new(folder.to_owned(), None, vec!["Other".into()]);
+    later.finish(Status::Failed, "Private details");
+    batches.lock().lists.insert("Later".into(), later);
+    assert_eq!(
+        batches.project_progress(folder),
+        "Running · 1 of 2 verified"
+    );
+    batches
+        .lock()
+        .lists
+        .get_mut("Private name")
+        .unwrap()
+        .finish(Status::Stopped, "Private stop");
+    batches.lock().lists.get_mut("Later").unwrap().updated_at += chrono::Duration::minutes(1);
+    assert_eq!(batches.project_progress(folder), "Failed · 0 of 1 verified");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -611,6 +661,7 @@ async fn a_zero_exit_is_never_sufficient_to_advance() {
         "missing_artifacts",
         "missing_proof",
         "error",
+        "omp_failure",
         "missing",
         "invalid",
         "exit",
@@ -655,6 +706,25 @@ async fn a_zero_exit_is_never_sufficient_to_advance() {
         if matches!(case, "wrong_id" | "wrong_task" | "old" | "invalid") {
             assert!(done["tasks"][0]["worker"].is_null());
             assert!(done["tasks"][0]["request"].is_null());
+            assert!(done["tasks"][0]["run_id"].is_null());
+            assert!(done["message"].as_str().unwrap().contains("Check Runs"));
+        }
+        if matches!(case, "omp_failure" | "error" | "exit") {
+            let first = &done["tasks"][0];
+            assert_eq!(first["status"], "failed");
+            assert!(first["run_id"].is_null() && first["worker"].is_null());
+            let message = first["message"].as_str().unwrap();
+            assert!(message.contains("Check Runs"));
+            assert_eq!(message.contains("OMP preset"), case == "omp_failure");
+            assert_eq!(f.host.calls.lock().unwrap().len(), 1);
+            assert!(!done.to_string().contains("private"));
+            assert!(!done.to_string().contains("hidden machine failure"));
+        }
+        if case == "failed" {
+            let first = &done["tasks"][0];
+            assert_eq!(first["run_id"], "run-20261215-110000-0001");
+            assert_eq!(first["worker"], "example");
+            assert!(first["message"].as_str().unwrap().contains("linked run"));
         }
     }
 }

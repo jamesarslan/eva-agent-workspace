@@ -29,6 +29,10 @@
       const title = s.querySelector("strong");
       return title.clientHeight >= parseFloat(getComputedStyle(title).fontSize) && title.scrollHeight <= title.clientHeight + 1;
     }), "step title missing or cropped vertically");
+    check(all(".fa-node .fa-role").every(s => s.clientHeight > 8 && s.scrollWidth <= s.clientWidth + 1),
+      "handoff identity cropped");
+    check(all(".fa-parties .fa-worker").every(n => n.clientWidth >= n.scrollWidth),
+      "example handoff hides the sender or recipient");
     for (const route of all(".fa-route")) {
       check(steps.some(s => s.dataset.step === route.dataset.from) && steps.some(s => s.dataset.step === route.dataset.to),
         "dangling route");
@@ -91,6 +95,10 @@
     check(all(".fa-node").length === 7 && all(".fa-route").length === 8 &&
       $('.fa-node[data-step=review]').dataset.state === "waiting" &&
       $('.fa-node[data-step=gate]').dataset.state === "running", "missing simultaneous waiting and testing");
+    const participants = () => all(".fa-node[data-state=waiting] .fa-worker").map(s => s.textContent).join(" → ");
+    check(participants() === "Reviewer → Builder" &&
+      $('.fa-node[data-step=review]').getAttribute("aria-label").includes("Reviewer is waiting for Builder"),
+      "missing review destination");
     checkLayout();
     const first = $(".fa-node");
     first.focus();
@@ -103,7 +111,12 @@
     click("Studio");
     check(all(".fa-station").length === 7 && selected() === "review" && location.hash.includes("style=studio"),
       "changed steps on Studio switch");
+    check(participants() === "Reviewer → Builder" &&
+      $('.fa-node[data-step=gate] .fa-worker')?.textContent === "Tester", "Studio lost the waiting pair or concurrent worker");
     checkLayout();
+    click("Next event");
+    check(!$(".fa-parties") && $('.fa-node[data-step=review] .fa-worker')?.textContent === "Reviewer" &&
+      $('.fa-node[data-step=review]').dataset.state === "running", "stale wait after answer");
     if (!media("(prefers-reduced-motion: reduce)").matches) {
       click("Pause animation");
       check(!$(".fa-board").getAnimations({ subtree: true }).some(a => a.animationName?.startsWith("fa-")), "motion did not stop");
@@ -114,7 +127,8 @@
     click("Play");
     click("Pause");
     click("Next event");
-    check(selected() === "approval" && $(".fa-detail").textContent.includes("Waiting"), "lost human question");
+    check(selected() === "approval" && $(".fa-detail").textContent.includes("Waiting") &&
+      participants() === "Planner → You" && !$(".fa-heading a"), "lost or actionable example question");
     click("Previous event");
     const bar = $(".fa-player input");
     bar.value = replayLength - 1;
@@ -146,17 +160,24 @@
     check($(".fa-detail .fa-ref").hash.startsWith("#/runs/") && !$(".fa-player"), "not a live run");
     select("run:run-20261203-150000-c3d4");
     await wait(() => $('.fa-node[data-state=waiting]'), "plan approval");
-    check($(".fa-detail").textContent.includes("approval") && $(".fa-detail .fa-ref").hash === "#/runs/run-20261203-150000-c3d4",
+    const review = $(".fa-heading .fa-ref");
+    check($(".fa-detail").textContent.includes("approval") && review?.hash === "#/runs/run-20261203-150000-c3d4" &&
+      review.textContent.includes("Review in Runs") && !$(".fa-detail .fa-ref") &&
+      review.getBoundingClientRect().bottom <= $(".fa-sheet").getBoundingClientRect().top,
       "wrong run destination");
+    click("Studio");
+    check($(".fa-heading .fa-ref") === review && all(".fa-worker").some(s => s.textContent === "Claude Code"),
+      "Studio lost the request or confirmed stage model");
+    click("Map");
     $(".fa-node").click();
     click("Refresh automation");
     await wait(() => !$('.fa-chooser button[aria-label="Refresh automation"]').disabled, "refresh");
-    check(selected() === "step-0", "poll lost pinned step");
+    check(selected() === "step-0" && $(".fa-heading .fa-ref") === review, "poll lost pinned step or live request");
     click("Follow current step");
     check($('.fa-node[aria-pressed=true]').dataset.state === "waiting", "did not return to current");
     select("run:run-20261203-140000-b7c8");
     await wait(() => $('.fa-node[data-state=blocked]'), "held back");
-    check($(".fa-detail").textContent.includes("Held back"), "lost held-back reason");
+    check($(".fa-detail").textContent.includes("Held back") && !$(".fa-heading .fa-ref"), "lost held-back reason or stale request");
     select("factory:demo-app");
     await wait(() => $('.fa-board[data-source=factory] .fa-lines'), "saved factory");
     checkLayout();
@@ -184,6 +205,11 @@
     check(badge.clientHeight < 2 * parseFloat(getComputedStyle(badge).fontSize), "broken status label");
     check(!$(".fa-reason") && !$(".fa-notice").textContent, "stale recipe");
     const stages = [{ title: "Build", id: "build", seconds: 61, detail: "stale", state: "running" }];
+    for (const data of [{ status: "paused" }, { status: "awaiting_approval", reply_available: false },
+      { status: "awaiting_approval", needs: { separate_review: true } }, { status: "blocked" }, {}]) {
+      const flow = stagedFlow({ id: "waiting", state: "waiting", timeline: stages, ...data });
+      check(!flow.request && flow.action.label === "Open run", "an ordinary or host-only wait offered a reply");
+    }
     for (const [status, state] of [["queued", "running"], ["paused", "waiting"]]) {
       const flow = stagedFlow({ id: "q", status, state, timeline: stages, live: { line: "stale", recent: [{ line: "stale" }] } });
       check(flow.nodes[0].state === status && !flow.nodes[0].elapsed && !JSON.stringify(flow).includes("stale"),
