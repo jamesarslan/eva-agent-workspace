@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-## [0.21.0] - 2026-12-15
+## [0.21.1] - 2026-12-15
 
 ### Added
 
@@ -24,9 +24,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Work session resume and manual conversation compaction now finish reading the request before responding. Previously the app could lose the response when the request arrived in separate parts.
+
 - A pending sign-in keeps newer account choices made in another tab. An unavailable explicit agent or preset now stops the affected launch instead of silently choosing a replacement.
 - Undoing a plugin selection restores the original approval choices. OMP refreshes the available tools between turns.
 - Failed tasks without a verified receipt point to Runs without guessing which result belongs to the task.
+
+## [0.21.0] - 2026-12-15
+
+The release checks caught an issue before publication. Use 0.21.1 for the changes above.
 
 ## [0.20.1] - 2026-12-14
 

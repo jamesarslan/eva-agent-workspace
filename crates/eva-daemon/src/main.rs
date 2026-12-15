@@ -1344,11 +1344,17 @@ async fn api_search_memory(
     Json(json!({ "query": sq.q, "results": hits })).into_response()
 }
 
-async fn api_compact_memory(State(st): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+async fn api_compact_memory(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Body,
+) -> impl IntoResponse {
     let actor = match check_cf_access(&st.cfg, &headers) {
         Ok(a) => a,
         Err(e) => return e.into_response(),
     };
+    // A caller can send {} separately from the headers. Dropping it unread can reset the response.
+    phone_pair::drain_body(body).await;
     let cfg = Arc::clone(&st.cfg);
     let db = st.db.clone();
     let res = tokio::task::spawn_blocking(move || memory::compact_dot_history_lanes(&cfg.ready_lanes(), &db, "eva"))
@@ -2747,6 +2753,49 @@ mod tests {
         let terminal = terminal_api::build_terminal_manager(&cfg, db.clone());
         let work_sessions = Some(Arc::new(work_sessions::WorkSessionManager::new(Arc::clone(&cfg), db.clone())));
         AppState { cfg, db, health_cache: Arc::new(RwLock::new(CachedSystemHealth::default())), api_bearer: test_bearer(), local_socket: false, auth_limiter: Arc::new(auth_limit::AuthRateLimiter::default()), phone: Default::default(), questions: Arc::new(questions_api::QuestionBroker::new()), terminal, work_sessions }
+    }
+
+    #[tokio::test]
+    async fn compact_and_work_controls_read_the_post_body_before_replying() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let app = build_router(offline_state(dir.path()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        // Hyper sends 100 Continue only when the handler polls the body. Withhold
+        // the two JSON bytes until then to exercise separate writes without sleeps.
+        for (path, status) in [
+            ("/api/memory/compact", 200),
+            ("/api/local/work-sessions/ws_missing/resume", 404),
+            ("/api/local/work-sessions/ws_missing/interrupt", 404),
+            ("/api/local/work-sessions/ws_missing/end", 404),
+        ] {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let head = format!(
+                    "POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {TEST_BEARER}\r\n\
+                     Content-Type: application/json\r\nContent-Length: 2\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(head.as_bytes()).await.unwrap();
+                let interim = b"HTTP/1.1 100 Continue\r\n\r\n";
+                let mut first = vec![0; interim.len()];
+                stream.read_exact(&mut first).await.unwrap();
+                assert_eq!(first.as_slice(), interim, "{path} replied before reading the body");
+                stream.write_all(b"{}").await.unwrap();
+                let mut reply = String::new();
+                stream.read_to_string(&mut reply).await.unwrap();
+                assert!(reply.starts_with(&format!("HTTP/1.1 {status} ")), "{path}: {reply}");
+                let (_, body) = reply.split_once("\r\n\r\n").unwrap();
+                assert!(serde_json::from_str::<Value>(body).unwrap().is_object());
+            })
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {path}"));
+        }
+        server.abort();
+        let _ = server.await;
     }
 
     /// (event, data) frames of an SSE body, `: ping` comments dropped.

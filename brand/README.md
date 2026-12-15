@@ -12,7 +12,7 @@ The mark is an open "e" drawn with one stroke, and a dot for the answer.
 | `eva-app-light.svg` | Square icon, light background | App icons on a dark surface |
 | `eva-tile-dark.svg` | Square icon with rounded corners | Places that do not round the corners themselves |
 | `png/eva-180.png`, `png/eva-192.png`, `png/eva-512.png` | The dark square icon as pictures | Phone home screens and the web app manifest |
-| `social-preview.png` | Wide card with the mark, one line and a picture of the interface, 1280×640 | The picture shown when a link to Eva is shared |
+| `social-preview.png` | Wide card showing the code change and review in the sample workflow, 1280×640 | The picture shown when a link to Eva is shared |
 
 ## Shape
 

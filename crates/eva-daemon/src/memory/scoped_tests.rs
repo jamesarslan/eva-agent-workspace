@@ -397,7 +397,9 @@ async fn daemon(
             Err(e) => panic!("Local API request failed: {e}"),
         };
         let status = response.status();
-        let body: Value = response.into_json().unwrap();
+        let body: Value = response
+            .into_json()
+            .unwrap_or_else(|e| panic!("{path} returned {status}, failed to read JSON: {e}"));
         assert_eq!(status, expected, "{path}: {body}");
         body
     };
