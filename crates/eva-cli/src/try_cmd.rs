@@ -450,17 +450,23 @@ mod tests {
         cmd.env("PATH", &bin);
         windows_program_dirs(&mut cmd, lookup);
         windows_program_dirs(&mut cmd, |_| Some("relative".into()));
+        // The environment holds literal strings. Joining at the profile
+        // boundary inserts the native separator before AppData on Windows.
+        let home = parent.join("home");
         for (key, expected) in [
             ("ProgramFiles", program_dir),
             ("ProgramFiles(x86)", program_x86),
-            ("LOCALAPPDATA", parent.join("home/AppData/Local")),
-            ("USERPROFILE", parent.join("home")),
+            ("LOCALAPPDATA", home.join("AppData/Local")),
+            ("APPDATA", home.join("AppData/Roaming")),
+            ("USERPROFILE", home),
             ("PATH", bin),
         ] {
-            assert!(cmd
-                .get_envs()
-                .any(|(k, v)| k.eq_ignore_ascii_case(std::ffi::OsStr::new(key))
-                    && v == Some(expected.as_os_str())));
+            assert!(
+                cmd.get_envs()
+                    .any(|(k, v)| k.eq_ignore_ascii_case(std::ffi::OsStr::new(key))
+                        && v == Some(expected.as_os_str())),
+                "unexpected trial path for {key}"
+            );
         }
     }
 }

@@ -1646,9 +1646,21 @@ function buildPluginsSection({
       el("span", { class: "plugin-row-state" },
         needsSetup ? chip(st.label, "warn") : accounts.length > 1 ? chip(accounts.length + " accounts") : null)), body);
       if (onTogglePlugin) {
-        details.addEventListener("toggle", () => {
-          if (details.isConnected) onTogglePlugin(pluginId, details.open, plugin.added ? accountId : "");
+        // Native toggle runs in a later task. A pending tools refresh can
+        // replace this row first, losing the user's click or key press.
+        let reported = isOpen;
+        const syncOpen = () => {
+          if (!details.isConnected || details.open === reported) return;
+          reported = details.open;
+          onTogglePlugin(pluginId, reported, plugin.added ? accountId : "");
+        };
+        details.querySelector("summary").addEventListener("click", event => {
+          if (event.defaultPrevented || !details.isConnected) return;
+          event.preventDefault();
+          details.open = !details.open;
+          syncOpen();
         });
+        details.addEventListener("toggle", syncOpen);
       }
       rows.append(details);
     }

@@ -44,6 +44,9 @@
       $("#chat-send-btn").click();
       await wait(() => $(allow), "approval card");
     };
+    // The composer can start a new chat before the seeded threads load.
+    // The move and approval checks below both address th-main.
+    await wait(() => $('.chat-thread-item[aria-current="true"][data-title="General"]'), "seeded General conversation");
     await request();
     check($(".chat-allow-note")?.innerText.includes("cargo commands"), "missing scope");
     const path = "/api/dots/eva/threads/th-main";

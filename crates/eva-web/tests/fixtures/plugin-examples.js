@@ -50,7 +50,9 @@
       "unexpected setup metadata");
     for (const id of ["github", "linear", "slack", "calendar", "gmail"]) {
       if (!row(id).open) row(id).querySelector("summary").click();
-      await wait(() => form(id) || $('[data-plugin-add-open="' + id + '"]'), "missing account action");
+      // Re-render as a late tools refresh would, before the queued native toggle.
+      $("#plugins-search-input").dispatchEvent(new Event("input", { bubbles: true }));
+      await wait(() => form(id) || $('[data-plugin-add-open="' + id + '"]'), "missing account action for " + id);
       if (!form(id)) $('[data-plugin-add-open="' + id + '"]').click();
       await wait(() => form(id), "missing example form");
       safe(row(id));
