@@ -6,7 +6,11 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub(crate) const CHOOSE: &str = "Choose a saved API connection for Pi Chat in Models.";
+pub(crate) const CHOOSE: &str = if cfg!(unix) {
+    "Open Models to choose an API connection or a Pi sign-in and model."
+} else {
+    "Choose a saved API connection for Pi Chat in Models."
+};
 const FAILED: &str = "Could not prepare a private Pi Chat folder.";
 const MISSING: &str = "Install Pi on the computer running Eva or set WB_PI_BIN to its full path.";
 const PROVIDER: &str = "eva-connection";
@@ -48,17 +52,53 @@ pub(crate) fn checked_bin(env: &BinEnv, found: Option<PathBuf>) -> Result<PathBu
 // Pi reports the provider and model on assistant records. Reject a switched
 // provider even when the child already obtained one answer through the relay.
 pub(crate) fn matches_model(frame: &serde_json::Value, model: &str) -> bool {
+    matches_route(frame, PROVIDER, model)
+}
+
+fn matches_route(frame: &serde_json::Value, provider: &str, model: &str) -> bool {
     let messages = frame["messages"].as_array().into_iter().flatten();
     let mut confirmed = false;
     for msg in frame.get("message").into_iter().chain(messages) {
         if msg["role"] == "assistant" {
-            if msg["provider"] != PROVIDER || msg["model"] != model {
+            if msg["provider"] != provider || msg["model"] != model {
                 return false;
             }
             confirmed = true;
         }
     }
     frame["type"] != "agent_end" || confirmed
+}
+
+// Named Pi has no tools and no relay to confirm its upstream. Only publish
+// text from a completed, provider- and model-matched turn after a clean exit.
+pub(crate) fn signed_in_reply(frame: &serde_json::Value, model: &str) -> Result<Option<String>, ()> {
+    let kind = frame["type"].as_str().ok_or(())?;
+    if !matches_route(frame, "openai-codex", model) || kind.starts_with("tool")
+        || kind == "error" || frame["message"]["role"] == "toolResult" {
+        return Err(());
+    }
+    if kind != "agent_end" {
+        return Ok(None);
+    }
+    let mut answer = String::new();
+    for msg in frame["messages"].as_array().ok_or(())? {
+        if msg["role"] == "user" {
+            continue;
+        }
+        if msg["role"] != "assistant" || !matches!(msg["stopReason"].as_str(), Some("stop" | "length"))
+            || !msg["errorMessage"].is_null() {
+            return Err(());
+        }
+        for part in msg["content"].as_array().ok_or(())? {
+            match part["type"].as_str() {
+                Some("text") => answer.push_str(part["text"].as_str().ok_or(())?),
+                Some("thinking") => (),
+                _ => return Err(()),
+            }
+        }
+    }
+    if answer.trim().is_empty() { return Err(()); }
+    Ok(Some(answer))
 }
 
 pub(crate) fn prepare(

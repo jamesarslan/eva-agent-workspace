@@ -2,6 +2,15 @@
 //! for session/new. On session/load it reads the saved session config instead.
 //! This isolates configuration, not commands. FreeHand tools run as the user.
 
+// Only shared API sessions use this private on-disk contract. Check the
+// actual ACP peer before requesting session/new or session/load.
+pub(crate) fn check_version(version: &serde_json::Value) -> Result<(), String> {
+    if version == "0.1.5" {
+        return Ok(());
+    }
+    Err("This model connection requires FreeHand 0.1.5 with ACP. No prompt was sent.".into())
+}
+
 // ACP may return an empty result object for session/load. A missing
 // result or a different conversation is not a successful load.
 pub(crate) fn loaded(frame: &serde_json::Value, expected: &str) -> bool {
@@ -88,7 +97,7 @@ mod unix {
 
     // Only the known ACP session schema can be re-pinned. In particular no
     // gateway, request extras, project trust or provider overrides can ride along.
-    fn session_settings(base: &str, model: &str, cwd: &Path) -> Value {
+    fn session_settings(base: &str, model: &str, cwd: &Path, window: &Value) -> Value {
         let mut cfg = settings(base, model);
         cfg.as_object_mut().unwrap().remove("session_titles");
         cfg["workdir"] = json!(cwd);
@@ -98,10 +107,10 @@ mod unix {
         cfg["progress_updates"] = json!(true);
         cfg["gateway"] = Value::Null;
         cfg["connection_id"] = json!("current");
-        cfg["context_window"] = json!(200000);
+        cfg["context_window"] = window.clone();
         cfg["model_defaults"] = json!({
             "reasoning_effort":"high", "context_window":null, "max_output_tokens":null,
-            "request_extra":null, "service_tier":null
+            "image_max_bytes":null, "request_extra":null, "service_tier":null
         });
         cfg["project_instructions"] = json!(false);
         cfg
@@ -262,11 +271,15 @@ mod unix {
             Ok(path)
         }
 
-        fn check(&self, dir: &Path, base: &str) -> io::Result<()> {
-            require(
-                self.read(&self.home.join("config.json"))? == settings(base, self.model)
-                    && self.read(&dir.join("config.json"))? == session_settings(base, self.model, &self.cwd),
-            )
+        fn check(&self, dir: &Path, base: &str) -> io::Result<Value> {
+            require(self.read(&self.home.join("config.json"))? == settings(base, self.model))?;
+            let session = self.read(&dir.join("config.json"))?;
+            // FreeHand 0.1.5 derives this one scalar from its offline model
+            // catalog (modelmetadata.clean), or null for an unknown model.
+            let window = &session["context_window"];
+            require(window.is_null() || matches!(window.as_u64(), Some(1..=100_000_000)))?;
+            require(session == session_settings(base, self.model, &self.cwd, window))?;
+            Ok(session)
         }
 
         fn pin(&self, base: &str, resume: Option<&str>) -> io::Result<()> {
@@ -281,12 +294,13 @@ mod unix {
                     .as_str()
                     .ok_or(io::ErrorKind::InvalidData)?;
                 require(relay_segment(old).is_some() && relay_segment(old) != relay_segment(base))?;
-                self.check(&dir, old)?;
+                let mut session = self.check(&dir, old)?;
                 // No transcript or trust edit. A partial replacement fails the
                 // matching-config check on the next launch, before any input.
-                store(&dir.join("config.json"), &session_settings(base, self.model, &self.cwd))?;
+                session["api_base"] = json!(base);
+                store(&dir.join("config.json"), &session)?;
                 store(&config, &settings(base, self.model))?;
-                self.check(&dir, base)
+                self.check(&dir, base).map(|_| ())
             } else {
                 require(fs::read_dir(self.home)?.next().is_none())?;
                 fs::DirBuilder::new()
@@ -349,6 +363,7 @@ mod unix {
         profile
             .session(sid)
             .and_then(|dir| profile.check(&dir, base))
+            .map(|_| ())
             .map_err(|_| HOLD.to_owned())
     }
 
@@ -421,7 +436,7 @@ mod unix {
                 File::create(self.dir.join(".state/acp.lock")).unwrap();
                 store(
                     &self.dir.join("config.json"),
-                    &session_settings(&base('a'), MODEL, &self.cwd),
+                    &session_settings(&base('a'), MODEL, &self.cwd, &json!(200000)),
                 )
                 .unwrap();
                 store(
@@ -477,6 +492,71 @@ mod unix {
             }
             assert_eq!(fs::read(x.dir.join("session.json")).unwrap(), meta);
             assert_eq!(fs::read(x.dir.join("transcript.json")).unwrap(), b"[]\n");
+        }
+
+        #[test]
+        fn freehand_catalog_and_unknown_models_preserve_metadata_on_resume() {
+            // FreeHand 0.1.5 ACP session/new for gpt-4o, openrouter/free,
+            // and an unlisted compatible model, respectively.
+            for window in [json!(128000), json!(200000), Value::Null] {
+                let x = Demo::saved();
+                let path = x.dir.join("config.json");
+                let mut session: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                session["context_window"] = window;
+                assert_eq!(
+                    session["model_defaults"].get("image_max_bytes"),
+                    Some(&Value::Null)
+                );
+                store(&path, &session).unwrap();
+                verify(&x.home, &base('a'), MODEL, &x.cwd, SID).unwrap();
+                x.launch(&base('b'), Some(SID)).unwrap();
+                session["api_base"] = json!(base('b'));
+                let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                assert_eq!(saved, session);
+                verify(&x.home, &base('b'), MODEL, &x.cwd, SID).unwrap();
+            }
+        }
+
+        #[test]
+        fn freehand_rejects_malformed_metadata_and_nested_overrides_before_repin() {
+            let x = Demo::saved();
+            let path = x.dir.join("config.json");
+            let good: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let profile = fs::read(x.home.join("config.json")).unwrap();
+            for (key, value) in [
+                ("context_window", json!(0)),
+                ("context_window", json!(-1)),
+                ("context_window", json!(100_000_001)),
+                ("context_window", json!(1.5)),
+                ("context_window", json!("128000")),
+                ("context_window", json!({})),
+                ("image_max_bytes", json!(0)),
+                ("request_extra", json!({"model":"other"})),
+                ("unknown_field", Value::Null),
+            ] {
+                let mut changed = good.clone();
+                if key == "context_window" {
+                    changed[key] = value;
+                } else {
+                    changed["model_defaults"][key] = value;
+                }
+                store(&path, &changed).unwrap();
+                assert!(verify(&x.home, &base('a'), MODEL, &x.cwd, SID).is_err());
+                assert!(x.launch(&base('b'), Some(SID)).is_err());
+            }
+            for (scope, key) in [("", "context_window"), ("/model_defaults", "image_max_bytes")] {
+                let mut missing = good.clone();
+                missing
+                    .pointer_mut(scope)
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(key);
+                store(&path, &missing).unwrap();
+                assert!(verify(&x.home, &base('a'), MODEL, &x.cwd, SID).is_err());
+                assert!(x.launch(&base('b'), Some(SID)).is_err());
+            }
+            assert_eq!(fs::read(x.home.join("config.json")).unwrap(), profile);
         }
 
         #[test]

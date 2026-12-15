@@ -26,6 +26,27 @@ const ASSETS: &[(&str, Asset)] = &[
         },
     ),
     (
+        "ui/openrouter-browser.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/openrouter-browser.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/openrouter-return.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/openrouter-return.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "openrouter.html",
+        Asset {
+            bytes: include_bytes!("../web/openrouter.html"),
+            content_type: "text/html; charset=utf-8",
+        },
+    ),
+    (
         "css/tokens.css",
         Asset {
             bytes: include_bytes!("../web/css/tokens.css"),
@@ -267,6 +288,41 @@ const ASSETS: &[(&str, Asset)] = &[
         "ui/view-packs.js",
         Asset {
             bytes: include_bytes!("../web/ui/view-packs.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/work-plugins.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/work-plugins.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/openrouter-models.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/openrouter-models.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/chat-plugins.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/chat-plugins.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/plugin-browser.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/plugin-browser.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/plugin-setup.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/plugin-setup.js"),
             content_type: "application/javascript; charset=utf-8",
         },
     ),

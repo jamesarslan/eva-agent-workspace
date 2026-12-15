@@ -370,16 +370,48 @@ body.rail-collapsed .rail-system .rail-chevron {
 }
 
 /* Sign-in screen */
+/* Keep the sign-in form clear of controls that need a session. */
+body:has(#signin-view:not([hidden])) :is(#rail, #bottom-bar, #cmd-palette-btn, #chat-threads-btn) {
+  display: none;
+}
+#main:has(#signin-view:not([hidden])) { grid-column: 1 / -1; }
 .signin-wrap {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   place-items: center;
   min-height: 100%;
-  padding: var(--space-8) var(--page-pad);
+  padding: clamp(12px, 4vh, 36px) var(--page-pad);
+  padding-bottom: max(var(--space-5), env(safe-area-inset-bottom, 0px));
 }
 
 .signin-card {
   width: min(440px, 100%);
+  min-width: 0;
   margin: 0;
+  overflow-wrap: anywhere;
+}
+.signin-card .cmd-code { white-space: pre-wrap; overflow-wrap: anywhere; }
+.signin-card .actions { margin-top: var(--space-4); }
+#signin-submit, #signin-choose-file { width: 100%; }
+@media (max-width: 425px), (max-height: 650px) {
+  .signin-card.panel { padding: var(--space-4); }
+  .signin-card .cmd-row { padding: var(--space-2); }
+  .signin-card .btn { min-height: 40px; }
+  .signin-card .cmd-code { font-size: var(--text-xs); }
+  .signin-wrap .signin-card .brand-mark-lg {
+    float: inline-start;
+    width: 40px;
+    height: 40px;
+    margin: 0 var(--space-3) var(--space-1) 0;
+  }
+  .signin-card h1#signin-title {
+    display: flex;
+    align-items: center;
+    min-height: 40px;
+    margin-bottom: var(--space-2);
+    font-size: var(--text-lg);
+  }
+  .signin-card .lede#signin-lede { clear: both; margin-bottom: var(--space-3); }
 }
 
 .signin-card .brand-mark-lg {

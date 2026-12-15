@@ -199,6 +199,16 @@
 }
 .work-peek-open:hover { background: var(--feature-text); color: var(--feature-bg); }
 .work-peek-open:focus-visible { outline-color: var(--feature-text); outline-offset: 3px; }
+.work-peek-links { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-5); }
+.work-peek-links .work-peek-open { flex: 1 1 auto; }
+.work-peek-watch {
+  display: inline-flex;
+  min-height: 44px;
+  align-items: center;
+  color: var(--feature-spot);
+  font-weight: var(--weight-medium);
+}
+.work-peek-watch:focus-visible { outline-color: var(--feature-text); }
 
 /* Needs-you strip */
 .work-needs-strip {
@@ -1986,6 +1996,17 @@ details.work-tool > .work-tool-summary:hover {
   overflow-wrap: anywhere;
 }
 
+.work-plugin-launch {
+  display: grid;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+.work-plugin-launch .hint {
+  margin: 0;
+}
+
 /* Below 1180px: single pane + collapsible side drawer */
 @media (max-width: 1179px) {
   .work-drawer-toggle {
@@ -2091,6 +2112,7 @@ details.work-tool > .work-tool-summary:hover {
     min-height: 44px;
   }
 
+  body:not(.keyboard-open) .work-inspection,
   body:not(.keyboard-open) .work-stream-col :is(button, textarea, select, input, a) {
     scroll-margin-bottom: calc(var(--bottom-bar-h) + env(safe-area-inset-bottom, 0px) + var(--space-4));
   }
@@ -2232,3 +2254,16 @@ details.work-tool > .work-tool-summary:hover {
     transition: none;
   }
 }
+
+.work-plugins { min-width: 0; border-top: 1px solid var(--border); padding-top: var(--space-2); }
+.work-plugins summary { cursor: pointer; color: var(--accent); font-size: var(--text-sm); font-weight: var(--weight-medium); }
+.work-plugins-body { display: grid; min-width: 0; gap: var(--space-2); margin-top: var(--space-2); }
+.work-plugins-body .hint { margin: 0; overflow-wrap: anywhere; }
+.work-plugins-body .actions { display: flex; gap: var(--space-2); align-items: center; flex-wrap: wrap; font-size: var(--text-sm); }
+.work-plugins-list { min-width: 0; max-height: min(230px, 30dvh); overflow-y: auto; overscroll-behavior: contain; }
+.work-plugins-list:empty { display: none; }
+.work-plugins fieldset { padding: var(--space-1); border: 0; min-width: 0; margin: 0; }
+.work-plugins legend { font-weight: var(--weight-medium); font-size: var(--text-sm); overflow-wrap: anywhere; }
+.work-plugins-list label { display: flex; align-items: center; gap: var(--space-2); padding-block: .35rem; cursor: pointer; }
+.work-plugins-list label span { min-width: 0; font-size: var(--text-sm); overflow-wrap: anywhere; }
+.work-plugins-list input { flex: 0 0 auto; }

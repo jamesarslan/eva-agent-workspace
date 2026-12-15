@@ -6,11 +6,27 @@ Save a model once in **Models** and use it with **Eva Native** or **OMP** in Cha
 
 1. Open **Models → Routing & Accounts → Add account or provider**.
 2. Choose **OpenRouter** or **OpenAI-compatible server**. Name the connection, enter the model ID and select the reasoning effort your provider supports. **Auto** leaves the effort to the model.
-3. Enter the key in the key field. For a compatible server, enter the API base URL too. A server running on the computer that hosts Eva can use **My local server needs no API key** with `localhost`, `127.0.0.1` or `[::1]`. Remote servers require HTTPS and a key.
-4. Choose **Use by default with compatible agents** to apply this connection to new sessions, then **Save & connect**. To give one agent a different default, use **Models → Agents & Defaults**.
+3. For OpenRouter, choose **Sign in with OpenRouter**, or paste a key or choose its text file. For a compatible server, enter the key and API base URL. A server running on the computer that hosts Eva can use **My local server needs no API key** with `localhost`, `127.0.0.1` or `[::1]`. Remote servers require HTTPS and a key.
+4. Choose **Use by default with compatible agents** before starting sign-in, or before **Save & connect** when using a key. To give one agent a different default, use **Models → Agents & Defaults**.
 5. Check the selected account in Chat or Work. Send a short message. Changing accounts in a conversation can share its history with a different provider. Review the destination when Eva asks.
 
 The model ID determines which model the provider receives. The same model can appear under two accounts. Eva keeps their identities separate. Paid models may use your provider credits. Choose `openrouter/free` for the free router or follow the example below.
+
+### Sign in without handling a key
+
+Set the account name, model, effort and default first. **Sign in with OpenRouter** opens a review. Cancel to change the selection. Eva ignores any key file during browser sign-in.
+
+- On a local computer, keep Eva open and select **This browser → Continue to OpenRouter**. Approve the request in the new tab. The original tab saves the account and reports whether it worked. This option needs the built-in app at `localhost` or `127.0.0.1` and two tabs in the same browser profile.
+- For a server, another device or a browser that blocks tab communication, choose **Paste a code** when offered. Approve on the provider's page, paste the single-use code into Eva's **Authorization code** field and choose **Complete sign-in** within ten minutes.
+- **Suggest $5 for one day** asks OpenRouter to prefill a $5 key limit and one-day expiry. Check both on the provider's page before approving. You can change them there. Eva cannot enforce them. Creating a key and buying credits are separate actions.
+
+The **OpenRouter Free** shortcut is for a separate free-router account. It does not replace the default without your choice.
+
+### Find an OpenRouter model
+
+In the OpenRouter form, choose **Browse models** and search by name or ID. This requests the public list without a key or a prompt. Check the context size, tool support and listed prices before you select a model. These are provider estimates. An individual request can have additional costs or restrictions.
+
+You can also paste a model ID or an OpenRouter model page into the model field. For example, the format `https://openrouter.ai/demo/coder?reasoningEffort=max` selects `demo/coder` and sets effort to **Max**. Use an actual model your account supports. Keep the key in the separate key field. If the list is unavailable, you can still enter the ID.
 
 ## Import an OpenRouter key from this device
 
@@ -21,7 +37,7 @@ Use a trusted device and server. Import requires HTTPS when you access Eva remot
 ## Try one file
 
 1. On the computer running Eva, make a clean project with a single text file named `example.txt`. Write a sentence in it. Use a sentence you can share with an external model.
-2. Open **Models → Model connections → Add account**. Give the account a name such as **Studio**.
+2. Open **Models → Model connections → OpenRouter Free**. Give the account a name such as **Studio**.
 3. Choose **Sign in with OpenRouter**, approve it on the provider's page and paste the one-time code into **Authorization code** within ten minutes. Alternatively, enter an OpenRouter API key in the key field. Keep both out of Chat.
 4. Choose **Check**. This verifies the key. It doesn't send a prompt or guarantee that a free model is available.
 5. In **Work → Start session**, choose that project, **OMP**, its default preset, **Studio** and **Ask for everything**. Leave Advisor off. Enter `Read example.txt and quote the first sentence.` Review the settings and start.
@@ -36,13 +52,13 @@ In **Chat**, you can send directly with Eva Native, OMP or Pi. For a Work-only c
 | Choice | What to expect |
 | --- | --- |
 | Agent default | Your usual agent, preset and sign-in on the computer running Eva. |
-| Pi in Chat | Select an API connection. Each turn starts in a temporary empty folder. Pi ignores project settings and has no built-in file or shell tools. Only tools you explicitly share with Pi in Plugins are eligible. |
+| Pi in Chat with a shared model | Select an API connection. Each turn starts in a temporary empty folder. Pi ignores project settings and has no built-in file or shell tools. Only tools you explicitly share with Pi in Plugins are eligible. |
 | OMP in Chat | A private model profile with built-in tools disabled. Only plugin tools explicitly approved and shared with OMP Chat can be offered. |
-| OMP in Work with a named connection | A separate profile with read, write and edit tools. OMP asks Eva about each tool. Eva applies the session's trust rules. Use the standalone program on Windows, with `omp.exe` on PATH or its full path in `WB_OMP_BIN`. |
+| OMP in Work with a named connection | A separate profile with read, write and edit tools. You can also pick individual project tools at launch. OMP asks Eva about each tool. Eva applies the session's trust rules. Use the standalone program on Windows, with `omp.exe` on PATH or its full path in `WB_OMP_BIN`. |
 | FreeHand with a named connection | A separate FreeHand profile. Its commands can run **without asking**. Available only on macOS, Linux or inside WSL when Eva runs there too, the computer is already on Turbo and the session uses Experienced engineer. |
 | Eva Native | Select a saved connection in Chat or a named model in Work. See [model order and tool behavior](work.md#presets). |
 
-Install Pi on the computer running Eva. Eva looks for the `pi` executable on PATH or at the full path in `WB_PI_BIN`. Windows requires a standalone `pi.exe`. Pi Chat does not use a Pi sign-in or run inside projects that require a sandbox. Choose another agent for these projects.
+Install Pi on the computer running Eva. Eva looks for the `pi` executable on PATH or at the full path in `WB_PI_BIN`. Windows requires a standalone `pi.exe`. On supported macOS and Linux hosts, **Add sign-in** also offers [ChatGPT with Pi](agent-sign-ins.md) for Chat. This separate sign-in needs an explicit model and does not receive Eva plugin tools. Choose a different agent for projects that require a sandbox.
 
 Named OMP and FreeHand sessions in Work require the default preset and Advisor off. A project that requires a sandbox keeps that requirement. Use **Agent default** if your settings are incompatible. OMP also checks for local environment and agent configuration files. Use a clean project for the example. Keep your original project's settings intact.
 
@@ -71,4 +87,8 @@ Read the last completed step before sending another prompt. **Resume** uses the 
 | Sign-in rejected or access denied | Check the selected account in Models. A permission problem can require a change at the provider. |
 | Timeout or service unavailable | Check connectivity and completed work before deciding whether to retry. |
 
-Using an OpenRouter connection in Work does not attach Eva's plugin accounts. For a live repository lookup, open Eva Native Chat with the approved GitHub plugin. Name the repository and say whether you want the last push, commit or published release.
+## Use one project tool
+
+Open **Plugins**. Choose the account, allow the project and share only the tools you need with OMP. In **Work → Start session**, select that project, OMP and your shared model. Review the available tools and select the ones for this session. A saved model alone grants no tools. Starting a new session requires a fresh selection. See [Work](work.md) for restrictions.
+
+For a repository lookup in Chat, enable the GitHub plugin for your selected agent. Name the repository and ask for the last push, commit or published release.

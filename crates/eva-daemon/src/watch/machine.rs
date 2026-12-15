@@ -647,6 +647,55 @@ mod tests {
     fn pane() -> Pane {
         Pane::parse("65|%7|1011|/dev/pts/4|omp|0|0|0|0|0").unwrap()
     }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn watch_measures_an_attached_launcher_and_only_its_test_child() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        // The pipe keeps both fixtures alive. Closing it also lets the
+        // grandchild exit if an assertion fails before the normal shutdown.
+        let mut launcher = Command::new("/bin/sh")
+            .args(["-c", "exec 3<&0; /bin/cat <&3 >/dev/null & echo $!; wait"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let owner = Arc::new(WorkProcess::capture(&launcher).unwrap());
+        let mut lines = BufReader::new(launcher.stdout.take().unwrap()).lines();
+        let pid: u32 = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let uid = command("/usr/bin/id", &["-u"], None, 64).await.unwrap();
+        let pids = format!("{},{pid}", owner.pid);
+        let table = read_processes(std::str::from_utf8(&uid).unwrap().trim(), ["-p", &pids])
+            .await
+            .unwrap();
+        let expected = table[&pid].rss_bytes.unwrap();
+        let total = table[&owner.pid].rss_bytes.unwrap() + expected;
+        let snapshot = Snapshot {
+            table,
+            ..Default::default()
+        };
+        let work = vec![("demo".into(), Arc::downgrade(&owner))];
+        let rows = serde_json::json!(snapshot.resources(work, &HashMap::new(), std::process::id()));
+        drop(launcher.stdin.take());
+        tokio::time::timeout(Duration::from_secs(10), launcher.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows[0]["processes"], 2);
+        assert_eq!(rows[0]["rss_bytes"], total);
+        assert_eq!(rows[0]["children"]["rss_bytes"], expected);
+        assert!(rows[0]["children"]["gpu_percent"].is_null());
+        eprintln!("Test tree measured {total} resident bytes, including {expected} in its child");
+    }
+
     #[test]
     fn only_owned_harness_processes_below_the_selected_project_are_listed() {
         let line = "234 1 601 234 -1 ? 0.0 1024 Tue Jan 13 02:35:10 2026 claude";

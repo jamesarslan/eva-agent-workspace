@@ -8,7 +8,7 @@ import {
   fetchLocalSessionDetail, fetchRuns, fetchRunDetail,
 } from "./api.js";
 import { createFactoryFloor, metrics, recordSamples, states, updateResources } from "./factory-floor.js";
-import { handoff, relayCard, rehearsal, preference, projectRows, readingText, workLines, advance, examples, exampleStages, inside, belongsToProject } from "./watch-sources.js";
+import { handoff, relayCard, rehearsal, preference, projectRows, readingText, workLines, advance, examples, exampleStages, inside, belongsToProject, projectForFactory, projectForSession, lastOmpUsage } from "./watch-sources.js";
 import { prepareWorkLaunch } from "./view-work.js";
 
 const btn = (text, click, cls = "") => el("button", {
@@ -17,6 +17,7 @@ const btn = (text, click, cls = "") => el("button", {
 const link = (text, href) => el("a", { class: "btn sm", href, text });
 const box = (cls, ...children) => el("div", { class: "wf-" + cls }, ...children);
 const note = text => el("span", { class: "wf-note", text });
+const agentName = name => name === "omp" ? "OMP" : name;
 const param = encodeURIComponent;
 let mounted;
 
@@ -25,7 +26,7 @@ export function stopWatch() {
   mounted = null;
 }
 
-export function mountEmbeddedWatch(container, { projectId = "", factoryName = "", onTerminal = null } = {}) {
+export function mountEmbeddedWatch(container, { projectId = "", sessionId, factoryName = "", factoryFolder = "", onTerminal = null } = {}) {
   const safeTerminal =
     onTerminal ||
     (() => {
@@ -33,7 +34,7 @@ export function mountEmbeddedWatch(container, { projectId = "", factoryName = ""
     });
   return mountWatchView(
     container,
-    { project: projectId || "", factory: factoryName || "" },
+    { project: projectId || "", session: sessionId, factory: factoryName || "", factoryFolder },
     { onTerminal: safeTerminal, embedded: true },
   );
 }
@@ -48,6 +49,10 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
   stopWatch();
   clear(host);
   const demo = params.demo === "1";
+  const factory = embedded && Boolean(params.factory);
+  let targetSession = !factory && !demo && typeof params.session === "string" ? params.session : null;
+  let targetMatches = false;
+  let factoryProjectId = params.project || "";
   let project, projects = [], rows = [], visible = [], selected, detail, history = {}, external = {};
   let listAbort, timer, tick, destroyed = false, auto = true, floor;
   let beat = 0, replay = null;
@@ -69,7 +74,9 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
     value: projectSelectVal,
     options: [{ value: "", label: "Choose a project" }],
     onChange: (val) => {
+      if (factory) return;
       projectSelectVal = val;
+      targetSession = null;
       if (embedded) {
         load(true);
       } else {
@@ -77,6 +84,7 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
       }
     },
   });
+  const projectLabel = el("strong", { class: "wf-project-label" });
   const scopeControl = customSelect({
     id: "wf-scope-picker",
     ariaLabel: "Session source",
@@ -108,12 +116,15 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
     set value(v) { scopeControl.setValue(v || ""); },
   };
   const filter = el("input", { type: "search", placeholder: "Filter sessions",
-    value: params.factory || "",
-    attrs: { "aria-label": "Filter by task, folder or agent" },
+    value: factory ? "" : params.factory || "",
+    attrs: { "aria-label": "Filter by task, folder, agent or process ID" },
     on: { input: () => { explicit = false; stateFilter = ""; paint(); } },
   });
   const stamp = note(demo ? "Simulation · No real actions" : "Connecting…");
   const status = box("status");
+  const folderTools = box("folder-tools");
+  const folderInfo = el("details", { class: "wf-location", hidden: true },
+    el("summary", {}, "Folder", el("span", { text: " and tools" })), folderTools);
   const heading = box("head", box("name", title, stamp), embedded ? null : mode);
   const list = box("list");
   const screen = box("room");
@@ -154,9 +165,10 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
   });
   const bar = demo ? box("bar", el("strong", { text: "Date filter · Sample project" }), pause,
     btn("Next step", () => step()), btn("Reset", resetDemo), showFloor)
-    : box("bar", projectControl, scopeControl, refresh, showFloor, newTask);
-  const roster = box("roster", box("toolbar", count, demo ? null : filter), columns, list,
-    demo ? null : box("keynote", note("—  No reading available. Select a session for details.")));
+    : box("bar", factory ? projectLabel : projectControl, scopeControl, refresh, showFloor, newTask, folderInfo);
+  const toolbar = box("toolbar", count, demo ? null : filter);
+  const missing = box("keynote", note("A dash means no reading."));
+  const roster = box("roster", toolbar, columns, list, demo ? null : missing);
   const grid = box("grid", roster, box("studio", conversation, inspector));
   page.append(heading, bar, status, screen, grid);
   host.append(page);
@@ -248,10 +260,15 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
       const hub = await fetchWorkSessions({ signal });
       if (stale()) return;
       const all = hub.projects || [];
-      projects = all.filter(p => p.shown !== false && p.folder_exists !== false && p.folder);
+      projects = all.filter(p => !p.machine && p.shown !== false && p.folder_exists !== false && p.folder);
       const wanted = (embedded ? projectSelectVal : params.project) || project?.id;
-      const next = wanted ? projects.find(p => p.id === wanted) :
+      const owner = targetSession !== null ? projectForSession(targetSession, hub.sessions || [], all) : null;
+      const next = factory ? projectForFactory(params.factoryFolder, all, factoryProjectId) :
+        wanted ? projects.find(p => p.id === wanted) :
+        targetSession !== null ? owner :
         projects.find(p => p.needs_you_count) || projects.find(p => p.active_sessions) || projects[0];
+      targetMatches = Boolean(owner && owner === next);
+      if (factory && next) factoryProjectId = next.id;
       const changed = !next || next.id !== project?.id || next.folder !== project?.folder;
       if (changed || project.sandbox_enabled !== next.sandbox_enabled ||
         !belongsToProject(historyFolder, next, all) ||
@@ -270,17 +287,27 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
         stopDetail();
         if (changed) prompt.value = "";
         clear(status);
+        folderInfo.open = false;
+        folderInfo.hidden = true;
         paint();
       }
       project = next;
-      const options = projects.map(p => ({ value: p.id, label: p.name || p.folder }));
-      if (!project) options.unshift({ value: "", label: "Choose a project" });
-      projectControl.setOptions(options, project?.id || "");
-      projectSelectVal = project?.id || "";
-      projectPicker.disabled = !projects.length;
+      if (factory) {
+        projectLabel.textContent = project?.name || project?.folder || "Project unavailable";
+        projectLabel.title = project?.folder || "";
+      } else {
+        const options = projects.map(p => ({ value: p.id, label: p.name || p.folder }));
+        if (!project) options.unshift({ value: "", label: "Choose a project" });
+        projectControl.setOptions(options, project?.id || "");
+        projectSelectVal = project?.id || "";
+        projectPicker.disabled = !projects.length;
+      }
       launch.disabled = !project;
       if (!project) {
-        status.replaceChildren(note("Choose a visible project with an existing folder."), link("Manage projects", "#/work"));
+        status.replaceChildren(note(factory
+          ? "This factory needs a matching saved project. Add or restore its folder in Work."
+          : targetSession !== null ? "This session has no available project. Open it in Work to check the folder."
+          : "Choose a visible project with an existing folder."), link("Manage projects", "#/work"));
         stamp.textContent = "No project selected";
         paint();
         return;
@@ -307,8 +334,7 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
       if (outsideUnavailable && selected?.source === "Outside") suspendDetail();
       if (external.supported === false) issues.push("Process readings unsupported here");
       if (external.work_process_only) issues.push("Windows measures only the process Eva started for each Work session");
-      else if (!outside) issues.push("Outside discovery off in Settings");
-      else if (external.outside_unavailable) issues.push("Outside discovery unavailable");
+      else if (outside && external.outside_unavailable) issues.push("Outside discovery unavailable");
       if (historyFolder !== project.folder) {
         issues.push("History in " + historyFolder);
       }
@@ -320,13 +346,22 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
       }
       stamp.textContent = "Updated " + new Date().toLocaleTimeString();
       const path = project.folder + (project.git_branch ? "  ·  " + project.git_branch : "");
-      status.replaceChildren(note(path), issues.length ? note(issues.join(" · ")) : nullNode(),
-        historyFolder !== project.folder ? btn("Project history", () => { historyFolder = project.folder; load(true); }) : nullNode(),
-        project.sandbox_enabled ? nullNode() : btn("Terminal", () => onTerminal(project.folder)), link("Projects", "#/work"));
+      const locationKey = JSON.stringify([project.id, path, project.sandbox_enabled, outside]);
+      if (folderTools.dataset.key !== locationKey) {
+        folderTools.dataset.key = locationKey;
+        folderTools.replaceChildren(note(path), project.sandbox_enabled ? nullNode() :
+          btn("Terminal", () => onTerminal(project.folder)), link("Projects", "#/work"),
+          !outside ? note("Outside discovery off in Settings") : nullNode());
+      }
+      folderInfo.hidden = false;
+      clear(status);
+      if (issues.length) status.append(note(issues.join(" · ")));
+      if (historyFolder !== project.folder) status.append(btn("Project history", () => { historyFolder = project.folder; load(true); }));
       paint();
     } catch (error) {
       if (stale()) return;
       stamp.textContent = "Disconnected";
+      folderInfo.hidden = true;
       suspendDetail();
       clear(inspector);
       status.replaceChildren(note(error.message || "Project list unavailable."));
@@ -362,13 +397,29 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
 
   function choose(id) {
     if (replay) closeExchange();
-    if (!visible.some(r => r.id === id)) return;
+    const row = visible.find(r => r.id === id);
+    if (!row) return;
+    if (targetSession !== null) {
+      targetSession = row.source === "Work" ? row.data.id : null;
+      targetMatches = targetSession !== null;
+      if (!embedded && window.location.hash.startsWith("#/watch-factory?")) {
+        // Keep reload and the address bar on the explicit choice. Avoid
+        // remounting the monitor, which would discard filters and samples.
+        params.project = project.id;
+        if (targetSession !== null) params.session = targetSession;
+        else delete params.session;
+        window.history.replaceState(window.history.state, "", "#/watch-factory?" + new URLSearchParams(params));
+        mounted.key = JSON.stringify({ ...params, embedded });
+      }
+    }
     suspended = null;
     explicit = true;
     selectedId = id;
     paint();
-    if (inspector.getBoundingClientRect().top >= roster.getBoundingClientRect().bottom) {
-      inspector.scrollIntoView({ block: "nearest" });
+    const preview = inspector.getBoundingClientRect();
+    const table = roster.getBoundingClientRect();
+    if (preview.top >= table.bottom || preview.bottom <= table.top) {
+      inspector.scrollIntoView({ block: "nearest", behavior: "instant" });
     }
   }
 
@@ -390,12 +441,14 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
   function rowButton(row, i) {
     const state = states[row.state];
     const progress = row.progress;
-    const subtitle = [row.harness, !demo && row.source !== row.harness && row.source !== "Saved" && row.source,
+    const subtitle = [agentName(row.harness), !demo && row.source !== row.harness && row.source !== "Saved" && row.source,
       row.source === "Saved" && row.stage,
       progress ? progress.done + "/" + progress.total + " tasks" : row.source === "Run" && row.stage !== state && row.stage,
     ].filter(Boolean).join(" · ");
     const status = el("span", { class: "wf-state" }, el("span", { class: "wf-dot" }), state);
-    const caption = box("caption", el("strong", { text: row.label, title: row.label }),
+    const title = el("strong", { text: row.label, title: row.label });
+    const caption = box("caption", row.duplicateTitle && row.reading ?
+      box("same-title", title, note("PID " + row.reading.pid)) : title,
       box("subtitle", note(subtitle), !demo && status),
       progress?.current ? note(progress.current) : null);
     const usage = demo ? [
@@ -415,18 +468,32 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
   }
 
   function paint() {
+    grid.hidden = !demo && !project;
+    newTask.hidden = !project;
     const query = filter.value.trim().toLowerCase();
+    const pid = /^pid\s+(\d+)$/.exec(query)?.[1];
     const matches = rows.filter(r => (!scope.value || r.source === scope.value) &&
-      (!query || [r.label, r.harness, r.cwd, r.stage, r.progress?.current].join(" ").toLowerCase().includes(query)));
-    screen.hidden = !floor || !matches.length;
+      (pid ? String(r.reading?.pid) === pid : !query || [r.label, r.harness, r.cwd, r.stage, r.progress?.current, r.reading?.pid]
+        .join(" ").toLowerCase().includes(query)));
+    const simple = !demo && !filter.value && !stateFilter && !scope.value &&
+      (!rows.length || (rows.length === 1 && rows[0].source === "Work"));
+    showFloor.hidden = simple;
+    screen.hidden = simple || !floor || !matches.length;
+    toolbar.hidden = simple && document.activeElement !== filter;
+    columns.hidden = simple;
     floor?.update(matches, stateFilter);
     visible = matches.filter(r => !stateFilter || r.state === stateFilter);
     if (sortMetric) visible.sort((a, b) => (b.reading?.[sortMetric] ?? -1) - (a.reading?.[sortMetric] ?? -1));
     let next = visible.find(r => r.id === selectedId);
     // Never open a terminal capture or a saved transcript just because a row appeared.
-    if (!next && !explicit) next = visible.find(r => !["Saved", "Outside"].includes(r.source));
+    if (targetSession !== null) {
+      next = targetMatches && visible.find(r => r.source === "Work" && r.data.id === targetSession);
+    } else if (!next && !explicit) next = visible.find(r => !["Saved", "Outside"].includes(r.source));
     selected = next;
     selectedId = next?.id || "";
+    grid.classList.toggle("is-single", simple && selected?.source === "Work" && toolbar.hidden);
+    grid.classList.toggle("is-linked", targetSession !== null);
+    missing.hidden = simple || !visible.some(r => !r.reading || Object.keys(metrics).some(key => r.reading[key] == null));
     count.replaceChildren(el("strong", { text: visible.length + (visible.length === 1 ? " session" : " sessions") }));
     drawColumns();
     const focus = list.contains(document.activeElement) ? document.activeElement.dataset.row : null;
@@ -453,6 +520,11 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
     }
     if (!selected) {
       stopDetail();
+      if (targetSession !== null && project) {
+        inspector.replaceChildren(box("empty", el("strong", { text: "Session unavailable in this view" }),
+          note("Check the project and filters, or choose another session.")));
+        return;
+      }
       inspector.replaceChildren(box("empty", el("strong", { text: visible.length ? "Choose a session" : "No activity in view" }),
         note(visible.length ? "Select a session to see recent activity." :
           rows.length ? "Try another filter." : "Try the example or start a task in Work."),
@@ -463,6 +535,7 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
       selected.data?.can_preview, selected.data?.pending_approvals_count, selected.data?.pending_questions_count,
       selected.source === "Saved" ? selected.data.updated : "", project?.sandbox_enabled, selected.cwd].join("|");
     if (detail?.identity !== identity) openDetail(selected, identity);
+    if (detail.heading.textContent !== selected.label) detail.heading.textContent = selected.label;
     if (!demo) updateResources(detail.resources, selected, samples.get(selectedId));
     if (demo) renderExample(selected);
     else if (selected.source === "Run") readRun(selected, detail);
@@ -495,13 +568,16 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
     suspended = null;
     stopDetail();
     const d = detail = { id: row.id, key, identity, abort: new AbortController(), draft,
-      text: box("lines"), tools: box("actions"), meta: note(""), stages: box("stages"), resources: box("resources"),
+      heading: el("strong", { text: row.label }),
+      text: box("lines"), tools: box("actions"), meta: note(""), stages: box("stages"), resources: box("resources"), usage: note(""),
       feedback: el("span", { class: "wf-note", attrs: { role: "status" } }) };
     d.text.tabIndex = 0;
     d.text.setAttribute("aria-label", "Recent activity");
-    inspector.replaceChildren(box("head", el("strong", { text: row.label }), d.meta),
-      demo ? nullNode() : d.resources, d.stages, d.text, d.tools, d.feedback);
-    d.meta.textContent = row.harness + " · " + row.stage;
+    inspector.replaceChildren(
+      box("summary", box("head", d.heading, d.meta),
+        demo ? nullNode() : d.resources, d.usage, d.stages),
+      box("activity", d.text, d.tools, d.feedback));
+    d.meta.textContent = agentName(row.harness) + " · " + (row.source === "Work" ? states[row.state] : row.stage);
     if (row.source === "Outside") readOutside(row, d);
     if (row.source === "Saved") readSaved(row, d);
     if (row.source === "Work") readWork(row, d);
@@ -569,8 +645,12 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
       const session = await fetchWorkSession(id, { tail: 80, signal });
       if (detail !== d) return;
       const s = session.session;
-      if (s?.id !== id || (session.events || []).some(e => e.session_id && e.session_id !== id)) {
+      if (s?.id !== id || s.cwd !== row.cwd || (s.project_id || "") !== (row.data.project_id || "") ||
+          (session.events || []).some(e => e.session_id && e.session_id !== id)) {
         d.meta.textContent = "Session changed";
+        d.tools.replaceChildren();
+        d.usage.textContent = "";
+        clear(d.text);
         return;
       }
       const events = (session.events || []).slice();
@@ -592,6 +672,7 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
       d.tools.append(replayButton);
       const update = () => {
         lines(d, workLines(events));
+        if (s.harness === "omp") d.usage.textContent = lastOmpUsage(events);
         d.exchanges = events.filter(e => e.kind === "status").map(e => handoff(e.payload))
           .filter(h => h?.from && h.to && h.kind !== "activity");
         replayButton.hidden = !d.exchanges.length;
@@ -614,7 +695,7 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
       let last = Number(session.events_last_seq) || Number(events.at(-1)?.seq) || 0;
       await streamWorkSessionEvents(id, {
         after: last, signal,
-        onOpen: () => { if (d === detail) d.meta.textContent = row.harness + " · " + row.stage + " · Live"; },
+        onOpen: () => { if (d === detail) d.meta.textContent = agentName(row.harness) + " · " + states[row.state] + " · Live"; },
         onEvent: ev => {
           if (d !== detail || !ev || (ev.session_id && ev.session_id !== id)) return;
           const seq = Number(ev.seq);

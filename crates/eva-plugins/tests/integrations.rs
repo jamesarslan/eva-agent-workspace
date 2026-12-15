@@ -199,9 +199,16 @@ fn catalog_shipped_is_complete_and_pinned() {
             };
             assert!(["npx", "uvx", "docker", "python", "eva"].contains(&command.as_str()));
             if command == "eva" {
-                assert_eq!(svc.entry.id, "eva-browser");
-                assert_eq!(svc.entry.version, "builtin");
-                assert_eq!(args, &["mcp", "browser"]);
+                let expected = if svc.entry.id == "firecrawl-local" { "0.1.1" } else { "builtin" };
+                assert_eq!(svc.entry.version, expected);
+                match svc.entry.id.as_str() {
+                    "eva-browser" => assert_eq!(args, &["mcp", "browser"]),
+                    "github-cli" => assert_eq!(args, &["mcp", "github"]),
+                    "notion-cli" => assert_eq!(args, &["mcp", "notion"]),
+                    "neptune-memory" => assert_eq!(args, &["mcp", "neptune"]),
+                    "firecrawl-local" => assert_eq!(args, &["mcp", "firecrawl-local"]),
+                    _ => panic!("unexpected built-in plugin"),
+                }
             } else if command == "python" {
                 assert_eq!(svc.entry.version, "builtin");
                 assert!(args[0].starts_with("native_plugins/") && args[0].ends_with(".py"));

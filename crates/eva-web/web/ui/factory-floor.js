@@ -62,6 +62,7 @@ export function recordSamples(rows, previous) {
     const series = previous.get(id) || [];
     const last = series.at(-1);
     if (last && last.pid === reading.pid && last.directInstance === reading.directInstance &&
+      last.workInstance === reading.workInstance && last.platform === reading.platform &&
       reading.time >= last.time && reading.time - last.time < 20000) {
       const history = last.time === reading.time ? series.slice(0, -1) : series;
       next.set(id, [...history.slice(-19), reading]);
@@ -105,6 +106,38 @@ function trend(key, series) {
   return canvas;
 }
 
+function sessionAge(row, time) {
+  if (row.source !== "Work") return "";
+  const elapsed = Math.floor((time - Date.parse(row.data.created_at)) / 1000);
+  if (!Number.isSafeInteger(elapsed) || elapsed < 0) return "";
+  const minutes = Math.floor(elapsed / 60);
+  const hours = Math.floor(minutes / 60);
+  const duration = hours >= 24 ? Math.floor(hours / 24) + "d " + (hours % 24) + "h" :
+    hours ? hours + "h " + (minutes % 60) + "m" : minutes ? minutes + "m " + (elapsed % 60) + "s" : elapsed + "s";
+  return (row.data.live ? "Session age " : "Session span ") + duration;
+}
+
+function childUsage(sample) {
+  const children = sample.children;
+  if (!children) return "";
+  const count = sample.processes - 1;
+  const label = count === 1 ? "1 child process included" : count + " child processes included";
+  const readings = Object.entries(metrics).filter(([key]) => Number.isFinite(children[key]))
+    .map(([key, title]) => title + " " + readingText(key, children[key]));
+  return [label, ...readings].join(" · ");
+}
+
+function scopeNote(sample) {
+  if (sample.directInstance) {
+    return "Windows measures the process Eva started. If it launches another program, that child’s usage is excluded. CPU averages the interval since monitoring began or the previous reading and can exceed 100% across cores. Memory shows the current working set. GPU is unavailable.";
+  }
+  const gpu = sample.platform === "macos" ? "Watch has no per-session GPU reading on macOS." :
+    "GPU requires NVIDIA process counters on Linux and shows the highest compute use for one process on one device.";
+  const cpu = sample.platform === "macos" ? "" : " Linux reports an average over each process’s lifetime.";
+  return "Totals include local child processes. Separately listed agents have their own readings. CPU comes from ps and can exceed 100% across cores." +
+    cpu + " Memory sums resident sizes and can count shared pages more than once. " + gpu + " Shared model servers and remote usage are excluded.";
+}
+
 export function updateResources(host, row, series = []) {
   const sample = row.reading;
   const note = text => el("span", { class: "wf-note", text });
@@ -113,9 +146,12 @@ export function updateResources(host, row, series = []) {
       Saved: "Saved sessions have no live readings.",
       Run: "This run has no verified local process.",
       Work: row.data.harness === "eva" ? "Eva shares a process across sessions." :
+        row.directOnly ? "Windows has no reading for the process Eva started. Child processes are excluded." :
         row.data.live ? "No local process reading for this session." : "This session is offline.",
     };
-    host.replaceChildren(note(reasons[row.source] || "No local process reading."));
+    const at = row.data.live ? row.checkedAt : row.data.ended_at;
+    const age = at && sessionAge(row, Date.parse(at));
+    host.replaceChildren(note([age, reasons[row.source] || "No local process reading."].filter(Boolean).join(" · ")));
     return;
   }
   const time = new Date(sample.time).toLocaleTimeString();
@@ -123,19 +159,25 @@ export function updateResources(host, row, series = []) {
     sample.processes === 1 ? "1 process" : sample.processes + " processes";
   const values = Object.entries(metrics).map(([key, title]) =>
     el("div", { class: "wf-metric", attrs: { "data-metric": key } },
-      note(title), el("strong", { text: readingText(key, sample[key]) }), trend(key, series)));
+      note(title), Number.isFinite(sample[key])
+        ? el("strong", { text: readingText(key, sample[key]) }) : note("No data"), trend(key, series)));
   const span = series.length > 1 ? Math.round((sample.time - series[0].time) / 1000) : 0;
   // Keep the explanation mounted and keyboard focus intact while polling.
+  const scope = sample.directInstance ? "direct" : sample.platform || "tree";
   let readout = host.querySelector(".wf-readout");
-  if (!readout || readout.dataset.scope !== (sample.directInstance ? "direct" : "tree")) {
+  if (!readout || readout.dataset.scope !== scope) {
     readout = el("div", { class: "wf-readout" });
-    readout.dataset.scope = sample.directInstance ? "direct" : "tree";
+    readout.dataset.scope = scope;
     host.replaceChildren(readout, el("details", { class: "wf-explain" },
       el("summary", { text: "How readings work" }),
-      note(sample.directInstance ?
-        "Windows measures the process Eva started. If it launches another program, that child’s usage is excluded. CPU averages the interval since monitoring began or the previous reading and can exceed 100% across cores. Memory shows the current working set. GPU is unavailable." :
-        "Includes the agent and its local child processes. CPU comes from ps and can exceed 100% across cores. Linux reports an average over each process’s lifetime. Memory sums resident sizes and can count shared pages more than once. GPU shows the highest compute use NVIDIA reported for one process on one device. A dash means no reading. Shared model servers and remote usage are excluded.")));
+      el("span", { class: "wf-note wf-sample-time" }),
+      el("span", { class: "wf-note wf-child-use" }),
+      note(scopeNote(sample)),
+      row.source === "Work" ? note("Session age includes idle time. Any OMP estimate covers only the latest reported step. Missing or zero estimates cannot confirm free use.") : null));
   }
+  host.querySelector(".wf-sample-time").textContent = "Sampled " + time + (span ? " · Last " + span + " s" : "");
+  host.querySelector(".wf-child-use").textContent = childUsage(sample);
+  const age = sessionAge(row, sample.time);
   readout.replaceChildren(el("div", { class: "wf-metrics" }, ...values),
-    note("PID " + sample.pid + " · " + process + " · " + time + (span ? " · Last " + span + " s" : "")));
+    el("div", { class: "wf-sample" }, note("PID " + sample.pid + " · " + process), age ? note(age) : null));
 }

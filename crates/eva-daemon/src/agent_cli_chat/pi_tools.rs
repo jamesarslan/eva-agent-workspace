@@ -38,7 +38,7 @@ fn configure_with_cli(
             .and_then(|store| store.pi_chat_accounts())
             .map_err(|_| INVALID)?;
         for account in accounts {
-            if matches!(policy, PluginSelection::Accounts(ids) if !ids.contains(&account.id)) {
+            if !policy.allows_account(&account.id) {
                 continue;
             }
             if !cli.is_file() || !cli.is_absolute() || !data_dir.is_absolute() {
@@ -52,6 +52,9 @@ fn configure_with_cli(
             // paths only to the scoped Eva helper, never the upstream settings.
             let home = data_dir.to_str().ok_or(INVALID)?.replace('$', "$$");
             let mut env = json!({"EVA_HOME": home});
+            if let Some((name, value)) = eva_plugins::vendor_cli::helper_profile(&account.service) {
+                env[name] = Value::String(value.replace('$', "$$"));
+            }
             if let Some(paths) = std::env::var_os("PATH") {
                 let path =
                     std::env::join_paths(std::env::split_paths(&paths).filter(|p| p.is_absolute()))

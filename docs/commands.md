@@ -266,7 +266,7 @@ Waiting for the browser to connect (press Ctrl-C to stop)...
 
 Show, set, or unset Eva's chat engine (`eva.toml`) and CLI harness model, provider, and web-reading settings (`settings.toml`).
 
-The `web.*` settings are for `eva chat` and `eva run`. Eva's own chat (`eva-d`) does not read `settings.toml`; it reads `[web]` in `eva.toml`. `eva settings set web.reader_url` says so after it sets the value. See [Web reading](web-reading.md#connecting-a-page-reading-service).
+The `web.*` settings apply to `eva chat`, `eva run` and `eva mcp serve`. Restart any running CLI MCP server after changing them. Eva Native and the daemon’s HTTP MCP server read `[web]` in `eva.toml`. See [Web reading](web-reading.md#connecting-a-page-reading-service).
 
 Valid setting keys: `chat_engine`, `model.provider`, `vertex.project`, `vertex.location`, `vertex.model`, `vertex.thinking_level`, `vertex.thinking_room_tokens`, `web.reader_url`, `web.reader_key_env`, `web.allow_hosts`.
 
@@ -348,7 +348,7 @@ Example output:
 Nothing is broken. All checks passed (19 ok, 0 warnings, 0 failed, 1 skipped).
 ```
 
-At Turbo the `Safety level` row is a warning: `Turbo: Eva never asks before changing or deleting anything on this computer.`
+At Turbo the `Safety level` row warns that workers can change or delete files without asking. Work sessions and Chat still follow their own approval rules.
 
 The `Page reading` row covers two files: `settings.toml`, which `eva chat` and `eva run` read, and `[web]` in `eva.toml`, which Eva's own chat (`eva-d`) reads. In the example above neither file names a page-reading service, so the row says how to set one in each. When one or both do, the row says which program is set to use which service and whether it answers. See [Web reading](web-reading.md#connecting-a-page-reading-service).
 

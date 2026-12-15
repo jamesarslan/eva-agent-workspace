@@ -1772,6 +1772,28 @@ pub(super) fn handle(
         return Ok(true);
     }
 
+    if path == "/api/local/work-sessions/omp-plugins" && is_get {
+        let project_id = query_param(query, "project_id").unwrap_or_default();
+        let folder = {
+            let pp = projects.lock().unwrap_or_else(|e| e.into_inner());
+            pp.find(&project_id).filter(|p| !p.sandbox_enabled).map(|p| p.folder.clone())
+        };
+        let st = app.lock().unwrap_or_else(|e| e.into_inner());
+        let accounts: Vec<_> = st.plugin_accounts.iter().filter_map(|row| {
+            let folder = folder.as_ref()?;
+            if !row["enabled_projects"].as_array()?.iter().any(|v| v.as_str() == Some(folder.as_str()))
+                || !row["enabled_harnesses"].as_array()?.iter().any(|v| v == "omp") {
+                return None;
+            }
+            let allowed = row["allowed_tools"].as_array()?;
+            let tools: Vec<_> = row["omp_chat_tools"].as_array()?.iter().filter(|v| allowed.contains(v)).collect();
+            (!tools.is_empty()).then(|| json!({"id":row["id"], "service":row["service"], "label":row["label"],
+                "tools":tools, "read_only":row["read_only"]}))
+        }).collect();
+        write_json(stream, "200 OK", &json!({"accounts":accounts}), head_only)?;
+        return Ok(true);
+    }
+
     if path == "/api/local/work-sessions" {
         if is_get {
             let pp = projects.lock().unwrap_or_else(|e| e.into_inner());

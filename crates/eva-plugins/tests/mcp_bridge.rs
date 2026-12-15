@@ -62,7 +62,7 @@ impl Vault for CountingVault {
 #[test]
 fn catalogue_entries_classify_reachability_and_needs() {
     let catalog = Catalog::default_shipped().expect("shipped catalog");
-    assert_eq!(catalog.entries().len(), 37);
+    assert_eq!(catalog.entries().len(), 40);
 
     let mut hosted = 0usize;
     let mut local_node = 0usize;
@@ -91,8 +91,14 @@ fn catalogue_entries_classify_reachability_and_needs() {
             } => {
                 assert!(!command.is_empty());
                 if command == "eva" {
-                    assert_eq!(entry.id, "eva-browser");
-                    assert!(needs.is_empty());
+                    match entry.id.as_str() {
+                        "eva-browser" => assert!(needs.is_empty()),
+                        "github-cli" => assert_eq!(needs, ["gh"]),
+                        "notion-cli" => assert_eq!(needs, ["ntn"]),
+                        "neptune-memory" => assert_eq!(needs, ["neptune-memory"]),
+                        "firecrawl-local" => assert_eq!(needs, ["cargo", "rustc", "cc"]),
+                        _ => panic!("unexpected built-in plugin"),
+                    }
                     local_eva += 1;
                     continue;
                 }
@@ -117,9 +123,9 @@ fn catalogue_entries_classify_reachability_and_needs() {
 
     assert_eq!(hosted, 11);
     assert_eq!(local_node, 13);
-    assert_eq!(local_uv, 7);
+    assert_eq!(local_uv, 6);
     assert_eq!(local_python, 4);
-    assert_eq!(local_eva, 1);
+    assert_eq!(local_eva, 5);
     assert_eq!(not_tool_server, 1);
     assert_eq!(
         hosted + local_node + local_uv + local_python + local_eva + not_tool_server,
@@ -1097,6 +1103,270 @@ fn local_plugin_setup_identifies_the_host_and_preserves_program_paths() {
         .unwrap_err();
     assert_eq!(missing.kind(), ErrorKind::MissingProgram);
     assert!(missing.message().contains("Eva CLI") && !missing.message().contains("PATH"));
+}
+
+#[test]
+fn neptune_requires_a_new_unshared_account_per_registered_graph() {
+    let temp = TempDir::new().unwrap();
+    let store = PluginStore::with_default_catalog(temp.path(), CountingVault::new()).unwrap();
+    let service = "neptune-memory";
+    let fields = |alias: &str| map(&[("graph", alias)]);
+    let save = |alias: &str, id: Option<&str>| {
+        store.save_account(service, "Demo", &fields(alias), &map(&[]), id, &[])
+    };
+    for alias in [
+        "",
+        "https://example.invalid",
+        "--profile",
+        "studio 1",
+        "Studio",
+    ] {
+        assert!(save(alias, None).is_err());
+    }
+    let legacy = map(&[
+        ("endpoint", "https://example.invalid"),
+        ("region", "us-east-1"),
+    ]);
+    assert!(store
+        .save_unassigned_account(service, "Demo", &legacy, &map(&[]))
+        .is_err());
+    assert!(store
+        .save_unassigned_account(
+            service,
+            "Demo",
+            &fields("studio"),
+            &map(&[("key", "reject")])
+        )
+        .is_err());
+    assert!(!store.store_path().exists());
+    let account = save("studio", None).unwrap();
+    assert_eq!(account.enabled.eva, Some(false));
+    assert!(account.enabled.harnesses.is_empty() && account.enabled.projects.is_empty());
+    assert!(!account.enabled.freehand_chat_only);
+    assert!(account.enabled.omp_chat_tools.is_empty() && account.enabled.pi_chat_tools.is_empty());
+    assert!(account.has.is_empty() && account.allowed_tools.is_empty());
+    assert!(!account.read_only && !account.read_only_enforced);
+    assert!(store.set_read_only(&account.id, true).is_err());
+    let exe = std::env::current_exe()
+        .unwrap()
+        .with_file_name(format!("eva{}", std::env::consts::EXE_SUFFIX));
+    let companion = exe.to_str().unwrap();
+    let missing = store
+        .test_account_ready(
+            &account.id,
+            &FakeProgramLookup::new(&[companion, "uv", "uvx"]),
+        )
+        .unwrap();
+    assert!(!missing.ready && missing.summary.contains("2.45.2"));
+    let installed = FakeProgramLookup::new(&[companion, service]);
+    let config = store.mcp_config(&account.id, &installed).unwrap();
+    let TransportConfig::Stdio {
+        command,
+        args,
+        env,
+        secret_env,
+    } = config.transport
+    else {
+        unreachable!()
+    };
+    assert_eq!(command, companion);
+    assert_eq!(args, ["mcp", "neptune"]);
+    assert_eq!(env, map(&[("EVA_NEPTUNE_GRAPH", "studio")]));
+    assert!(secret_env.is_empty() && config.allowed_without_asking.is_empty());
+    store.allow_tool(&account.id, "ServerVersion").unwrap();
+    let initial = fs::read(store.store_path()).unwrap();
+    assert!(save("another", Some(&account.id)).is_err());
+    assert_eq!(fs::read(store.store_path()).unwrap(), initial);
+
+    // Accounts from the endpoint template must never gain access to a graph.
+    let mut old: serde_json::Value = serde_json::from_slice(&initial).unwrap();
+    old["accounts"][&account.id]["fields"] = serde_json::json!(legacy);
+    let old = serde_json::to_vec(&old).unwrap();
+    fs::write(store.store_path(), &old).unwrap();
+    assert!(store.mcp_config(&account.id, &installed).is_err());
+    assert!(save("studio", Some(&account.id)).is_err());
+    assert_eq!(fs::read(store.store_path()).unwrap(), old);
+}
+
+#[test]
+fn github_cli_scope_is_required_immutable_and_uses_only_the_companion_cli() {
+    let temp = TempDir::new().unwrap();
+    let store = PluginStore::with_default_catalog(temp.path(), CountingVault::new()).unwrap();
+    let fields = |login: &str, repo: &str| map(&[("login", login), ("repository", repo)]);
+    for (login, repo) in [
+        ("", "user/demo"),
+        ("@user", "user/demo"),
+        ("demo user", "user/demo"),
+        ("--hostname", "user/demo"),
+        ("user", "https://github.com/user/demo"),
+        ("user", "user/demo.git"),
+        ("user", "../demo"),
+        ("user", "user/.."),
+        ("user", "user/demo/source"),
+        ("user", "user/demo?arg"),
+        ("user", "user/a;b"),
+    ] {
+        assert!(store
+            .save_unassigned_account("github-cli", "Demo", &fields(login, repo), &map(&[]))
+            .is_err());
+    }
+    assert!(!store.store_path().exists());
+    let account = store
+        .save_unassigned_account(
+            "github-cli",
+            "Demo",
+            &fields("demo-user", "demo-org/demo-repo"),
+            &map(&[]),
+        )
+        .unwrap();
+    assert!(account.read_only);
+    assert!(store.set_read_only(&account.id, false).unwrap().read_only);
+    let exe = std::env::current_exe()
+        .unwrap()
+        .with_file_name(format!("eva{}", std::env::consts::EXE_SUFFIX));
+    let companion = exe.to_str().unwrap();
+    assert!(
+        !store
+            .test_account_ready(&account.id, &FakeProgramLookup::new(&["gh", "eva"]))
+            .unwrap()
+            .ready
+    );
+    let programs = FakeProgramLookup::new(&["gh", companion]);
+    let config = store.mcp_config(&account.id, &programs).unwrap();
+    let TransportConfig::Stdio {
+        command,
+        args,
+        env,
+        secret_env,
+    } = config.transport
+    else {
+        unreachable!()
+    };
+    assert_eq!(command, companion);
+    assert_eq!(args, ["mcp", "github"]);
+    assert_eq!(
+        env,
+        map(&[
+            ("EVA_GITHUB_LOGIN", "demo-user"),
+            ("EVA_GITHUB_REPOSITORY", "demo-org/demo-repo")
+        ])
+    );
+    assert!(secret_env.is_empty() && config.allowed_without_asking.is_empty());
+    store
+        .allow_tool(&account.id, "github_recent_releases")
+        .unwrap();
+    let initial = fs::read(store.store_path()).unwrap();
+    for changed in [
+        map(&[("login", "another")]),
+        map(&[("repository", "demo-org/another")]),
+    ] {
+        assert!(store
+            .save_account(
+                "github-cli",
+                "Demo",
+                &changed,
+                &map(&[]),
+                Some(&account.id),
+                &[]
+            )
+            .is_err());
+        assert_eq!(fs::read(store.store_path()).unwrap(), initial);
+    }
+    assert_eq!(store.vault().get_count(), 0);
+}
+
+#[test]
+fn notion_cli_scope_is_required_immutable_and_never_uses_an_account_secret() {
+    let temp = TempDir::new().unwrap();
+    let store = PluginStore::with_default_catalog(temp.path(), CountingVault::new()).unwrap();
+    let workspace = "10000000-0000-4000-8000-000000000001";
+    let connection = "20000000-0000-4000-8000-000000000002";
+    let page = "30000000-0000-4000-8000-000000000003";
+    let fields = |id: &str| {
+        map(&[
+            ("workspace_id", workspace),
+            ("connection_id", connection),
+            ("page_id", id),
+        ])
+    };
+    for bad in [
+        "",
+        "other",
+        "v1/users/me",
+        "https://example.com/page",
+        "00000000000000000000000000000000",
+        "--help",
+    ] {
+        assert!(store
+            .save_unassigned_account("notion-cli", "Demo", &fields(bad), &map(&[]))
+            .is_err());
+    }
+    assert!(store
+        .save_unassigned_account(
+            "notion-cli",
+            "Demo",
+            &fields(page),
+            &map(&[("token", "unsupported")])
+        )
+        .is_err());
+    assert!(!store.store_path().exists());
+    let compact = page.replace('-', "");
+    let account = store
+        .save_unassigned_account("notion-cli", "Demo", &fields(&compact), &map(&[]))
+        .unwrap();
+    assert!(account.read_only && store.set_read_only(&account.id, false).unwrap().read_only);
+    let cli = std::env::current_exe()
+        .unwrap()
+        .with_file_name(format!("eva{}", std::env::consts::EXE_SUFFIX));
+    let companion = cli.to_str().unwrap();
+    assert!(
+        !store
+            .test_account_ready(&account.id, &FakeProgramLookup::new(&["ntn", "eva"]))
+            .unwrap()
+            .ready
+    );
+    let cfg = store
+        .mcp_config(&account.id, &FakeProgramLookup::new(&["ntn", companion]))
+        .unwrap();
+    let TransportConfig::Stdio {
+        command,
+        args,
+        env,
+        secret_env,
+    } = cfg.transport
+    else {
+        unreachable!()
+    };
+    assert_eq!(command, companion);
+    assert_eq!(args, ["mcp", "notion"]);
+    assert_eq!(
+        env,
+        map(&[
+            ("EVA_NOTION_WORKSPACE", workspace),
+            ("EVA_NOTION_CONNECTION", connection),
+            ("EVA_NOTION_PAGE", page)
+        ])
+    );
+    assert!(secret_env.is_empty() && cfg.allowed_without_asking.is_empty());
+    store
+        .allow_tool(&account.id, "notion_page_summary")
+        .unwrap();
+    let initial = fs::read(store.store_path()).unwrap();
+    for field in ["workspace_id", "connection_id", "page_id"] {
+        let changed = map(&[(field, "40000000-0000-4000-8000-000000000004")]);
+        assert!(store
+            .save_account(
+                "notion-cli",
+                "Demo",
+                &changed,
+                &map(&[]),
+                Some(&account.id),
+                &[]
+            )
+            .is_err());
+        assert_eq!(fs::read(store.store_path()).unwrap(), initial);
+    }
+    assert_eq!(store.vault().get_count(), 0);
 }
 
 #[test]

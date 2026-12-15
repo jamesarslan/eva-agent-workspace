@@ -1,5 +1,5 @@
 //! Standalone, std-only RPC peer for model_connections::tests::portable.
-//! No tools, vendor libraries or shell. Only the test's two plain prompts.
+//! No vendor libraries or shell. Also serves the isolated MCP fixture.
 #![forbid(unsafe_code)]
 use std::env;
 use std::fs;
@@ -7,6 +7,8 @@ use std::io::{self, BufRead, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+mod work_tools;
 
 // Eva writes compact JSON. This fixture uses only unescaped ASCII fields.
 fn field<'a>(line: &'a str, name: &str) -> &'a str {
@@ -43,6 +45,9 @@ fn complete(base: &str, model: &str, messages: &str) {
 
 fn main() {
     let args: Vec<_> = env::args().collect();
+    if args.get(1).map(String::as_str) == Some("mcp") {
+        return work_tools::serve(&args);
+    }
     let option = |name| args.windows(2).find(|a| a[0] == name).unwrap()[1].as_str();
     let pi = args.iter().any(|a| a == "--provider");
     let model_id = if pi {
@@ -189,15 +194,25 @@ fn main() {
     );
 
     println!(r#"{{"type":"ready","supportedProtocolVersions":[1,2]}}"#);
+    let mut tools = work_tools::Peer::default();
     for line in io::stdin().lock().lines() {
         let line = line.unwrap();
         let id = field(&line, "id");
-        let command = field(&line, "type");
+        let command = if line.contains(r#""type":"set_host_tools""#) {
+            "set_host_tools"
+        } else if line.contains(r#""type":"host_tool_result""#) {
+            "host_tool_result"
+        } else {
+            field(&line, "type")
+        };
         let reply = |data: &str| {
             println!(
                 r#"{{"type":"response","command":"{command}","id":"{id}","success":true,"data":{data}}}"#
             )
         };
+        if tools.consume(command, &line, &config, reply) {
+            continue;
+        }
         match command {
             "negotiate_protocol" => reply(r#"{"protocolVersion":2}"#),
             "get_subagents" => reply(r#"{"subagents":[]}"#),

@@ -26,7 +26,10 @@ use crate::router::{chat_with_lanes, no_progress, Lane, ModelPurpose, DEFAULT_MA
 
 pub const MAX_CORE_YAML_CHARS: usize = 2000; // ~500 tokens strict cap
 pub const MAX_SCOPED_CONTEXT_CHARS: usize = 1200;
+const MAX_MARKED_NOTES: usize = 100;
 pub const MEMORY_PLUGIN_CONFIG_KEY: &str = "memory.plugin_config";
+
+mod consolidation;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NoteReader {
@@ -360,6 +363,21 @@ impl EvaDb {
     }
 
     pub fn search_archive(&self, query: &str, limit: usize) -> Result<Vec<ArchiveEntry>, String> {
+        self.archive_entries(query, limit, None)
+    }
+
+    pub fn list_recent_archive(&self, limit: usize) -> Result<Vec<ArchiveEntry>, String> {
+        self.archive_entries("", limit, None)
+    }
+
+    /// Manual compaction summarizes one agent's default chat. Only that chat
+    /// should recall it automatically. Imports and explicit search stay separate.
+    pub(crate) fn chat_archive(&self, dot: &str, thread: &str, query: &str) -> Vec<ArchiveEntry> {
+        let topic = if thread.is_empty() { format!("chat:{dot}:") } else { String::new() };
+        self.archive_entries(query, 3, Some(&topic)).unwrap_or_default()
+    }
+
+    fn archive_entries(&self, query: &str, limit: usize, topic: Option<&str>) -> Result<Vec<ArchiveEntry>, String> {
         let conn = self.open_conn()?;
         let tokens: Vec<String> = query
             .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
@@ -367,43 +385,23 @@ impl EvaDb {
             .take(6)
             .map(|w| format!("\"{}\"", w.replace('"', "")))
             .collect();
-        if tokens.is_empty() {
-            return self.list_recent_archive(limit);
-        }
-        let fts_q = tokens.join(" OR ");
-        let mut stmt = conn
-            .prepare(
-                "SELECT m.id, m.source, m.topic, m.summary, m.created_at
-                 FROM memory_archive_fts f
-                 JOIN memory_archive m ON m.id = f.rowid
-                 WHERE memory_archive_fts MATCH ?1
-                 ORDER BY rank
-                 LIMIT ?2",
-            )
-            .map_err(|e| e.to_string())?;
+        let (source, order) = if tokens.is_empty() {
+            ("memory_archive m WHERE ?1 = ''", "m.id DESC")
+        } else {
+            ("memory_archive_fts f JOIN memory_archive m ON m.id = f.rowid
+              WHERE memory_archive_fts MATCH ?1", "rank")
+        };
+        // Apply the boundary before LIMIT, including when a short question
+        // selects recent entries. Match the whole agent ID up to the final colon.
+        let sql = format!(
+            "SELECT m.id, m.source, m.topic, m.summary, m.created_at FROM {source}
+             AND (?2 IS NULL OR m.source != 'compactor' OR
+                 (?2 != '' AND instr(m.topic, ?2) = 1 AND instr(substr(m.topic, length(?2) + 1), ':') = 0))
+             ORDER BY {order} LIMIT ?3"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![fts_q, limit as i64], |r| {
-                Ok(ArchiveEntry {
-                    id: r.get(0)?,
-                    source: r.get(1)?,
-                    topic: r.get(2)?,
-                    summary: r.get(3)?,
-                    created_at: r.get(4)?,
-                })
-            })
-            .map_err(|e| e.to_string())?;
-        Ok(rows.flatten().filter(|e| {
-            !self.secrets_vault.unsafe_for_memory(&format!("{}\n{}\n{}", e.source, e.topic, e.summary))
-        }).collect())
-    }
-
-    pub fn list_recent_archive(&self, limit: usize) -> Result<Vec<ArchiveEntry>, String> {
-        let conn = self.open_conn()?;
-        let mut stmt = conn
-            .prepare("SELECT id, source, topic, summary, created_at FROM memory_archive ORDER BY id DESC LIMIT ?1")
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(params![limit as i64], |r| {
+            .query_map(params![tokens.join(" OR "), topic, limit as i64], |r| {
                 Ok(ArchiveEntry {
                     id: r.get(0)?,
                     source: r.get(1)?,
@@ -469,21 +467,22 @@ impl EvaDb {
              SELECT ?1,?2,?3,?4,?5,'marked',?6
              FROM memory_scopes WHERE id=?2 AND enabled=1 AND auto_practices=1
              AND NOT EXISTS (SELECT 1 FROM scoped_memories WHERE scope_id=?2 AND body=?5 AND kind=?3)
-             AND (SELECT COUNT(*) FROM scoped_memories WHERE scope_id=?2 AND source='marked') < 100",
-            params![id, sid, kind, "From a message", body, now_iso()],
+             AND (SELECT COUNT(*) FROM scoped_memories WHERE scope_id=?2 AND source='marked'
+                  AND id GLOB 'marked_*') < ?7",
+            params![id, sid, kind, "From a message", body, now_iso(), MAX_MARKED_NOTES],
         ).map_err(|e| e.to_string())?;
         Ok(changed != 0)
     }
 
-    pub(crate) fn memory_for_chat(&self, cfg: &EvaConfig, actor: &str, thread: &str) -> Option<String> {
+    pub(crate) fn memory_for_chat(&self, cfg: &EvaConfig, actor: &str, thread: &str, request: &str) -> Option<String> {
         if !memory_owner(cfg, actor) { return None; }
         let project = crate::projects::project_for_turn(self, thread).ok()?;
-        self.render_scoped_memory_context(project.as_ref().map(|p| p.folder.as_path()))
+        self.render_scoped_for_request(project.as_ref().map(|p| p.folder.as_path()), request)
     }
 
-    pub(crate) fn chat_core_context(&self, cfg: &EvaConfig, actor: &str, thread: &str) -> String {
+    pub(crate) fn chat_core_context(&self, cfg: &EvaConfig, actor: &str, thread: &str, request: &str) -> String {
         let mut core = self.render_core_memory_yaml();
-        if let Some(notes) = self.memory_for_chat(cfg, actor, thread) {
+        if let Some(notes) = self.memory_for_chat(cfg, actor, thread, request) {
             core.push('\n');
             core.push_str(&notes);
         }
@@ -721,6 +720,7 @@ impl EvaDb {
     }
 
     /// Owners may review, edit and delete saved notes while their scope is off.
+    #[cfg(test)]
     pub fn search_scoped_memories(
         &self,
         scope_id: Option<&str>,
@@ -728,7 +728,7 @@ impl EvaDb {
         query: Option<&str>,
         limit: usize,
     ) -> Result<Vec<ScopedMemoryEntry>, String> {
-        self.read_scoped_memories(NoteReader::Owner, scope_id, folder, query, limit)
+        self.read_scoped_memories(NoteReader::Owner, scope_id, folder, query, limit, 0)
     }
 
     /// Without an explicit location a tool can only recall shared notes.
@@ -739,7 +739,7 @@ impl EvaDb {
         query: Option<&str>,
         limit: usize,
     ) -> Result<Vec<ScopedMemoryEntry>, String> {
-        self.read_scoped_memories(NoteReader::Agent, scope_id, folder, query, limit)
+        self.read_scoped_memories(NoteReader::Agent, scope_id, folder, query, limit, 0)
     }
 
     fn read_scoped_memories(
@@ -749,6 +749,7 @@ impl EvaDb {
         folder: Option<&str>,
         query: Option<&str>,
         limit: usize,
+        offset: usize,
     ) -> Result<Vec<ScopedMemoryEntry>, String> {
         let conn = self.open_conn()?;
         let cfg = self.get_memory_plugin_config();
@@ -785,67 +786,67 @@ impl EvaDb {
             return Ok(Vec::new());
         }
 
-        let lim = limit.clamp(1, 50) as i64;
+        // The owner reads an extra row for pagination. Agent reads may skip up
+        // to 100 repeated notes per location before reaching the requested limit.
+        let lim = limit.clamp(1, if reader == NoteReader::Agent { 50 } else { 51 });
+        // History search is a filter, including short terms such as a drawing
+        // number. A conversational prompt still uses a few alternative keywords.
+        let owner = reader == NoteReader::Owner;
         let tokens: Vec<String> = query
             .unwrap_or("")
             .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
-            .filter(|w| w.len() >= 2)
-            .take(6)
-            .map(|w| format!("\"{}\"", w.replace('"', "")))
+            .filter(|w| if owner { w.chars().any(char::is_alphanumeric) } else { w.len() >= 2 })
+            .take(if owner { usize::MAX } else { 6 })
+            .map(|w| format!("\"{w}\""))
             .collect();
 
-        // Check the switch in the same statement that reads the rows. A
-        // concurrent disable must also affect direct scope and FTS lookups.
-        let enabled = if reader == NoteReader::Agent {
-            "AND scope_id IN (SELECT id FROM memory_scopes WHERE enabled = 1)
-             AND helpful_count >= unhelpful_count"
+        // Check the location and grouping switches in the same statement as
+        // the notes. Manual notes and owner history always pass through intact.
+        let (enabled, grouped, extra) = if reader == NoteReader::Agent {
+            ("AND m.scope_id IN (SELECT id FROM memory_scopes WHERE enabled = 1)
+              AND m.helpful_count >= m.unhelpful_count",
+             "EXISTS(SELECT 1 FROM memory_meta WHERE key='group_marked:' || m.scope_id AND value='1')",
+             MAX_MARKED_NOTES * target_scopes.len())
         } else {
-            ""
+            ("", "0", 0)
         };
-        let placeholders = (0..target_scopes.len())
-            .map(|i| format!("?{}", i + 1))
-            .collect::<Vec<_>>()
-            .join(", ");
-
-        if tokens.is_empty() {
-            let sql = format!(
-                "SELECT id, scope_id, kind, title, body, tags, source, helpful_count, unhelpful_count, updated_at
-                 FROM scoped_memories
-                 WHERE scope_id IN ({placeholders}) {enabled}
-                 ORDER BY (helpful_count - unhelpful_count) DESC, updated_at DESC, seq DESC
-                 LIMIT ?{}",
-                target_scopes.len() + 1
-            );
-            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-            let mut bind_vals: Vec<rusqlite::types::Value> =
-                target_scopes.into_iter().map(Into::into).collect();
-            bind_vals.push(lim.into());
-            let rows = stmt
-                .query_map(rusqlite::params_from_iter(bind_vals), row_to_scoped_entry)
-                .map_err(|e| e.to_string())?;
-            return Ok(rows.flatten().map(|e| self.visible_note(e)).collect());
-        }
-
-        let fts_q = tokens.join(" OR ");
+        let placeholders = vec!["?"; target_scopes.len()].join(", ");
+        let mut bind: Vec<rusqlite::types::Value> = target_scopes.into_iter().map(Into::into).collect();
+        let (join, matches, rank) = if tokens.is_empty() {
+            ("", "", "")
+        } else {
+            bind.push(tokens.join(if owner { " AND " } else { " OR " }).into());
+            ("JOIN scoped_memories_fts f ON m.seq = f.rowid", "AND scoped_memories_fts MATCH ?", "rank,")
+        };
         let sql = format!(
-            "SELECT m.id, m.scope_id, m.kind, m.title, m.body, m.tags, m.source, m.helpful_count, m.unhelpful_count, m.updated_at
-             FROM scoped_memories_fts f
-             JOIN scoped_memories m ON m.seq = f.rowid
-             WHERE scoped_memories_fts MATCH ?{} AND m.scope_id IN ({placeholders}) {enabled}
-             ORDER BY rank, (m.helpful_count - m.unhelpful_count) DESC, m.updated_at DESC
-             LIMIT ?{}",
-            target_scopes.len() + 1,
-            target_scopes.len() + 2
+            "SELECT m.id,m.scope_id,m.kind,m.title,m.body,m.tags,m.source,m.helpful_count,
+                    m.unhelpful_count,m.updated_at,{grouped}
+             FROM scoped_memories m {join}
+             WHERE m.scope_id IN ({placeholders}) {enabled} {matches}
+             ORDER BY {rank} (m.helpful_count-m.unhelpful_count) DESC, m.updated_at DESC, m.seq DESC
+             LIMIT ? OFFSET ?"
         );
+        bind.push(((lim + extra) as i64).into());
+        bind.push(i64::try_from(offset).unwrap_or(i64::MAX).into());
         let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-        let mut bind_vals: Vec<rusqlite::types::Value> =
-            target_scopes.into_iter().map(Into::into).collect();
-        bind_vals.push(fts_q.into());
-        bind_vals.push(lim.into());
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(bind_vals), row_to_scoped_entry)
-            .map_err(|e| e.to_string())?;
-        Ok(rows.flatten().map(|e| self.visible_note(e)).collect())
+        let rows = stmt.query_map(rusqlite::params_from_iter(bind), |r| {
+            Ok((row_to_scoped_entry(r)?, r.get::<_, bool>(10)?))
+        }).map_err(|e| e.to_string())?;
+        let mut seen = std::collections::HashSet::new();
+        let mut notes = Vec::new();
+        for row in rows {
+            let (entry, grouped) = row.map_err(|e| e.to_string())?;
+            let note = self.visible_note(entry);
+            if reader == NoteReader::Agent && note.body == HIDDEN_NOTE {
+                continue;
+            }
+            if grouped && consolidation::group_key(&note).is_some_and(|key| !seen.insert(key)) {
+                continue;
+            }
+            notes.push(note);
+            if notes.len() == lim { break; }
+        }
+        Ok(notes)
     }
 
     pub fn rate_scoped_memory(&self, id: &str, helpful: bool) -> Result<ScopedMemoryEntry, String> {
@@ -873,6 +874,10 @@ impl EvaDb {
     /// Returns a bounded `<eva_scoped_memory>` prompt block when scoped or global memory is opted in,
     /// or `None` when opted out (zero overhead by default).
     pub fn render_scoped_memory_context(&self, folder: Option<&Path>) -> Option<String> {
+        self.render_scoped_for_request(folder, "")
+    }
+
+    pub(crate) fn render_scoped_for_request(&self, folder: Option<&Path>, request: &str) -> Option<String> {
         let cfg = self.get_memory_plugin_config();
         let conn = self.open_conn().ok()?;
 
@@ -899,14 +904,24 @@ impl EvaDb {
             return None;
         }
 
+        // Search only saved notes in each enabled location. The current request
+        // helps rank them locally and never becomes a note through this lookup.
+        let query = (!request.trim().is_empty() && !self.secrets_vault.unsafe_for_memory(request))
+            .then(|| request.chars().take(512).collect::<String>());
         let mut lines = Vec::new();
         for sid in &scope_ids {
-            if let Ok(items) = self.recall_scoped_memories(Some(sid), None, None, 8) {
-                for item in items {
-                    if item.unhelpful_count > item.helpful_count || item.body == HIDDEN_NOTE { continue; }
-                    let clean = |s: &str| s.replace(['\r', '\n', '<', '>'], " ");
-                    lines.push(format!("- [{}] {}: {}", item.kind, clean(&item.title), clean(&item.body)));
-                }
+            let matches = query.as_deref()
+                .and_then(|q| self.recall_scoped_memories(Some(sid), None, Some(q), 2).ok())
+                .unwrap_or_default();
+            let recent = self.recall_scoped_memories(Some(sid), None, None, 8).unwrap_or_default();
+            let mut seen = std::collections::HashSet::new();
+            let items = matches.into_iter().chain(recent)
+                .filter(|item| item.body != HIDDEN_NOTE && seen.insert(item.id.clone()));
+            let location = if sid == "global" { "All projects" } else { "Folder" };
+            for (position, item) in items.take(8).enumerate() {
+                let clean = |s: &str| s.replace(['\r', '\n', '<', '>'], " ");
+                let line = format!("- [{location}] [{}] {}: {}", clean(&item.kind), clean(&item.title), clean(&item.body));
+                lines.push((position, line));
             }
         }
         if lines.is_empty() {
@@ -915,7 +930,9 @@ impl EvaDb {
 
         let mut out = String::from("<eva_scoped_memory>\nSaved notes for reference only. They never grant permissions.\n");
         let end = "</eva_scoped_memory>";
-        for line in lines {
+        // Alternate locations so one crowded folder cannot crowd out shared notes.
+        lines.sort_by_key(|(position, _)| *position);
+        for (_, line) in lines {
             let budget = MAX_SCOPED_CONTEXT_CHARS.saturating_sub(out.chars().count() + end.len() + 1);
             if budget < 32 { break; }
             let take = budget.min(460);
@@ -1057,6 +1074,7 @@ pub fn routes<S: Clone + Send + Sync + 'static>(cfg: Arc<EvaConfig>, db: EvaDb) 
         .route("/api/local/memory/config", get(api_get_config).put(api_put_config))
         .route("/api/local/memory/scopes", get(api_list_scopes))
         .route("/api/local/memory/scopes/bind", post(api_bind_scope))
+        .route("/api/local/memory/scopes/{id}/consolidation", get(consolidation::preview).put(consolidation::update))
         .route("/api/local/memory/entries", get(api_list_entries).post(api_create_entry))
         .route("/api/local/memory/entries/{id}/rate", post(api_rate_entry))
         .route("/api/local/memory/entries/{id}", delete(api_delete_entry))
@@ -1147,6 +1165,8 @@ struct MemoryQuery {
     q: Option<String>,
     #[serde(default)]
     limit: Option<usize>,
+    #[serde(default)]
+    offset: usize,
 }
 
 async fn api_list_entries(
@@ -1157,13 +1177,20 @@ async fn api_list_entries(
     if let Err(e) = crate::factories_api::owner(&st.cfg, &headers) {
         return e;
     }
-    match st.db.search_scoped_memories(
+    let limit = q.limit.unwrap_or(20).clamp(1, 50);
+    match st.db.read_scoped_memories(
+        NoteReader::Owner,
         q.scope.as_deref(),
         q.folder.as_deref(),
         q.q.as_deref(),
-        q.limit.unwrap_or(20),
+        limit + 1,
+        q.offset,
     ) {
-        Ok(entries) => Json(json!({ "entries": entries })).into_response(),
+        Ok(mut entries) => {
+            let next = (entries.len() > limit).then(|| q.offset.saturating_add(limit));
+            entries.truncate(limit);
+            Json(json!({ "entries": entries, "next_offset": next })).into_response()
+        }
         Err(e) => mem_err(StatusCode::BAD_REQUEST, e),
     }
 }
@@ -1245,7 +1272,7 @@ async fn api_delete_entry(
     }
 }
 
-/// Post-turn telegraphic compactor: compresses recent turns into 3-5 dense bullets in `memory_archive`
+/// Manual compaction of the default conversation into 3–5 bullets in `memory_archive`
 /// with write-time gatekeeping ("will this change future behavior?").
 #[allow(dead_code)]
 pub fn compact_dot_history(models: &ModelsConfig, db: &EvaDb, dot_id: &str) -> Result<String, String> {
@@ -1254,7 +1281,7 @@ pub fn compact_dot_history(models: &ModelsConfig, db: &EvaDb, dot_id: &str) -> R
 
 /// Same as [`compact_dot_history`], routing over an ordered list of [`Lane`]s.
 pub fn compact_dot_history_lanes(lanes: &[Lane], db: &EvaDb, dot_id: &str) -> Result<String, String> {
-    let msgs = db.list_messages(dot_id, 12)?;
+    let msgs = db.prompt_history(dot_id, "", 12)?;
     if msgs.len() < 4 {
         return Ok("Not enough messages to compact.".into());
     }

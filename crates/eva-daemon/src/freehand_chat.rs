@@ -67,9 +67,19 @@ pub struct FreehandSessionRecord {
     pub freehand_home: String,
     pub provider: String,
     #[serde(default)]
+    pub workspace: Option<PathBuf>,
+    #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
     pub active_connection: Option<String>,
+}
+
+impl FreehandSessionRecord {
+    fn matches_workspace(&self, thread: &str, workspace: &Path) -> bool {
+        // A pre-upgrade named chat might have moved between folders.
+        // Only the default chat can never belong to a project.
+        self.workspace.as_deref().map_or(thread.is_empty(), |path| path == workspace)
+    }
 }
 
 /// Token usage & error details extracted from `<freehand_home>/sessions/<sid>/.state/meta.json`.
@@ -1350,7 +1360,7 @@ pub fn probe_available_agents(
             available: pi_avail,
             ready: pi_avail,
             detail: if pi_chat {
-                "For Chat, choose a saved API connection in Models.".to_string()
+                crate::model_connections::pi::CHOOSE.to_string()
             } else if pi_avail {
                 "This installation supports Workbench runs only.".to_string()
             } else {
@@ -2239,7 +2249,7 @@ fn build_acp_mcp_servers(
     if let Ok(store) = PluginStore::open_default(data_dir) {
         if let Ok(accounts) = store.list_accounts(None) {
             for acct in accounts {
-                if matches!(selection, PluginSelection::Accounts(ids) if !ids.contains(&acct.id)) {
+                if !selection.allows_account(&acct.id) {
                     continue;
                 }
                 if !acct.enabled.freehand_chat_enabled() || !acct.ready {
@@ -2263,8 +2273,7 @@ fn build_acp_mcp_servers(
     // Add enabled custom MCP servers (`custom-mcp-servers.json`).
     if let Ok(customs) = CustomMcpStore::new(data_dir).list() {
         for srv in customs {
-            if matches!(selection, PluginSelection::Accounts(ids)
-                if !ids.contains(&srv.id) && !ids.contains(&format!("custom:{}", srv.id))) {
+            if !selection.allows_custom(&srv.id) {
                 continue;
             }
             if !srv.enabled {
@@ -2533,7 +2542,7 @@ fn freehand_chat_prompt(
         None => user_text.to_owned(),
     };
     let prompt = format_prompt_for_mode(dot, mode, &request);
-    match db.memory_for_chat(cfg, actor, thread_id) {
+    match db.memory_for_chat(cfg, actor, thread_id, user_text) {
         Some(notes) => format!("{notes}\n\n{prompt}"),
         None => prompt,
     }
@@ -3548,12 +3557,13 @@ fn prepare_turn_launch(
     };
     let prev_sid = match load_freehand_session(data_dir, ids.dot_id, ids.thread_id) {
         Some(rec)
-            if session_record_matches_launch(&rec, &launch, active_connection.as_deref()) =>
+            if rec.matches_workspace(ids.thread_id, ws_path)
+                && session_record_matches_launch(&rec, &launch, active_connection.as_deref()) =>
         {
             Some(rec.session_id)
         }
         Some(_) => {
-            // Connection, provider, home, or model changed — drop stale pinned session record so
+            // Folder, connection, provider, home, or model changed — drop stale pinned session record so
             // `freehand acp` does not reuse the old session's pinned `config.json`.
             let _ = fs::remove_file(session_record_path(data_dir, ids.dot_id, ids.thread_id));
             None
@@ -3833,7 +3843,7 @@ pub fn run_freehand_turn(
         let cap = crate::policy::CapabilityLevel::from_str_lossy(&dot.capability);
         let sandboxed = project.as_ref().is_some_and(|p| p.sandbox_enabled);
         let selection = if permits_plugin_servers(cap, work_level, &mode, sandboxed) {
-            cfg.plugins_for_agent(dot_id, cap)
+            cfg.plugins_for_agent(dot_id, cap).within(db.chat_plugins())
         } else {
             PluginSelection::None
         };
@@ -3920,6 +3930,7 @@ pub fn run_freehand_turn(
             thread_id,
             &FreehandSessionRecord {
                 session_id: sid.clone(),
+                workspace: Some(ws_path.clone()),
                 freehand_home: launch.freehand_home.to_string_lossy().into_owned(),
                 provider: launch.provider.clone(),
                 model: launch.model.clone(),
@@ -4368,6 +4379,27 @@ pub fn routes<S: Clone + Send + Sync + 'static>(cfg: Arc<EvaConfig>, db: EvaDb) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_freehand_resume_pointer_cannot_restore_another_project() {
+        let home = tempfile::tempdir().unwrap();
+        let first = home.path().join("first");
+        let next = home.path().join("next");
+        let thread = "demo";
+        crate::projects::forget_chat_session(home.path(), "eva", thread);
+        let old = FreehandSessionRecord {
+            session_id: "previous".into(), workspace: Some(first.clone()), ..Default::default()
+        };
+        save_freehand_session(home.path(), "eva", thread, &old).unwrap();
+        let saved = load_freehand_session(home.path(), "eva", thread).unwrap();
+        assert!(saved.matches_workspace(thread, &first));
+        assert!(!saved.matches_workspace(thread, &next));
+        let legacy: FreehandSessionRecord = serde_json::from_str(
+            r#"{"session_id":"older","freehand_home":"demo","provider":"local"}"#,
+        ).unwrap();
+        assert!(!legacy.matches_workspace(thread, &next));
+        assert!(legacy.matches_workspace("", &first));
+    }
 
     #[test]
     fn parses_freehand_models_and_session_meta() {
@@ -5402,6 +5434,7 @@ mod tests {
         };
         let rec_vtx = FreehandSessionRecord {
             session_id: "sid-1".to_string(),
+            workspace: None,
             freehand_home: fh_home.to_string_lossy().into_owned(),
             provider: "vertex".to_string(),
             model: Some("google/gemini-4-neon".to_string()),
@@ -5410,6 +5443,7 @@ mod tests {
         assert!(!session_record_matches_launch(&rec_vtx, &launch_chatgpt, Some("chatgpt")));
         let rec_match = FreehandSessionRecord {
             session_id: "sid-2".to_string(),
+            workspace: None,
             freehand_home: fh_home.to_string_lossy().into_owned(),
             provider: "openai".to_string(),
             model: Some("gpt-6-luna".to_string()),

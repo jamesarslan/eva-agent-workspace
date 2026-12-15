@@ -3075,7 +3075,7 @@ fn first_run_welcome_no_model_and_signin_in_headless_browser() {
         return;
     };
 
-    // Mock server with four modes controlled by query param on driver or path:
+    // Mock server with a separate browser driver per sign-in mode.
     // Scenario A: empty install with no reachable lanes -> welcome + no-model bar + composer usable + send dismisses welcome.
     // Scenario B: auth enforced -> sign-in page copy, command box, show/hide toggle, wrong token (401), server error, valid token.
     // Scenario D ("pair"): auth enforced and the page is opened with a link from `eva connect`
@@ -3195,6 +3195,16 @@ async function waitFor(fn, label, ms = 25000) {
   const cmdText = view.querySelector("#signin-cmd-host")?.textContent || "";
   if (!cmdText.includes("eva setup token --copy")) {
     checks.push("missing eva setup token --copy command box");
+  }
+  const enter = document.getElementById("signin-submit");
+  enter.scrollIntoView({block: "center", behavior: "instant"});
+  const rect = enter.getBoundingClientRect();
+  const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+  if (!hit || !enter.contains(hit) || rect.left < 0 || rect.right > innerWidth) {
+    checks.push("sign-in button is covered or outside the screen");
+  }
+  if (document.getElementById("bottom-bar").getClientRects().length) {
+    checks.push("signed-out navigation takes up space");
   }
   const input = document.getElementById("signin-token");
   const toggle = document.getElementById("signin-token-toggle");
@@ -3557,15 +3567,18 @@ async function signOut() {
             }
 
             let cur_mode = mode_bg.lock().unwrap().clone();
-            // Both sign-in scenarios ask for a token; "pair" also knows the hand-set one.
-            let auth_on = cur_mode == "auth" || cur_mode == "pair";
+            let trial = matches!(cur_mode.as_str(), "trial" | "trial-url");
+            let auth_on = trial || cur_mode == "auth" || cur_mode == "pair";
             let signed_in = auth_header == "bearer valid-demo-token"
+                || (cur_mode == "trial" && auth_header == format!("bearer {}", "c".repeat(64)))
                 || (cur_mode == "pair" && auth_header == format!("bearer {HAND_SET_TOKEN}"));
             let (status, ct, body): (&str, &str, Vec<u8>) = match target {
-                "/" | "/index.html" => {
+                "/" | "/index.html" | "/?trial=1" => {
                     let html = std::str::from_utf8(eva_web::asset("index.html").unwrap().bytes)
                         .unwrap();
-                    let script = if cur_mode == "auth" {
+                    let script = if trial {
+                        "/driver-trial.js"
+                    } else if cur_mode == "auth" {
                         "/driver-b.js"
                     } else if cur_mode == "pair" {
                         "/driver-d.js"
@@ -3601,8 +3614,21 @@ async function signOut() {
                     "application/javascript; charset=utf-8",
                     driver_d.as_bytes().to_vec(),
                 ),
+                "/driver-trial.js" => (
+                    "200 OK",
+                    "application/javascript; charset=utf-8",
+                    include_bytes!("fixtures/trial-signin.js").to_vec(),
+                ),
                 "/api/health" => {
-                    let body = if auth_on {
+                    let trial_health;
+                    let body = if cur_mode == "trial" {
+                        trial_health = serde_json::json!({
+                            "status":"ok", "version":"0.9.6", "bearer_auth_enforced":true,
+                            "trial":true, "trial_file_id":"4".repeat(32), "bind":addr.to_string(),
+                            "features":["work_level"]
+                        }).to_string();
+                        &trial_health
+                    } else if auth_on {
                         r#"{"status":"ok","version":"0.9.6","bearer_auth_enforced":true}"#
                     } else {
                         r#"{"status":"ok","version":"0.9.6","bearer_auth_enforced":false}"#
@@ -3636,6 +3662,11 @@ async function signOut() {
                         br#"{"error":"unauthorized"}"#.to_vec(),
                     )
                 }
+                "/api/local/work-level" if cur_mode == "trial" => (
+                    "200 OK",
+                    "application/json",
+                    br#"{"level":"turbo"}"#.to_vec(),
+                ),
                 "/api/overview" => (
                     "200 OK",
                     "application/json",
@@ -3715,14 +3746,19 @@ async function signOut() {
         ("fresh-ready", "1280,800"),
         ("auth", "1280,800"),
         ("auth", "390,844"),
+        ("auth", "320,640"),
         ("pair", "1280,800"),
         ("pair", "390,844"),
+        ("trial", "320,740"),
+        ("trial-url", "390,844"),
     ] {
         let (w, h) = parse_viewport(viewport);
         *mode.lock().unwrap() = scen.to_string();
         // The "pair" scenario opens the page the way a link from `eva connect` does.
-        let url = if scen == "pair" {
+        let url = if scen == "pair" || scen == "trial" {
             format!("http://{addr}/#pair={GOOD_PAIR_CODE}")
+        } else if scen == "trial-url" {
+            format!("http://{addr}/?trial=1")
         } else {
             format!("http://{addr}/#/")
         };
@@ -7535,11 +7571,12 @@ fn three_levels_chat_work_build_in_headless_browser() {
     }
     const chatRoutes = visibleRoutes("#rail-nav a[data-route]");
     if (document.getElementById("nav-models")?.getBoundingClientRect().height < 1 ||
+        document.getElementById("nav-plugins")?.getBoundingClientRect().height < 1 ||
         document.querySelector("#rail-system summary")?.getBoundingClientRect().height > 0) {
-      issues.push("Essentials should expose Models directly");
+      issues.push("Essentials should expose Models and Plugins directly");
     }
-    if (chatRoutes.join(",") !== "today,chat,work,factories,first-steps,watch-factory,templates,models,settings") {
-      issues.push("NothingSetUp sidebar routes expected today,chat,work,factories,first-steps,watch-factory,templates,models,settings, got " + chatRoutes.join(","));
+    if (chatRoutes.join(",") !== "today,chat,work,factories,first-steps,watch-factory,templates,plugins,models,settings") {
+      issues.push("NothingSetUp sidebar routes expected today,chat,work,factories,first-steps,watch-factory,templates,plugins,models,settings, got " + chatRoutes.join(","));
     }
     const headingsAtChat = visibleHeadings();
     if (headingsAtChat.join(",") !== "Tools & System") {
@@ -8284,7 +8321,7 @@ fn templates_gallery_and_settings_map_in_headless_browser() {
       issues.push("Chat Settings Map groups mismatch: " + visibleMapGroups().join(","));
     }
     const chatItems = visibleMapItems().join(",");
-    if (chatItems !== "general,models,memory,safety,privacy,connection,phone,templates,system,updates") {
+    if (chatItems !== "general,models,plugins,memory,safety,privacy,connection,phone,templates,system,updates") {
       issues.push("Chat Settings Map items mismatch: " + chatItems);
     }
 
@@ -8355,7 +8392,7 @@ fn templates_gallery_and_settings_map_in_headless_browser() {
       issues.push("Work Settings Map groups mismatch: " + visibleMapGroups().join(","));
     }
     const workItems = visibleMapItems().join(",");
-    if (workItems !== "general,models,memory,safety,privacy,connection,phone,templates,system,updates,packs,plugins,routines,factories,machines,model-order,run-route") {
+    if (workItems !== "general,models,plugins,memory,safety,privacy,connection,phone,templates,system,updates,packs,routines,factories,machines,model-order,run-route") {
       issues.push("Work Settings Map items mismatch: " + workItems);
     }
 
@@ -8403,7 +8440,7 @@ fn templates_gallery_and_settings_map_in_headless_browser() {
     const buildItems = visibleMapItems().join(",");
     if (
       buildItems !==
-      "general,models,memory,safety,privacy,connection,phone,templates,system,updates,packs,plugins,routines,factories,machines,model-order,run-route"
+      "general,models,plugins,memory,safety,privacy,connection,phone,templates,system,updates,packs,routines,factories,machines,model-order,run-route"
     ) {
       issues.push("Build Settings Map items mismatch: " + buildItems);
     }
@@ -9225,6 +9262,12 @@ fn work_level_ui_uses_daemon_route_names_and_plain_words() {
     assert!(api_js.contains("\"/api/local/work-level\""));
     let app_js = read("ui/app.js");
     assert!(app_js.contains("healthHasFeature(\"work_level\")"));
+    let settings = read("ui/view-settings.js");
+    assert!(settings.contains("isHigher && !trialPage"));
+    assert!(settings.contains("This trial has its own safety level."));
+    assert!(settings.contains("If your launcher offers Trial safety"));
+    assert!(read("ui/view-work.js").contains("If your launcher offers Trial safety"));
+    assert!(settings.contains("then type turbo to confirm."));
     let html = read("index.html");
     assert!(html.contains("id=\"work-level-banner\""));
     assert!(html.contains(

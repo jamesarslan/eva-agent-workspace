@@ -1,0 +1,187 @@
+// Setup guidance and install controls derive from the host running Eva.
+import { el } from "./dom.js";
+import { chip, commandBox, notice } from "./components.js";
+import { OMP_WORK_GUIDE } from "./plugin-sharing.js";
+
+const LAUNCHER_NAMES = {
+  node: "Node.js", npx: "npm", uvx: "uv", git: "Git", gh: "GitHub CLI", ntn: "Notion CLI",
+  "neptune-memory": "Neptune Memory", eva: "Eva CLI", cc: "C build tools", cargo: "Rust and Cargo",
+  rustc: "Rust", "firecrawl-local": "Firecrawl Local",
+};
+
+export function launcherIssue(runtime) {
+  if (runtime === "unsupported") return "Unavailable on this host";
+  return runtime ? "Needs " + (LAUNCHER_NAMES[runtime] || runtime) : "";
+}
+
+export const COMMON_PLUGINS = [
+  ["free-search", "Web search", "Exa · No key or install"],
+  ["playwright", "Browse pages", "Playwright"],
+  ["blender", "3D scenes", "Blender"],
+  ["firecrawl-free", "Read sites", "Firecrawl · Optional"],
+  ["firecrawl-local", "Firecrawl Local"], ["chrome-devtools", "Chrome DevTools"], ["github-cli", "GitHub CLI"], ["github", "GitHub with token"],
+  ["slack", "Slack"], ["notion-cli", "Notion CLI"], ["notion", "Notion with token"],
+];
+
+export function quickSetup(choices, plugins, review, hasAccounts) {
+  const heading = el("div", { class: "plugin-quick" });
+  const primary = choices.filter(([, , hint]) => hint);
+  const others = choices.filter(([, , hint]) => !hint);
+  const open = (id) => ({ type: "button", attrs: { "data-plugin-setup": id }, on: { click: () => review(id) } });
+  if (primary.length) {
+    heading.append(el("p", { class: "hint", text: hasAccounts
+      ? "Quick setup · Connect another service with sharing off."
+      : "Connect, test and share selected tools." }));
+    heading.append(el("div", { class: "plugin-quick-tasks" }, primary.map(([id, title, hint]) => {
+      const missing = plugins.find((p) => p.id === id)?.setup?.missing_launcher;
+      const requirement = launcherIssue(missing);
+      return el("button", { ...open(id), class: "plugin-quick-task" },
+        el("strong", { text: title }), el("span", { text: hint + (requirement ? " · " + requirement : "") }));
+    })));
+  }
+  if (others.length) heading.append(el("div", { class: "plugin-guide-meta" },
+    el("span", { class: "hint", text: primary.length ? "More" : "Quick setup" }),
+    others.map(([id, label]) => el("button", { ...open(id), class: "btn sm", text: label }))));
+  return heading;
+}
+
+function setupLink(href, text) {
+  if (!/^https:\/\//.test(href)) return null;
+  return el("a", { href, text, target: "_blank", rel: "noopener noreferrer" });
+}
+
+export function adapterActions(plugin, install, savingKey, error) {
+  const account = plugin.accounts?.find((account) => account.id && !account._synthetic);
+  if (!account || !install || !canManageAdapter(plugin)) return null;
+  const repair = plugin.setup.installed;
+  const busy = savingKey === "adapter:" + plugin.id;
+  const title = repair ? "Reinstall adapter" : "Install adapter";
+  const action = el("button", {
+    class: "btn sm", type: "button", text: busy ? "Installing…" : title,
+    disabled: Boolean(savingKey || plugin.setup.missing_launcher), attrs: { "data-plugin-install": plugin.id },
+    on: { click: () => install(account.id, plugin.id, repair) },
+  });
+  const body = el("div", { class: "plugin-permission-options" },
+    el("span", { class: "hint", text: "Download the adapter for all " + (plugin.label || plugin.id) +
+      " accounts on this computer. Your saved permissions stay the same." }),
+    action, error ? notice("danger", error) : null);
+  if (!repair) return body;
+  return el("details", { class: "plugin-setup-more", attrs: busy || error ? { open: "" } : {} },
+    el("summary", { text: "Repair installation" }), body);
+}
+
+function canManageAdapter(plugin) {
+  return ["playwright", "chrome-devtools", "blender", "firecrawl-local"].includes(plugin.id) &&
+    plugin.transport === "stdio" && plugin.setup?.installable === true && typeof plugin.setup.installed === "boolean";
+}
+
+export function offerAdapter(plugin) {
+  return canManageAdapter(plugin) && !plugin.setup.installed;
+}
+
+export function quickGuide(plugin) {
+  return Boolean(plugin.setup) && ["playwright", "chrome-devtools", "blender", "firecrawl-local", "firecrawl-free", "firecrawl-cloud", "free-search", "github-cli", "notion-cli", "neptune-memory"].includes(plugin.id);
+}
+
+export function pluginSetupGuide(plugin, onRetry, alternatives, review) {
+  const s = plugin.setup;
+  const guide = el("div", { class: "plugin-guide" });
+  const auth = { none: "No key", token: "Key required", "server-login": "Sign in with provider" };
+  const platform = { macos: "macOS", linux: "Linux", windows: "Windows" }[s.host_os];
+  const localReader = plugin.id === "firecrawl-local";
+  const unsupported = s.missing_launcher === "unsupported";
+  const host = unsupported ? platform || "Eva host" :
+    s.launcher ? (platform || "Eva host") + " · " + (LAUNCHER_NAMES[s.launcher] || s.launcher) :
+    plugin.transport === "http" ? "Hosted server" : "Trigger only";
+  const version = ["hosted", "builtin"].includes(s.version) ? "" : s.version;
+  guide.append(el("div", { class: "plugin-guide-meta" },
+    chip(host), chip(plugin.id === "neptune-memory" ? "Vendor graph access" : plugin.id === "github-cli" ? "GitHub CLI sign-in" : plugin.id === "notion-cli" ? "Notion CLI sign-in" : auth[s.auth] || "Check sign-in"), [s.publisher, version].filter(Boolean).join(" · "),
+    setupLink(s.docs_url, "Setup guide ↗"),
+    setupLink(s.application_url, plugin.id === "blender" ? "Get Blender ↗" :
+      plugin.id === "firecrawl-cloud" ? "Get an API key ↗" : "Get Chrome ↗"),
+  ));
+  if (unsupported) {
+    guide.append(notice("warn", "Local builds require macOS or Linux on ARM64 or x86-64. Use hosted Firecrawl or Eva Native’s built-in page reader here."));
+  } else if (s.missing_launcher) {
+    const runtime = s.missing_launcher;
+    const installer = setupLink(s.launcher_docs_url, "Get " + (["cargo", "rustc"].includes(runtime)
+      ? "Rust" : ["node", "npx"].includes(runtime) ? "Node.js" : LAUNCHER_NAMES[runtime] || runtime) + " ↗");
+    const packageName = ["node", "npx"].includes(runtime) ? "Node.js LTS with npm" : LAUNCHER_NAMES[runtime];
+    const hint = runtime === "neptune-memory"
+      ? "Set up Neptune Memory 2.45.2 and register a graph on the Mac or Linux host running Eva. Eva checks the vendor launcher in ~/.local/bin."
+      : runtime === "eva"
+      ? "Install the Eva CLI beside eva-d on the computer running Eva."
+      : "Eva cannot find " + runtime + ". Install " + (packageName || runtime) + " on the computer running Eva. Restart Eva if the PATH has changed.";
+    guide.append(notice("warn", hint, { actions: [
+      installer, el("button", { class: "btn sm", type: "button", text: "Check again", on: { click: () => onRetry?.() } }),
+    ] }));
+  }
+  if (s.installed === true && !unsupported) {
+    guide.append(el("span", { text: "Adapter installed in Eva. New connections reuse it." }));
+  } else if (localReader && offerAdapter(plugin)) {
+    guide.append(el("span", { class: "plugin-install-notice",
+      text: "Eva downloads and builds the reader from crates.io. Allow several minutes and space for build files. No API key or Docker needed." }));
+  } else if (offerAdapter(plugin)) {
+    const tools = plugin.id === "blender" ? "uv, Git and Python 3.10 or later (3.12+ on Windows ARM64)" : "Node.js and npm";
+    const app = plugin.id === "blender" ? "Blender 5.1 or later" : "the browser";
+    guide.append(el("span", { class: "plugin-install-notice", text:
+      (plugin.added ? "" : "Install & connect downloads this adapter to Eva’s data folder and runs it. ") +
+      (s.browser?.supported ? "Requires " + tools + ". Use an installed browser or add a headless browser after connecting."
+        : "Requires " + tools + ". Install " + app + " separately. The first download can take a minute.") }));
+  } else if (["npx", "uvx"].includes(s.launcher)) {
+    guide.append(el("span", { text: "Connecting can download and run this package on the computer running Eva." }));
+  }
+  const steps = quickGuide(plugin) && Array.isArray(plugin.setup_steps) ? plugin.setup_steps.filter(Boolean) : [];
+  const browser = ["playwright", "chrome-devtools"].includes(plugin.id);
+  const missingNode = ["node", "npx"].includes(s.missing_launcher);
+  if (browser && s.browser?.supported) {
+    if (!plugin.added && !s.browser.system) guide.append(el("span", { class: "hint",
+      text: s.browser.installed ? "Select the existing headless browser after connecting." :
+        "No system browser detected. The optional headless browser runs with a separate profile." }));
+  } else if (browser && s.host_os === "windows") {
+    guide.append(el("span", { text: "On the Windows computer running Eva, install stable Chrome" +
+      (missingNode || s.installed ? "." : " and Node.js LTS with npm. Keep node.exe and npx.cmd in the same folder.") }));
+  } else if (browser && s.host_os === "macos") {
+    guide.append(el("span", { text: "On the Mac running Eva, " +
+      (missingNode || s.installed ? "" : "install Node.js LTS with npm and ") + "put Google Chrome in Applications." }));
+  } else if (steps.length && !unsupported && (!localReader || s.missing_launcher)) guide.append(el("span", { text: steps[0] }));
+  const more = quickGuide(plugin) ? el("div", { class: "plugin-permission-options" }) : guide;
+  if (steps.length > 1 && !unsupported) {
+    const from = localReader ? (s.installed ? 2 : s.missing_launcher ? 1 : 0) : 1;
+    more.append(el("ol", { class: "plugin-setup-steps" }, steps.slice(from).map((text) => el("li", { text }))));
+  }
+  if (quickGuide(plugin) || ["browser", "search"].includes(String(plugin.category).toLowerCase())) {
+    more.append(el("span", { text: "Compatible Chat engines include Eva Native, default FreeHand, OMP and Pi with an API connection. OMP and Pi each require explicit sharing. Agent policy still applies." }),
+      el("span", { text: OMP_WORK_GUIDE }));
+    if (browser) {
+      if (s.host_os === "linux") more.append(el("span", { text: "Linux runs stable Chrome or a supported system Chromium package without a window." }));
+      more.append(el("span", { text: "In Pi and OMP Safe mode, browser navigation needs a read-only label. These servers currently omit that label for navigation." }));
+    }
+  }
+  if (s.network) more.append(el("span", {}, el("strong", { text: "Network  " }), s.network));
+  if (s.scopes_note && !unsupported) (localReader ? more : guide).append(el("span", { text: s.scopes_note }));
+  const otherOptions = {
+    "firecrawl-local": [["firecrawl-free", "Use hosted Firecrawl"], ["free-search", "Find pages with Exa"]],
+    "firecrawl-free": [["firecrawl-local", "Read pages locally"], ["firecrawl-cloud", "Use Firecrawl with an API key"], ["free-search", "Try Exa web search"]],
+    notion: [["notion-cli", "Use Notion CLI for one page"]],
+    "notion-cli": [["notion", "Use a Notion integration token"]],
+    github: [["github-cli", "Use GitHub CLI for one repository"]],
+    "github-cli": [["github", "Use a GitHub token for files and issues"]],
+  }[plugin.id];
+  if (Array.isArray(otherOptions)) {
+    const choices = otherOptions.filter(([id]) => alternatives.some((p) => p.id === id && p.setup?.missing_launcher !== "unsupported"));
+    if (choices.length) guide.append(el("div", { class: "plugin-guide-meta" },
+      choices.map(([id, text]) => el("button", { class: "btn sm", type: "button", text,
+        attrs: { "data-plugin-alternative": id }, on: { click: () => review(id) } }))));
+  }
+  if (s.warning && !unsupported) guide.append(notice("warn", s.warning));
+  if (s.login?.length) guide.append(el("span", { text: "Run the provider sign-in command on the computer running Eva." }), commandBox(s.login.join(" ")));
+  more.append(el("small", { class: "hint", text: plugin.transport === "none"
+    ? "This connection supports triggers. Checking settings does not contact the server."
+    : "A successful connection check lists tools. It does not run them or verify access to a particular page, file or app." }));
+  if (more !== guide) {
+    guide.append(el("details", { class: "plugin-setup-more" },
+      el("summary", { text: "Setup steps and compatible Chat engines" }), more));
+  }
+  return guide;
+}

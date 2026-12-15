@@ -39,7 +39,10 @@ use crate::config::EvaConfig;
 use crate::db::{now_iso, EvaDb};
 
 mod offline;
+pub(crate) mod omp_work;
+mod openrouter_catalog;
 mod plugin_sharing;
+mod plugin_browser;
 
 /// One tool advertised by a plugin account, together with whether the user has allowed it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +62,9 @@ pub struct PluginToolsReport {
     pub account_id: String,
     pub plugin_name: String,
     pub reachable: bool,
+    /// A server can list its tools before it asks the user to sign in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in_verified: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub tools: Vec<PluginToolItem>,
@@ -119,6 +125,9 @@ pub fn build_update_status(data_dir: &Path, exe_path: Option<&Path>) -> UpdateSt
 pub struct CreatePluginAccountInput {
     pub service: String,
     pub label: String,
+    /// Only the owner's explicit Install & connect action requests a download.
+    #[serde(default)]
+    pub install_adapter: bool,
     #[serde(default)]
     pub fields: BTreeMap<String, String>,
     #[serde(default)]
@@ -159,6 +168,8 @@ pub struct UpdatePluginAccountInput {
 pub struct PluginAccountTestReport {
     pub ok: bool,
     pub ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in_verified: Option<bool>,
     pub detail: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools_count: Option<usize>,
@@ -207,6 +218,7 @@ pub fn probe_plugin_tools_with_store<V: eva_plugins::Vault>(
                 account_id: acct.id,
                 plugin_name,
                 reachable: false,
+                sign_in_verified: None,
                 error: Some(e.to_string()),
                 tools: Vec::new(),
             });
@@ -215,6 +227,16 @@ pub fn probe_plugin_tools_with_store<V: eva_plugins::Vault>(
 
     set_plugin_probe_timeouts(&mut cfg);
 
+    // Managed launch errors can contain private absolute paths or package diagnostics.
+    let entry = store.catalog().get(&acct.service);
+    let managed = entry.is_some_and(|entry| store.adapter_state(entry).installed());
+    let probe_error = |error: eva_mcp::McpError| {
+        if managed {
+            "The installed adapter did not answer. Check its runtime and try Repair installation in Plugins.".to_owned()
+        } else {
+            error.to_string()
+        }
+    };
     let client = match eva_mcp::McpClient::connect(&cfg) {
         Ok(c) => c,
         Err(e) => {
@@ -223,7 +245,8 @@ pub fn probe_plugin_tools_with_store<V: eva_plugins::Vault>(
                 account_id: acct.id,
                 plugin_name,
                 reachable: false,
-                error: Some(e.to_string()),
+                sign_in_verified: None,
+                error: Some(probe_error(e)),
                 tools: Vec::new(),
             });
         }
@@ -240,7 +263,8 @@ pub fn probe_plugin_tools_with_store<V: eva_plugins::Vault>(
                 account_id: acct.id,
                 plugin_name,
                 reachable: false,
-                error: Some(e.to_string()),
+                sign_in_verified: None,
+                error: Some(probe_error(e)),
                 tools: Vec::new(),
             });
         }
@@ -280,6 +304,9 @@ pub fn probe_plugin_tools_with_store<V: eva_plugins::Vault>(
         account_id: acct.id,
         plugin_name,
         reachable: true,
+        sign_in_verified: entry
+            .filter(|entry| entry.auth == eva_plugins::AuthKind::ServerLogin)
+            .map(|_| false),
         error: None,
         tools,
     })
@@ -338,6 +365,9 @@ pub fn create_plugin_account_in_dir(
     input: CreatePluginAccountInput,
 ) -> Result<eva_local::LocalPluginAccount, eva_local::LocalError> {
     let store = eva_plugins::PluginStore::open_default(data_dir).map_err(map_plugin_err)?;
+    if input.install_adapter {
+        store.install_adapter(input.service.trim()).map_err(map_plugin_err)?;
+    }
     let created = store
         .save_unassigned_account(
             input.service.trim(),
@@ -478,6 +508,13 @@ pub fn test_plugin_account_in_dir(
     account_query: &str,
 ) -> Result<PluginAccountTestReport, eva_local::LocalError> {
     let store = eva_plugins::PluginStore::open_default(data_dir).map_err(map_plugin_err)?;
+    test_plugin_account_with_store(&store, account_query)
+}
+
+fn test_plugin_account_with_store<V: eva_plugins::Vault>(
+    store: &eva_plugins::PluginStore<V>,
+    account_query: &str,
+) -> Result<PluginAccountTestReport, eva_local::LocalError> {
     let readiness = store
         .test_account_ready_system(account_query)
         .map_err(map_plugin_err)?;
@@ -487,6 +524,7 @@ pub fn test_plugin_account_in_dir(
         return Ok(PluginAccountTestReport {
             ok: false,
             ready: false,
+            sign_in_verified: None,
             detail: readiness.summary,
             tools_count: None,
         });
@@ -497,23 +535,33 @@ pub fn test_plugin_account_in_dir(
         return Ok(PluginAccountTestReport {
             ok: true,
             ready: true,
+            sign_in_verified: None,
             detail: readiness.summary,
             tools_count: None,
         });
     }
 
-    let probe = probe_plugin_tools_with_store(&store, &readiness.account_id, &eva_plugins::PathLookup)?;
+    let probe = probe_plugin_tools_with_store(store, &readiness.account_id, &eva_plugins::PathLookup)?;
     if probe.reachable {
         let count = probe.tools.len();
         let _ = store.record_tested(&readiness.account_id, true, count as u64);
         Ok(PluginAccountTestReport {
             ok: true,
             ready: true,
-            detail: format!(
-                "{} connected cleanly ({count} tool{} available).",
-                readiness.service_label,
-                if count == 1 { "" } else { "s" }
-            ),
+            sign_in_verified: probe.sign_in_verified,
+            detail: if probe.sign_in_verified == Some(false) {
+                format!(
+                    "{} listed {count} tool{}. This check did not verify your sign-in.",
+                    readiness.service_label,
+                    if count == 1 { "" } else { "s" }
+                )
+            } else {
+                format!(
+                    "{} connected cleanly ({count} tool{} available).",
+                    readiness.service_label,
+                    if count == 1 { "" } else { "s" }
+                )
+            },
             tools_count: Some(count),
         })
     } else {
@@ -521,6 +569,7 @@ pub fn test_plugin_account_in_dir(
         Ok(PluginAccountTestReport {
             ok: false,
             ready: true,
+            sign_in_verified: None,
             detail: probe
                 .error
                 .unwrap_or_else(|| format!("{} did not answer the connection test.", readiness.service_label)),
@@ -547,6 +596,29 @@ pub trait LocalProvider: Send + Sync + 'static {
     ) -> Result<eva_local::MachineCheckReport, eva_local::LocalError>;
     fn plugins(&self, fresh: bool) -> Result<eva_local::PluginsReport, eva_local::LocalError>;
     fn plugin_tools(&self, account_id: &str) -> Result<PluginToolsReport, eva_local::LocalError>;
+    fn github_login(&self) -> Result<String, eva_local::LocalError> {
+        Err(eva_local::LocalError::BadRequest("GitHub CLI discovery is unavailable.".into()))
+    }
+    fn notion_login(&self, _workspace: Option<&str>) -> Result<eva_plugins::notion::Connection, eva_local::LocalError> {
+        Err(eva_local::LocalError::BadRequest("Notion CLI discovery is unavailable.".into()))
+    }
+    fn install_plugin_adapter(
+        &self,
+        _account_id: &str,
+        _service: &str,
+        _repair: bool,
+    ) -> Result<(), eva_local::LocalError> {
+        Err(eva_local::LocalError::BadRequest("Plugin installation is unavailable.".into()))
+    }
+    fn choose_plugin_browser(
+        &self,
+        _id: &str,
+        _service: &str,
+        _expected: bool,
+        _action: eva_plugins::BrowserAction,
+    ) -> Result<bool, eva_local::LocalError> {
+        Err(eva_local::LocalError::BadRequest("Browser installation is unavailable.".into()))
+    }
     fn set_plugin_allowed_tools(
         &self,
         account_id: &str,
@@ -941,6 +1013,41 @@ impl LocalProvider for RealLocalProvider {
     fn plugin_tools(&self, account_id: &str) -> Result<PluginToolsReport, eva_local::LocalError> {
         let store = eva_plugins::PluginStore::open_default(&self.data_dir).map_err(map_plugin_err)?;
         probe_plugin_tools_with_store(&store, account_id, &eva_plugins::PathLookup)
+    }
+
+    fn github_login(&self) -> Result<String, eva_local::LocalError> {
+        eva_plugins::github::active_login().map_err(map_plugin_err)
+    }
+
+    fn notion_login(&self, workspace: Option<&str>) -> Result<eva_plugins::notion::Connection, eva_local::LocalError> {
+        eva_plugins::notion::active_connection(workspace).map_err(map_plugin_err)
+    }
+
+    fn install_plugin_adapter(
+        &self,
+        account_id: &str,
+        service: &str,
+        repair: bool,
+    ) -> Result<(), eva_local::LocalError> {
+        let store = eva_plugins::PluginStore::open_default(&self.data_dir).map_err(map_plugin_err)?;
+        store.install_account_adapter(account_id, service, repair).map_err(map_plugin_err)?;
+        self.cache.invalidate_plugins();
+        eva_local::invalidate_plugins_cache();
+        Ok(())
+    }
+
+    fn choose_plugin_browser(
+        &self,
+        id: &str,
+        service: &str,
+        expected: bool,
+        action: eva_plugins::BrowserAction,
+    ) -> Result<bool, eva_local::LocalError> {
+        let store = eva_plugins::PluginStore::open_default(&self.data_dir).map_err(map_plugin_err)?;
+        let installed = store.choose_browser(id, service, expected, action).map_err(map_plugin_err)?;
+        self.cache.invalidate_plugins();
+        eva_local::invalidate_plugins_cache();
+        Ok(installed)
     }
 
     fn set_plugin_allowed_tools(
@@ -1568,11 +1675,7 @@ fn plugin_agent_access(
         let policy_accounts = report.plugins.iter()
             .filter(|plugin| plugin.transport != "none")
             .flat_map(|plugin| &plugin.accounts)
-            .filter(|account| match &policy {
-                crate::config::PluginSelection::All => true,
-                crate::config::PluginSelection::Accounts(ids) => ids.contains(&account.id),
-                crate::config::PluginSelection::None => false,
-            })
+            .filter(|account| policy.allows_account(&account.id))
             .map(|account| account.id.clone())
             .collect();
         let read_only = matches!(cap, crate::policy::CapabilityLevel::ReadOnly | crate::policy::CapabilityLevel::DraftOnly)
@@ -1616,11 +1719,7 @@ async fn api_plugins(
                 .cfg
                 .plugins_for_agent("eva", crate::policy::CapabilityLevel::Orchestrator);
             for account in report.plugins.iter_mut().flat_map(|p| &mut p.accounts) {
-                account.eva_allowed_by_config = Some(match &policy {
-                    crate::config::PluginSelection::All => true,
-                    crate::config::PluginSelection::Accounts(ids) => ids.contains(&account.id),
-                    crate::config::PluginSelection::None => false,
-                });
+                account.eva_allowed_by_config = Some(policy.allows_account(&account.id));
             }
             Json(report).into_response()
         }
@@ -2031,6 +2130,8 @@ struct StartLocalServerInput {
 struct SetModelRouterDefaultInput {
     kind: String,
     id: String,
+    #[serde(default)]
+    expected_preferred: Option<String>,
     #[serde(default = "default_true_flag")]
     clear_vendor_preferred: bool,
 }
@@ -2049,7 +2150,16 @@ struct HarnessDefaultEntry {
     default_account_id: String,
 }
 
+impl HarnessDefaultEntry {
+    fn unsupported_freehand_choice(&self, harness: &str) -> Option<&str> {
+        (harness == "freehand" && self.default_account_id.is_empty()).then_some(())?;
+        [self.default_preset.as_str(), self.default_model.as_str()].into_iter()
+            .find(|value| !matches!(value.trim(), "" | "default"))
+    }
+}
+
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SaveHarnessDefaultInput {
     #[serde(default = "default_local_machine")]
     machine: String,
@@ -2060,6 +2170,8 @@ struct SaveHarnessDefaultInput {
     default_preset: String,
     #[serde(default)]
     default_account_id: String,
+    #[serde(default)]
+    expected_preferred: Option<String>,
 }
 
 fn default_local_machine() -> String {
@@ -2070,7 +2182,8 @@ const HARNESS_DEFAULTS_KEY: &str = "harness.defaults";
 const MODEL_ROUTER_PROVIDERS_KEY: &str = "model_router.providers";
 const MODEL_ROUTER_DEFAULT_PROVIDER_KEY: &str = "model_router.default_provider";
 mod shared;
-pub(crate) use shared::{clear_provider_defaults, default_harnesses, native_lanes, provider_default, shareable_providers};
+pub(crate) use shared::{checked_provider_default, clear_shared_default};
+pub(crate) use shared::{unique_connection_name, new_openrouter_sign_in, save_shared_provider, clear_provider_defaults, default_harnesses, native_lanes, provider_default, shareable_providers};
 use shared::{provider_vault, set_provider_default, SHARED_HARNESSES};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2156,25 +2269,6 @@ pub(crate) fn list_shared_providers(db: &EvaDb) -> Vec<SharedProviderRecord> {
         .unwrap_or_default()
 }
 
-fn write_shared_providers(
-    db: &EvaDb,
-    providers: &[SharedProviderRecord],
-    actor: &str,
-) -> Result<(), eva_local::LocalError> {
-    let conn = db
-        .open_conn()
-        .map_err(eva_local::LocalError::Conflict)?;
-    let raw = serde_json::to_string(providers)
-        .map_err(|e| eva_local::LocalError::Conflict(e.to_string()))?;
-    conn.execute(
-        "INSERT INTO settings(key, value, updated_at, updated_by) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at, updated_by = excluded.updated_by",
-        rusqlite::params![MODEL_ROUTER_PROVIDERS_KEY, raw, now_iso(), actor],
-    )
-    .map_err(|e| eva_local::LocalError::Conflict(e.to_string()))?;
-    Ok(())
-}
-
 pub(crate) fn read_default_provider_id(db: &EvaDb) -> Option<String> {
     let conn = db.open_conn().ok()?;
     let raw: Option<String> = conn
@@ -2185,34 +2279,6 @@ pub(crate) fn read_default_provider_id(db: &EvaDb) -> Option<String> {
         )
         .ok();
     raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
-}
-
-pub(crate) fn write_default_provider_id(
-    db: &EvaDb,
-    id: Option<&str>,
-    actor: &str,
-) -> Result<(), eva_local::LocalError> {
-    let conn = db
-        .open_conn()
-        .map_err(eva_local::LocalError::Conflict)?;
-    match id.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(val) => {
-            conn.execute(
-                "INSERT INTO settings(key, value, updated_at, updated_by) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at, updated_by = excluded.updated_by",
-                rusqlite::params![MODEL_ROUTER_DEFAULT_PROVIDER_KEY, val, now_iso(), actor],
-            )
-            .map_err(|e| eva_local::LocalError::Conflict(e.to_string()))?;
-        }
-        None => {
-            conn.execute(
-                "DELETE FROM settings WHERE key = ?1",
-                [MODEL_ROUTER_DEFAULT_PROVIDER_KEY],
-            )
-            .map_err(|e| eva_local::LocalError::Conflict(e.to_string()))?;
-        }
-    }
-    Ok(())
 }
 
 pub(crate) fn resolve_shared_provider_key(db: &EvaDb, vault_slot: &str) -> Option<String> {
@@ -2278,43 +2344,21 @@ fn sanitize_provider_slug(raw: &str) -> String {
     }
 }
 
-fn read_harness_defaults_map(
-    db: &EvaDb,
-) -> Result<BTreeMap<String, BTreeMap<String, HarnessDefaultEntry>>, eva_local::LocalError> {
-    let conn = db
-        .open_conn()
-        .map_err(eva_local::LocalError::Conflict)?;
-    let raw: Option<String> = conn
-        .query_row(
-            "SELECT value FROM settings WHERE key = ?1",
-            [HARNESS_DEFAULTS_KEY],
-            |r| r.get(0),
-        )
-        .ok();
-    match raw {
-        Some(text) if !text.trim().is_empty() => serde_json::from_str(&text)
-            .map_err(|e| eva_local::LocalError::Conflict(format!("Invalid harness defaults: {e}"))),
-        _ => Ok(BTreeMap::new()),
-    }
+type HarnessDefaults = BTreeMap<String, BTreeMap<String, HarnessDefaultEntry>>;
+
+fn read_harness_defaults_map(db: &EvaDb) -> Result<HarnessDefaults, eva_local::LocalError> {
+    let conn = db.open_conn().map_err(eva_local::LocalError::Conflict)?;
+    shared::read_setting(&conn, HARNESS_DEFAULTS_KEY)
 }
 
+#[cfg(test)]
 fn write_harness_defaults_map(
     db: &EvaDb,
-    map: &BTreeMap<String, BTreeMap<String, HarnessDefaultEntry>>,
+    map: &HarnessDefaults,
     actor: &str,
 ) -> Result<(), eva_local::LocalError> {
-    let conn = db
-        .open_conn()
-        .map_err(eva_local::LocalError::Conflict)?;
-    let raw = serde_json::to_string(map)
-        .map_err(|e| eva_local::LocalError::Conflict(format!("Serialize failed: {e}")))?;
-    conn.execute(
-        "INSERT INTO settings(key, value, updated_at, updated_by) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at, updated_by = excluded.updated_by",
-        rusqlite::params![HARNESS_DEFAULTS_KEY, raw, now_iso(), actor],
-    )
-    .map_err(|e| eva_local::LocalError::Conflict(e.to_string()))?;
-    Ok(())
+    let conn = db.open_conn().map_err(eva_local::LocalError::Conflict)?;
+    shared::write_setting(&conn, HARNESS_DEFAULTS_KEY, map, actor)
 }
 
 async fn api_engine_status(State(s): State<LocalState>, headers: HeaderMap) -> Response {
@@ -2515,6 +2559,15 @@ async fn api_model_delete(
     }
 }
 
+// A provider shortcut uses the same vault and request path as other
+// compatible accounts. The client cannot override its destination.
+const XAI_API_BASE: &str = "https://api.x.ai/v1";
+
+/// Static public choices only. Never include a configured account or destination.
+pub(super) fn provider_presets() -> Value {
+    json!({"xai":{"base_url":XAI_API_BASE, "model":"grok-4.7"}})
+}
+
 async fn api_model_router(
     State(s): State<LocalState>,
     headers: HeaderMap,
@@ -2624,9 +2677,9 @@ async fn api_model_router(
                 "preset_id": preset_id,
                 "host": sp.base_url,
                 "detail": if effort_note.is_empty() {
-                    "Eva Native, OMP and FreeHand when supported.".to_string()
+                    "Eva Native and OMP, Pi Chat, and supported FreeHand Work sessions.".to_string()
                 } else {
-                    format!("Eva Native, OMP and FreeHand when supported · {effort_note}")
+                    format!("Eva Native and OMP, Pi Chat, and supported FreeHand Work sessions · {effort_note}")
                 },
                 "ready": sp.supported(),
                 "connection_id": sp.connection_id(),
@@ -2650,7 +2703,8 @@ async fn api_model_router(
                 "agent": agent,
                 "provider": vp.get("billing").and_then(Value::as_str).unwrap_or(agent),
                 "model": model,
-                "model_display": if model.is_empty() { "Agent default" } else { model },
+                "model_display": if !model.is_empty() { model } else if agent == "pi" { "Choose a model" } else { "Agent default" },
+                "chat_only": agent == "pi",
                 "detail": vp.get("detail").and_then(Value::as_str).unwrap_or(""),
                 "ready": ready,
                 "active": preferred,
@@ -2665,7 +2719,7 @@ async fn api_model_router(
                 continue;
             }
             let is_first = order
-                .get("first")
+                .get("answers_first")
                 .and_then(Value::as_str)
                 .is_some_and(|f| f == lane.id);
             let is_default = preferred_vendor.is_none()
@@ -2685,8 +2739,8 @@ async fn api_model_router(
                 "active": is_default,
                 "is_default": is_default,
                 "is_first": is_first,
-                "can_set_default": true,
-                "can_reorder": true,
+                "can_set_default": lane.enabled,
+                "can_reorder": lane.enabled,
                 "compatible_harnesses": ["eva"],
             }));
         }
@@ -2715,6 +2769,7 @@ async fn api_model_router(
                 "id": vp.get("id").and_then(Value::as_str).unwrap_or(""),
                 "label": vp.get("label").and_then(Value::as_str).unwrap_or(""),
                 "agent": vp.get("agent").and_then(Value::as_str).unwrap_or(""),
+                "chat_only": vp["agent"] == "pi",
                 "provider": vp.get("billing").and_then(Value::as_str).unwrap_or(""),
                 "model": vp.get("model").and_then(Value::as_str).unwrap_or(""),
             })
@@ -2741,7 +2796,7 @@ async fn api_model_router(
                 "label": lane.label,
                 "provider": lane.kind,
                 "model": lane_model(&lane.id),
-                "shared": true,
+                "shared": false,
             })
         } else {
             Value::Null
@@ -2749,6 +2804,7 @@ async fn api_model_router(
 
         json!({
             "active_default": active_default,
+            "provider_presets": provider_presets(),
             "routes": routes,
             "shared_providers": shared_providers,
             "lanes": lanes_report.lanes,
@@ -2811,8 +2867,7 @@ async fn api_model_router_default(
             )
             .map_err(|e| eva_local::LocalError::BadRequest(e.message()))?;
             if input.clear_vendor_preferred {
-                let _ = crate::agent_profiles::set_preferred_profile(&db, None);
-                clear_provider_defaults(&db, None, &actor)?;
+                shared::prefer_lane(&db, &actor)?;
             }
             Ok(json!({ "ok": true, "kind": "lane", "id": input.id, "order": order }))
         }
@@ -2823,7 +2878,7 @@ async fn api_model_router_default(
                 .ok_or_else(|| {
                     eva_local::LocalError::NotFound("Shared provider not found.".into())
                 })?;
-            set_provider_default(&db, &found, &actor, true)?;
+            set_provider_default(&db, &found, &actor, true, input.expected_preferred.as_deref())?;
             db.append_audit(
                 &actor,
                 "model_router_default_shared_provider",
@@ -2832,9 +2887,8 @@ async fn api_model_router_default(
             Ok(json!({ "ok": true, "kind": input.kind, "id": found.id }))
         }
         "vendor_profile" => {
-            crate::agent_profiles::set_preferred_profile(&db, Some(&input.id))
+            crate::agent_profiles::set_preferred_profile(&db, &input.id, &actor)
                 .map_err(|e| eva_local::LocalError::Conflict(e.to_string()))?;
-            clear_provider_defaults(&db, None, &actor)?;
             db.append_audit(&actor, "model_router_default_vendor", &format!("id={}", input.id));
             Ok(json!({ "ok": true, "kind": "vendor_profile", "id": input.id }))
         }
@@ -2883,8 +2937,10 @@ async fn api_model_router_provider_add(
     let label = input.label.trim().to_string();
     let model = input.model.trim().to_string();
     let api_key = input.api_key.trim().to_string();
-    let provider = match input.provider.trim().to_ascii_lowercase().as_str() {
+    let kind = input.provider.trim().to_ascii_lowercase();
+    let provider = match kind.as_str() {
         "" | "openrouter" => "openrouter".to_string(),
+        "xai" => "openai_compat".to_string(),
         "openai_compat" | "openai-compatible" | "openai" => "openai_compat".to_string(),
         other => {
             return err(
@@ -2894,7 +2950,13 @@ async fn api_model_router_provider_add(
             )
         }
     };
-    let base_url = if input.base_url.trim().is_empty() {
+    let base_url = if kind == "xai" {
+        if !input.base_url.is_empty() || input.keyless || input.reasoning_effort.trim().eq_ignore_ascii_case("max") {
+            return err(StatusCode::BAD_REQUEST, "bad_request",
+                "The Grok shortcut uses the xAI API endpoint and needs a key. Choose Auto or an effort up to XHigh.");
+        }
+        XAI_API_BASE.to_string()
+    } else if input.base_url.trim().is_empty() {
         if provider == "openrouter" {
             "https://openrouter.ai/api/v1".to_string()
         } else {
@@ -2945,33 +3007,8 @@ async fn api_model_router_provider_add(
     let apply_to_all = set_default && input.apply_to_all_agents;
 
     match tokio::task::spawn_blocking(move || {
-        let vault = (!rec.keyless).then(|| provider_vault(&db, false));
-        let mut providers = list_shared_providers(&db);
-        if providers.iter().any(|p| p.label.to_lowercase() == label.to_lowercase()) {
-            return Err(eva_local::LocalError::Conflict("Choose a different name for this connection.".into()));
-        }
-        if let Some(vault) = &vault {
-            vault.put(eva_plugins::VAULT_SERVICE, &vault_slot, &api_key)
-                .map_err(|_| eva_local::LocalError::Conflict("Could not save this key to the vault.".into()))?;
-        }
-
-        providers.insert(0, rec.clone());
-        if let Err(e) = write_shared_providers(&db, &providers, &actor) {
-            if let Some(vault) = &vault {
-                let _ = vault.delete(eva_plugins::VAULT_SERVICE, &vault_slot);
-            }
-            return Err(e);
-        }
-        if set_default {
-            set_provider_default(&db, &rec, &actor, apply_to_all)?;
-        }
+        save_shared_provider(&db, &actor, &rec, &api_key, set_default, apply_to_all)?;
         let preset_id = shared_provider_preset_id(&rec);
-        db.append_audit(
-            &actor,
-            "model_router_provider_added",
-            &format!("id={} provider={}", rec.id, rec.provider),
-        );
-
         Ok::<_, eva_local::LocalError>(json!({
             "ok": true,
             "id": rec.id,
@@ -3018,13 +3055,17 @@ async fn api_model_router_provider_delete(
     };
     let target = id.trim().to_string();
     match tokio::task::spawn_blocking(move || {
-        let mut providers = list_shared_providers(&db);
+        let mut conn = db.open_conn().map_err(eva_local::LocalError::Conflict)?;
+        let tx = shared::begin_edit(&mut conn)?;
+        let mut providers: Vec<SharedProviderRecord> = shared::read_setting(&tx, MODEL_ROUTER_PROVIDERS_KEY)?;
         let Some(pos) = providers.iter().position(|p| p.id == target) else {
             return Err(eva_local::LocalError::NotFound(
                 "Shared provider not found.".into(),
             ));
         };
         let removed = providers.remove(pos);
+        shared::write_setting(&tx, MODEL_ROUTER_PROVIDERS_KEY, &providers, &actor)?;
+        shared::remove_default(&tx, Some(&removed), &actor)?;
         if !removed.keyless && removed.stored_slot_valid() {
             let vault = provider_vault(&db, false);
             match vault.delete(eva_plugins::VAULT_SERVICE, &removed.vault_slot) {
@@ -3037,8 +3078,7 @@ async fn api_model_router_provider_delete(
                 )),
             }
         }
-        write_shared_providers(&db, &providers, &actor)?;
-        clear_provider_defaults(&db, Some(&removed), &actor)?;
+        tx.commit().map_err(shared::conflict)?;
         db.append_audit(&actor, "model_router_provider_removed", &format!("id={}", removed.id));
         Ok::<_, eva_local::LocalError>(json!({ "ok": true, "deleted": removed.id }))
     })
@@ -3152,7 +3192,22 @@ async fn api_harness_defaults_put(
     };
     match tokio::task::spawn_blocking(move || {
         let id = &entry.default_account_id;
-        if id.starts_with("shared:") || id.starts_with("mc_") {
+        if machine == "local" && entry.unsupported_freehand_choice(&harness).is_some() {
+            return Err(eva_local::LocalError::BadRequest(
+                "Choose FreeHand default or a saved API account for Work.".into()));
+        }
+        if [&entry.default_model, &entry.default_preset].iter().any(|s| {
+            let raw = s.strip_prefix("vendor_profile:").unwrap_or(s).trim();
+            crate::agent_profiles::is_vendor(raw) || raw.starts_with("shared:")
+                || crate::model_connections::managed_id(raw)
+        }) || (!id.is_empty() && !id.starts_with("shared:") && !crate::model_connections::managed_id(id)) {
+            return Err(eva_local::LocalError::BadRequest("Choose a default sign-in in Models → Agent sign-ins.".into()));
+        }
+        // Hold one write lock from checking the account through updating the
+        // map so a removal or an edit to another agent cannot be overwritten.
+        let mut conn = db.open_conn().map_err(eva_local::LocalError::Conflict)?;
+        let tx = shared::begin_edit(&mut conn)?;
+        if !id.is_empty() {
             if machine != "local" || !SHARED_HARNESSES.contains(&harness.as_str()) {
                 return Err(eva_local::LocalError::BadRequest("Choose a compatible agent on this computer.".into()));
             }
@@ -3160,8 +3215,17 @@ async fn api_harness_defaults_put(
                 .find(|p| p.connection_id() == *id && p.supported())
                 .ok_or_else(|| eva_local::LocalError::BadRequest("Choose a saved connection in Models.".into()))?;
             entry = rec.defaults_for(&harness);
+            shared::check_preferred(&tx, Some(&harness), input.expected_preferred.as_deref())?;
+            // A FreeHand API default applies to Work only. Chat still needs
+            // the selected FreeHand sign-in.
+            if let Some(id) = input.expected_preferred.filter(|_| harness != "freehand") {
+                tx.execute("UPDATE agent_choices SET preferred=0 WHERE id=?1", [id])
+                    .map_err(shared::conflict)?;
+            }
+        } else if input.expected_preferred.is_some() {
+            return Err(eva_local::LocalError::BadRequest("Choose a saved API connection in Models.".into()));
         }
-        let mut map = read_harness_defaults_map(&db)?;
+        let mut map: HarnessDefaults = shared::read_setting(&tx, HARNESS_DEFAULTS_KEY)?;
         let per_machine = map.entry(machine.clone()).or_default();
         if entry.default_model.is_empty()
             && entry.default_preset.is_empty()
@@ -3171,7 +3235,8 @@ async fn api_harness_defaults_put(
         } else {
             per_machine.insert(harness.clone(), entry);
         }
-        write_harness_defaults_map(&db, &map, &actor)?;
+        shared::write_setting(&tx, HARNESS_DEFAULTS_KEY, &map, &actor)?;
+        tx.commit().map_err(shared::conflict)?;
         db.append_audit(
             &actor,
             "harness_defaults_updated",
@@ -3296,6 +3361,10 @@ pub fn routes_with_provider_and_db<S: Clone + Send + Sync + 'static>(
             "/api/local/offline-checks",
             post(offline::run).layer(axum::extract::DefaultBodyLimit::max(64)),
         )
+        .route(
+            "/api/local/model-router/openrouter/models",
+            post(openrouter_catalog::run).layer(axum::extract::DefaultBodyLimit::max(64)),
+        )
         .route("/api/local/hardware", get(api_hardware))
         .route("/api/local/servers", get(api_servers))
         .route("/api/local/models", get(api_models))
@@ -3322,6 +3391,7 @@ pub fn routes_with_provider_and_db<S: Clone + Send + Sync + 'static>(
             "/api/local/harness-defaults",
             get(api_harness_defaults_get).put(api_harness_defaults_put),
         )
+        .route("/api/local/harness-defaults/omp-work", put(omp_work::save))
         .route(
             "/api/local/harnesses/install-batteries",
             post(api_harnesses_install_batteries),
@@ -3330,6 +3400,14 @@ pub fn routes_with_provider_and_db<S: Clone + Send + Sync + 'static>(
         .route("/api/local/machines", get(api_machines))
         .route("/api/local/machines/{name}/check", post(api_machine_check))
         .route("/api/local/plugins", get(api_plugins))
+        .route(
+            "/api/local/plugins/github-cli/login",
+            post(plugin_sharing::github_login).layer(axum::extract::DefaultBodyLimit::max(64)),
+        )
+        .route(
+            "/api/local/plugins/notion-cli/login",
+            post(plugin_sharing::notion_login).layer(axum::extract::DefaultBodyLimit::max(128)),
+        )
         .route("/api/local/plugins/accounts", post(api_plugin_account_create))
         .route(
             "/api/local/plugins/accounts/{account}",
@@ -3344,6 +3422,18 @@ pub fn routes_with_provider_and_db<S: Clone + Send + Sync + 'static>(
             get(api_plugin_tools).post(api_plugin_tools_set),
         )
         .route("/api/local/plugins/{account}/sharing", post(plugin_sharing::save))
+        .route(
+            "/api/local/plugins/{account}/browser",
+            post(plugin_browser::choose).layer(axum::extract::DefaultBodyLimit::max(256)),
+        )
+        .route(
+            "/api/local/plugins/{account}/install",
+            post(plugin_sharing::install).layer(axum::extract::DefaultBodyLimit::max(256)),
+        )
+        .route(
+            "/api/local/plugins/{account}/project",
+            post(plugin_sharing::project).layer(axum::extract::DefaultBodyLimit::max(512)),
+        )
         .route("/api/local/kits", get(api_kits))
         .route("/api/local/kits/suggest", get(api_kits_suggest))
         .route("/api/local/sessions/carry", post(api_sessions_carry))
@@ -3355,8 +3445,8 @@ pub fn routes_with_provider_and_db<S: Clone + Send + Sync + 'static>(
         .route("/api/local/packs/jobs/{job}/stop", post(api_pack_job_stop))
         .route("/api/local/packs/{id}", delete(api_pack_remove))
         .route("/api/local/update-status", get(api_update_status))
-        .with_state(LocalState { cfg, provider, db })
-        .merge(crate::factories_api::routes(factories_cfg))
+        .with_state(LocalState { cfg, provider, db: db.clone() })
+        .merge(crate::factories_api::routes(factories_cfg, db))
 }
 
 #[cfg(test)]
@@ -3367,6 +3457,44 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use serde_json::Value;
+
+    #[test]
+    fn server_login_plugin_discovery_reports_unverified_sign_in_without_calling_tools() {
+        let (url, requests) = crate::connectors::tests::fake_mcp("ok");
+        for auth in ["server-login", "none"] {
+            let home = tempfile::tempdir().unwrap();
+            let catalog = json!({"schema":1,"services":[{
+                "id":"demo","label":"Demo","category":"mail","publisher":"Demo",
+                "summary":"Local discovery fixture.","transport":"http","auth":auth,
+                "server":{"url":url},"fields":[],"setup":["No setup."],
+                "scopes_note":"","read_only_option":null,"docs_url":"https://example.com",
+                "licence":"MIT","version":"hosted","requires":[],"network":"Loopback.",
+                "warning":"","triggers":false
+            }]});
+            let store = eva_plugins::PluginStore::new(
+                home.path(),
+                eva_plugins::Catalog::from_json_str(&catalog.to_string()).unwrap(),
+                eva_plugins::MemoryVault::new(),
+            );
+            let id = store
+                .save_unassigned_account("demo", "Demo", &Default::default(), &Default::default())
+                .unwrap().id;
+            let tools = probe_plugin_tools_with_store(&store, &id, &eva_plugins::PathLookup).unwrap();
+            let test = test_plugin_account_with_store(&store, &id).unwrap();
+            assert!(tools.reachable && test.ok && test.ready, "{}", test.detail);
+            assert_eq!(test.tools_count, Some(2));
+            let unverified = auth == "server-login";
+            for response in [json!(tools), json!(test)] {
+                assert_eq!(
+                    response.get("sign_in_verified"),
+                    unverified.then_some(&Value::Bool(false))
+                );
+            }
+            assert_eq!(test.detail.contains("did not verify your sign-in"), unverified);
+            assert_eq!(test.detail.contains("connected cleanly"), !unverified);
+        }
+        assert!(requests.lock().unwrap().iter().all(|r| !r.contains("tools/call")));
+    }
 
     struct FakeProvider {
         doctor_calls: AtomicUsize,
@@ -3594,7 +3722,77 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn github_cli_login_prefill_requires_owner_and_explicit_empty_post() {
+        let mut cfg = EvaConfig::default();
+        cfg.server.cf_access_allowed_emails = vec!["owner@example.com".into()];
+        let app: Router = routes_with_provider(Arc::new(cfg), Arc::new(FakeProvider::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api/local/plugins/github-cli/login", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        tokio::task::spawn_blocking(move || {
+            let owner = |req: ureq::Request| req.set("cf-access-authenticated-user-email", "owner@example.com");
+            let error = |res: Result<ureq::Response, ureq::Error>| match res {
+                Err(ureq::Error::Status(code, _)) => code,
+                _ => panic!("expected a rejected request"),
+            };
+            assert_eq!(error(owner(ureq::get(&url)).call()), 405);
+            assert_eq!(error(ureq::post(&url).send_json(json!({}))), 403);
+            assert_eq!(error(owner(ureq::post(&url)).send_json(json!([]))), 400);
+            assert_eq!(error(owner(ureq::post(&url)).send_json(json!({"host":"example.com"}))), 400);
+            assert_eq!(error(owner(ureq::post(&format!("{url}?repository=other"))).send_json(json!({}))), 400);
+            let response = owner(ureq::post(&url)).send_json(json!({})).unwrap();
+            assert_eq!(response.header("cache-control"), Some("no-store"));
+            assert_eq!(response.into_json::<Value>().unwrap(), json!({"ok":true,"login":"demo-user"}));
+        }).await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn notion_cli_login_prefill_requires_owner_and_accepts_only_an_optional_workspace() {
+        let mut cfg = EvaConfig::default();
+        cfg.server.cf_access_allowed_emails = vec!["owner@example.com".into()];
+        let app: Router = routes_with_provider(Arc::new(cfg), Arc::new(FakeProvider::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api/local/plugins/notion-cli/login", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        tokio::task::spawn_blocking(move || {
+            let owner = |req: ureq::Request| req.set("cf-access-authenticated-user-email", "owner@example.com");
+            let error = |res: Result<ureq::Response, ureq::Error>| match res {
+                Err(ureq::Error::Status(code, _)) => code,
+                _ => panic!("expected a rejected request"),
+            };
+            assert_eq!(error(owner(ureq::get(&url)).call()), 405);
+            assert_eq!(error(ureq::post(&url).send_json(json!({}))), 403);
+            for bad in [json!([]), json!({"page_id":"other"}), json!({"workspace_id":null}), json!({"token":"unsupported"})] {
+                assert_eq!(error(owner(ureq::post(&url)).send_json(bad)), 400);
+            }
+            assert_eq!(error(owner(ureq::post(&format!("{url}?page_id=other"))).send_json(json!({}))), 400);
+            let other = "20000000-0000-4000-8000-000000000002";
+            for (input,workspace) in [(json!({}),"10000000-0000-4000-8000-000000000001"), (json!({"workspace_id":other}),other)] {
+                let response = owner(ureq::post(&url)).send_json(input).unwrap();
+                assert_eq!(response.header("cache-control"), Some("no-store"));
+                assert_eq!(response.into_json::<Value>().unwrap(),json!({
+                    "ok":true,"workspace_id":workspace,"connection_id":"30000000-0000-4000-8000-000000000003","workspace_name":"Demo"
+                }));
+            }
+        }).await.unwrap();
+        server.abort();
+    }
+
     impl LocalProvider for FakeProvider {
+        fn github_login(&self) -> Result<String, eva_local::LocalError> {
+            Ok("demo-user".into())
+        }
+
+        fn notion_login(&self, workspace: Option<&str>) -> Result<eva_plugins::notion::Connection, eva_local::LocalError> {
+            Ok(eva_plugins::notion::Connection {
+                workspace_id: workspace.unwrap_or("10000000-0000-4000-8000-000000000001").into(),
+                connection_id:"30000000-0000-4000-8000-000000000003".into(),
+                workspace_name:Some("Demo".into()),
+            })
+        }
+
         fn doctor(&self, fresh: bool) -> Result<eva_local::DoctorReport, eva_local::LocalError> {
             self.doctor_calls.fetch_add(1, Ordering::SeqCst);
             if fresh {
@@ -3804,6 +4002,26 @@ mod tests {
                 "Unknown pack '{id}'."
             )))
         }
+    }
+
+    #[tokio::test]
+    async fn omp_work_preset_is_owner_only_and_accepts_no_account_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = EvaDb::open(dir.path().join("eva.db")).unwrap();
+        let mut cfg = EvaConfig::default();
+        cfg.server.cf_access_allowed_emails = vec!["owner@example.com".into()];
+        let state = LocalState { cfg: Arc::new(cfg), provider: Arc::new(FakeProvider::new()), db: Some(db) };
+        let put = |headers, body: Value| omp_work::save(State(state.clone()), headers, Bytes::from(body.to_string()));
+        let mut headers = HeaderMap::new();
+        let clear = json!({"expected":"", "preset":""});
+        assert_eq!(put(headers.clone(), clear.clone()).await.status(), StatusCode::FORBIDDEN);
+        headers.insert("cf-access-authenticated-user-email", "owner@example.com".parse().unwrap());
+        for body in [json!(["", ""]), json!({"preset":""}), json!({"expected":"","preset":"","account":"test"}),
+            json!({"expected":"", "preset":"--model"})] {
+            assert_eq!(put(headers.clone(), body).await.status(), StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(put(headers.clone(), clear).await.status(), StatusCode::OK);
+        assert_eq!(put(headers, json!({"expected":"old","preset":""})).await.status(), StatusCode::CONFLICT);
     }
 
     #[tokio::test]
@@ -6116,6 +6334,27 @@ api_key_vault = "lane:present"
                         "reachable": true,
                         "needs_reauth": false,
                         "detail": "reachable"
+                    },
+                    {
+                        "id": "cloud-demo",
+                        "label": "Cloud Demo",
+                        "kind": "Google Vertex",
+                        "enabled": true,
+                        "read_only": false,
+                        "reachable": true,
+                        "needs_reauth": false,
+                        "detail": "Model access has not been tested."
+                    },
+                    {
+                        "id": "off",
+                        "label": "Unused Model",
+                        "kind": "openai",
+                        "enabled": false,
+                        "read_only": false,
+                        "host": "127.0.0.1",
+                        "reachable": true,
+                        "needs_reauth": false,
+                        "detail": "disabled"
                     }
                 ]
             }))
@@ -6169,6 +6408,227 @@ api_key_vault = "lane:present"
     }
 
     #[tokio::test]
+    async fn stale_api_default_cannot_fall_back_to_the_host_for_chat_or_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::tests::offline_state(&dir.path().join("data"));
+        let manager = state.work_sessions.as_ref().unwrap();
+        manager.set_test_bin("omp", dir.path().join("unavailable"));
+        let rec = new_openrouter_sign_in("Former".into(), "demo/old".into(), String::new());
+        let conn = state.db.open_conn().unwrap();
+        let mut defaults = HarnessDefaults::new();
+        for harness in SHARED_HARNESSES {
+            defaults.entry("local".into()).or_default().insert(
+                (*harness).into(), rec.defaults_for(harness),
+            );
+        }
+        // Simulate older settings left behind by an interrupted account removal.
+        shared::write_setting(&conn, HARNESS_DEFAULTS_KEY, &defaults, "test").unwrap();
+        for engine in [crate::config::ChatEngine::Omp, crate::config::ChatEngine::Harness] {
+            let result = crate::chat_route::prepare(
+                &state, &HeaderMap::new(), false, None, Some(engine), None,
+            ).await;
+            assert_eq!(result.err().map(|r| r.status()), Some(StatusCode::CONFLICT));
+        }
+        for harness in ["omp", "eva", "freehand"] {
+            let attempt = manager.create_session("owner", crate::work_sessions::CreateWorkSessionRequest {
+                harness: Some(harness.into()), cwd: Some(dir.path().display().to_string()),
+                ..Default::default()
+            }).await;
+            assert!(matches!(attempt, Err(crate::work_sessions::WorkSessionError::Conflict {
+                code:"model_unavailable", ..
+            })));
+        }
+        let choices = default_harnesses(&state.db);
+        for harness in SHARED_HARNESSES {
+            assert_eq!(choices[*harness]["connection_id"], rec.connection_id());
+        }
+        write_harness_defaults_map(&state.db, &HarnessDefaults::new(), "test").unwrap();
+        assert!(crate::chat_route::prepare(&state, &HeaderMap::new(), false, None,
+            Some(crate::config::ChatEngine::Omp), None).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn harness_defaults_reject_mismatched_accounts_without_replacing_a_working_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = EvaDb::open(dir.path().join("eva.db")).unwrap();
+        let codex = "vp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        crate::agent_profiles::seed_test(&db, codex, "codex", "chatgpt", "sample");
+        let rec = new_openrouter_sign_in("First".into(), "demo/one".into(), String::new());
+        let conn = db.open_conn().unwrap();
+        shared::write_setting(&conn, MODEL_ROUTER_PROVIDERS_KEY, &[&rec], "test").unwrap();
+        let state = LocalState {
+            cfg: Arc::new(EvaConfig::default()), provider: Arc::new(FakeProvider::new()),
+            db: Some(db.clone()),
+        };
+        let put = |body: Value| api_harness_defaults_put(
+            State(state.clone()), HeaderMap::new(), Bytes::from(body.to_string()),
+        );
+        let choice = json!({"harness":"omp", "default_account_id":rec.connection_id()});
+        assert_eq!(put(choice).await.status(), StatusCode::OK);
+        for bad in [
+            json!({"harness":"omp", "default_account_id":codex}),
+            json!({"harness":"omp", "default_preset":format!("vendor_profile:{codex}")}),
+            json!({"harness":"omp", "default_account_id":"unknown"}),
+            json!({"harness":"freehand", "default_preset":"former-host"}),
+            json!({"harness":"omp", "account_id":rec.connection_id()}),
+            json!({"harness":"omp", "default_account_id":"shared:removed"}),
+            json!({"harness":"omp", "default_model":rec.connection_id()}),
+            json!({"harness":"codex", "default_account_id":rec.connection_id()}),
+            json!({"machine":"remote", "harness":"omp", "default_account_id":rec.connection_id()}),
+        ] {
+            assert_eq!(put(bad).await.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(provider_default(&db, "omp").as_ref(), Some(&rec));
+        }
+
+        let omp = "vp_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        crate::agent_profiles::seed_test(&db, omp, "omp", "openai-codex", "other");
+        let preferred = |id| conn.query_row("SELECT preferred FROM agent_choices WHERE id=?1",
+            [id], |r| r.get::<_, bool>(0)).unwrap();
+        crate::agent_profiles::set_preferred_profile(&db, codex, "test").unwrap();
+        let choice = json!({"harness":"omp", "default_account_id":rec.connection_id()});
+        assert_eq!(put(choice.clone()).await.status(), StatusCode::OK);
+        assert!(preferred(codex));
+        crate::agent_profiles::set_preferred_profile(&db, omp, "test").unwrap();
+        assert!(provider_default(&db, "omp").is_none());
+        assert_eq!(put(choice.clone()).await.status(), StatusCode::CONFLICT);
+        let mut reviewed = choice;
+        reviewed["expected_preferred"] = json!(codex);
+        assert_eq!(put(reviewed.clone()).await.status(), StatusCode::CONFLICT);
+        assert!(preferred(omp));
+        assert!(provider_default(&db, "omp").is_none());
+        reviewed["expected_preferred"] = json!(omp);
+        assert_eq!(put(reviewed.clone()).await.status(), StatusCode::OK);
+        assert!(!preferred(omp));
+        assert_eq!(provider_default(&db, "omp").as_ref(), Some(&rec));
+        assert_eq!(put(reviewed).await.status(), StatusCode::CONFLICT);
+
+        let freehand = "vp_cccccccccccccccccccccccccccccccc";
+        crate::agent_profiles::seed_test(&db, freehand, "freehand", "chatgpt", "third");
+        conn.execute("INSERT INTO agent_choices(id,preferred) VALUES(?1,1)", [freehand]).unwrap();
+        let work = json!({"harness":"freehand", "default_account_id":rec.connection_id(),
+                          "expected_preferred":freehand});
+        assert_eq!(put(work).await.status(), StatusCode::OK);
+        assert!(preferred(freehand));
+        assert_eq!(provider_default(&db, "freehand").as_ref(), Some(&rec));
+        assert_eq!(provider_default(&db, "omp").as_ref(), Some(&rec));
+        let global = |id| api_model_router_default(State(state.clone()), HeaderMap::new(),
+            Bytes::from(json!({"kind":"shared_provider", "id":rec.id, "expected_preferred":id}).to_string()));
+        for stale in ["", codex] {
+            assert_eq!(global(stale).await.status(), StatusCode::CONFLICT);
+            assert!(preferred(freehand));
+            assert!(read_default_provider_id(&db).is_none());
+        }
+        assert_eq!(global(freehand).await.status(), StatusCode::OK);
+        assert!(!preferred(freehand));
+        assert_eq!(read_default_provider_id(&db), Some(rec.id));
+    }
+
+    #[tokio::test]
+    async fn named_defaults_replace_only_the_global_and_selected_agents_api_choices() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = EvaDb::open(dir.path().join("eva.db")).unwrap();
+        let codex = "vp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let omp = "vp_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        crate::agent_profiles::seed_test(&db, codex, "codex", "chatgpt", "first");
+        crate::agent_profiles::seed_test(&db, omp, "omp", "openai-codex", "second");
+        let first = new_openrouter_sign_in("First".into(), "demo/one".into(), String::new());
+        let other = new_openrouter_sign_in("Other".into(), "demo/two".into(), String::new());
+        let conn = db.open_conn().unwrap();
+        shared::write_setting(&conn, MODEL_ROUTER_PROVIDERS_KEY, &[&first, &other], "test").unwrap();
+        shared::set_provider_default(&db, &first, "test", true, None).unwrap();
+        let mut map = read_harness_defaults_map(&db).unwrap();
+        let local = map.get_mut("local").unwrap();
+        local.insert("omp".into(), other.defaults_for("omp"));
+        let managed = "mc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        local.get_mut("pi").unwrap().default_account_id = managed.into();
+        map.entry("remote".into()).or_default().insert("omp".into(), first.defaults_for("omp"));
+        write_harness_defaults_map(&db, &map, "test").unwrap();
+
+        let cfg = Arc::new(EvaConfig::default());
+        let accounts = Arc::new(crate::model_connections::Accounts::new(cfg.clone(), db.clone()));
+        let state = LocalState { cfg, provider: Arc::new(FakeProvider::new()), db: Some(db.clone()) };
+        let mut headers = HeaderMap::new();
+        headers.insert("content-type", "application/json".parse().unwrap());
+        let body = json!({"action":"prefer", "id":codex, "enabled":true});
+        let reply = crate::agent_profiles::act(State(accounts), headers.clone(), Bytes::from(body.to_string())).await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert!(read_default_provider_id(&db).is_none());
+        assert!(provider_default(&db, "eva").is_none());
+        assert!(provider_default(&db, "freehand").is_none());
+        assert_eq!(provider_default(&db, "omp"), Some(other));
+
+        let put = || api_model_router_default(State(state.clone()), headers.clone(),
+            Bytes::from(json!({"kind":"vendor_profile","id":omp}).to_string()));
+        // A failed preference write must leave the previous choice and API override intact.
+        conn.execute_batch("CREATE TRIGGER reject_choice BEFORE INSERT ON agent_choices
+            BEGIN SELECT RAISE(ABORT, 'fixture'); END;").unwrap();
+        assert_eq!(put().await.status(), StatusCode::CONFLICT);
+        assert!(provider_default(&db, "omp").is_some());
+        let preferred = || conn.query_row("SELECT id FROM agent_choices WHERE preferred=1",
+            [], |r| r.get::<_, String>(0)).unwrap();
+        assert_eq!(preferred(), codex);
+        conn.execute_batch("DROP TRIGGER reject_choice").unwrap();
+        assert_eq!(put().await.status(), StatusCode::OK);
+        assert_eq!(preferred(), omp);
+        assert!(provider_default(&db, "omp").is_none());
+        let saved = read_harness_defaults_map(&db).unwrap();
+        assert_eq!(saved["local"]["pi"].default_account_id, managed);
+        assert_eq!(saved["remote"]["omp"].default_account_id, first.connection_id());
+        assert_eq!(list_shared_providers(&db).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn vertex_default_uses_native_order_without_overwriting_distinct_agent_choices() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = EvaDb::open(dir.path().join("eva.db")).unwrap();
+        let cfg: EvaConfig = toml::from_str(r#"
+            [[lanes]]
+            id = "primary"
+            kind = "openai"
+            base_url = "http://127.0.0.1:8080/v1"
+            model = "demo-model"
+            [[lanes]]
+            id = "cloud-demo"
+            kind = "vertex"
+            enabled = true
+            project_id = "example-project"
+            location = "global"
+            model = "gemini-4-neon"
+        "#).unwrap();
+        let first = new_openrouter_sign_in("First".into(), "demo/one".into(), String::new());
+        let other = new_openrouter_sign_in("Other".into(), "demo/two".into(), String::new());
+        let conn = db.open_conn().unwrap();
+        shared::write_setting(&conn, MODEL_ROUTER_PROVIDERS_KEY, &[&first, &other], "test").unwrap();
+        shared::set_provider_default(&db, &first, "test", true, None).unwrap();
+        let mut map = read_harness_defaults_map(&db).unwrap();
+        map.get_mut("local").unwrap().insert("omp".into(), other.defaults_for("omp"));
+        map.entry("remote".into()).or_default().insert("eva".into(), first.defaults_for("eva"));
+        write_harness_defaults_map(&db, &map, "test").unwrap();
+        let provider = Arc::new(LocalManageFakeProvider { base: FakeProvider::new() });
+        let app = routes_with_provider_and_db(Arc::new(cfg), provider, Some(db.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api/local/model-router", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        tokio::task::spawn_blocking(move || {
+            let set: Value = ureq::put(&format!("{url}/default"))
+                .send_json(json!({"kind":"lane","id":"cloud-demo"})).unwrap().into_json().unwrap();
+            assert_eq!(set["order"]["answers_first"], "cloud-demo");
+            let router: Value = ureq::get(&url).call().unwrap().into_json().unwrap();
+            let row = router["routes"].as_array().unwrap().iter().find(|r| r["id"] == "cloud-demo").unwrap();
+            assert_eq!(row["provider"], "Google Vertex");
+            assert_eq!(row["model"], "gemini-4-neon");
+            assert_eq!(row["compatible_harnesses"], json!(["eva"]));
+            assert_eq!(row["is_first"], true);
+            assert!(read_default_provider_id(&db).is_none());
+            let defaults = read_harness_defaults_map(&db).unwrap();
+            assert!(!defaults["local"].contains_key("eva"));
+            assert_eq!(defaults["local"]["omp"].default_account_id, other.connection_id());
+            assert_eq!(defaults["remote"]["eva"].default_account_id, first.connection_id());
+        }).await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn local_engine_model_router_and_harness_defaults_roundtrip() {
         let dir = std::env::temp_dir().join(format!("eva-local-mgr-{}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -6186,6 +6646,8 @@ api_key_vault = "lane:present"
         .unwrap();
         let cfg = Arc::new(cfg);
         crate::agent_profiles::seed_test(&db, "vp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "codex", "openai", "acct-1");
+        #[cfg(unix)]
+        crate::agent_profiles::seed_test(&db, "vp_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "pi", "openai-codex", "profile");
         let provider = Arc::new(LocalManageFakeProvider { base: FakeProvider::new() });
         let app = routes_with_provider_and_db(Arc::clone(&cfg), provider, Some(db));
 
@@ -6219,7 +6681,25 @@ api_key_vault = "lane:present"
             let router: Value = ureq::get(&format!("{base}/api/local/model-router")).call().unwrap().into_json().unwrap();
             let routes = router["routes"].as_array().unwrap();
             assert!(routes.iter().any(|r| r["kind"] == "vendor_profile" && r["agent"] == "codex"));
-            assert!(routes.iter().any(|r| r["kind"] == "lane" && r["id"] == "primary"));
+            #[cfg(unix)]
+            {
+                let pi = routes.iter().find(|r| r["kind"] == "vendor_profile" && r["agent"] == "pi").unwrap();
+                assert_eq!(pi["compatible_harnesses"], json!(["pi"]));
+                assert_eq!(pi["chat_only"], true);
+                assert_eq!(pi["can_set_default"], false);
+                assert_eq!(pi["model_display"], "Choose a model");
+                for (path, body) in [
+                    ("model-router/default", json!({"kind":"vendor_profile","id":pi["id"]})),
+                    ("harness-defaults", json!({"harness":"omp","default_account_id":pi["id"]})),
+                ] {
+                    let error = ureq::put(&format!("{base}/api/local/{path}")).send_json(body).unwrap_err();
+                    assert!(matches!(error, ureq::Error::Status(400 | 409, _)));
+                }
+            }
+            assert!(routes.iter().any(|r| r["kind"] == "lane" && r["id"] == "primary" && r["can_set_default"] == true));
+            let off = routes.iter().find(|r| r["kind"] == "lane" && r["id"] == "off").unwrap();
+            assert_eq!(off["can_set_default"], false);
+            assert_eq!(off["ready"], false);
 
             let set_vp: Value = ureq::put(&format!("{base}/api/local/model-router/default"))
                 .send_json(json!({"kind": "vendor_profile", "id": "vp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}))

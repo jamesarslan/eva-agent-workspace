@@ -2,12 +2,19 @@
 
 const TOKEN_KEY = "eva.session.token";
 
+// A trial can reuse a previous loopback port. Never read or replace a
+// remembered sign-in there. Only the active page holds the trial bearer.
+const trialHost = typeof location !== "undefined" && ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname);
+export let trialPage = trialHost && new URLSearchParams(location.search).get("trial") === "1";
+let trialToken = "";
+
 let unauthorizedHandler = null;
 let connectionHandler = null;
 let sessionRevision = 0;
 export function currentSessionRevision() { return sessionRevision; }
 
 export function getToken() {
+  if (trialPage) return trialToken;
   try {
     const fromSession = sessionStorage.getItem(TOKEN_KEY);
     if (fromSession) return fromSession;
@@ -24,6 +31,10 @@ export function getToken() {
 export function setToken(token, { remember = false } = {}) {
   sessionRevision++;
   const clean = String(token || "").trim();
+  if (trialPage) {
+    trialToken = clean;
+    return;
+  }
   if (!clean) {
     try {
       sessionStorage.removeItem(TOKEN_KEY);
@@ -276,12 +287,34 @@ export async function request(
   return data;
 }
 
-export function fetchHealth() {
-  return request("/api/health", { skipAuth: true });
+export async function fetchHealth() {
+  const health = await request("/api/health", { skipAuth: true });
+  // The same trial can be reopened without the CLI's non-secret URL hint.
+  if (trialHost && health?.trial === true) trialPage = true;
+  return health;
+}
+
+// A trial URL hint alone must never invite the user to select a private file.
+// Only the matching authenticated loopback trial can offer the picker.
+export function trialFileId(health) {
+  const id = health?.trial_file_id;
+  return trialPage && location.protocol === "http:" && location.hostname === "127.0.0.1" &&
+    health?.trial === true && health.bearer_auth_enforced === true && health.bind === location.host &&
+    typeof id === "string" && /^[a-f0-9]{32}$/.test(id) ? id : "";
+}
+
+export async function trialFileToken(file, expected) {
+  if (!expected || file?.name !== "secrets.env" || !file.size || file.size > 160) return "";
+  const text = await file.text();
+  const match = /^EVA_API_BEARER_TOKEN=([a-f0-9]{64})\r?\n# Eva trial ([a-f0-9]{32})\r?\n$/.exec(text);
+  if (text.length !== file.size || !match || match[2] !== expected) return "";
+  // The old tab may have outlived its trial and a new process reused its port.
+  const current = await request("/api/health", { skipAuth: true, redirect: "error" });
+  return trialFileId(current) === expected ? match[1] : "";
 }
 
 export function fetchOverview({ suppressUnauthorized = false } = {}) {
-  return request("/api/overview", { suppressUnauthorized });
+  return request("/api/overview", { suppressUnauthorized, redirect: trialPage ? "error" : "follow" });
 }
 
 export function fetchWorkbenchRoute() {
@@ -657,6 +690,10 @@ export function fetchLocalHardware({ fresh = false } = {}) {
   return request(withFresh("/api/local/hardware", fresh));
 }
 
+export function fetchOpenRouterModels() {
+  return request("/api/local/model-router/openrouter/models", { method: "POST", body: {} });
+}
+
 export function runOfflineChecks() {
   return request("/api/local/offline-checks", { method: "POST", body: {} });
 }
@@ -803,14 +840,20 @@ export function saveLocalPluginTools(account, allowed) {
 
 export function createPluginAccount(body) {
   return request("/api/local/plugins/accounts", {
-    method: "POST",
+    method: "POST", redirect: "error",
     body,
+  });
+}
+
+export function setPluginProject(accountId, projectId, enabled) {
+  return request("/api/local/plugins/" + encodeURIComponent(accountId) + "/project", {
+    method: "POST", body: { project_id: projectId, enabled }, redirect: "error",
   });
 }
 
 export function updatePluginAccount(accountId, body) {
   return request("/api/local/plugins/accounts/" + encodeURIComponent(accountId), {
-    method: "PUT",
+    method: "PUT", redirect: "error",
     body,
   });
 }
@@ -818,6 +861,28 @@ export function updatePluginAccount(accountId, body) {
 export function deletePluginAccount(accountId) {
   return request("/api/local/plugins/accounts/" + encodeURIComponent(accountId), {
     method: "DELETE",
+  });
+}
+
+export function checkGithubLogin() {
+  return request("/api/local/plugins/github-cli/login", { method: "POST", redirect: "error", body: {} });
+}
+
+export function checkNotionLogin(workspace) {
+  return request("/api/local/plugins/notion-cli/login", {
+    method: "POST", redirect: "error", body: workspace ? { workspace_id: workspace } : {},
+  });
+}
+
+export function installPluginAdapter(accountId, service, repair) {
+  return request("/api/local/plugins/" + encodeURIComponent(accountId) + "/install", {
+    method: "POST", redirect: "error", body: { service, repair },
+  });
+}
+
+export function selectPluginBrowser(accountId, service, action, managed) {
+  return request("/api/local/plugins/" + encodeURIComponent(accountId) + "/browser", {
+    method: "POST", redirect: "error", body: { service, action, expected_managed: managed },
   });
 }
 
@@ -1271,6 +1336,12 @@ export function fetchLocalPresets({ signal } = {}) {
   return request("/api/local/presets", { signal });
 }
 
+export function saveOmpWorkPreset(expected, preset) {
+  return request("/api/local/harness-defaults/omp-work", {
+    method: "PUT", redirect: "error", body: { expected, preset },
+  });
+}
+
 const connectionPath = "/api/local/model-connections";
 
 export function fetchModelConnections({ signal } = {}) {
@@ -1301,6 +1372,10 @@ export const cancelModelConnection = (requestId) => connectionPost("/cancel", { 
 
 export function fetchWorkSessions({ signal, activity = false } = {}) {
   return request("/api/local/work-sessions" + (activity ? "?activity=true" : ""), { signal });
+}
+
+export function fetchWorkPlugins(projectId, { signal } = {}) {
+  return request("/api/local/work-sessions/omp-plugins?project_id=" + encodeURIComponent(projectId), { signal });
 }
 
 export function createWorkSession(payload = {}) {
@@ -1659,12 +1734,18 @@ export function bindMemoryScope(body) {
   });
 }
 
-export function fetchMemoryEntries({ scope = "", folder = "", q = "", limit = 30 } = {}) {
+export function memoryConsolidation(scope, enabled) {
+  const path = "/api/local/memory/scopes/" + encodeURIComponent(scope) + "/consolidation";
+  return request(path, enabled === undefined ? {} : { method: "PUT", body: { enabled } });
+}
+
+export function fetchMemoryEntries({ scope = "", folder = "", q = "", limit = 30, offset = 0 } = {}) {
   const params = new URLSearchParams();
   if (scope) params.set("scope", String(scope));
   if (folder) params.set("folder", String(folder));
   if (q) params.set("q", String(q));
   if (limit) params.set("limit", String(limit));
+  if (offset > 0) params.set("offset", String(offset));
   const qs = params.toString();
   return request("/api/local/memory/entries" + (qs ? "?" + qs : ""));
 }

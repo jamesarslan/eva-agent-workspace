@@ -571,11 +571,14 @@ const WHY_TEXT = {
 };
 
 /** Always ask this host for its home. A previous dialog can still have a request in flight. */
-export function openAddProjectDialog({ suggestions = [], projects = [], openerId = "", fallbackId = "", onAdded }) {
+export function openAddProjectDialog({ suggestions = [], projects = [], openerId = "", fallbackId = "", allowExisting = false, onAdded }) {
   const body = el("div", { class: "proj-add-content" });
   openProjectDialog("Add a project", openerId, fallbackId).replaceChildren(body);
   const addState = {
     body, onAdded,
+    existing: new Map((allowExisting && Array.isArray(projects) ? projects : [])
+      .filter(p => p.id && p.shown !== false && p.folder_exists !== false)
+      .map(p => [p.folder, p])),
     suggestions: Array.isArray(suggestions) ? suggestions : [],
     projectFolders: new Set((Array.isArray(projects) ? projects : []).map((p) => p.folder)),
     error: "", busy: "", paste: "", child: "", creating: false,
@@ -593,6 +596,11 @@ export function openAddProjectDialog({ suggestions = [], projects = [], openerId
 
 async function addFolder(addState, folder, label, createChild = "") {
   if (!folder || addState.busy || !addState.body.closest("dialog[open]")) return;
+  if (!createChild && addState.existing.has(folder)) {
+    closeProjectDialog();
+    addState.onAdded?.(addState.existing.get(folder));
+    return;
+  }
   addState.busy = folder;
   addState.error = "";
   renderAdd(addState);
@@ -710,15 +718,17 @@ function renderAdd(addState) {
   }
   if (!atHome) {
     const here = addBrowser.currentLabel();
+    const existing = addState.existing.get(listing.path);
     const alreadyProject = addState.projectFolders.has(listing.path);
     const addHere = el("button", {
       class: "btn primary proj-add-here",
       type: "button",
       id: "proj-add-here",
-      disabled: off || alreadyProject,
+      disabled: off || (alreadyProject && !existing),
       text:
         addState.busy === listing.path
           ? "Adding…"
+          : existing ? "Open " + existing.name
           : alreadyProject
             ? "“" + here + "” is already a project"
             : "Add “" + here + "” as a project",

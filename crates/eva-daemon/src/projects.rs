@@ -440,7 +440,21 @@ pub fn rename_thread(db: &EvaDb, thread_id: &str, title: &str) -> Result<(), Str
 /// is never told about the folder it left). The messages themselves are kept.
 pub fn forget_chat_session(data_dir: &Path, dot_id: &str, thread_id: &str) {
     let id = crate::harness_chat::session_id_for_thread(dot_id, thread_id);
-    let _ = fs::remove_file(data_dir.join("harness-sessions").join(format!("{id}.jsonl")));
+    let dir = data_dir.join("harness-sessions");
+    let _ = fs::remove_file(dir.join(format!("{id}.jsonl")));
+    // Drop Eva's pointer only. FreeHand owns the original session.
+    let _ = fs::remove_file(dir.join(format!("freehand-{id}.json")));
+    // Switching back to Eva Native forks a replay after a specific message.
+    let prefix = format!("{id}_after_");
+    let Ok(files) = fs::read_dir(dir) else { return };
+    for file in files.flatten() {
+        let name = file.file_name();
+        let Some(epoch) = name.to_str().and_then(|s| s.strip_prefix(&prefix))
+            .and_then(|s| s.strip_suffix(".jsonl")) else { continue };
+        if !epoch.is_empty() && epoch.bytes().all(|b| b.is_ascii_digit()) {
+            let _ = fs::remove_file(file.path());
+        }
+    }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -806,6 +820,34 @@ mod tests {
 
     fn db_in(dir: &Path) -> EvaDb {
         EvaDb::open(dir.join("eva-data").join("eva.db")).unwrap()
+    }
+
+    #[test]
+    fn project_change_forgets_only_this_chats_native_replays_and_freehand_pointer() {
+        let home = TempDir::new("forget-replays");
+        let db = db_in(&home.0);
+        let thread = db.create_thread("eva", "Demo").unwrap();
+        db.append_message_in_thread("eva", &thread.id, "user", "", "Saved question").unwrap();
+        let sessions = db.data_dir().join("harness-sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let id = crate::harness_chat::session_id_for_thread("eva", &thread.id);
+        let other = crate::harness_chat::session_id_for_thread("forge", &thread.id);
+        let forget = [
+            format!("{id}.jsonl"), format!("{id}_after_123.jsonl"), format!("{id}_after_456.jsonl"),
+            format!("freehand-{id}.json"),
+        ];
+        let keep = [
+            format!("{id}_after_notes.jsonl"), format!("{id}_after_123.jsonl.bak"),
+            format!("{other}_after_123.jsonl"), format!("freehand-{other}.json"),
+        ];
+        for file in forget.iter().chain(&keep) {
+            fs::write(sessions.join(file), "fixture").unwrap();
+        }
+        forget_chat_session(&db.data_dir(), "eva", &thread.id);
+        for file in &forget { assert!(!sessions.join(file).exists()); }
+        for file in &keep { assert!(sessions.join(file).exists()); }
+        let saved = db.list_messages_for_thread("eva", &thread.id, 1).unwrap();
+        assert_eq!(saved[0].content, "Saved question");
     }
 
     #[test]

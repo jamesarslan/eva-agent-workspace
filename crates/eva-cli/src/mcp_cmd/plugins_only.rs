@@ -79,6 +79,7 @@ impl SharedPlugin {
             .store
             .mcp_config(&self.account.id, &CliProgramLookup)
             .map_err(|_| REFUSED)?;
+        eva_plugins::vendor_cli::forward_profile(&self.account.service, &mut cfg);
         if !self.unchanged() {
             return Err(REFUSED);
         }

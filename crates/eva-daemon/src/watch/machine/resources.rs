@@ -8,6 +8,9 @@ use std::{collections::BTreeMap, sync::Weak};
 /// counter handle, never a saved session, PID or path.
 pub(crate) struct WorkProcess {
     pub(crate) pid: u32,
+    // A session can start another turn with a recycled PID. The identifier
+    // lasts only for this attachment, including on systems with coarse start times.
+    instance: uuid::Uuid,
     #[cfg(windows)]
     direct: Option<super::windows::Probe<std::os::windows::io::OwnedHandle>>,
 }
@@ -16,6 +19,7 @@ impl WorkProcess {
     pub(crate) fn capture(child: &tokio::process::Child) -> Option<Self> {
         Some(Self {
             pid: child.id()?,
+            instance: uuid::Uuid::new_v4(),
             #[cfg(windows)]
             direct: super::windows::Probe::capture(child),
         })
@@ -25,6 +29,7 @@ impl WorkProcess {
     pub(crate) fn fixture(pid: u32) -> Self {
         Self {
             pid,
+            instance: uuid::Uuid::new_v4(),
             #[cfg(windows)]
             direct: None,
         }
@@ -39,9 +44,42 @@ pub(in crate::watch) struct Reading {
     processes: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     direct_instance: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    work_instance: Option<String>,
+    #[serde(flatten)]
+    total: Usage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    children: Option<Usage>,
+}
+
+#[derive(Serialize)]
+struct Usage {
     cpu_percent: Option<f64>,
     rss_bytes: Option<u64>,
     gpu_percent: Option<u8>,
+}
+
+impl Usage {
+    fn empty() -> Self {
+        Self {
+            cpu_percent: Some(0.0),
+            rss_bytes: Some(0),
+            gpu_percent: None,
+        }
+    }
+
+    fn include(&mut self, p: &super::Process, gpu: Option<u8>) {
+        self.cpu_percent = self
+            .cpu_percent
+            .zip(p.cpu_percent)
+            .map(|(sum, n)| sum + n)
+            .filter(|sum| sum.is_finite());
+        self.rss_bytes = self
+            .rss_bytes
+            .zip(p.rss_bytes)
+            .and_then(|(sum, n)| sum.checked_add(n));
+        self.gpu_percent = self.gpu_percent.max(gpu);
+    }
 }
 
 impl Reading {
@@ -52,9 +90,9 @@ impl Reading {
             pid,
             processes: 0,
             direct_instance: None,
-            cpu_percent: Some(0.0),
-            rss_bytes: Some(0),
-            gpu_percent: None,
+            work_instance: None,
+            total: Usage::empty(),
+            children: None,
         }
     }
 }
@@ -106,16 +144,22 @@ impl Snapshot {
                             pid,
                             processes: 1,
                             direct_instance: Some(sample.instance),
-                            cpu_percent: sample.cpu,
-                            rss_bytes: sample.memory,
-                            gpu_percent: None,
+                            work_instance: None,
+                            total: Usage {
+                                cpu_percent: sample.cpu,
+                                rss_bytes: sample.memory,
+                                gpu_percent: None,
+                            },
+                            children: None,
                         },
                     );
                 }
                 continue;
             }
             if self.table.get(&pid).is_some_and(|p| p.parent == daemon) {
-                roots.insert(pid, Reading::new("Work", session, pid));
+                let mut row = Reading::new("Work", session, pid);
+                row.work_instance = Some(child.instance.simple().to_string());
+                roots.insert(pid, row);
             }
         }
         for target in &self.sessions {
@@ -132,16 +176,15 @@ impl Snapshot {
             for _ in 0..64 {
                 if let Some(row) = roots.get_mut(&pid) {
                     row.processes += 1;
-                    row.cpu_percent = row
-                        .cpu_percent
-                        .zip(p.cpu_percent)
-                        .map(|(sum, n)| sum + n)
-                        .filter(|sum| sum.is_finite());
-                    row.rss_bytes = row
-                        .rss_bytes
-                        .zip(p.rss_bytes)
-                        .and_then(|(sum, n)| sum.checked_add(n));
-                    row.gpu_percent = row.gpu_percent.max(gpu.get(&p.pid).copied());
+                    let gpu = gpu.get(&p.pid).copied();
+                    row.total.include(p, gpu);
+                    if p.pid != pid {
+                        // This subset is already in the totals. A nested agent
+                        // with its own verified row stops at that nearer root.
+                        row.children
+                            .get_or_insert_with(Usage::empty)
+                            .include(p, gpu);
+                    }
                     break;
                 }
                 let Some(parent) = self.table.get(&pid).map(|p| p.parent) else {
@@ -212,9 +255,14 @@ mod tests {
         assert_eq!(rows.len(), 1);
         let row = &rows[0];
         assert_eq!((&*row.session_id, row.pid, row.processes), ("a", 101, 3));
-        assert_eq!(row.cpu_percent, Some(123.5));
-        assert_eq!(row.rss_bytes, Some(3082 * 1024));
-        assert_eq!(row.gpu_percent, Some(49));
+        assert_eq!(row.total.cpu_percent, Some(123.5));
+        assert_eq!(row.total.rss_bytes, Some(3082 * 1024));
+        assert_eq!(row.total.gpu_percent, Some(49));
+        let json = serde_json::to_value(row).unwrap();
+        assert_eq!(json["cpu_percent"], 123.5);
+        assert_eq!(json["children"]["cpu_percent"], 122.0);
+        assert_eq!(json["children"]["rss_bytes"], 2058 * 1024);
+        assert_eq!(json["children"]["gpu_percent"], 49);
         assert!(!serde_json::to_string(row).unwrap().contains("wrapper"));
     }
 
@@ -237,10 +285,25 @@ mod tests {
         let rows = sample.resources(vec![], &HashMap::new(), 91);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].processes, 1);
-        assert_eq!(rows[0].cpu_percent, Some(0.0));
-        assert_eq!(rows[0].rss_bytes, Some(102400));
-        assert_eq!(rows[0].gpu_percent, None);
-        assert_eq!(rows[1].cpu_percent, None);
-        assert_eq!(rows[1].rss_bytes, None);
+        assert_eq!(rows[0].total.cpu_percent, Some(0.0));
+        assert_eq!(rows[0].total.rss_bytes, Some(102400));
+        assert_eq!(rows[0].total.gpu_percent, None);
+        assert_eq!(rows[1].total.cpu_percent, None);
+        assert_eq!(rows[1].total.rss_bytes, None);
+        assert!(rows.iter().all(|r| r.children.is_none()));
+    }
+
+    #[test]
+    fn same_work_session_and_pid_with_a_new_attachment_get_fresh_charts() {
+        let sample = snapshot();
+        let read = |child: &Arc<WorkProcess>| {
+            let work = vec![("a".into(), Arc::downgrade(child))];
+            let row = sample.resources(work, &HashMap::new(), 91).pop().unwrap();
+            row.work_instance.unwrap()
+        };
+        let first = Arc::new(WorkProcess::fixture(101));
+        let second = Arc::new(WorkProcess::fixture(101));
+        assert_eq!(read(&first), read(&first));
+        assert_ne!(read(&first), read(&second));
     }
 }

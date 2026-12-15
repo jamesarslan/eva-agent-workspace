@@ -200,9 +200,66 @@ struct PreviewState {
     memory_config: Value,
     memory_scopes: Vec<Value>,
     memory_entries: Vec<Value>,
+    grouped_scopes: std::collections::BTreeSet<String>,
     next_memory_entry_id: u64,
     secrets_config: Value,
     secrets_vault: std::collections::HashMap<String, String>,
+}
+
+// Only the explicit preview scenario supplies automatically saved lines.
+// Creating notes through the ordinary form always produces manual entries.
+impl PreviewState {
+    fn seed_memory(&mut self) {
+        for (name, lines, manual) in [
+            ("Lantern Room", &["Check sunlight.", "Check  sunlight.", "Keep the jade finish."][..], 0),
+            ("Kite", &["Check balance.", "Check  balance."][..], 55),
+        ] {
+            let path = format!("/home/user/dev/{name}");
+            let id = format!("folder:{path}");
+            if self.memory_scopes.iter().any(|s| s["id"] == id) { continue; }
+            self.memory_scopes.push(json!({
+                "id": id, "kind":"folder", "label":name, "path":path,
+                "enabled":true, "auto_practices":true, "entry_count":lines.len()+manual
+            }));
+            for i in 0..lines.len()+manual {
+                let (source, title, body) = if let Some(line) = lines.get(i) {
+                    ("marked", "From a message".to_string(), *line)
+                } else {
+                    ("user", format!("Manual {}", i-lines.len()+1), "Review the kite before export.")
+                };
+                self.memory_entries.insert(0, json!({
+                    "id":format!("{source}_preview_{}",self.next_memory_entry_id), "scope_id":id,
+                    "source":source, "kind":"lesson", "title":title, "body":body, "tags":[],
+                    "helpful_count":0, "unhelpful_count":0, "updated_at":"2026-12-14T12:00:00Z"
+                }));
+                self.next_memory_entry_id += 1;
+            }
+        }
+    }
+
+    fn memory_preview(&self, id: &str) -> Value {
+        let mut lines: Vec<_> = self.memory_entries.iter()
+            .filter(|e| e["scope_id"] == id && e["source"] == "marked").collect();
+        let marked = lines.len();
+        let score = |e: &&Value| e["helpful_count"].as_i64().unwrap_or(0) - e["unhelpful_count"].as_i64().unwrap_or(0);
+        lines.retain(|e| score(e) >= 0);
+        lines.sort_by_key(|e| std::cmp::Reverse(score(e)));
+        let mut groups = std::collections::BTreeMap::new();
+        for e in &lines {
+            let body = e["body"].as_str().unwrap_or_default();
+            let key = (e["kind"].as_str(), body.split_whitespace().collect::<Vec<_>>());
+            let pair = groups.entry(key).or_insert((*e, 0));
+            pair.1 += 1;
+        }
+        let after = groups.len();
+        let repeated: Vec<_> = groups.into_values().filter(|(_,count)| *count > 1)
+            .map(|(e,count)| json!({"kind":e["kind"],"body":e["body"],"count":count})).collect();
+        json!({
+            "scope_id":id, "enabled":self.grouped_scopes.contains(id), "marked_count":marked,
+            "eligible_count":lines.len(), "after_count":after,
+            "repeated_count":lines.len()-after, "groups":repeated
+        })
+    }
 }
 
 /// Phone pairing as the preview plays it: one waiting code at most, and the last phone that connected.
@@ -944,6 +1001,7 @@ impl PreviewState {
                 "entry_count": 0
             })],
             memory_entries: Vec::new(),
+            grouped_scopes: Default::default(),
             next_memory_entry_id: 1,
             secrets_config: json!({
                 "mode": "auto",
@@ -1159,6 +1217,15 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         return Ok(());
     }
     let work_level = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).work_level.clone();
+    if path == "/api/local/model-router/openrouter/models" && method == "POST" {
+        return write_json(&mut stream, "200 OK", &json!({
+            "preview": true, "models": [
+                {"id":"demo/coder","tools":true,"reasoning":true,"context":128000,"input_per_million":0.08,"output_per_million":0.10},
+                {"id":"demo/writer","tools":false,"reasoning":false,"context":64000},
+                {"id":"openrouter/free","tools":true,"reasoning":false,"context":128000,"input_per_million":0,"output_per_million":0}
+            ]
+        }), false);
+    }
     if path == "/api/local/offline-checks" && method == "POST" {
         return write_json(&mut stream, "200 OK", &json!({
             "offline": true, "preview": true, "elapsed_ms": 42,
@@ -1230,6 +1297,12 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         features.push("model_connections");
         features.push("offline_checks");
         features.push("plugin_sharing_batch");
+        features.push("chat_plugin_scope");
+        features.push("memory_consolidation");
+        features.push("pi_chat_signin");
+        features.push("openrouter_models");
+        features.push("plugin_project_access");
+        features.push("omp_work_plugins");
         return write_json(
             &mut stream,
             "200 OK",
@@ -1238,6 +1311,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                 "version": env!("CARGO_PKG_VERSION"),
                 "bearer_auth_enforced": false,
                 "status": "ok",
+                "provider_presets": preview_provider_presets(),
                 "features": features
             }),
             head_only,
@@ -2963,14 +3037,22 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
     if path == "/api/local/model-router/provider" && method == "POST" {
         let parsed: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
         let label = parsed["label"].as_str().unwrap_or("").trim().to_string();
-        let provider = parsed["provider"].as_str().unwrap_or("openrouter").trim().to_ascii_lowercase();
+        let mut provider = parsed["provider"].as_str().unwrap_or("openrouter").trim().to_ascii_lowercase();
         let model = parsed["model"].as_str().unwrap_or("").trim().to_string();
         let api_key = parsed["api_key"].as_str().unwrap_or("").trim().to_string();
         let effort = parsed["reasoning_effort"].as_str().unwrap_or("").trim().to_ascii_lowercase();
         let set_default = parsed["set_default"].as_bool().unwrap_or(true);
         let apply_all = parsed["apply_to_all_agents"].as_bool().unwrap_or(true);
         let keyless = parsed["keyless"].as_bool().unwrap_or(false);
-        let local = parsed["base_url"].as_str().and_then(|base| base.split_once("://"))
+        let mut base_url = parsed["base_url"].as_str().unwrap_or("");
+        if provider == "xai" {
+            if !base_url.is_empty() || keyless || effort == "max" {
+                return write_json(&mut stream, "400 Bad Request", &json!({"error":"Choose a supported Grok setting."}), false);
+            }
+            provider = "openai_compat".to_string();
+            base_url = "https://api.x.ai/v1";
+        }
+        let local = base_url.split_once("://")
             .is_some_and(|(scheme, rest)| {
                 let authority = rest.split('/').next().unwrap_or_default();
                 let host = authority.rsplit_once(':').filter(|(_, port)| port.parse::<u16>().is_ok())
@@ -3007,7 +3089,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
             "id": id,
             "label": label,
             "provider": provider,
-            "base_url": if provider == "openrouter" { "https://openrouter.ai/api/v1" } else { parsed["base_url"].as_str().unwrap_or("") },
+            "base_url": if provider == "openrouter" { "https://openrouter.ai/api/v1" } else { base_url },
             "model": model,
             "reasoning_effort": effort,
             "preset_id": preset_id,
@@ -3035,7 +3117,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                 "keyless": keyless,
                 "set_default": set_default,
                 "applied_to_all_agents": false,
-                "applied_to_harnesses": if apply_all && set_default { json!(["eva","omp","freehand"]) } else { json!([]) }
+                "applied_to_harnesses": if apply_all && set_default { json!(["eva","omp","freehand","pi"]) } else { json!([]) }
             }),
             false,
         );
@@ -3236,6 +3318,11 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         }
     }
 
+    if path == "/api/preview/memory" && method == "POST" {
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.seed_memory();
+        return write_json(&mut stream, "200 OK", &json!({"ok":true}), false);
+    }
     if path == "/api/local/memory/config" {
         if is_get {
             let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -3264,7 +3351,11 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
 
     if path == "/api/local/memory/scopes" && is_get {
         let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-        return write_json(&mut stream, "200 OK", &json!({ "scopes": st.memory_scopes }), head_only);
+        let mut scopes = st.memory_scopes.clone();
+        for scope in &mut scopes {
+            scope["entry_count"] = json!(st.memory_entries.iter().filter(|e| e["scope_id"] == scope["id"]).count());
+        }
+        return write_json(&mut stream, "200 OK", &json!({ "scopes":scopes,"config":st.memory_config }), head_only);
     }
 
     if path == "/api/local/memory/scopes/bind" && method == "POST" {
@@ -3301,12 +3392,33 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         return write_json(&mut stream, "200 OK", &json!({ "scope": scope_obj }), false);
     }
 
+    if let Some(raw) = path.strip_prefix("/api/local/memory/scopes/").and_then(|p| p.strip_suffix("/consolidation")) {
+        let id = percent_decode(raw);
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.memory_scopes.iter().any(|s| s["id"] == id) {
+            return write_json(&mut stream, "404 Not Found", &json!({"error":"Unknown memory location"}), false);
+        }
+        if method == "PUT" {
+            let input: Value = serde_json::from_slice(&req_body).unwrap_or_default();
+            if let Some(value) = input["enabled"].as_bool() {
+                if value { st.grouped_scopes.insert(id.clone()); }
+                else { st.grouped_scopes.remove(&id); }
+            } else {
+                return write_json(&mut stream, "400 Bad Request", &json!({"error":"Choose a grouping preference"}), false);
+            }
+        }
+        return write_json(&mut stream, "200 OK", &st.memory_preview(&id), head_only);
+    }
     if path == "/api/local/memory/entries" {
         if is_get {
             let scope_filter = query_param(query, "scope");
-            let q_filter = query_param(query, "q").unwrap_or_default().trim().to_ascii_lowercase();
+            let q_filter = query_param(query, "q").unwrap_or_default().to_lowercase();
+            let separator = |c: char| !c.is_alphanumeric();
+            let words: Vec<_> = q_filter.split(separator).filter(|w| !w.is_empty()).collect();
+            let limit = query_param(query, "limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(20).clamp(1, 50);
+            let offset = query_param(query, "offset").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
             let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-            let entries: Vec<Value> = st
+            let mut entries: Vec<Value> = st
                 .memory_entries
                 .iter()
                 .filter(|e| {
@@ -3315,22 +3427,23 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                             return false;
                         }
                     }
-                    if !q_filter.is_empty() {
-                        let hay = format!(
-                            "{} {}",
-                            e["title"].as_str().unwrap_or(""),
-                            e["body"].as_str().unwrap_or("")
-                        )
-                        .to_ascii_lowercase();
-                        if !hay.contains(&q_filter) {
+                    if !words.is_empty() {
+                        let hay = [e["title"].as_str(), e["body"].as_str()].into_iter().flatten()
+                            .chain(e["tags"].as_array().into_iter().flatten().filter_map(Value::as_str))
+                            .collect::<Vec<_>>().join(" ").to_lowercase();
+                        if !words.iter().all(|word| hay.split(separator).any(|s| s == *word)) {
                             return false;
                         }
                     }
                     true
                 })
+                .skip(offset)
+                .take(limit + 1)
                 .cloned()
                 .collect();
-            return write_json(&mut stream, "200 OK", &json!({ "entries": entries }), head_only);
+            let next = (entries.len() > limit).then(|| offset.saturating_add(limit));
+            entries.truncate(limit);
+            return write_json(&mut stream, "200 OK", &json!({ "entries": entries, "next_offset": next }), head_only);
         }
         if method == "POST" {
             let parsed: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
@@ -3338,11 +3451,13 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
             let body_txt = parsed["body"].as_str().unwrap_or("").trim().to_string();
             let kind = parsed["kind"].as_str().unwrap_or("decision").trim().to_string();
             let scope_id = parsed["scope_id"].as_str().unwrap_or("global").trim().to_string();
+            let tags: Vec<_> = parsed["tags"].as_array().into_iter().flatten().filter_map(Value::as_str).take(12).collect();
             if title.is_empty() || body_txt.is_empty() {
                 return write_json(&mut stream, "400 Bad Request", &json!({ "error": "Title and body are required." }), false);
             }
-            let combined = format!("{title}\n{body_txt}");
+            let combined = format!("{title}\n{body_txt}\n{}", tags.join(", "));
             if [
+                ":L$$",
                 "sk-",
                 "ghp_",
                 "github_pat_",
@@ -3372,9 +3487,11 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                 "kind": kind,
                 "title": title,
                 "body": body_txt,
+                "source": "user",
+                "tags": tags,
                 "helpful_count": 0,
-                "harmful_count": 0,
-                "created_at": "2026-12-14T12:00:00Z"
+                "unhelpful_count": 0,
+                "updated_at": "2026-12-14T12:00:00Z"
             });
             st.memory_entries.insert(0, entry.clone());
             return write_json(&mut stream, "201 Created", &json!({ "entry": entry }), false);
@@ -3394,7 +3511,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                 if helpful {
                     entry["helpful_count"] = json!(entry["helpful_count"].as_u64().unwrap_or(0) + 1);
                 } else {
-                    entry["harmful_count"] = json!(entry["harmful_count"].as_u64().unwrap_or(0) + 1);
+                    entry["unhelpful_count"] = json!(entry["unhelpful_count"].as_u64().unwrap_or(0) + 1);
                 }
                 let updated = entry.clone();
                 return write_json(&mut stream, "200 OK", &json!({ "entry": updated }), false);
@@ -3816,6 +3933,33 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
 
     // --- Plugin tools (GET/POST /api/local/plugins/{account}/tools) ---
     if let Some(rest) = path.strip_prefix("/api/local/plugins/") {
+        if let Some(id) = rest.strip_suffix("/project").filter(|_| method == "POST") {
+            let input: Value = serde_json::from_slice(&req_body).unwrap_or_default();
+            let Some(on) = input["enabled"].as_bool() else {
+                return write_json(&mut stream, "400 Bad Request", &json!({"error":"Choose a project."}), false);
+            };
+            let folder = {
+                let pp = ctx.projects.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(project) = pp.find(input["project_id"].as_str().unwrap_or("")) else {
+                    return write_json(&mut stream, "404 Not Found", &json!({"error":"Unknown preview project."}), false);
+                };
+                if on && project.sandbox_enabled {
+                    return write_json(&mut stream, "409 Conflict", &json!({"error":"Use an available project without a sandbox."}), false);
+                }
+                Value::String(project.folder.clone())
+            };
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(acc) = st.plugin_accounts.iter_mut().find(|a| a["id"] == id) else {
+                return write_json(&mut stream, "404 Not Found", &json!({"error":"Unknown preview account."}), false);
+            };
+            let mut current = acc["enabled_projects"].as_array().cloned().unwrap_or_default();
+            if current.contains(&folder) == on {
+                return write_json(&mut stream, "409 Conflict", &json!({"error":"Project access changed."}), false);
+            }
+            if on { current.push(folder); } else { current.retain(|p| p != &folder); }
+            acc["enabled_projects"] = Value::Array(current);
+            return write_json(&mut stream, "200 OK", &json!({"ok":true,"account":preview_public_account_json(acc)}), false);
+        }
         if let Some(id) = rest.strip_suffix("/sharing").filter(|_| method == "POST") {
             let input: Value = serde_json::from_slice(&req_body).unwrap_or_default();
             let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -4933,6 +5077,7 @@ fn record_canned_turn(
         "sender": "user",
         "model_used": "",
         "route_engine":input["chat_engine"],
+        "route_plugins":input["route"]["plugins"]["accounts"].as_array(),
         "route_profile":input["route"]["profile_id"].as_str().filter(|id| *id != "default"),
         "content": user_text,
         "created_at": "2026-12-03T16:40:01Z"
@@ -8081,8 +8226,8 @@ fn work_level_json(st: &PreviewState) -> Value {
             {
                 "id": "turbo",
                 "title": "Turbo",
-                "tagline": "Eva never asks.",
-                "summary": "Workers run any command your user account can run, including deleting files anywhere you can. No approval, no stop. For a computer you can afford to lose (a spare machine, a virtual machine, a container).",
+                "tagline": "Workers can change or delete files without asking.",
+                "summary": "Workers can run any command your account can run, including deleting files anywhere you can. Work sessions and Chat still follow their own approval rules.",
                 "without_asking": [
                     "Any command your user account can run",
                     "Deleting files anywhere you can"
@@ -8090,7 +8235,8 @@ fn work_level_json(st: &PreviewState) -> Value {
                 "asks_first": [],
                 "factory_levels": ["guarded", "assisted", "autonomous"],
                 "limits": [
-                    "Eva can not undo what a worker deletes or changes at this level."
+                    "Each worker’s own permission checks still apply.",
+                    "Use a spare machine or a container for this level."
                 ]
             }
         ],
@@ -8534,6 +8680,10 @@ fn build_preview_routine(
     Value::Object(obj)
 }
 
+fn preview_provider_presets() -> Value {
+    json!({"xai":{"base_url":"https://api.x.ai/v1", "model":"grok-4.7"}})
+}
+
 fn build_preview_model_router(st: &PreviewState, checked_at: &str, scenario: PreviewScenario) -> Value {
     let mut lanes = local_lanes_json(checked_at, scenario);
     follow_model_order(&mut lanes, scenario, &st.models);
@@ -8564,7 +8714,7 @@ fn build_preview_model_router(st: &PreviewState, checked_at: &str, scenario: Pre
             "provider": if provider == "openrouter" { "OpenRouter" } else { "OpenAI-compatible" },
             "model": preset_id,
             "preset_id": preset_id,
-            "detail": "Eva Native and OMP in Chat and Work. FreeHand in Work where supported.",
+            "detail": "Chat with Eva Native, OMP and Pi. Work with Eva Native, OMP and FreeHand where supported.",
             "connection_id":format!("shared:{id}"),"raw_model":model,"reasoning_effort":effort,
             "can_set_default":true,
             "ready": true,
@@ -8572,14 +8722,12 @@ fn build_preview_model_router(st: &PreviewState, checked_at: &str, scenario: Pre
             "available": true,
             "active": is_def,
             "is_default": is_def,
-            "compatible_harnesses": ["eva", "omp", "freehand"],
+            "compatible_harnesses": ["eva", "omp", "freehand", "pi"],
         }));
     }
-    for l in &lane_list {
-        let is_def = preferred_vp.is_none()
-            && default_sp.is_none()
-            && l["enabled"].as_bool().unwrap_or(false)
-            && l["reachable"].as_bool().unwrap_or(false);
+    let first_ready = lane_list.iter().position(|lane| lane["enabled"] == true && lane["reachable"] == true);
+    for (index, l) in lane_list.iter().enumerate() {
+        let is_def = preferred_vp.is_none() && default_sp.is_none() && first_ready == Some(index);
         routes.push(json!({
             "kind": "lane",
             "id": l["id"],
@@ -8588,7 +8736,8 @@ fn build_preview_model_router(st: &PreviewState, checked_at: &str, scenario: Pre
             "model": l["label"],
             "detail": l["detail"],
             "enabled": l["enabled"],
-            "ready": l["reachable"],
+            "ready": l["enabled"] == true && l["reachable"] == true,
+            "can_set_default": l["enabled"] == true,
             "reachable": l["reachable"],
             "available": l["enabled"].as_bool().unwrap_or(false) && l["reachable"].as_bool().unwrap_or(false),
             "active": is_def,
@@ -8618,6 +8767,7 @@ fn build_preview_model_router(st: &PreviewState, checked_at: &str, scenario: Pre
         .unwrap_or(Value::Null);
     json!({
         "active_default": active_default,
+        "provider_presets": preview_provider_presets(),
         "routes": routes,
         "shared_providers": st.shared_providers,
         "lanes": lane_list,

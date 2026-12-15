@@ -311,7 +311,8 @@ mod tests {
     #[test]
     fn turbo_explanation_says_what_it_means() {
         let text = turbo_explanation().join("\n");
-        assert!(text.contains("Eva never asks."));
+        assert!(text.contains("Workers can change or delete files without asking."));
+        assert!(text.contains("Work sessions and Chat still follow their own approval rules."));
         assert!(text.contains("including deleting files anywhere you can"));
         assert!(text.contains("spare machine or a container"));
     }

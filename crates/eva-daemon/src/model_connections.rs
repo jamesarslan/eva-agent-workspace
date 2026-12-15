@@ -115,10 +115,15 @@ pub fn compatible(
 // no-callback flow works for a browser and daemon on different computers.
 struct Pending {
     who: String,
-    target: Target,
+    target: Authorization,
     verifier: String,
     at: Instant,
 }
+enum Authorization {
+    Account(Target),
+    Model { connection: crate::local::SharedProviderRecord, set_default: bool },
+}
+
 enum Target {
     New(String),
     Existing(String, i64),
@@ -133,6 +138,7 @@ enum Input {
     Reconnect { api_key: String },
     Existing { id: String },
     New { label: String },
+    Model { label: String, model: String, reasoning_effort: String, set_default: bool },
     Complete { request_id: String, code: String },
     Cancel { request_id: String },
     Empty {},
@@ -407,22 +413,12 @@ fn metadata(id: &str, label: &str, managed: bool, ready: bool) -> Value {
     }})
 }
 
-// SQLite's NOCASE handles ASCII only. Do the same Unicode comparison in
-// the preflight and inside the immediate transaction to cover late sign-ins.
 fn unique_name(conn: &rusqlite::Connection, name: &str) -> Result<()> {
-    let folded = name.to_lowercase();
-    let mut list = conn
-        .prepare("SELECT label FROM model_connections")
-        .map_err(|_| STORAGE)?;
-    let names = list
-        .query_map([], |r| r.get::<_, String>(0))
-        .map_err(|_| STORAGE)?;
-    for item in names {
-        if item.map_err(|_| STORAGE)?.to_lowercase() == folded {
-            return Err(DUPLICATE);
-        }
+    match crate::local::unique_connection_name(conn, name) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(DUPLICATE),
+        Err(_) => Err(STORAGE),
     }
-    Ok(())
 }
 
 impl Accounts {
@@ -725,7 +721,7 @@ impl Accounts {
             .await
             .map_err(|_| STORAGE)?
     }
-    fn begin(&self, who: &str, target: Target) -> Result<Value> {
+    fn begin(&self, who: &str, target: Authorization) -> Result<Value> {
         let mut all = self.pending.lock().map_err(|_| STORAGE)?;
         all.retain(|_, p| p.at.elapsed() < EXPIRES);
         if all.len() >= MAX_PENDING {
@@ -793,10 +789,22 @@ impl Accounts {
                 return Ok(json!({"ok":true,"detail":detail}));
             }
             (Action::Authorize, Input::Existing { id }) => {
-                return self.begin(who, self.target("", &id)?)
+                return self.begin(who, Authorization::Account(self.target("", &id)?))
             }
             (Action::Authorize, Input::New { label }) => {
-                return self.begin(who, self.target(&label, "")?)
+                return self.begin(who, Authorization::Account(self.target(&label, "")?))
+            }
+            (Action::Authorize, Input::Model { label, model, reasoning_effort, set_default }) => {
+                let name = account_name(&label)?;
+                let conn = self.db.open_conn().map_err(|_| STORAGE)?;
+                unique_name(&conn, &name)?;
+                let connection = crate::local::new_openrouter_sign_in(
+                    name, model.trim().into(), reasoning_effort.trim().to_ascii_lowercase(),
+                );
+                if !connection.supported() {
+                    return Err(BAD_INPUT);
+                }
+                return self.begin(who, Authorization::Model { connection, set_default });
             }
             (Action::Cancel, Input::Cancel { request_id }) => {
                 self.take(who, &request_id)?;
@@ -813,15 +821,24 @@ impl Accounts {
                 }
                 let pending = self.take(who, &request_id)?;
                 let key = self.provider.exchange(code, &pending.verifier)?;
-                let update = matches!(&pending.target, Target::Existing(..));
-                (
-                    if update {
-                        "model_connection_reconnected"
-                    } else {
-                        "model_connection_added"
-                    },
-                    self.save(pending.target, &key)?,
-                )
+                match pending.target {
+                    Authorization::Account(target) => {
+                        let event = if matches!(&target, Target::Existing(..)) {
+                            "model_connection_reconnected"
+                        } else {
+                            "model_connection_added"
+                        };
+                        (event, self.save(target, &key)?)
+                    }
+                    Authorization::Model { connection, set_default } => {
+                        if !key_valid(&key) { return Err(AUTH); }
+                        self.provider.check(&key)?;
+                        crate::local::save_shared_provider(
+                            &self.db, who, &connection, &key, set_default, set_default,
+                        ).map_err(|_| BUSY)?;
+                        return Ok(json!({"ok":true,"id":connection.connection_id()}));
+                    }
+                }
             }
             _ => return Err(BAD_INPUT),
         };

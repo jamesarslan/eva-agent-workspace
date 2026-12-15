@@ -696,3 +696,42 @@ async fn pi_chat_requires_an_explicit_api_route_and_a_confirmed_pinned_model() {
     assert!(!root.exists() || fs::read_dir(root).unwrap().next().is_none());
     server.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grok_shortcut_pins_its_api_without_sending_a_model_request() {
+    let scratch = Scratch::new();
+    let state = crate::tests::offline_state(&scratch.0.join("data"));
+    let db = state.db.clone();
+    let (server, send) = serve_api(state).await;
+    tokio::task::spawn_blocking(move || {
+        let path = "/api/local/model-router/provider";
+        let router = send("GET", "/api/local/model-router", None, 200);
+        let preset = &router["provider_presets"]["xai"];
+        assert_eq!(preset["base_url"], "https://api.x.ai/v1");
+        assert_eq!(preset["model"], "grok-4.7");
+        let body = json!({
+            "provider":"xai", "label":"Studio", "model":preset["model"], "api_key":A,
+            "reasoning_effort":"auto", "set_default":false, "apply_to_all_agents":false
+        });
+        for (field, value) in [
+            ("base_url", json!("https://example.com/v1")),
+            ("keyless", json!(true)),
+            ("reasoning_effort", json!("max")),
+        ] {
+            let mut invalid = body.clone();
+            invalid[field] = value;
+            send("POST", path, Some(invalid), 400);
+        }
+        let saved = send("POST", path, Some(body), 201);
+        let records = crate::local::shareable_providers(&db);
+        assert_eq!(records.len(), 1);
+        assert_eq!(saved["id"], records[0].id);
+        assert_eq!(records[0].provider, "openai_compat");
+        assert_eq!(records[0].api_base(), "https://api.x.ai/v1");
+        assert!(records[0].supported());
+        assert!(!records[0].keyless);
+    })
+    .await
+    .unwrap();
+    server.abort();
+}

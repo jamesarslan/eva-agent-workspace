@@ -1046,12 +1046,7 @@ impl<V: Vault + Send + Sync> PluginLoader for StorePluginLoader<V> {
         let mut counts: HashMap<String, usize> = HashMap::new();
         let mut out = Vec::new();
         for acct in accounts {
-            let allowed = match selection {
-                PluginSelection::All => true,
-                PluginSelection::Accounts(ids) => ids.iter().any(|id| id == &acct.id),
-                PluginSelection::None => false,
-            };
-            if !allowed {
+            if !selection.allows_account(&acct.id) {
                 continue;
             }
             let Some(entry) = self.store.catalog().get(&acct.service) else {
@@ -1128,14 +1123,7 @@ impl<V: Vault + Send + Sync> PluginLoader for CompositePluginLoader<V> {
         }
         let mut used_keys: BTreeSet<String> = out.iter().map(|c| c.key.clone()).collect();
         for srv in self.custom_servers() {
-            let allowed = match selection {
-                PluginSelection::All => true,
-                PluginSelection::Accounts(ids) => {
-                    ids.iter().any(|id| id == &srv.id || id == &format!("custom:{}", srv.id))
-                }
-                PluginSelection::None => false,
-            };
-            if !allowed {
+            if !selection.allows_custom(&srv.id) {
                 continue;
             }
             let base_key = if used_keys.contains(&srv.id) {
@@ -3347,7 +3335,11 @@ pub(crate) fn build_available_agents_prompt_block(cfg: &EvaConfig, bin_env: &Bin
     }
     if let Some(pi) = crate::freehand_chat::resolve_cli_bin(bin_env, "pi") {
         let detail = if crate::model_connections::pi::checked_bin(bin_env, Some(pi)).is_ok() {
-            "Chat with a selected API connection and Workbench runs"
+            if cfg!(unix) {
+                "Chat with a selected API connection or a private Pi sign-in, and separate Workbench runs"
+            } else {
+                "Chat with a selected API connection and Workbench runs"
+            }
         } else {
             "Workbench runs only"
         };
@@ -3431,8 +3423,15 @@ fn open_or_replay_session(
 ) -> Result<Session, String> {
     let file_path = sessions_dir.join(format!("{session_id}.jsonl"));
     if file_path.exists() {
-        return Session::load(sessions_dir, session_id)
-            .map_err(|e| format!("Could not load harness session: {e}"));
+        let mut session = Session::load(sessions_dir, session_id)
+            .map_err(|e| format!("Could not load harness session: {e}"))?;
+        // A late save from an old turn must not restore tools or a summary
+        // from the folder this chat left. Refresh notes even in the same folder.
+        if session.workspace().is_some_and(|path| Path::new(path) != workspace_path) {
+            return Err("The saved session belongs to another folder. Start a new chat in this project.".into());
+        }
+        session.refresh_system_prompt(sys_prompt);
+        return Ok(session);
     }
 
     let mut session = Session::create_with_metadata(
@@ -3836,8 +3835,8 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
             );
         }
     };
-    let core_memory_yaml = db.chat_core_context(cfg, actor, thread_id);
-    let recalled = db.search_archive(user_text, 3).unwrap_or_default();
+    let core_memory_yaml = db.chat_core_context(cfg, actor, thread_id, user_text);
+    let recalled = db.chat_archive(dot_id, thread_id, user_text);
     let recall_block = if recalled.is_empty() {
         String::new()
     } else {
@@ -3887,7 +3886,7 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         #[cfg(test)]
         tg_override: None,
     };
-    let plugin_selection = cfg.plugins_for_agent(dot_id, cap);
+    let plugin_selection = cfg.plugins_for_agent(dot_id, cap).within(db.chat_plugins());
     let plugin_session: Option<Arc<PluginSession>> = plugin_loader.and_then(|loader| {
         let candidates = loader.chat_candidates(&plugin_selection);
         if candidates.is_empty() {
@@ -4979,6 +4978,47 @@ mod tests {
     use super::*;
 
     mod github_discovery;
+
+    #[test]
+    fn resumed_native_chat_refreshes_notes_without_rewriting_history_or_summary() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("sessions");
+        let folder = home.path().join("design");
+        std::fs::create_dir(&folder).unwrap();
+        let db = EvaDb::open(home.path().join("eva.db")).unwrap();
+        let scope = db.bind_memory_scope(folder.to_str(), None, true, true).unwrap();
+        assert!(db.remember_marked_line(Some(&folder), "Decision: JadeMarker").unwrap());
+        let prompt = db.render_scoped_memory_context(Some(&folder)).unwrap();
+        let id = "chat_after_7";
+        let mut session = Session::create_with_metadata(&dir, id, folder.to_string_lossy(), "harness").unwrap();
+        session.append_message(Message::system(prompt)).unwrap();
+        session.append_message(Message::user("Start")).unwrap();
+        session.append_message(Message::assistant("First reply", None, vec![])).unwrap();
+        session.append_summary(3, "Previous plan").unwrap();
+        session.append_message(Message::user("Latest turn")).unwrap();
+        let path = session.path().to_owned();
+        drop(session);
+        let saved = std::fs::read(path.as_path()).unwrap();
+
+        db.bind_memory_scope(folder.to_str(), None, false, false).unwrap();
+        assert!(db.render_scoped_memory_context(Some(&folder)).is_none());
+        let after = open_or_replay_session(&dir, id, &folder, "Current instructions", &[]).unwrap();
+        let view = eva_harness::context::build_model_view(after.messages(), after.latest_summary(), None);
+        assert_eq!(view[0], Message::system("Current instructions"));
+        assert_eq!(view[1], Message::user("Start"));
+        assert_eq!(view[3], Message::user("Latest turn"));
+        assert!(serde_json::to_string(&view[2]).unwrap().contains("Previous plan"));
+        db.bind_memory_scope(folder.to_str(), None, true, true).unwrap();
+        let entry = db.recall_scoped_memories(Some(&scope.id), None, None, 1).unwrap().remove(0);
+        db.delete_scoped_memory(&entry.id).unwrap();
+        assert!(db.remember_marked_line(Some(&folder), "Decision: TealMarker").unwrap());
+        let prompt = db.render_scoped_memory_context(Some(&folder)).unwrap();
+        let latest = open_or_replay_session(&dir, id, &folder, &prompt, &[]).unwrap();
+        assert_eq!(latest.messages()[0], Message::system(prompt));
+        assert_eq!(after.messages()[0], Message::system("Current instructions"));
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        assert!(open_or_replay_session(&dir, id, home.path(), "Other folder", &[]).is_err());
+    }
 
     #[test]
     fn work_level_caps_chat_approval_policy() {

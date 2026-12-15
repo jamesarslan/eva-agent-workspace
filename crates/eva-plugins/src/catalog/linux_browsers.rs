@@ -5,8 +5,8 @@ use std::path::Path;
 
 // Both pinned servers look here for stable Chrome. Never search the project
 // directory or PATH for an executable to pass as a browser.
-const CHROME: &str = "/opt/google/chrome/chrome";
-const CHROMIUM: [&str; 2] = ["/usr/bin/chromium", "/usr/bin/chromium-browser"];
+pub(crate) const CHROME: &str = "/opt/google/chrome/chrome";
+pub(crate) const CHROMIUM: [&str; 2] = ["/usr/bin/chromium", "/usr/bin/chromium-browser"];
 
 pub(super) fn configure(mut catalog: Catalog, installed: impl Fn(&str) -> bool) -> Catalog {
     let chrome = installed(CHROME);
@@ -65,7 +65,7 @@ fn packaged_target(candidate: &str, target: &Path) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn installed(candidate: &str) -> bool {
+pub(crate) fn installed(candidate: &str) -> bool {
     use std::os::unix::fs::MetadataExt;
 
     let path = Path::new(candidate);

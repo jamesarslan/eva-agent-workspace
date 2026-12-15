@@ -115,6 +115,9 @@ pub(crate) struct CliProgramLookup;
 
 impl ProgramLookup for CliProgramLookup {
     fn exists(&self, program: &str) -> bool {
+        if matches!(program, "gh" | "ntn" | "neptune-memory") {
+            return eva_plugins::PathLookup.exists(program);
+        }
         #[cfg(windows)]
         if program.eq_ignore_ascii_case("npx") {
             return eva_plugins::PathLookup.exists(program);

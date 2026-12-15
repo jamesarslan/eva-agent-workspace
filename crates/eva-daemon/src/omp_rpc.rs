@@ -11,7 +11,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command as TokioCommand};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex};
 
 /// Physical stdout frame limit advertised by OMP v2 servers (1 MiB).
 #[allow(dead_code)]
@@ -1454,6 +1454,15 @@ pub fn translate_omp_frame(frame: &Value) -> Vec<NormalizedEvent> {
             }
         }
 
+        // Private RPC messages for the Work host. The event pump consumes these
+        // itself, including when a session has no authorized host tools.
+        "host_tool_call" | "host_tool_cancel" => {
+            out.push(NormalizedEvent::new(
+                frame["type"].as_str().unwrap_or_default(),
+                frame.clone(),
+            ));
+        }
+
         "tool_execution_start" => {
             let call_id = frame
                 .get("toolCallId")
@@ -1854,14 +1863,14 @@ pub struct OmpExit {
 
 /// Live OMP `--mode rpc-ui` subprocess client.
 pub struct OmpRpcClient {
-    stdin: Arc<Mutex<ChildStdin>>,
+    stdin: Mutex<Option<ChildStdin>>,
     child: Arc<Mutex<Child>>,
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
     next_id: AtomicU64,
     stderr_tail: Arc<StdMutex<VecDeque<String>>>,
     stderr_task: StdMutex<Option<tokio::task::JoinHandle<()>>>,
     protocol_error: Arc<StdMutex<Option<String>>>,
-    owner_stopped: AtomicBool,
+    owner_stopped: watch::Sender<bool>,
     protocol_version: u32,
 }
 
@@ -2070,14 +2079,14 @@ impl OmpRpcClient {
         }
 
         let mut client = Self {
-            stdin: Arc::new(Mutex::new(stdin)),
+            stdin: Mutex::new(Some(stdin)),
             child,
             pending,
             next_id: AtomicU64::new(1),
             stderr_tail,
             stderr_task: StdMutex::new(stderr_task),
             protocol_error,
-            owner_stopped: AtomicBool::new(false),
+            owner_stopped: watch::channel(false).0,
             protocol_version: 1,
         };
 
@@ -2165,16 +2174,25 @@ impl OmpRpcClient {
         let mut line =
             serde_json::to_string(frame).map_err(|e| format!("JSON encode error: {e}"))?;
         line.push('\n');
-        let mut stdin = self.stdin.lock().await;
-        stdin
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|e| format!("Failed writing to OMP RPC stdin: {e}"))?;
-        stdin
-            .flush()
-            .await
-            .map_err(|e| format!("Failed flushing OMP RPC stdin: {e}"))?;
-        Ok(())
+        let mut stopped = self.owner_stopped.subscribe();
+        // A stopped reader can leave a writer blocked on a full pipe. Cancel
+        // queued and active writes so the owner can release the input handle.
+        tokio::select! {
+            biased;
+            _ = stopped.wait_for(|done| *done) => Err("OMP RPC input closed".into()),
+            result = async {
+                let mut pipe = self.stdin.lock().await;
+                let stdin = pipe.as_mut().ok_or("OMP RPC input closed")?;
+                stdin
+                    .write_all(line.as_bytes())
+                    .await
+                    .map_err(|e| format!("Failed writing to OMP RPC stdin: {e}"))?;
+                stdin
+                    .flush()
+                    .await
+                    .map_err(|e| format!("Failed flushing OMP RPC stdin: {e}"))
+            } => result,
+        }
     }
 
     async fn request(&self, build: impl FnOnce(&str) -> Value) -> Result<Value, String> {
@@ -2209,6 +2227,32 @@ impl OmpRpcClient {
                 .unwrap_or("OMP RPC command failed");
             Err(msg.to_string())
         }
+    }
+
+    pub(crate) async fn set_host_tools(&self, tools: &[Value]) -> Result<(), String> {
+        let data = self.request(|id| json!({"type":"set_host_tools", "id":id, "tools":tools})).await?;
+        let expected: Vec<_> = tools.iter().map(|t| &t["name"]).collect();
+        if !data["toolNames"].as_array().is_some_and(|names| {
+            names.len() == expected.len() && expected.iter().all(|n| names.contains(n))
+        }) {
+            return Err("OMP could not confirm the selected Work tools.".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn host_tool_result(&self, id: &str, text: &str, failed: bool) -> Result<(), String> {
+        let sent = self.write_frame(&json!({
+            "type":"host_tool_result", "id":id, "isError":failed,
+            "result":{"content":[{"type":"text","text":text}]}
+        })).await;
+        if sent.is_err() && !self.stopped_by_owner() {
+            // This is a protocol failure, not an owner-initiated stop.
+            if let Ok(mut slot) = self.protocol_error.lock() {
+                *slot = Some("The plugin result could not be delivered.".into());
+            }
+            let _ = self.child.lock().await.start_kill();
+        }
+        sent
     }
 
     pub async fn prompt(
@@ -2287,7 +2331,11 @@ impl OmpRpcClient {
     /// Terminate the underlying OMP child process cleanly. Marks the stop as Eva's own, so the
     /// session driver does not report it as a crash.
     pub async fn kill(&self) {
-        self.owner_stopped.store(true, Ordering::SeqCst);
+        self.owner_stopped.send_replace(true);
+        // A launcher may have passed both pipes to a child. The event pump
+        // holds this client until stdout closes, so dropping stdin here is
+        // essential to let that child observe EOF and exit on its own.
+        drop(self.stdin.lock().await.take());
         let mut child = self.child.lock().await;
         let _ = child.kill().await;
         let _ = child.wait().await;
@@ -2295,7 +2343,7 @@ impl OmpRpcClient {
 
     /// True once Eva itself asked OMP to stop (end, shutdown, restart).
     pub fn stopped_by_owner(&self) -> bool {
-        self.owner_stopped.load(Ordering::SeqCst)
+        *self.owner_stopped.borrow()
     }
 
     /// Wait for OMP to exit after its output closed. Gives it `grace` to exit by itself, then
@@ -2899,6 +2947,71 @@ done
         assert_eq!(out[0].payload["state"], "command_output");
         assert_eq!(out[0].payload["text"], "Model: example-model");
         assert!(translate_omp_frame(&json!({ "type": "command_output", "text": "  " })).is_empty());
+    }
+
+    #[tokio::test]
+    async fn omp_stop_closes_input_for_the_launchers_child_while_the_client_is_held() {
+        use std::io::{BufRead, Write};
+        const MODE: &str = "EVA_OMP_TEST_WRAPPER";
+        const TEST: &str = "omp_rpc::tests::omp_stop_closes_input_for_the_launchers_child_while_the_client_is_held";
+        let command = |mode: &str| {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", TEST, "--nocapture"]).env_clear().env(MODE, mode);
+            cmd
+        };
+        match std::env::var(MODE).as_deref() {
+            // Simulate a launcher passing Eva's input and output to the real worker.
+            Ok("launcher") => {
+                let _ = command("reader").status().unwrap();
+                return;
+            }
+            Ok("reader") => {
+                // Start on a fresh line after any test harness output.
+                println!("\n{}", json!({"type":"ready","supportedProtocolVersions":[1]}));
+                std::io::stdout().flush().unwrap();
+                for line in std::io::stdin().lock().lines() {
+                    let frame: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                    println!("{}", json!({"type":"response","id":frame["id"],"success":true}));
+                    std::io::stdout().flush().unwrap();
+                }
+                eprintln!("wrapper child received EOF");
+                return;
+            }
+            _ => {}
+        }
+        let (client, mut events) = tokio::time::timeout(
+            Duration::from_secs(20),
+            OmpRpcClient::spawn_command(command("launcher")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        // Hold the writer lock until a queued frame is cancelled. Stopping must
+        // wake the writer before waiting for that lock, even on a full pipe.
+        let busy = client.stdin.lock().await;
+        let queued = async {
+            let result = client.write_frame(&json!({"type":"get_state"})).await;
+            drop(busy);
+            result
+        };
+        let (sent, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(biased; queued, client.kill())
+        })
+        .await
+        .expect("stopping an OMP session deadlocked a queued writer");
+        assert!(sent.is_err());
+        // The event pump still owns the client until the worker closes stdout.
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(5), events.recv()).await,
+            Ok(None)
+        ) {
+            drop(client);
+            let _ = tokio::time::timeout(Duration::from_secs(5), events.recv()).await;
+            panic!("the launcher child was left waiting for EOF");
+        }
+        assert!(client.stopped_by_owner());
+        let exit = client.wait_exit(Duration::from_secs(2)).await;
+        assert!(exit.stderr.iter().any(|line| line == "wrapper child received EOF"));
     }
 
     #[cfg(unix)]

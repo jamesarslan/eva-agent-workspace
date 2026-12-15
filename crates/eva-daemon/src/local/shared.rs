@@ -154,88 +154,79 @@ pub(crate) fn shareable_providers(db: &EvaDb) -> Vec<SharedProviderRecord> {
     providers
 }
 
-pub(super) fn set_provider_default(
-    db: &EvaDb,
-    rec: &SharedProviderRecord,
-    actor: &str,
-    apply: bool,
-) -> Result<(), LocalError> {
-    if !rec.supported() {
-        return Err(LocalError::BadRequest(
-            "Check the provider and model in Models.".into(),
-        ));
-    }
-    if apply {
-        let mut map = read_harness_defaults_map(db)?;
-        let local = map.entry("local".into()).or_default();
-        for harness in SHARED_HARNESSES {
-            local.insert((*harness).into(), rec.defaults_for(harness));
-        }
-        write_harness_defaults_map(db, &map, actor)?;
-    }
-    crate::agent_profiles::set_preferred_profile(db, None)
-        .map_err(|e| LocalError::Conflict(e.to_owned()))?;
-    write_default_provider_id(db, Some(&rec.id), actor)
-}
+mod storage;
+pub(crate) use storage::{clear_shared_default, unique_connection_name, new_openrouter_sign_in, save_shared_provider};
+pub(super) use storage::{begin_edit, check_preferred, conflict, prefer_lane, read_setting, remove_default, set_provider_default, write_setting};
 
 pub(crate) fn clear_provider_defaults(
     db: &EvaDb,
     target: Option<&SharedProviderRecord>,
     actor: &str,
 ) -> Result<(), LocalError> {
-    let mut map = read_harness_defaults_map(db)?;
-    if let Some(local) = map.get_mut("local") {
-        local.retain(|_, entry| {
-            let id = &entry.default_account_id;
-            if let Some(rec) = target {
-                id != &rec.connection_id()
-                    && !(id.is_empty()
-                        && entry.default_model == shared_provider_preset_id(rec)
-                        && entry.default_preset == entry.default_model)
-            } else {
-                !id.starts_with("shared:") && !crate::model_connections::managed_id(id)
-            }
-        });
-        write_harness_defaults_map(db, &map, actor)?;
-    }
-    if target.is_none_or(|rec| read_default_provider_id(db).as_ref() == Some(&rec.id)) {
-        write_default_provider_id(db, None, actor)?;
-    }
-    Ok(())
+    let mut conn = db.open_conn().map_err(LocalError::Conflict)?;
+    let tx = begin_edit(&mut conn)?;
+    remove_default(&tx, target, actor)?;
+    tx.commit().map_err(conflict)
 }
 
 fn resolve_default<'a>(
     providers: &'a [SharedProviderRecord],
     entry: Option<&HarnessDefaultEntry>,
     global: Option<&str>,
-) -> Option<&'a SharedProviderRecord> {
+) -> Result<Option<&'a SharedProviderRecord>, String> {
     if let Some(entry) = entry {
         if !entry.default_account_id.is_empty() {
             return providers
                 .iter()
-                .find(|p| p.connection_id() == entry.default_account_id);
+                .find(|p| p.connection_id() == entry.default_account_id)
+                .map(Some)
+                .ok_or_else(|| entry.default_account_id.clone());
         }
         // An explicit choice of the agent's own preset overrides a global default.
         if entry.default_preset == "default" || entry.default_preset.starts_with("lane:") {
-            return None;
+            return Ok(None);
         }
     }
-    let id = global?;
-    providers.iter().find(|p| p.id == id)
+    let Some(id) = global else { return Ok(None) };
+    providers.iter().find(|p| p.id == id).map(Some).ok_or_else(|| {
+        if crate::model_connections::managed_id(id) {
+            id.to_owned()
+        } else {
+            format!("shared:{id}")
+        }
+    })
 }
 
 pub(crate) fn provider_default(db: &EvaDb, harness: &str) -> Option<SharedProviderRecord> {
+    checked_provider_default(db, harness).ok().flatten()
+}
+
+/// During dispatch, a vanished account is different from an intentional
+/// choice to use the host's default sign-in.
+pub(crate) fn checked_provider_default(
+    db: &EvaDb,
+    harness: &str,
+) -> Result<Option<SharedProviderRecord>, &'static str> {
+    const UNAVAILABLE: &str = "The default API account is unavailable. Review this agent in Models.";
     if !SHARED_HARNESSES.contains(&harness) {
-        return None;
+        return Ok(None);
     }
-    let defaults = read_harness_defaults_map(db).ok()?;
+    let defaults = read_harness_defaults_map(db).map_err(|_| UNAVAILABLE)?;
     let entry = defaults.get("local").and_then(|m| m.get(harness));
-    resolve_default(
-        &shareable_providers(db),
+    if entry.and_then(|e| e.unsupported_freehand_choice(harness)).is_some() {
+        return Err("Choose FreeHand default or a saved Work account in Models.");
+    }
+    let providers = shareable_providers(db);
+    let rec = resolve_default(
+        &providers,
         entry,
         read_default_provider_id(db).as_deref(),
     )
-    .cloned()
+    .map_err(|_| UNAVAILABLE)?;
+    if rec.is_some_and(|p| !p.supported()) {
+        return Err(UNAVAILABLE);
+    }
+    Ok(rec.cloned())
 }
 
 pub(crate) fn default_harnesses(db: &EvaDb) -> Value {
@@ -245,7 +236,25 @@ pub(crate) fn default_harnesses(db: &EvaDb) -> Value {
     let mut out = json!({});
     for &harness in SHARED_HARNESSES {
         let entry = map.get("local").and_then(|m| m.get(harness));
-        if let Some(rec) = resolve_default(&providers, entry, global.as_deref()) {
+        if let Some(old) = entry.and_then(|e| e.unsupported_freehand_choice(harness)) {
+            out[harness] = json!({"preset":old, "connection_id":"", "model_connection":""});
+            continue;
+        }
+        let rec = match resolve_default(&providers, entry, global.as_deref()) {
+            Ok(rec) => rec,
+            Err(id) => {
+                // Preserve the missing choice in both pickers until replaced.
+                let preset = if harness == "eva" {
+                    format!("lane:{}", id.strip_prefix("shared:").unwrap_or(&id))
+                } else {
+                    "default".to_owned()
+                };
+                out[harness] = json!({"preset":preset, "connection_id":id,
+                    "model_connection":if harness == "eva" { "" } else { id.as_str() }});
+                continue;
+            }
+        };
+        if let Some(rec) = rec {
             let defaults = rec.defaults_for(harness);
             out[harness] = json!({
                 "preset": defaults.default_preset,
@@ -287,23 +296,25 @@ pub(crate) fn native_lanes(cfg: &EvaConfig, db: &EvaDb) -> Vec<eva_router::Lane>
     let mut lanes = cfg.ready_lanes();
     let saved = list_shared_providers(db);
     lanes.retain(|lane| !saved.iter().any(|p| p.id == lane.id));
-    if db.chat_agent_default() {
+    // Guarded follow-ups choose Agent default too. A native lane selected in
+    // Models is part of that default. An API account needs its own route.
+    let Ok(defaults) = read_harness_defaults_map(db) else {
+        return Vec::new();
+    };
+    let entry = defaults.get("local").and_then(|local| local.get("eva"));
+    if let Some(id) = entry
+        .filter(|e| e.default_account_id.is_empty())
+        .and_then(|e| e.default_preset.strip_prefix("lane:"))
+    {
+        lanes.retain(|l| l.enabled && l.id == id && !matches!(l.kind, eva_router::LaneKind::Cli { .. }));
         return lanes;
     }
-    if let Some(rec) = provider_default(db, "eva") {
-        return shared_provider_to_lane(db, &rec).into_iter().collect();
-    }
-    if let Some(id) = read_harness_defaults_map(db)
-        .ok()
-        .and_then(|mut defaults| defaults.get_mut("local")?.remove("eva"))
-        .and_then(|entry| {
-            entry
-                .default_preset
-                .strip_prefix("lane:")
-                .map(str::to_owned)
-        })
-    {
-        lanes.retain(|l| l.id == id && !matches!(l.kind, eva_router::LaneKind::Cli { .. }));
+    if !db.chat_agent_default() {
+        match checked_provider_default(db, "eva") {
+            Ok(Some(rec)) => return shared_provider_to_lane(db, &rec).into_iter().collect(),
+            Ok(None) => {}
+            Err(_) => return Vec::new(),
+        }
     }
     lanes
 }

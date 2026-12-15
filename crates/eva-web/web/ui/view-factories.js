@@ -3,6 +3,7 @@
 import { clear, el, formatClockTime, formatDateTime, formatDuration } from "./dom.js";
 import { chip, commandBox, customSelect, errorWithCommand, factoryLevelBlock, notice, panel, skeleton, tabBar } from "./components.js";
 import { openFolderPickerDialog } from "./folder-picker.js";
+import { guardSavedText } from "./secrets.js";
 import { mountEmbeddedWatch, stopWatch } from "./view-watch.js";
 
 const LOOPBACK_EXAMPLE_URL = "http" + "://127.0.0.1:4173/";
@@ -118,8 +119,8 @@ function blockedLevelHints(workLevel, levelIds) {
       el(
         "div",
         { class: "factory-level-blocked", attrs: { "data-level-blocked": id } },
-        el("p", { class: "field-hint", text: levelLabel(id) + ": needs " + block.needsTitle + ". Switch it on at the computer:" }),
-        commandBox(block.command),
+        el("p", { class: "field-hint", text: levelLabel(id) + " needs " + block.needsTitle + "." }),
+        block.command ? commandBox(block.command) : null,
       ),
     );
   }
@@ -418,6 +419,7 @@ function buildWizard(props) {
       },
       on: { input: (ev) => props.onWizardField("purpose", ev.target.value) },
     });
+    const purposeGuard = guardSavedText(purposeInput);
 
     const purposeForm = el(
       "form",
@@ -427,7 +429,7 @@ function buildWizard(props) {
         on: {
           submit: (ev) => {
             ev.preventDefault();
-            props.onPlan();
+            if (purposeGuard.valid()) props.onPlan();
           },
         },
       },
@@ -442,6 +444,7 @@ function buildWizard(props) {
         { class: "field" },
         el("label", { attrs: { for: "factory-wizard-purpose" }, text: "Factory purpose" }),
         purposeInput,
+        purposeGuard.warning,
         el("p", {
           class: "field-hint",
           text: "Optional. Save the goal with this factory so you can recognize it later.",
@@ -482,7 +485,7 @@ function buildWizard(props) {
           id: "factory-wizard-next-exec",
           text: "Next: Execution & proof",
           disabled: wizard.planLoading,
-          on: { click: () => props.onWizardStep(3) },
+          on: { click: () => { if (purposeGuard.valid()) props.onWizardStep(3); } },
         }),
       ),
     );
@@ -494,7 +497,7 @@ function buildWizard(props) {
       on: {
         submit: (ev) => {
           ev.preventDefault();
-          props.onPrepare();
+          if (prepGuard.valid()) props.onPrepare();
         },
       },
     });
@@ -626,6 +629,8 @@ function buildWizard(props) {
       },
       on: { input: (ev) => props.onWizardField("proofProtectedPaths", ev.target.value) },
     });
+    const prepGuard = guardSavedText(checkInput, browserUrlsInput);
+    prepForm.append(prepGuard.warning);
 
     prepForm.append(
       el(
@@ -884,7 +889,9 @@ function buildWizard(props) {
           class: "btn primary",
           type: "button",
           text: "Watch factory",
-          on: { click: () => props.onWatchFactory && props.onWatchFactory({ name: recipe.name || wizard.name }) },
+          on: { click: () => props.onWatchFactory?.({
+            name: recipe.name || wizard.name, folder: recipe.folder || wizard.folder,
+          }) },
         }),
         el("button", {
           class: "btn",
@@ -1408,11 +1415,9 @@ function buildFactoryCard(factory, props) {
           }),
     ));
   }
-  card.append(
-    head,
-    factory.purpose ? el("p", { class: "factory-card-purpose", text: factory.purpose }) : null,
-    settings,
-  );
+  card.append(head);
+  if (factory.purpose) card.append(el("p", { class: "factory-card-purpose", text: factory.purpose }));
+  card.append(settings);
   const cardLevelNote = levelNote(factory.level_note);
   if (cardLevelNote) {
     cardLevelNote.dataset.levelNote = factory.name;
@@ -1433,6 +1438,7 @@ function buildFactoryCard(factory, props) {
       attrs: { placeholder: "Describe the coding task to run…", autocomplete: "off" },
       on: { input: (ev) => props.onRunField(runState, "task", ev.target.value) },
     });
+    const taskGuard = guardSavedText(taskInput);
     const dryRunCheck = el("input", {
       id: "factory-run-dry-run",
       type: "checkbox",
@@ -1449,7 +1455,7 @@ function buildFactoryCard(factory, props) {
         on: {
           submit: (ev) => {
             ev.preventDefault();
-            props.onSubmitRun(runState);
+            if (taskGuard.valid()) props.onSubmitRun(runState);
           },
         },
       },
@@ -1472,6 +1478,7 @@ function buildFactoryCard(factory, props) {
         { class: "field" },
         el("label", { attrs: { for: "factory-run-task-input" }, text: "Task" }),
         taskInput,
+        taskGuard.warning,
       ),
       el(
         "label",
@@ -2478,7 +2485,9 @@ function buildImportDrawer(props) {
         on: { input: (ev) => props.onImportField && props.onImportField("name", ev.target.value) },
       }),
     ),
-    drawer.error ? notice("danger", drawer.error) : null,
+  );
+  if (drawer.error) form.append(notice("danger", drawer.error));
+  form.append(
     el(
       "div",
       { class: "actions" },
@@ -2556,8 +2565,21 @@ export function renderFactories(host, props) {
     const watchHost = el("div", { id: "factories-watch-host", class: "factories-watch-host" });
     root.append(watchHost);
     host.append(root);
+    // A paired machine can have a factory with exactly the same name and
+    // path. Watch reads local sessions only. Match the row the owner chose.
+    const local = [props.machine, props.data?.machine].every(id => !id || id === "local" || id === "all");
+    const matches = factories.filter(f => !f.machine && f.name === props.watchFactoryName);
+    if (!local || (props.watchFactoryName && (props.error || matches.length !== 1 ||
+        !props.watchFactoryFolder || matches[0].folder !== props.watchFactoryFolder))) {
+      stopWatch();
+      watchHost.append(notice("warn", !local
+        ? "Watch shows local projects. Choose this computer in Factories."
+        : "This factory changed or is unavailable. Select it again in Factories."));
+      return;
+    }
     mountEmbeddedWatch(watchHost, {
       factoryName: props.watchFactoryName || "",
+      factoryFolder: props.watchFactoryFolder || "",
       onTerminal: props.onWatchTerminal,
     });
     return;

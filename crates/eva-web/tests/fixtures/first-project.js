@@ -45,15 +45,39 @@
     await wait(() => $(agent)?.getAttribute("aria-pressed") === "true" && !$("#setup-project")?.disabled, "agent preference");
     await wait(() => $(".setup-path")?.innerText.includes("Studio Router"), "setup account differs from launcher");
     fit($(".setup-path"));
+    const back = () => $('.page-head a[href="#/first-steps"]');
+    for (const route of ["models", "plugins"]) {
+      $('.setup-path a[href="#/' + route + '?from=setup"]').click();
+      await wait(back, "return link on " + route);
+      check(!$("#models-add-wizard"), "existing account opened a new sign-in");
+      fit($(".page-head"));
+      back().click();
+      await wait(() => $(agent)?.getAttribute("aria-pressed") === "true" &&
+        $(".setup-path")?.innerText.includes("Studio Router"), "setup lost agent after " + route);
+    }
     const test = () => $("#run-offline-checks");
     check(test() && !posts.some(path => path.endsWith("/offline-checks")), "offline test must be opt-in");
+    test().scrollIntoView({ block: "center", behavior: "instant" });
+    test().focus({ preventScroll: true });
     test().click();
     check(test().disabled, "duplicate offline click");
     test().click();
     await wait(() => $(".offline-result")?.innerText.includes("Incomplete report"), "unexpected partial pass");
+    test().focus({ preventScroll: true });
     test().click();
     await wait(() => $(".offline-result")?.innerText.includes("Preview only · 3 of 3"), "missing demo label");
     fit($(".offline-caption"), $(".offline-result"));
+    const report = $(".offline-result").getBoundingClientRect();
+    const bottom = $("#bottom-bar")?.getBoundingClientRect().top || innerHeight;
+    check(report.bottom <= bottom + 1 && report.top >= $("#view-host").getBoundingClientRect().top,
+      "offline result obscured");
+    if (innerWidth <= 390) {
+      test().focus({ preventScroll: true });
+      test().click();
+      $("#view-host").scrollTop = 0;
+      await wait(() => $(".offline-result")?.innerText.includes("Preview only · 3 of 3"), "second check");
+      check($("#view-host").scrollTop === 0, "offline result stole scroll");
+    }
     $("#setup-project").click();
     await wait(() => $("#proj-create"), "folder picker");
     $("#proj-create").click();
@@ -67,6 +91,20 @@
     fit(modal, modal.querySelector(".dialog-body"));
     check(!location.hash.includes(folder) && !location.hash.includes(id), "route leaked");
     modal.close();
+    check(location.hash === "#/work" && !document.body.innerText.includes("Draft unavailable"),
+      "setup left a stale draft route when cancelled");
+    const registrations = () => posts.filter(path => path.endsWith("/projects")).length;
+    const beforeReopen = registrations();
+    location.hash = "#/first-steps";
+    await wait(() => $("#setup-saved") && !$("#setup-saved").disabled, "saved folder not listed");
+    const saved = Array.from($("#setup-saved").options).find(o => o.textContent.includes(folder));
+    check(saved && $("#setup-open-project").disabled, "wrong folder or implicit selection");
+    choose($("#setup-saved"), saved.value);
+    fit($(".setup-start"), $(".setup-buttons"));
+    $("#setup-open-project").click();
+    await wait(() => $("#work-launch-connection")?.value === id, "saved folder lost default");
+    check($("#work-launch-project").value === saved.value && registrations() === beforeReopen, "wrong or duplicated project");
+    $('[data-work-dialog="launcher"][open]').close();
     location.hash = "#/settings";
     await wait(() => $("#settings-cat-memory"), "settings missing");
     const map = $("#settings-map");

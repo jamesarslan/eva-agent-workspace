@@ -1,5 +1,8 @@
 use super::*;
 
+#[cfg(unix)]
+mod pi_device;
+
 struct Scratch {
     path: PathBuf,
     accounts: Arc<Accounts>,
@@ -38,7 +41,7 @@ fn codex_model_is_scoped_to_exec_for_start_and_resume() {
     let db = &f.accounts.db;
     let row = f.add("codex", "Design");
     let selected = Selected {
-        db: db.clone(), bin: PathBuf::from("codex"), provider: "chatgpt".into(),
+        db: db.clone(), bin: PathBuf::from("codex"), provider: "chatgpt".into(), pi: None,
         _lease: Lease::claim(db, &row.id, false).unwrap(), row,
     };
     let mut args = vec!["exec".into(), "--json".into(), "-".into()];
@@ -83,7 +86,7 @@ fn profile_checks_pin_an_identity_without_displaying_or_storing_it() {
     let other = f.add("codex", "Support");
     assert!(matches!(
         add(db, "omp".into(), "design".into(), None),
-        Err(DUPLICATE)
+        Err(NAME_TAKEN)
     ));
     assert!(add(db, "codex".into(), "Other".into(), Some("team".into())).is_err());
     assert!(add(db, "omp".into(), "Other".into(), Some("../team".into())).is_err());
@@ -91,7 +94,7 @@ fn profile_checks_pin_an_identity_without_displaying_or_storing_it() {
     assert_eq!(native.profile.as_deref(), Some("daily"));
     assert!(matches!(
         add(db, "omp".into(), "Same".into(), Some("daily".into())),
-        Err(DUPLICATE)
+        Err(ALREADY_LINKED)
     ));
     let identity = |value: &str| status::subject("chatgpt", Some(value), None);
     let (a, _) = record(db, &row, identity("hidden-subject")).unwrap();
@@ -122,6 +125,29 @@ fn profile_checks_pin_an_identity_without_displaying_or_storing_it() {
     {
         let bytes = std::fs::read(file.path()).unwrap();
         assert!(!bytes.windows(14).any(|s| s == b"hidden-subject"));
+    }
+}
+
+#[tokio::test]
+async fn sign_in_actions_return_the_same_model_and_default_as_the_profile_list() {
+    let f = Scratch::new();
+    let a = &f.accounts;
+    let row = f.add("codex", "Studio");
+    record(&a.db, &row, status::subject("chatgpt", Some("example"), None)).unwrap();
+    let id = row.id;
+    conn(&a.db).unwrap().execute(
+        "INSERT INTO agent_choices(id,model) VALUES(?1,'sample-model')", [&id],
+    ).unwrap();
+    for (action, model, preferred) in [
+        (Request::Prefer { id: id.clone(), enabled: true }, "sample-model", true),
+        (Request::SetModel { id: id.clone(), model: String::new() }, "", true),
+        (Request::Prefer { id: id.clone(), enabled: false }, "", false),
+    ] {
+        let response = change(a.clone(), "owner".into(), action).await.unwrap();
+        let profile = &response["profile"];
+        assert_eq!(profile["model"], model);
+        assert_eq!(profile["preferred"], preferred);
+        assert_eq!(profile, &list_all(&a.cfg, &a.db).unwrap()[0]);
     }
 }
 
@@ -223,11 +249,49 @@ fn named_chat_reports_safety_separately_from_sign_in() {
         ("freehand", false),
     ] {
         let row = f.add(name, name);
-        let value = row.public(&a.cfg, &a.db);
+        let value = row.public(&a.cfg, &a.db).unwrap();
         assert_eq!(value["chat_allowed"], allowed, "{name}");
         assert_eq!(value["ready"], false);
     }
     assert!(!chat_allowed(&a.db, "unknown"));
+}
+
+#[tokio::test]
+async fn adding_another_sign_in_distinguishes_a_taken_name_from_an_existing_link() {
+    let f = Scratch::new();
+    let db = &f.accounts.db;
+    register(db, "codex".into(), "Öppet".into(), None, true).unwrap();
+    register(db, "omp".into(), "Desk".into(), None, true).unwrap();
+    register(db, "omp".into(), "Studio".into(), Some("studio".into()), true).unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("content-type", "application/json".parse().unwrap());
+    for (agent, label, profile, existing, code) in [
+        ("omp", "öPPET", None, false, "agent_profile_name_taken"),
+        ("claude", "Desk", None, false, "agent_profile_name_taken"),
+        ("codex", "Spare", None, true, "agent_profile_already_linked"),
+        ("omp", "Spare", None, true, "agent_profile_already_linked"),
+        ("omp", "Desk", Some("studio"), true, "agent_profile_already_linked"),
+    ] {
+        let body = json!({"action":"add", "agent":agent, "label":label,
+            "profile":profile, "existing":existing});
+        let response = act(
+            State(f.accounts.clone()),
+            headers.clone(),
+            Bytes::from(body.to_string()),
+        ).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let bytes = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+        let reply: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(reply["code"], code);
+        assert!(!reply.to_string().contains(label));
+    }
+    assert_eq!(list_all(&f.accounts.cfg, db).unwrap().len(), 3);
+    for agent in ["codex", "omp", "claude"] {
+        let row = f.add(agent, &format!("Spare {agent}"));
+        assert!(!row.existing);
+        assert_eq!(row.state, "saved");
+    }
 }
 
 #[test]
@@ -300,7 +364,7 @@ async fn existing_sign_ins_cannot_be_overwritten_by_the_add_account_dialog() {
     let row = register(&a.db, "codex".into(), "This computer".into(), None, true).unwrap();
     assert!(matches!(
         register(&a.db, "codex".into(), "Another label".into(), None, true),
-        Err(DUPLICATE)
+        Err(ALREADY_LINKED)
     ));
     assert!(matches!(
         codex::begin(a.clone(), "owner", &row.id, "browser").await,
@@ -434,6 +498,56 @@ async fn cancelling_codex_stops_the_matching_flow_and_requires_a_new_check() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn omp_separates_verified_chatgpt_from_missing_and_ambiguous_sign_ins() {
+    let f = Scratch::new();
+    let db = &f.accounts.db;
+    let first = register(db, "omp".into(), "Everyday".into(), None, true).unwrap();
+    let work = add(db, "omp".into(), "Studio".into(), Some("studio".into())).unwrap();
+    let bin = f.script("omp", r#"
+test "$*" = "--profile $OMP_PROFILE usage accounts --json --no-extensions"
+case "$OMP_PROFILE" in
+    default) echo '{"accounts":[{"provider":"openai-codex","identityKey":"example-subject"}]}' ;;
+    studio) echo '{"accounts":[]}' ;;
+    *) exit 1 ;;
+esac"#);
+    let (checked, _) = record(db, &first, status::probe(db, &first, &bin).await).unwrap();
+    assert!(checked.omp_chatgpt && checked.state == "ready");
+    assert!(matches!(record(db, &work, status::probe(db, &work, &bin).await), Err(NO_OMP_OAUTH)));
+    let reopened = EvaDb::open(f.path.join("eva.db")).unwrap();
+    let verified = lookup(&reopened, &first.id).unwrap();
+    let empty = lookup(&reopened, &work.id).unwrap();
+    assert!(verified.omp_chatgpt && !empty.omp_chatgpt);
+    assert_eq!(empty.state, "omp_no_oauth");
+    let report = verified.public(&f.accounts.cfg, &reopened).unwrap();
+    assert!(!report.to_string().contains("example-subject"));
+    if report["installed"] == true {
+        assert_eq!(report["billing"], "ChatGPT via OMP");
+    }
+    let ambiguous = f.script("mixed", r#"echo '{"accounts":[{},{}]}'"#);
+    let check = status::probe(&reopened, &verified, &ambiguous).await;
+    assert!(matches!(record(&reopened, &verified, check), Err(MANY)));
+    let mixed = lookup(&reopened, &first.id).unwrap();
+    assert!(!mixed.omp_chatgpt && mixed.state == "multiple");
+    assert_eq!(mixed.fingerprint, checked.fingerprint);
+    assert!(!can_prefer(&reopened, &conn(&reopened).unwrap(), &mixed).unwrap());
+}
+
+#[test]
+fn upgraded_omp_rows_need_a_fresh_check_for_a_provider_label() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE agent_profiles(
+        id TEXT PRIMARY KEY, label TEXT, agent TEXT, profile TEXT, fingerprint BLOB,
+        state TEXT, checked_at TEXT, existing INTEGER);
+        INSERT INTO agent_profiles VALUES('demo','Daily','omp','default',X'00','ready',NULL,1);").unwrap();
+    init(&db).unwrap();
+    init(&db).unwrap();
+    let old = db.query_row(SELECT, [], Row::read).unwrap();
+    assert_eq!(old.state, "ready");
+    assert!(!old.omp_chatgpt);
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn omp_check_is_bound_to_the_expected_account_before_start_and_every_turn() {
     let f = Scratch::new();
     let a = &f.accounts;
@@ -487,7 +601,7 @@ async fn foreground_sign_in_reserves_only_its_profile_across_the_daemon() {
     let other = f.add("codex", "Two");
     let guard = native::profile_guard(&a.db.data_dir(), &row.id, true).unwrap();
     assert!(in_use(&a.db, &row.id));
-    let report = row.public(&a.cfg, &a.db);
+    let report = row.public(&a.cfg, &a.db).unwrap();
     assert_eq!(report["state"], "busy");
     assert_eq!(report["ready"], false);
     assert_eq!(report["in_use"], true);
@@ -515,7 +629,7 @@ async fn foreground_sign_in_reserves_only_its_profile_across_the_daemon() {
     assert!(!in_use(&a.db, &row.id));
     assert!(Lease::claim(&a.db, &row.id, true).is_ok());
     let _shared = Lease::claim(&a.db, &row.id, false).unwrap();
-    let active = row.public(&a.cfg, &a.db);
+    let active = row.public(&a.cfg, &a.db).unwrap();
     assert_ne!(active["state"], "busy");
     assert_eq!(active["in_use"], true);
 }

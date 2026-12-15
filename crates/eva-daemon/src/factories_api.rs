@@ -53,6 +53,7 @@ struct PendingFactory {
 #[derive(Clone)]
 pub struct FactoriesState {
     cfg: Arc<EvaConfig>,
+    db: Option<crate::db::EvaDb>,
     eva_home: Option<PathBuf>,
     host: Arc<dyn FactoryHost + Send + Sync>,
     remote: Arc<dyn RemoteMachineClient>,
@@ -63,9 +64,10 @@ pub struct FactoriesState {
 }
 
 impl FactoriesState {
-    pub fn new(cfg: Arc<EvaConfig>) -> Self {
+    pub fn new(cfg: Arc<EvaConfig>, db: Option<crate::db::EvaDb>) -> Self {
         Self {
             cfg,
+            db,
             eva_home: None,
             host: Arc::new(RealFactoryHost),
             remote: Arc::new(SshRemoteMachineClient),
@@ -86,6 +88,7 @@ impl FactoriesState {
     ) -> Self {
         Self {
             cfg,
+            db: None,
             eva_home: Some(eva_home),
             host,
             remote: Arc::new(SshRemoteMachineClient),
@@ -146,8 +149,11 @@ fn cached_wb_capabilities(
 }
 
 /// Mount `/api/local/look` and `/api/local/factories*` using the real host.
-pub fn routes<S: Clone + Send + Sync + 'static>(cfg: Arc<EvaConfig>) -> Router<S> {
-    routes_with_state(FactoriesState::new(cfg))
+pub fn routes<S: Clone + Send + Sync + 'static>(
+    cfg: Arc<EvaConfig>,
+    db: Option<crate::db::EvaDb>,
+) -> Router<S> {
+    routes_with_state(FactoriesState::new(cfg, db))
 }
 
 /// Mount `/api/local/look` and `/api/local/factories*` with explicit [`FactoriesState`].
@@ -554,12 +560,42 @@ fn optional_node_checks(
     .collect()
 }
 
+fn validate_planner(st: &FactoriesState, planner: Option<&str>) -> Result<(), Response> {
+    if planner.is_some_and(|id| crate::agent_profiles::chat_only_or_missing(st.db.as_ref(), id)) {
+        return Err(err(StatusCode::BAD_REQUEST, "invalid_planner_model",
+            "Choose a model available outside Chat or clear the preference."));
+    }
+    Ok(())
+}
+
+// A recipe or task can be written to disk and shown again after restart.
+// Neither a credential nor a temporary chat lock belongs in that record.
+fn validate_saved_text<'a>(
+    st: &FactoriesState,
+    fields: impl IntoIterator<Item = &'a String>,
+) -> Result<(), Response> {
+    if fields.into_iter().any(|text| match &st.db {
+        Some(db) => db.secrets_vault.unsafe_for_memory(text),
+        None => text.contains(":L$$") || !crate::evidence_gate::find_secret_spans(text).is_empty(),
+    }) {
+        return Err(err(StatusCode::BAD_REQUEST, "private_text",
+            "Remove credentials and protected placeholders before continuing. Use Models or Plugins to sign in."));
+    }
+    Ok(())
+}
+
 async fn api_plan_factory(
     State(st): State<FactoriesState>,
     headers: HeaderMap,
     Json(req): Json<PlanFactoryRequest>,
 ) -> Response {
     if let Err(e) = owner(&st.cfg, &headers) {
+        return e;
+    }
+    if let Err(e) = validate_saved_text(&st, req.purpose.iter().chain(&req.planner_model)) {
+        return e;
+    }
+    if let Err(e) = validate_planner(&st, req.planner_model.as_deref()) {
         return e;
     }
     let folder = match eva_local::validate_existing_folder(&req.folder) {
@@ -979,6 +1015,19 @@ async fn api_prepare_factory(
 ) -> Response {
     if let Err(e) = owner(&st.cfg, &headers) {
         return e;
+    }
+    let fields = req.purpose.iter().chain(&req.notes).chain(&req.planner_model)
+        .chain(&req.checks).chain(req.proof.iter().flat_map(|proof| &proof.browser_urls));
+    if let Err(e) = validate_saved_text(&st, fields) {
+        return e;
+    }
+    if let Err(e) = validate_planner(&st, req.planner_model.as_deref()) {
+        return e;
+    }
+
+    if crate::agent_profiles::chat_only_or_missing(st.db.as_ref(), &req.worker) {
+        return err(StatusCode::BAD_REQUEST, "invalid_worker",
+            "Choose a worker available outside Chat.");
     }
 
     let folder = match eva_local::validate_existing_folder(&req.folder) {
@@ -1443,6 +1492,9 @@ async fn api_run_factory(
     Json(req): Json<RunFactoryRequest>,
 ) -> Response {
     if let Err(e) = owner(&st.cfg, &headers) {
+        return e;
+    }
+    if let Err(e) = validate_saved_text(&st, [&req.task]) {
         return e;
     }
 
@@ -2055,6 +2107,47 @@ mod tests {
         assert!(latest_result(&ledger).is_none());
         ledger.runs[0].id = "extra text".into();
         assert!(latest_result(&ledger).is_none());
+    }
+
+    #[tokio::test]
+    async fn private_factory_text_is_refused_before_planning_recording_or_running() {
+        let home = TempDir::new("private");
+        let mut state = FactoriesState::with_test_seams(
+            Arc::new(EvaConfig::default()), home.0.clone(),
+            Arc::new(StubHost { wb_help: String::new() }),
+            Arc::new(Instant::now), Duration::from_secs(300),
+        );
+        let db = crate::db::EvaDb::open(home.0.join("eva.db")).unwrap();
+        state.db = Some(db.clone());
+        let pending = state.pending.clone();
+        let base = spawn_app(state).await;
+        tokio::task::spawn_blocking(move || {
+            let value = ["synthetic", "private", "fixture"].join("-");
+            let input = format!("Before\n{{\"api_key\":\n\"{value}\"}}\nAfter");
+            let prepare = |cmd: &str| json!({"folder":home.0, "name":"demo", "checks":[cmd]});
+            let mut notes = prepare("cargo test");
+            notes["notes"] = json!(input);
+            for (endpoint, body) in [
+                ("plan", json!({"folder":home.0, "purpose":input})),
+                ("prepare", notes),
+                ("prepare", prepare(&format!("echo 'Authorization: Bearer {value}'"))),
+                ("demo/run", json!({"task":input,"dry_run":true})),
+                ("demo/run", json!({"task":input,"dry_run":false})),
+                ("demo/run", json!({"task":"Use $$API_KEY_ABCD1234:L$$"})),
+            ] {
+                let url = format!("{base}/api/local/factories/{endpoint}");
+                let (status, response) = http_req("POST", &url, Some(body));
+                assert_eq!(status, 400);
+                assert!(response["code"] == "private_text");
+                assert!(!response.to_string().contains(&value));
+            }
+            assert!(pending.lock().unwrap().is_empty());
+            assert_eq!(db.secrets_vault.count(), 0);
+            let url = format!("{base}/api/local/factories/prepare");
+            let mut clean = prepare("cargo test");
+            clean["purpose"] = json!("Test the fixture with api_key=$EXAMPLE_KEY");
+            assert_eq!(http_req("POST", &url, Some(clean)).0, 200);
+        }).await.unwrap();
     }
 
     #[tokio::test]
@@ -2847,6 +2940,33 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pi_sign_in_cannot_be_saved_as_a_factory_planner() {
+        let home = TempDir::new("pi-plan");
+        let db = crate::db::EvaDb::open(home.0.join("eva.db")).unwrap();
+        let id = "vp_88888888888888888888888888888888";
+        crate::agent_profiles::seed_test(&db, id, "pi", "openai-codex", id);
+        let state = FactoriesState::new(Arc::new(EvaConfig::default()), Some(db));
+        let base = spawn_app(state).await;
+        tokio::task::spawn_blocking(move || {
+            for path in ["plan", "prepare"] {
+                for planner in [id.to_owned(), format!("vendor_profile:{id}")] {
+                    let (status, response) = http_req("POST",
+                        &format!("{base}/api/local/factories/{path}"),
+                        Some(json!({"folder":home.0, "name":"project", "checks":["cargo test"], "planner_model":planner})));
+                    assert_eq!(status, 400);
+                    assert_eq!(response["code"], "invalid_planner_model");
+                }
+            }
+            let (status, response) = http_req("POST",
+                &format!("{base}/api/local/factories/prepare"),
+                Some(json!({"folder":home.0, "name":"project", "checks":["cargo test"], "worker":id})));
+            assert_eq!(status, 400);
+            assert_eq!(response["code"], "invalid_worker");
+        }).await.unwrap();
     }
 
     #[tokio::test]

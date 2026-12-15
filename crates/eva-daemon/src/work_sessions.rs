@@ -45,6 +45,7 @@ use crate::work_policy::SessionGrant;
 
 mod vendor;
 mod process;
+pub(crate) mod omp_plugins;
 pub(crate) use vendor::verify_freehand_route;
 #[cfg(test)]
 mod vendor_tests;
@@ -102,6 +103,11 @@ fn legacy_omp_connection(db: &EvaDb, preset: &str) -> Result<Option<String>, Str
     let mut matched = providers.iter().filter(|p| crate::local::shared_provider_preset_id(p) == clean);
     match matched.next() {
         None => Ok(None),
+        Some(_) if crate::local::omp_work::listed(clean)
+            || crate::local::omp_work::saved(db).is_ok_and(|s| s == clean) =>
+        {
+            Err("The OMP preset and an API model have the same name. Choose a distinct OMP preset.".into())
+        }
         Some(rec) if rec.supported() && matched.next().is_none() => Ok(Some(rec.connection_id())),
         _ => Err("Choose the saved model connection in a new Work session.".into()),
     }
@@ -539,6 +545,9 @@ pub struct CreateWorkSessionRequest {
     /// Omit to use the project's choice for the same agent. "" explicitly clears it.
     #[serde(default)]
     pub model_connection: Option<String>,
+    /// Intent for this launch only. Never copied to a profile or to a resumed agent.
+    #[serde(default)]
+    pub omp_plugins: Vec<omp_plugins::Choice>,
     #[serde(default, alias = "trust")]
     pub trust_mode: Option<String>,
     #[serde(default)]
@@ -1024,11 +1033,21 @@ fn row_to_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkSession> {
     })
 }
 
+const FREEHAND_PRESET: &str =
+    "FreeHand cannot select a host preset in Work. Start a new session with FreeHand default or a saved account.";
+
+fn unsupported_freehand_preset(harness: &str, preset: &str) -> bool {
+    // FreeHand ACP 0.1.5 has no named host-connection selector. A label
+    // discovered in its settings is not a verified session binding.
+    harness == "freehand" && !matches!(preset.trim(), "" | "default")
+}
+
 /// Contract §1: resumable when stopped (`interrupted`/`failed`), the harness can resume, and Eva
 /// knows the harness's own session id. Eva's built-in lane is its own harness and keeps no
 /// separate session, so its Work Session id is enough.
 fn compute_resumable(s: &WorkSession) -> bool {
-    if s.live || !matches!(s.status.as_str(), "interrupted" | "failed") {
+    if s.live || !matches!(s.status.as_str(), "interrupted" | "failed")
+        || unsupported_freehand_preset(&s.harness, &s.preset) {
         return false;
     }
     let kind = HarnessKind::parse(&s.harness).unwrap_or(HarnessKind::Eva);
@@ -1052,6 +1071,8 @@ fn not_resumable_reason(s: &WorkSession) -> String {
         "This work session has already ended.".to_string()
     } else if s.live {
         "This work session is already running.".to_string()
+    } else if unsupported_freehand_preset(&s.harness, &s.preset) {
+        FREEHAND_PRESET.into()
     } else if !kind.capabilities().resume {
         format!(
             "{} sessions cannot be resumed. Start a new session instead.",
@@ -1094,14 +1115,27 @@ pub fn db_get_session(db: &EvaDb, id: &str) -> Result<Option<WorkSession>, Strin
 
 fn row_to_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkSessionEvent> {
     let raw: String = r.get(3)?;
-    let payload: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    let mut payload: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    let kind: String = r.get(2)?;
+    if kind == "session_status" {
+        // Older sessions kept the same reason without a separate code.
+        annotate_work_stop(&mut payload);
+    }
     Ok(WorkSessionEvent {
         session_id: r.get(0)?,
         seq: r.get(1)?,
-        kind: r.get(2)?,
+        kind,
         payload,
         created_at: r.get(4)?,
     })
+}
+
+// Only classify a confirmed stop. A resumed session may retain its previous
+// error in the database, and a plugin-free launch can fail for other reasons.
+pub(crate) fn annotate_work_stop(status: &mut Value) {
+    if status["status"] == "failed" && status["last_error"] == omp_plugins::CHANGED {
+        status["last_error_code"] = json!("omp_plugins_unavailable");
+    }
 }
 
 /// Events with `seq > after_seq`, oldest first.
@@ -1375,6 +1409,9 @@ impl LiveWorkSession {
     fn append_locked(&self, log: &mut EventLog, kind: &str, mut payload: Value) -> WorkSessionEvent {
         // The same protected event goes to SQLite, SSE, and replay.
         self.db.secrets_vault.scrub_event(&mut payload);
+        if kind == "session_status" {
+            annotate_work_stop(&mut payload);
+        }
         if kind == "turn_end" {
             // A turn (an OMP step, or a whole run for the other harnesses) ended: store its
             // streamed text as whole messages before the turn_end row.
@@ -2209,7 +2246,7 @@ impl WorkSessionManager {
     pub async fn create_session(
         self: &Arc<Self>,
         actor: &str,
-        req: CreateWorkSessionRequest,
+        mut req: CreateWorkSessionRequest,
     ) -> Result<WorkSession, WorkSessionError> {
         let work_level = self.current_work_level();
 
@@ -2289,6 +2326,22 @@ impl WorkSessionManager {
         let harness = HarnessKind::parse(&harness_str)
             .map_err(|m| WorkSessionError::bad_request("invalid_harness", m))?;
 
+        // A stored Work preset belongs to new, unpinned OMP launches only.
+        // The web launcher sends explicit choices. CLI callers may omit them.
+        if harness == HarnessKind::Omp && saved_profile.is_none()
+            && req.resume_session_id.is_none() && req.model_connection.is_none() && req.preset.is_none()
+        {
+            let name = crate::local::omp_work::saved(&self.db)
+                .map_err(|_| WorkSessionError::conflict("preset_unavailable", "Could not check the OMP Work preset."))?;
+            if !name.is_empty() {
+                if !crate::local::omp_work::listed(&name) {
+                    return Err(WorkSessionError::conflict("preset_unavailable",
+                        "The OMP Work preset is missing. Choose another preset in Models."));
+                }
+                req.preset = Some(name);
+            }
+        }
+
         // An explicit choice, including Agent default, or a remembered project
         // profile takes precedence. Pin the resolved choice for future resumes.
         let default_provider = if req.model_connection.is_none()
@@ -2296,7 +2349,8 @@ impl WorkSessionManager {
             && !saved_profile.as_ref().is_some_and(|p| p.harness == harness.as_str())
             && req.resume_session_id.is_none()
         {
-            crate::local::provider_default(&self.db, harness.as_str())
+            crate::local::checked_provider_default(&self.db, harness.as_str())
+                .map_err(|msg| WorkSessionError::conflict("model_unavailable", msg))?
         } else {
             None
         };
@@ -2313,6 +2367,9 @@ impl WorkSessionManager {
             })
             .unwrap_or_default();
 
+        if unsupported_freehand_preset(harness.as_str(), &preset) {
+            return Err(WorkSessionError::bad_request("preset_unavailable", FREEHAND_PRESET));
+        }
         if harness == HarnessKind::Eva {
             if let Some(rec) = &default_provider {
                 preset = format!("lane:{}", rec.id);
@@ -2367,6 +2424,10 @@ impl WorkSessionManager {
             }
         }
         let mut selected = None;
+        // Check the explicit opt-in before acquiring accounts or launching anything.
+        let plugins = omp_plugins::Selection::requested(
+            self, &req, project.as_ref(), &model_connection, &preset, advisor, worktree,
+        ).map_err(|m| WorkSessionError::bad_request("omp_plugins_unavailable", m))?;
         let revision = if !model_connection.is_empty() {
             if req
                 .prompt
@@ -2520,7 +2581,7 @@ impl WorkSessionManager {
         // Start harness driver.
         self.insert_live(&live);
         if let Err(err) = self
-            .start_driver(&live, req.resume_session_id.as_deref(), false, revision, selected)
+            .start_driver(&live, req.resume_session_id.as_deref(), false, revision, selected, plugins)
             .await
         {
             live.mark_failed(&err, None, &[]);
@@ -2631,7 +2692,7 @@ impl WorkSessionManager {
         let live = self.build_live(&row, actor)?;
         live.set_status_text("starting", Some("Resuming the session"), None);
         self.insert_live(&live);
-        if let Err(err) = self.start_driver(&live, None, true, None, None).await {
+        if let Err(err) = self.start_driver(&live, None, true, None, None, None).await {
             live.mark_failed(&err, None, &[]);
             self.remove_live(&live);
             return Err(WorkSessionError::conflict("driver_start_failed", err));
@@ -2654,6 +2715,7 @@ impl WorkSessionManager {
         resuming: bool,
         verified: Option<model_connections::Revision>,
         selected: Option<vendor::Lease>,
+        plugins: Option<omp_plugins::Selection>,
     ) -> Result<(), String> {
         let work_level = self.current_work_level();
         let env = BinEnv::from_process();
@@ -2757,7 +2819,7 @@ impl WorkSessionManager {
                     return Err("Choose the saved model connection in a new Work session.".into());
                 }
                 let (client, ev_rx) = if let Some(b) = bridge.as_mut() {
-                    b.run = Some(model_connections::omp::prepare(
+                    b.run = Some(model_connections::omp::prepare_work(
                         &mut cmd,
                         &b.home,
                         &b.base,
@@ -2765,6 +2827,7 @@ impl WorkSessionManager {
                         &live.cwd,
                         &live.preset,
                         live.advisor,
+                        plugins.as_ref().map_or(&[], |p| p.names.as_slice()),
                     )?);
                     OmpRpcClient::spawn_connected_command(cmd, &b.base, b.model()).await?
                 } else if selected.is_some() {
@@ -2787,6 +2850,10 @@ impl WorkSessionManager {
                     if prior_turns && state["messageCount"].as_u64().unwrap_or(0) == 0 {
                         client.kill().await;
                         return Err("The original OMP conversation could not be verified. No prompt was sent.".into());
+                    }
+                    if let Err(error) = omp_plugins::install(plugins, &client, &live, &b).await {
+                        client.kill().await;
+                        return Err(error.into());
                     }
                     live.bridge
                         .set(b)
@@ -2914,7 +2981,7 @@ impl WorkSessionManager {
         let mgr = Arc::clone(self);
         tokio::spawn(async move {
             let _process = live.process.track(client.watch_child());
-            while let Some(ev) = ev_rx.recv().await {
+            while let Some(mut ev) = ev_rx.recv().await {
                 if let Some(account) = &selected {
                     if ev.kind == "status" && ev.payload["state"] == "model_changed" {
                         if ev.payload["model"]["provider"].as_str() != account.omp_provider() {
@@ -2937,6 +3004,24 @@ impl WorkSessionManager {
                         mgr.handle_harness_exit(&live, reason, None, &[]).await;
                     }
                     return;
+                }
+                let host = live.bridge.get().and_then(Bridge::plugins);
+                if let Some(host) = host {
+                    match host.intercept(&mut ev, &client, &live) {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(reason) => {
+                            client.kill().await;
+                            mgr.handle_harness_exit(&live, reason, None, &[]).await;
+                            return;
+                        }
+                    }
+                } else if matches!(ev.kind.as_str(), "host_tool_call" | "host_tool_cancel") {
+                    // Never forward a private host frame or run an unregistered tool.
+                    if let Some(id) = ev.payload["id"].as_str().filter(|_| ev.kind == "host_tool_call") {
+                        let _ = client.host_tool_result(id, "No host tools were selected.", true).await;
+                    }
+                    continue;
                 }
                 match ev.kind.as_str() {
                     "approval_request" => {
@@ -3008,11 +3093,17 @@ impl WorkSessionManager {
                             .unwrap_or_else(|| subject.summary.clone());
 
                         let _gate = live.approval_gate.lock().await;
-                        let (allows, single_owner) = live
+                        let (mut allows, single_owner) = live
                             .inner
                             .lock()
                             .map(|g| (g.session_allows.clone(), g.grant_owner.is_some()))
                             .unwrap_or_default();
+                        // Even a prior grant for a routine read must not cover a
+                        // sensitive invocation of the same selected plugin tool.
+                        let repeatable = ev.payload["host_repeatable"].as_bool();
+                        if repeatable == Some(false) {
+                            allows.clear();
+                        }
                         let decision = evaluate_policy(
                             live.trust_mode,
                             mgr.current_work_level(),
@@ -3023,6 +3114,14 @@ impl WorkSessionManager {
                         );
                         match decision {
                             PolicyDecision::AutoAllow { reason } => {
+                                if repeatable.is_some() && !host.is_some_and(|h| {
+                                    h.current() && h.decide(&req_id, true).is_ok()
+                                }) {
+                                    let _ = client.send_extension_ui_response(
+                                        &req_id, &ExtensionUiResponse::Cancelled { timed_out: false },
+                                    ).await;
+                                    continue;
+                                }
                                 if client
                                     .send_extension_ui_response(
                                         &req_id,
@@ -3070,7 +3169,7 @@ impl WorkSessionManager {
                                         &detail,
                                         &live.cwd,
                                     );
-                                let grant = grant.filter(|_| single_owner && !irreversible);
+                                let grant = grant.filter(|_| single_owner && !irreversible && repeatable != Some(false));
                                 let session_allow_key = grant.as_ref().map(|g| g.key().to_string());
                                 let reason = grant.as_ref().map(|g| g.describe(&reason)).unwrap_or(reason);
                                 let pa = PendingApproval {
@@ -3357,6 +3456,9 @@ impl WorkSessionManager {
                 || init_resp["result"]["agentInfo"]["name"] != "freehand")
         {
             return Err("FreeHand could not confirm the ACP session.".into());
+        }
+        if live.bridge.get().is_some() {
+            model_connections::freehand::check_version(&init_resp["result"]["agentInfo"]["version"])?;
         }
         if let Some(err) = init_resp.get("error") {
             let _ = child.kill().await;
@@ -4173,7 +4275,12 @@ impl WorkSessionManager {
             if live.status() != "ended" {
                 self.handle_harness_exit(&live, &reason, None, &[]).await;
             }
-            return Err(WorkSessionError::conflict("model_unavailable", reason));
+            let code = if reason == omp_plugins::CHANGED {
+                "omp_plugins_unavailable"
+            } else {
+                "model_unavailable"
+            };
+            return Err(WorkSessionError::conflict(code, reason));
         }
         let obf = self.db.secrets_vault.obfuscate_if_enabled(&self.db, msg);
         let msg = obf.text.as_str();
@@ -4206,7 +4313,7 @@ impl WorkSessionManager {
                 .memory_injected
                 .swap(true, std::sync::atomic::Ordering::SeqCst)
         {
-            if let Some(mem_block) = self.db.render_scoped_memory_context(Some(&live.cwd)) {
+            if let Some(mem_block) = self.db.render_scoped_for_request(Some(&live.cwd), msg) {
                 effective_msg = Some(format!("{mem_block}\n\n{msg}"));
             }
         }
@@ -4534,6 +4641,17 @@ impl WorkSessionManager {
             (g.pending_approvals.remove(pos), pos)
         };
 
+        let host = live.bridge.get()
+            .filter(|_| pending.tool_name.starts_with("mcp__"))
+            .and_then(|bridge| bridge.plugins().map(|host| (bridge, host)));
+        let refused = if let Some((bridge, host)) = host {
+            let allow = norm_dec != "deny";
+            (allow && bridge.check_plugin_revision().await.is_err())
+                || host.decide(request_id, allow).is_err()
+        } else {
+            false
+        };
+        let norm_dec = if refused { "deny" } else { norm_dec };
         let ui_resp = match pick_approval_option(&pending.options, norm_dec) {
             Some(opt) => ExtensionUiResponse::Select { value: opt },
             None => ExtensionUiResponse::Cancelled { timed_out: false },
@@ -4542,6 +4660,9 @@ impl WorkSessionManager {
         if let Some(DriverControl::Omp(client)) = driver.as_ref() {
             if let Err(e) = client.send_extension_ui_response(request_id, &ui_resp).await {
                 // Not delivered: the approval is still waiting.
+                if let Some((_, host)) = host {
+                    let _ = host.decide(request_id, false);
+                }
                 if let Ok(mut g) = live.inner.lock() {
                     let at = restore_at.min(g.pending_approvals.len());
                     g.pending_approvals.insert(at, pending);
@@ -4579,6 +4700,9 @@ impl WorkSessionManager {
                 pending.tool_name
             ),
         );
+        if refused {
+            return Err(WorkSessionError::conflict("omp_plugins_unavailable", omp_plugins::CHANGED));
+        }
         self.get_session(id)
     }
 
@@ -6314,6 +6438,39 @@ done
         assert_eq!(mgr.get_session(&sid).unwrap().status, "ended");
         assert_eq!(status_trail(&db, &sid).last().unwrap(), "ended");
         assert_eq!(status_trail(&db, &sid).iter().filter(|s| *s == "ended").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn freehand_never_substitutes_a_host_connection_for_an_unpinnable_preset() {
+        let home = TestHome::new("legacy-freehand-preset");
+        let (manager, db, project_id) = test_manager(&home);
+        manager.set_test_bin("freehand", home.0.join("not-installed"));
+        let old = WorkSessionProfile {
+            project_id: project_id.clone(), harness: "freehand".into(), preset: "former-host".into(),
+            model_connection: String::new(), trust_mode: "strict".into(),
+            advisor: false, worktree: false, updated_at: now_iso(),
+        };
+        let explicit = CreateWorkSessionRequest {
+            harness: Some(old.harness.clone()), preset: Some(old.preset.clone()),
+            project_id: Some(project_id.clone()), ..Default::default()
+        };
+        assert!(matches!(manager.create_session("owner", explicit).await,
+            Err(WorkSessionError::BadRequest { code:"preset_unavailable", .. })));
+        db_save_profile(&db, &old).unwrap();
+        let saved = CreateWorkSessionRequest { project_id: Some(project_id.clone()), ..Default::default() };
+        assert!(matches!(manager.create_session("owner", saved).await,
+            Err(WorkSessionError::BadRequest { code:"preset_unavailable", .. })));
+        assert_eq!(db_get_profile(&db, &project_id).unwrap().as_ref(), Some(&old));
+        assert!(db_list_sessions(&db, 1).unwrap().is_empty());
+        db.open_conn().unwrap().execute(
+            "INSERT INTO work_sessions(id,cwd,harness,preset,status,harness_session_id,created_at,updated_at)
+             VALUES ('old',?1,'freehand','former-host','interrupted','demo-session','now','now')",
+            [home.0.display().to_string()],
+        ).unwrap();
+        assert!(!manager.get_session("old").unwrap().resumable);
+        let err = manager.resume_session("owner", "old").await.unwrap_err();
+        assert!(matches!(err, WorkSessionError::Conflict { code:"not_resumable", message }
+            if message.contains("FreeHand default")));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

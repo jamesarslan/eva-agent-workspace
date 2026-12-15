@@ -31,9 +31,31 @@
 }
 
 .chat-agent-box {
-  display: grid;
-  gap: var(--space-2);
+  min-width: 0;
+  flex: none;
 }
+
+.chat-assistant-current {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  border-radius: var(--radius-md);
+}
+
+summary.chat-assistant-current { list-style: none; cursor: pointer; }
+.chat-assistant-current::-webkit-details-marker { display: none; }
+summary.chat-assistant-current:hover { background: var(--surface-hover); }
+.chat-assistant-current .chat-agent-name {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  margin-left: auto;
+}
+.chat-assistant-current .icon { flex: none; width: 14px; height: 14px; }
+.chat-agent-box[open] .icon { transform: rotate(180deg); }
+.chat-agent-box[open] .chat-agent-list { margin-top: var(--space-2); }
+.chat-agent-box:not([open]) .chat-agent-list { display: none; }
 
 .chat-agent-list {
   display: flex;
@@ -1176,6 +1198,7 @@
 }
 
 .chat-composer {
+  container: composer / inline-size;
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
@@ -2472,7 +2495,57 @@ ol.md-list {
   display: inline-flex;
   align-items: center;
 }
-@media(min-width: 1100px) {
-  .chat-composer-controls:has(#chat-model-connection) .chat-composer-select { flex: 0 1 auto; max-width: 10.5rem; }
-  .chat-composer-controls:has(#chat-model-connection) .chat-composer-select:has(#chat-model-connection) { flex: 1 1 9rem; max-width: 15rem; }
+@container composer (min-width: 39rem) {
+  .chat-composer-footer { flex-wrap: nowrap; gap: var(--space-2); }
+  .chat-composer-controls:has(#chat-model-connection) .chat-composer-select { flex: 0 1 auto; max-width: 9.5rem; }
+  .chat-composer-controls:has(#chat-model-connection) .chat-composer-select:has(#chat-model-connection) { flex: 1 1 8rem; max-width: 14rem; }
+  .chat-composer-controls .custom-select.is-compact .custom-select-trigger { gap: var(--space-2); }
+}
+
+/* The composer can narrow saved plugin permissions for a single conversation. */
+.chat-plugins-pill.limited {
+  color: var(--accent-soft-text);
+  background: var(--accent-soft);
+}
+.dialog.chat-plugins {
+  width: min(94vw, 560px);
+  max-height: min(90dvh, 700px);
+  overflow-wrap: anywhere;
+}
+.chat-plugins :is(h2,p) { margin: 0; }
+.chat-plugins .dialog-head, .chat-plugins-actions { flex: none; }
+.chat-plugins .dialog-body { display: grid; gap: var(--space-3); }
+.chat-plugins-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: var(--space-4) var(--space-6);
+  border-top: 1px solid var(--border);
+}
+.chat-plugins-actions a { margin-inline-end: auto; }
+.chat-plugins-default, .chat-plugins-account label {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-height: 36px;
+  cursor: pointer;
+}
+.chat-plugins input { flex: none; accent-color: var(--accent); margin: 0; }
+.chat-plugins-list { min-width: 0; }
+.chat-plugins-account {
+  padding: var(--space-3) 0;
+  border-top: 1px solid var(--border);
+}
+.chat-plugins-account:last-child { border-bottom: 1px solid var(--border); }
+.chat-plugins-account label span { min-width: 0; }
+.chat-plugins-account label > span { display: grid; gap: var(--space-1); }
+.chat-plugins-account label:has(input:disabled) { color: var(--text-muted); cursor: default; }
+.chat-plugins-account details { margin: var(--space-2) 0 0 calc(1rem + var(--space-3)); }
+.chat-plugins-account summary { cursor: pointer; }
+.chat-plugins code { white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 450px) {
+  .chat-plugins :is(.dialog-head, .dialog-body, .chat-plugins-actions) { padding: var(--space-3) var(--space-4); }
+  .chat-plugins-actions button { flex: auto; }
+  .chat-plugins-actions a { flex-basis: 100%; }
 }

@@ -1,6 +1,7 @@
 // Shared UI component builders returning plain DOM nodes.
 
 import { $, announce, el } from "./dom.js";
+import { trialPage } from "./api.js";
 
 const MARKS = new Set(["ok", "idle", "warn", "down", "busy"]);
 
@@ -152,8 +153,16 @@ async function copyText(text) {
   }
 }
 
+// A regular terminal won't inherit the temporary home that launched this trial.
+function installedCommand(command) {
+  return trialPage && /^(?:\.[/\\])?eva(?:\.exe)?(?:\s|$)/i.test(command);
+}
+
 export function commandBox(command, { hint = "" } = {}) {
   const cmdText = String(command || "").trim();
+  if (installedCommand(cmdText)) {
+    return el("p", { class: "hint", text: "Terminal commands normally use your installed Eva. This trial runs separately." });
+  }
   const copyBtn = el("button", {
     class: "btn sm",
     type: "button",
@@ -218,19 +227,25 @@ export function factoryLevelBlock(workLevel, factoryLevel) {
   const needs = levels.find((l) => Array.isArray(l.factory_levels) && l.factory_levels.includes(wanted));
   if (!needs) return null;
   const title = needs.title || workLevelTitle(workLevel, needs.id);
-  const command = workLevelRaiseCommand(workLevel, needs.id);
+  const command = trialPage ? "" : workLevelRaiseCommand(workLevel, needs.id);
   return {
     needsId: needs.id,
     needsTitle: title,
     command,
-    text: "Needs " + title + ". Switch it on at the computer: " + command,
+    text: command ? "Needs " + title + ". Switch it on at the computer: " + command
+      : "Needs " + title + ". This trial uses " + workLevelTitle(workLevel, current.id) + ".",
   };
 }
 
 // A plain error sentence plus, when the daemon names one, the command to run at the computer.
 export function errorWithCommand(text, command, { kind = "danger", title } = {}) {
-  const box = el("div", { class: "error-with-command" }, notice(kind, text, { title }));
   const cmd = String(command || "").trim();
+  if (installedCommand(cmd) && String(text).includes(cmd)) {
+    const level = cmd.match(/\slevel\s+(balanced|turbo)$/i);
+    text = level ? "This action needs " + workLevelTitle(null, level[1].toLowerCase()) + " in this trial."
+      : "This action needs an installed copy of Eva.";
+  }
+  const box = el("div", { class: "error-with-command" }, notice(kind, text, { title }));
   if (cmd) {
     box.append(commandBox(cmd, { hint: "Run this at the computer Eva runs on." }));
   }
@@ -828,6 +843,7 @@ function normalizeSelectOptions(options) {
   });
 }
 
+let closeActiveSelect = null;
 export function customSelect({
   id = "",
   label = "",
@@ -985,9 +1001,23 @@ export function customSelect({
     });
   };
 
+  // At most one menu is active. Repainting an account list must not retain
+  // a document listener (and the detached page) per select for the whole visit.
+  const closeMenu = () => setOpen(false);
+  const outsideClick = ev => {
+    if (!root.contains || !root.contains(ev.target)) setOpen(false);
+  };
   const setOpen = (nextOpen) => {
     if (disabled) nextOpen = false;
     open = Boolean(nextOpen);
+    if (open) {
+      if (closeActiveSelect && closeActiveSelect !== closeMenu) closeActiveSelect();
+      closeActiveSelect = closeMenu;
+      document.addEventListener?.("click", outsideClick);
+    } else {
+      document.removeEventListener?.("click", outsideClick);
+      if (closeActiveSelect === closeMenu) closeActiveSelect = null;
+    }
     root.className = baseRootClass + (open ? " is-open" : "");
     trigger.setAttribute("aria-expanded", open ? "true" : "false");
     listbox.hidden = !open;
@@ -1081,15 +1111,6 @@ export function customSelect({
         if (onChange) onChange(current, opts.find((o) => o.value === current) || null);
       }
     });
-  }
-
-  if (typeof document.addEventListener === "function") {
-    const onDocClick = (ev) => {
-      if (open && (!root.contains || !root.contains(ev.target))) {
-        setOpen(false);
-      }
-    };
-    document.addEventListener("click", onDocClick);
   }
 
   syncDisplay();

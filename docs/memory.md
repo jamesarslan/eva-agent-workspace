@@ -1,0 +1,68 @@
+# Memory and long chats
+
+Use a **folder note** for a decision that should follow a project into a new chat. Use **All projects** for something you want to share everywhere, such as a preferred unit of measurement. Keep a detail in the current chat if other chats should not pick it up as a saved note.
+
+## Remember a project decision
+
+1. Open **Settings → Memory & Best Practices → Add folder**. Pick the computer and folder, then choose **Use this folder**.
+2. Check that the selected location is correct and **Use notes for this folder** is on. Choose **Decision**, enter a short title and a note such as “Use the jade finish on the lantern.” Choose **Save note**.
+3. Open a new chat in that project and ask “Which finish should I use on the lantern?” Check the same question in a sibling project. The folder note belongs only to the selected folder.
+
+For a shared preference, select **All projects** and turn on **Share notes across projects**. You can also enable **Start new projects with folder memory**. That gives new projects an empty, separate location and leaves existing preferences alone.
+
+Notes stay on the Eva host. A path on a paired computer has its own location on that host. It does not sync to another installation or supply notes to local sessions with a similar path.
+
+## Save a line from a message
+
+Turn on **Save marked decisions** for the selected location. Start your message with one of these lines.
+
+- `Decision: Use the jade finish.`
+- `Constraint: The base must fit a 120 mm shelf.`
+- `Procedure: Check dimensions before export.`
+- `Lesson: A wider base stopped the wobble.`
+
+Eva saves only the first line after a successful Chat reply or an accepted Work message. Keep the text after the label to 400 characters or fewer. Suspected secrets, exact duplicates and extra lines stay out of automatic notes. Each location holds up to 100 automatically saved notes. This step makes no model request.
+
+In a project, automatic notes go only to its enabled folder. If that folder has no permission to save marked lines, the line is skipped. Outside a project, the **All projects** switches control capture.
+
+## Group repeated notes for recall
+
+Select a location and open **Recall preview**. The counts show how many automatically saved notes qualify for recall and how many would remain after grouping. For example, `Lesson: Check dimensions.` and `Lesson: Check  dimensions.` differ by one extra space. The preview shows which copy Eva would use.
+
+Turn on **Group repeated notes** to apply this to current and future notes in that location. Eva keeps the highest-rated eligible copy for recall, preferring the most recent on a tie. The switch starts off for each folder and for **All projects**. It never turns on saving or sharing.
+
+Eva compares simple lines of the same type locally, ignoring extra spaces between words. Manual notes, different decisions, capitalization, numbers, paths, quoted text and tabs stay separate. No model is called. Grouping keeps every saved line and rating, so the 100-note limit still applies. Turn grouping off to restore separate recall.
+
+Use **Show more** to review older notes. In **Find a note here**, every search word must occur in the title, text or tags. For example, `lantern 37` narrows the results to notes containing both words, in any order.
+
+## Review what the model can receive
+
+For a Chat question and the first regular Work message, Eva searches enabled notes locally. It gives priority to keyword matches and alternates between the folder and shared notes. The combined note block sent to the model is limited to 1,200 characters. Keep important details near the start of a note.
+
+Use **Helpful** or **Unhelpful** to rate a note. More negative than positive ratings keep it out of automatic recall. Turn off a location to keep its notes for later, or choose **Delete → Delete note** to remove a note. Eva Native refreshes the current notes when resuming a chat. Earlier messages, recorded sessions and material already sent to a provider can still contain the original details.
+
+## Optional shared graph with NeptuneMemory
+
+Use **Plugins → NeptuneMemory (AWS)** only if you already have access to an Amazon Neptune Analytics graph. Eva’s folder notes work independently. Adding the plugin never copies them to the graph.
+
+1. On the Mac or Linux host running Eva, check your trusted [NeptuneMemory 2.45.2 checkout and setup guide](https://github.com/aws/neptune-memory/blob/bcf9ead3b178254723acdb7177e359a0bc7009ba/skills/neptune-memory-get-started/SKILL.md). Eva expects the standard `~/.local/bin/neptune-memory` launcher, the checkout’s Python environment and the default vendor registry. Keep the installation private to its owner. Eva checks the launch scripts and package metadata. It never runs vendor setup, deploys a graph or changes your agent configuration.
+2. Run `neptune-memory graph list` as the same host user. Check the graph, region and AWS profile. In Plugins enter only its **Registered graph alias**, such as `studio`. Add a new account for a different alias or to replace an older endpoint connection. Unshare before remapping an alias in NeptuneMemory.
+3. Connect and review the tools before sharing. Starting the server can contact AWS to verify your identity. A successful tool list does not test graph queries. In a terminal, use `eva plugins test <account>` for prerequisites and `eva plugins tools <account>` to start the server and list tools.
+
+**There is no read-only mode.** Even a query such as `GraphSearch` can start a billable session. Tools such as `DecisionRecord` and `Submit` can change shared data or dispatch work. Grant only the tools you intend to use. Check your AWS permissions and costs first.
+
+Each connection uses a private temporary working folder and a fresh vendor session. An Eva project grant controls access to the plugin, without binding the graph to that folder or enforcing a graph scope. The server uses the host’s configured vendor and AWS files. Eva does not forward AWS environment keys. Agents that run with an isolated home may lack the required setup.
+
+## Continue a long chat
+
+- **Eva Native** can shorten older tool results and ask the model to summarize earlier turns when space runs low. This can count toward provider usage. The summary belongs to that session. The saved conversation remains available.
+- **Classic** normally sends the six most recent questions and replies.
+- **Command-line agents with a saved account** receive recent complete messages from the same chat, up to 200 messages and 64 KiB of formatted text. A notice below the reply tells you when some or all prior messages did not fit. Restate any detail needed for the next answer.
+
+When you [switch the agent or account](agent-sign-ins.md#switch-in-chat), review who will receive your earlier questions and replies. Eva refuses an oversized handoff. Start a new chat with the details you want to share. Moving an existing chat to another project keeps its questions and replies, so use a new chat if those should stay separate.
+
+FreeHand starts a fresh session if a saved named chat has no recorded folder or its folder has changed. Its previous messages remain in Eva.
+
+## Manual compaction
+
+An explicit compact request for an agent’s default conversation uses up to 12 recent questions and replies, with up to 320 characters from each. It needs at least four messages and may call a configured model. It skips protected conversations. Only that agent’s default conversation automatically recalls its saved summaries. An explicit archive search can still find them. Imported reference material remains shared.

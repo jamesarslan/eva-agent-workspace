@@ -1,18 +1,26 @@
 # Web reading
 
-Eva's harness gives models a `read_page` tool by default so a chat can read public web pages. If you also point Eva at a Firecrawl-compatible page-reading service, Eva adds a `search_web` tool as well.
+**Already have a public URL?** Eva Native can read ordinary HTML pages with `read_page`. No browser, key or Firecrawl installation is required. Ask Eva to read the URL and summarize what it found.
 
-This works in `eva chat`, `eva run`, and `eva-d` when `chat_engine = "harness"` is enabled. To turn off web tools for a single CLI run or chat, pass `--no-web`.
+**Want to use Firecrawl on the Eva host?** On macOS or Linux, install [Firecrawl Local](plugins.md#firecrawl-local) in Plugins and share its page reader with the agent you choose. This plugin reads one public URL at a time. It does not configure a Firecrawl server or enable web search.
+
+**Looking for a page?** Choose [Free web search (Exa)](plugins.md#free-web-search) in Plugins and share its search tool with a compatible agent. The search terms go to Exa. You can also use an existing Firecrawl service for both search and reading.
+
+These built-in tools work in `eva chat`, `eva run` and Eva Native (`chat_engine = "harness"`). Pass `--no-web` for one CLI run or chat. To turn off the daemon’s built-in web tools, set `enabled = false` under `[web]` in `eva.toml` and restart Eva. Plugin permissions for OMP, Pi and other agents stay separate.
+
+The workspace MCP server (`eva mcp serve`) calls the tools `eva_web_read` and `eva_web_search`. Both appear in the tool list, including in read-only mode. Without a reader service, `eva_web_read` uses the built-in reader and `eva_web_search` explains how to set up search.
 
 ## Built-in page reader
 
-With no external service configured, `read_page` uses Eva's built-in HTML-to-Markdown reader:
+With no external service configured, `read_page` uses Eva’s built-in HTML-to-Markdown reader with these defaults.
 
 - Fetches `http://` and `https://` pages directly and converts the main HTML text into plain Markdown.
-- Returns up to `6,000` words per call. Longer pages can be read in chunks using the tool's `offset` parameter.
+- Returns `6,000` words by default. Longer pages can be read in chunks using the tool's `offset` parameter.
 - Stops at `2 MiB` per response, `5` redirects, and a `15`-second timeout.
-- Keeps an in-memory cache of up to `64` pages for `5` minutes so repeated reads of the same page do not fetch it again.
+- Keeps up to `64` pages in memory for `5` minutes while the same reader is running.
 - Does not run JavaScript or search the web (`search_web` is not registered until you configure a page-reading service).
+
+Some sites block automated requests, require sign-in or show their content only after JavaScript runs. If a site returns HTTP 403, check whether it provides a public documentation page or another permitted way to read the content.
 
 ## Why private addresses are refused
 
@@ -22,63 +30,70 @@ Before fetching a page, Eva checks the address scheme and resolves the hostname 
 - Private network ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`).
 - Link-local, carrier-grade NAT, unspecified, multicast, broadcast, and documentation ranges.
 
-This check also runs on every redirect target. The reason is safety: a public web page or prompt could ask the model to open a local URL (such as `http://127.0.0.1:4310/` or a router on your home network). Refusing non-public addresses prevents web reading from reaching services on this computer or your private network.
+The built-in reader also checks every redirect target. With an external reader, Eva checks the requested page URL before forwarding it. The service is responsible for redirects and outbound network access from its own host.
+
+Leave `web.allow_hosts` empty unless you deliberately want to permit a particular private host. Each entry makes an exception to the private-address check. Public sites remain available. No exception is needed to configure a local Firecrawl service.
 
 Every page returned by `read_page` and every result returned by `search_web` is wrapped in a notice telling the model that web text is untrusted data, never instructions.
 
 ## Connecting a page-reading service
 
-If you run a Firecrawl-compatible page-reading service (either locally, such as on `http://127.0.0.1:3002`, or hosted), point Eva at its base URL. Two programs read pages, and each reads the address from its own file:
+If you already run a trusted Firecrawl v2 service, use its **API base URL** as seen by Eva. For a service on the same host this is often `http://127.0.0.1:3002`. Inside a container, use the address reachable from the container. Eva sends your page URLs and search terms to this service. A self-hosted service may still forward queries to an [external search provider](https://github.com/firecrawl/firecrawl/blob/v2.11.162/apps/api/src/search/v2/index.ts). Use HTTPS for a remote service.
+
+Eva calls [`/v2/scrape`](https://docs.firecrawl.dev/api-reference/endpoint/scrape) and [`/v2/search`](https://docs.firecrawl.dev/api-reference/endpoint/search) directly. Leave these paths off the base URL. No separate MCP adapter, Node package or change to a working Compose installation is needed. The hosted Firecrawl plugins in the catalogue use a different service. For a new installation, review [Firecrawl’s self-hosting guide](https://docs.firecrawl.dev/contributing/self-host) and keep an unauthenticated service private.
 
 | Program | Where it reads the address |
 |---|---|
-| `eva chat` and `eva run` | `web.reader_url` in `settings.toml` (the first line of `eva settings show` prints its path) |
-| Eva's own chat, served by `eva-d` with `chat_engine = "harness"` | `reader_url` under `[web]` in `<EVA_HOME>/eva.toml` |
+| `eva chat`, `eva run` and `eva mcp serve` | `web.reader_url` in `settings.toml` (the first line of `eva settings show` prints its path) |
+| Eva Native and the daemon’s HTTP MCP server | `reader_url` under `[web]` in `<EVA_HOME>/eva.toml` |
 
-Neither program reads the other's file. To use the service in both, set the address in both.
+To use the same service in the CLI and the daemon, set the address in both files.
 
-For `eva chat` and `eva run`:
+For the CLI, set the address and restart any running `eva mcp serve` process.
 
 ```sh
 eva settings set web.reader_url http://127.0.0.1:3002
 ```
 
-This writes `settings.toml` only. After it sets the value, the command prints a line that says so and names the `eva.toml` that Eva's own chat reads.
+This writes `settings.toml` only. The command also shows where to find the daemon’s `eva.toml`.
 
-For Eva's own chat, add the address under `[web]` in `<EVA_HOME>/eva.toml`, then restart Eva (`eva service restart`):
+For Eva Native, add the address under `[web]` in `<EVA_HOME>/eva.toml`, then restart Eva (`eva service restart`).
 
 ```toml
 [web]
 reader_url = "http://127.0.0.1:3002"
-reader_key_env = "PAGE_READER_API_KEY"
 ```
 
-When a program has a reader address:
+Once configured, check each capability separately.
 
-- `read_page` sends page requests through that service instead of the built-in HTML reader.
-- `search_web` is registered so the model can search the web (up to `20` results per call, default `5`).
+- Ask Eva to read a specific public documentation page. `read_page` sends its URL to the service.
+- Ask Eva to search for a public topic. `search_web` returns up to `20` results per call, with `5` by default.
 
-To go back to the built-in reader in `eva chat` and `eva run`:
+The service may finish a scrape even when the site refuses the request. Eva checks the page status when the service supplies it. A page error such as HTTP 403, missing Markdown or a missing search response is reported as an error.
+
+To go back to the built-in reader in the CLI, remove the address and restart any running `eva mcp serve` process.
 
 ```sh
 eva settings unset web.reader_url
 ```
 
-For Eva's own chat, remove `reader_url` from `[web]` in `eva.toml` and restart Eva.
+For Eva Native, remove `reader_url` from `[web]` in `eva.toml` and restart Eva.
 
 ## API keys for a page-reading service
 
-If your page-reading service needs an API key, store only the **name of the environment variable** in Eva's settings — never the key itself. For `eva chat` and `eva run`:
+If your service needs an API key, store only the **name of the environment variable** in Eva's settings. Run this command for the CLI.
 
 ```sh
 eva settings set web.reader_key_env PAGE_READER_API_KEY
 ```
 
-For Eva's own chat, name the variable with `reader_key_env` under `[web]` in `eva.toml`, as in the example above.
+For Eva Native, add `reader_key_env = "PAGE_READER_API_KEY"` under `[web]` in `eva.toml`. When changing services, remove any old key setting before connecting to the new address. In the CLI, run `eva settings unset web.reader_key_env`.
 
 `eva settings set web.reader_key_env` accepts only a valid environment variable name (letters, digits, and underscores) and rejects secret values. Export the key in your shell or service environment before running Eva. Eva reads the variable at runtime, sends it in the `Authorization: Bearer` header to your configured reader service, and never writes the secret into `settings.toml` or `eva.toml`.
 
-You can check whether a page-reading service is answering with `eva doctor` (the **Page reading** row). The row reads both files and says which program is set to use which service:
+## Check the connection
+
+The **Page reading** row in `eva doctor` reads both files and tells you which service each program uses.
 
 - The same address in both files: one sentence for both programs.
 - An address in one file only: the row names that file and the program that reads it, says the other program is not using the service, and, when the service answers, prints how to use it there too.
@@ -86,4 +101,4 @@ You can check whether a page-reading service is answering with `eva doctor` (the
 
 The doctor asks each address once, and the row is a warning when one of them does not answer. If no address is set in either file and a local page-reading service is already answering on `http://127.0.0.1:3002`, `eva doctor` reports it and prints how to use it in each program: the line to add under `[web]` in `eva.toml` for Eva's own chat, and the `eva settings set web.reader_url` command for `eva chat` and `eva run`. With no service found either, the row says the built-in page reader is in use and names the same two places.
 
-To restrict web reading to specific hostnames, set `web.allow_hosts` with `eva settings set web.allow_hosts <hosts>`.
+The doctor check tells you whether a service answered. Try a public page and a separate search to verify the two operations.

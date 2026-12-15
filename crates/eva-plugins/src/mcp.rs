@@ -17,6 +17,9 @@ use crate::Error;
 
 /// Keep setup checks and connection failures consistent for remote viewers.
 pub(crate) fn missing_program_hint(service: &str, program: &str) -> String {
+    if program == "neptune-memory" {
+        return crate::neptune::MISSING.into();
+    }
     // The bundled command resolves beside Eva and never falls back to PATH.
     if program == "eva" || program.is_empty() || Path::new(program).is_absolute() {
         return format!(
@@ -66,6 +69,12 @@ impl ProgramLookup for PathLookup {
         if program.is_empty() {
             return false;
         }
+        if matches!(program, "gh" | "ntn") {
+            return crate::vendor_cli::launcher(program).is_some();
+        }
+        if program == "neptune-memory" {
+            return crate::neptune::installed();
+        }
         let path = Path::new(program);
         if path.is_absolute() || program.contains('/') || program.contains('\\') {
             return is_executable_file(path);
@@ -73,6 +82,10 @@ impl ProgramLookup for PathLookup {
         let Some(path_var) = std::env::var_os("PATH") else {
             return false;
         };
+        #[cfg(windows)]
+        if program.eq_ignore_ascii_case("npm") {
+            return crate::adapter::npm_available();
+        }
         #[cfg(windows)]
         if program.eq_ignore_ascii_case("npx") {
             return eva_mcp::windows_npx_available(std::env::split_paths(&path_var));
@@ -261,8 +274,12 @@ impl<V: Vault> PluginStore<V> {
                 env,
                 ..
             } => {
-                let command = crate::catalog::bundled_command(&command);
-                if let Some(program) = entry.missing_launcher(programs) {
+                let mut command = crate::catalog::bundled_command(&command);
+                let adapter = self.adapter_state(entry);
+                if let Some(issue) = adapter.issue() {
+                    return Err(Error::missing_program(issue));
+                }
+                if let Some(program) = adapter.missing_launcher(programs) {
                     return Err(Error::missing_program(missing_program_hint(&entry.label, program)));
                 }
 
@@ -301,6 +318,7 @@ impl<V: Vault> PluginStore<V> {
                     }
                 }
 
+                adapter.configure(&mut command, &mut args, &mut plain_env, self.data_dir(), record.managed_browser)?;
                 TransportConfig::Stdio {
                     command,
                     args,

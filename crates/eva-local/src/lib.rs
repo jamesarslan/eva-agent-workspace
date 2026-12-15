@@ -594,6 +594,8 @@ pub struct LocalPluginAccount {
     pub ready: bool,
     pub needs_key: bool,
     pub key_state: PluginKeyState,
+    #[serde(default)]
+    pub managed_browser: bool,
     pub read_only: bool,
     #[serde(default)]
     pub allowed_tools: Vec<String>,
@@ -620,6 +622,8 @@ pub struct LocalPluginAccount {
 /// Public setup information only. Never include a resolved command, headers or environment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalPluginSetup {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser: Option<eva_plugins::BrowserSetup>,
     pub publisher: String,
     pub version: String,
     pub auth: eva_plugins::AuthKind,
@@ -628,6 +632,12 @@ pub struct LocalPluginSetup {
     pub scopes_note: String,
     pub warning: String,
     pub launcher: Option<String>,
+    /// An owner can request a private, version-pinned adapter on account creation.
+    #[serde(default)]
+    pub installable: bool,
+    /// A matching adapter was installed in this Eva home. No connection implied.
+    #[serde(default)]
+    pub installed: bool,
     pub missing_launcher: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launcher_docs_url: Option<String>,
@@ -1628,6 +1638,7 @@ fn plugins_with_programs<V: eva_plugins::Vault>(
                 ready: acct.ready,
                 needs_key: acct.needs_key,
                 key_state: acct_key_state,
+                managed_browser: acct.managed_browser,
                 read_only: acct.read_only,
                 allowed_tools: acct.allowed_tools,
                 omp_chat_tools: acct.enabled.omp_chat_tools,
@@ -1671,8 +1682,12 @@ fn plugins_with_programs<V: eva_plugins::Vault>(
             fields: catalog_fields,
             setup_steps,
             setup: entry.map(|e| {
-                let missing = e.missing_launcher(programs);
+                let adapter = store.adapter_state(e);
+                let missing = adapter.missing_launcher(programs);
                 LocalPluginSetup {
+                    browser: store.browser_setup(e, programs),
+                    installable: adapter.installable(),
+                    installed: adapter.installed(),
                     publisher: e.publisher.clone(),
                     version: e.version.clone(),
                     auth: e.auth,
@@ -1680,15 +1695,16 @@ fn plugins_with_programs<V: eva_plugins::Vault>(
                     network: e.network.clone(),
                     scopes_note: e.scopes_note.clone(),
                     warning: e.warning.clone(),
-                    launcher: match &e.server {
-                        Some(eva_plugins::ServerTemplate::Stdio { command, .. }) => Some(command.clone()),
-                        _ => None,
-                    },
+                    launcher: adapter.launcher().map(str::to_string),
                     missing_launcher: missing.map(str::to_string),
                     launcher_docs_url: match missing {
                         Some("node" | "npx") => Some("https://nodejs.org/en/download".into()),
                         Some("uv" | "uvx") => Some("https://docs.astral.sh/uv/getting-started/installation/".into()),
                         Some("git") => Some("https://git-scm.com/install/".into()),
+                        Some("gh") => Some("https://cli.github.com/".into()),
+                        Some("ntn") => Some("https://developers.notion.com/cli/get-started/installation".into()),
+                        Some("cargo" | "rustc") => Some("https://rustup.rs/".into()),
+                        Some("cc") => Some("https://docs.firecrawl.dev/quickstarts/firecrawl-local".into()),
                         _ => None,
                     },
                     application_url: match e.id.as_str() {
@@ -2007,7 +2023,16 @@ where
             eva_router::LaneKind::Vertex { .. } | eva_router::LaneKind::Cli { .. } => None,
         };
         let detail = health
-            .map(|h| sanitize_lane_detail(&h.detail, lane))
+            .map(|h| match &lane.kind {
+                // gcloud diagnostics can identify an account or a local path.
+                // The ADC probe does not test access to the selected model.
+                eva_router::LaneKind::Vertex { .. } if !lane.enabled => "Disabled.".to_string(),
+                eva_router::LaneKind::Vertex { .. } if h.reachable =>
+                    "Google sign-in available. Model access has not been tested.".to_string(),
+                eva_router::LaneKind::Vertex { .. } =>
+                    "Check Google Cloud sign-in and project settings on the Eva host.".to_string(),
+                _ => sanitize_lane_detail(&h.detail, lane),
+            })
             .unwrap_or_else(|| {
                 if lane.enabled {
                     "unavailable".to_string()
@@ -2974,6 +2999,27 @@ mod tests {
         let programs = eva_plugins::FakeProgramLookup::new(&["node", "uv", "uvx"]);
         let report = plugins_with_programs(temp.path(), eva_plugins::MemoryVault::new(), &programs).unwrap();
         let setup = |id: &str| report.plugins.iter().find(|p| p.id == id).unwrap().setup.as_ref().unwrap();
+        for id in ["playwright", "chrome-devtools"] {
+            assert!(setup(id).installable && !setup(id).installed);
+            let browser = setup(id).browser.as_ref().unwrap();
+            assert!(!browser.installed && !browser.damaged);
+            assert_eq!(browser.missing_launcher.as_deref(), Some("npm"));
+            assert_eq!(browser.version, "159.0.8154.6");
+        }
+        assert!(setup("blender").browser.is_none());
+        assert_eq!(setup("blender").installable, !cfg!(all(target_os = "macos", target_arch = "x86_64")));
+        assert!(!setup("blender").installed);
+        let reader = setup("firecrawl-local");
+        let supported = cfg!(all(any(target_os = "linux", target_os = "macos"), any(target_arch = "aarch64", target_arch = "x86_64")));
+        assert_eq!(reader.installable, supported);
+        assert!(!reader.installed);
+        assert_eq!(reader.launcher.as_deref(), supported.then_some("cargo"));
+        assert_eq!(reader.missing_launcher.as_deref(), Some(if supported { "cargo" } else { "unsupported" }));
+        assert_eq!(reader.launcher_docs_url.as_deref(), supported.then_some("https://rustup.rs/"));
+        for id in ["firecrawl-free", "firecrawl-cloud", "github", "github-cli", "notion-cli"] {
+            assert!(!setup(id).installable && !setup(id).installed);
+        }
+        assert!(!temp.path().join("plugin-adapters").exists());
         assert_eq!(setup("playwright").missing_launcher.as_deref(), Some("npx"));
         assert_eq!(setup("playwright").launcher_docs_url.as_deref(), Some("https://nodejs.org/en/download"));
         assert_eq!(setup("chrome-devtools").launcher.as_deref(), Some("npx"));
@@ -2990,6 +3036,10 @@ mod tests {
         assert!(blender.missing_launcher.is_none() && blender.launcher_docs_url.is_none());
         assert_eq!(setup("firecrawl-free").auth, eva_plugins::AuthKind::None);
         assert_eq!(setup("github").launcher, None);
+        assert_eq!(setup("github-cli").missing_launcher.as_deref(), Some("gh"));
+        assert_eq!(setup("github-cli").launcher_docs_url.as_deref(), Some("https://cli.github.com/"));
+        assert_eq!(setup("notion-cli").missing_launcher.as_deref(), Some("ntn"));
+        assert_eq!(setup("notion-cli").launcher_docs_url.as_deref(), Some("https://developers.notion.com/cli/get-started/installation"));
         let public = serde_json::to_string(&report).unwrap();
         assert!(!public.contains("Authorization"));
         assert!(!public.contains(temp.path().to_str().unwrap()));
@@ -3408,7 +3458,7 @@ mod tests {
                     enabled: true,
                     reachable: true,
                     needs_reauth: false,
-                    detail: "ADC token valid".to_string(),
+                    detail: "Synthetic account name in ADC output".to_string(),
                     available_models: Vec::new(),
                 },
                 eva_router::EndpointHealth {
@@ -3447,6 +3497,8 @@ mod tests {
         assert!(!first.lanes[0].read_only);
         assert_eq!(first.lanes[0].host, None);
         assert!(first.lanes[0].reachable);
+        assert!(first.lanes[0].detail.contains("Model access has not been tested"));
+        assert!(!first.lanes[0].detail.contains("Synthetic account"));
 
         assert_eq!(first.lanes[1].id, "remote_openai");
         assert_eq!(first.lanes[1].kind, "OpenAI-compatible server");

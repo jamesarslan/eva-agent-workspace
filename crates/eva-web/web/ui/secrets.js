@@ -111,6 +111,7 @@ const PREFIX_PATTERNS = [
   { rx: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g, kind: "PRIVATE_KEY", label: "Private key block", boundary: false },
   { rx: /\bBearer\s+eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}/g, kind: "JWT", label: "JWT Bearer token", boundary: false },
   { rx: /\beyJhbGciOi[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}/g, kind: "JWT", label: "JWT token", boundary: false },
+  { rx: /xai-[A-Za-z0-9_-]{20,}/g, kind: "XAI_KEY", label: "xAI API key", boundary: true },
   { rx: /sk-or-v1-[A-Za-z0-9_-]{8,}/g, kind: "OPENROUTER_KEY", label: "OpenRouter API key", boundary: true },
   { rx: /sk-ant-[A-Za-z0-9_-]{8,}/g, kind: "ANTHROPIC_KEY", label: "Anthropic API key", boundary: true },
   { rx: /sk-proj-[A-Za-z0-9_-]{10,}/g, kind: "OPENAI_KEY", label: "OpenAI API key", boundary: true },
@@ -154,7 +155,7 @@ export function detectSecrets(text) {
     }
   }
 
-  const bearer = /\bBearer +([A-Za-z0-9+._/-]{12,})/gi;
+  const bearer = /\bBearer[ \t]+([A-Za-z0-9+._/-]{12,})/gi;
   let match;
   while ((match = bearer.exec(str)) !== null) {
     const raw = match[1];
@@ -180,7 +181,7 @@ export function detectSecrets(text) {
   }
 
   // Inline key=value credentials
-  const kvRx = /(password|passwd|api_key|secret_key|access_token|auth_token|client_secret)["']?[ \t]*([=:])[ \t]*(?:"((?:\\.|[^"\\\r\n])+)"|'((?:\\.|[^'\\\r\n])+)'|([^\s,;'"\r\n]+))/gi;
+  const kvRx = /(password|passwd|api_key|secret_key|access_token|auth_token|client_secret)["']?[ \t]*([=:])[ \t]*(?:[\r\n][ \t\r\n]*(?=["']))?(?:"((?:\\.|[^"\\\r\n])+)"|'((?:\\.|[^'\\\r\n])+)'|([^\s,;'"\r\n]+))/gi;
   let km;
   while ((km = kvRx.exec(str)) !== null) {
     const keyName = (km[1] || "").toLowerCase();
@@ -313,6 +314,32 @@ export function renderSecretBar(barEl, inputEl, onValueChange) {
       ),
     );
   }
+  barEl.append(credentialSettingsLinks());
+}
+
+export function credentialSettingsLinks() {
+  return el("span", { class: "hint" }, "Connect accounts in ",
+    el("a", { class: "link", href: "#/models", text: "Models" }), " or ",
+    el("a", { class: "link", href: "#/plugins", text: "Plugins" }), ".");
+}
+
+// Durable fields, including commands and approval notes, cannot use
+// restorable draft locks. Check typed text again before submission.
+export function guardSavedText(...inputs) {
+  const warning = el("p", { class: "field-error", hidden: true, attrs: { role: "alert" } },
+    "Remove secrets and protected placeholders. ", credentialSettingsLinks());
+  const warn = () => { warning.hidden = false; };
+  for (const inputEl of inputs) {
+    attachPastedSecretGuard({ inputEl, onWarn: warn });
+    inputEl.addEventListener("input", () => { warning.hidden = true; });
+  }
+  return { warning, valid() {
+    const unsafe = inputs.find(field => field.value.includes(":L$$") || detectSecrets(field.value).length);
+    if (!unsafe) return true;
+    warn();
+    unsafe.focus();
+    return false;
+  } };
 }
 
 /**
@@ -332,13 +359,31 @@ export function attachPastedSecretGuard({
   }
   if (barEl) renderSecretBar(barEl, inputEl, onValueChange);
 
-  inputEl.addEventListener("input", () => {
+  // Some keyboards and drag-and-drop only produce an input event. Run
+  // before the draft handlers and never register the whole field on a host.
+  const enabled = () => onWarn || typeof getMode !== "function" || getMode() !== "off";
+  let prior = onWarn ? inputEl.value : "";
+  inputEl.addEventListener("input", (ev) => {
+    const bulk = /^(insertFromPaste|insertFromDrop|insertReplacementText|insertFromYank)/.test(ev.inputType) ||
+      (!ev.isComposing && (!ev.inputType || (ev.inputType === "insertText" && (ev.data == null || ev.data.length > 1))));
+    if (bulk && enabled()) {
+      if (onWarn && (inputEl.value.includes(":L$$") || detectSecrets(inputEl.value).length)) {
+        inputEl.value = prior;
+        ev.stopImmediatePropagation();
+        onWarn("Remove secrets and protected placeholders before saving a note.");
+        return;
+      }
+      if (!onWarn) {
+        const { text } = obfuscateDraftSecrets(inputEl.value);
+        if (text !== inputEl.value) inputEl.value = text;
+      }
+    }
+    if (onWarn) prior = inputEl.value;
     if (barEl) renderSecretBar(barEl, inputEl, onValueChange);
-  });
+  }, true);
 
   inputEl.addEventListener("paste", (ev) => {
-    const mode = typeof getMode === "function" ? getMode() : "auto";
-    if (!onWarn && mode === "off") return;
+    if (!enabled()) return;
     const rawClip =
       (ev && ev.clipboardData && typeof ev.clipboardData.getData === "function"
         ? ev.clipboardData.getData("text/plain") || ev.clipboardData.getData("text")

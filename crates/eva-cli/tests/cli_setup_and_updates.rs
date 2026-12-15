@@ -1356,8 +1356,10 @@ fn try_uses_only_sibling_programs_isolates_setup_and_keeps_data_when_startup_fai
         r#"#!/bin/sh
 [ "$1" = "--home" ] && [ "$2" = "$EVA_HOME" ] || exit 1
 [ "$HOME" = "$USERPROFILE" ] && [ "$EVA_STARTED_BY_EVA" = "1" ] || exit 1
+[ "$EVA_TRIAL" = "1" ] || exit 1
+[ "${#EVA_TRIAL_FILE_ID}" = "32" ] || exit 1
 [ -z "$EVA_API_BEARER_TOKEN" ] || exit 1
-printf 'ok' > "$HOME/checked"
+printf '%s' "$EVA_TRIAL_FILE_ID" > "$HOME/checked"
 printf 'untrusted child output\n'
 printf 'untrusted child error\n' >&2
 "#,
@@ -1374,8 +1376,9 @@ fn main() {
     assert_eq!(env::args().nth(2).unwrap(), env::var("EVA_HOME").unwrap());
     assert_eq!(env::var("HOME").unwrap(), env::var("USERPROFILE").unwrap());
     assert_eq!(env::var("EVA_STARTED_BY_EVA").unwrap(), "1");
+    assert_eq!(env::var("EVA_TRIAL").unwrap(), "1");
     assert!(env::var_os("EVA_API_BEARER_TOKEN").is_none());
-    fs::write(Path::new(&env::var("HOME").unwrap()).join("checked"), "ok").unwrap();
+    fs::write(Path::new(&env::var("HOME").unwrap()).join("checked"), env::var("EVA_TRIAL_FILE_ID").unwrap()).unwrap();
     println!("untrusted child output");
     eprintln!("untrusted child error");
 }
@@ -1395,7 +1398,10 @@ fn main() {
         .to_string_lossy()
         .starts_with("eva-try-"));
     assert!(trial.join("home/checked").is_file());
-    assert!(trial.join("work").is_dir());
+    let practice = trial.join("home").join("work");
+    assert!(practice.is_dir());
+    assert!(stdout.contains(&format!("Work folder in {}", practice.display())));
+    assert!(stdout.contains("without your saved projects, accounts or plugin settings"));
     let data = trial.join("data");
     let config: toml::Value = fs::read_to_string(data.join("eva.toml"))
         .unwrap()
@@ -1411,8 +1417,21 @@ fn main() {
         serde_json::from_slice(&fs::read(data.join("work-level.json")).unwrap()).unwrap();
     assert_eq!(level["level"], "safe");
     let generated = fs::read_to_string(data.join("secrets.env")).unwrap();
-    let token = generated.trim().split_once('=').unwrap().1;
-    assert!(!token.is_empty() && token != "synthetic-override");
+    let file_id = fs::read_to_string(trial.join("home/checked")).unwrap();
+    assert_eq!(file_id.len(), 32);
+    assert!(file_id
+        .bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')));
+    let mut lines = generated.lines();
+    let token = lines
+        .next()
+        .unwrap()
+        .strip_prefix("EVA_API_BEARER_TOKEN=")
+        .unwrap();
+    assert!(token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(lines.next() == Some(format!("# Eva trial {file_id}").as_str()));
+    assert!(lines.next().is_none());
+    assert!(!token.contains(&file_id) && !stdout.contains(&file_id) && !stderr.contains(&file_id));
     assert!(!stdout.contains(token) && !stderr.contains(token));
     assert_eq!(
         fs::read_to_string(&old_config).unwrap(),

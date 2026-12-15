@@ -6,15 +6,25 @@
 
 Keep the programs from the same download together. Use a separate terminal window from any other foreground Eva. From the unpacked folder, run `./bin/eva try` on macOS or Linux, or `.\bin\eva.exe try` in Windows PowerShell. If Eva is already on your path, `eva try` runs the matching installed programs with fresh trial data.
 
-Eva opens the real web interface on a free port at `127.0.0.1`. Leave the terminal open. To sign in, open the trial's `secrets.env` file at the path printed in the terminal. Paste only the value after the equals sign into that trial's sign-in page. Keep the file private.
+Eva opens the real web interface on a free port at `127.0.0.1`. Leave the terminal open. Choose **Sign in with trial file**, then select `secrets.env` at the **Trial sign-in file** path in that terminal. You can paste the path into the file chooser. On a Mac, press **Command+Shift+G** first.
+
+The browser checks that the file belongs to this trial before using its token to sign in. The file stays on this computer. If the file option is unavailable, open it privately and paste only the value after the equals sign on the first line. Keep the file private.
+
+The `?trial=1` in the printed address tells the page to show trial instructions. It contains no credentials. Eva keeps the trial sign-in in page memory. After reloading or signing out, use the same file while the trial is running. Your regular Eva sign-in stays separate.
 
 - **Choose your own browser** with `eva try --no-open`. Open the printed address, for example in a private window.
 - **Copy the token** with `eva try --copy-token` if you are at the computer and want to use the clipboard. Clipboard history and sync can keep a copy. Clear them after pasting. Eva never prints the token.
 - **Stop the trial** with **Ctrl+C** in that terminal. Close the browser tab when done. You can leave any other Eva running.
 
-Each invocation creates a separate folder in the system's temporary storage. On Windows, use a private local temporary folder because the trial inherits its permissions. The terminal prints the folder and the paths to its `data` and `work` subfolders. The trial keeps its own settings, sign-in token, chat history and workbench profile. It starts at Safe with no model selected and registers no startup service. Your normal Eva configuration and PATH stay unchanged.
+**Try a project.** On Windows, macOS and Linux, each launch creates a separate temporary home and prints a work folder inside it. Put a practice project in that folder, then add it under **Projects**. The browser accepts paths inside the trial home. Use a disposable copy because approved tools can change files and run with your computer user's permissions.
 
-Stopping the trial leaves its files in place. The operating system can clear temporary storage, so save work you want to keep. This is a separate profile running as your usual computer user. Choose a practice folder if you want to keep changes away from your own projects.
+**What stays separate.** A trial starts at Safe with no selected model. It does not import your normal Eva projects, model accounts, plugin settings or conversations. It registers no startup service and leaves your normal configuration and PATH unchanged. On Windows, choose a private local temporary folder because the trial inherits its permissions.
+
+If a launcher offers **Trial safety**, a change there applies to that whole trial. **Balanced** unlocks the other Work trust modes. Reopen Work and check the selected mode before starting. The browser can lower the safety level. A plain `eva level` command in another terminal normally targets your regular installation.
+
+**Keep your work.** Stopping leaves the trial folder in place, including its private sign-in token and history under `data`. The next trial starts fresh. Temporary storage can be cleared, so save the project files you want to keep in a regular folder. Keep the token and data private.
+
+For ongoing work, open your usual Eva installation or use the normal setup below. A regular installation reuses the same Eva data folder across launches, retaining its settings, saved project list, account connections, plugin permissions and conversations. Add the saved project folder there. Credentials you entered for a trial stay separate.
 
 ## What `eva setup` does step by step
 
@@ -49,9 +59,9 @@ How much may Eva do on this computer without asking?
   2. Balanced — Eva works, and stops at risky steps.
      Workers edit files and run commands in the work copy without asking. A run stops
      and asks at risky steps: deleting outside it, force-pushing, installing, admin.
-  3. Turbo — Eva never asks.
-     Workers run any command your account can run, including deleting files anywhere,
-     with no question and no stop. Only for a computer you can afford to lose.
+  3. Turbo — Workers can change or delete files without asking.
+     Workers can run any command as you. Use only a spare machine or a container.
+     Work sessions and Chat still follow their own approval rules.
 You can change this later with `eva level`.
 Choose 1, 2 or 3 [1]:
 ```

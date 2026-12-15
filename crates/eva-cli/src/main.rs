@@ -7,6 +7,7 @@ mod daemon_client;
 mod engines_cmd;
 mod factory_cmd;
 mod freehand_cmd;
+mod vendor_mcp;
 mod harness_cmd;
 mod history_cmd;
 mod import_cmd;
@@ -1170,8 +1171,8 @@ fn check_work_level(data_dir: &Path) -> DoctorRow {
             WORK_LEVEL_CHECK_ID,
             title,
             DoctorStatus::Warn,
-            "Turbo: Eva never asks before changing or deleting anything on this computer.",
-            "Keep Turbo for a spare machine or a container; lower it with: eva level balanced",
+            format!("Turbo: {}", c.level.tagline()),
+            "Use Turbo only on a spare machine or a container. To lower it, run eva level balanced.",
         ),
         Ok(c) => DoctorRow::ok(
             WORK_LEVEL_CHECK_ID,

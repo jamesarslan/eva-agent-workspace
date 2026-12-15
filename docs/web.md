@@ -27,7 +27,7 @@ Opening a link from `eva connect` shows the same page with one button, **Connect
 
 ## First steps
 
-1. **Connect model** opens Models. Add a provider, use an existing agent sign-in or connect a local model. You can keep several named accounts.
+1. **Connect model** opens the provider picker on a fresh setup. If you have an account, choose **Manage accounts**. Add a provider, link an agent sign-in or use a local model. **Back to setup** returns you to the guide.
 2. **Choose an agent** sets the starting choice. For a shared API account and approved plugins, choose OMP or Pi in Chat. Review which tools you want to share under **Browse plugins**. You can skip this step.
 3. Choose **Chat** for a conversation or **Work** for a longer coding session when the agent supports it. **Choose folder** opens the picker. Select an existing folder or choose **New folder**, give it a name and choose **Create project**. You can also choose **Chat without a folder**.
 4. Check the agent, account and folder before sending. A starter fills a draft. You decide when to send it.
@@ -54,7 +54,7 @@ Choose a conversation or start a new one. Use the controls under the message to 
 
 Pending run approvals appear inline at the top with a summary and **Approve** / **Deny** buttons. When a harness chat turn asks to run a command or use an unapproved plugin tool, an inline approval card appears inside the chat (see [Safety](safety.md)). Repeatable tools (plugin calls, concrete non-shell commands such as `cargo`, file writes/edits, and sending files) also show **Allow for this chat**, which approves that tool type for the rest of the current chat thread only; when any session allowance is active, a compact chip in Chat lets you review and reset it in one click. When a card asks to start a Workbench run, it also has a **Folder** and an **Agent** choice, set to what Eva picked: change either before **Approve**, and the run starts there with that agent. The server checks both and refuses a folder runs may not start in or an agent that is not installed, in plain words, without deciding anything. Under **Antigravity only** the agent cannot be changed and the card says so (see [Who does the work](who-does-the-work.md#changing-the-folder-or-the-agent-before-you-approve)). When an answer comes from a read-only backup model or another lane, a plain-language note appears under the answer explaining what happened. It follows your system appearance by default and supports light and dark themes.
 
-For a second account, open **Models → Agent sign-ins → Add profile**. Pick the agent and account below a draft. If you change either in an existing chat, review who will receive its history before choosing **Share and send**. **Cancel** keeps the draft. [Set up a profile](agent-sign-ins.md) or start a new chat for a separate conversation.
+For a second account, open **Models → Agent sign-ins → Add sign-in**. Pick the agent and account below a draft. If you change either in an existing chat, review who will receive its history before choosing **Share and send**. **Cancel** keeps the draft. [Set up a profile](agent-sign-ins.md) or start a new chat for a separate conversation.
 
 ### Interactive questions and inline images
 
@@ -89,17 +89,25 @@ The **Work** view (`#/work`, health feature `work_sessions`) replaces manual tmu
 
 ![Work shows two pending requests and a running task beside the project list](images/work.png)
 
-At the Work and Build interface levels, expand **System tools** for Packs, Plugins, Models, Machines and This computer. A direct link opens the group for you. At the Essentials level, Models stays visible on its own.
+In **Essentials**, choose **Plugins** or **Models** directly in the sidebar. With **All tools** or **Everything**, expand **System tools** for Packs, Plugins, Models, Machines and This computer. A direct link opens the group for you. At the Essentials level, Models stays visible on its own.
 
 ## Watch factory
 
 Open **Watch factory** from Work, Runs or Plugins, or type `/watch-factory` in Chat. **Demo** walks through a sample bug from the first question to a human checkpoint. It sends nothing to running agents.
 
-In **Live**, choose a project and select a session. The overview shows the number in each state. Select **Needs you** to see outstanding requests, or **All** to remove the state filter. You can also filter by source, folder, task or agent. **New task** opens the Work launcher with your brief ready to review.
+To follow a specific agent, select **Live stats** in its Work preview. Watch opens that session’s readings and conversation, even with other agents running in the same project. If the session is missing or filtered out, choose another session or clear the filters. **Open in Work** takes you back to the selected conversation.
+
+In **Live**, choose a project. A single Work session opens directly. For several sessions, the overview shows the number in each state. Select **Needs you** to see outstanding requests, or **All** to remove the state filter. You can filter by source, folder, task or agent. **New task** opens the Work launcher with your brief ready to review. Expand **Folder and tools** to see the full path and project shortcuts.
+
+In **Build → Factories**, **Watch** on a local factory opens the saved project with that exact folder. If Eva cannot identify a single project, add or restore the folder in Work. A matching name on another computer cannot select a local project. Choose the **Watch** tab directly to browse other local projects.
 
 Work sessions started from a folder appear under the nearest registered project. If an active agent reports a task list, its row shows the completed count and current task. You can search for the current task by name. When the turn ends, the count disappears.
 
-Select **CPU**, **Memory** or **GPU** to sort by the highest reading. Select the same heading again to restore the usual order. The selected session shows the process ID, process count and sample time. While Watch stays open, it keeps up to 20 readings in this tab for each monitored process or process tree. A dash means no reading was available. A measured zero appears as zero.
+Select **CPU**, **Memory** or **GPU** to sort by the highest reading. Select the same heading again to restore the usual order. When Work sessions share a title, Watch adds the measured process ID beside each matching title. Search for a number or enter `PID 123` to find that process.
+
+Select a session to see its process ID and count. Expand **How readings work** for the sample time, chart interval and the share used by child processes when available. The totals already include that share. Watch keeps up to 20 readings in this tab. The chart starts over when Work starts a new process, even if the operating system reuses its ID. A dash or **No data** means a reading was unavailable. A measured zero appears as zero.
+
+**Session age** uses the clock on the computer running Eva and includes idle time since Work created the session. For an ended session, **Session span** stops at the recorded end time. For OMP, the token count and cost estimate cover only the latest model step in the recent activity. OMP can return zero when the model sends no accounting data. In that case Watch shows **Cost unavailable**. Check your provider for the billed total.
 
 On macOS and Linux, Watch can measure a local agent started by Work or found in the selected project. It includes local child processes owned by the same user. A nested agent listed separately gets its own readings. CPU comes from `ps` and can exceed 100% across cores. On Linux it is an average over each process’s lifetime. Memory sums resident sizes, so shared pages may count more than once. On supported Linux systems, GPU shows the highest compute utilization that `nvidia-smi pmon` reported for one process on one device. Shared model servers, remote inference, saved sessions and runs without a verified process have no separate readings.
 
@@ -204,7 +212,7 @@ Use **Agent sign-ins** to link an existing agent on this computer or create anot
 
 Choose **Add account or provider** for OpenRouter or an OpenAI-compatible server. Set the model and reasoning effort, then choose **Use by default with compatible agents** to reuse the connection. In Chat, Eva Native, OMP and Pi can use a shared API account. In Work, choose Eva Native, OMP or FreeHand where available. A vendor sign-in stays with the corresponding agent. To connect a second account or use a key file, see [Model connections](model-connections.md).
 
-The Models view shows which local model Eva recommends for this computer's memory and backend, along with the estimated memory usage and context window. Below the recommendation, it lists catalog models and whether each file is already on disk. At Work and Build, **Who answers** has a **Change the order** link that opens the model order in Settings when the server can change it.
+Each saved connection has one row. **Make default** selects the account for new conversations. Check the choice for each agent under **Agents & Defaults**. **Local Models & Engines** includes the hardware recommendation, estimated memory use and local downloads.
 
 ![Models view](images/models.png)
 
@@ -240,11 +248,17 @@ The Plugins view displays available service plugins grouped by purpose (such as 
 
 ## Folder memory
 
+See [Memory and long chats](memory.md) for what Eva keeps between turns, when a summary is used and how to review or clear a note.
+
 In **Settings → Memory**, choose **Add folder** and select the computer and folder. Turn on **Use notes for this folder**. Save a short note such as “Use the green finish.” In a new chat for that project, ask “Which finish should I use?” Try the same question in a sibling project to check the boundary. An enabled **All projects** note is shared by design. A paired computer's path has its own entry on the Eva host. This picker does not sync notes between installations.
 
 **Save marked decisions** is a separate opt-in. Start the first line of your own message with `Decision:`, `Constraint:`, `Procedure:` or `Lesson:`. Keep the note to 400 characters or fewer. Eva skips duplicates and suspected secrets, and limits automatically saved notes to 100 per location. It makes no extra model call for this. You can opt into empty folder memory for new projects separately. Existing folder preferences stay in place.
 
-Notes stay in the local database. Relevant notes can be included in the prompt your model receives. Switching off a location stops future lookups there. Already shared conversations keep their earlier contents. Manual compaction of the default conversation is separate and does not summarize named project chats.
+Notes stay in the local database. For each Chat question and the first regular Work message, Eva searches saved notes locally. A short prompt of up to 1,200 characters can go to the model. Eva alternates between the enabled folder and **All projects**, putting matches for the current request first in each location. A note with more negative than positive ratings stays out of that prompt.
+
+Switching off a location stops future lookups there. Already shared conversations keep their earlier contents.
+
+Manual compaction summarizes recent messages from one agent’s default conversation. Only that conversation uses its summaries automatically. Named chats and projects keep their own history. Explicit archive search can still find the summaries, and imported reference material remains shared.
 
 ## Settings
 

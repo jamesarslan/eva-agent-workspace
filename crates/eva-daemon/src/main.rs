@@ -322,6 +322,7 @@ fn serve_app_asset(st: &AppState, headers: &HeaderMap, path: &str) -> Response {
         (header::CONTENT_TYPE, item.content_type),
         (header::CONTENT_SECURITY_POLICY, eva_web::CSP),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::REFERRER_POLICY, "no-referrer"),
         (header::CACHE_CONTROL, cache),
     ];
     if is_html {
@@ -356,6 +357,7 @@ async fn api_health(State(st): State<AppState>) -> Json<Value> {
         "cf_access_enforced": !st.cfg.server.cf_access_allowed_emails.is_empty(),
         "bearer_auth_enforced": bearer_enforced,
         "features": health_features(st.local_socket, &st.cfg),
+        "provider_presets": local::provider_presets(),
         "templates": true,
         "sessions": true,
         "custom_mcp": true,
@@ -366,6 +368,16 @@ async fn api_health(State(st): State<AppState>) -> Json<Value> {
     });
     if !bearer_enforced {
         body["sign_in"] = json!("not set up");
+    } else if st.cfg.server.bind.starts_with("127.0.0.1:")
+        && std::env::var_os("EVA_TRIAL").is_some_and(|v| v == "1")
+    {
+        body["trial"] = json!(true);
+        // A public marker for the file picker. It never authenticates a request.
+        if let Ok(id) = std::env::var("EVA_TRIAL_FILE_ID") {
+            if id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')) {
+                body["trial_file_id"] = json!(id);
+            }
+        }
     }
     Json(body)
 }
@@ -417,6 +429,13 @@ fn health_features(local_socket: bool, cfg: &EvaConfig) -> Vec<&'static str> {
     f.push("mcp_server");
     f.push("plugin_crud");
     f.push("plugin_sharing_batch");
+    f.push("chat_plugin_scope");
+    f.push("memory_consolidation");
+    f.push("openrouter_models");
+    f.push("plugin_project_access");
+    f.push("omp_work_plugins");
+    #[cfg(unix)]
+    f.push("pi_chat_signin");
     f.push("session_tool_allows");
     f.push("work_sessions");
     f.push("model_connections");
@@ -877,7 +896,7 @@ async fn api_chat_dot(
         Err(e) if e == db::CHAT_CHANGED => {
             (StatusCode::CONFLICT, Json(json!({ "code": "chat_changed", "error": e }))).into_response()
         }
-        Err(e) if e == chat_route::REVIEW || e == chat_route::TOO_LONG => {
+        Err(e) if e == chat_route::REVIEW || e == chat_route::TOO_LONG || e == chat_route::PLUGIN_REVIEW => {
             (StatusCode::CONFLICT, Json(json!({ "code": "chat_route", "error": e }))).into_response()
         }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
@@ -1104,7 +1123,7 @@ async fn api_chat_dot_stream(
                 sse_event("reply", &payload)
             }
             Err(e) if e == db::CHAT_CHANGED => sse_event("error", &json!({ "code": "chat_changed", "error": e })),
-            Err(e) if e == chat_route::REVIEW || e == chat_route::TOO_LONG => sse_event("error", &json!({ "code": "chat_route", "error": e })),
+            Err(e) if e == chat_route::REVIEW || e == chat_route::TOO_LONG || e == chat_route::PLUGIN_REVIEW => sse_event("error", &json!({ "code": "chat_route", "error": e })),
             Err(e) => sse_event("error", &json!({ "error": e })),
         };
         let _ = tx.send(terminal);
@@ -1838,6 +1857,12 @@ async fn main() {
             std::process::exit(2);
         }
     };
+    // A package version check must not open settings, create a database,
+    // bind a port or start background work.
+    if matches!(args.as_slice(), [flag] if matches!(flag.as_str(), "--version" | "-V")) {
+        println!("eva-d {VERSION}");
+        return;
+    }
     if let Some(dir) = home_override {
         config::set_home_override(dir);
     }
@@ -2335,6 +2360,7 @@ mod tests {
             turn_outcome: None,
             route_engine: None,
             route_profile: None,
+            route_plugins: None,
             sender: "assistant".into(),
             model_used: "vertex/gemini-4-hydrogen".into(),
             content: "pong".into(),

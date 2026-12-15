@@ -673,6 +673,168 @@ fn chat_starts_plugin_lazily_and_handles_yes_no_and_always_answers() {
 }
 
 #[test]
+fn github_cli_stdio_server_rechecks_the_profile_before_each_read() {
+    use eva_plugins::github::SUMMARY;
+    let scratch = ScratchDir::new("github-cli");
+    let profile = scratch.home();
+    write_executable(&scratch.workspace().join("gh"), "#!/bin/sh\nexit 1\n");
+    fs::write(profile.join("signed-in"), "fixture").unwrap();
+    write_executable(
+        &scratch.bin().join("gh"),
+        r#"#!/bin/sh
+[ -f "$HOME/signed-in" ] || exit 1
+[ -z "$GH_TOKEN$GITHUB_TOKEN$GH_CONFIG_DIR$GH_HOST$EVA_INTERNAL_GITHUB_PROFILE" ] || exit 2
+echo "private diagnostic" >&2
+case "$1" in
+  auth)
+    [ "$2" = "status" ] || exit 3
+    login=demo-user
+    [ ! -e "$HOME/changed" ] || login=other-user
+    printf '[{"login":"%s","active":true,"state":"success"}]\n' "$login"
+    ;;
+  api)
+    [ "$4" = "graphql" ] && [ "$8" = "owner=demo-org" ] && [ "${10}" = "name=demo-repo" ] || exit 4
+    case "$6" in *isArchived*) : > "$HOME/changed" ;; esac
+    echo '{"data":{"viewer":{"login":"demo-user"},"repository":{"nameWithOwner":"demo-org/demo-repo","isPrivate":true,"isArchived":false}}}'
+    ;;
+  *) exit 5 ;;
+esac
+"#,
+    );
+    let mut child = eva_command(&["mcp", "github"], &scratch)
+        .current_dir(scratch.workspace())
+        .env(
+            "PATH",
+            std::env::join_paths([scratch.workspace().canonicalize().unwrap(), scratch.bin()])
+                .unwrap(),
+        )
+        .env("EVA_GITHUB_LOGIN", "demo-user")
+        .env("EVA_GITHUB_REPOSITORY", "demo-org/demo-repo")
+        .env("GH_CONFIG_DIR", scratch.workspace())
+        .env("GH_TOKEN", "ignored")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for (index, (method, params)) in [
+        ("tools/list", json!({})),
+        (
+            "tools/call",
+            json!({"name":SUMMARY,"arguments":{"repository":"other"}}),
+        ),
+        ("tools/call", json!({"name":SUMMARY,"arguments":{}})),
+        ("tools/call", json!({"name":SUMMARY,"arguments":{}})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc":"2.0","id":index+1,"method":method,"params":params})
+        )
+        .unwrap();
+    }
+    drop(input);
+    let output = wait_child_with_timeout(child, DEFAULT_CMD_TIMEOUT);
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success() && !text.contains("private diagnostic"));
+    let replies: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 4);
+    let listed = replies[0]["result"]["tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("List failed: {}", replies[0]));
+    assert_eq!(listed.len(), 3);
+    assert_eq!(listed[0]["name"], SUMMARY);
+    assert_eq!(listed[0]["annotations"]["readOnlyHint"], true);
+    assert_eq!(replies[1]["result"]["isError"], true);
+    let result: Value =
+        serde_json::from_str(replies[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(result["private"], true);
+    assert_eq!(replies[3]["result"]["isError"], true);
+    assert!(!replies[3].to_string().contains("other-user"));
+}
+
+#[test]
+fn notion_cli_stdio_server_uses_only_the_saved_workspace_and_safe_page_reads() {
+    let scratch = ScratchDir::new("notion-cli");
+    write_executable(
+        &scratch.bin().join("ntn"),
+        r#"#!/bin/sh
+[ "$PWD" = "/" ] && [ "$NOTION_KEYRING" = "1" ] || exit 1
+[ -z "$NOTION_API_TOKEN$NOTION_TOKEN$NOTION_HOME$NOTION_WORKERS_CONFIG_FILE$NOTION_ENV" ] || exit 2
+[ "$NOTION_WORKSPACE_ID" = "10000000-0000-4000-8000-000000000001" ] || exit 3
+[ "$1" = "api" ] && [ "$3" = "-X" ] && [ "$4" = "GET" ] || exit 4
+[ "$5" = "--notion-version" ] && [ "$6" = "2026-03-11" ] || exit 5
+case "$2" in
+  v1/users/me)
+    echo '{"object":"user","id":"20000000-0000-4000-8000-000000000002","type":"bot","bot":{"workspace_id":"10000000-0000-4000-8000-000000000001"}}'
+    ;;
+  v1/pages/30000000-0000-4000-8000-000000000003)
+    echo '{"object":"page","id":"30000000-0000-4000-8000-000000000003","last_edited_time":"2026-03-11T00:00:00Z","url":"https://example.com/hidden"}'
+    ;;
+  v1/blocks/30000000-0000-4000-8000-000000000003/children)
+    [ "$7" = "page_size==10" ] || exit 6
+    echo '{"object":"list","results":[{"object":"block","type":"paragraph","parent":{"type":"page_id","page_id":"30000000-0000-4000-8000-000000000003"},"paragraph":{"rich_text":[{"type":"text","plain_text":"Demo excerpt"}]}}],"has_more":false}'
+    ;;
+  *) exit 7 ;;
+esac
+"#,
+    );
+    let mut child = eva_command(&["mcp", "notion"], &scratch)
+        .current_dir(scratch.workspace())
+        .env(
+            "EVA_NOTION_WORKSPACE",
+            "10000000-0000-4000-8000-000000000001",
+        )
+        .env(
+            "EVA_NOTION_CONNECTION",
+            "20000000-0000-4000-8000-000000000002",
+        )
+        .env("EVA_NOTION_PAGE", "30000000-0000-4000-8000-000000000003")
+        .env("NOTION_HOME", scratch.workspace())
+        .env("NOTION_API_TOKEN", "ignored")
+        .env("NOTION_WORKSPACE_ID", "other")
+        .env("NOTION_WORKERS_CONFIG_FILE", "workers.json")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})
+    )
+    .unwrap();
+    writeln!(input, "{}", json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"notion_page_excerpt","arguments":{}}})).unwrap();
+    drop(input);
+    let output = wait_child_with_timeout(child, DEFAULT_CMD_TIMEOUT);
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success() && !text.contains("hidden"));
+    let replies: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 2);
+    let tools = replies[0]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 2);
+    assert!(tools
+        .iter()
+        .all(|tool| tool["annotations"]["readOnlyHint"] == true));
+    assert!(replies[1]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Demo excerpt"));
+}
+
+#[test]
 fn plugins_only_exact_account_filters_names_and_honors_live_revocation() {
     exercise_chat_server("--plugins-only");
 }

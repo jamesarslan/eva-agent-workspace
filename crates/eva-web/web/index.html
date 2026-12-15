@@ -321,7 +321,7 @@
             <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-packs"></use></svg>
             <span class="nav-label">Packs</span>
           </a>
-          <a class="nav" id="nav-plugins" href="#/plugins" data-route="plugins" data-level="work">
+          <a class="nav" id="nav-plugins" href="#/plugins" data-route="plugins" data-level="chat">
             <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-plugins"></use></svg>
             <span class="nav-label">Plugins</span>
           </a>
@@ -436,10 +436,13 @@
             </svg>
             <h1 id="signin-title" tabindex="-1">Sign in to Eva</h1>
             <p class="lede" id="signin-lede">
-              The access token is a secret key that lets this browser talk to your Eva server.
-              Run the command below in a terminal on that computer to copy it.
+              On the computer running Eva, run this command in Terminal or PowerShell. It copies your private token.
             </p>
-            <div id="signin-cmd-host" class="signin-cmd"></div>
+            <div id="signin-cmd-host" class="signin-cmd" data-command="eva setup token --copy"></div>
+            <div class="field" id="signin-trial-file" hidden>
+              <button class="btn primary" type="button" id="signin-choose-file">Sign in with trial file</button>
+              <input type="file" id="signin-private-file" aria-label="Select trial sign-in file" autocomplete="off" accept=".env" hidden />
+            </div>
             <div id="signin-error" class="field" hidden></div>
             <form id="signin-form" novalidate>
               <div class="field signin-pair-card" id="signin-pair-card" hidden>
@@ -471,20 +474,20 @@
                     Show
                   </button>
                 </div>
-                <small class="hint">
-                  Run <code>eva setup token --copy</code> in PowerShell (Windows) or Terminal (macOS / Linux) on your Eva computer, then paste it here.
+                <small class="hint" id="signin-token-hint">
+                  Paste the token here. Keep it out of chats and screenshots.
                 </small>
                 <small class="hint" id="signin-connect-hint">
-                  On another computer? Run <code>eva connect</code> on your Eva computer and open the link it prints in this browser, or paste the link or its one-time code here.
+                  On another device? Run <code>eva connect</code> on Eva’s computer and use the link or one-time code here.
                 </small>
               </div>
-              <div class="field signin-remember-field">
+              <div class="field signin-remember-field" id="signin-remember-field">
                 <label class="signin-remember-row" for="signin-remember">
                   <input id="signin-remember" name="remember" type="checkbox" />
                   <span>Stay signed in on this browser</span>
                 </label>
                 <small class="hint" id="signin-remember-hint">
-                  Checked by default only on this computer. Uncheck on shared or remote browsers to clear the token when you close this tab.
+                  On a shared computer, uncheck this to sign out when the tab closes.
                 </small>
               </div>
               <div class="actions">
@@ -559,7 +562,7 @@
             <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-packs"></use></svg>
             <span class="nav-label">Packs</span>
           </a>
-          <a class="nav" id="more-plugins" href="#/plugins" data-route="plugins" data-level="work">
+          <a class="nav" id="more-plugins" href="#/plugins" data-route="plugins" data-level="chat">
             <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-plugins"></use></svg>
             <span class="nav-label">Plugins</span>
           </a>

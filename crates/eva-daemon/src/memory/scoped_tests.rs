@@ -5,6 +5,9 @@ use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+#[path = "consolidation_tests.rs"]
+mod consolidation_tests;
+
 struct Home(PathBuf);
 
 impl Home {
@@ -156,6 +159,149 @@ fn project(db: &EvaDb, folder: &Path) -> String {
         .id
 }
 
+#[cfg(unix)]
+#[test]
+fn automatic_compaction_recall_stays_with_the_original_default_chat() {
+    let home = Home::new();
+    let db = home.open();
+    let named = db.create_thread("eva", "Demo").unwrap().id;
+    let folder = project(&db, &home.folder("lanterns"));
+    let capture = home.0.join("prompt.txt");
+    let script = home.0.join("fixture.sh");
+    fs::write(&script, r#"set -eu
+cat > "$1"
+if grep -q 'telegraphic memory compactor' "$1"; then
+    echo 'Lantern DefaultMarker'
+else
+    echo 'Fixture answer'
+fi
+"#).unwrap();
+    let mut cfg = EvaConfig::default();
+    cfg.lanes.push(serde_json::from_value(json!({
+        "id":"fixture", "kind":"cli", "bin":"/bin/sh", "args":[script, capture]
+    })).unwrap());
+    for i in 0..4 {
+        db.append_message("eva", "user", "", &format!("Default question {i}")).unwrap();
+    }
+    db.append_message_in_thread("eva", &folder, "user", "", "ProjectOnly").unwrap();
+    db.append_message("eva", "tool", "", "RawInternalOutput").unwrap();
+    db.append_message("eva", "system", "", "BackgroundInstructions").unwrap();
+    let summary = compact_dot_history_lanes(&cfg.effective_lanes(), &db, "eva").unwrap();
+    assert_eq!(summary, "Lantern DefaultMarker");
+    let input = fs::read_to_string(&capture).unwrap();
+    assert!(input.contains("Default question 3") && !input.contains("ProjectOnly"));
+    assert!(!input.contains("RawInternalOutput") && !input.contains("BackgroundInstructions"));
+    db.append_archive("compactor", "chat:forge:demo", "Lantern ForgeMarker").unwrap();
+    db.append_archive("import", "reference", "Lantern SharedMarker").unwrap();
+    drop(db);
+
+    let db = home.open();
+    for (dot, thread) in [("eva", folder.as_str()), ("eva", &named), ("forge", ""), ("eva", "")] {
+        let (reply, _) = crate::agent::run_dot_turn_in_thread(
+            &cfg, &db, dot, thread, "local-owner", "Lantern",
+        ).unwrap();
+        assert_eq!(reply.content, "Fixture answer");
+        let prompt = fs::read_to_string(&capture).unwrap();
+        assert!(prompt.contains("SharedMarker"));
+        assert_eq!(prompt.contains("DefaultMarker"), dot == "eva" && thread.is_empty());
+        assert_eq!(prompt.contains("ForgeMarker"), dot == "forge" && thread.is_empty());
+    }
+    assert_eq!(db.search_archive("lantern", 10).unwrap().len(), 3);
+}
+
+#[test]
+fn archive_prompt_filters_other_chats_before_ranking_or_recent_limits() {
+    let home = Home::new();
+    let db = home.open();
+    db.append_archive("distiller", "guide", "Lantern shared").unwrap();
+    db.append_archive("compactor", "chat:eva:demo", "Lantern own").unwrap();
+    for id in ["eva-extra", "eva:other", "forge", "scout"] {
+        db.append_archive("compactor", &format!("chat:{id}:demo"), "Lantern").unwrap();
+    }
+    for query in ["?", "lantern"] {
+        let own = db.chat_archive("eva", "", query);
+        assert_eq!(own.len(), 2);
+        assert!(own.iter().any(|entry| entry.summary == "Lantern own"));
+        let named = db.chat_archive("eva", "design", query);
+        assert_eq!(named.len(), 1);
+        assert_eq!(named[0].summary, "Lantern shared");
+        assert_eq!(db.search_archive(query, 10).unwrap().len(), 6);
+    }
+}
+
+#[test]
+fn older_marked_notes_resurface_only_for_their_enabled_project_after_restart() {
+    let home = Home::new();
+    let local = home.folder("lanterns");
+    let sibling = home.folder("sibling");
+    let db = home.open();
+    let first = project(&db, &local);
+    let second = project(&db, &sibling);
+    db.set_memory_plugin_config(&MemoryPluginConfig {
+        global_memory_enabled: true,
+        ..Default::default()
+    }).unwrap();
+    let folder = db.bind_memory_scope(local.to_str(), None, true, true).unwrap();
+    let other = db.bind_memory_scope(sibling.to_str(), None, true, true).unwrap();
+    let paired = format!("paired-box:{}", local.display());
+    let remote = db.bind_memory_scope(Some(&paired), None, true, true).unwrap();
+    assert!(db.remember_marked_line(Some(&local), "Decision: Lantern finish is jade\nPrivate draft").unwrap());
+    save_note(&db, &other.id, "Lantern finish is teal");
+    save_note(&db, &remote.id, "Lantern finish is amber");
+    save_note(&db, "global", "Lantern sizes use millimetres");
+    for i in 1..100 {
+        assert!(db.remember_marked_line(Some(&local), &format!("Lesson: Sketch {i}")).unwrap());
+        save_note(&db, "global", &format!("Draft {i}"));
+    }
+    assert!(!db.remember_marked_line(Some(&local), "Lesson: Over the limit").unwrap());
+    drop(db);
+
+    let db = home.open();
+    let cfg = EvaConfig::default();
+    let question = "Which lantern finish and sizes?";
+    let recall = |thread: &str| db.memory_for_chat(&cfg, "local-owner", thread, question).unwrap();
+    assert!(!db.render_scoped_memory_context(Some(&local)).unwrap().contains("jade"));
+    let block = recall(&first);
+    assert_eq!(block.matches("jade").count(), 1);
+    assert!(block.contains("millimetres") && block.chars().count() <= MAX_SCOPED_CONTEXT_CHARS);
+    for absent in ["amber", "teal", "Private draft", "Over the limit", question] {
+        assert!(!block.contains(absent));
+    }
+    assert!(recall(&second).contains("teal") && !recall(&second).contains("jade"));
+    assert!(db.memory_for_chat(&cfg, "other", &first, question).is_none());
+    assert!(!db.render_scoped_for_request(Some(&local), "lantern :L$$").unwrap().contains("jade"));
+    let entry = db.recall_scoped_memories(Some(&folder.id), None, Some("jade"), 1).unwrap().remove(0);
+    db.rate_scoped_memory(&entry.id, false).unwrap();
+    assert!(!recall(&first).contains("jade"));
+    db.bind_memory_scope(local.to_str(), None, false, true).unwrap();
+    let shared = recall(&first);
+    assert!(shared.contains("millimetres") && !shared.contains("Sketch"));
+    db.set_memory_plugin_config(&MemoryPluginConfig::default()).unwrap();
+    assert!(db.memory_for_chat(&cfg, "local-owner", &first, question).is_none());
+}
+
+#[test]
+fn crowded_folder_context_keeps_enabled_shared_notes_within_the_same_budget() {
+    let home = Home::new();
+    let local = home.folder("lanterns");
+    let db = home.open();
+    db.set_memory_plugin_config(&MemoryPluginConfig {
+        global_memory_enabled: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let folder = db.bind_memory_scope(local.to_str(), None, true, true).unwrap();
+    save_note(&db, "global", "Use millimetres");
+    for i in 0..10 {
+        save_note(&db, &folder.id, &format!("Draft {i} {}", "å".repeat(900)));
+    }
+    let block = db.render_scoped_memory_context(Some(&local)).unwrap();
+    assert!(block.contains("Draft 9"));
+    assert!(block.contains("Use millimetres"));
+    assert!(block.chars().count() <= MAX_SCOPED_CONTEXT_CHARS);
+    assert!(block.ends_with("</eva_scoped_memory>"));
+}
+
 async fn serve(app: Router) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -234,7 +380,7 @@ async fn folder_memory_and_manual_compaction_stay_separate_across_daemon_restart
     let scope = db.bind_memory_scope(a.to_str(), None, true, true).unwrap();
     save_note(&db, &scope.id, "FirstFolderMarker");
     assert!(db
-        .memory_for_chat(&EvaConfig::default(), "other", &first)
+        .memory_for_chat(&EvaConfig::default(), "other", &first, "draft")
         .is_none());
     let paired = db
         .bind_memory_scope(Some("paired-box:/project"), None, true, false)

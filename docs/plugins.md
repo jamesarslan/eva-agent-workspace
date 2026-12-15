@@ -1,6 +1,36 @@
 # Plugins
 
-Plugins connect Eva to external services that speak the Model Context Protocol (MCP). You add named accounts with `eva plugins`, choose which tools may run without asking, and attach those accounts in terminal chats (`eva chat`, `eva run`) or daemon chats (`eva-d`).
+Plugins connect Eva to services that use the Model Context Protocol (MCP). In **Plugins → Quick setup**, choose a task and check the requirements on the computer running Eva. Choose **Install & connect** for a new [local adapter](#installing-a-local-adapter) or **Save & Connect** for a hosted service or an installed adapter. New accounts start with sharing off. A successful connection lists the available tools. To check a specific page or file, share the tools you need and ask the agent to read it.
+
+| Quick setup | What you need | First task |
+|---|---|---|
+| **Web search** · Exa | Internet access. No key or installation. | [Find a public page](#free-web-search) with `web_search_exa`. |
+| **Browse pages** · Playwright | Node.js with npm, plus [a system browser](#browser-tests-for-a-local-app) or [a private headless browser](#installing-a-private-headless-browser). | Open a page you control and read its title. |
+| **3D scenes** · Blender | uv, Git and Python 3.10 or newer (3.12+ on Windows ARM64). See [Blender](#blender) for Intel Macs and scene tools. | Inspect a saved `.blend` file. |
+| **Read sites** · Firecrawl | Choose [Firecrawl Local](#firecrawl-local) on a Mac or Linux host with Rust and a C compiler, or use a [hosted reader](#free-web-search). | Read a public page as Markdown. |
+
+Use an existing CLI sign-in to [check one GitHub repository](#github-cli-for-one-repository) or [read one Notion page](#notion-cli-for-one-page). Review who can use an account in [Chat access](#managing-plugins-in-the-web-interface). [OMP Work](#using-selected-tools-in-omp-work) also requires a connected project and an explicit choice of tools for each session.
+
+## Installing a local adapter
+
+The adapter is the program Eva starts to use a tool on your computer. **Install & connect** downloads it on the computer running Eva. Choose a browser separately or install Blender for scene tools. Exa and the hosted Firecrawl options need no local adapter.
+
+| Adapter | What Eva installs |
+|---|---|
+| Playwright | `@playwright/mcp@0.0.86` and its locked dependencies |
+| Chrome DevTools | `chrome-devtools-mcp@1.13.0` |
+| Blender | Blender Lab’s `v1.0.3` source at commit `2cea8d566dde07fbac28a61d698909d69724e853` and a private Python environment |
+| Firecrawl Local | [`firecrawl-local` 0.1.1](https://crates.io/crates/firecrawl-local/0.1.1) built with Cargo and the package’s locked dependencies |
+
+The first install needs internet access. Eva runs [npm ci](https://docs.npmjs.com/cli/v11/commands/npm-ci/) with package locks and install scripts disabled for the two browser adapters. For Blender it uses [uv tool install](https://docs.astral.sh/uv/concepts/tools/) with pinned dependencies, Git and an existing Python interpreter. The installer uses a private working folder and ignores your project and user package settings.
+
+Eva saves the adapter under `plugin-adapters` in its data folder. Accounts for the same service in that Eva home share the files and keep separate permissions. Later launches can list tools offline without npm, uv or Git. Browser adapters still need Node.js. Blender needs the installed Python interpreter. Browsing remote pages and using hosted services still require a network connection.
+
+If installation fails, Eva leaves the new account unsaved. Check the prerequisites on the computer running Eva, restart Eva if you changed its PATH, and retry.
+
+- **Existing account** — Open the plugin and choose **Install adapter**. Accounts and CLI commands in the same Eva home use the matching installation. Until you install one, the original `npx` or `uvx` launcher may download packages on first use.
+- **Broken installation** — Choose **Repair installation → Reinstall adapter**. If Eva detects a missing file, choose **Install adapter** instead. Eva downloads a fresh copy, checks that it starts and switches only after success. It keeps one previous copy for running sessions. Reinstalling leaves all accounts and permissions unchanged.
+- **Check the result** — Select **Test connection**. It lists tools without installing or repairing an Eva-managed copy.
 
 ## Listing accounts and the catalogue
 
@@ -12,7 +42,7 @@ eva plugins
 
 (`eva plugins list` prints the same list.)
 
-Browse the 37 services in the built-in catalogue or filter them by keyword.
+Browse the 40 services in the built-in catalogue or filter them by keyword.
 
 ```sh
 eva plugins catalogue
@@ -36,6 +66,38 @@ Remove an account and delete its secrets from the system credential vault:
 ```sh
 eva plugins remove github work
 ```
+
+## GitHub CLI for one repository
+
+Use **GitHub CLI (read only)** to check repository updates with your existing GitHub.com sign-in. The account stays tied to one username and one repository. Eva never asks for a token here.
+
+1. On the computer running Eva, install the [official GitHub CLI](https://cli.github.com/) if needed. Run [`gh auth status --active --hostname github.com`](https://cli.github.com/manual/gh_auth_status) to check which login is active. If needed, sign in with [`gh auth login --hostname github.com`](https://cli.github.com/manual/gh_auth_login).
+2. In **Plugins**, find **GitHub CLI (read only)** and add an account. Choose **Check GitHub sign-in** to fill an empty username field. This check can contact GitHub and returns only the active username.
+3. Confirm the username and enter the exact `owner/repository`, including capitalization. Leave out the URL and `.git`. Select **Save & Connect** to verify access. The three tools start unshared.
+4. In [Choose Chat tools](#choose-chat-tools), select the reads you need and save. For example, share `github_recent_commits` with OMP and ask “What changed recently on the default branch?”
+
+| Tool | What it returns |
+|---|---|
+| `github_repository_summary` | Visibility, archived status, default branch and last push time |
+| `github_recent_releases` | Published entries among the five most recently created releases, including any prereleases |
+| `github_recent_commits` | Up to five default branch commit subjects, short IDs and dates |
+
+These tools accept no arguments and cannot write, read files or list other repositories. Repository names, tags and commit subjects can reach the model you choose. Treat them as untrusted text.
+
+Eva starts `gh` with its [default profile](https://cli.github.com/manual/gh_help_environment) and leaves out token variables and custom configuration paths. Each read checks the active sign-in and uses a fixed [GitHub API query](https://cli.github.com/manual/gh_api) to verify the username and exact repository together. A changed login, missing access or a renamed repository stops the read. Check the sign-in and choose **Test connection** to retry. To change the saved login or repository, add a separate account and review its permissions.
+
+## Notion CLI for one page
+
+**Notion CLI (read only)** uses the [official Notion CLI beta](https://www.notion.com/help/use-notion-from-your-terminal-with-notion-cli) installed on the computer running Eva. A full workspace member can use it with an existing sign-in. Guests and restricted members cannot sign in to this CLI.
+
+1. Follow [Notion’s installation instructions](https://developers.notion.com/cli/get-started/installation) for macOS, Linux or Windows x64. Check `ntn --version` and restart Eva so it can find the program.
+2. In a terminal on that computer, run [`ntn login`](https://developers.notion.com/cli/get-started/authentication). On a computer without a browser, use `ntn login --no-browser` and complete Notion’s prompts. Check the code in your own browser and terminal. Keep sign-in links and codes out of Eva. This reader needs a working system keychain, including on a headless server.
+3. In **Plugins**, add **Notion CLI (read only)**. Check the sign-in with **Workspace ID** blank to use the default workspace. For another signed-in workspace, enter its ID first. Confirm the returned workspace and connection. The [connection ID](https://developers.notion.com/reference/get-self) can identify a Notion bot.
+4. Enter the **Page ID** from the end of the page link, before the question mark. It has 32 hexadecimal digits, with or without hyphens. Choose **Save & Connect**, then [share the tools](#choose-chat-tools) you need.
+
+`notion_page_summary` reads the title and last edit time. `notion_page_excerpt` returns up to 240 characters per text block from the first ten top-level blocks. It skips linked text, mentions, files and child pages. It never follows links or searches the workspace. Page text can reach your chosen model. Treat it as untrusted.
+
+Eva asks the CLI to use the saved workspace for each [API request](https://developers.notion.com/cli/guides/api-requests). It checks the workspace and connection IDs before and after each read. If Notion omits a required ID or the sign-in changes, the read stops. To select a different workspace, connection or page, add another account. The separate **Notion** plugin uses an internal integration secret and has its own permissions.
 
 ## Listing and allowing tools
 
@@ -68,11 +130,11 @@ eva plugins disallow work get_issue
 eva plugins disallow work --all
 ```
 
-`<ACCOUNT>` in `tools`, `allow`, `disallow`, `enable`, `disable`, and `test` accepts the saved account name, label, service ID, or account ID.
+`<ACCOUNT>` in `tools`, `allow`, `disallow`, `enable`, `disable`, and `test` accepts the saved account name, label, service ID, or account ID. Use the ID when a name could refer to more than one account.
 
 ## Testing accounts and enabling per coding agent
 
-Check whether a saved account has its non-secret settings, stored credentials, and local launcher (`npx`, `uvx`, `python`, or HTTPS endpoint) ready:
+Check a saved account’s required settings, credentials and local launcher. This check is local. Use `eva plugins tools work` to contact the server and list its tools.
 
 ```sh
 eva plugins test work
@@ -87,7 +149,7 @@ eva plugins disable work freehand
 
 ## Managing plugins in the web interface
 
-Open **Plugins**. Under **Quick setup**, choose a service and review its requirements. A hosted service needs network access. Local packages run on the computer hosting Eva. The setup guide checks for missing launchers and links to installation instructions. Choose **Check again** after installing a dependency. A successful launcher check does not verify the provider, browser or application.
+Open **Plugins**. Choose a service under **Quick setup** or search the catalogue. When connecting from a phone, install dependencies on the computer running Eva. Follow the links beside the missing program and choose **Check again**. If the program still isn’t detected after a change to `PATH`, restart Eva.
 
 Enter an account name and any required settings. Web accounts start with sharing off. For browser, search and Blender plugins, expand **Permissions and sharing** to change the defaults. You can connect and inspect the tools before enabling an engine. Earlier accounts keep their existing switches. Routines and terminal commands select their accounts separately.
 
@@ -101,24 +163,24 @@ Under **Chat access**, choose an agent and engine to preview which saved account
 | Native Pi Chat | Select the **Pi** column in **Choose Chat tools** and use an API connection. Pi starts with no tools. |
 | Claude, Codex, Antigravity and Classic | Eva does not attach these accounts to Chat. Switches labelled **project** save separate project launch preferences. |
 
-These settings do not attach plugin accounts to Work. Enabled custom MCP servers follow agent policy in Eva Native and default FreeHand Chat. OMP and Pi Chat sharing covers catalogue accounts only.
+Enabled custom MCP servers follow agent policy in Eva Native and default FreeHand Chat. OMP and Pi Chat sharing and the [OMP Work picker](#using-selected-tools-in-omp-work) cover catalogue accounts only.
 
 [FreeHand ACP](https://github.com/microsoft/FreeHand/blob/main/docs/acp.md#trust-and-permissions) runs commands through its shell. Eva’s per-tool approval checkboxes do not limit FreeHand. Only share servers you trust as a whole. Eva withholds catalogue accounts and custom servers from FreeHand in Safe or Plan mode, sandboxed projects, and read-only or draft agents. The core Eva connection remains available for questions and checklists. Settings and servers in FreeHand’s own profile are separate. On Windows, run Eva and FreeHand together in WSL.
 
 The **read-only mode** switch appears when the service supports it. For example, Google Workspace can hide tools that make changes. Playwright has no such switch. Tool approvals are a separate choice. Eva asks by default, and you can explicitly let it run all tools that the plugin labels read-only. Those labels come from the plugin and can be wrong.
 
-Choose **Save & Connect** to save the account and load its tools. A local plugin may download its server on first use. If the list fails to load, check the instructions for that plugin and select **Retry loading tools**. **Test connection** checks the account and server without changing those permissions.
+Once the account is saved, Eva loads its tools. If the list fails to load, check the instructions for that plugin and select **Retry loading tools**. **Test connection** checks the adapter without changing those permissions. For Google Workspace and Microsoft 365, **Check tools** can list tools before you sign in. **Sign-in unverified** means the provider may ask you to sign in on first use. Listing tools never proves that an account can read a document or send a message. The same applies to custom HTTP connectors with OAuth.
 
 ### Choose Chat tools
 
-Open the account or choose **Review** in **Chat access**. After its list loads, select **Choose Chat tools**.
+Open the account or choose **Review** in **Chat access**. After its list loads, select **Choose Chat tools**. Some accounts offer a shortcut such as **Show tools to open and read a page**. This filters the list without selecting anything. Choose **Show all tools** to see the rest.
 
 - **Allow** gives the account permission to run that tool without asking. Account permission alone does not share the tool with OMP or Pi.
 - **OMP** and **Pi** each select a Chat engine. Checking either also selects **Allow**. Clearing **Allow** removes both selections.
 - Search for a tool by name. Open its row to see the exact name and description. Each column has a menu to add read-only tools, add all shown tools or clear the shown selection. Adding read-only tools keeps existing selections, including writes.
 - Review the counts and select **Save changes**. The account and both Chat selections save together. If another window changed the choices, reopen the review. Unlisted tools keep their existing permissions. Tools added later start off.
 
-For example, to read a repository file in OMP, give the GitHub account read access to Contents for that repository. Look for `get_file_contents` and select **OMP** on that row. Save, check the selected agent in **Chat access**, then ask OMP Chat to read the README.
+To read a repository file in OMP, use the separate hosted **GitHub** plugin with a fine-grained token that has read access to Contents for that repository. Look for `get_file_contents` and select **OMP** on that row. Save, check the selected agent in **Chat access**, then ask OMP Chat to read the README.
 
 ### Individual permissions
 
@@ -154,9 +216,22 @@ choice. Giving FreeHand access in a project is a separate decision.
 
 Eva starts a separate `eva mcp serve --plugins-only <ACCOUNT_ID>` process for each selected account and adds `--read-only` when needed. Install matching `eva` and `eva-d` binaries together. The helper lists only shared names still approved for that account and checks for changes before each call. Ordinary OMP Chat can still have its own built-in tools. The private API connection runs with those tools disabled.
 
+### Using selected tools in OMP Work
+
+Each new [Work session](work.md) starts with no plugin tools selected. Install matching `eva` and `eva-d` binaries together on the host. You need a saved project and a shared API or local model account. An agent sign-in by itself cannot use this picker.
+
+1. In **Plugins**, open the account. Choose **Projects → Connect…** next to the saved folder. Check the path and choose **Connect project**. Project engines already enabled for this account can now use it there. Connecting a folder leaves the engine switches and Chat tools unchanged.
+2. Turn on **OMP project**. In **Choose Chat tools**, select the tools in the **OMP** column and choose **Save changes**. This also shares them with OMP Chat, where they can run without asking.
+3. In **Work → Start session**, choose that project, **OMP** and the shared model account. Use the **Default** preset with **Advisor** and the separate worktree off. Open **Choose plugin tools** and select up to 24 tools across four accounts. Changing the launch settings can clear the selection.
+4. Review the first request for each tool in Work. Results go to the selected model. A session approval for an eligible repeated read still requires the account, project and tool permissions to match on every call.
+
+For example, select Playwright’s `browser_navigate` and `browser_snapshot` to read a test page. Safe mode requires a read-only label and blocks navigation. Plan mode and sandboxed projects do not support these tools. If a folder is missing, restore the folder before connecting. For a disabled project, switch it back on in Projects first.
+
+To revoke access for one folder, choose **Projects → Disconnect** on that account. Other folders and Chat permissions stay unchanged. If permissions change during a Work session, review them and start a new session. To revoke OMP Chat sharing as well, choose **Stop sharing** under **OMP Chat**.
+
 ### Sharing tools with native Pi Chat
 
-1. Install [Pi](https://pi.dev/) on the computer running Eva. In Chat, choose **Pi** and an API connection. A local OpenAI-compatible connection can also work. Eva uses a fresh, private Pi profile for each turn and leaves your regular Pi settings alone.
+1. Install [Pi](https://pi.dev/) on the computer running Eva. In Chat, choose **Pi** and a shared API or local model connection. A saved Pi sign-in supports conversation only, without plugins. For an API connection Eva uses a fresh, private Pi profile for each turn and leaves your regular Pi settings alone.
 2. In **Plugins**, choose **Review** for an account, then **Choose Chat tools**. Select the tools you trust in the **Pi** column and choose **Save changes**. OMP sharing and project preferences are independent.
 3. Check **Chat access** for the selected agent and Pi. Safe mode and read-only or draft agents require the server’s read-only label. Plan mode receives no plugin tools. Pi Chat is unavailable in sandboxed projects. Results go to the selected model.
 4. Choose **Stop sharing** under **Pi Chat** to revoke Pi access alone. Removing a tool approval revokes it for both Pi and OMP. Reapproving a tool does not restore sharing. Changing credentials, settings or read-only mode also clears both selections.
@@ -209,7 +284,7 @@ In Eva Native, when an agent calls a plugin tool outside the account's allowlist
 
 ## Free web search
 
-In **Plugins**, choose **Free web search (Exa)** under **Search**. Select the agents you want to use, choose **Save & Connect**, and review `web_search_exa` under **Tool permissions**. This optional plugin needs no API key, sign-in or local software.
+In **Plugins → Quick setup**, choose **Web search**. In the catalogue it’s called **Free web search (Exa)**. Choose **Save & Connect** and review `web_search_exa` under **Choose Chat tools**. This optional plugin needs no API key, sign-in or local software.
 
 To add the same plugin from a terminal and check the available tools, run
 
@@ -221,6 +296,16 @@ eva plugins tools free-search-web
 Eva sends each query to [Exa](https://github.com/exa-labs/exa-mcp-server) at `https://mcp.exa.ai/mcp?tools=web_search_exa`. Keep private details out of queries and treat results as untrusted web content. Exa may limit free searches. The separate `exa` plugin still supports an optional API key and a broader set of tools.
 
 For hosted page extraction, choose **Firecrawl (no key)**. Its [free hosted service](https://github.com/firecrawl/firecrawl-mcp-server#hosted-mcp-keyless-free-tier) is rate limited and may decline anonymous requests even after a successful tool listing. URLs and searches go to Firecrawl. If access is unavailable, choose **Use Firecrawl with an API key** and open [Get an API key](https://www.firecrawl.dev/app/api-keys). Paste the key into the separate account form and choose **Save & Connect**. Requests use the selected Firecrawl account’s credits. For public searches, **Try Exa web search** opens a separate keyless service. Neither switch copies credentials or grants access.
+
+## Firecrawl Local
+
+Use [Firecrawl Local](https://docs.firecrawl.dev/quickstarts/firecrawl-local) when you have a public page URL and want the Eva host to fetch it directly. It needs no API key, Firecrawl account, Docker or browser. For search, use [Exa](#free-web-search). If you already run a Firecrawl v2 server, you can [connect it directly](web-reading.md#connecting-a-page-reading-service).
+
+1. On a Mac or Linux computer running Eva (ARM64 or x86-64), install [Rust with Cargo](https://rustup.rs/) and a C compiler. Use Xcode Command Line Tools on macOS or your distribution’s C build tools on Linux. Check `rustc --version` (1.89 or newer), `cargo --version` and `cc --version`. Restart Eva after changing its PATH. On a native Windows host, choose a hosted reader instead.
+2. In **Plugins**, open **Firecrawl Local** and choose **Install & connect**. Allow several minutes and a few gigabytes of free disk space. Eva uses [Cargo](https://doc.rust-lang.org/cargo/commands/cargo-install.html) to build the pinned package from crates.io inside its own data folder. It checks the version and clears the build files. Testing or using the reader never downloads a package.
+3. Under **Choose Chat tools**, share `firecrawl_read_page` with the agent you want to use. Ask it to summarize a public documentation page and include the URL.
+
+The tool accepts one HTTP or HTTPS URL with a public domain and the standard port. Avoid private links, credentials and signed URLs. The website sees the request from the Eva host. Firecrawl checks public addresses on redirects. Eva disables Firecrawl Cloud and browser rendering, uses a fresh temporary profile and returns up to 16,000 characters of Markdown to the selected model. Treat page content as untrusted. Pages requiring JavaScript or sign-in may be incomplete or unavailable.
 
 ## Browser tests for a local app
 
@@ -235,21 +320,38 @@ of `/`. The tools accept a path on the configured app. `browser_check` reports t
 visible text, whether expected text appeared and whether the page overflows horizontally.
 `browser_screenshot` also returns a PNG. The app can run scripts and make requests, so
 only connect a development server you trust. These tools use normal tool approvals.
-For interactive flows, [Playwright](https://github.com/microsoft/playwright-mcp) uses an isolated browser profile. [Chrome DevTools](https://github.com/ChromeDevTools/chrome-devtools-mcp) launches a temporary profile and can inspect Chrome performance and page behavior. Install [Node.js LTS with npm](https://nodejs.org/en/download) and [stable Google Chrome](https://www.google.com/chrome/) on the computer running Eva. Verify `node --version` and `npx --version` there.
+
+For interactive flows, [Playwright](https://github.com/microsoft/playwright-mcp) uses an isolated browser profile. [Chrome DevTools](https://github.com/ChromeDevTools/chrome-devtools-mcp) launches a temporary profile and can inspect Chrome performance and page behavior. Install [Node.js LTS with npm](https://nodejs.org/en/download) on the computer running Eva. Verify `node --version` and `npm --version` there. Choose the [private headless browser](#installing-a-private-headless-browser) or use a system browser.
 
 - On Linux the packaged servers use `--headless`. Install stable Chrome or a supported system Chromium package and its libraries. Eva keeps the servers’ default Chrome location at `/opt/google/chrome/chrome`. If Chrome is missing, Eva checks `/usr/bin/chromium`, then `/usr/bin/chromium-browser`. The launcher, its target and their parent directories must belong to root and allow no group or public writes. Eva never searches the project folder or `PATH` for this fallback.
-- When Eva selects Chromium, the plugin setup steps show its path. Eva passes it to [Playwright](https://github.com/microsoft/playwright-mcp) with `--executable-path` and to [Chrome DevTools](https://github.com/ChromeDevTools/chrome-devtools-mcp) with `--executablePath`. If neither recognized launcher is available, install stable Chrome. Custom server settings stay unchanged.
-- On macOS and Windows the packaged servers can open a browser window. Start Eva in a desktop session. On Windows, Eva checks for a native `npx.exe` or a complete Node.js installation with `node.exe`, `npx.cmd` and `node_modules/npm/bin/npx-cli.js` in the same installation.
+- When Eva selects system Chromium, the plugin setup steps show its path. Eva passes it to [Playwright](https://github.com/microsoft/playwright-mcp) with `--executable-path` and to [Chrome DevTools](https://github.com/ChromeDevTools/chrome-devtools-mcp) with `--executablePath`. If neither recognized launcher is available, install [stable Google Chrome](https://www.google.com/chrome/) or choose the headless option. Custom server settings stay unchanged.
+- On macOS and Windows the packaged servers can open a browser window. Start Eva in a desktop session. On Windows the installer uses `node.exe` with `node_modules/npm/bin/npm-cli.js` from the same installation, or a native `npm.exe`. The original launcher checks for a native `npx.exe` or the matching `node.exe`, `npx.cmd` and `node_modules/npm/bin/npx-cli.js`.
 
 Open **Setup steps and compatible Chat engines** for details. A tool list can load before a browser starts. Ask a compatible agent to open a page you control and report its title to verify browsing. For Chrome DevTools screenshot files, use a path under the plugin’s OS temporary directory.
 
 The pinned browser servers omit the read-only label for navigation. In Safe mode, Pi and OMP Chat omit those navigation tools even if they are selected and shared.
 
+### Installing a private headless browser
+
+For trusted development pages, Eva can install **Chrome Headless Shell** on the host. It opens no windows and uses a separate temporary browser profile. It does not update automatically. Use an up-to-date system browser for everyday browsing. The separate **Eva Browser Tests** plugin still requires a system browser.
+
+1. In **Plugins**, open **Playwright** or **Chrome DevTools**. Choose **Install & connect** for a new account or **Install adapter** for an existing account.
+2. Expand the browser choice on that account. Choose **Install headless browser**. If another account already installed it, choose **Use headless browser**. Files are shared within the same Eva home. Each account keeps its own choice and permissions.
+3. Share only the tools you need. To check a local app, try `browser_navigate` and `browser_snapshot` for Playwright or `new_page` and `take_snapshot` for Chrome DevTools. Ask your agent to open the URL and read a heading. A detected browser or a successful tool listing alone cannot verify a page load.
+
+Eva uses [Playwright’s browser installer](https://playwright.dev/docs/browsers#chromium-headless-shell) to fetch [Chrome Headless Shell 159.0.8154.6](https://googlechromelabs.github.io/chrome-for-testing/159.0.8154.6.json). Allow five minutes, about 130 MB of network traffic and up to 301 MB installed, plus temporary space. The installer uses a private directory, checks the downloaded files against pinned SHA-256 checksums and opens a built-in test page before selecting the browser. It keeps the browser’s notices and discards temporary tools including FFmpeg. It does not install system dependencies.
+
+The packages cover Windows x64, macOS on Intel or Apple Silicon and Linux with glibc on x86-64 or ARM64. Check [Playwright’s current system requirements](https://playwright.dev/docs/intro#system-requirements). Linux needs the normal browser libraries and a working sandbox. Eva tested macOS on Apple Silicon and Fedora 44 on x86-64. The other platforms have matching release files but were not run in those checks.
+
+If a selected browser is missing or damaged, Eva stops using that account for browsing. **Reinstall headless browser** replaces the shared files after a successful check and keeps one previous copy for running sessions. Choose the system browser to switch this account back. Start a new connection to use a changed selection.
+
 ## Blender
 
 The `blender` service starts the MCP server that Blender Lab publishes ([documentation](https://www.blender.org/lab/mcp-server/), release `v1.0.3`, GPL-3.0-or-later). Use it to make and render 3D scenes, export models such as `.glb`, inspect `.blend` files, and look up the Blender Python API and the Blender manual.
 
-Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and [Git](https://git-scm.com/install/) on the computer running Eva. Verify `uvx --version` and `git --version` in a terminal there. Restart Eva if its PATH changed. Install [Blender 5.1 or newer](https://www.blender.org/download/) for scene tools. No sign-in or key is needed.
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/), [Git](https://git-scm.com/install/) and [Python 3.10 or newer](https://www.python.org/downloads/) on the computer running Eva. On Windows ARM64 use Python 3.12 or newer. Verify `uv --version`, `git --version` and `python3 --version` (or `python --version` on Windows). Restart Eva if its PATH changed. Install [Blender 5.1 or newer](https://www.blender.org/download/) for scene tools. No sign-in or key is needed.
+
+On an Intel Mac, choose **Save & Connect**. Eva uses the original `uvx` command for Blender on this platform because a pinned dependency lacks a compatible prebuilt package. The first launch may download packages into the uv cache.
 
 In **Plugins → Blender**, leave the program field blank for documentation tools or to use `blender` on your `PATH`. On Windows you can paste the folder containing `blender.exe` or the full path from File Explorer. On macOS paste the path to `Blender.app` or the executable inside. On Linux use the executable path, such as `/usr/bin/blender`. Eva removes surrounding quotes, resolves the executable inside a Windows install folder or Mac application and passes it to the server as `BLENDER_PATH`.
 
@@ -267,7 +369,9 @@ eva plugins add blender studio --field blender_path=/Applications/Blender.app
 eva plugins tools blender-studio
 ```
 
-**Tool permissions** lists the tools offered by Blender Lab's server. You can load this list with Blender closed. The first launch fetches the server from projects.blender.org. If that download times out, run the following command once in a terminal to populate the uv cache. Press Ctrl+C when it starts waiting for input, then try loading the tools again.
+After connecting, select **Choose Chat tools**. You can list the tools with Blender closed. For a saved file, choose **Show tools to inspect a saved scene** to find `get_blendfile_summary_datablocks_for_cli`. The installation needs access to projects.blender.org and PyPI.
+
+For an older account using `uvx`, this command can warm the uv cache. Press Ctrl+C when it starts waiting for input, then try loading the tools again. The cache is separate from the [adapter installed by Eva](#installing-a-local-adapter).
 
 ```sh
 uvx --from 'git+https://projects.blender.org/lab/blender_mcp.git@2cea8d566dde07fbac28a61d698909d69724e853#subdirectory=mcp' blender-mcp
@@ -297,7 +401,7 @@ Each entry in the catalogue uses one of three transports:
 | Kind | Count | How Eva reaches it | What it needs on this computer |
 |---|---|---|---|
 | Hosted over HTTPS (`http`) | 11 | Streamable HTTP (`eva-mcp`) to the provider's endpoint, including `free-search` and `firecrawl-free`. | Network access and the service's account key if required. No local runtime needed. |
-| Local program over `stdio` | 25 | Starts a local subprocess and speaks MCP over standard input/output. | 13 services use `npx` (Node.js), 7 use `uvx` (uv), 4 use `python`, and `eva-browser` uses Eva with Chrome, Chromium or Edge. |
+| Local program over `stdio` | 28 | Starts a local subprocess and speaks MCP over standard input/output. | The catalogue defaults are 13 `npx` launchers, 6 `uvx`, 4 `python` and 5 Eva commands for `eva-browser`, `github-cli`, `notion-cli`, `neptune-memory` and `firecrawl-local`. Check the service requirements and the four [installable adapters](#installing-a-local-adapter). |
 | Not a tool server (`none`) | 1 | Used by mail triggers rather than MCP (`imap`). | An IMAP account and key. |
 
 Before starting a `stdio` plugin, Eva checks `PATH` for the required local program and returns a clear error if it is not installed.

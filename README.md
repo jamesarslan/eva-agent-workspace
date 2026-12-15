@@ -100,7 +100,7 @@ Then follow [First steps](docs/first-steps.md) to pick who answers: a pack, a lo
 
 You choose one level for the whole computer at setup. It covers every worker Eva starts.
 
-| A worker may, without asking you… | Safe: *Eva asks first* | Balanced: *Eva works, and stops at risky steps* | Turbo: *Eva never asks* |
+| A worker may, without asking you… | Safe: *Eva asks first* | Balanced: *Eva works, and stops at risky steps* | Turbo: *Workers can change or delete files without asking.* |
 |---|---|---|---|
 | Start building | After it plans and you say go | Yes | Yes |
 | Edit files in the project's work copy | After your go-ahead | Yes | Yes |

@@ -248,7 +248,40 @@ pub struct AgentConfig {
 pub enum PluginSelection {
     All,
     Accounts(Vec<String>),
+    /// A subset of catalog accounts for one conversation. A custom MCP
+    /// server with the same slug must never match one of these IDs.
+    CatalogOnly(Vec<String>),
     None,
+}
+
+impl PluginSelection {
+    pub fn allows_account(&self, id: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::None => false,
+            Self::Accounts(ids) | Self::CatalogOnly(ids) => ids.iter().any(|a| a == id),
+        }
+    }
+
+    pub fn allows_custom(&self, id: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Accounts(ids) => ids
+                .iter()
+                .any(|a| a == id || a.strip_prefix("custom:") == Some(id)),
+            Self::CatalogOnly(_) | Self::None => false,
+        }
+    }
+
+    /// Intersect with agent policy. A chat can only remove permissions.
+    pub fn within(self, limit: Option<&[String]>) -> Self {
+        let Some(ids) = limit else { return self };
+        let filtered: Vec<_> = ids.iter()
+            .filter(|id| self.allows_account(id))
+            .cloned()
+            .collect();
+        if filtered.is_empty() { Self::None } else { Self::CatalogOnly(filtered) }
+    }
 }
 
 /// Harness chat settings under `[chat]`.

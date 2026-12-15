@@ -14,6 +14,7 @@ use tokio::sync::{mpsc, watch, Semaphore};
 
 use super::{omp, Accounts, Result, Revision, MODEL, PROVIDER};
 use crate::work_sessions::HarnessKind;
+use crate::work_sessions::omp_plugins::{Host, CHANGED};
 
 const WRONG: &str = "The agent requested a different model, route or tool. No request was sent.";
 const STOPPED: &str =
@@ -57,6 +58,8 @@ struct Route {
     cancelled: watch::Sender<u64>,
     // At most one active call plus two obsolete upstream calls winding down.
     workers: Arc<Semaphore>,
+    // Set only for a verified OMP Work driver. Ordinary OMP gets no host tools.
+    omp_work: std::sync::OnceLock<Option<Arc<Host>>>,
 }
 impl Route {
     fn state(&self) -> MutexGuard<'_, Turn> {
@@ -69,6 +72,9 @@ impl Route {
         state.epoch = state.epoch.wrapping_add(1);
         state.permit = Arc::new(Semaphore::new(1));
         self.cancelled.send_replace(state.epoch);
+        if let Some(Some(host)) = self.omp_work.get() {
+            host.cancel_all();
+        }
     }
     fn fail(&self, epoch: u64, msg: &'static str) -> &'static str {
         let mut state = self.state();
@@ -90,8 +96,15 @@ impl Route {
     fn key(&self, epoch: u64) -> Result<String> {
         self.check(epoch)?;
         let key = self.accounts.key_for(&self.id, self.revision.clone())?;
+        self.check_access()?;
         self.check(epoch)?;
         Ok(key)
+    }
+    fn check_access(&self) -> Result<()> {
+        if self.omp_work.get().is_some_and(|host| host.as_ref().is_some_and(|h| !h.current())) {
+            return Err(CHANGED);
+        }
+        Ok(())
     }
     async fn stopped(&self, epoch: u64) {
         let mut rx = self.cancelled.subscribe();
@@ -216,6 +229,7 @@ impl Bridge {
             }),
             cancelled: watch::channel(0).0,
             workers: Arc::new(Semaphore::new(3)),
+            omp_work: std::sync::OnceLock::new(),
         });
         let router = Router::new()
             .route(&format!("{path}/chat/completions"), post(completions))
@@ -235,6 +249,30 @@ impl Bridge {
         })
     }
 
+    pub(crate) fn pin_omp_work(&self, tools: Option<Arc<Host>>) -> Result<()> {
+        self.route.omp_work.set(tools).map_err(|_| WRONG)
+    }
+    pub(crate) fn plugins(&self) -> Option<&Arc<Host>> {
+        self.route.omp_work.get()?.as_ref()
+    }
+    pub(crate) fn active(&self, epoch: u64) -> bool {
+        self.route.check(epoch).is_ok()
+    }
+    /// Blocking worker only. Recheck the local account revision, sharing and
+    /// turn without an extra provider request or handing a key to the plugin.
+    pub(crate) fn plugin_call_allowed(&self, epoch: u64) -> bool {
+        self.plugins().is_some() && self.route.key(epoch).is_ok()
+    }
+    pub(crate) async fn check_plugin_revision(&self) -> Result<()> {
+        let route = self.route.clone();
+        let epoch = self.ticket();
+        tokio::task::spawn_blocking(move || {
+            route.state().check(epoch)?;
+            route.accounts.key_for(&route.id, route.revision.clone())?;
+            route.check_access()?;
+            route.state().check(epoch)
+        }).await.map_err(|_| STOPPED)?
+    }
     pub(crate) fn id(&self) -> &str {
         &self.route.id
     }
@@ -282,12 +320,34 @@ impl Bridge {
             _=r.stopped(epoch)=>return Err(STOPPED),
             result=r.accounts.verify(&r.id,Some(r.revision.clone()))=>{result?;}
         }
+        r.check_access()?;
         r.state().check(epoch)
     }
     #[cfg(test)]
     pub(crate) async fn check(&self) -> Result<()> {
         self.check_for(self.ticket()).await
     }
+}
+
+fn work_tools(body: &Value, extra: &[String]) -> Result<()> {
+    let known = |name: &str| matches!(name, "read" | "write" | "edit") || extra.iter().any(|a| a == name);
+    if let Some(tools) = body.get("tools") {
+        let mut seen = std::collections::HashSet::new();
+        for tool in tools.as_array().ok_or(WRONG)? {
+            let name = tool["function"]["name"].as_str().ok_or(WRONG)?;
+            if !known(name) || !seen.insert(name) {
+                return Err(WRONG);
+            }
+        }
+    }
+    if let Some(choice) = body.get("tool_choice") {
+        if !matches!(choice.as_str(), Some("auto" | "required" | "none"))
+            && !(choice["type"] == "function" && choice["function"]["name"].as_str().is_some_and(known))
+        {
+            return Err(WRONG);
+        }
+    }
+    Ok(())
 }
 
 fn pinned(mut body: Value, revision: &Revision) -> Result<Value> {
@@ -484,6 +544,12 @@ async fn completions(State(route): State<Arc<Route>>, h: HeaderMap, raw: Bytes) 
     let body = match serde_json::from_slice(&raw)
         .map_err(|_| WRONG)
         .and_then(|body| pinned(body, &route.revision))
+        .and_then(|body| {
+            if let Some(plugins) = route.omp_work.get() {
+                work_tools(&body, plugins.as_ref().map_or(&[], |h| h.names()))?;
+            }
+            Ok(body)
+        })
     {
         Ok(value) => value,
         Err(e) => return error(route.fail(epoch, e)),

@@ -3,7 +3,7 @@
 //!
 //! Security & compliance guarantees:
 //! - Vendor sign-ins stay with each CLI. Shared API connections use private
-//!   per-turn profiles. Pi Chat always requires one of these connections.
+//!   per-turn profiles. Pi also accepts an explicit isolated device sign-in.
 //! - NEVER reads, copies, proxies, or stores vendor credentials or tokens.
 //! - NEVER passes permission-skip flags (`--yolo`, `--dangerously-skip-permissions`,
 //!   `--approval-mode yolo`, `--dangerously-bypass-approvals-and-sandbox`).
@@ -1367,6 +1367,7 @@ fn invoke_cli_once(
         selected.apply_model(&mut argv)?;
     }
     let bridge = db.chat_bridge();
+    let pi_model = selected.and_then(|s| s.pi_model());
     let mut acp = if let Some(sharing) = sharing.filter(|_| engine == CliAgentKind::Omp) {
         omp_plugins::Session::prepare(sharing, &db.data_dir(), ws_path, &mut argv)?
     } else {
@@ -1384,6 +1385,7 @@ fn invoke_cli_once(
             )?;
             Some(run)
         }
+        (CliAgentKind::Pi, None, Some(_)) if pi_model.is_some() && sharing.is_none() => None,
         (CliAgentKind::Pi, _, _) => return Err(crate::model_connections::pi::CHOOSE.into()),
         (CliAgentKind::Omp, Some(b), None) => {
             Some(crate::model_connections::omp::prepare_chat(&mut cmd, b, ws_path)?)
@@ -1482,6 +1484,21 @@ fn invoke_cli_once(
             if parser.saw_terminal_event {
                 acp_stdin = None;
             }
+        } else if let Some(model) = pi_model {
+            if parser.error.is_some() { return; }
+            let reply = serde_json::from_str::<Value>(line).map_err(|_| ())
+                .and_then(|frame| crate::model_connections::pi::signed_in_reply(&frame, model));
+            match reply {
+                Ok(None) => (),
+                Ok(Some(answer)) if !parser.saw_terminal_event => {
+                    parser.answer = answer;
+                    parser.saw_terminal_event = true;
+                }
+                _ => {
+                    parser.error = Some("Pi did not confirm the selected model.".into());
+                    parser.saw_terminal_event = true;
+                }
+            }
         } else if let Some(b) = bridge {
             let Ok(mut frame) = serde_json::from_str::<Value>(line) else { return };
             if engine == CliAgentKind::Pi {
@@ -1548,6 +1565,9 @@ fn invoke_cli_once(
     parser.finalize(on_delta);
 
     if cancelled {
+        if pi_model.is_some() {
+            parser.answer.clear();
+        }
         return Ok(CliInvocationOutcome {
             answer: parser.answer,
             model_used: parser.model_used,
@@ -1580,6 +1600,13 @@ fn invoke_cli_once(
     }
     if selected.is_some() && (parser.error.is_some() || !status.is_some_and(|s| s.success())) {
         return Err(format!("{} stopped on the selected account. Check it in Models. No other account was tried.", engine.label()));
+    }
+    if let Some(model) = pi_model {
+        if !parser.saw_terminal_event {
+            return Err("Pi ended before confirming the selected model. Check the profile in Models.".into());
+        }
+        parser.model_used = model.into();
+        on_delta(&parser.answer);
     }
     if let Some(err) = parser.error {
         return Err(format!("{}: {err}", engine.label()));
@@ -1629,11 +1656,15 @@ pub fn run_agent_cli_turn(
         return Err(STOPPED_ERR.to_string());
     }
 
-    if engine == CliAgentKind::Pi && (ctx.selected.is_some() || db.chat_bridge().is_none_or(|b| b.chat_bin.is_none())) {
-        return Err(crate::model_connections::pi::CHOOSE.into());
+    if engine == CliAgentKind::Pi {
+        match (ctx.selected.as_deref(), db.chat_bridge()) {
+            (Some(s), None) if s.pi_model().is_some() => (),
+            (None, Some(b)) if b.chat_bin.is_some() => (),
+            _ => return Err(crate::model_connections::pi::CHOOSE.into()),
+        }
     }
     let project = crate::projects::project_for_turn(db, thread_id)?;
-    if db.chat_bridge().is_some() && project.as_ref().is_some_and(|p| p.sandbox_enabled) {
+    if (engine == CliAgentKind::Pi || db.chat_bridge().is_some()) && project.as_ref().is_some_and(|p| p.sandbox_enabled) {
         if engine == CliAgentKind::Pi {
             return Err("Pi Chat is unavailable for projects that require a sandbox. Choose another agent.".into());
         }
@@ -1694,12 +1725,12 @@ pub fn run_agent_cli_turn(
         engine,
         &mode,
         &ws_path,
-        ctx.local_mcp_url.as_deref().filter(|_| db.chat_bridge().is_none()),
+        ctx.local_mcp_url.as_deref().filter(|_| engine != CliAgentKind::Pi && db.chat_bridge().is_none() && db.chat_plugins().is_none()),
         &recent_history,
         request,
     );
 
-    let prompt = match db.memory_for_chat(cfg, actor, thread_id) {
+    let prompt = match db.memory_for_chat(cfg, actor, thread_id, user_text) {
         Some(block) => format!("{block}\n\n{prompt}"),
         None => prompt,
     };
@@ -1708,7 +1739,7 @@ pub fn run_agent_cli_turn(
         use crate::policy::CapabilityLevel;
         let cap = CapabilityLevel::from_str_lossy(&dot.capability);
         omp_plugins::Access {
-            policy: cfg.plugins_for_agent(dot_id, cap),
+            policy: cfg.plugins_for_agent(dot_id, cap).within(db.chat_plugins()),
             read_only: matches!(cap, CapabilityLevel::ReadOnly | CapabilityLevel::DraftOnly)
                 || work_level == eva_worklevel::WorkLevel::Safe,
         }

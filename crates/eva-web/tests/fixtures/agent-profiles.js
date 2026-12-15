@@ -34,6 +34,7 @@
       detail: "Use Claude Code 2.1.268 or newer and check again." },
     { ...result("codex", "Updating", 5, false, "busy"), in_use: true }];
   const sent = [], cancelled = [];
+  let signing = null, nextId = rows.length + 1;
   let old = true, copied = "", polls = 0, attempt = 0, release, gate, invalid, expires, failed, unexpected = false;
   Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
     writeText: async value => { copied = value; },
@@ -49,7 +50,8 @@
     const u = new URL(input.url || input, location.href);
     if (u.origin !== location.origin) throw new Error("external request");
     if (u.pathname === "/api/local/model-connections" && init.method === "GET") {
-      return json({ model_connections: [], connection_support: {}, ...(old ? {} : { vendor_profiles: rows }) });
+      return json({ model_connections: [], connection_support: {}, ...(old ? {} : { vendor_profiles: rows,
+        default_harnesses: { omp: { connection_id: "shared:studio" } } }) });
     }
     if (u.pathname !== "/api/local/agent-profiles") {
       if ((init.method || "GET") !== "GET") {
@@ -60,27 +62,40 @@
     }
     if (u.search || init.method !== "POST" || init.redirect !== "error") unexpected = true;
     const body = JSON.parse(init.body);
+    if (body.action === "add" && (body.label === "Taken" || body.profile === "linked")) {
+      const code = body.label === "Taken" ? "agent_profile_name_taken" : "agent_profile_already_linked";
+      return json({ code, error: "sample-error" }, 409);
+    }
     sent.push(body);
     const target = rows.find(p => p.id === body.id);
     switch (body.action) {
       case "models": return json({models: ["sample-model"]});
-      case "set_model": codex.model = body.model; return json({profile: codex});
+      case "set_model":
+        target.model = body.model;
+        if (target.agent === "pi") target.chat_allowed = body.model === "sample-model";
+        return json({profile: target});
       case "prefer": codex.preferred = body.enabled; return json({profile: codex});
       case "add": {
-        const profile = result(body.agent, body.label, rows.length + 1, body.existing);
+        const profile = result(body.agent, body.label, nextId++, body.existing);
         if (body.agent === "omp") profile.profile = body.profile || (body.existing ? "default" : "eva-" + profile.id.slice(3));
+        if (body.agent === "pi") {
+          if (body.existing || "profile" in body) unexpected = true;
+          Object.assign(profile, {provider: "openai-codex", can_sign_in: true, model: "", chat_allowed: false});
+        }
         rows.push(profile);
         return json({ profile });
       }
       case "check":
         target.state = target.existing ? "changed" : "ready";
         target.ready = !target.existing;
+        if (target.agent === "omp" && target.ready) target.billing = "ChatGPT via OMP";
         return json({ profile: target });
       case "remove":
         rows.splice(rows.indexOf(target), 1);
         return json({ removed: true });
       case "sign_in":
-        if (target !== codex) unexpected = true;
+        if (target !== codex && (target?.agent !== "pi" || body.method !== "device")) unexpected = true;
+        signing = target;
         attempt++;
         if (gate) await gate;
         return json({ method: body.method, request_id: requestId(), expires_in: expires || 600,
@@ -90,8 +105,8 @@
         if (body.request_id !== requestId()) unexpected = true;
         if (failed) return json({ code: "agent_profile", error: "sample-error" }, 504);
         if (++polls === 1) return json({ state: "pending" });
-        Object.assign(codex, { ready: true, state: "ready" });
-        return json({ state: "complete", profile: codex });
+        Object.assign(signing, { ready: true, state: "ready", can_sign_in: false });
+        return json({ state: "complete", profile: signing });
       case "cancel":
         cancelled.push(body.request_id);
         return json({ state: "cancelled" });
@@ -150,11 +165,25 @@
     check(btn(modal(), "Save profile").disabled && modal().innerText.includes("already linked"), "duplicate native account");
     agent.value = "omp";
     agent.dispatchEvent(new Event("change"));
+    check(modal().innerText.includes("Vertex") && modal().innerText.includes("Agent default"),
+      "existing OMP setup did not distinguish Vertex");
     $("#agent-profile-label").value = "Personal";
     $("#agent-omp-profile").value = "../invalid";
     click("Save profile");
     check(!sent.length && modal().querySelector("[role=alert]").textContent, "accepted a path");
+    $("#agent-omp-profile").value = "linked";
+    click("Save profile");
+    await wait(() => modal().innerText.includes("already linked"), "missing sign-in conflict");
+    check(document.activeElement === $("#agent-omp-profile") && $("#agent-profile-label").value === "Personal",
+      "wrong account conflict focus");
     $("#agent-omp-profile").value = "daily";
+    $("#agent-profile-label").value = "Taken";
+    click("Save profile");
+    await wait(() => modal().innerText.includes("display name is taken"), "missing duplicate message");
+    check(document.activeElement === $("#agent-profile-label") && $("#agent-omp-profile").value === "daily",
+      "wrong name conflict focus");
+    noChallenge();
+    $("#agent-profile-label").value = "Personal";
     noOverflow();
     click("Save profile");
     await wait(() => settled() && row("Personal"), "saved existing OMP");
@@ -217,6 +246,37 @@
     await wait(() => settled() && row("Studio").innerText.includes("Checked"), "poll and finish");
     check(polls === 2 && !cancelled.includes(requestId()), "wrong poll or completion");
     noChallenge();
+    const before = sent.length;
+    for (const [label, engine] of [["OMP · Chat and Work", "omp"], ["Pi · Chat only", "pi"]]) {
+      btn(card(), label).click();
+      check(modal().querySelector("select").value === engine && !$("#agent-profile-label").value &&
+        btn(modal(), "New profile").getAttribute("aria-pressed") === "true", "wrong separate profile");
+      if (engine === "omp") check(modal().innerText.includes("OpenAI Codex"), "missing OMP login instructions");
+      noOverflow();
+      click("Cancel");
+      check(!modal() && sent.length === before, "setup shortcut wrote to the account");
+    }
+    const empty = rows.find(p => p.label === "Personal");
+    Object.assign(empty, { state: "omp_no_oauth", detail: "For Vertex use OMP with Agent default." });
+    btn(row("Separate"), "Sign in").click();
+    check(modal().innerText.includes("OpenAI Codex") && !modal().querySelector("a"),
+      "wrong OMP subscription flow");
+    click("Check");
+    await wait(() => settled() && row("Separate").innerText.includes("ChatGPT via OMP"), "verified OMP billing");
+    check(!btn(card(), "OMP · Chat and Work") && btn(card(), "Pi · Chat only") &&
+      row("Personal").innerText.includes("No OAuth account") && row("Personal").innerText.includes("Agent default") &&
+      !btn(row("Personal"), "Make default"), "wrong OMP profile readiness");
+    const omp = rows.find(p => p.label === "Separate");
+    for (const [state, label] of [["omp_unverified", "Cannot verify"], ["multiple", "Multiple sign-ins"]]) {
+      Object.assign(omp, {state, ready: false});
+      card().querySelector('[aria-label="Refresh agent sign-ins"]').click();
+      await wait(() => settled() && row("Separate").innerText.includes(label), "missing OMP status");
+      check(!row("Separate").innerText.includes("ChatGPT via OMP") && !btn(row("Separate"), "Sign in") &&
+        !btn(row("Separate"), "Make default"), "unverified OMP profile kept its status or offered a duplicate login");
+    }
+    btn(row("Separate"), "Check").click();
+    await wait(() => settled() && row("Separate").innerText.includes("ChatGPT via OMP"), "OMP check recovery");
+    noOverflow();
     btn(row("Studio"), "Choose model").click();
     await wait(() => row("Studio").querySelector("select"), "catalog");
     const picker = row("Studio").querySelector("select");
@@ -224,10 +284,49 @@
     noOverflow();
     btn(row("Studio"), "Save").click();
     await wait(() => settled() && row("Studio").innerText.includes("sample-model"), "saved model");
+    const preferredBefore = sent.length;
     btn(row("Studio"), "Make default").click();
+    check(modal()?.textContent.includes("separate defaults"), "conflicting default not explained");
+    click("Cancel");
+    check(sent.length === preferredBefore && !modal(), "cancel changed a default");
+    btn(row("Studio"), "Make default").click();
+    click("Use Studio");
     await wait(() => settled() && btn(row("Studio"), "Clear default"), "preferred account");
     btn(row("Studio"), "Clear default").click();
     await wait(() => settled() && btn(row("Studio"), "Make default"), "restore default");
+    $("#models-add-provider-btn").click();
+    const piWizard = $("#models-add-wizard");
+    piWizard.querySelector('[data-provider="pi"]').click();
+    piWizard.querySelector(".wizard-foot .primary").click();
+    await wait(() => $("#wizard-open-profile"), "Pi setup");
+    $("#wizard-open-profile").click();
+    const profileKind = modal().querySelector('[aria-label="Profile type"]');
+    check(modal().querySelector("select").value === "pi" && profileKind.hidden, "Pi never links the everyday profile");
+    $("#agent-profile-label").value = "Reading";
+    noOverflow();
+    click("Save profile");
+    await wait(() => settled() && row("Reading"), "saved new Pi");
+    check(btn(row("Reading"), "Check").disabled && !btn(row("Reading"),"Make default"),"unverified Pi action");
+    btn(row("Reading"),"Sign in").click();
+    check(!btn(modal(),"Browser") && !modal().innerText.includes("eva accounts"),"Pi only uses device login");
+    click("Device code");
+    await wait(() => modal()?.innerText.includes(code), "Pi device challenge");
+    noOverflow();
+    await wait(() => settled() && btn(row("Reading"),"Choose model"), "Pi signed in");
+    check(!btn(card(), "Pi · Chat only"), "duplicate Pi setup shortcut");
+    noChallenge();
+    check(!btn(row("Reading"),"Make default") && row("Reading").innerText.includes("Chat only"),"Pi requires an explicit model");
+    btn(row("Reading"), "Choose model").click();
+    await wait(() => row("Reading").querySelector("select"), "Pi catalog");
+    const piPicker = row("Reading").querySelector("select");
+    check(!row("Reading").innerText.includes("Codex default") && btn(row("Reading"),"Save").disabled,
+      "blank Pi model allowed");
+    piPicker.value = "sample-model";
+    piPicker.dispatchEvent(new Event("change",{bubbles:true}));
+    btn(row("Reading"),"Save").click();
+    await wait(() => settled() && btn(row("Reading"),"Make default"),"Pi model saved");
+    check(row("Reading").innerText.includes("sample-model") && !btn(row("Reading"),"Sign in"), "Pi model missing or sign-in repeated");
+    noOverflow();
     codex.ready = false;
     codex.state = "sign_in";
     card().querySelector('[aria-label="Refresh agent sign-ins"]').click();

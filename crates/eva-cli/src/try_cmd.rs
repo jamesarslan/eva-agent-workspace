@@ -1,7 +1,7 @@
 //! A foreground trial with its own retained data. Only the normal
 //! setup command creates credentials. Nothing here reads or prints the token.
 
-use std::io::{self, BufRead, IsTerminal, Read};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
@@ -33,14 +33,27 @@ const SETUP: &[&str] = &["setup", "--no-autostart", "--yes", "--level", "safe"];
 const COPY: &[&str] = &["setup", "token", "--copy"];
 const START_ERROR: &str = "Eva could not confirm that the trial started with sign-in enabled. Keep the matching Eva programs together and try again.";
 
+// Chrome discovery on Windows uses the two system program directories.
+// Never substitute the interactive user's LocalAppData for the trial's own.
+#[cfg(any(windows, test))]
+fn windows_program_dirs(cmd: &mut Command, lookup: impl Fn(&str) -> Option<std::ffi::OsString>) {
+    for key in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(dir) = lookup(key).filter(|p| Path::new(p).is_absolute()) {
+            cmd.env(key, dir);
+        }
+    }
+}
+
 struct Trial {
     root: PathBuf,
     cli: PathBuf,
     daemon: PathBuf,
+    file_id: String,
 }
 
 trait TrialHost {
     fn fresh(&self) -> io::Result<Trial>;
+    fn mark_sign_in_file(&self, trial: &Trial) -> io::Result<()>;
     fn reserve_port(&self) -> io::Result<TcpListener>;
     fn spawn(&self, command: &mut Command) -> io::Result<Child>;
 }
@@ -73,10 +86,31 @@ impl TrialHost for RealHost {
             builder.mode(0o700);
         }
         builder.create(&root)?;
-        for name in ["home", "work", "tmp"] {
+        for name in ["home", "tmp"] {
             builder.create(root.join(name))?;
         }
-        Ok(Trial { root, cli, daemon })
+        // The public file marker is independent of both credentials and
+        // the private temporary directory name.
+        self.random_bytes(&mut random).map_err(io::Error::other)?;
+        let trial = Trial {
+            root,
+            cli,
+            daemon,
+            file_id: format!("{:032x}", u128::from_be_bytes(random)),
+        };
+        builder.create(trial.work())?;
+        Ok(trial)
+    }
+
+    fn mark_sign_in_file(&self, trial: &Trial) -> io::Result<()> {
+        // Setup wrote the only copy of the token. Append a comment without
+        // reading, replacing or changing permissions on that file.
+        let path = trial.data().join(eva_setup::TOKEN_FILE_NAME);
+        if !fs::symlink_metadata(&path)?.is_file() {
+            return Err(io::Error::other("Expected a fresh trial sign-in file."));
+        }
+        let mut file = fs::OpenOptions::new().append(true).open(path)?;
+        writeln!(file, "# Eva trial {}", trial.file_id)
     }
 
     fn reserve_port(&self) -> io::Result<TcpListener> {
@@ -89,6 +123,12 @@ impl TrialHost for RealHost {
 }
 
 impl Trial {
+    // The browser can add projects only beneath its user's home. Keep the
+    // printed practice folder inside that boundary on every platform.
+    fn work(&self) -> PathBuf {
+        self.root.join("home").join("work")
+    }
+
     fn data(&self) -> PathBuf {
         self.root.join("data")
     }
@@ -97,7 +137,7 @@ impl Trial {
         let mut cmd = Command::new(program);
         let home = self.root.join("home");
         cmd.env_clear()
-            .current_dir(self.root.join("work"))
+            .current_dir(self.work())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -128,6 +168,8 @@ impl Trial {
                 cmd.env(key, value);
             }
         }
+        #[cfg(windows)]
+        windows_program_dirs(&mut cmd, |key| env::var_os(key));
         if program_lookup::fixed_paths_disabled() {
             cmd.env(program_lookup::NO_FIXED_PATHS_ENV, "1");
         }
@@ -245,9 +287,15 @@ fn serve(
     stopped: &AtomicBool,
 ) -> io::Result<()> {
     let bind = listener.local_addr()?.to_string();
-    let (address, port, url) = resolve_app_address(&bind).map_err(io::Error::other)?;
+    let (address, port, base) = resolve_app_address(&bind).map_err(io::Error::other)?;
+    // Non-secret UI hint only. The daemon still requires the regular bearer.
+    let url = format!("{base}?trial=1");
     let mut cmd = trial.command(&trial.daemon);
-    cmd.arg("--home").arg(trial.data()).stdout(Stdio::piped());
+    cmd.env("EVA_TRIAL", "1")
+        .env("EVA_TRIAL_FILE_ID", &trial.file_id)
+        .arg("--home")
+        .arg(trial.data())
+        .stdout(Stdio::piped());
     drop(listener);
     let mut daemon = OwnedChild(host.spawn(&mut cmd)?);
     let started = startup_signal(&mut daemon.0, &bind)?;
@@ -276,6 +324,10 @@ fn serve(
     }
     out_line(&format!("Eva is ready on this computer at {url}"))?;
     out_line("Keep this window open. Press Ctrl+C to stop the trial.")?;
+    out_line(&format!(
+        "Trial sign-in file at {}",
+        trial.data().join(eva_setup::TOKEN_FILE_NAME).display()
+    ))?;
     let copied = if args.copy_token {
         out_line("Copying the private trial token. Clipboard history and sync may retain it.")?;
         trial.setup(host, COPY, stopped).unwrap_or(false)
@@ -291,12 +343,10 @@ fn serve(
         if args.copy_token {
             out_line("Eva could not copy the token. Sign in manually.")?;
         }
-        out_line(&format!(
-            "Open {} privately in a text editor.",
-            trial.data().join(eva_setup::TOKEN_FILE_NAME).display()
-        ))?;
-        out_line("Paste only the value after the equals sign into this trial's sign-in page.")?;
+        out_line("Choose Sign in with trial file in your browser and select the file above.")?;
+        out_line("Or open it privately and paste only the value after the equals sign on the first line.")?;
     }
+    out_line("Reloading the page asks you to sign in again with this same trial file.")?;
     if !args.no_open {
         // Some desktop openers wait for the browser to close. Keep the owner
         // responsive to Ctrl+C even when an opener blocks.
@@ -345,10 +395,10 @@ pub(crate) fn run_try(args: TryArgs, json: bool, started_by_eva: bool) -> io::Re
     out_line("Starting a fresh local Eva in Safe mode. No installation or automatic startup.")?;
     out_line(&format!("Trial folder kept at {}", trial.root.display()))?;
     out_line(&format!("Eva data in {}", trial.data().display()))?;
-    out_line(&format!(
-        "Work folder in {}",
-        trial.root.join("work").display()
-    ))?;
+    out_line(&format!("Work folder in {}", trial.work().display()))?;
+    out_line("This trial starts without your saved projects, accounts or plugin settings.")?;
+    out_line("Put a practice project in the work folder above and add it in Projects.")?;
+    out_line("The trial runs as your usual computer user. Review tool requests before approving.")?;
     out_line("Temporary storage can be cleared by your computer. Save any work you want to keep.")?;
     let result = (|| {
         if !trial.setup(&host, SETUP, &stopped)? {
@@ -356,6 +406,7 @@ pub(crate) fn run_try(args: TryArgs, json: bool, started_by_eva: bool) -> io::Re
                 "Setup did not finish. Check that the temporary folder is writable.",
             ));
         }
+        host.mark_sign_in_file(&trial)?;
         let listener = host.reserve_port()?;
         trial.configure(&host, listener.local_addr()?.port())?;
         let browser = Box::new(SystemOpenHost::new(Platform::current()));
@@ -371,5 +422,45 @@ pub(crate) fn run_try(args: TryArgs, json: bool, started_by_eva: bool) -> io::Re
     match result {
         Ok(()) => Ok(ExitCode::SUCCESS),
         Err(err) => emit_error(&format!("Could not run the trial. {err}"), false, 1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trial_windows_chrome_lookup_keeps_the_private_profile_and_path() {
+        let parent = env::temp_dir().join("trial-fixture");
+        let trial = Trial {
+            root: parent.clone(),
+            cli: parent.join("eva.exe"),
+            daemon: parent.join("eva-d.exe"),
+            file_id: "fixture".into(),
+        };
+        let mut cmd = trial.command(&trial.daemon);
+        let program_dir = parent.join("Program Files");
+        let program_x86 = parent.join("Program Files (x86)");
+        let lookup = |key: &str| match key {
+            "ProgramFiles" => Some(program_dir.clone().into_os_string()),
+            "ProgramFiles(x86)" => Some(program_x86.clone().into_os_string()),
+            _ => panic!("unexpected inherited variable"),
+        };
+        let bin = parent.join("bin");
+        cmd.env("PATH", &bin);
+        windows_program_dirs(&mut cmd, lookup);
+        windows_program_dirs(&mut cmd, |_| Some("relative".into()));
+        for (key, expected) in [
+            ("ProgramFiles", program_dir),
+            ("ProgramFiles(x86)", program_x86),
+            ("LOCALAPPDATA", parent.join("home/AppData/Local")),
+            ("USERPROFILE", parent.join("home")),
+            ("PATH", bin),
+        ] {
+            assert!(cmd
+                .get_envs()
+                .any(|(k, v)| k.eq_ignore_ascii_case(std::ffi::OsStr::new(key))
+                    && v == Some(expected.as_os_str())));
+        }
     }
 }

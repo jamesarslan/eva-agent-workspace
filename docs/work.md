@@ -22,6 +22,8 @@ Select **Preview session** at the right of a row. A wide window shows a preview 
 
 Use **Requests** to open the original question or approval. Filtering by status or typing into **Search work** keeps those requests visible. Expand a project's ended sessions to read past work. The list shows up to 50 sessions with live work first. When older sessions are outside this list, search and counts cover only the displayed set.
 
+Select **Live stats** in a live session’s preview to see its CPU, memory and any available GPU readings in [Watch factory](web.md#watch-factory). **Open in Work** returns to the selected session.
+
 While this page is visible, Eva checks session activity every ten seconds. Use **Refresh** to check branches, local changes and project settings again. **Watch factory** also shows supported sessions that started outside Eva.
 
 ## Starting a session
@@ -53,9 +55,54 @@ change a project's last choice.
   - **A specific provider** receives just the current message, with no agent tools or conversation history. If that connection fails, Eva reports the problem without trying another provider.
   - **Follow Eva’s model order** lets Eva try the next connection if one fails. A command-line tool can be first or a fallback. It runs with its configured arguments and access. Work trust modes do not restrict what that tool can do on its own. Check the order in Settings before you start.
 - **OMP** lists the presets from `modelPresets` in `~/.omp/agent/config.yml`. Change these in OMP. `eva preset list` shows OMP presets, FreeHand connections and sandbox availability.
+- **FreeHand** can use a saved API account with FreeHand 0.1.5 and ACP on macOS, Linux or WSL. This requires Turbo, Experienced engineer, the default preset and Advisor off. FreeHand can run commands without asking. Eva checks the version and private profile before sending a prompt, including on Resume. If either check fails, the session stops without switching accounts. **Agent default** uses FreeHand’s own configuration.
+  - FreeHand’s ACP interface cannot select a host connection by name. To use one of the connections listed by `eva preset list`, make it active in FreeHand first. In Work, choose **FreeHand default** and **Agent default**. If an older project names a host preset, review the account and choose the default preset before starting a new session.
 
-For project files and plugin tools such as Blender, open the project in **Chat** and
-select **Eva Native** there. For persistent coding work, choose a connected coding agent.
+For a separate OMP default in new Work projects, open **Models → Agents & Defaults → This computer → OMP preset for Work**. Choose an available preset and **Save**. Eva starts OMP with `--preset` and its own sign-in. This choice takes precedence over an API account for new OMP Work projects. Existing projects keep their last choice and Chat keeps its account. Choose **Follow OMP account default** and save to clear the preference.
+
+If a preset disappears, choose another in the launcher before starting. OMP resolves the roles when it starts, so edits to a preset or a project definition with the same name can change which providers it uses. See [using Vertex in OMP](agent-sign-ins.md#use-omp-with-chatgpt-or-vertex) for an example.
+
+For project files and plugins in **Chat**, open the project and select **Eva Native**.
+For ongoing coding work with selected plugin tools, use OMP as described below.
+
+### Choose plugin tools for OMP Work
+
+Each OMP Work session starts with Eva plugins off. For example, to ask what is in
+a Blender scene, share just `get_scene_info` and review the first request.
+
+1. In [Plugins](plugins.md#using-selected-tools-in-omp-work), open the account.
+   Use **Projects** to connect your saved project and turn on **OMP project**.
+   In **Choose Chat tools**, select each tool in the **OMP** column and save.
+   This also lets eligible OMP chats use those tools without a Work approval.
+2. In **Work**, open the arrow next to **Start** for that project. Choose **OMP**
+   and a [shared API or local model account](model-connections.md). Use the
+   **Default** preset and leave Advisor and the separate worktree off.
+3. Open **Choose plugin tools** and check the tools you want for this session.
+   The limit is 24 tools across four accounts. Start the session. The selected
+   model receives tool descriptions and the text returned by approved calls.
+   Choose tools whose results you can share with that model.
+4. Review the account, action and arguments in **Needs you**. **Approve** allows
+   one call. When offered, **Approve for this session** covers routine reads by
+   that same tool on that account. Sensitive calls and changes still ask each time.
+
+Under **About this session**, **Plugin tools at launch** shows which tools OMP
+registered when the session started. Older sessions may show OMP’s tool names
+without account labels. The list records the original selection, even after
+you change permissions or resume the session.
+
+Eva checks permissions on every call. Revoking access or replacing the model
+credential while a request waits prevents that approval from running the tool.
+Stopping a turn cannot undo an action that has already run. Resuming restores
+the conversation without plugin access. To use tools again, select them when
+starting a new session.
+
+**If tools are missing**, check the project's access, the Eva agent's plugin
+permissions and your model account. Agent default, saved agent sign-ins, Plan
+mode and sandboxed projects do not support these tools. Safe mode, read-only
+accounts and read-only or draft agents require the server to mark each tool
+read-only. A destructive label disqualifies it. Eva checks this at launch.
+Use an OMP version that supports host tools and keep the Eva CLI beside
+the daemon.
 
 ## Trust modes
 
@@ -67,7 +114,7 @@ For requests a tool sends to Eva, the trust mode decides which Eva answers for y
 | **Ask** | Reading and searching files, and simple check commands such as `cargo test`, `npm test`, `pytest` and `git status` (one command, nothing chained or redirected). | File changes and every other command. |
 | **Experienced engineer** | Normal work inside the project: reading, editing files and running commands. | Steps that cannot be taken back: force-pushing, deleting with `rm -rf` outside the project folder, deploying, `kubectl delete`, `DROP TABLE`, `DROP DATABASE` and `TRUNCATE TABLE`, publishing a package, merging a pull request, sending email or messages, and sending data to another computer with `curl`. |
 
-Steps that cannot be taken back always ask, in every trust mode, even after **Allow in session**.
+Steps that cannot be taken back always ask, in every trust mode, even after **Allow for this session**.
 
 ### Trust modes and the safety level
 
@@ -79,11 +126,17 @@ The computer's [safety level](safety.md#the-safety-level) (`eva level`) caps the
 
 A project's last choice wins over the starting mode; when the level no longer allows it, the session starts in the highest mode the level allows. Eva reads the level again for every request, so if you lower it while a session runs, the session drops to what the new level allows.
 
+On a regular installation, run `eva level balanced` once at the computer running Eva to unlock all three trust modes. Turbo gives coding workers wider access but leaves OMP’s Work approval rules in place.
+
+Trials start at Safe and keep their settings separate. If the launcher offers **Trial safety**, choose **Balanced** there and reopen the Work launcher. Review which trust mode is selected before you start. Changing the level of your installed Eva leaves a running trial unchanged.
+
 ## Approvals and questions
 
 When the tool wants to do something its trust mode does not cover, the session shows **Needs you**.
 
-- In the web interface, the request appears at the top of **Work** and inside the session. **Approve** runs it once. **Approve for this session** covers routine calls to the same tool. For individual file reads, writes and edits, **Allow for this session** covers ordinary files directly in the folder shown. Each tool and folder needs its own approval. Sensitive files, ambiguous requests and irreversible steps still ask. A session approval ends when the live agent stops or another owner contributes to the session. It never changes the computer’s sandbox or the agent’s own permissions. **Deny** refuses the request. You can answer a question with a click or the keyboard. Several questions appear together in a short form.
+For example, if OMP asks to read `notes/brief.md` outside your project, choose **Allow for this session**. A later prompt in the same live session can read `notes/ideas.md` without another question, even after reloading the page. OMP still asks before writing to that folder, reading a sensitive file or entering `notes/archive/`. A new session starts without that grant.
+
+- In the web interface, use **Review** inside the session to see the full request. **Approve once** runs it once. **Allow for this session** covers routine calls to the same tool. For individual file reads, writes and edits, it covers ordinary files directly in the folder shown. Each tool and folder needs its own approval. Sensitive files, ambiguous requests and irreversible steps still ask. A session approval ends when the live agent stops or another owner contributes to the session. It never changes the computer’s sandbox or the agent’s own permissions. **Skip** refuses the request. You can answer a question with a click or the keyboard.
 - **Command line:**
 
   ```sh

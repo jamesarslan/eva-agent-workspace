@@ -74,7 +74,7 @@ pub enum WorkLevel {
     Safe,
     /// Eva works, and stops at risky steps.
     Balanced,
-    /// Eva never asks.
+    /// Workers can change or delete files without asking.
     Turbo,
 }
 
@@ -117,7 +117,7 @@ impl WorkLevel {
         match self {
             Self::Safe => "Eva asks first.",
             Self::Balanced => "Eva works, and stops at risky steps.",
-            Self::Turbo => "Eva never asks.",
+            Self::Turbo => "Workers can change or delete files without asking.",
         }
     }
 
@@ -126,7 +126,7 @@ impl WorkLevel {
         match self {
             Self::Safe => "Workers plan, then wait for your go-ahead. They may read and edit files inside the project's own work copy, and run only the project's own checks. Nothing is deleted, pushed, installed or sent anywhere without your approval.",
             Self::Balanced => "Workers edit files and run commands inside the work copy without asking. A run stops and asks when it meets a risky step: deleting outside the work copy, force-pushing, installing software, changing protected files, running as administrator.",
-            Self::Turbo => "Workers run any command your user account can run, including deleting files anywhere you can. No approval, no stop. For a computer you can afford to lose (a spare machine, a virtual machine, a container).",
+            Self::Turbo => "Workers can run any command your account can run, including deleting files anywhere you can. Work sessions and Chat still follow their own approval rules.",
         }
     }
 
@@ -142,8 +142,8 @@ impl WorkLevel {
                 "and asks at risky steps: deleting outside it, force-pushing, installing, admin.",
             ],
             Self::Turbo => [
-                "Workers run any command your account can run, including deleting files anywhere,",
-                "with no question and no stop. Only for a computer you can afford to lose.",
+                "Workers can run any command as you. Use only a spare machine or a container.",
+                "Work sessions and Chat still follow their own approval rules.",
             ],
         }
     }
@@ -200,7 +200,7 @@ impl WorkLevel {
                 "Some workers do not report their commands; their own permission settings apply instead.",
             ],
             Self::Turbo => &[
-                "Eva never uses a worker's own switch for skipping all its permission checks, so a worker's own built-in limits still apply.",
+                "Each worker’s own permission checks still apply.",
                 "Use a spare machine or a container for this level.",
             ],
         }

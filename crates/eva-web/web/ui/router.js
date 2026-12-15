@@ -43,11 +43,11 @@ export const LEVEL_META = {
   chat: {
     id: "chat",
     label: "Essentials",
-    description: "Today, the three spaces, Watch factory, Templates, Models and Settings.",
+    description: "Today, the three spaces, Watch factory, Templates, Models, Plugins and Settings.",
     next: "work",
     nextTitle: "Show more tools?",
     nextExplanation:
-      "This adds Runs, Session history, Routines, Packs, Plugins, Machines, This computer, and Terminal to Tools & System, plus the full list of available models, the order Eva tries her models in, and who does the work for new runs.",
+      "This adds Runs, Session history, Routines, Packs, Machines, This computer, and Terminal to Tools & System, plus the full list of available models, the order Eva tries her models in, and who does the work for new runs.",
   },
   work: {
     id: "work",
@@ -83,7 +83,7 @@ export const ROUTE_MIN_LEVEL = {
   sessions: "work",
   routines: "work",
   packs: "work",
-  plugins: "work",
+  plugins: "chat",
   machines: "work",
   computer: "work",
   terminal: "work",

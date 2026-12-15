@@ -20,6 +20,9 @@ import {
   fetchCustomRoutineRuns,
   fetchCustomRoutines,
   fetchHealth,
+  trialFileId,
+  trialFileToken,
+  trialPage,
   fetchLocalDoctor,
   runOfflineChecks,
   fetchLocalHardware,
@@ -102,6 +105,8 @@ import {
   updatePluginAccount,
   deletePluginAccount,
   testPluginAccount,
+  installPluginAdapter,
+  selectPluginBrowser,
   fetchHarnessSettings,
   saveHarnessSettings,
   installFreehandBatteries,
@@ -140,6 +145,7 @@ import {
   quickRunFolderChoices,
   quickRunProfileChoices,
   quickRunWorkflowChoices,
+  canUseChatEngine,
   renderBringChatPanel,
   renderChat,
 } from "./view-chat.js";
@@ -163,6 +169,7 @@ import { protectedDraftText } from "./secrets.js";
 import { stopAgentProfiles } from "./agent-profiles.js";
 import { chatSignIn, checkedSignIn, defaultChatAccount, directChatAccounts, modelConnectionInfo, signIns } from "./model-connections.js";
 import { renderPacks } from "./view-packs.js";
+import { chooseChatPlugins, dismissChatPlugins } from "./chat-plugins.js";
 import { pluginAccountsList, pluginToolsExpanded, renderCustomMcpSection, renderPlugins } from "./view-plugins.js";
 import { renderRoutines } from "./view-routines.js";
 import {
@@ -384,6 +391,7 @@ const state = {
   },
   factoriesActiveTab: "factories",
   factoriesWatchName: "",
+  factoriesWatchFolder: "",
   factoriesPlannerRoutes: [],
   factoriesWizard: {
     open: false,
@@ -464,6 +472,7 @@ const state = {
   chatDraft: "",
   chatConnection: "",
   chatTarget: null,
+  chatPluginDraft: undefined,
   chatLegacyAgent: "",
   chatSendIssue: "",
   chatReviewProject: null,
@@ -472,6 +481,9 @@ const state = {
   chatAccountsRequest: null,
   setupAccounts: null,
   firstProjectChat: false,
+  connectFirstModel: false,
+  firstStepsProjectId: "",
+  firstStepsProjects: null,
   chatStreaming: null,
   chatAbort: null,
   chatMode: "chat",
@@ -793,7 +805,7 @@ function syncNavigationForLevel() {
     for (const heading of railNav.querySelectorAll("[data-level-heading]")) {
       heading.hidden = !railNav.querySelector("a[data-route][data-level]:not([hidden])");
     }
-    // Essentials has a single system destination, so keep Models one click away.
+    // Open the essentials directly. The advanced view groups additional system tools.
     const system = $("rail-system");
     if (system) {
       const single = current === "chat";
@@ -1026,7 +1038,7 @@ function isLoopbackHost(hostname = window.location.hostname) {
 
 function syncSignInRememberDefault() {
   const box = $("signin-remember");
-  if (box) box.checked = isLoopbackHost();
+  if (box) box.checked = !trialPage && isLoopbackHost();
 }
 
 // A one-time code from `eva connect`, taken from the address and waiting for one click on
@@ -1078,7 +1090,7 @@ function pairRefusalMessage(err) {
 // The sign-in page shows either the form for an access token, or, when a connect link was
 // opened, one button that connects this browser.
 function syncSignInMode() {
-  const pairing = Boolean(pendingPairCode);
+  const pairing = !trialPage && Boolean(pendingPairCode);
   const setHidden = (id, hidden) => {
     const node = $(id);
     if (node) node.hidden = hidden;
@@ -1087,9 +1099,65 @@ function syncSignInMode() {
   setHidden("signin-pair-connect", !pairing);
   setHidden("signin-pair-cancel", !pairing);
   setHidden("signin-lede", pairing);
-  setHidden("signin-cmd-host", pairing);
+  setHidden("signin-cmd-host", pairing || trialPage);
+  setHidden("signin-remember-field", trialPage);
   setHidden("signin-token-field", pairing);
   setHidden("signin-submit", pairing);
+  const fileSignIn = Boolean(trialFileId(state.health));
+  setHidden("signin-trial-file", !fileSignIn);
+  if (trialPage) {
+    $("signin-title").textContent = "Sign in to your Eva trial";
+    $("signin-lede").replaceChildren("In the trial window, find “Trial sign-in file”. ",
+      fileSignIn ? "Choose that " : "Open that ", el("code", { text: "secrets.env" }),
+      fileSignIn ? " file here to sign in without copying a token." : " file privately.");
+    $("signin-token-field").querySelector("label").textContent = fileSignIn ? "Or paste the trial token" : "Trial access token";
+    $("signin-token-hint").textContent = "Use only the value after the equals sign on the first line.";
+    $("signin-connect-hint").textContent = "Reloading asks you to sign in again with this same trial file.";
+    $("signin-submit").classList.toggle("primary", !fileSignIn);
+    $("signin-private-file").value = "";
+    setHidden("signin-token-toggle", true);
+    clear($("signin-pair-card"));
+    clear($("signin-cmd-host"));
+    const input = $("signin-token");
+    input.removeAttribute("name");
+    input.value = "";
+    input.type = "password";
+    $("signin-token-toggle").textContent = "Show";
+    $("signin-token-toggle").setAttribute("aria-pressed", "false");
+  }
+}
+
+async function signInFromTrialFile(event) {
+  const field = event.currentTarget;
+  const file = field.files?.[0];
+  field.value = ""; // Keep the name out of the page and let the user retry the same file.
+  const id = trialFileId(state.health);
+  const submit = $("signin-submit");
+  const choose = $("signin-choose-file");
+  if (!file || !id || !state.needsSignIn || submit.disabled) return;
+  const revision = currentSessionRevision();
+  $("signin-token").value = "";
+  submit.disabled = choose.disabled = true;
+  try {
+    let token;
+    try {
+      token = await trialFileToken(file, id);
+    } catch (_err) {
+      token = "";
+    }
+    if (!state.needsSignIn || revision !== currentSessionRevision()) return;
+    if (!token || trialFileId(state.health) !== id) {
+      showSignIn("Use the sign-in file from this running trial. Files from other trials or installations won’t work.");
+      return;
+    }
+    try {
+      await finishSignIn(token);
+    } catch (err) {
+      showSignIn(tokenRefusalMessage(err));
+    }
+  } finally {
+    submit.disabled = choose.disabled = false;
+  }
 }
 
 // Stores the token, loads the first data with it and leaves the sign-in page. Throws, with the
@@ -1114,6 +1182,10 @@ async function finishSignIn(token) {
 }
 
 function tokenRefusalMessage(err) {
+  if (trialPage) {
+    if (err?.status === 401) return "That trial token was not accepted. Use the sign-in file from the trial window that is still open.";
+    return "Could not sign in to this trial. Check that the trial window is still open and try again.";
+  }
   if (err && err.status === 401) return "That token was not accepted. Check it and try again.";
   if (err && err.status === 0) {
     return "Eva did not answer. Check that the server is running and try again.";
@@ -1182,6 +1254,8 @@ function showSignIn(message = "") {
   state.chatAccounts = null;
   state.chatConnection = "";
   state.chatTarget = null;
+  state.chatPluginDraft = undefined;
+  dismissChatPlugins();
   state.chatLegacyAgent = "";
   state.chatSendIssue = "";
   closeChatHandoff();
@@ -1211,7 +1285,8 @@ function showSignIn(message = "") {
   updatePageChrome("Sign in", "Sign in");
   updateSignOutVisibility();
   updateWorkLevelBanner();
-  const focusTarget = pendingPairCode ? $("signin-pair-connect") : $("signin-token");
+  const focusTarget = pendingPairCode ? $("signin-pair-connect") :
+    trialFileId(state.health) ? $("signin-choose-file") : $("signin-token");
   if (focusTarget) focusTarget.focus();
 }
 
@@ -1370,7 +1445,7 @@ const PALETTE_ITEMS = [
   { id: "view-sessions", group: "Tool", label: "Session history", hint: "Tools & System", href: "#/sessions", minLevel: "work", keywords: "coding terminal history sessions" },
   { id: "view-routines", group: "Tool", label: "Routines", hint: "Tools & System", href: "#/routines", minLevel: "work", keywords: "schedules automation cron" },
   { id: "view-packs", group: "Tool", label: "Packs", hint: "Tools & System", href: "#/packs", minLevel: "work", keywords: "bundles install" },
-  { id: "view-plugins", group: "Tool", label: "Plugins", hint: "Tools & System", href: "#/plugins", minLevel: "work", keywords: "tools mcp extensions kits" },
+  { id: "view-plugins", group: "Tool", label: "Plugins", hint: "Tools & System", href: "#/plugins", minLevel: "chat", keywords: "tools mcp extensions kits" },
   { id: "view-machines", group: "Tool", label: "Machines", hint: "Tools & System", href: "#/machines", minLevel: "work", keywords: "computers remote nodes" },
   { id: "view-computer", group: "Tool", label: "This computer", hint: "Tools & System", href: "#/computer", minLevel: "work", keywords: "hardware doctor servers local" },
   { id: "view-terminal", group: "Tool", label: "Terminal", hint: "Tools & System", href: "#/terminal", minLevel: "work", keywords: "shell bash pty login freehand cli" },
@@ -1623,12 +1698,15 @@ function workLevelSupported() {
   return healthHasFeature("work_level") && !state.workLevelMissing;
 }
 
-function updateWorkLevelBanner() {
+function updateWorkLevelBanner(level = state.workLevel?.level) {
   const banner = $("work-level-banner");
   if (!banner) return;
   const isTurbo = Boolean(
-    workLevelSupported() && !state.needsSignIn && state.workLevel && state.workLevel.level === "turbo",
+    workLevelSupported() && !state.needsSignIn && level === "turbo",
   );
+  if (trialPage && isTurbo && banner.hidden) {
+    banner.querySelector("span").textContent = "This trial is in Turbo. Workers can change or delete files without asking. Work sessions and agents may still ask.";
+  }
   banner.hidden = !isTurbo;
 }
 
@@ -1696,7 +1774,7 @@ async function handleSetWorkLevel(id) {
     if (data && typeof data === "object") state.workLevel = data;
     state.workLevelConfirmId = "";
     const title = workLevelTitle(state.workLevel, (state.workLevel && state.workLevel.level) || id);
-    state.workLevelNotice = "This computer is now at " + title + ".";
+    state.workLevelNotice = (trialPage ? "This trial is now at " : "This computer is now at ") + title + ".";
     announce(state.workLevelNotice);
     // Factories run at a level capped by this setting, so their notes may have changed.
     state.factoriesData = null;
@@ -2367,27 +2445,25 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       accounts: state.setupAccounts,
       folderChat: state.firstProjectChat,
       onReviewPlugins: (engine) => selectPluginAccess(state.chatDotId, engine),
+      onConnectModel: () => { state.connectFirstModel = true; },
       onFolderMode: (chat) => {
         state.firstProjectChat = chat;
         renderKeepingFocus();
       },
-      onAddFolder: (chat, engine) => openAddProjectDialog({
-        projects: state.projects || [], openerId: "setup-project",
-        onAdded: (project) => {
-          if (!project?.id || state.route.name !== "first-steps") return;
-          state.firstStepsChecked = true;
-          if (chat || engine === "pi") {
-            startSetupChat(project.id, engine);
-            refreshProjectsAndThreads();
-            return;
-          }
-          const harness = engine === "harness" || engine === "classic" ? "eva" : engine;
-          // The project handoff has no chat draft. Let the launcher resolve this
-          // agent's current account from fresh data, just like Start in Work.
-          prepareWorkLaunch(project.id, "", { setup: true, harness });
-          window.location.hash = "#/work?launch=review";
-        },
-      }),
+      projects: state.firstStepsProjects,
+      savedProjectId: state.firstStepsProjectId,
+      onPickProject: id => { state.firstStepsProjectId = id; },
+      onOpenFolder: openSetupProject,
+      onAddFolder: (chat, engine) => {
+        const revision = currentSessionRevision();
+        openAddProjectDialog({
+          projects: state.firstStepsProjects || state.projects || [], openerId: "setup-project",
+          allowExisting: true,
+          onAdded: (project) => {
+            if (revision === currentSessionRevision()) openSetupProject(project, chat, engine);
+          },
+        });
+      },
       onStartChat: (engine) => startSetupChat("", engine),
       onSettingsGuide: openSettingsGuide,
       loading: state.firstStepsLoading,
@@ -2467,6 +2543,9 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
         }
         // A late first-run check must not replace a draft or the local
         // preview it opens. Keep First steps available on the next visit.
+        if (val.trim() && destination.plugins && state.chatPluginDraft === undefined) {
+          state.chatPluginDraft = destination.plugins;
+        }
         if (val.trim()) state.firstStepsChecked = true;
       },
       onSend: (text, project) => sendChatMessage(text, project),
@@ -2529,6 +2608,8 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       chatSendIssue: state.chatSendIssue,
       chatAccounts: state.chatAccounts,
       onReviewPlugins: selectPluginAccess,
+      chatPluginLimit: destination.plugins,
+      onChoosePlugins: healthHasFeature("chat_plugin_scope") ? openChatPlugins : null,
       chatConnection: state.chatConnection,
       chatReviewProject: state.chatReviewProject,
       onChangeChatConnection: (value, project) => {
@@ -2614,6 +2695,15 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
   } else if (name === "work") {
     updatePageChrome(params?.session ? "Session" : params?.project ? "Project" : "Projects & sessions", "Work");
     renderWork(host, {
+      ompWorkPlugins: healthHasFeature("omp_work_plugins"),
+      onWorkLevel: (report) => {
+        if (state.needsSignIn || state.workLevelSaving || state.route.name !== "work") return;
+        // The hub reports only a summary. Keep the complete Settings data
+        // separate and refresh it only when the observed level changed.
+        if (Array.isArray(report.levels)) state.workLevel = report;
+        else if (report.level !== state.workLevel?.level) loadWorkLevel();
+        updateWorkLevelBanner(report.level);
+      },
       route: { name, params: params || {} },
       onNeedsYouCount: (count) => setWorkNeedsYouCount(count),
       navigate: (hash) => {
@@ -2849,6 +2939,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       machine: state.factoriesMachine,
       activeTab: state.factoriesActiveTab,
       watchFactoryName: state.factoriesWatchName,
+      watchFactoryFolder: state.factoriesWatchFolder,
       plannerRoutes: state.factoriesPlannerRoutes,
       importDrawer: state.factoriesImport,
       actionErrorsByName: state.factoriesActionErrorsByName,
@@ -2867,14 +2958,17 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       deletingName: state.factoryDeletingName,
       onSelectTab: (tab) => {
         if (tab !== "watch") stopWatch();
+        state.factoriesWatchName = state.factoriesWatchFolder = "";
         if (tab !== "factories") cancelFactoryWizardRead();
         state.factoriesActiveTab = tab;
         if (tab === "proofs") loadProofs({ silent: Boolean(state.proofsData) });
         renderCurrentRoute();
       },
       onWatchFactory: (factory) => {
+        if (!factory?.name || factory.machine || !factory.folder) return;
         state.factoriesActiveTab = "watch";
-        state.factoriesWatchName = factory?.name || "";
+        state.factoriesWatchName = factory.name;
+        state.factoriesWatchFolder = factory.folder;
         cancelFactoryWizardRead();
         state.factoriesWizard.open = false;
         renderCurrentRoute();
@@ -2886,6 +2980,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       onRetry: () => loadFactories(),
       onMachineChange: (nextMachine) => {
         if (nextMachine === state.factoriesMachine) return;
+        state.factoriesWatchName = state.factoriesWatchFolder = "";
         state.factoriesMachine = nextMachine;
         state.factoriesData = { machines: state.factoriesData?.machines, factories: [] };
         state.factoryRunState = null;
@@ -3121,6 +3216,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
   } else if (name === "models") {
     updatePageChrome("Models", "Models");
     renderModels(host, {
+      fromSetup: params.from === "setup",
       loading: state.modelsLoading,
       error: state.modelsError,
       hardware: state.hardware,
@@ -3129,6 +3225,9 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       lanesData: state.lanesData,
       lanesUnavailable: state.lanesUnavailable,
       canChangeOrder: modelOrderSupported(),
+      piSignIn: healthHasFeature("pi_chat_signin"),
+      openRouterModels: healthHasFeature("openrouter_models"),
+      providerPresets: state.health?.provider_presets,
       activeTab: params.tab || "routing",
       onOpenModelOrder: () => openModelOrderSetting(),
       onRetry: () => loadModels({ fresh: true }),
@@ -3191,6 +3290,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
   } else if (name === "plugins") {
     updatePageChrome("Plugins", "Plugins");
     renderPlugins(host, {
+      fromSetup: params.from === "setup",
       loading: state.pluginsLoading,
       kitsLoading: state.kitsLoading,
       error: state.pluginsError,
@@ -3209,6 +3309,8 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       },
       onShareChatTools: handleShareChatTools,
       onApplySharing: healthHasFeature("plugin_sharing_batch") ? applyPluginSharing : null,
+      projectSharing: healthHasFeature("plugin_project_access"),
+      onProjectsChanged: () => loadPlugins({ fresh: true, silent: true }),
       expandedPluginIds: state.expandedPluginIds,
       expandedKitIds: state.expandedKitIds,
       pluginToolsByAccount: state.pluginToolsByAccount,
@@ -3251,7 +3353,9 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
         state.pluginFormDrafts = { ...state.pluginFormDrafts, [formKey]: draft };
       },
       onSubmitAccountForm: (formKey, payload) => handleSubmitPluginAccountForm(formKey, payload),
-      onTestPluginAccount: (accountId) => handleTestPluginAccount(accountId),
+      onTestPluginAccount: handleTestPluginAccount,
+      onInstallAdapter: handleInstallAdapter,
+      onChooseBrowser: handleBrowserChoice,
       onToggleAccountTools: (accountId, open) => {
         state.pluginToolsOpenByAccount = {
           ...state.pluginToolsOpenByAccount,
@@ -3934,10 +4038,10 @@ function switchComposer(dot, thread = "", isNew = false) {
   leavePendingChat();
   chatLoadSeq++;
   state.chatLoading = false;
-  if (state.chatDraft || state.chatConnection || state.chatRetry || state.chatTarget) {
+  if (state.chatDraft || state.chatConnection || state.chatRetry || state.chatTarget || state.chatPluginDraft !== undefined) {
     state.chatComposers.set(previous, {
       draft: state.chatDraft, connection: state.chatConnection, project: state.chatReviewProject,
-      retry: state.chatRetry, target: state.chatTarget,
+      retry: state.chatRetry, target: state.chatTarget, pluginDraft: state.chatPluginDraft,
       newProject: state.chatNewProjectId,
     });
   }
@@ -3946,6 +4050,7 @@ function switchComposer(dot, thread = "", isNew = false) {
   state.chatDraft = saved?.draft || "";
   state.chatConnection = saved?.connection || "";
   state.chatTarget = saved?.target ?? null;
+  state.chatPluginDraft = saved?.pluginDraft;
   if (isNew) state.chatNewProjectId = saved?.newProject;
   state.chatSendIssue = "";
   state.chatReviewProject = saved?.project ?? null;
@@ -3994,10 +4099,53 @@ function defaultNewChatProject() {
   return state.projects.some((p) => p.id === pid && p.shown !== false) ? pid : "";
 }
 
+function openChatPlugins() {
+  if (state.chatStreaming || state.chatCreatingThread || state.chatConnection || state.needsSignIn) return;
+  const target = chatDestination();
+  const key = composerKey();
+  const project = activeChatProjectId();
+  const mode = state.chatMode;
+  const position = latestSavedMessage();
+  chooseChatPlugins({
+    agentId: state.chatDotId, engine: target.agent, profile: isChatProfile(target.profile), mode,
+    sandboxed: state.projects?.find(p => p.id === project)?.sandbox_enabled,
+    limit: target.plugins,
+    current: () => {
+      const now = chatDestination();
+      return !state.needsSignIn && !state.chatCreatingThread && !state.chatStreaming && !state.chatConnection &&
+        state.route.name === "chat" && key === composerKey() && project === activeChatProjectId() &&
+        mode === state.chatMode && position === latestSavedMessage() &&
+        target.agent === now.agent && target.profile === now.profile;
+    },
+    onChoose: (ids) => {
+      state.chatPluginDraft = ids;
+      state.chatSendIssue = "";
+      renderKeepingFocus();
+    },
+    onManage: selectPluginAccess,
+  });
+}
+
 function selectPluginAccess(agent, engine) {
   state.pluginsTab = "plugins";
   state.pluginsSearch = "";
   state.pluginAccessSelection = { agent, engine };
+}
+
+function openSetupProject(project, chat, engine) {
+  if (state.needsSignIn || state.route.name !== "first-steps" || !project?.id ||
+      project.shown === false || project.folder_exists === false || state.harnessSaving) return;
+  state.firstStepsChecked = true;
+  if (chat || engine === "pi") {
+    startSetupChat(project.id, engine);
+    refreshProjectsAndThreads();
+    return;
+  }
+  const harness = engine === "harness" || engine === "classic" ? "eva" : engine;
+  // Only open the review. The launcher checks its fresh account and folder
+  // list again before enabling a start.
+  prepareWorkLaunch(project.id, "", { setup: true, harness });
+  window.location.hash = "#/work";
 }
 
 function startSetupChat(projectId, engine) {
@@ -4601,11 +4749,12 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
     if (state.needsSignIn || state.route.name !== "chat" || targetKey !== composerKey() ||
         revision !== currentSessionRevision() || state.chatStreaming || state.chatCreatingThread ||
         after.issue || state.chatConnection || after.agent !== destination.agent ||
-        after.profile !== destination.profile || position !== latestSavedMessage() ||
+        after.profile !== destination.profile || after.plugins !== destination.plugins || position !== latestSavedMessage() ||
         (!continuing && state.chatDraft.trim() !== text) || retry !== state.chatRetry) return;
   }
   const guarded = destination.guarded;
   const route = guarded ? {
+    ...(destination.limitChange ? { plugins: destination.limitChange } : {}),
     agent: destination.agent, profile_id: destination.profile || "default", confirm_history: destination.review,
   } : null;
 
@@ -4637,7 +4786,7 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
       if (!current()) return;
       const after = chatDestination();
       if (draft !== state.chatDraft || selectedProject !== state.chatNewProjectId ||
-          after.agent !== destination.agent || after.profile !== destination.profile ||
+          after.agent !== destination.agent || after.profile !== destination.profile || after.plugins !== destination.plugins ||
           after.issue || state.chatConnection || state.chatStreaming || retry !== state.chatRetry) {
         throw new Error("The draft or destination changed. Review it before sending.");
       }
@@ -4669,8 +4818,12 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
     content: text,
     local: true,
     route_engine: destination.agent, route_profile: destination.profile || null,
+    route_plugins: destination.plugins,
     after: Math.max(0, ...state.chatMessages.map(m => Number(m.id) || 0)),
   };
+  // Remember this choice on the scoped question, even when a reply fails.
+  // Never send an explicit reset on a later message by accident.
+  state.chatPluginDraft = undefined;
   const turnKey = composerKey();
   state.chatMessages = [...state.chatMessages, userMsg];
 
@@ -4958,6 +5111,7 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
     if (turnKey !== composerKey() || state.needsSignIn) return;
     if (err?.code === "chat_route" || (!retry && err?.code === "chat_changed")) {
       state.chatMessages = state.chatMessages.filter(m => m !== userMsg);
+      if (destination.plugins) state.chatPluginDraft = destination.plugins;
       if (!continuing && (!state.chatDraft || state.chatDraft === retry?.priorDraft)) state.chatDraft = text;
       if (retry) state.chatRetry = retry;
       if (err.code === "chat_changed") {
@@ -4977,6 +5131,7 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
     if (retry && err?.code === "chat_changed") {
       // Another tab won the guarded insert. This provisional turn never ran.
       state.chatMessages = state.chatMessages.filter(m => m !== userMsg);
+      if (destination.plugins) state.chatPluginDraft = destination.plugins;
       if (state.chatDraft === retry.priorDraft) {
         state.chatDraft = text;
         state.chatRetry = retry;
@@ -5957,7 +6112,7 @@ async function loadFactories({ silent = false } = {}) {
   if (typeof fetchModelRouter === "function") {
     fetchModelRouter().then((router) => {
       if (router && Array.isArray(router.routes)) {
-        state.factoriesPlannerRoutes = router.routes.filter((r) => r && r.available !== false);
+        state.factoriesPlannerRoutes = router.routes.filter((r) => r && r.available !== false && !r.chat_only);
         if (state.route.name === "factories" && state.factoriesWizard.open) renderCurrentRoute();
       }
     }).catch(() => {});
@@ -6671,6 +6826,7 @@ async function loadPlugins({ fresh = false, silent = false } = {}) {
 
 // --- Multi-question batches, Chat mode/engine controls & inline Quick Run ---
 
+// Legacy daemons have no agent report. Pi requires an explicit positive report.
 const BUILTIN_CHAT_ENGINES = ["harness", "freehand", "omp", "claude", "codex", "agy", "classic"];
 const BUILTIN_ENGINE_LABELS = {
   harness: "Eva Native",
@@ -6695,13 +6851,8 @@ function chatEngineLabel(id) {
 }
 
 function isAllowedChatEngine(clean) {
-  if (!clean) return false;
-  if (BUILTIN_CHAT_ENGINES.includes(clean)) return true;
-  const avail =
-    state.harnessData && Array.isArray(state.harnessData.available_agents)
-      ? state.harnessData.available_agents
-      : [];
-  return avail.some((a) => a && String(a.id || "").toLowerCase() === clean && a.supports_chat === true);
+  if (!state.harnessData?.available_agents?.length) return BUILTIN_CHAT_ENGINES.includes(clean);
+  return canUseChatEngine(state.harnessData, clean);
 }
 
 function activeChatProjectId() {
@@ -7041,7 +7192,10 @@ function chatDestination() {
   const model = !rows.length && !state.chatTarget && !state.chatConnection
     ? defaultChatAccount(state.chatAccounts, agent) : null;
   const profile = state.chatTarget?.profile ?? prev?.route_profile ?? preferred?.id ?? model?.id ?? "";
-  const guarded = Boolean(profile || prev?.route_profile || (connected && (state.chatTarget || prev?.route_engine)));
+  const previousLimit = Array.isArray(prev?.route_plugins) ? prev.route_plugins : null;
+  const plugins = state.chatPluginDraft === undefined ? previousLimit : state.chatPluginDraft;
+  const limitChange = plugins ? { accounts: plugins } : previousLimit ? "restore_defaults" : null;
+  const guarded = Boolean(limitChange || profile || prev?.route_profile || (connected && (state.chatTarget || prev?.route_engine)));
   const review = Boolean(guarded && rows.length &&
     (prev?.route_engine !== agent || (prev?.route_profile || "") !== profile));
   const api = profile && !isChatProfile(profile);
@@ -7050,22 +7204,27 @@ function chatDestination() {
     : signIns(state.chatAccounts).find(r => r.agent === agent && r.id === profile));
   const checking = Boolean((profile || agent === "pi") && !state.chatAccounts && state.chatAccountsRequest);
   let issue = "";
-  if (checking) {
+  if (limitChange && !healthHasFeature("chat_plugin_scope")) {
+    issue = "Update Eva on this computer to keep the plugin limit for this chat.";
+  } else if (!state.chatConnection && !isAllowedChatEngine(agent)) {
+    issue = "This agent is unavailable in Chat. Choose another agent or check its installation.";
+  } else if (checking) {
     issue = "Checking this sign-in…";
   } else if (agent === "pi" && !profile) {
-    issue = "Choose a saved API account for Pi.";
+    issue = healthHasFeature("pi_chat_signin") ? "Choose a Pi sign-in or a shared API account." : "Choose a saved API account for Pi.";
   } else if (api) {
     if (!row?.ready) issue = row?.detail || "That API account is unavailable. Choose another account in Models.";
   } else if (profile && checkedSignIn(row) && !chatSignIn(row)) {
     issue = row.agent === "freehand"
       ? "FreeHand runs commands without asking. Choose another agent at this safety level."
+      : row.agent === "pi" && !row.model ? "Choose a model for this Pi profile in Models."
       : "This agent is unavailable in Chat. Choose another agent.";
   } else if (profile && !checkedSignIn(row)) {
     issue = row?.detail || (state.chatAccounts
       ? "This sign-in is unavailable. Choose another account."
       : "Could not verify this sign-in. Refresh or check Models.");
   }
-  return { agent, profile, review, guarded, issue, checking, label: row?.label || "Agent default",
+  return { agent, profile, plugins, limitChange, review, guarded, issue, checking, label: row?.label || "Agent default",
     sameAgent: prev?.route_engine === agent };
 }
 
@@ -7289,6 +7448,20 @@ function handleClosePluginAccountForm(formKey) {
   renderCurrentRoute();
 }
 
+// A local build may outlive this browser login. A late reply must not
+// clear or update an identically named form opened after sign-in.
+function pluginWriteGuard(key) {
+  const revision = currentSessionRevision();
+  state.pluginFormSavingKey = key;
+  return () => revision === currentSessionRevision() && !state.needsSignIn && state.pluginFormSavingKey === key;
+}
+
+function finishPluginWrite(current) {
+  if (!current()) return;
+  state.pluginFormSavingKey = "";
+  if (state.route.name === "plugins") renderCurrentRoute();
+}
+
 async function handleSubmitPluginAccountForm(formKey, payload) {
   if (!formKey || !payload || state.needsSignIn || state.pluginFormSavingKey) return;
   if (payload._validationError) {
@@ -7297,7 +7470,7 @@ async function handleSubmitPluginAccountForm(formKey, payload) {
     return;
   }
   const isEdit = formKey.startsWith("edit:");
-  state.pluginFormSavingKey = formKey;
+  const current = pluginWriteGuard(formKey);
   state.pluginFormErrors = { ...state.pluginFormErrors, [formKey]: "" };
   state.pluginAccountNotice = "";
   renderCurrentRoute();
@@ -7314,6 +7487,7 @@ async function handleSubmitPluginAccountForm(formKey, payload) {
         body.secrets = payload.secrets;
       }
       await updatePluginAccount(payload.accountId, body);
+      if (!current()) return;
       state.pluginEditAccountId = "";
       state.pluginAccountNotice = "Saved plugin account changes.";
     } else {
@@ -7328,7 +7502,9 @@ async function handleSubmitPluginAccountForm(formKey, payload) {
           ? payload.enabled_harnesses
           : [],
       };
+      if (payload.install_adapter === true) body.install_adapter = true;
       const saved = await createPluginAccount(body);
+      if (!current()) return;
       accountId = saved?.account?.id;
       if (accountId) state.pluginToolsOpenByAccount[accountId] = true;
       state.pluginFormOpenIds.delete(payload.service);
@@ -7346,18 +7522,95 @@ async function handleSubmitPluginAccountForm(formKey, payload) {
     }
     announce(state.pluginAccountNotice);
     await loadPlugins({ fresh: true, silent: true });
+    return accountId;
   } catch (err) {
-    if (err && err.unauthorized) return;
+    if (!current() || err?.unauthorized) return;
     state.pluginFormErrors = {
       ...state.pluginFormErrors,
-      [formKey]: (err && err.message) || "Could not save plugin account.",
+      [formKey]: (err && err.message) || (payload.install_adapter
+        ? "Could not install this adapter. Check the prerequisites and connection on the Eva host."
+        : "Could not save plugin account."),
     };
   } finally {
-    state.pluginFormSavingKey = "";
-    if (!state.needsSignIn && state.route.name === "plugins") {
-      renderCurrentRoute();
-    }
+    finishPluginWrite(current);
   }
+}
+
+async function handleInstallAdapter(id, service, repair) {
+  if (!id || !service || state.pluginFormSavingKey || state.needsSignIn || state.route.name !== "plugins") return;
+  const plugin = state.pluginsData?.plugins?.find((p) => p.id === service);
+  if (!plugin?.setup?.installable || plugin.setup.installed !== repair ||
+      !plugin.accounts?.some((a) => a.id === id)) return;
+  const key = "adapter:" + service;
+  const current = pluginWriteGuard(key);
+  state.pluginAccountNotice = "";
+  delete state.pluginFormErrors[key];
+  renderCurrentRoute();
+  try {
+    const installed = await installPluginAdapter(id, service, repair);
+    if (!current()) return;
+    if (!installed?.installed) throw new Error("Installation could not be verified. Check the adapter again.");
+    // All accounts for this service use the same local adapter. Retire
+    // old discovery data, including any result still in flight.
+    for (const account of plugin.accounts) {
+      delete state.pluginToolsByAccount[account.id];
+      delete state.pluginTestResults[account.id];
+    }
+    state.pluginAccountNotice = plugin.label + " adapter installed. Your sharing choices are unchanged.";
+    announce(state.pluginAccountNotice);
+    await loadPlugins({ fresh: true, silent: true });
+  } catch (error) {
+    if (current() && !error?.unauthorized) {
+      state.pluginFormErrors[key] = error?.message || "Could not install this adapter.";
+    }
+  } finally {
+    finishPluginWrite(current);
+  }
+}
+
+async function handleBrowserChoice(id, service, action, managed) {
+  if (!id || state.needsSignIn || state.pluginFormSavingKey || state.route.name !== "plugins") return;
+  const plugin = state.pluginsData?.plugins?.find((p) => p.id === service);
+  const account = plugin?.accounts?.find((a) => a.id === id);
+  const b = plugin?.setup?.browser;
+  if (!account || !b || (account.managed_browser === true) !== managed ||
+      !["playwright", "chrome-devtools"].includes(service) ||
+      !["install", "repair", "use", "system"].includes(action)) return;
+  if (action !== "system" && (!b.supported || !plugin.setup.installed ||
+      (action === "use" ? !b.installed : b.missing_launcher))) return;
+  const key = "browser:" + id;
+  const current = pluginWriteGuard(key);
+  delete state.pluginFormErrors[key];
+  state.pluginAccountNotice = "";
+  renderCurrentRoute();
+  try {
+    const result = await selectPluginBrowser(id, service, action, managed);
+    if (!current()) return;
+    const headless = action !== "system";
+    if (!result?.ok || result.managed_browser !== headless || (headless && !result.browser_installed)) {
+      throw new Error("Couldn’t confirm the browser choice. Refresh Plugins to check.");
+    }
+    const affected = action === "repair" || action === "install"
+      ? state.pluginsData.plugins.filter((p) => p.setup?.browser).flatMap((p) => p.accounts || []) : [account];
+    for (const a of affected) {
+      if (a.id !== id && !a.managed_browser) continue;
+      delete state.pluginToolsByAccount[a.id];
+      delete state.pluginTestResults[a.id];
+    }
+    const name = account.label || plugin.label;
+    state.pluginAccountNotice = (headless ? "Headless browser" : "System browser") +
+      " selected for " + name + ". Tool permissions are unchanged.";
+    announce(state.pluginAccountNotice);
+    await loadPlugins({ fresh: true, silent: true });
+  } catch (error) {
+    if (!current() || error?.unauthorized) return;
+    if (error?.status === 409) {
+      state.pluginFormErrors[key] = "Browser choice changed elsewhere. Review the current selection.";
+      await loadPlugins({ fresh: true, silent: true });
+    } else {
+      state.pluginFormErrors[key] = error?.message || "Could not update the browser. Refresh Plugins before trying again.";
+    }
+  } finally { finishPluginWrite(current); }
 }
 
 async function handleTestPluginAccount(accountId) {
@@ -7375,7 +7628,8 @@ async function handleTestPluginAccount(accountId) {
     if (state.pluginTestResults[accountId] !== pending) return;
     const ok = res?.ok === true && res.ready === true;
     state.pluginTestResults[accountId] = { ...res, ok, checkedAt: Date.now() };
-    announce(ok ? "Plugin check passed." : "Plugin check failed.");
+    announce(!ok ? "Plugin check failed." : res.sign_in_verified === false ?
+      "Tools listed. Sign-in unverified." : "Plugin check passed.");
   } catch (err) {
     if (err?.unauthorized || state.pluginTestResults[accountId] !== pending) return;
     state.pluginTestResults[accountId] = {
@@ -9265,9 +9519,11 @@ function offlineCheckProps() {
 
 async function checkSetupOffline() {
   if (state.needsSignIn || state.offlineCheck?.running || !healthHasFeature("offline_checks")) return;
+  const source = state.route.name;
   const job = { running: true };
   state.offlineCheck = job;
   renderKeepingFocus();
+  const scroll = $("view-host")?.scrollTop;
   try {
     job.report = await runOfflineChecks();
   } catch (e) {
@@ -9277,13 +9533,22 @@ async function checkSetupOffline() {
   } finally {
     job.running = false;
     if (state.offlineCheck === job && !state.needsSignIn && ["settings", "first-steps"].includes(state.route.name)) {
+      // Reveal a result below the phone toolbar only if the user stayed
+      // with the check. A slow response must not pull them back to it.
+      const reveal = source === state.route.name && scroll === $("view-host")?.scrollTop &&
+        (document.activeElement === document.body || focusIsInside("run-offline-checks"));
       renderKeepingFocus();
+      if (reveal) {
+        $("run-offline-checks")?.closest(".offline-checks")?.querySelector(".offline-result")
+          ?.scrollIntoView({ block: "nearest", behavior: "instant" });
+      }
     }
   }
 }
 
 async function loadFirstSteps({ fresh = false, silent = false } = {}) {
   if (state.firstStepsLoading || state.needsSignIn) return;
+  const revision = currentSessionRevision();
   state.firstStepsLoading = true;
   if (!silent) {
     state.firstStepsError = "";
@@ -9291,7 +9556,7 @@ async function loadFirstSteps({ fresh = false, silent = false } = {}) {
   }
 
   try {
-    const [hwRes, docRes, srvRes, lanesRes, packsRes, pluginsRes, accountsRes] = await Promise.allSettled([
+    const [hwRes, docRes, srvRes, lanesRes, packsRes, pluginsRes, accountsRes, projectsRes] = await Promise.allSettled([
       fetchLocalHardware({ fresh }),
       fetchLocalDoctor({ fresh }),
       fetchLocalServers({ fresh }),
@@ -9299,9 +9564,13 @@ async function loadFirstSteps({ fresh = false, silent = false } = {}) {
       fetchLocalPacks(),
       loadPlugins({ fresh, silent: true }),
       healthHasFeature("model_connections") ? fetchModelConnections() : null,
+      fetchProjectsSettled(),
     ]);
 
-    if (state.needsSignIn) return;
+    if (state.needsSignIn || revision !== currentSessionRevision()) return;
+    const saved = projectsRes.status === "fulfilled" && projectsRes.value?.ok
+      ? projectsRes.value.value?.projects : null;
+    state.firstStepsProjects = Array.isArray(saved) ? saved : null;
     state.setupAccounts = accountsRes.status === "fulfilled" ? accountsRes.value : null;
     for (const r of [hwRes, docRes, srvRes, lanesRes, packsRes, pluginsRes, accountsRes]) {
       if (r.status === "rejected" && r.reason && r.reason.unauthorized) return;
@@ -9369,9 +9638,9 @@ async function loadFirstSteps({ fresh = false, silent = false } = {}) {
       announce(summaryMsg);
     }
   } finally {
-    state.firstStepsLoading = false;
-    if (!state.needsSignIn && state.route.name === "first-steps") {
-      renderCurrentRoute();
+    if (revision === currentSessionRevision()) {
+      state.firstStepsLoading = false;
+      if (!state.needsSignIn && state.route.name === "first-steps") renderCurrentRoute();
     }
   }
 }
@@ -9489,14 +9758,23 @@ function handleRouteChange({ moveFocus = true } = {}) {
   closeSettingsGuide();
   closeChatHandoff();
   leavePendingChat();
+  const connectFirstModel = state.connectFirstModel && state.route.name === "first-steps";
+  state.connectFirstModel = false;
   state.route = parseHash(window.location.hash);
   state.chatAccountsRequest?.abort();
   state.chatAccountsRequest = null;
   state.chatAccounts = null;
+  if (state.route.name !== "plugins" || state.route.params.tab === "kits") {
+    // Keep ordinary unsaved edits, never a secret from a form the user left.
+    for (const draft of Object.values(state.pluginFormDrafts)) draft.secrets = {};
+  }
   if (state.route.name === "plugins" && state.route.params.tab === "kits") state.pluginsTab = "kits";
   if (state.route.name === "templates" && state.route.params.id !== state.templateSelectedId) clearTemplateDetail();
   if (state.route.name !== "settings") stopPhonePairTimers();
   if (state.needsSignIn) return;
+  // Recheck saved projects on entry. The previous list may refer to a
+  // removed folder, even when the other setup cards can render from cache.
+  if (state.route.name === "first-steps") state.firstStepsProjects = null;
   // The first Build render can contain a previous ledger. Follow a deep link
   // only once the request for this visit settles, even on a silent refresh.
   if (state.route.name === "factories" && state.route.params.focus === "proofs") state.proofsLoading = true;
@@ -9555,6 +9833,9 @@ function handleRouteChange({ moveFocus = true } = {}) {
     if (!state.recommendation || !state.models) {
       loadModels({ fresh: false });
     }
+    // Only the explicit first-run action opens the chooser. A bookmark or
+    // refresh returns to the list and never restarts account setup.
+    if (connectFirstModel && state.route.params.from === "setup") $("models-add-provider-btn")?.click();
   } else if (state.route.name === "packs") {
     loadPacks({ silent: Boolean(state.packsData) });
     if (state.packActiveJobId) {
@@ -9802,15 +10083,16 @@ function wireShellControls() {
   $("more-signout-btn").addEventListener("click", performSignOut);
 
   const signinCmdHost = $("signin-cmd-host");
-  if (signinCmdHost) {
+  if (signinCmdHost && !trialPage) {
     clear(signinCmdHost);
-    signinCmdHost.append(commandBox("eva setup token --copy"));
+    signinCmdHost.append(commandBox(signinCmdHost.dataset.command));
   }
   syncSignInRememberDefault();
 
   const signinTokenToggle = $("signin-token-toggle");
   if (signinTokenToggle) {
     signinTokenToggle.addEventListener("click", () => {
+      if (trialPage) return;
       const input = $("signin-token");
       if (!input) return;
       const showing = input.type === "text";
@@ -9820,8 +10102,16 @@ function wireShellControls() {
     });
   }
 
+  $("signin-choose-file").addEventListener("click", () => {
+    if (state.needsSignIn && trialFileId(state.health) && !$("signin-submit").disabled) {
+      $("signin-private-file").click();
+    }
+  });
+  $("signin-private-file").addEventListener("change", signInFromTrialFile);
+
   $("signin-form").addEventListener("submit", async (event) => {
     event.preventDefault();
+    if ($("signin-submit").disabled) return;
     // With a connect link open, Enter does what the one button does.
     if (pendingPairCode) {
       connectPendingPairCode();
@@ -9831,13 +10121,17 @@ function wireShellControls() {
     const submitBtn = $("signin-submit");
     const raw = input.value.trim();
     if (!raw) {
-      showSignIn("Enter your access token or one-time code before signing in.");
+      showSignIn(trialPage ? "Enter the token for this trial." : "Enter your access token or one-time code before signing in.");
+      return;
+    }
+    if (trialPage && raw.startsWith("EVA_API_BEARER_TOKEN=")) {
+      showSignIn("Paste only the value after the equals sign in the trial file.");
       return;
     }
     submitBtn.disabled = true;
     try {
       // A pasted connect link or one-time code goes the same way as an opened link.
-      const code = pairCodeFromText(raw);
+      const code = trialPage ? "" : pairCodeFromText(raw);
       if (code) {
         try {
           await connectWithPairCode(code, { fallbackToken: code === raw.toLowerCase() ? raw : "" });
@@ -9888,6 +10182,10 @@ function wireShellControls() {
 // After a connect link was taken from the address: show the one-click card, or say what is
 // wrong with the link. Returns whether the sign-in page is now showing.
 function openPairLink() {
+  if (trialPage) {
+    pendingPairCode = pairLinkProblem = "";
+    return false;
+  }
   if (pendingPairCode && state.authEnforced) {
     showSignIn();
     return true;
@@ -9909,6 +10207,9 @@ function performSignOut({ expired = false } = {}) {
   state.setupAccounts = null;
   state.offlineCheck = null;
   state.firstProjectChat = false;
+  state.firstStepsProjects = null;
+  state.firstStepsProjectId = "";
+  state.firstStepsLoading = false;
   stopAgentProfiles();
   stopConnectionAccounts();
   state.needsSignIn = true;
@@ -10187,7 +10488,7 @@ async function boot() {
   // with the link); nothing is sent to the server until that button is pressed.
   const showingPairLink = openedPairLink && openPairLink();
   if (!showingPairLink) {
-    if (state.authEnforced && !hasToken()) {
+    if ((state.authEnforced || trialPage) && !hasToken()) {
       showSignIn();
     } else {
       hideSignIn();

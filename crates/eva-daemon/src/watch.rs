@@ -217,7 +217,7 @@ async fn list(
     let resources = snapshot.resources(work, &gpu, std::process::id());
     Ok(reply(json!({
         "project":project.id, "folder":project.folder, "supported":machine::OUTSIDE_SUPPORTED || cfg!(windows),
-        "work_process_only":cfg!(windows),
+        "work_process_only":cfg!(windows), "platform":std::env::consts::OS,
         "tmux":snapshot.tmux, "sessions":snapshot.sessions, "resources":resources,
         "sampled_at":snapshot.sampled_at, "outside_unavailable":snapshot.outside_unavailable,
     })))

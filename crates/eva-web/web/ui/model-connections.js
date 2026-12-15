@@ -8,14 +8,16 @@ export const usesSignIns = (agent) => ["codex", "claude", "omp", "freehand"].inc
 export const checkedSignIn = (row) => row?.installed === true && row.ready === true && row.state === "ready";
 // Account status and permission to use this agent in Chat are independent.
 export const chatSignIn = (row) => checkedSignIn(row) &&
-  (row.chat_allowed === true || (!("chat_allowed" in row) && row.agent !== "freehand"));
+  (row.agent === "pi" ? row.chat_allowed === true && typeof row.model === "string" && Boolean(row.model.trim())
+    : row.chat_allowed === true || (!("chat_allowed" in row) && row.agent !== "freehand"));
 
 export function signIns(report) {
   if (!hasSignIns(report)) return [];
   const found = new Map();
   for (const row of report.vendor_profiles) {
     if (typeof row?.id !== "string" || !/^vp_[a-f0-9]{32}$/.test(row.id)) continue;
-    if (found.has(row.id) || !usesSignIns(row.agent) ||
+    const namedPi = row.agent === "pi" && row.existing === false && row.provider === "openai-codex";
+    if (found.has(row.id) || !(usesSignIns(row.agent) || namedPi) ||
         typeof row.label !== "string" || !row.label.trim()) {
       found.set(row.id, null);
     } else {
@@ -34,6 +36,13 @@ function choiceName(row, choices) {
   return row.label + (row.shared ? " (" + row.model + ")" : row.managed ? " (Eva)" : " (CLI)");
 }
 
+function connectionSummary(row) {
+  const effort = row.shared && row.reasoning_effort && row.reasoning_effort !== "auto"
+    ? row.reasoning_effort + " effort" : "";
+  const model = row.model && !row.billing?.includes(row.model) ? row.model : "";
+  return [row.billing, model, effort].filter(Boolean).join(" · ");
+}
+
 export function modelConnectionInfo(report, harness, id) {
   const available = hasModelConnections(report);
   const agent = harness === "omp" ? "OMP" : harness === "freehand" ? "FreeHand" : "";
@@ -47,12 +56,12 @@ export function modelConnectionInfo(report, harness, id) {
   else if (!supported) reason = support?.detail || "Named connections are unavailable for " + agent + " on this computer.";
   else if (id && !row) reason = "The saved connection is missing. Choose another account or Agent default.";
   else if (id && row.ready !== true) reason = row.detail || "This account needs attention in Models.";
-  else if (!id && !choices.length) reason = "Add an account to use OpenRouter Free.";
+  else if (!id && !choices.length) reason = "Add an API account in Models.";
   else if (!id && !choices.some((item) => item.ready === true)) reason = "Your accounts need attention in Models.";
-  // A named model does not attach Eva's plugin accounts to either runner.
+  // A connection alone never grants tool access.
   const tools = id && agent
     ? (supported && support.detail || (harness === "omp"
-      ? "OMP can only read, write and edit local files. Eva plugins are unavailable."
+      ? "OMP can read, write and edit local files. Select individual project tools when starting a supported Work session."
       : "FreeHand runs shell commands without asking. Eva plugins are unavailable.")) +
       (harness === "omp"
         ? " For GitHub, use Chat with Eva Native or share approved tools with OMP Chat."
@@ -68,7 +77,7 @@ export function modelConnectionInfo(report, harness, id) {
     reason,
     choices,
     row,
-    label: row ? [choiceName(row, choices), row.billing].filter(Boolean).join(" · ") :
+    label: row ? [choiceName(row, choices), connectionSummary(row)].filter(Boolean).join(" · ") :
       available ? "Missing connection" : "Unverified connection",
   };
 }
@@ -107,7 +116,7 @@ export function modelConnectionPicker({ report, harness, value, chat = false, lo
   );
   let note = info.reason;
   if (info.row) {
-    const details = [info.agent, info.row.billing].filter(Boolean).join(" · ");
+    const details = [info.agent, !chat && info.row.label, connectionSummary(info.row)].filter(Boolean).join(" · ");
     const action = note || conflict || (chat ? "New Work session. Chat history stays here." : "");
     note = [details + ".", action, !info.blocked && info.tools].filter(Boolean).join(" ");
   } else if (!note && !chat) {
@@ -146,9 +155,13 @@ export function directChatAccounts(report, agent) {
 }
 
 export function defaultChatAccount(report, agent) {
+  // FreeHand API accounts belong to Work. Never reinterpret one as a
+  // FreeHand Chat identity. A missing direct account still blocks sending.
+  if (!["harness", "omp", "pi"].includes(agent)) return undefined;
   const defaults = report?.default_harnesses?.[agent === "harness" ? "eva" : agent];
   const rows = directChatAccounts(report, agent);
   const id = defaults?.connection_id || defaults?.model_connection;
-  if (defaults) return id ? rows.find((row) => row.id === id) : undefined;
+  if (defaults) return id ? rows.find((row) => row.id === id) ||
+    { id, label: "Unavailable API account", ready: false } : undefined;
   return report?.default_harnesses ? undefined : rows.find((row) => row.preferred);
 }

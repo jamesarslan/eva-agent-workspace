@@ -2,7 +2,7 @@
 //! - Injects compact Tier 1 `<memory>` YAML (<= 500 tokens) + top FTS5 Tier 3 archive hits
 //! - Keeps working memory razor-thin (last 6 turns)
 //! - Supports structured delta memory patching (`patch_memory`), Forge handoffs, Spaces & drafts
-//! - Auto-triggers background telegraphic compaction every 10 turns
+//! - Default chat compaction runs only when requested.
 
 
 #[path = "eva_actions.rs"]
@@ -387,7 +387,7 @@ fn run_classic_turn_inner(
     let history_rows = db.turn_history(dot_id, thread_id, user_text, 6, already_saved)?;
     let history: Vec<(String, String)> = history_rows.into_iter().map(|m| (m.sender, m.content)).collect();
     // Tier 2 Compact Core State YAML (strictly <= 500 tokens)
-    let core_memory_yaml = db.chat_core_context(cfg, actor, thread_id);
+    let core_memory_yaml = db.chat_core_context(cfg, actor, thread_id, user_text);
 
     // Live Tool Lane: explicit `/omp ...` OR queries asking about Slack/Gmail/Gleap/AWS/inbox
     // route cleanly through headless `omp` with all 7 live MCPs!
@@ -502,7 +502,7 @@ fn run_classic_turn_inner(
     }
 
     // Tier 3 Targeted FTS5 Episodic Recall (top 3 relevant memories for THIS turn only)
-    let recalled = db.search_archive(user_text, 3).unwrap_or_default();
+    let recalled = db.chat_archive(dot_id, thread_id, user_text);
     let recall_block = if recalled.is_empty() {
         String::new()
     } else {

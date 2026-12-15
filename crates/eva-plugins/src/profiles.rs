@@ -61,6 +61,7 @@ pub fn matches_profile(id: &str, agent: &str, profile: Option<&str>) -> bool {
         && match (agent, profile) {
             ("omp", Some(p)) => p.strip_prefix("eva-") == Some(&id[3..]),
             ("codex" | "claude" | "freehand", None) => true,
+            ("pi", None) => cfg!(unix),
             _ => false,
         }
 }
@@ -229,6 +230,16 @@ pub fn bind(
         return Err(INVALID);
     }
     let path = profile_dir(root, id, false)?;
+    if agent == "pi" {
+        // The daemon supplies a private working directory and interpreter PATH.
+        // No host profile, provider keys, startup hooks or proxy settings.
+        cmd.env_clear()
+            .env("PI_CODING_AGENT_DIR", &path)
+            .env("PI_OFFLINE", "1")
+            .arg("--agent-dir")
+            .arg(&path);
+        return Ok(path);
+    }
     clean_environment(cmd);
     match (agent, profile) {
         ("omp", Some(p)) => {
@@ -406,6 +417,27 @@ mod tests {
             assert!(!valid_label(label));
         }
     }
+    #[test]
+    #[cfg(unix)]
+    fn pi_accepts_only_generated_profiles_and_no_ambient_provider() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let dir = profile_dir(root, A, true).unwrap();
+        assert!(matches_link(A, "pi", None, false));
+        assert!(!matches_link(A, "pi", None, true));
+        assert!(!matches_link(A, "pi", Some("test"), false));
+        assert!(!matches_link(A, "pi", Some("default"), true));
+        let mut cmd = Command::new("pi");
+        cmd.env("OPENAI_API_KEY", "unused").env("NODE_OPTIONS", "unused");
+        assert!(bind_existing(&mut cmd, root, A, "pi", None).is_err());
+        bind(&mut cmd, root, A, "pi", None).unwrap();
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["--agent-dir", dir.to_str().unwrap()]);
+        assert_eq!(cmd.get_envs().count(), 2);
+        assert!(cmd.get_envs().any(|(key, value)| key == "PI_CODING_AGENT_DIR" && value == Some(dir.as_os_str())));
+        // Only the daemon's owner-bound device dialog can start a Pi login.
+        assert!(login_command(Path::new("pi"), root, A, "pi", None, false).is_err());
+    }
+
     #[test]
     fn login_selects_only_the_requested_native_home() {
         let tmp = tempfile::tempdir().unwrap();

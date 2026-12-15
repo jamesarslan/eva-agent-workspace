@@ -10,7 +10,7 @@ One setting for the whole computer says how much Eva may do without asking. Ther
 |---|---|---|---|---|
 | **Safe** | Eva asks first. | Read and edit files inside the project's work copy; run the project's own checks. | Starting the work (the plan waits for your go-ahead), any other command, deleting, pushing, installing, changing protected files. | Guarded |
 | **Balanced** | Eva works, and stops at risky steps. | Read and edit files and run commands inside the work copy; start the build without waiting for the plan to be approved. | Deleting outside the work copy, force-pushing, installing software, changing protected files, running as administrator. | Guarded, Assisted |
-| **Turbo** | Eva never asks. | Any command your user account can run, including deleting, pushing and installing; factories run fully on their own, up to their limits. | Nothing. | Guarded, Assisted, Autonomous |
+| **Turbo** | Workers can change or delete files without asking. | Workers can run commands as you, including deleting, pushing and installing. Factories run up to their limits. | Work sessions and Chat keep their own approval rules. | Guarded, Assisted, Autonomous |
 
 Use Turbo only on a computer you can afford to lose: a spare machine, a virtual machine or a container.
 
@@ -33,6 +33,7 @@ Anything above the level is refused with a plain sentence that names the level a
 - **Factory levels**: Safe allows Guarded only, Balanced up to Assisted, Turbo up to Autonomous. `eva factory new --level`, `eva factory level`, the web wizard (`prepare` and `confirm`) and `PUT /api/local/factories/{name}/level` refuse a higher one. A factory saved at a higher level before the computer was lowered still runs, but at the highest level allowed: list, detail and graph show `effective_level` and a note such as `Saved as Autonomous but runs as Guarded because this computer is at the Safe level.`
 - **Agent capabilities** (`PUT /api/dots`): changing an agent to `worktree_write` or `orchestrator` needs Balanced. A capability that is not changed is never refused.
 - **Chat approval policy**: at Safe every daemon chat asks before any file change or command (`AllowFilesAskCommands` becomes `AskAllChanges`) and starting a coding run always asks. Balanced and Turbo keep each capability's own policy; a daemon chat never gets "allow everything".
+- **OMP in Work** uses the [session trust mode](work.md#trust-modes). Balanced and Turbo allow the same trust modes. At any level, you can grant a single file tool access to ordinary files directly in one other folder for that live session. Granting reads leaves writes and edits subject to separate approval.
 - **Terminal chat**: `eva chat --allow files` and `eva run --allow files` need Balanced; `--allow all` needs Turbo.
 - **Swarms** (`POST /api/wb/swarm`) are refused at Safe: `wb swarm` cannot be held to it.
 - **Live lookups** (the read-only `omp` helper used for chat, mail and ticket lookups): at Safe it runs with `--approval-mode always-ask`, so only omp's own read tools run (a headless run cannot answer a question, so anything else is not done). At Balanced and Turbo it passes `--auto-approve` as before; the lookup preset and its prompt keep it to reading.
@@ -358,7 +359,7 @@ Running `eva doctor` checks the local environment and prints a plain fix for any
 | `page-reading` | Which page-reading service each program is set to use, and whether it answers. `eva chat` and `eva run` read `web.reader_url` from `settings.toml`; Eva's own chat (`eva-d`) reads `reader_url` under `[web]` in `eva.toml`. The row names both files when they differ, asks each address once, and is a warning when one does not answer. With no address in either file it reports the built-in page reader, or a local page-reading service already answering on `http://127.0.0.1:3002`; either way it says how to set a service for each program. |
 | `chat-engine` | Which chat engine (`harness` or `classic`) is active for `eva-d` and which file set it (or whether it is the default). |
 | `other-eva-copy` | Shown when another copy of `eva-d` is answering on the configured port with a different data folder. |
-| `work-level` | The safety level: ok at Safe and Balanced; a plain warning at Turbo (`Turbo: Eva never asks before changing or deleting anything on this computer.`) or when the level file is broken. |
+| `work-level` | Reports OK at Safe and Balanced. Warns at Turbo (`Turbo: Workers can change or delete files without asking.`) or when the level file is broken. |
 | `google-signin` | Shown when `model.provider` is `vertex`: checks that `gcloud` is installed and has valid Application Default Credentials. |
 
 For storage locations and what can leave your computer, see [Privacy and security](privacy-and-security.md).

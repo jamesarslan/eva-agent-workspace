@@ -1,5 +1,6 @@
 // Guided First steps view: five live checks from daemon routes, the computer's safety level, copyable commands, and starter chat handoff.
 
+import { trialPage } from "./api.js";
 import { defaultChatAccount, signIns, chatSignIn } from "./model-connections.js";
 import { clear, el } from "./dom.js";
 import { chip, commandBox, mark, notice, offlineChecks, panel, skeleton } from "./components.js";
@@ -347,7 +348,7 @@ function buildEngineChoices(harnessSettings, engineSaving, onSelectChatEngine) {
   ];
   return el(
     "div",
-    { class: "first-steps-engine-choices", attrs: { role: "group", "aria-label": "Chat model & provider" } },
+    { class: "first-steps-engine-choices", attrs: { role: "group", "aria-label": "Choose an agent" } },
     choices.map((agent) => el("button", {
       class: "btn sm" + (active === agent.id ? " primary" : ""),
       type: "button",
@@ -423,6 +424,33 @@ function buildQuickEngineCard({ harnessSettings = null }) {
   return p.el;
 }
 
+function savedProjectControl(projects, busy, selectedId, onPick, onOpen) {
+  const multiple = projects.length > 1;
+  const selected = projects.find(p => p.id === selectedId);
+  const open = el("button", {
+    id: "setup-open-project", type: "button", class: "btn primary", disabled: Boolean(busy || (multiple && !selected)),
+    text: multiple ? "Open" : "Open " + projects[0].name,
+    title: multiple ? "Open the selected project" : projects[0].folder,
+    on: { click: () => {
+      const current = multiple ? projects.find(p => p.id === picker.value) : projects[0];
+      if (current && !open.disabled && open.isConnected) onOpen(current);
+    } },
+  });
+  if (!multiple) return open;
+  const picker = el("select", {
+    id: "setup-saved", title: selected?.folder || "", disabled: Boolean(busy), attrs: { "aria-label": "Saved projects" },
+    on: { change: (event) => {
+      const project = projects.find(p => p.id === event.target.value);
+      open.disabled = busy || !project;
+      picker.title = project?.folder || "";
+      onPick?.(project?.id || "");
+    } },
+  }, el("option", { value: "", text: "Saved projects" }), projects.map(p => el("option", {
+    value: p.id, text: p.name + " · " + p.folder, title: p.folder, selected: p === selected,
+  })));
+  return el("div", { class: "setup-saved" }, picker, open);
+}
+
 export function renderFirstSteps(
   root,
   {
@@ -430,8 +458,13 @@ export function renderFirstSteps(
     folderChat = false,
     onFolderMode,
     onAddFolder,
+    onOpenFolder,
+    projects = null,
+    savedProjectId = "",
+    onPickProject,
     onStartChat,
     onReviewPlugins,
+    onConnectModel,
     checks = null,
     accounts = null,
     loading = false,
@@ -619,11 +652,11 @@ export function renderFirstSteps(
   for (const finding of steps.model.findings) {
     modelBody.push(el("p", { class: "first-step-meta", text: finding }));
   }
-  if (steps.model.state === "todo" && !steps.model.selectedTool && Array.isArray(lanes?.lanes) &&
+  if (!trialPage && steps.model.state === "todo" && !steps.model.selectedTool && Array.isArray(lanes?.lanes) &&
       !lanes.lanes.some((l) => l?.id === "openrouter-free" || l?.host === "openrouter.ai")) {
     modelBody.push(openRouterGuide());
   }
-  for (const cmd of steps.model.commands) {
+  for (const cmd of trialPage ? [] : steps.model.commands) {
     modelBody.push(commandBox(cmd.command, { hint: cmd.hint }));
   }
   const modelActions = [
@@ -829,8 +862,18 @@ export function renderFirstSteps(
       el("span", { class: "setup-index", text: done ? "✓" : index, attrs: { "aria-hidden": "true" } }),
       el("div", { class: "setup-copy" }, el("h2", { text: title }), el("p", { text: detail })), action);
   }
-  const recommend = available.some((a) => a.id === "omp" && a.available && a.supports_chat);
-  const pluginLabel = count ? count + " connected. Access depends on the selected agent." : "Optional. Connect a browser, search, files or other tools later.";
+  const installed = (id) => available.some(a => a.id === id && a.available && a.supports_chat);
+  const suggest = engine === "harness" && (installed("omp") || installed("pi"));
+  const hint = {
+    omp: provider?.agent ? "This OMP sign-in uses its own models. Check tool access in Plugins."
+      : "Use Chat for shared plugins or select project tools when starting Work.",
+    pi: provider?.agent ? "Pi uses this sign-in for text chat. For tools, choose an API account."
+      : "Use a shared model and selected plugins in Chat. Pi works in Chat only.",
+    harness: suggest ? (installed("omp") ? "Try OMP for coding with tools in Chat and Work." : "Try Pi in Chat with a shared model and tools.")
+      : "Start with an API account or local model. You can add another agent later.",
+    freehand: "Chat uses FreeHand’s own sign-in. A shared API account applies only to Work. FreeHand can run commands without asking.",
+  }[engine] || "This agent uses its own sign-in and tools. You can switch agents before sending.";
+  const pluginLabel = count ? count + " configured. Access depends on the selected agent." : "Optional. Connect a browser, search, files or other tools later.";
   const go = (text, href, on = {}) => el("a", { class: "btn sm", href, text, on });
   const choose = buildEngineChoices(harnessSettings, harnessSaving, onSelectChatEngine);
   const selected = available.find(a => a.id === engine);
@@ -843,23 +886,30 @@ export function renderFirstSteps(
     attrs: { "aria-pressed": String(chat === inChat), "data-setup-destination": chat ? "chat" : "work" },
     on: { click: () => onFolderMode?.(chat) },
   })));
+  const saved = (projects || []).filter(p => p?.id && p.shown !== false && p.folder_exists !== false);
+  const existing = saved.length && onOpenFolder && !loading
+    ? savedProjectControl(saved, harnessSaving, savedProjectId, onPickProject, project => onOpenFolder(project, inChat, engine))
+    : null;
   const setup = el("section", { class: "setup-path", attrs: { "aria-label": "Quick setup" } },
     step(1, provider?.label || (modelDone ? "Your model" : "Connect a model"),
       provider ? [provider.billing || provider.model || "API", modelDone ? "Selected" : "Needs attention"].filter(Boolean).join(" · ")
         : modelDone ? steps.model.summary : "Sign in with an installed agent, add an API account or use a local server.",
-      go(modelDone ? "Manage accounts" : "Connect model", "#/models"), modelDone),
-    step(2, "Choose an agent", recommend
-      ? "OMP is installed. Use Chat for shared plugins or Work for a coding session."
-      : "Eva Native works with compatible API accounts and local models.", choose),
-    step(3, "Add tools", pluginLabel, go("Browse plugins", "#/plugins", { click: () => onReviewPlugins?.(engine) }), count > 0),
+      go(modelDone ? "Manage accounts" : "Connect model", "#/models?from=setup", {
+        click: (event) => {
+          if (!modelDone && !loading && modelConnectionsAvailable && event.button === 0 &&
+              !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) onConnectModel?.();
+        },
+      }), modelDone),
+    step(2, "Choose an agent", hint, choose, modelDone && (engine === "harness" || installed(engine))),
+    step(3, "Add tools", pluginLabel, go("Browse plugins", "#/plugins?from=setup", { click: () => onReviewPlugins?.(engine) }), count > 0),
     el("div", { class: "setup-start" },
       el("div", { class: "setup-copy" }, el("h2", { text: "Start in a folder" }),
         el("p", { text: inChat
           ? "Chat with your project and the tools you shared with this agent."
           : "Review the model and permissions before starting a coding session." })),
-      el("div", { class: "setup-buttons" }, destination,
-        el("button", { id: "setup-project", type: "button", class: "btn primary", disabled: Boolean(harnessSaving),
-          text: "Choose folder", on: { click: () => onAddFolder ? onAddFolder(inChat, engine) : (window.location.hash = "#/work") } }),
+      el("div", { class: "setup-buttons" }, destination, existing,
+        el("button", { id: "setup-project", type: "button", class: existing ? "btn" : "btn primary", disabled: Boolean(harnessSaving),
+          text: existing ? "Add folder" : "Choose folder", on: { click: () => onAddFolder ? onAddFolder(inChat, engine) : (window.location.hash = "#/work") } }),
         el("button", { id: "setup-chat", type: "button", class: "btn quiet", disabled: Boolean(harnessSaving),
           text: "Chat without a folder", on: { click: () => onStartChat ? onStartChat(engine) : onSkip?.() } }))));
   if (checks) setup.append(offlineChecks(checks));

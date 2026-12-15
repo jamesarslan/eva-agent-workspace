@@ -88,7 +88,7 @@ pub fn parse_config(text: &str) -> Vec<ServerConf> {
                 .unwrap_or_default();
             let auth = if !headers.is_empty() {
                 "headers"
-            } else if c.get("oauth").is_some() {
+            } else if matches!(c.get("oauth"), Some(Value::Object(_) | Value::Bool(true))) {
                 "oauth"
             } else {
                 "none"
@@ -227,6 +227,7 @@ pub fn apply_probe(prev: &ConnectorStatus, conf: &ServerConf, res: ProbeResult, 
     let name = display_name(&conf.id);
     // What use showed last (a real sign-in answer) outranks a probe that cannot see sign-ins.
     let by_use = prev.checked_by == "use";
+    let oauth = conf.kind == "http" && conf.auth == "oauth" && conf.headers.is_empty();
     s.name = name.clone();
     s.checked_at = Some(iso(now));
     s.checked_by = "probe".into();
@@ -235,14 +236,28 @@ pub fn apply_probe(prev: &ConnectorStatus, conf: &ServerConf, res: ProbeResult, 
     match res {
         ProbeResult::Tools(mut tools) => {
             tools.truncate(MAX_TOOLS);
-            s.state = "ok".into();
-            s.detail = format!("{name} is working: {} tool{}", tools.len(), if tools.len() == 1 { "" } else { "s" });
+            let count = format!("{} tool{}", tools.len(), if tools.len() == 1 { "" } else { "s" });
+            // Some OAuth servers publish their tool list to everyone. OMP
+            // handles the sign-in, which this probe cannot check or repair.
+            if oauth && by_use {
+                s = prev.clone();
+                s.retry_after_secs = None;
+                s.http_status = None;
+            } else if oauth {
+                s.state = "unknown".into();
+                s.detail = format!("{name} listed {count}. Sign-in through OMP is unverified.");
+                s.usable = true;
+                s.last_ok_at = None;
+            } else {
+                s.state = "ok".into();
+                s.detail = format!("{name} is working: {count}");
+                s.usable = true;
+                s.last_ok_at = Some(iso(now));
+            }
             s.tool_count = Some(tools.len());
             s.tools = Some(tools);
             s.tools_as_of = Some(iso(now));
             s.stale = false;
-            s.usable = true;
-            s.last_ok_at = Some(iso(now));
             s.consecutive_failures = 0;
             s.next_check_at = Some(add_secs(now, interval));
         }
@@ -294,8 +309,13 @@ pub fn apply_probe(prev: &ConnectorStatus, conf: &ServerConf, res: ProbeResult, 
             };
             s.retry_after_secs = retry_after.map(|ra| ra.min(MAX_RETRY_AFTER_SECS));
             s.next_check_at = Some(add_secs(now, wait));
-            s.state = "unreachable".into();
             s.stale = s.tools.is_some();
+            if oauth && by_use && prev.state == "sign_in_required" {
+                s.checked_by = prev.checked_by.clone();
+                s.checked_at = prev.checked_at.clone();
+                return s;
+            }
+            s.state = "unreachable".into();
             s.usable = conf.kind == "http" && s.consecutive_failures < CONFIRM_FAILURES;
             s.detail = format!("{name} isn't reachable: {detail}");
         }
@@ -601,6 +621,7 @@ fn refresh_config(reg: &mut Registry) {
         let same = reg.confs.iter().find(|o| o.id == c.id).is_some_and(|o| o == c);
         let kept = reg.status.get(&c.id).filter(|s| (same || !reg.loaded || s.kind == c.kind) && s.enabled == c.enabled).cloned();
         status.insert(c.id.clone(), match kept {
+            Some(_) if reg.loaded && !same && c.kind == "http" && c.auth == "oauth" => fresh,
             Some(mut s) if c.enabled => {
                 s.target = fresh.target;
                 s.auth = fresh.auth;
@@ -644,11 +665,16 @@ pub fn unusable_reason(id: &str) -> Option<String> {
     (s.enabled && !s.usable).then(|| s.detail.clone())
 }
 
-fn set_status(id: &str, next: ConnectorStatus) {
+fn set_status(id: &str, probed: Option<&ServerConf>, update: impl FnOnce(&ConnectorStatus) -> ConnectorStatus) {
     let prev = {
         let mut reg = registry().write().unwrap_or_else(|p| p.into_inner());
+        if probed.is_some_and(|c| !reg.confs.contains(c)) {
+            return; // the connector was changed or removed while the request was in flight
+        }
         let Some(prev) = reg.status.get(id).cloned() else { return };
-        let mut next = next;
+        // A slow discovery response must respect any sign-in failure
+        // recorded while the probe was in flight.
+        let mut next = update(&prev);
         let notice = notice_for(&prev, &next);
         if let Some((_, ns)) = &notice {
             next.notified_state = ns.clone();
@@ -679,8 +705,9 @@ pub fn observe_use(id: &str, obs: UseObservation) {
     if !active() {
         return;
     }
-    let Some(prev) = status_of(id) else { return };
-    set_status(id, apply_use(&prev, obs, Utc::now()));
+    if status_of(id).is_some() {
+        set_status(id, None, |prev| apply_use(prev, obs, Utc::now()));
+    }
 }
 
 /// The registry is live only once [`spawn`] ran (eva-d itself, not unit tests).
@@ -691,7 +718,7 @@ fn active() -> bool {
 /// Probes every due connector once (blocking). Returns how many were probed.
 pub fn probe_due(cfg: &EvaConfig) -> usize {
     let now = Utc::now();
-    let due: Vec<(ServerConf, ConnectorStatus)> = {
+    let due: Vec<ServerConf> = {
         let mut reg = registry().write().unwrap_or_else(|p| p.into_inner());
         refresh_config(&mut reg);
         reg.confs
@@ -700,7 +727,7 @@ pub fn probe_due(cfg: &EvaConfig) -> usize {
             .filter_map(|c| {
                 let s = reg.status.get(&c.id)?;
                 let due = s.next_check_at.as_deref().and_then(|t| DateTime::parse_from_rfc3339(t).ok()).is_none_or(|t| t.with_timezone(&Utc) <= now);
-                due.then(|| (c.clone(), s.clone()))
+                due.then(|| c.clone())
             })
             .collect()
     };
@@ -708,20 +735,31 @@ pub fn probe_due(cfg: &EvaConfig) -> usize {
     let interval = cfg.connectors.probe_interval_secs.max(30);
     let handles: Vec<_> = due
         .into_iter()
-        .map(|(c, prev)| {
+        .map(|c| {
             std::thread::spawn(move || {
                 let res = probe(&c, timeout);
-                (c.id.clone(), apply_probe(&prev, &c, res, Utc::now(), interval))
+                (c, res)
             })
         })
         .collect();
     let n = handles.len();
     for h in handles {
-        if let Ok((id, next)) = h.join() {
-            set_status(&id, next);
+        if let Ok((c, res)) = h.join() {
+            set_status(&c.id, Some(&c), |prev| apply_probe(prev, &c, res, Utc::now(), interval));
         }
     }
     n
+}
+
+fn can_restore(current: &ConnectorStatus, saved: &ConnectorStatus) -> bool {
+    if saved.enabled != current.enabled || saved.kind != current.kind {
+        return false;
+    }
+    // Older versions treated a public tool list as a successful OAuth login.
+    // Do not surface that cached result before the first probe after an upgrade.
+    current.kind != "http" || current.auth != "oauth" ||
+        (saved.auth == current.auth && saved.target == current.target &&
+            (saved.state != "ok" || saved.checked_by == "use"))
 }
 
 /// Starts the background probe loop (every 15 s it probes whatever is due). Statuses persisted by
@@ -733,7 +771,7 @@ pub fn spawn(cfg: Arc<EvaConfig>, db: EvaDb) {
         let mut reg = registry().write().unwrap_or_else(|p| p.into_inner());
         refresh_config(&mut reg);
         for (id, s) in reg.status.iter_mut() {
-            if let Some(p) = persisted.get(id).filter(|p| p.enabled == s.enabled && p.kind == s.kind) {
+            if let Some(p) = persisted.get(id).filter(|p| can_restore(s, p)) {
                 let mut keep = p.clone();
                 keep.stale = keep.tools.is_some();
                 keep.next_check_at = None;
@@ -847,13 +885,13 @@ pub fn routes<S: Clone + Send + Sync + 'static>(cfg: Arc<EvaConfig>) -> Router<S
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Write;
     use std::net::TcpListener;
 
     /// A fake MCP HTTP server. `mode`: ok | 401 | slow | retry | rpc_auth. Records request headers.
-    fn fake_mcp(mode: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
+    pub(crate) fn fake_mcp(mode: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/mcp", l.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -949,6 +987,50 @@ mod tests {
         // The wire form never carries header values.
         let wire = serde_json::to_string(&s).unwrap();
         assert!(!wire.contains("s3cret") && !wire.contains("x-gleap-api-key"));
+    }
+
+    #[test]
+    fn oauth_tool_discovery_never_confirms_or_recovers_a_sign_in() {
+        let (url, seen) = fake_mcp("ok");
+        let oauth = conf("gmail", &url, &[], true);
+        let listing = probe_http(&oauth, Duration::from_secs(3));
+        let first = apply_probe(&initial(&oauth), &oauth, listing.clone(), now(), 600);
+        assert_eq!((first.state.as_str(), first.tool_count, first.usable), ("unknown", Some(2), true));
+        assert!(first.detail.contains("unverified"));
+        assert!(first.last_ok_at.is_none());
+        assert!(seen.lock().unwrap().iter().all(|r| !r.contains("tools/call")));
+
+        let mut bad = apply_use(&first, UseObservation::SignInRequired, now());
+        bad.notified_state = Some("sign_in_required".into());
+        let later = now() + chrono::Duration::minutes(1);
+        let offline = ProbeResult::Unreachable {
+            status: None, retry_after: None, detail: "Offline".into(),
+        };
+        for prior in [bad.clone(), apply_probe(&bad, &oauth, offline, later, 600)] {
+            let checked = apply_probe(&prior, &oauth, listing.clone(), later, 600);
+            assert_eq!(checked.state, "sign_in_required");
+            assert_eq!(checked.checked_by, "use");
+            assert_eq!(checked.tools_as_of.as_deref(), Some(iso(later).as_str()));
+            assert!(!checked.usable);
+            assert!(notice_for(&bad, &checked).is_none());
+        }
+        let recovered = apply_use(&bad, UseObservation::Ok, later);
+        let checked = apply_probe(&recovered, &oauth, listing.clone(), later, 600);
+        assert_eq!((checked.state.as_str(), checked.checked_by.as_str()), ("ok", "use"));
+        assert!(notice_for(&bad, &checked).is_some());
+
+        assert!(can_restore(&first, &bad));
+        assert!(can_restore(&first, &recovered));
+        let mut legacy = recovered.clone();
+        legacy.checked_by = "probe".into();
+        assert!(!can_restore(&first, &legacy));
+
+        // Header-bearing and unauthenticated servers keep their existing status.
+        for other in [conf("demo", &url, &[], false), conf("demo", &url, &[("X-Demo", "yes")], true)] {
+            let checked = apply_probe(&initial(&other), &other, listing.clone(), later, 600);
+            assert_eq!((checked.state.as_str(), checked.checked_by.as_str()), ("ok", "probe"));
+            assert!(can_restore(&initial(&other), &checked));
+        }
     }
 
     #[test]

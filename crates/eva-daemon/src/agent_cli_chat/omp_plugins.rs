@@ -32,10 +32,8 @@ impl Access {
             })?;
         let mut servers = Vec::new();
         for account in accounts {
-            if let PluginSelection::Accounts(ids) = &self.policy {
-                if !ids.contains(&account.id) {
-                    continue;
-                }
+            if !self.policy.allows_account(&account.id) {
+                continue;
             }
             if !cli.is_absolute() || !cli.is_file() || !data_dir.is_absolute() {
                 return Err(CLI_MISSING.into());
@@ -46,6 +44,9 @@ impl Access {
             }
             let mut env =
                 vec![json!({"name":"EVA_HOME", "value":data_dir.to_str().ok_or(FAILED)?})];
+            if let Some((name, value)) = eva_plugins::vendor_cli::helper_profile(&account.service) {
+                env.push(json!({"name":name, "value":value}));
+            }
             // Isolated model profiles have no package launchers on their own
             // PATH. Only the exact Eva helper gets the host's absolute entries.
             if let Some(paths) = std::env::var_os("PATH") {

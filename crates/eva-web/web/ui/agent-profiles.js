@@ -1,12 +1,13 @@
-// Named sign-ins use the agent installed on Eva's computer. Only Codex can
-// present a sign-in challenge here. The other agents run in a local terminal.
-import { currentSessionRevision, fetchModelConnections, request } from "./api.js";
+// Named sign-ins use the agent installed on Eva's computer. Codex and Pi can
+// present device codes. Other sign-ins run in a local terminal.
+import { currentSessionRevision, fetchModelConnections, request, trialPage } from "./api.js";
 import { announce, el } from "./dom.js";
 import { chip, customSelect, icon, mark, notice, panel } from "./components.js";
 
-const agents = { codex: "Codex", claude: "Claude Code", omp: "OMP", freehand: "FreeHand" };
+const agents = { codex: "Codex", claude: "Claude Code", omp: "OMP", freehand: "FreeHand", pi: "Pi" };
 const states = {
-  saved: "Saved", sign_in: "Sign in", changed: "Account changed", multiple: "Multiple sign-ins",
+  pi_version: "Check version", pi_profile: "Check profile", saved: "Saved", sign_in: "Sign in", changed: "Account changed", multiple: "Multiple sign-ins",
+  omp_no_oauth: "No OAuth account", omp_unverified: "Cannot verify",
   claude_update: "Check version", missing: "Agent missing", unavailable: "Unavailable", timeout: "Timed out",
 };
 const post = (body) => request("/api/local/agent-profiles", {
@@ -18,6 +19,7 @@ const hint = text => el("p", { class: "hint", text });
 const actions = (...items) => el("div", { class: "model-account-actions" }, items);
 const valid = row => row && Object.hasOwn(agents, row.agent) && typeof row.label === "string" &&
   typeof row.id === "string" && /^vp_[a-f0-9]{32}$/.test(row.id) &&
+  (row.agent !== "pi" || (row.existing === false && row.provider === "openai-codex")) &&
   typeof row.existing === "boolean" && typeof row.in_use === "boolean" &&
   typeof row.ready === "boolean" && typeof row.installed === "boolean";
 const ready = row => row.installed && row.ready && row.state === "ready";
@@ -31,10 +33,10 @@ export function stopAgentProfiles() {
   prior?.dismiss?.();
 }
 
-export function agentProfiles() {
-  if (visit && current(visit)) return visit.panel.el;
+export function agentProfiles(piSignIn = false) {
+  if (visit && current(visit) && visit.piSignIn === piSignIn) return visit.panel.el;
   stopAgentProfiles();
-  const add = button("Add profile", () => edit(scope), "btn sm primary");
+  const add = button("Add sign-in", () => edit(scope));
   add.id = "agent-profile-add";
   const refresh = button("", () => load(scope));
   refresh.classList.add("icon");
@@ -43,7 +45,7 @@ export function agentProfiles() {
   refresh.append(icon("refresh"));
   const card = panel("Agent sign-ins", { id: "agent-profiles", actions: [refresh, add] });
   card.el.hidden = true;
-  const scope = { panel: card, add, controller: new AbortController(), revision: currentSessionRevision(), seq: 0 };
+  const scope = { panel: card, piSignIn, add, controller: new AbortController(), revision: currentSessionRevision(), seq: 0 };
   visit = scope;
   load(scope);
   return card.el;
@@ -53,6 +55,10 @@ export function agentProfiles() {
 function problem(err, action) {
   if (err?.status === 403) return "Only the owner can manage sign-ins on this computer.";
   if (err?.status === 410) return "Sign-in expired or was cancelled. Check the profile before trying again.";
+  if (err?.status === 409 && action === "add") {
+    if (err.code === "agent_profile_name_taken") return "This display name is taken. Give this account another name.";
+    if (err.code === "agent_profile_already_linked") return "This sign-in is already linked. Choose another profile or create a new one.";
+  }
   if (err?.status === 409) return action === "add"
     ? "That name or sign-in is already linked. Choose another."
     : "This profile changed or is in use. Refresh and check it before trying again.";
@@ -78,19 +84,22 @@ async function chooseModel(scope, row, controls, trigger) {
     const { models } = await post({ action: "models", id: row.id });
     if (!active()) return;
     if (!Array.isArray(models) || !models.length) throw new Error();
+    const pi = row.agent === "pi";
     const picker = customSelect({
       ariaLabel: "Model for " + row.label,
       compact: true,
       value: models.includes(row.model) ? row.model : "",
       options: [
-        { value: "", label: "Codex default" },
+        { value: "", label: pi ? "Choose a model" : "Codex default", disabled: pi },
         ...models.map((name) => ({ value: name, label: name })),
       ],
+      onChange: value => { if (pi) save.disabled = !models.includes(value); },
     });
     picker.className += " profile-model-picker";
     status.textContent = row.model && !models.includes(row.model)
-      ? "Saved model unavailable. Choose a replacement." : "Use this model in Chat and Work.";
+      ? "Saved model unavailable. Choose a replacement." : pi ? "Choose a model for Pi Chat." : "Use this model in Chat and Work.";
     const save = button("Save", async () => {
+      if (pi && !models.includes(picker.getValue())) return;
       const btn = picker.querySelector("button");
       save.disabled = cancel.disabled = true;
       if (btn) btn.disabled = true;
@@ -103,10 +112,11 @@ async function chooseModel(scope, row, controls, trigger) {
         if (btn) btn.disabled = false;
       }
     }, "btn sm primary");
+    save.disabled = pi && !models.includes(picker.getValue());
     box.replaceChildren(status, picker, save, cancel);
     picker.querySelector("button")?.focus();
   } catch (e) {
-    if (active()) status.textContent = "Couldn’t load models. Check this Codex sign-in and retry.";
+    if (active()) status.textContent = "Couldn’t load models. Check this " + agents[row.agent] + " sign-in and retry.";
   }
 }
 
@@ -134,8 +144,20 @@ async function load(scope, message = "", warning = false, focusId = "") {
     card.countNode.textContent = String(profiles.length);
     add.hidden = false;
     card.body.replaceChildren(el("p", { class: "model-account-intro",
-      text: "Choose a default for new chats and projects without a saved choice. Existing chats keep their account. Model order applies separately to Eva’s own replies. OpenRouter API keys stay separate. Plan limits apply.",
+      text: "Subscriptions stay with their agent. Plan limits apply. OpenRouter and other API accounts are billed separately.",
     }));
+    if (profiles.some(p => p.agent === "codex" && ready(p))) {
+      const links = [];
+      if (!profiles.some(p => p.agent === "omp" && ready(p) && p.billing === "ChatGPT via OMP")) {
+        links.push(button("OMP · Chat and Work", () => edit(scope, null, "omp", false)));
+      }
+      if (scope.piSignIn && !profiles.some(p => p.agent === "pi" && ready(p))) {
+        links.push(button("Pi · Chat only", () => edit(scope, null, "pi", false)));
+      }
+      if (links.length) card.body.append(
+        hint("To use ChatGPT outside Codex, add a separate sign-in with the other agent."),
+        actions(...links));
+    }
     if (message) {
       card.body.append(notice(warning ? "warn" : "info", message));
       announce(message);
@@ -146,38 +168,65 @@ async function load(scope, message = "", warning = false, focusId = "") {
     const rows = el("div", { class: "rows" });
     for (const [agent, name] of Object.entries(agents)) {
       for (const row of profiles.filter(p => p.agent === agent)) {
+        const pi = row.agent === "pi";
         const checkBtn = button("Check", () => check(scope, row, checkBtn));
         const remove = button("Remove", () => edit(scope, row), "btn sm quiet");
         const controls = actions();
-        if (!row.existing && row.installed && !row.in_use && !ready(row) && row.state !== "claude_update") {
+        if (!row.existing && row.installed && !row.in_use && !ready(row) && row.state !== "claude_update" &&
+            !["omp_unverified", "multiple"].includes(row.state) &&
+            (!pi || (scope.piSignIn && row.can_sign_in === true))) {
           controls.append(button("Sign in", () => signIn(scope, row), "btn sm primary"));
         }
         checkBtn.disabled = remove.disabled = Boolean(row.in_use);
-        if (row.agent === "codex" && ready(row)) {
-          const picker = button("Choose model", () => chooseModel(scope, row, controls, picker));
+        if (pi && !ready(row) && row.can_sign_in) checkBtn.disabled = true;
+        if ((row.agent === "codex" || (pi && scope.piSignIn)) && ready(row)) {
+          const picker = button("Choose model", () => chooseModel(scope, row, controls, picker),
+            pi && !row.model ? "btn sm primary" : "btn sm");
           picker.disabled = Boolean(row.in_use);
           controls.append(picker);
         }
-        if (row.preferred || (ready(row) && row.chat_allowed !== false)) {
-          const prefer = button(row.preferred ? "Clear default" : "Make default", async () => {
+        if (row.preferred || (ready(row) && (pi ? row.chat_allowed === true && row.model : row.chat_allowed !== false))) {
+          const apply = async () => {
+            if (!current(scope) || scope.panel.el.inert || !prefer.isConnected) return;
             prefer.disabled = true;
             try {
               await post({action: "prefer", id: row.id, enabled: !row.preferred});
-              await load(scope, row.preferred ? "Agent default restored." : "Default saved for new chats and projects.", false, row.id);
+              await load(scope, row.preferred ? "Agent default restored." : pi ? "Default saved for new chats." : "Default saved for new chats and projects.", false, row.id);
             } catch (e) { await load(scope, problem(e), true, row.id); }
+          };
+          const prefer = button(row.preferred ? "Clear default" : "Make default", () => {
+            // A single profile in an empty installation has nothing to replace.
+            const replacing = profiles.some(p => p.preferred) || Object.values(report.default_harnesses || {})
+              .some(d => d?.connection_id || d?.model_connection);
+            if (row.preferred || !replacing) return apply();
+            if (!current(scope) || scope.panel.el.inert || scope.dismiss) return;
+            const ui = modal(scope, "Change your default?");
+            const save = button("Use " + row.label, () => {
+              if (!ui.live()) return;
+              ui.close();
+              apply();
+            }, "btn sm primary");
+            ui.body.append(el("div", { class: "model-account-form" },
+              el("p", { text: row.label + " · " + name + (pi ? " for new chats." : " for new chats and projects without a saved choice.") }),
+              hint("This replaces the current default and " + name + "’s API choice. Other agents keep their separate defaults. Existing chats keep their account."),
+              actions(ui.cancel, save)));
+            ui.cancel.focus();
           });
           controls.append(prefer);
         }
         controls.append(checkBtn, remove);
         if (row.id === focusId) next = row.in_use ? add : controls.firstElementChild;
-        const state = row.state === "busy" ? "Busy" : row.in_use ? "In use" : ready(row) ? "Checked"
+        const state = row.state === "busy" ? "Busy" : row.in_use ? "In use" : pi && ready(row) && !row.model ? "Choose a model" : ready(row) ? "Checked"
           : Object.hasOwn(states, row.state) ? states[row.state] : "Check needed";
-        const account = agent === "omp" ? (row.existing && row.profile) : row.billing;
-        const meta = [name, row.preferred && "Default", row.agent === "codex" && (row.model || "Codex default model"), account, row.existing ? "Existing sign-in" : "Separate profile"];
-        let detail = ready(row) ? "" : row.detail;
+        const account = agent === "omp" ? [
+          row.existing && row.profile, ready(row) && row.billing === "ChatGPT via OMP" && row.billing,
+        ].filter(Boolean).join(" · ") : row.billing;
+        const meta = [name, row.agent === "codex" && (row.model || "Codex default model"), pi && row.model, account, pi ? "Chat only · no tools" : row.existing ? "Existing sign-in" : "Separate profile"];
+        let detail = ready(row) ? (pi ? "Pi checks the profile. Confirm the right account at sign-in." : "") : row.detail;
         if (row.state === "busy") detail = "This account is being updated. Refresh when it finishes.";
         else if (row.in_use) detail = "Finish the session to edit or remove this account.";
-        else if (["saved", "sign_in"].includes(row.state)) {
+        else if (pi && !ready(row) && row.can_sign_in === true) detail = "Use a device code to connect this profile.";
+        else if (!pi && ["saved", "sign_in"].includes(row.state)) {
           detail = row.existing ? "Sign in with the agent on Eva’s computer, then choose Check."
             : "Sign in to finish setup, or check a completed sign-in.";
         }
@@ -186,7 +235,8 @@ async function load(scope, message = "", warning = false, focusId = "") {
           el("div", { class: "row-main" },
             el("div", { class: "model-account-name" },
               el("span", { class: "row-title", text: row.label }),
-              chip(state, ready(row) ? "ok" : "warn")),
+              chip(state, ready(row) ? "ok" : "warn"),
+              row.preferred ? chip("Default", "accent") : null),
             el("span", { class: "row-meta", text: meta.filter(Boolean).join(" · ") }),
             detail ? el("span", { class: "row-meta", text: detail }) : null),
           controls));
@@ -250,25 +300,24 @@ function modal(scope, title) {
 // belongs to a profile or fall back to a different agent during a refresh.
 export function addAgentProfile(agent) {
   const scope = visit;
-  if (!scope || !current(scope) || !Object.hasOwn(agents, agent) ||
+  if (!scope || !current(scope) || !Object.hasOwn(agents, agent) || (agent === "pi" && !scope.piSignIn) ||
       !Array.isArray(scope.rows) || scope.panel.el.hidden ||
       scope.panel.el.inert || !scope.panel.el.isConnected || scope.dismiss) return false;
   edit(scope, null, agent);
   return true;
 }
 
-function edit(scope, removing = null, selected = "codex") {
+function edit(scope, removing = null, selected = "codex", existing = true) {
   if (!current(scope) || scope.panel.el.inert || scope.dismiss) return;
   const ui = modal(scope, removing ? "Remove profile" : "Add agent profile");
   const form = el("form", { class: "model-account-form", attrs: { autocomplete: "off" } });
   const status = el("p", { class: "field-error", attrs: { role: "alert" } });
   const submit = el("button", { class: removing ? "btn danger sm" : "btn primary sm", type: "submit",
     text: removing ? "Remove profile" : "Save profile" });
-  let existing = true;
   const agent = customSelect({
     ariaLabel: "Agent",
     value: selected,
-    options: Object.entries(agents).map(([value, text]) => ({ value, label: text })),
+    options: Object.entries(agents).filter(([id]) => id !== "pi" || scope.piSignIn).map(([value, text]) => ({ value, label: text })),
     onChange: () => select(existing),
   });
   const label = el("input", { type: "text", required: true, placeholder: "e.g. Studio", id: "agent-profile-label" });
@@ -279,8 +328,11 @@ function edit(scope, removing = null, selected = "codex") {
   const help = hint("");
   const linked = button("Existing sign-in", () => select(true), "seg-btn");
   const separate = button("New profile", () => select(false), "seg-btn");
+  const kind = el("div", { class: "segmented", attrs: { role: "group", "aria-label": "Profile type" } }, linked, separate);
   function select(value) {
-    existing = value;
+    const pi = agent.getValue() === "pi";
+    kind.hidden = pi;
+    existing = !pi && value;
     linked.setAttribute("aria-pressed", String(existing));
     separate.setAttribute("aria-pressed", String(!existing));
     const currentAgent = agent.getValue();
@@ -290,7 +342,10 @@ function edit(scope, removing = null, selected = "codex") {
     help.textContent = duplicate ? "This agent’s existing sign-in is already linked. Choose New profile for another account."
       : existing ? "Use the agent’s sign-in on Eva’s computer without changing it. Choose Check after saving."
       : "Save a separate profile on Eva’s computer. Sign in after saving to keep the agent’s usual account unchanged.";
-    if (currentAgent === "omp") help.textContent += " OMP needs exactly one signed-in provider account.";
+    if (pi) help.textContent = "Create a separate Pi profile. Sign in with a device code, then choose a model. Chat only, without plugins or file access.";
+    if (currentAgent === "omp") help.textContent = existing
+      ? "Leave the profile blank for OMP’s default, or enter its name. Choose Check after saving. Eva needs one sign-in per profile. For Vertex, use OMP with Agent default."
+      : "Save the profile, then choose Sign in. For ChatGPT, select OpenAI Codex in OMP. This sign-in works in Chat and Work.";
     if (currentAgent === "freehand") help.textContent += " FreeHand runs commands without asking. On Windows, run Eva and FreeHand together in WSL.";
     status.textContent = "";
   }
@@ -298,9 +353,9 @@ function edit(scope, removing = null, selected = "codex") {
     form.append(el("p", { text: "Remove “" + removing.label + "” from Eva? This keeps the agent’s sign-in and history. Chats or projects that use this profile may need a new choice." }));
   } else {
     form.append(field("Agent", agent),
-      el("div", { class: "segmented", attrs: { role: "group", "aria-label": "Profile type" } }, linked, separate),
+      kind,
       help, omp, field("Display name", label), hint("Up to 48 characters. Use a short name only. Keep keys and codes out of this field."));
-    select(true);
+    select(existing);
   }
   form.append(status, actions(ui.cancel, submit));
   ui.body.append(form);
@@ -349,7 +404,9 @@ function edit(scope, removing = null, selected = "codex") {
       if (agentBtn) agentBtn.disabled = false;
       submit.textContent = removing ? "Remove profile" : "Save profile";
       ui.cancel.textContent = "Cancel";
-      (removing ? ui.cancel : label).focus();
+      const linkedAlready = err?.status === 409 && err.code === "agent_profile_already_linked";
+      const field = linkedAlready && existing ? (omp.hidden ? separate : profile) : label;
+      (removing ? ui.cancel : field).focus();
     }
   });
 }
@@ -359,14 +416,26 @@ function signIn(scope, row) {
   const ui = modal(scope, "Sign in with " + agents[row.agent]);
   const box = el("div", { class: "model-account-form" }, el("strong", { text: row.label }));
   ui.body.append(box);
-  if (row.agent === "codex") {
+  if (row.agent === "codex" || row.agent === "pi") {
     const browser = button("Browser", () => start("browser"));
     const device = button("Device code", () => start("device"));
-    const start = method => codex(scope, ui, box, row, method);
+    const start = method => signInWithOpenAI(scope, ui, box, row, method);
+    if (row.agent === "pi") {
+      box.append(hint("Choose the ChatGPT account you want to use with Pi. Eva checks the Pi profile, so verify your account on the sign-in page."),
+        actions(ui.cancel, device));
+      device.focus();
+      return;
+    }
     box.append(hint("Choose Browser if you’re on the computer running Eva. For a remote computer or phone, choose Device code."),
       hint("Use the original ChatGPT account if you have checked this profile before."),
       actions(ui.cancel, browser, device));
     browser.focus();
+    return;
+  }
+  if (trialPage) {
+    box.append(hint("This trial has a separate home. Use regular Eva for terminal sign-ins, or choose a shared API account with a compatible agent."),
+      actions(ui.cancel));
+    ui.cancel.focus();
     return;
   }
   const command = "eva accounts login " + row.id;
@@ -379,7 +448,9 @@ function signIn(scope, row) {
       feedback.textContent = "Select the command and copy it manually.";
     }
   });
-  box.append(hint("Run this in a terminal on the computer running Eva. Finish sign-in with the agent, then choose Check."),
+  box.append(hint(row.agent === "omp"
+    ? "Run this on the computer running Eva. For ChatGPT, choose OpenAI Codex in OMP. Finish sign-in, then choose Check."
+    : "Run this in a terminal on the computer running Eva. Finish sign-in with the agent, then choose Check."),
     el("div", { class: "cmd-box" }, el("div", { class: "cmd-row" }, el("code", { text: command }), copy), feedback),
     actions(ui.cancel, button("Check", () => { ui.close(); check(scope, row); }, "btn primary sm")));
   copy.focus();
@@ -387,7 +458,7 @@ function signIn(scope, row) {
 
 // Match the local Codex app-server flow. Challenge details live only in this
 // dialog. Never open a provider page until the user chooses the link.
-function challengeURL(result, method) {
+function challengeURL(result, method, pi) {
   if (result.method !== method || typeof result.url !== "string" || result.url.length > 8192 ||
       /[\s\\]/.test(result.url) || !Number.isFinite(result.expires_in) || result.expires_in <= 0 ||
       (method === "device" && (typeof result.user_code !== "string" || !/^[a-zA-Z0-9-]{4,32}$/.test(result.user_code)))) throw new Error();
@@ -397,10 +468,11 @@ function challengeURL(result, method) {
       [...url.searchParams.keys()].some(k => /^(code|access_token|id_token|refresh_token|client_secret)$/i.test(k))) {
     throw new Error();
   }
+  if (pi && (method !== "device" || url.host !== "auth.openai.com" || url.pathname !== "/codex/device" || url.search)) throw new Error();
   return url.href;
 }
 
-async function codex(scope, ui, box, row, method) {
+async function signInWithOpenAI(scope, ui, box, row, method) {
   if (!ui.live() || ui.onClose) return;
   busy(scope, true);
   let id = "", timer, expiry;
@@ -424,7 +496,7 @@ async function codex(scope, ui, box, row, method) {
   };
   ui.onClose = () => cancel(clear());
   ui.cancel.textContent = "Cancel sign-in";
-  box.replaceChildren(el("p", { attrs: { role: "status" }, text: "Starting Codex…" }), actions(ui.cancel));
+  box.replaceChildren(el("p", { attrs: { role: "status" }, text: "Starting " + agents[row.agent] + "…" }), actions(ui.cancel));
   ui.cancel.focus();
   async function poll() {
     if (!id || !ui.live()) return;
@@ -436,10 +508,10 @@ async function codex(scope, ui, box, row, method) {
         return;
       }
       if (res?.state !== "complete" || !valid(res.profile) || res.profile.id !== row.id ||
-          res.profile.agent !== "codex" || !ready(res.profile)) throw new Error();
+          res.profile.agent !== row.agent || !ready(res.profile)) throw new Error();
       clear();
       ui.close();
-      await load(scope, row.label + " is signed in.", false, row.id);
+      await load(scope, row.label + (row.agent === "pi" ? " is signed in. Choose a model to start chatting." : " is signed in."), false, row.id);
     } catch (err) {
       if (!ui.live()) return;
       const pending = clear();
@@ -454,7 +526,7 @@ async function codex(scope, ui, box, row, method) {
     if (typeof result?.request_id !== "string" || !/^[a-f0-9]{32}$/.test(result.request_id)) throw new Error();
     id = result.request_id;
     if (!ui.live()) return cancel(clear());
-    const href = challengeURL(result, method);
+    const href = challengeURL(result, method, row.agent === "pi");
     const link = el("a", { class: "btn primary", href, target: "_blank", rel: "noopener noreferrer", text: "Continue to OpenAI ↗",
       attrs: { "aria-label": "Continue to OpenAI in a new tab" } });
     box.replaceChildren(el("strong", { text: row.label }), link);
@@ -462,7 +534,7 @@ async function codex(scope, ui, box, row, method) {
       box.append(hint("Enter this code only on the OpenAI sign-in page. Never share it."),
         el("code", { class: "device-code", text: result.user_code }));
     }
-    box.append(el("p", { attrs: { role: "status" }, text: "Keep this dialog open while you sign in. Codex waits up to 10 minutes." }),
+    box.append(el("p", { attrs: { role: "status" }, text: "Keep this dialog open until sign-in finishes." }),
       actions(ui.cancel));
     link.focus();
     expiry = setTimeout(() => {
@@ -475,7 +547,7 @@ async function codex(scope, ui, box, row, method) {
     if (!ui.live()) return load(scope, problem(err), true, row.id);
     const pending = clear();
     ui.close();
-    if (pending) await cancel(pending, "Codex returned an invalid sign-in link. Try again.");
+    if (pending) await cancel(pending, agents[row.agent] + " returned an invalid sign-in link. Try again.");
     else await load(scope, problem(err), true, row.id);
   }
 }

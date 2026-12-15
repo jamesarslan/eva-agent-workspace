@@ -71,6 +71,7 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
             "/api/local/work-sessions",
             get(api_list_work_sessions).post(api_create_work_session),
         )
+        .route("/api/local/work-sessions/omp-plugins", get(api_omp_plugins))
         .route("/api/local/work-sessions/{id}", get(api_get_work_session))
         .route(
             "/api/local/work-sessions/{id}/history",
@@ -244,6 +245,9 @@ async fn api_presets(State(st): State<WorkSessionsApiState>, headers: HeaderMap)
             }
             let mut body = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
             if let Some(obj) = body.as_object_mut() {
+                if let Ok(preset) = crate::local::omp_work::saved(&st.manager.db) {
+                    obj.insert("omp_work_preset".into(), json!(preset));
+                }
                 if let Ok(Value::Object(connections)) = st.manager.accounts.describe().await {
                     obj.extend(connections);
                 }
@@ -377,6 +381,23 @@ async fn api_list_work_sessions(
     }))
 }
 
+#[derive(Deserialize)]
+struct OmpPluginQuery {
+    project_id: String,
+}
+
+/// Read saved sharing choices only. Never open the vault or start a plugin here.
+async fn api_omp_plugins(
+    State(st): State<WorkSessionsApiState>,
+    headers: HeaderMap,
+    Query(q): Query<OmpPluginQuery>,
+) -> Response {
+    if let Err(r) = check_owner(&st.cfg, &headers) {
+        return r;
+    }
+    Json(st.protected(st.manager.omp_plugin_choices(&q.project_id))).into_response()
+}
+
 /// `POST /api/local/work-sessions`
 async fn api_create_work_session(
     State(st): State<WorkSessionsApiState>,
@@ -431,6 +452,44 @@ struct HistoryQuery {
     limit: Option<usize>,
 }
 
+// OMP registers host tools before the driver connects or accepts a prompt.
+// The launch record is historical, even if a later resume has no plugins.
+fn omp_plugin_launch(
+    st: &WorkSessionsApiState,
+    session: &crate::work_sessions::WorkSession,
+    page: &[WorkSessionEvent],
+) -> Option<Value> {
+    if session.harness != "omp"
+        || session.model_connection.is_empty()
+        || crate::agent_profiles::is_vendor(&session.model_connection)
+    {
+        return None;
+    }
+    // A tail or reconnect can omit startup. Only read the indexed prefix:
+    // session status, starting, optional plugin registration, connected.
+    const STARTUP: usize = 4;
+    let prefix;
+    let start = if page.first().is_some_and(|e| e.seq == 1) && page.len() >= STARTUP {
+        page
+    } else {
+        prefix = crate::work_sessions::db_list_events(st.manager.db(), &session.id, 0, STARTUP).ok()?;
+        &prefix
+    };
+    for event in start.iter().take(STARTUP) {
+        match (event.kind.as_str(), event.payload["state"].as_str()) {
+            ("session_status", _) | ("status", Some("starting")) => continue,
+            ("status", Some("omp_plugins")) => {
+                return Some(st.protected(json!({
+                    "tools": event.payload["tools"],
+                    "labels": event.payload["labels"],
+                })));
+            }
+            _ => break,
+        }
+    }
+    None
+}
+
 /// `GET /api/local/work-sessions/{id}`
 async fn api_get_work_session(
     State(st): State<WorkSessionsApiState>,
@@ -474,7 +533,7 @@ async fn api_get_work_session(
         .map(|live| live.snapshot_details())
         .unwrap_or_default();
 
-    Json(json!({
+    let mut detail = json!({
         "session": session,
         "events_has_more_before": has_more_before,
         "events_first_seq": events.first().map(|e| e.seq).unwrap_or(0),
@@ -484,8 +543,12 @@ async fn api_get_work_session(
         "pending_questions": st.protected(pending_questions),
         "queue": st.protected(queue),
         "todos": st.protected(todos),
-    }))
-    .into_response()
+    });
+    if let Some(record) = omp_plugin_launch(&st, &session, &events) {
+        detail["session"]["omp_plugin_launch"] = record;
+    }
+    crate::work_sessions::annotate_work_stop(&mut detail["session"]);
+    Json(detail).into_response()
 }
 
 fn to_sse_event(ev: &WorkSessionEvent) -> Event {
@@ -1265,6 +1328,41 @@ mod tests {
         })
         .await
         .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn omp_plugin_launch_survives_a_short_tail_and_empty_reconnect() {
+        let (_tmp, db, mgr, base, sid) = setup_eva_session("plugin-launch").await;
+        mgr.end_session("owner", &sid).await.unwrap();
+        let last = insert_events(&db, &sid, 325);
+        let c = db.open_conn().unwrap();
+        c.execute(
+            "UPDATE work_sessions SET harness='omp', model_connection='shared:studio' WHERE id=?1",
+            [&sid],
+        ).unwrap();
+        let set_status = |seq: i64, data: Value| {
+            c.execute("UPDATE work_session_events SET kind='status',payload_json=?3
+                       WHERE session_id=?1 AND seq=?2", rusqlite::params![sid, seq, data.to_string()]).unwrap();
+        };
+        let launch = json!({"state":"omp_plugins","tools":["mcp__demo_1__list_items"],"labels":["Studio"]});
+        set_status(3, launch.clone());
+        set_status(4, json!({"state":"connected"}));
+        set_status(last, json!({"state":"omp_plugins","tools":["mcp__demo_1__other"]}));
+        let url = format!("{base}/api/local/work-sessions/{sid}");
+        for suffix in ["?tail=1".to_string(), format!("?after={last}")] {
+            let (code, body) = req_json("GET", format!("{url}{suffix}"), None).await;
+            assert_eq!(code, 200);
+            assert_eq!(body["events_last_seq"], last);
+            assert_eq!(body["events"].as_array().unwrap().len(), usize::from(suffix == "?tail=1"));
+            let record = &body["session"]["omp_plugin_launch"];
+            assert_eq!(record["tools"], launch["tools"]);
+            assert_eq!(record["labels"], launch["labels"]);
+        }
+        // A later tool event cannot invent a selection for a plugin-free launch.
+        set_status(3, json!({"state":"connected"}));
+        set_status(4, launch);
+        let (_, body) = req_json("GET", format!("{url}?after=0"), None).await;
+        assert!(body["session"].get("omp_plugin_launch").is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

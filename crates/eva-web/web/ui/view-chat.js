@@ -16,7 +16,7 @@ import {
 } from "./dom.js";
 import { chatSignIn, checkedSignIn, directChatAccounts, hasSignIns, modelConnectionPicker, signIns, usesSignIns } from "./model-connections.js";
 import { isSettingsCommand } from "./settings-guide.js";
-import { attachPastedSecretGuard } from "./secrets.js";
+import { attachPastedSecretGuard, guardSavedText } from "./secrets.js";
 import {
   buildQuestionBatchCard,
   chip,
@@ -543,14 +543,20 @@ export function buildThreadsPanelContent({
     enabledDots.find((d) => d.id === activeDotId) ||
     enabledDots[0] || { id: activeDotId || "eva", name: "Eva", role: "" };
 
-  // Agent chooser list
-  const agentSection = el("div", { class: "chat-agent-box" });
-  agentSection.append(el("div", { class: "chat-sidebar-label", text: "Agents" }));
-
+  // The assistant owns this history. The agent and account for a message
+  // are chosen in the composer, independently of this list.
   const dotsToShow = enabledDots.length ? enabledDots : [activeDot];
+  const canSwitch = dotsToShow.length > 1;
+  const agentSection = el(canSwitch ? "details" : "div", {
+    class: "chat-agent-box",
+    attrs: { "data-assistant": activeDot.id },
+  }, el(canSwitch ? "summary" : "div", { class: "chat-assistant-current" },
+    el("span", { class: "chat-sidebar-label", text: "Assistant" }),
+    el("span", { class: "chat-agent-name", text: activeDot.name || activeDot.id }),
+    canSwitch ? icon("chevron") : null));
   const agentList = el("div", {
     class: "chat-agent-list",
-    attrs: { role: "group", "aria-label": "Choose an agent" },
+    attrs: { role: "group", "aria-label": "Choose an assistant" },
   });
   for (const d of dotsToShow) {
     const isSelected = d.id === activeDot.id;
@@ -565,7 +571,10 @@ export function buildThreadsPanelContent({
           attrs: {
             "aria-pressed": String(isSelected),
           },
-          on: { click: () => onSelectDot(d.id) },
+          on: { click: () => {
+            agentSection.open = false;
+            onSelectDot(d.id);
+          } },
         },
         el(
           "div",
@@ -577,7 +586,7 @@ export function buildThreadsPanelContent({
       ),
     );
   }
-  agentSection.append(agentList);
+  if (canSwitch) agentSection.append(agentList);
   frag.append(agentSection);
 
   // New chat button
@@ -1293,6 +1302,7 @@ export function buildApprovalCard(
             },
           })
         : null;
+      const noteGuard = noteInput && guardSavedText(noteInput);
       const confirmRow = el(
         "div",
         { class: "approval-confirm", attrs: { role: "alert" } },
@@ -1310,12 +1320,14 @@ export function buildApprovalCard(
             disabled: isBusy,
             text: isBusy ? "Saving…" : isApprove ? "Confirm approve" : "Say no",
             on: {
-              click: () =>
+              click: () => {
+                if (noteGuard && !noteGuard.valid()) return;
                 onConfirmDecide(
                   card.id,
                   confirming.decision,
                   noteInput ? noteInput.value : "",
-                ),
+                );
+              },
             },
           }),
           el("button", {
@@ -1328,6 +1340,7 @@ export function buildApprovalCard(
         ),
       );
       root.append(confirmRow);
+      if (noteGuard) root.append(noteGuard.warning);
     } else {
       const sessionAllow = isHarness ? sessionAllowInfo(card, payload) : null;
       root.append(
@@ -1765,6 +1778,17 @@ const ENGINE_FALLBACK_LABELS = {
   classic: "Classic",
 };
 
+// A saved chat can refer to an agent that is no longer installed. Keep the
+// destination visible, but never override an explicit availability check.
+export function canUseChatEngine(settings, id) {
+  const rows = Array.isArray(settings?.available_agents) ? settings.available_agents : [];
+  const row = rows.find(a => a && String(a.id || "").toLowerCase() === id);
+  if (row) return row.available === true && row.supports_chat === true;
+  // Older daemons predate agent discovery. Pi always needs explicit support.
+  return id === "harness" || id === "classic" ||
+    (!rows.length && id !== "pi" && Object.prototype.hasOwnProperty.call(ENGINE_FALLBACK_LABELS, id));
+}
+
 export function chatCapableAgents(harnessSettings, activeEngine = "") {
   const raw =
     harnessSettings && Array.isArray(harnessSettings.available_agents)
@@ -1809,19 +1833,20 @@ export function chatCapableAgents(harnessSettings, activeEngine = "") {
     }
   }
   if (!agents.length) {
-    agents = DEFAULT_CHAT_AGENTS.map((a) => ({ ...a }));
+    agents = DEFAULT_CHAT_AGENTS.map((a) => ({ ...a, available: canUseChatEngine(harnessSettings, a.id) }));
   }
   const active = String(activeEngine || "").trim().toLowerCase();
   if (active && !agents.some((a) => a.id === active)) {
     const fromRaw = raw ? raw.find((a) => a && String(a.id || "").toLowerCase() === active) : null;
+    const available = canUseChatEngine(harnessSettings, active);
     agents.push({
       id: active,
       label: (fromRaw && fromRaw.label) || ENGINE_FALLBACK_LABELS[active] || active,
       kind: (fromRaw && fromRaw.kind) || (active === "classic" || active === "harness" ? "native" : "cli"),
-      available: fromRaw ? fromRaw.available !== false : true,
-      ready: fromRaw ? Boolean(fromRaw.ready) : active === "classic" || active === "harness",
+      available,
+      ready: available && (fromRaw ? Boolean(fromRaw.ready) : active === "classic" || active === "harness"),
       detail: (fromRaw && fromRaw.detail) || "",
-      supports_chat: true,
+      supports_chat: available,
       supports_runs: Boolean(fromRaw && fromRaw.supports_runs),
       supports_plan: true,
       login_preset:
@@ -3258,6 +3283,8 @@ export function renderChat(
     onChangeReviewProject = null,
     harnessSettings = null,
     onReviewPlugins = null,
+    chatPluginLimit = null,
+    onChoosePlugins = null,
     onChangeChatMode = null,
     onChangeChatEngine = null,
     onPickStarterFlow = null,
@@ -3290,6 +3317,7 @@ export function renderChat(
       ? document.activeElement
       : null;
   const filterSel = prevFilter ? [prevFilter.selectionStart, prevFilter.selectionEnd] : null;
+  const openAssistant = root.querySelector?.(".chat-sidebar .chat-agent-box[open]")?.dataset.assistant;
 
   clear(root);
 
@@ -3450,7 +3478,7 @@ export function renderChat(
   });
 
   const profiles = signIns(chatAccounts);
-  const checked = profiles.filter(chatSignIn);
+  const checked = profiles.filter(p => chatSignIn(p) && canUseChatEngine(harnessSettings, p.agent));
   const usableAccounts = !lanesUnavailable && lanesData && !findReadyLane(lanesData) && checked.length > 0;
 
   if (loading && !msgList.length && !visibleApprovals.length && !streaming) {
@@ -3512,7 +3540,9 @@ export function renderChat(
               // Eva herself gets the one sentence that says what Chat is; other agents keep their role.
               text:
                 (isOrchestratorDot(activeDot) ? "" : dotDescription(activeDot)) ||
-                "Talk with Eva. Quick questions and small jobs, kept in Eva's own folder.",
+                (activeProjectId
+                  ? "Working in " + ((projects || []).find((p) => p.id === activeProjectId)?.name || "the selected project") + "."
+                  : "Ask a question or choose a project folder below."),
             }),
             prompts,
           ),
@@ -3723,7 +3753,8 @@ export function renderChat(
   const engineSelectOpts = [
     ...agents.map((eng) => ({
       value: eng.id,
-      label:
+      disabled: !eng.available,
+      label: !eng.available ? eng.label + " (unavailable)" :
         eng.kind === "cli" && !eng.ready && !chatConnection &&
           !directChatAccounts(chatAccounts, eng.id).some((item) => item.ready) && !checked.some((p) => p.agent === eng.id)
           ? eng.label + (eng.id === "pi" ? " (choose account)" : " (sign-in)")
@@ -3764,7 +3795,7 @@ export function renderChat(
     locked: Boolean(streaming), onChange: (value) => onChangeChatConnection(value, projectSelect.value),
   });
   // Keep Work-only API keys and actual vendor sign-ins in distinct option groups.
-  const vendorCapable = usesSignIns(activeEngine);
+  const vendorCapable = activeEngine === "pi" || usesSignIns(activeEngine);
   // When the native model is offline, offer a checked agent and account in
   // one choice. Never automatically redirect a message to another provider.
   const offerAgent = !vendorCapable && selectedAgent.kind === "native" && !chatConnection && !chatProfile && usableAccounts;
@@ -3774,7 +3805,7 @@ export function renderChat(
     const selection = directAccount || choices.find(p => p.id === chatProfile);
     const previous = picker.select;
     const connOpts = [
-      { value: "", label: activeEngine === "pi" || offerAgent ? "Choose an account…" : "Account default", disabled: activeEngine === "pi" },
+      { value: "", label: activeEngine === "pi" || offerAgent ? "Choose an account…" : "Agent default", disabled: activeEngine === "pi" },
     ];
     if (chatProfile && !selection) {
       connOpts.push({
@@ -3852,7 +3883,8 @@ export function renderChat(
         ? ["API", directAccount.billing || directAccount.model, directAccount.reasoning_effort].filter(Boolean).join(" · ")
         : selection?.billing || "";
       const note = chatProfileIssue || (offerAgent ? "Choose an account to send." : "") || [
-        billing, chatProfile && activeEngine === "freehand" ? "Commands run without approval" : "",
+        billing, selection?.agent === "pi" && !directAccount ? "Chat only · no plugins or files" : "",
+        chatProfile && activeEngine === "freehand" ? "Commands run without approval" : "",
         chatNeedsReview ? "Review what this account will receive before sending" : "",
       ].filter(Boolean).join(" · ");
       picker.hint = note ? el("span", { id: id + "-hint",
@@ -3908,8 +3940,21 @@ export function renderChat(
     : null;
   if (modeSelectControl) modeSelectControl.className += " chat-composer-select";
 
+  if (!chatConnection && !selectedAgent.available && !picker.hint) {
+    picker.hint = el("span", { class: "hint model-connection-hint is-blocked", text: chatProfileIssue });
+  }
+  if (!chatProfile && !chatConnection && activeEngine === "omp" && !picker.hint) {
+    picker.hint = el("span", { class: "hint model-connection-hint" }, "Uses OMP’s own model, sign-in and billing. ",
+      el("a", { class: "link", text: "Set up OMP", href: "#/models?tab=agents" }));
+  }
   const review = "Review plugin access for " + agentName + " in " + selectedAgent.label;
-  const pluginsPill = el("a", {
+  const pluginsPill = onChoosePlugins && !chatConnection ? el("button", {
+    class: "btn sm quiet chat-plugins-pill" + (chatPluginLimit ? " limited" : ""),
+    type: "button", disabled: Boolean(streaming || creatingThread),
+    text: !chatPluginLimit ? "Plugins" : chatPluginLimit.length ? "Plugins · " + chatPluginLimit.length : "Plugins off",
+    attrs: { title: review, "aria-label": review, "aria-haspopup": "dialog" },
+    on: { click: onChoosePlugins },
+  }) : el("a", {
     class: "btn sm quiet chat-plugins-pill",
     href: "#/plugins",
     text: "Plugins",
@@ -3974,8 +4019,8 @@ export function renderChat(
     class: "btn sm quiet chat-open-work-link",
     id: "chat-open-work",
     href: openWorkHref,
-    text: "Open in Work →",
-    attrs: { title: "Start or inspect a live coding session in Work" },
+    text: "Work →",
+    attrs: { title: "Start or inspect a live coding session in Work", "aria-label": "Open in Work" },
   });
 
   const footer = el(
@@ -3989,7 +4034,7 @@ export function renderChat(
       picker.select,
       modeSelectControl,
       pluginsPill,
-      chatConnection || chatProfile ? null : signInNote,
+      chatConnection || chatProfile || !selectedAgent.available ? null : signInNote,
     ),
     el("div", { class: "chat-composer-actions" }, chatConnection ? null : openWorkLink, actionBtn),
   );
@@ -4011,7 +4056,7 @@ export function renderChat(
     retryReview ? el("div", { class: "chat-retry-review" },
       el("span", { id: "chat-retry-note", attrs: { role: "status" },
         text: retryReview.warning || (chatConnection
-          ? "Choose Agent default or an available Chat sign-in to retry. API connections use Work."
+          ? "Choose Agent default or an available Chat sign-in to retry. This API connection needs Work."
           : "Review the agent, account and question. Sending again can repeat earlier actions."),
       }),
       el("button", { class: "btn sm quiet", type: "button", text: "Cancel retry", on: { click: onCancelRetry } }),
@@ -4035,6 +4080,10 @@ export function renderChat(
     ),
   );
 
+  if (openAssistant && openAssistant === activeDot.id) {
+    const switcher = sidebar.querySelector("details.chat-agent-box");
+    if (switcher) switcher.open = true;
+  }
   layout.append(sidebar, view);
   root.append(layout);
   const chatSecretBar = form.querySelector ? form.querySelector("#chat-secret-paste-bar") : null;

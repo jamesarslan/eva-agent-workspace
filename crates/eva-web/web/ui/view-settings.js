@@ -25,15 +25,17 @@ import {
   fetchMemoryConfig,
   fetchMemoryEntries,
   fetchMemoryScopes,
+  memoryConsolidation,
   fetchProjects,
   fetchSecretsConfig,
   rateMemoryEntry,
   recordMemoryEntry,
   saveMemoryConfig,
   saveSecretsConfig,
+  trialPage,
 } from "./api.js";
 import { openFolderPickerDialog } from "./folder-picker.js";
-import { attachPastedSecretGuard, clearDraftSecrets, detectSecrets, setCachedSecretsConfig } from "./secrets.js";
+import { attachPastedSecretGuard, clearDraftSecrets, credentialSettingsLinks, detectSecrets, setCachedSecretsConfig } from "./secrets.js";
 import { isLevelVisible, LEVELS, LEVEL_META, normalizeLevel } from "./router.js";
 import { settingsGuideButton } from "./settings-guide.js";
 const APPEARANCE_OPTIONS = [
@@ -72,6 +74,12 @@ const SETTINGS_MAP_GROUPS = [
         title: "Models",
         desc: "Add, download and switch the models Eva can use.",
         href: "#/models",
+      },
+      {
+        id: "plugins",
+        title: "Plugins & connectors",
+        desc: "Connected accounts and allowed tools.",
+        href: "#/plugins",
       },
       {
         id: "memory",
@@ -135,12 +143,6 @@ const SETTINGS_MAP_GROUPS = [
         title: "Packs",
         desc: "Install and manage starter packs on this computer.",
         href: "#/packs",
-      },
-      {
-        id: "plugins",
-        title: "Plugins & connectors",
-        desc: "Connected accounts and allowed tools.",
-        href: "#/plugins",
       },
       {
         id: "routines",
@@ -725,11 +727,12 @@ function buildWorkLevelCard(lvl, rank, currentRank, props) {
           el("p", {
             class: "work-level-confirm-text",
             text:
-              "Switch this computer to " +
+              (trialPage ? "Switch this trial to " : "Switch this computer to ") +
               title +
               "? " +
               (lvl.tagline || "") +
-              " Raising it again only works at the computer Eva runs on.",
+              (trialPage ? " You can’t raise it again in the browser." :
+                " Raising it again only works at the computer Eva runs on."),
           }),
           el(
             "div",
@@ -768,12 +771,14 @@ function buildWorkLevelCard(lvl, rank, currentRank, props) {
         ),
       );
     }
-  } else if (isHigher) {
+  } else if (isHigher && !trialPage) {
     card.append(
       el(
         "div",
         { class: "work-level-raise", attrs: { "data-work-level-raise": lvl.id } },
-        el("p", { class: "work-level-raise-text", text: "Switch this on at the computer Eva runs on:" }),
+        el("p", { class: "work-level-raise-text",
+          text: lvl.id === "turbo" ? "Run this on the computer running Eva, then type turbo to confirm." :
+            "Run this once on the computer running Eva." }),
         commandBox(workLevelRaiseCommand(data, lvl.id)),
       ),
     );
@@ -811,13 +816,14 @@ function buildWorkLevelPanel(props) {
   p.body.append(
     notice(
       "info",
-      "Folder-boundary sandbox is active by default across Work sessions: coding agents read and edit inside the chosen project folder and ask for confirmation before reading outside it. Strict OS process isolation can also be enabled per project.",
-      { title: "Default folder-boundary sandbox" },
+      "OMP asks before reading or editing files outside the project unless you’ve approved that tool and folder. Commands can reach other files. Check the project’s Sandbox switch for operating system limits.",
+      { title: "Project access in Work" },
     ),
     el("p", {
       class: "work-level-intro",
-      text:
-        "One setting for this whole computer: how much Eva may do without asking. You can lower it from anywhere. Raising it only works at the computer Eva runs on.",
+      text: trialPage
+        ? "This trial has its own safety level. You can lower it here. If your launcher offers Trial safety, you can raise it there."
+        : "One setting for this whole computer: how much Eva may do without asking. You can lower it from anywhere. Raising it only works at the computer Eva runs on.",
     }),
   );
 
@@ -854,7 +860,7 @@ function buildWorkLevelPanel(props) {
       el(
         "p",
         { class: "work-level-current", id: "settings-work-level-current" },
-        "This computer is at ",
+        trialPage ? "This trial is at " : "This computer is at ",
         el("strong", { text: current.title || workLevelTitle(data, current.id) }),
         ". " + (current.tagline || ""),
         setLine ? el("span", { class: "work-level-set", text: " " + setLine + "." }) : null,
@@ -2787,6 +2793,13 @@ function buildMaintenancePanel({ loading, data, unavailable, health }) {
   const fallbackText = "Unavailable on this server";
   const currentVersion = (data && data.current_version) || (health && health.version) || "Unknown";
   const platform = (data && data.platform) || fallbackText;
+  if (trialPage) {
+    p.body.append(
+      kv([["Current version", currentVersion], ["Platform", platform]]),
+      el("p", { class: "hint", text: "Save any work you want to keep before stopping this trial. Each launch starts in a fresh temporary folder." }),
+    );
+    return p.el;
+  }
   const installMode = (data && data.install_mode) || fallbackText;
   const dataDir = (data && data.data_dir) || fallbackText;
   const configPath = (data && data.config_path) || fallbackText;
@@ -2827,7 +2840,8 @@ function newMemoryPanel() {
   return {
     mounted: null, loading: false, saving: false, failure: "", notice: "",
     config: null, scopes: [], selected: "", drafts: new Map(), query: "",
-    entries: [], fetching: false, serial: 0, pending: 0, confirm: "",
+    entries: [], fetching: false, serial: 0, pending: 0, confirm: "", next: null,
+    preview: null, previewSeq: 0, expanded: "",
   };
 }
 
@@ -2841,7 +2855,7 @@ export function clearSettingsSession() {
   secretsPanelState = newSecretsPanel();
 }
 
-function buildMemoryPanel(returning) {
+function buildMemoryPanel(returning, canGroup) {
   const panelView = panel("Memory & Best Practices", { id: "settings-memory-panel" });
   panelView.el.dataset.level = "chat";
   const st = memoryPanelState;
@@ -2865,7 +2879,7 @@ function buildMemoryPanel(returning) {
     const rows = content.querySelector(".memory-entries-list");
     if (!rows) return;
     clear(rows);
-    if (st.fetching) return rows.append(status("Looking up notes…"));
+    if (st.fetching && !st.entries.length) return rows.append(status("Looking up notes…"));
     if (!st.entries.length) return rows.append(status(st.query ? "No matching notes here." : "No notes here yet."));
     for (const note of st.entries) {
       const rate = (vote) => save(() => rateMemoryEntry(note.id, vote), "Feedback saved.");
@@ -2881,12 +2895,17 @@ function buildMemoryPanel(returning) {
           el("div", { class: "memory-entry-actions" }, ...controls)),
         el("p", { class: "memory-entry-body", text: note.body })));
     }
+    if (st.next !== null) rows.append(action(st.fetching ? "Loading…" : "Show more",
+      () => refreshEntries(0, st.next), "btn sm", st.fetching));
   }
 
-  async function refreshEntries(delay = 0) {
+  function refreshEntries(delay = 0, offset = 0) {
     clearTimeout(st.pending);
     const serial = ++st.serial;
-    st.entries = [];
+    if (!offset) {
+      st.entries = [];
+      st.next = null;
+    }
     st.fetching = Boolean(scope());
     st.confirm = "";
     if (!st.fetching) return;
@@ -2895,9 +2914,12 @@ function buildMemoryPanel(returning) {
     st.pending = setTimeout(async () => {
       if (!active() || serial !== st.serial) return;
       try {
-        const data = await fetchMemoryEntries({ scope: st.selected, q: st.query, limit: 50 });
+        const data = await fetchMemoryEntries({ scope: st.selected, q: st.query, limit: 50, offset });
         if (serial !== st.serial || !active()) return;
-        st.entries = (data?.entries || []).filter((row) => row.scope_id === st.selected);
+        const seen = new Set(st.entries.map(n => n.id));
+        const entries = (data?.entries || []).filter(row => row.scope_id === st.selected && !seen.has(row.id));
+        st.entries.push(...entries);
+        st.next = Number.isSafeInteger(data?.next_offset) && data.next_offset > offset ? data.next_offset : null;
       } catch (err) {
         if (serial !== st.serial || !active()) return;
         failed(err);
@@ -2906,6 +2928,80 @@ function buildMemoryPanel(returning) {
       if (content.isConnected && !st.failure) showEntries();
       else redraw();
     }, delay);
+  }
+
+  // Loading the preview must not replace the search field or unsaved note.
+  function showRecall() {
+    const details = content.querySelector("#memory-recall");
+    const area = details?.querySelector(".memory-recall-body");
+    if (!area || !details.open || !canGroup) return;
+    clear(area);
+    const info = st.preview;
+    if (!info || info.scope_id !== st.selected) {
+      area.append(status("Checking repeated notes…"));
+      return;
+    }
+    if (info.failed) {
+      area.append(status("Couldn’t load the preview."), action("Try again", preview));
+      return;
+    }
+    const { eligible_count: count, after_count: grouped, repeated_count: repeats } = info;
+    const outcome = repeats
+      ? count + " eligible lines · " + grouped + " after grouping"
+      : count ? "No repeated lines among eligible notes." : info.marked_count
+        ? "No automatically saved lines qualify for recall." : "No automatically saved lines to group.";
+    if (info.marked_count >= 100) area.append(status("100 marked notes saved. Remove a marked note to make room for a new one."));
+    const checkbox = el("input", { id: "memory-group-marked", type: "checkbox",
+      checked: info.enabled, disabled: st.saving, on: { change: event => {
+        if (info.scope_id !== st.selected || st.preview !== info) return;
+        const value = event.target.checked;
+        save(async () => {
+          const updated = await memoryConsolidation(info.scope_id, value);
+          if (updated?.scope_id !== info.scope_id || updated.enabled !== value) {
+            throw new Error("Couldn’t confirm grouping. Reload to check this location.");
+          }
+        }, value ? "Repeated lines will be recalled once." : "Grouping is off. All originals stay saved.");
+      } } });
+    area.append(status(outcome),
+      el("label", { class: "memory-toggle-row" }, checkbox,
+        el("span", { class: "memory-toggle-copy" },
+          el("span", { class: "memory-toggle-title", text: "Group repeated notes" }),
+          el("span", { class: "memory-toggle-desc", text:
+            "Use one copy of matching, automatically saved lines in this location. Originals and manual notes stay intact." }))));
+    for (const group of info.groups) {
+      area.append(el("div", { class: "memory-preview-row" }, chip(group.kind),
+        el("span", { text: group.body }), el("span", { class: "hint", text: group.count + " → 1" })));
+    }
+  }
+
+  async function preview() {
+    if (!canGroup || !scope() || !active() || st.expanded !== st.selected) return;
+    const id = st.selected;
+    const seq = ++st.previewSeq;
+    st.preview = null;
+    showRecall();
+    try {
+      const info = await memoryConsolidation(id);
+      if (seq !== st.previewSeq || !active() || st.selected !== id) return;
+      if (info?.scope_id !== id || !Array.isArray(info.groups) || typeof info.enabled !== "boolean") {
+        throw new Error("Unexpected preview");
+      }
+      st.preview = info;
+    } catch {
+      if (seq !== st.previewSeq || !active() || st.selected !== id) return;
+      st.preview = { scope_id: id, failed: true };
+    }
+    st.renderRecall?.();
+  }
+
+  function selectLocation(id) {
+    ++st.previewSeq;
+    st.expanded = "";
+    st.preview = null;
+    st.selected = id;
+    st.failure = st.notice = st.query = "";
+    refreshEntries();
+    redraw();
   }
 
   async function refresh() {
@@ -2920,6 +3016,7 @@ function buildMemoryPanel(returning) {
         st.selected = st.scopes.find((s) => s.enabled && s.kind === "folder")?.id || "global";
       }
       refreshEntries();
+      preview();
     } catch (err) {
       failed(err);
     } finally {
@@ -2961,6 +3058,8 @@ function buildMemoryPanel(returning) {
           const chosen = existing || (await bindMemoryScope({ path: full, enabled: true, auto_practices: false })).scope;
           if (!chosen?.id || chosen.kind !== "folder") throw new Error("The folder could not be selected.");
           st.selected = chosen.id;
+          st.expanded = "";
+          st.preview = null;
           st.query = "";
         }, "Folder selected.");
       },
@@ -2978,12 +3077,7 @@ function buildMemoryPanel(returning) {
     const current = scope();
     const picker = el("select", {
       id: "memory-location", disabled: st.saving, attrs: { "aria-label": "Memory location" },
-      on: { change: (event) => {
-        st.selected = event.target.value;
-        st.failure = st.notice = st.query = "";
-        refreshEntries();
-        redraw();
-      } },
+      on: { change: (event) => selectLocation(event.target.value) },
     }, st.scopes.map((item) => el("option", {
       value: item.id, selected: item.id === st.selected,
       text: (item.id === "global" ? "All projects" : item.path) + (item.enabled ? "" : " · Off"),
@@ -3017,6 +3111,20 @@ function buildMemoryPanel(returning) {
       global && toggle("Start new projects with folder memory",
         "Keep notes separate by default. Existing folder preferences stay in place.",
         st.config.folder_memory_default, (checked) => configure({ folder_memory_default: checked }))));
+    if (canGroup) {
+      const details = el("details", { id: "memory-recall", open: st.expanded === current.id,
+        on: { toggle: event => {
+          const target = event.currentTarget;
+          if (!target.isConnected || current.id !== st.selected || !active()) return;
+          const previous = st.expanded;
+          st.expanded = target.open ? current.id : "";
+          if (st.expanded && previous !== st.expanded) preview();
+        } } },
+        el("summary", {}, "Recall preview"),
+        el("div", { class: "memory-recall-body" }));
+      content.append(details);
+      showRecall();
+    }
     const draft = st.drafts.get(current.id) || { kind: "decision", title: "", body: "" };
     st.drafts.set(current.id, draft);
     const kind = el("select", { disabled: st.saving, attrs: { "aria-label": "Note type" },
@@ -3024,7 +3132,11 @@ function buildMemoryPanel(returning) {
       ["decision", "constraint", "procedure", "lesson"].map((k) =>
         el("option", { value: k, text: k[0].toUpperCase() + k.slice(1), selected: k === draft.kind })));
     const warning = el("p", { class: "hint", hidden: true, attrs: { role: "alert" } });
-    const warn = (message) => { warning.textContent = message; warning.hidden = false; };
+    const warn = (message) => {
+      warning.textContent = message + " ";
+      warning.append(credentialSettingsLinks());
+      warning.hidden = false;
+    };
     const isPrivate = (value) => value.includes(":L$$") || detectSecrets(value).length > 0;
     const search = el("input", { type: "search", placeholder: "Find a note here", value: st.query,
       attrs: { "aria-label": "Search memory entries" },
@@ -3077,6 +3189,7 @@ function buildMemoryPanel(returning) {
   }
 
   st.mounted = render;
+  st.renderRecall = showRecall;
   render();
   if ((!st.config || returning) && !st.loading && !st.saving && typeof fetch === "function") refresh();
   return panelView.el;
@@ -3389,7 +3502,7 @@ export function renderSettings(
       }),
       "models",
     ),
-    tagPanel(buildMemoryPanel(returning), "memory"),
+    tagPanel(buildMemoryPanel(returning, health?.features?.includes("memory_consolidation")), "memory"),
     tagPanel(workLevel && workLevel.available ? buildWorkLevelPanel(workLevel) : null, "safety"),
     tagPanel(buildSecretsPanel(), "safety"),
     tagPanel(buildConnectionPanel({ authEnforced, signedIn, onSignOut }), "connections"),

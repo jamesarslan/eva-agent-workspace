@@ -243,12 +243,13 @@ pub fn find_secret_spans(text: &str) -> Vec<SecretSpan> {
 
     // Opaque HTTP bearer tokens need not be JWTs.
     let lower = text.to_ascii_lowercase();
-    for (start, _) in lower.match_indices("bearer ") {
-        if !is_boundary_before(bytes, start) {
+    for (start, _) in lower.match_indices("bearer") {
+        let separator = start + "bearer".len();
+        if !is_boundary_before(bytes, start) || !matches!(bytes.get(separator), Some(b' ' | b'\t')) {
             continue;
         }
-        let offset = start + "bearer ".len();
-        let tail = &text[offset..];
+        let tail = text[separator..].trim_start_matches([' ', '\t']);
+        let offset = text.len() - tail.len();
         let n = token_tail_bytes(tail, true, true);
         if n >= 12 && !tail.starts_with("eyJ") && !is_placeholder_value(&tail[..n]) {
             spans.push(SecretSpan {
@@ -270,6 +271,7 @@ pub fn find_secret_spans(text: &str) -> Vec<SecretSpan> {
         label: &'static str,
     }
     const PREFIX_RULES: &[PrefixRule] = &[
+        PrefixRule { prefix: "xai-", min_tail: 20, allow_dot: false, require_boundary: true, kind: "XAI_KEY", label: "xAI API key detected" },
         PrefixRule { prefix: "sk-or-v1-", min_tail: 8, allow_dot: false, require_boundary: true, kind: "OPENROUTER_KEY", label: "OpenRouter API key detected" },
         PrefixRule { prefix: "sk-ant-", min_tail: 8, allow_dot: false, require_boundary: true, kind: "ANTHROPIC_KEY", label: "Anthropic API key detected" },
         PrefixRule { prefix: "sk-proj-", min_tail: 10, allow_dot: false, require_boundary: true, kind: "OPENAI_KEY", label: "OpenAI API key detected" },
@@ -435,6 +437,15 @@ fn scan_inline_kv_spans(text: &str, lower: &str, spans: &mut Vec<SecretSpan>) {
             let mut val_start = separator + 1;
             while matches!(bytes.get(val_start), Some(b' ' | b'\t')) {
                 val_start += 1;
+            }
+            // Pretty-printed JSON and quoted configuration values may wrap
+            // after the separator. Never consume a free-form following line.
+            if matches!(bytes.get(val_start), Some(b'\r' | b'\n')) {
+                let next = text[val_start..].trim_start_matches([' ', '\t', '\r', '\n']);
+                if !next.starts_with(['"', '\'']) {
+                    continue;
+                }
+                val_start = text.len() - next.len();
             }
             let quote = text
                 .as_bytes()
@@ -977,11 +988,35 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_credentials_preserve_unrelated_lines_and_configuration_examples() {
+        let value = ["synthetic", "private", "fixture"].join("-");
+        for input in [
+            format!("Réponse\n{{\"api_key\":\r\n   \"{value}\"}}\nEnd"),
+            format!("client_secret =\n  '{value}'\nEnd"),
+            format!("Authorization: Bearer\t  {value}\nEnd"),
+        ] {
+            let spans = find_secret_spans(&input);
+            assert_eq!(spans.len(), 1);
+            assert!(input[spans[0].start..spans[0].end] == value);
+        }
+        for safe in [
+            "api_key:\nUse the configured value.",
+            "password:\nSet this in the provider settings.",
+            "client_secret =\n  \"$CLIENT_SECRET\"",
+            "{\"password\":\n  \"example\", \"enabled\":true}",
+            "const bearer = getHeader();",
+        ] {
+            assert!(find_secret_spans(safe).is_empty());
+        }
+    }
+
+    #[test]
     fn broadened_secret_scanner_catches_provider_keys_without_false_positives() {
         let google = format!("{}{}", "AIza", "SyDummyKeyForLocalUnitTest_12345");
         let oauth = format!("{}{}", "ya29.", "a0ARrdaM9FakeOAuthToken1234567890");
         let openai = format!("{}{}", "sk-", "proj-abcdefghijklmnopqrstuvwxyz1234");
         let generic_sk = format!("{}{}", "sk-", "testsecret1234567890");
+        let xai = format!("{}{}", "xai-", "A9cde".repeat(12));
         let hf = format!("{}{}", "hf_", "AbCdEfGhIjKlMnOpQrStUvWxYz1234");
         let gl = format!("{}{}", "glpat-", "AbCdEfGhIjKlMnOpQrSt");
         let stripe = format!("{}{}", "whsec_", "1234567890abcdef123456");
@@ -997,6 +1032,7 @@ mod tests {
             oauth.as_str(),
             openai.as_str(),
             generic_sk.as_str(),
+            xai.as_str(),
             hf.as_str(),
             gl.as_str(),
             stripe.as_str(),

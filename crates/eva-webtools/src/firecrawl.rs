@@ -113,15 +113,23 @@ impl WebBackend for FirecrawlBackend {
             let msg = resp
                 .error
                 .unwrap_or_else(|| "scrape request failed".to_string());
-            return Err(WebError::ServiceError(msg));
+            return Err(WebError::ServiceError(short_error(&msg)));
         }
 
         let data = resp
             .data
             .ok_or_else(|| WebError::InvalidResponse("missing 'data' field in scrape reply".into()))?;
         let metadata = data.metadata.unwrap_or_default();
+        // The API can return HTTP 200 for a completed scrape of an error page.
+        // Reject that page before the reader caches or quotes it.
+        if let Some(status) = metadata.status_code.filter(|s| !(200..300).contains(s)) {
+            return Err(WebError::HttpStatus {
+                status,
+                message: "The requested page could not be read.".into(),
+            });
+        }
         if let Some(err) = metadata.error.filter(|e| !e.trim().is_empty()) {
-            return Err(WebError::ServiceError(err));
+            return Err(WebError::ServiceError(short_error(&err)));
         }
 
         let final_url = metadata
@@ -135,7 +143,9 @@ impl WebBackend for FirecrawlBackend {
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty());
 
-        let markdown = data.markdown.unwrap_or_default();
+        let markdown = data.markdown.ok_or_else(|| {
+            WebError::InvalidResponse("The service omitted the requested Markdown.".into())
+        })?;
         Ok(PageContent {
             title,
             final_url,
@@ -154,13 +164,13 @@ impl WebBackend for FirecrawlBackend {
             let msg = resp
                 .error
                 .unwrap_or_else(|| "search request failed".to_string());
-            return Err(WebError::ServiceError(msg));
+            return Err(WebError::ServiceError(short_error(&msg)));
         }
 
         let items = match resp.data {
             Some(SearchData::Categorized { web }) => web,
             Some(SearchData::Flat(items)) => items,
-            None => Vec::new(),
+            None => return Err(WebError::InvalidResponse("Missing search data.".into())),
         };
 
         let results = items
@@ -220,6 +230,8 @@ struct ScrapeData {
 #[derive(Default, Deserialize)]
 struct ScrapeMetadata {
     title: Option<String>,
+    #[serde(rename = "statusCode")]
+    status_code: Option<u16>,
     #[serde(rename = "sourceURL")]
     source_url: Option<String>,
     url: Option<String>,
@@ -262,17 +274,29 @@ struct SearchItem {
 fn extract_error_message(body: &[u8]) -> String {
     if let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) {
         if let Some(err) = val.get("error").and_then(|v| v.as_str()) {
-            return err.trim().to_string();
+            return short_error(err);
         }
         if let Some(msg) = val.get("message").and_then(|v| v.as_str()) {
-            return msg.trim().to_string();
+            return short_error(msg);
         }
     }
-    let text = String::from_utf8_lossy(body);
-    let trimmed = text.trim();
-    if trimmed.len() > 200 {
-        format!("{}...", &trimmed[..200])
-    } else {
-        trimmed.to_string()
+    short_error(&String::from_utf8_lossy(body))
+}
+
+fn short_error(text: &str) -> String {
+    let mut chars = text.trim().chars();
+    let mut message: String = chars.by_ref().take(200).collect();
+    if chars.next().is_some() {
+        message.push('…');
+    }
+    message
+}
+
+#[test]
+fn localized_errors_are_truncated_at_character_boundaries() {
+    let text = "猫".repeat(220);
+    let json = serde_json::json!({"error": text}).to_string();
+    for body in [text, json] {
+        assert_eq!(extract_error_message(body.as_bytes()), format!("{}…", "猫".repeat(200)));
     }
 }

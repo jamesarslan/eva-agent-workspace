@@ -2,6 +2,31 @@ use std::fs;
 use std::process::Command;
 
 #[test]
+fn daemon_version_exits_without_loading_settings_or_starting_services() {
+    let dir = std::env::temp_dir().join(format!("eva-d-version-{}", uuid::Uuid::new_v4().simple()));
+    fs::create_dir(&dir).unwrap();
+    // Also prevents a regression from leaving an actual listener running.
+    fs::write(dir.join("eva.toml"), "[server\n").unwrap();
+    for flag in ["--version", "-V"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_eva-d"))
+            .env("EVA_HOME", &dir)
+            .env("HOME", &dir)
+            .env("USERPROFILE", &dir)
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert!(out.stderr.is_empty());
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap().trim(),
+            format!("eva-d {}", env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(dir.read_dir().unwrap().count(), 1);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn daemon_stops_with_plain_error_and_does_not_start_on_unparseable_settings_file() {
     let dir = std::env::temp_dir().join(format!(
         "eva-d-bad-cfg-{}",

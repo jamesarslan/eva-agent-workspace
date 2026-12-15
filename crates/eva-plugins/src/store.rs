@@ -79,6 +79,8 @@ pub struct AccountRecord {
     pub created: String,
     pub updated: String,
     pub enabled: AccountEnabled,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub managed_browser: bool,
     pub read_only: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_tools: Vec<String>,
@@ -167,6 +169,8 @@ pub struct AccountView {
     pub enabled: AccountEnabled,
     pub harnesses: BTreeMap<String, bool>,
     pub projects: Vec<ProjectStatus>,
+    #[serde(default)]
+    pub managed_browser: bool,
     pub read_only: bool,
     pub read_only_enforced: bool,
     #[serde(default)]
@@ -421,6 +425,11 @@ impl<V: Vault> PluginStore<V> {
             .catalog
             .get(service)
             .ok_or_else(Error::no_service)?;
+        if entry.id == "firecrawl-local" {
+            if let Some(issue) = self.adapter_state(entry).issue() {
+                return Err(Error::validation(issue));
+            }
+        }
         let label = validate_label(label)?;
         let (secret_values, dropped) = clean_secrets(entry, secrets, forget)?;
 
@@ -452,11 +461,12 @@ impl<V: Vault> PluginStore<V> {
                     has: BTreeMap::new(),
                     created: now_utc(),
                     updated: String::new(),
+                    managed_browser: false,
                     enabled: AccountEnabled {
-                        eva: Some(enable_eva),
+                        eva: Some(enable_eva && !matches!(entry.id.as_str(), "neptune-memory" | "firecrawl-local")),
                         ..AccountEnabled::default()
                     },
-                    read_only: entry.read_only_enforced(),
+                    read_only: matches!(entry.id.as_str(), "github-cli" | "notion-cli" | "firecrawl-local") || entry.read_only_enforced(),
                     allowed_tools: Vec::new(),
                     tested: None,
                 };
@@ -644,6 +654,38 @@ impl<V: Vault> PluginStore<V> {
         Ok(self.view_record(&record_clone, root.as_deref()))
     }
 
+    /// Change one saved project. A stale toggle never overwrites newer decisions
+    /// on the same account. Revocation also works for a folder removed from disk.
+    pub fn toggle_project(
+        &self,
+        account_id: &str,
+        saved_path: &Path,
+        enabled: bool,
+    ) -> Result<(), Error> {
+        if !saved_path.is_absolute() {
+            return Err(Error::validation(RELATIVE_FOLDER));
+        }
+        let (_guard, mut store) = self.load_for_update()?;
+        let record = store.accounts.get_mut(account_id).ok_or_else(Error::no_account)?;
+        let key = fold_path(&saved_path.to_string_lossy());
+        let target = if enabled {
+            let path = canonical_dir(saved_path)?;
+            // A folder replaced with a link after it was added is a different target.
+            if fold_path(&path.to_string_lossy()) != key {
+                return Err(Error::conflict("Project location changed. Reopen Projects and check its folder."));
+            }
+            path
+        } else {
+            saved_path.to_owned()
+        };
+        if on_project(record, &target) == enabled {
+            return Err(Error::conflict("Project access changed. Refresh Plugins to check it."));
+        }
+        set_project(record, &target, enabled);
+        record.updated = now_utc();
+        self.write_store_atomic(&store)
+    }
+
     /// Switch an account on or off for a single harness.
     ///
     /// Accepts the account's 16-hex ID, unique account name, or unique service slug.
@@ -679,6 +721,21 @@ impl<V: Vault> PluginStore<V> {
             .filter(|&&h| !(chat_only && h == Harness::Freehand))
             .map(|h| (h.id().to_string(), true))
             .collect();
+        record.updated = now_utc();
+        self.write_store_atomic(&store)
+    }
+
+    // Keep repair and installation outside the account lock. A stale selection
+    // cannot overwrite this account's newer choice or any unrelated grant.
+    pub(crate) fn select_browser(&self, id: &str, service: &str, expected: bool, managed: bool) -> Result<(), Error> {
+        let (_guard, mut store) = self.load_for_update()?;
+        let record = store.accounts.get_mut(id).ok_or_else(Error::no_account)?;
+        record.check_browser(service, expected)?;
+        if record.managed_browser == managed {
+            return Ok(());
+        }
+        record.managed_browser = managed;
+        record.tested = None;
         record.updated = now_utc();
         self.write_store_atomic(&store)
     }
@@ -824,7 +881,12 @@ impl<V: Vault> PluginStore<V> {
             }
         }
 
-        if let Some(program) = entry.missing_launcher(programs) {
+        let adapter = self.adapter_state(entry);
+        if let Some(issue) = adapter.issue() {
+            issues.push(issue);
+        } else if record.managed_browser && !self.browser_available(entry) {
+            issues.push(crate::adapter::browser::UNAVAILABLE.into());
+        } else if let Some(program) = adapter.missing_launcher(programs) {
             missing_programs.push(program.to_string());
             issues.push(missing_program_hint(&entry.label, program));
         }
@@ -881,6 +943,12 @@ impl<V: Vault> PluginStore<V> {
             .accounts
             .get_mut(account_id)
             .ok_or_else(Error::no_account)?;
+        if on && record.service == "neptune-memory" {
+            return Err(Error::validation("NeptuneMemory has no read-only mode. Review each tool before sharing."));
+        }
+        // The bundled readers have no write mode, including when a
+        // generic form submits a false default for services without a switch.
+        let on = on || matches!(record.service.as_str(), "github-cli" | "notion-cli" | "firecrawl-local");
         if record.read_only != on {
             record.enabled.omp_chat_tools.clear();
             record.enabled.pi_chat_tools.clear();
@@ -1194,7 +1262,10 @@ impl<V: Vault> PluginStore<V> {
                 .iter()
                 .any(|f| f.secret && f.required && effective_has.get(&f.slot).copied() != Some(true))
         });
-        let ready = entry.is_some() && missing.is_empty();
+        let ready = missing.is_empty() && entry.is_some_and(|e| {
+            (e.id != "firecrawl-local" || self.adapter_state(e).installed())
+                && (!record.managed_browser || self.browser_available(e))
+        });
         let runs = entry.and_then(|e| {
             if e.transport != Transport::None {
                 Some(e.runs(record.read_only))
@@ -1221,6 +1292,7 @@ impl<V: Vault> PluginStore<V> {
             harnesses,
             projects,
             read_only: record.read_only,
+            managed_browser: record.managed_browser,
             read_only_enforced: entry.is_some_and(ServiceEntry::read_only_enforced),
             allowed_tools: record.allowed_tools.clone(),
             missing,
@@ -1241,7 +1313,7 @@ pub(crate) fn now_utc() -> String {
     Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
-fn random_hex_16() -> Result<String, Error> {
+pub(crate) fn random_hex_16() -> Result<String, Error> {
     let mut buf = [0u8; 8];
     getrandom::getrandom(&mut buf).map_err(|_| Error::damaged())?;
     let mut out = String::with_capacity(16);
@@ -1412,6 +1484,7 @@ fn parse_record(raw: &Value, ident: &str) -> Option<AccountRecord> {
             .map(|s| clean_text(s, 40))
             .unwrap_or_default(),
         enabled,
+        managed_browser: obj.get("managed_browser").and_then(Value::as_bool) == Some(true),
         read_only: obj.get("read_only").and_then(Value::as_bool) == Some(true),
         allowed_tools,
         tested,
@@ -1581,7 +1654,11 @@ fn clean_fields(
             continue;
         }
         let normalized;
-        if entry.id == "blender" && slot == "blender_path" {
+        if entry.id == "notion-cli" {
+            normalized = crate::notion::canonical_id(value).ok_or_else(|| {
+                Error::validation(format!("Enter the {} as 32 hexadecimal digits with optional hyphens.", field.label))
+            })?;
+        } else if entry.id == "blender" && slot == "blender_path" {
             normalized = blender_program_path(value);
             if normalized.contains('\\')
                 && !normalized.to_ascii_lowercase().ends_with(r"\blender.exe")
@@ -1614,7 +1691,47 @@ fn clean_fields(
             return Err(Error::validation(format!("Enter the {}.", field.label)));
         }
     }
+    if entry.id == "neptune-memory" {
+        if !fields.get("graph").is_some_and(|alias| crate::neptune::valid_alias(alias)) {
+            return Err(Error::validation("Enter a registered graph alias. Start with a lowercase letter and use up to 32 lowercase letters, digits, hyphens or underscores."));
+        }
+        if !old.is_empty() && old != &fields {
+            return Err(Error::validation("Add a new NeptuneMemory account to choose a graph. Existing sharing stays with the original account."));
+        }
+    }
+    if entry.id == "notion-cli" && !old.is_empty() && old != &fields {
+        return Err(Error::validation("Add a new Notion CLI account to change the workspace, connection or page. Existing permissions stay with the original account."));
+    }
+    if entry.id == "github-cli" {
+        let value = |key| fields.get(key).map(String::as_str).unwrap_or_default();
+        validate_github_scope(value("login"), value("repository"))?;
+        if !old.is_empty() && old != &fields {
+            return Err(Error::validation("Add a new GitHub CLI account to change the login or repository. Existing permissions stay with the original account."));
+        }
+    }
     Ok(fields)
+}
+
+/// Validate before saving and again in the companion CLI. Both values are
+/// literal GitHub names. No URL, ref, file path or shell syntax is accepted.
+pub(crate) fn validate_github_scope(login: &str, repository: &str) -> Result<(), Error> {
+    if !valid_github_login(login) {
+        return Err(Error::validation("Enter the active GitHub.com username without @ or a URL."));
+    }
+    if !repository.split_once('/').is_some_and(|(owner, name)| {
+        valid_github_login(owner) && (1..=100).contains(&name.len()) && !matches!(name, "." | "..")
+            && !name.to_ascii_lowercase().ends_with(".git")
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            && !["github_pat_", "ghp_", "gho_", "ghs_", "ghu_", "ghr_"].iter().any(|prefix| name.starts_with(prefix))
+    }) {
+        return Err(Error::validation("Enter one GitHub repository as owner/repository without a URL, branch or .git."));
+    }
+    Ok(())
+}
+
+pub(crate) fn valid_github_login(name: &str) -> bool {
+    (1..=39).contains(&name.len()) && !name.starts_with('-') && !name.ends_with('-')
+        && !name.contains("--") && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 fn clean_secrets(
@@ -1711,7 +1828,12 @@ pub(crate) fn canonical_dir(path: &Path) -> Result<PathBuf, Error> {
 pub(crate) fn fold_path(path: &str) -> String {
     #[cfg(windows)]
     {
-        path.replace('/', "\\").to_lowercase()
+        let path = path.replace('/', "\\").to_lowercase();
+        if let Some(unc) = path.strip_prefix(r"\\?\unc\") {
+            format!(r"\\{unc}")
+        } else {
+            path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned()
+        }
     }
     #[cfg(not(windows))]
     {

@@ -3,14 +3,22 @@
 
 use std::fmt;
 
+mod adapter;
 pub mod catalog;
+pub mod firecrawl_local;
+pub mod github;
 pub mod launch;
 pub mod mcp;
+pub mod neptune;
+pub mod notion;
 pub mod profiles;
 pub mod skill_check;
 pub mod store;
 pub mod vault;
+pub mod vendor_cli;
 
+pub use adapter::AdapterState;
+pub use adapter::browser::{BrowserAction, BrowserSetup};
 pub use catalog::{
     expand_local_path, harnesses, is_local_path, AuthKind, Catalog, FieldKind, FieldSpec, Harness,
     HarnessInfo, ModeOption, ServerTemplate, ServiceEntry, ServiceReach, ServiceView, Transport,

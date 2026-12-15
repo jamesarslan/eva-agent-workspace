@@ -11,6 +11,8 @@
     ({ id: "t" + n, title: n < 9 ? "Thread " + n : "Marble", project_id: n === 9 ? "p" : "" }));
   const render = items => host.replaceChildren(buildThreadsPanelContent({
     projects, threads: items, idPrefix: "history-test", activeThreadId: "t9",
+    dots: [{id:"eva",name:"Eva"}, {id:"helper",name:"Helper"}],
+    onSelectDot: id => check(id === "helper","incorrect assistant"),
     onSelectThread: () => { throw new Error("opened a chat when pinning"); },
   }));
   const search = text => {
@@ -20,6 +22,12 @@
   };
   const pin = () => q('[data-pin-thread="t9"]');
   render([]);
+  const switcher = q("details.chat-agent-box");
+  check(!switcher.open && q(".chat-assistant-current")?.innerText.includes("Eva"), "assistant not identified");
+  q(".chat-assistant-current").click();
+  check(switcher.open && q(".chat-agent-list").innerText.includes("Helper"), "assistant list unavailable");
+  q(".chat-agent-item:last-child").click();
+  check(!switcher.open, "assistant picker still open");
   check(q(".proj-group")?.innerText.includes("Gallery"), "empty project disappeared");
   render(threads);
   check(count(".chat-thread-item") === 10, "duplicate history");
@@ -37,13 +45,13 @@
   check(pin().closest(".proj-group") && !pin().closest("details").hidden, "pin failed to return");
   check(!q(".chat-pinned-box") && q(".chat-history-filter").value === "marble", "lost filter");
   search("");
-  q("details").open = false;
+  q(".chat-project-chats-group").open = false;
   search("marble");
-  check(q("details").open, "search did not expand folders");
+  check(q(".chat-project-chats-group").open, "search did not expand folders");
   search("nothing here");
   check(!q(".chat-history-nomatch").hidden && count(".chat-history-nomatch") === 1, "wrong empty result");
   search("");
-  check(!q("details").open && count(".chat-thread-item:not([hidden])") === 10, "lost previous collapse");
+  check(!q(".chat-project-chats-group").open && count(".chat-thread-item:not([hidden])") === 10, "lost previous collapse");
   host.remove();
   return "ok";
 })()

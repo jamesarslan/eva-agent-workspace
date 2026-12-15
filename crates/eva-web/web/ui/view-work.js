@@ -1,5 +1,6 @@
 // Work space: live project sessions hub (#/work, #/work/p/:project) and session screen (#/work/s/:id).
 
+import { workPluginLaunch, workPluginPicker } from "./work-plugins.js";
 import { handoff, relayCard } from "./watch-sources.js";
 import { announce, clear, el, formatDateTime, shortRunTitle } from "./dom.js";
 import { chip, commandBox, customSelect, empty, icon, kv, mark, notice, skeleton, tabBar } from "./components.js";
@@ -19,6 +20,7 @@ import {
   fetchLocalPresets,
   fetchMemoryScopes,
   fetchModelConnections,
+  fetchWorkLevel,
   fetchWorkSession,
   fetchWorkSessionHistory,
   fetchWorkSessions,
@@ -28,6 +30,7 @@ import {
   resumeWorkSession,
   sendWorkSessionInput,
   streamWorkSessionEvents,
+  trialPage,
 } from "./api.js";
 
 export const WORK_LEDE = "Coding sessions that run in your projects, even when this page is closed.";
@@ -45,6 +48,7 @@ const HISTORY_PAGE = 200;
 const RECONNECT_DELAYS_MS = [1000, 2000, 5000, 10000];
 // A stream that stayed open this long counts as healthy, so the next pause starts short again.
 const HEALTHY_STREAM_MS = 15000;
+const OMP_PLUGIN_STOP = "omp_plugins_unavailable";
 // Commands longer than this many lines start folded on approval cards.
 const COMMAND_PREVIEW_LINES = 4;
 const COMMAND_PREVIEW_CHARS = 360;
@@ -263,8 +267,9 @@ function sandboxBackendLine(sandbox) {
 
 function workPresetLabel(session) {
   const preset = session.preset || "";
+  if (session.harness === "freehand" && preset && preset !== "default") return "Saved FreeHand preset";
   if (session.harness !== "eva") return preset;
-  return presetsForHarness("eva").find((p) => p.name === preset)?.label || preset.replace(/^lane:/, "");
+  return presetsForHarness("eva").find((p) => p.name === preset)?.label || (preset.startsWith("lane:") ? "Saved model" : preset);
 }
 
 function profileSummary(profile) {
@@ -272,7 +277,7 @@ function profileSummary(profile) {
   const parts = [harnessLabel(profile.harness)];
   if (profile.preset) parts.push(workPresetLabel(profile));
   if (profile.model_connection) parts.push(workConnectionInfo(state.presets, profile.harness, profile.model_connection).label);
-  parts.push(trustLabel(profile.trust_mode));
+  if (profile.trust_mode) parts.push(trustLabel(profile.trust_mode));
   return parts.join(" · ");
 }
 
@@ -282,11 +287,9 @@ function currentSandboxInfo() {
   return null;
 }
 
-function currentWorkLevel() {
-  const raw = state.hub && state.hub.work_level && state.hub.work_level.level;
-  const val = String(raw || "balanced").toLowerCase();
-  if (val === "safe" || val === "balanced" || val === "turbo") return val;
-  return "balanced";
+function currentWorkLevel(report = state.hub?.work_level) {
+  const val = String(report?.level || "").toLowerCase();
+  return ["safe", "balanced", "turbo"].includes(val) ? val : "";
 }
 
 function trustModes() {
@@ -330,7 +333,26 @@ function defaultTrust(profileTrust) {
 
 function presetsForHarness(harness) {
   const list = state.presets && Array.isArray(state.presets.presets) ? state.presets.presets : [];
+  // FreeHand's ACP interface cannot select a named connection from its host
+  // configuration. Eva's verified sign-ins and API accounts have a separate picker.
+  if (harness === "freehand") return [{
+    harness, name: "default", label: "FreeHand default",
+    detail: "FreeHand chooses the model. Change the active connection in FreeHand.",
+  }];
   return list.filter((p) => p && String(p.harness || "").toLowerCase() === harness);
+}
+
+function missingWorkPreset(harness, preset, connection) {
+  if (harness === "freehand" && preset && preset !== "default") return true;
+  if (harness === "eva" && preset?.startsWith("lane:")) {
+    return !presetsForHarness("eva").some(p => p.name === preset && p.ready !== false);
+  }
+  if (harness === "omp" && !connection && preset && preset !== "default" && !preset.includes("/") &&
+      typeof state.presets?.omp_work_preset === "string") {
+    const matches = presetsForHarness("omp").filter(p => p.name === preset);
+    return matches.length !== 1 || matches[0].ready === false;
+  }
+  return false;
 }
 
 // One quiet line that says what a preset uses.
@@ -516,11 +538,13 @@ export function discardWorkLaunch() {
   state.pendingSubmissionId = "";
 }
 
-function watchLink(projectId) {
+function watchLink(session, preview = false) {
+  const project = session.project_id ? "project=" + encodeURIComponent(session.project_id) + "&" : "";
   return el("a", {
-    class: "btn quiet sm",
-    href: "#/watch-factory" + (projectId ? "?project=" + encodeURIComponent(projectId) : ""),
-    text: "Watch factory",
+    class: preview ? "work-peek-watch" : "btn quiet sm",
+    href: "#/watch-factory?" + project + "session=" + encodeURIComponent(session.id),
+    text: preview ? "Live stats" : "Watch factory",
+    title: "Open this session’s activity and available resource readings",
   });
 }
 
@@ -609,10 +633,11 @@ function mountHubShell(host) {
       if (nextTab === "watch") {
         board.hidden = true;
         watchHost.hidden = false;
-        const projects = orderedProjects();
-        const pid = state.projectFilter || (projects[0] ? projects[0].id : "");
+        const slots = state.hubSlots;
+        const selected = slots.pinned && slots.available.find(s => s.id === slots.selected);
         mountEmbeddedWatch(watchHost, {
-          projectId: pid,
+          projectId: state.projectFilter || (selected ? selected.project_id || "" : orderedProjects()[0]?.id || ""),
+          sessionId: selected?.id,
           onTerminal: () => navigateTo("#/terminal"),
         });
       } else {
@@ -801,7 +826,7 @@ function sessionPreview(slots, s) {
       el("progress", { value: done, max: total, attrs: { "aria-label": "Tasks complete" } }),
       current ? el("p", { text: current }) : null));
   }
-  box.append(details, open);
+  box.append(details, s.live ? el("div", { class: "work-peek-links" }, open, watchLink(s, true)) : open);
 }
 
 function showPreview(slots, id) {
@@ -851,6 +876,7 @@ function buildSessionRow(s) {
         slots.pinned = !chosen;
         slots.dismissed = chosen;
         showPreview(slots, chosen ? "" : s.id);
+        if (!chosen && slots.narrow.matches) slots.inspection.scrollIntoView({ block: "nearest", behavior: "instant" });
       },
     },
   }, icon("inspect")));
@@ -887,20 +913,22 @@ function buildProjectCard(project, sessions, filterId) {
     text: state.hub?.has_more ? "No recent sessions" : "No sessions yet.",
   }));
 
-  const lastProfile = profileSummary(project.last_profile);
-  // Start reuses the saved preset without opening the model picker.
+  const profile = project.last_profile || (state.presets && workDefault(state.presets));
+  const lastProfile = profileSummary(profile);
+  // Start reuses the saved preset or the new-project default without opening the picker.
   let access = "";
-  if (project.last_profile?.harness === "eva") {
-    access = String(project.last_profile.preset || "").startsWith("lane:") ? NATIVE_DIRECT_ACCESS : NATIVE_AUTO_ACCESS;
+  if (profile?.harness === "eva") {
+    access = String(profile.preset || "").startsWith("lane:") ? NATIVE_DIRECT_ACCESS : NATIVE_AUTO_ACCESS;
     metaBits.push(el("span", { text: "Eva Native · " + access }));
-  } else if (project.last_profile?.model_connection) {
-    const profile = project.last_profile;
+  } else if (profile?.model_connection) {
     const info = workConnectionInfo(state.presets, profile.harness, profile.model_connection, profile.trust_mode);
     access = info.tools;
     metaBits.push(el("span", {
       class: "work-project-account",
       text: [harnessLabel(profile.harness), info.label, access].filter(Boolean).join(" · "),
     }));
+  } else if (profile?.harness === "omp" && profile.preset && profile.preset !== "default") {
+    metaBits.push(el("span", { text: "OMP · " + workPresetLabel(profile) }));
   }
   const split = el(
     "div",
@@ -986,11 +1014,6 @@ function buildProjectCard(project, sessions, filterId) {
     metaBits.push(chip(plural(Number(project.plugins_count), "plugin", "plugins"), ""));
   }
 
-  const folderSandboxChip =
-    project.folder_sandbox !== false
-      ? chip("Folder sandbox active", "ok")
-      : null;
-
   const card = el(
     "section",
     {
@@ -1014,7 +1037,6 @@ function buildProjectCard(project, sessions, filterId) {
           { class: "work-project-title-line" },
           icon("folder"),
           el("h2", { class: "work-project-heading" }, titleNode),
-          folderSandboxChip,
           sandboxBadge(Boolean(project.sandbox_enabled)),
           memChipBtn,
         ),
@@ -1228,7 +1250,7 @@ function renderHubProjects() {
   slots.overview.textContent = state.hub && (!filterId || filteredProject)
     ? [filterId ? "" : folders, liveCount + " live" + subset].filter(Boolean).join(" · ") : "";
   slots.toolbar.hidden = !visibleProjects.length && (!sessions.length || Boolean(filterId));
-  const previewFocus = slots.inspection.contains(document.activeElement);
+  const previewFocus = slots.inspection.contains(document.activeElement) && document.activeElement.getAttribute("href");
   const focused = slots.groupsSlot.contains(document.activeElement) && !previewFocus ? document.activeElement : null;
   const keep = focused && ["data-preview-session", "data-session-id", "data-work-start", "data-work-launcher",
     "data-project-options", "data-history-for", "href"].find((k) => focused.hasAttribute(k));
@@ -1324,7 +1346,10 @@ function renderHubProjects() {
   }
   slots.groupsSlot.append(groups);
   syncPreview(slots);
-  if (previewFocus) (slots.inspection.querySelector("a") || slots.search).focus({ preventScroll: true });
+  if (previewFocus) {
+    const same = Array.from(slots.inspection.querySelectorAll("a")).find(n => n.getAttribute("href") === previewFocus);
+    (same || slots.search).focus({ preventScroll: true });
+  }
   if (keep) {
     const target = Array.from(slots.groupsSlot.querySelectorAll("[" + keep + "]"))
       .find((node) => node.getAttribute(keep) === focused.getAttribute(keep));
@@ -1377,6 +1402,7 @@ async function loadHubData({ silent = false, activity = false } = {}) {
       Boolean(presetsRes && !state.presets) ||
       Boolean(memScopesRes && Array.isArray(memScopesRes.scopes));
     state.hub = hubRes;
+    if (data.work_level && currentWorkLevel(data.work_level)) state.ctx.onWorkLevel?.(data.work_level);
     slots.snapshot = nextHubJson;
     if (presetsRes) state.presets = presetsRes;
     if (memScopesRes && Array.isArray(memScopesRes.scopes)) state.memoryScopes = memScopesRes.scopes;
@@ -1419,8 +1445,8 @@ async function loadHubData({ silent = false, activity = false } = {}) {
   }
 }
 
-// Vendor sign-ins and OpenRouter connections use different readiness checks.
-// A saved ID stays selected even if the agent changes or the report is stale.
+// Check vendor sign-ins separately from API accounts. Keep explicit choices
+// visible even if the agent changes or the report is stale.
 const isSignIn = (id) => typeof id === "string" && id.startsWith("vp_");
 const supportsAccounts = (report) => hasSignIns(report) || hasModelConnections(report);
 
@@ -1455,7 +1481,7 @@ function workConnectionInfo(report, harness, id, trust) {
   else reason = signInIssue(row);
   return {
     row, reason, blocked: Boolean(reason),
-    label: row ? row.label + " · " + billing : hasSignIns(report) ? "Missing sign-in" : "Unverified sign-in",
+    label: row ? [row.label, row.model, billing].filter(Boolean).join(" · ") : hasSignIns(report) ? "Missing sign-in" : "Unverified sign-in",
     tools: row && row.agent === harness ? signInTools(harness, trust) + " Eva plugins are unavailable here." : "",
   };
 }
@@ -1463,8 +1489,11 @@ function workConnectionInfo(report, harness, id, trust) {
 function workConnectionPicker({ report, harness, value, trust, conflict, onChange }) {
   const named = isSignIn(value);
   const api = modelConnectionPicker({ report, harness, value: named ? "" : value, conflict, onChange });
-  if (!named && value && hasSignIns(report) && !["omp", "freehand"].includes(harness)) {
-    api.reason = "OpenRouter Free needs OMP or FreeHand. Choose another account or Agent default.";
+  const free = (row) => row.provider === "OpenRouter" && row.model === "openrouter/free" && !row.keyless;
+  if (!named && api.row && hasSignIns(report) && !["omp", "freehand"].includes(harness)) {
+    api.reason = harness === "eva" && api.row.shared
+      ? "Choose Agent default here to use the Eva Native model preset."
+      : (free(api.row) ? "OpenRouter Free" : "This connection") + " needs OMP or FreeHand. Choose another account or Agent default.";
     api.hint.replaceChildren(api.reason + " ", manageAccountsLink("Manage in Models"));
   }
   if (!named && (!hasSignIns(report) || !usesSignIns(harness))) return api;
@@ -1487,9 +1516,11 @@ function workConnectionPicker({ report, harness, value, trust, conflict, onChang
       });
     })));
   }
-  const options = Array.from(api.select?.options || []).filter((o) => o.value && !isSignIn(o.value));
+  const options = Array.from(api.select?.options || []).filter((o) =>
+    o.value && !isSignIn(o.value) && (api.row || o.value !== value));
   if (options.length && ["omp", "freehand"].includes(harness)) {
-    select.append(el("optgroup", { label: "OpenRouter Free", disabled: !api.supported }, options));
+    const label = api.choices.length && api.choices.every(free) ? "OpenRouter Free" : "API accounts";
+    select.append(el("optgroup", { label, disabled: !api.supported }, options));
   }
   if (value && !Array.from(select.options).some((o) => o.value === value)) {
     select.append(el("option", { value, text: info.label, disabled: true }));
@@ -1525,10 +1556,23 @@ function connectionConflict(project, { harness, preset, advisor, trust_mode }) {
 }
 
 function workDefault(report, selected = "") {
-  const profile = signIns(report).find((row) => row.preferred);
+  const profile = signIns(report).find((row) => row.preferred && usesSignIns(row.agent));
   const harness = selected || profile?.agent || (report?.preferred_harness === "eva" ? "eva" : "omp");
-  if (profile?.agent === harness) return { harness, model_connection: profile.id, preset: "default" };
+  if (harness === "omp" && report?.omp_work_preset) {
+    return { harness, model_connection: "", preset: report.omp_work_preset };
+  }
   const shared = report?.default_harnesses?.[harness];
+  if (harness === "freehand" && shared?.preset && shared.preset !== "default" && !shared.model_connection) {
+    return { harness, model_connection: "", preset: shared.preset };
+  }
+  if (profile?.agent === harness && !(harness === "freehand" && shared?.model_connection)) {
+    return { harness, model_connection: profile.id, preset: "default" };
+  }
+  if (harness === "eva" && !shared?.model_connection) {
+    const active = report?.presets?.find(p => p.harness === "eva" && p.active && p.ready);
+    const preset = shared?.preset === "default" ? "local" : shared?.preset || active?.name || "local";
+    return { harness, model_connection: "", preset };
+  }
   return { harness, model_connection: shared?.model_connection || "", preset: shared?.preset || "" };
 }
 
@@ -1541,9 +1585,15 @@ async function handleQuickStart(project) {
   try {
     const payload = { project_id: project.id };
     const profile = project.last_profile || workDefault(state.presets);
-    if (!project.last_profile && profile.preset) {
+    if (missingWorkPreset(profile.harness, profile.preset, profile.model_connection)) {
+      state.startingProjectId = "";
+      renderHubIntoSlots();
+      openLauncherDialog(project.id);
+      return;
+    }
+    if (!project.last_profile) {
       payload.harness = profile.harness;
-      payload.preset = profile.preset;
+      if (profile.preset) payload.preset = profile.preset;
     }
     if (supportsAccounts(state.presets)) payload.model_connection = "";
     if (profile?.model_connection) {
@@ -1585,8 +1635,9 @@ async function handleQuickStart(project) {
           : code === "above_work_level"
             ? "Safety level too low"
             : "Could not start the session",
-      text: (err && err.message) || "Could not start the session.",
-      command: err && err.command ? err.command : "",
+      text: trialPage && code === "above_work_level" ? "Choose a trust mode available at this trial’s safety level."
+        : (err && err.message) || "Could not start the session.",
+      command: err && err.command && !(trialPage && code === "above_work_level") ? err.command : "",
       projectId: code === "sandbox_unavailable" ? project.id : "",
     };
     renderHubIntoSlots();
@@ -1638,7 +1689,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   let connection = options?.model_connection ?? choice?.model_connection ?? initProf?.model_connection ??
     (!initProf?.harness && !choice ? defaults(selectedHarness).model_connection : "");
   let connectionReport = state.presets;
-  let inheritedConnection = initProf?.model_connection || choice ? null : connection;
+  let inheritedConnection = options || choice ? null : connection;
   let explicitDefault = false;
   let refreshing = true;
   let savedTrust = initProf && initProf.trust_mode ? String(initProf.trust_mode).toLowerCase() : "";
@@ -1673,7 +1724,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
         : choice ? "" : defaults(selectedHarness).preset;
       connection = choice?.model_connection ?? profile.model_connection ??
         (!profile.harness && !choice ? defaults(selectedHarness).model_connection : "");
-      inheritedConnection = profile.model_connection || choice ? null : connection;
+      inheritedConnection = choice ? null : connection;
       explicitDefault = false;
       savedTrust = String(profile.trust_mode || "").toLowerCase();
       advisorCheck.checked = advisor = Boolean(profile.advisor);
@@ -1704,11 +1755,16 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
         click: () => {
           if (selectedHarness === h.id) return;
           modelTouched = true;
-          selectedHarness = h.id;
           const profile = findProject()?.last_profile;
+          // A project's shared default belongs to its agent. Keep explicit
+          // choices, account handoffs and unavailable pins visible for review.
+          const current = connection && workConnectionInfo(connectionReport, selectedHarness, connection);
+          const savedPin = profile?.harness === selectedHarness && profile.model_connection === connection;
+          const inherited = connection === inheritedConnection && !current?.blocked && (!savedPin || current?.row?.shared === true);
+          selectedHarness = h.id;
           const preferred = defaults(selectedHarness);
           const saved = profile?.harness === selectedHarness;
-          if (!choice && !explicitDefault && (!connection || !profile?.model_connection && connection === inheritedConnection)) {
+          if (!choice && !explicitDefault && (!connection || inherited)) {
             connection = saved ? profile.model_connection || "" : preferred.model_connection;
             inheritedConnection = connection;
           }
@@ -1726,7 +1782,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     advisorCheck.disabled = selectedHarness === "eva";
     advisorCheck.checked = !advisorCheck.disabled && advisor;
     harnessHint.textContent = selectedHarness === "omp"
-      ? "Queue a follow-up or steer the current turn."
+      ? "Session approvals cover one file tool in one folder. Approving reads doesn’t grant write access."
       : selectedHarness === "freehand"
         ? "Queue a follow-up or interrupt the current turn to change direction."
         : "";
@@ -1761,6 +1817,8 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   });
   const connectionField = el("div", { class: "field" });
   const connectionHint = el("div", { class: "work-connection-summary" });
+  const pluginPicker = workPluginPicker();
+  dialog.addEventListener("close", pluginPicker.dispose, { once: true });
 
   async function refreshConnections() {
     if (refreshing) return;
@@ -1835,12 +1893,17 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
           ? "This sign-in needs Experienced engineer." : signInTools(selectedHarness, input.value))
         : mode.description;
     }
-    submitBtn.disabled = submitting || picker.blocked || Boolean(connection && (refreshing || conflict()));
+    pluginPicker.sync({
+      enabled: state.ctx.ompWorkPlugins, project: findProject(), agent: selectedHarness, account: connection,
+      preset: selectedPreset, trust: selectedTrust, worktree, advisor, unavailable: refreshing || picker.blocked,
+    });
+    submitBtn.disabled = submitting || picker.blocked || missingWorkPreset(selectedHarness, selectedPreset, connection) ||
+      Boolean(connection && (refreshing || conflict()));
   }
 
   function syncPresetDetail() {
     const list = presetsForHarness(selectedHarness);
-    const cur = list.find((p) => p.name === selectedPreset) || list[0] || null;
+    const cur = list.find((p) => p.name === selectedPreset) || (selectedHarness === "omp" ? null : list[0]);
     let line = !connection && cur ? presetUsesLine(cur) : "";
     if (!connection && selectedHarness === "eva" && cur?.ready !== false) {
       const access = selectedPreset.startsWith("lane:")
@@ -1854,6 +1917,10 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
 
   function syncPresets() {
     const list = presetsForHarness(selectedHarness);
+    if (selectedHarness === "omp" && !list.some(p => p.name === "default") &&
+        typeof state.presets?.omp_work_preset === "string") {
+      list.unshift({ name: "default", label: "OMP default", ready: state.presets.omp?.installed !== false });
+    }
     if (connection && usesSignIns(selectedHarness)) {
       if (!selectedPreset) selectedPreset = "default";
       if (!list.some((p) => p.name === "default")) list.unshift({ name: "default", label: "Default" });
@@ -1862,14 +1929,16 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       }
     }
     syncConnection();
-    if (selectedHarness === "eva" && selectedPreset.startsWith("lane:") && !list.some((p) => p.name === selectedPreset)) {
+    if (missingWorkPreset(selectedHarness, selectedPreset, connection)) {
       // Never silently switch a saved or explicitly chosen model to another provider.
       const unavailableOpts = [
-        { value: selectedPreset, disabled: true, label: selectedPreset.slice(5) + " (unavailable)" },
-        ...list.map((p) => ({ value: p.name, label: p.label || p.name })),
+        { value: selectedPreset, disabled: true, label: workPresetLabel({ harness: selectedHarness, preset: selectedPreset }) + " (unavailable)" },
+        ...list.filter(p => p.name !== selectedPreset).map((p) => ({ value: p.name, label: p.label || p.name })),
       ];
       presetSelectControl.setOptions(unavailableOpts, selectedPreset);
-      presetHint.textContent = "Choose an available model before starting this session.";
+      presetHint.textContent = selectedHarness === "omp" ? "Choose an available OMP preset or OMP default."
+        : selectedHarness === "freehand" ? "Choose FreeHand default, then select an account. Work can’t select a host preset."
+        : "Choose an available model before starting this session.";
       presetHint.hidden = false;
       return;
     }
@@ -1898,12 +1967,30 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     class: "work-trust-list",
     attrs: { role: "radiogroup", "aria-labelledby": "work-launch-trust-label", "data-work-trust-group": "true" },
   });
+  const levelBadge = el("span", { id: "work-launch-level" });
+  function showLevel(level) {
+    levelBadge.replaceChildren(chip(
+      level ? "Level: " + level.replace(/^./, (c) => c.toUpperCase()) : "Level unavailable",
+      level === "turbo" ? "warn" : level === "balanced" ? "accent" : "",
+    ));
+  }
+  showLevel(currentWorkLevel());
+  const trustHint = el("span", { class: "hint", id: "work-trust-hint", hidden: true });
   let trustInputs = [];
 
   function buildTrustOptions() {
     clear(trustList);
     trustInputs = [];
-    for (const m of trustModes()) {
+    const modes = trustModes();
+    const locked = modes.filter((m) => !m.allowed);
+    // Both higher modes have the same requirement. Show it once and keep
+    // the descriptions so the person can tell those choices apart.
+    const sameLimit = locked.length > 1 && locked.every((m) => m.reason.includes("eva level balanced"));
+    trustHint.hidden = !locked.length || (!trialPage && !sameLimit);
+    trustHint.textContent = trustHint.hidden ? "" : trialPage
+      ? "If your launcher offers Trial safety, choose Balanced there and reopen Work."
+      : "To unlock both options, run eva level balanced once on the computer running Eva.";
+    for (const m of modes) {
       const inputId = "work-trust-" + safeId(m.id);
       const input = el("input", {
         type: "radio",
@@ -1914,7 +2001,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
         checked: m.id === selectedTrust,
         attrs: {
           "data-trust": m.id,
-          "aria-describedby": inputId + "-desc",
+          "aria-describedby": inputId + "-desc" + (!m.allowed && !trustHint.hidden ? " " + trustHint.id : ""),
         },
         on: {
           change: () => {
@@ -1943,7 +2030,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
             el("span", {
               class: "work-trust-desc",
               id: inputId + "-desc",
-              text: m.allowed ? m.description : m.reason || "Not allowed at this computer's safety level.",
+              text: m.allowed || !trustHint.hidden ? m.description : m.reason || "Not allowed at this computer's safety level.",
             }),
           ),
         ),
@@ -1981,12 +2068,8 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       warningsSlot.append(
         notice(
           "warn",
-          "The sandbox is off for " +
-            p.name +
-            ". " +
-            trustLabel("experienced_engineer") +
-            " runs routine commands without asking, and they can reach files outside the project.",
-          { title: "Higher blast radius" },
+          "Commands run with your user account’s access and can reach files outside this project.",
+          { title: "Project sandbox off" },
         ),
       );
     }
@@ -2006,7 +2089,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     type: "checkbox",
     id: "work-launch-worktree",
     checked: worktree,
-    on: { change: (ev) => { worktree = Boolean(ev.target.checked); } },
+    on: { change: (ev) => { worktree = Boolean(ev.target.checked); syncConnection(); } },
   });
   const promptInput = el("textarea", {
     id: "work-launch-prompt",
@@ -2066,6 +2149,8 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
               advisor: !advisorCheck.disabled && advisor,
               worktree,
             };
+            const tools = pluginPicker.accounts();
+            if (tools.length) payload.omp_plugins = tools;
             const promptText = protectedDraftText(promptInput.value.trim());
             if (promptText) payload.prompt = promptText;
             if (connection || explicitDefault || supportsAccounts(connectionReport) || p.last_profile?.model_connection) {
@@ -2094,8 +2179,10 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
             syncConnection();
             submitBtn.textContent = "Start session";
             clear(errorSlot);
-            const box = notice("danger", (err && err.message) || "Could not start the session.");
-            if (err && err.command) box.append(commandBox(err.command));
+            const trialLimit = trialPage && err?.code === "above_work_level";
+            const box = notice("danger", trialLimit ? "Reopen the launcher to see the trust modes available in this trial."
+              : (err && err.message) || "Could not start the session.");
+            if (err && err.command && !trialLimit) box.append(commandBox(err.command));
             errorSlot.append(box);
           }
         },
@@ -2111,10 +2198,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
         el(
           "div",
           { class: "work-dialog-summary-chips" },
-          chip(
-            "Level: " + String(state.workLevel || "safe").replace(/^./, (c) => c.toUpperCase()),
-            state.workLevel === "turbo" ? "ok" : state.workLevel === "balanced" ? "accent" : "",
-          ),
+          levelBadge,
           projectBadgeSlot,
         ),
       ),
@@ -2146,6 +2230,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
           presetHint,
           connectionHint,
         ),
+        pluginPicker.box,
       ),
       el(
         "div",
@@ -2156,6 +2241,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
           { class: "field" },
           el("span", { class: "field-label", id: "work-launch-trust-label", text: "Trust" }),
           trustList,
+          trustHint,
         ),
         warningsSlot,
         el(
@@ -2218,10 +2304,19 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   promptInput.focus({ preventScroll: true });
 
   // Ask again each time: the safety level may have changed at the computer since the page loaded.
-  fetchLocalPresets()
-    .then((res) => {
+  Promise.all([
+    fetchLocalPresets(),
+    currentWorkLevel() ? fetchWorkLevel().catch(() => null) : null,
+  ])
+    .then(([res, level]) => {
       if (state.openDialog !== dialog || !dialog.open || submitting) return;
       refreshing = false;
+      const liveLevel = currentWorkLevel(level);
+      if (liveLevel && state.hub) {
+        state.hub.work_level = level;
+        state.ctx.onWorkLevel?.(level);
+      }
+      showLevel(liveLevel);
       connectionReport = res;
       if (!res) return syncConnection();
       state.presets = res;
@@ -2293,7 +2388,7 @@ function openProjectOptionsDialog(project) {
           "This project's last session used " +
             trustLabel("experienced_engineer") +
             " with the sandbox off, so routine commands could reach files outside the project.",
-          { title: "Higher blast radius" },
+          { title: "Project sandbox off" },
         ),
       );
     }
@@ -3291,6 +3386,9 @@ function buildTimelineBlocks(events, session) {
       if (["idle", "ended", "interrupted", "failed"].includes(st)) finishTools();
       if (st === "interrupted") {
         push({ type: "milestone", key: "m-" + seq, tone: "warn", text: "Eva restarted here, so the session stopped." });
+      } else if (st === "failed" && p.last_error_code === OMP_PLUGIN_STOP) {
+        if (prev?.type === "error" && prev.message === p.last_error) blocks.pop();
+        push({ type: "milestone", key: "m-" + seq, tone: "warn", text: "Eva stopped this session because plugin access changed." });
       } else if (st === "failed") {
         push({ type: "milestone", key: "m-" + seq, tone: "danger", text: "The agent stopped unexpectedly." });
       } else if (st === "ended") {
@@ -3564,7 +3662,7 @@ function renderSessionHeader() {
     if (s.model_connection) bits.push(manageAccountsLink(sessionConnection().label));
     bits.push(el("span", { text: trustLabel(s.trust_mode) }));
     bits.push(el("span", { text: s.sandbox_enabled ? "Sandboxed" : "Host" }));
-    bits.push(watchLink(s.project_id));
+    bits.push(watchLink(s));
     bits.forEach((node, idx) => {
       if (idx > 0) slots.metaSlot.append(el("span", { class: "work-meta-sep", text: "·", attrs: { "aria-hidden": "true" } }));
       slots.metaSlot.append(node);
@@ -3707,6 +3805,7 @@ function renderSessionBanner() {
     }));
   }
   if (key !== "interrupted" && key !== "failed") return;
+  const pluginStop = key === "failed" && s.last_error_code === OMP_PLUGIN_STOP;
   const resumable = isResumable(s);
   const actions = [];
   if (resumable) {
@@ -3723,11 +3822,21 @@ function renderSessionBanner() {
   }
   let text;
   let title = "";
-  if (s.model_connection && !info.blocked) actions.push(manageAccountsLink("Manage connection"));
-  if (key === "interrupted") {
+  if (s.model_connection && !info.blocked && !pluginStop) actions.push(manageAccountsLink("Manage connection"));
+  if (s.harness === "freehand" && !resumable && missingWorkPreset(s.harness, s.preset)) {
+    title = "Choose a FreeHand account";
+    text = "Work can’t select the saved host preset. Start a new session with FreeHand default or a saved account.";
+  } else if (key === "interrupted") {
     text = resumable
       ? "Eva restarted while this session was open. Resume to continue where it left off."
       : "Eva restarted while this session was open. This agent cannot pick up where it left off, so start a new session to keep working.";
+  } else if (pluginStop) {
+    title = "Plugin access changed";
+    text = resumable
+      ? "Resume keeps this conversation and model account without plugin tools."
+      : "This session cannot resume.";
+    text += " To use plugins, choose tools again in a new session.";
+    if (canReview && !info.blocked) actions.push(reviewButton());
   } else {
     title = "The agent stopped";
     const reason = String(s.last_error || "").trim() || "The agent stopped unexpectedly.";
@@ -3746,7 +3855,7 @@ function renderSessionBanner() {
         : reason + " It cannot be resumed, so start a new session to keep working.";
     }
   }
-  const box = notice(key === "failed" ? "danger" : "warn", text, { title, actions });
+  const box = notice(key === "failed" && !pluginStop ? "danger" : "warn", text, { title, actions });
   box.setAttribute("data-banner-kind", key);
   if (state.resumeError) box.append(el("p", { class: "work-banner-error", text: state.resumeError }));
   slots.bannerSlot.append(box);
@@ -3812,7 +3921,7 @@ function buildApprovalCard(approval, { isPrimaryAction = false } = {}) {
   const errText = state.approvalError.get(reqId) || "";
   const irreversible = Boolean(approval.irreversible);
   const confirming = state.approvalConfirm.has(reqId);
-  const headline = approval.summary || approval.title || "The agent wants to continue";
+  const headline = String(approval.summary || approval.title || "The agent wants to continue");
   const headId = "work-approval-" + safeId(reqId);
 
   const card = el("section", {
@@ -3874,7 +3983,9 @@ function buildApprovalCard(approval, { isPrimaryAction = false } = {}) {
   if (command) {
     card.append(buildCommandBlock(reqId, command));
   } else if (approval.path) {
-    card.append(el("p", { class: "work-approval-path mono", text: approval.path }));
+    if (!headline.endsWith(" " + approval.path) && headline !== approval.path) {
+      card.append(el("p", { class: "work-approval-path mono", text: approval.path }));
+    }
   } else if (approval.detail && approval.detail !== headline) {
     card.append(el("p", { class: "work-approval-detail", text: approval.detail }));
   }
@@ -4599,19 +4710,23 @@ function renderSidePane() {
     const sandboxText = s.sandbox_enabled
       ? "On" + (s.sandbox_backend ? " (" + s.sandbox_backend + ")" : "")
       : "Off";
+    const launch = workPluginLaunch(s);
+    const connection = s.model_connection ? sessionConnection() : null;
     slots.infoSlot.append(
       kv([
         ["Project", s.project_name || "—"],
         ["Folder", el("span", { class: "mono", text: s.cwd || "—" })],
         ["Agent", harnessLabel(s.harness)],
         ["Preset", workPresetLabel(s) || "Default"],
-        ...(s.model_connection ? [["Model connection", sessionConnection().label], ["Tools", sessionConnection().tools]] : []),
+        ...(connection ? [["Model connection", connection.label],
+          ["Tools", launch ? connection.detail : connection.tools]] : []),
         ["Trust", trustLabel(s.trust_mode)],
         ["Sandbox", sandboxText],
         ["Advisor", s.advisor ? "On" : "Off"],
         ["Worktree", s.worktree ? "Separate worktree" : "Main checkout"],
       ]),
     );
+    if (launch) slots.infoSlot.append(launch);
   }
   syncDrawerState();
 }
@@ -4710,6 +4825,7 @@ function applyIncomingEvent(ev) {
       state.session.status = next;
       state.session.live = ["starting", "running", "needs_you", "idle"].includes(next);
       if (Object.prototype.hasOwnProperty.call(p, "last_error")) state.session.last_error = p.last_error;
+      state.session.last_error_code = p.last_error_code || "";
       parts.push("header", "composer");
       needsYouChanged = true;
       if (!state.session.live) {
@@ -5128,9 +5244,11 @@ async function handleComposerSubmit(mode) {
     const blocked = await refreshRejectedSignIn(slots, err);
     if (state.sessionSlots !== slots) return;
     state.composerBusy = false;
-    state.composerError = blocked ? "" : (err && err.message) || "Could not send the message.";
+    const pluginStop = err?.code === OMP_PLUGIN_STOP;
+    state.composerError = blocked ? "" : pluginStop ? "Your message wasn’t sent." : (err && err.message) || "Could not send the message.";
     syncComposerButtons();
-    if (resuming || blocked) renderSessionBanner();
+    if (resuming || blocked || pluginStop) renderSessionBanner();
+    if (pluginStop && isLiveSession(state.session)) refreshTailQuietly();
   }
 }
 
@@ -5150,6 +5268,7 @@ async function handleResumeSession() {
     await resumeWorkSession(state.sessionId);
     if (state.sessionSlots !== slots) return;
     state.resumeBusy = false;
+    state.composerError = "";
     announce("Session resumed");
     await loadSessionData(state.sessionId, { quiet: true });
     if (slots === state.sessionSlots) slots.composerInput.focus({ preventScroll: true });
@@ -5354,6 +5473,9 @@ export function renderWork(host, ctx = {}) {
     mountHubShell(host);
     if (pausedLauncher?.routeKey === nextRouteKey && pausedLauncher.launch === launch && !preparedLaunch) {
       state.hubSlots.launch = pausedLauncher;
+    } else if (!launch && !nextProjectId && preparedLaunch?.choice?.setup) {
+      // First steps has no Chat draft. Reloading after Cancel should show Work.
+      state.hubSlots.launch = preparedLaunch;
     } else if (params.launch === "review" && preparedLaunch?.choice) {
       state.hubSlots.launch = preparedLaunch;
     } else if (params.launch === "review") {

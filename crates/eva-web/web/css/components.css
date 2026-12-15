@@ -1385,6 +1385,10 @@ progress::-moz-progress-bar {
 
 .first-steps-view .starter-grid {
   max-width: 100%;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+@media (max-width: 660px) {
+  .first-steps-view .starter-grid { grid-template-columns: minmax(0, 1fr); }
 }
 
 /* Local settings guide */
@@ -1912,3 +1916,72 @@ progress::-moz-progress-bar {
 }
 .plugin-individual > summary { cursor: pointer; color: var(--text-muted); font-size: 13px; padding-block: 4px; }
 .plugin-individual[open] { display: grid; gap: 12px; }
+
+/* Plugins: one quick setup list, and one account's project choices. */
+.view .plugins-search-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+  max-width: none;
+}
+.plugins-search-bar .plugins-search-input {
+  flex: 1 1 16rem;
+  max-width: 440px;
+  min-width: 0;
+}
+.plugin-quick,
+.plugin-quick-tasks { display: grid; min-width: 0; gap: var(--space-4); }
+.plugin-quick .hint { margin: 0; }
+.plugin-access-rows + .plugin-quick { border-top: 1px solid var(--border); padding-top: var(--space-5); }
+.plugin-quick-tasks { grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr)); }
+.plugin-quick-task {
+  display: grid;
+  align-content: start;
+  gap: var(--space-1);
+  text-align: left;
+  min-width: 0;
+  padding: var(--space-4) var(--space-5);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  color: var(--text);
+  background: var(--surface);
+  font: inherit;
+  line-height: 1.4;
+  cursor: pointer;
+}
+.plugin-quick-task strong { font-size: var(--text-base); font-weight: var(--weight-strong); }
+.plugin-quick-task span { color: var(--text-muted); font-size: var(--text-sm); }
+.plugin-quick-task:hover { background: var(--surface-control); border-color: var(--border-control); }
+.plugin-project-dialog.dialog { width: min(94vw, 600px); overflow-wrap: anywhere; }
+.plugin-project-dialog .dialog-head { align-items: center; }
+.plugin-project-dialog :is(h2,p) { margin: 0; }
+.plugin-project-dialog .dialog-head button { flex: none; }
+.plugin-project-dialog [role=status]:not(:empty),
+.plugin-project-dialog [role=alert] { padding-top: var(--space-4); color: var(--text); }
+.plugin-project-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-4);
+  font-size: var(--text-md);
+  padding-top: var(--space-5);
+  margin-top: var(--space-5);
+  border-top: 1px solid var(--border);
+}
+.plugin-project-row code,
+.plugin-setup-grid .hint code { display: block; color: var(--text-muted); font-size: var(--text-sm); white-space: normal; overflow-wrap: anywhere; }
+.plugin-project-confirm { grid-column: 1 / -1; display: grid; gap: var(--space-4); }
+.sharing-controls [data-sharing-first] { margin: 0 22px 12px; align-self: flex-start; flex: none; }
+@media (max-width: 660px) {
+  .plugins-search-bar .plugins-search-input { flex-basis: 10rem; }
+  [data-plugin-id] > .disclosure-body { padding-inline: 0; }
+  [data-plugin-id] :is(.btn.sm, .plugin-harness-pill),
+  .plugin-project-dialog .btn.sm,
+  .sharing-dialog .btn.sm { min-height: 38px; }
+  .plugin-quick-tasks { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .plugin-quick-task { padding: var(--space-4); }
+  .plugin-quick-task:only-child { grid-column: 1 / -1; }
+  .sharing-controls [data-sharing-first] { margin-inline: var(--space-5); }
+  .plugin-project-dialog .dialog-body { padding-inline: var(--space-5); }
+}

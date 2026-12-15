@@ -297,6 +297,14 @@ impl Session {
         &self.messages
     }
 
+    /// Refresh the instructions used for this run only. The append-only file
+    /// and the message positions referenced by existing summaries stay intact.
+    pub fn refresh_system_prompt(&mut self, prompt: &str) {
+        if let Some(Message::System { content }) = self.messages.first_mut() {
+            prompt.clone_into(content);
+        }
+    }
+
     pub fn events(&self) -> &[HarnessEvent] {
         &self.events
     }

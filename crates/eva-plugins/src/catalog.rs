@@ -10,7 +10,7 @@ use url::Url;
 use crate::{Error, ErrorKind};
 
 #[cfg(any(target_os = "linux", test))]
-mod linux_browsers;
+pub(crate) mod linux_browsers;
 
 /// The shipped service catalogue JSON embedded in this crate.
 pub const DEFAULT_CATALOG_JSON: &str = include_str!("../assets/integrations_catalog.json");
@@ -18,7 +18,7 @@ pub const DEFAULT_CATALOG_JSON: &str = include_str!("../assets/integrations_cata
 const PROGRAMS: &[&str] = &["npx", "uvx", "docker", "python"];
 const TRANSPORTS: &[&str] = &["stdio", "http", "none"];
 const AUTHS: &[&str] = &["token", "none", "server-login"];
-const REQUIRES: &[&str] = &["node", "uv", "docker", "python", "git"];
+const REQUIRES: &[&str] = &["node", "uv", "docker", "python", "git", "gh", "ntn", "neptune-memory", "cargo", "rustc", "cc"];
 const FIELD_KINDS: &[&str] = &["text", "url", "email", "host", "number", "path"];
 const LOOPBACK: &[&str] = &["localhost", "127.0.0.1", "::1"];
 const LOCAL_VARS: &[&str] = &["LOCALAPPDATA", "APPDATA", "USERPROFILE"];
@@ -429,6 +429,15 @@ impl Catalog {
         // Keep custom server definitions and other platforms untouched.
         #[cfg(target_os = "linux")]
         let catalog = linux_browsers::configure(catalog, linux_browsers::installed);
+        let mut catalog = catalog;
+        if let Some(blender) = catalog.entries.iter_mut().find(|e| e.id == "blender") {
+            if !crate::adapter::MANAGED_BLENDER {
+                blender.setup[0] = "Install uv and Git on this Intel Mac. For scene tools, install Blender 5.1 or newer.".into();
+                blender.setup[2] = "Choose Save & Connect. On Intel Macs, uvx downloads and starts the server. Check uvx --version and git --version if the tools fail to load.".into();
+            } else if crate::adapter::WINDOWS_ARM {
+                blender.setup[0] = "Install uv, Git and Python 3.12 or newer on Windows ARM64. For scene tools, install Blender 5.1 or newer.".into();
+            }
+        }
         Ok(catalog)
     }
 
@@ -900,7 +909,26 @@ fn check_server(
             .and_then(Value::as_str)
             .ok_or_else(Error::bad_catalog)?;
         if command == "eva" {
-            need(obj.get("args") == Some(&serde_json::json!(["mcp", "browser"])))?;
+            let args = obj.get("args");
+            let github = entry.get("id").and_then(Value::as_str) == Some("github-cli")
+                && args == Some(&serde_json::json!(["mcp", "github"]))
+                && obj.get("env") == Some(&serde_json::json!({
+                    "EVA_GITHUB_LOGIN": "{login}", "EVA_GITHUB_REPOSITORY": "{repository}"
+                }));
+            let notion = entry.get("id").and_then(Value::as_str) == Some("notion-cli")
+                && args == Some(&serde_json::json!(["mcp", "notion"]))
+                && obj.get("env") == Some(&serde_json::json!({
+                    "EVA_NOTION_WORKSPACE": "{workspace_id}",
+                    "EVA_NOTION_CONNECTION": "{connection_id}",
+                    "EVA_NOTION_PAGE": "{page_id}"
+                }));
+            let neptune = entry.get("id").and_then(Value::as_str) == Some("neptune-memory")
+                && args == Some(&serde_json::json!(["mcp", "neptune"]))
+                && obj.get("env") == Some(&serde_json::json!({"EVA_NEPTUNE_GRAPH":"{graph}"}));
+            let firecrawl = entry.get("id").and_then(Value::as_str) == Some("firecrawl-local")
+                && args == Some(&serde_json::json!(["mcp", "firecrawl-local"]))
+                && obj.get("env") == Some(&serde_json::json!({}));
+            need(github || notion || neptune || firecrawl || args == Some(&serde_json::json!(["mcp", "browser"])))?;
         } else {
             need(PROGRAMS.contains(&command) || is_abs_command(command))?;
         }

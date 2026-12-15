@@ -10,6 +10,8 @@ Every route below except `GET /api/health` and `POST /api/pair/claim` requires t
 
 Apps read `features` from `GET /api/health` at start to see what this daemon supports.
 
+An authenticated loopback daemon started by `eva try` also returns a top-level `"trial": true`. The browser uses it to show the trial file instructions and keep sign-in in page memory. Regular installations omit this field. The trial requires the same bearer authentication as a regular setup.
+
 Request:
 
 ```http
@@ -59,8 +61,11 @@ Response (`200 OK`):
     "terminal",
     "mcp_server",
     "plugin_crud",
+    "plugin_sharing_batch",
+    "plugin_project_access",
     "session_tool_allows",
     "work_sessions",
+    "omp_work_plugins",
     "model_connections",
     "chat_stop",
     "freehand_connection_switch",
@@ -101,6 +106,8 @@ Newer feature flags:
 - `terminal` — interactive pure-Rust PTY Web Terminal REST and WebSocket routes at `/api/local/terminal/*` and `GET /ws/terminal/{id}`. See [Web Terminal](#web-terminal).
 - `mcp_server` — authenticated Streamable HTTP MCP server at `POST /api/local/mcp`. See [Eva MCP server](#eva-mcp-server).
 - `plugin_crud` — inline plugin account creation, editing, deletion, readiness testing, and per-tool allowlist routes under `/api/local/plugins/*`. See [Plugin account management](#plugin-account-management).
+- `plugin_sharing_batch` and `plugin_project_access` — update [tool sharing and saved project access](#plugin-account-management) for a plugin account.
+- `omp_work_plugins` — select [plugin tools for one OMP Work session](#plugin-tools-in-omp-work).
 - `session_tool_allows` — thread-scoped **Allow for this chat** approvals (`allow_session: true` on `POST /api/approvals/{id}/decide`) and `GET`/`DELETE /api/dots/{dot_id}/session-allows`. See [Session-scoped tool approvals](#session-scoped-tool-approvals).
 
 ---
@@ -164,7 +171,7 @@ Response (`200 OK`):
       "limits": ["Workers that cannot be held to these rules are refused at this level.", "Eva has no operating-system jail: a worker runs as your user account."]
     },
     { "id": "balanced", "title": "Balanced", "tagline": "Eva works, and stops at risky steps.", "summary": "…", "without_asking": ["…"], "asks_first": ["…"], "factory_levels": ["guarded", "assisted"], "limits": ["…"] },
-    { "id": "turbo", "title": "Turbo", "tagline": "Eva never asks.", "summary": "…", "without_asking": ["…"], "asks_first": [], "factory_levels": ["guarded", "assisted", "autonomous"], "limits": ["…"] }
+    { "id": "turbo", "title": "Turbo", "tagline": "Workers can change or delete files without asking.", "summary": "…", "without_asking": ["…"], "asks_first": [], "factory_levels": ["guarded", "assisted", "autonomous"], "limits": ["…"] }
   ],
   "raise_commands": { "turbo": "eva level turbo" },
   "history": [
@@ -1926,14 +1933,18 @@ Authenticated Streamable HTTP Model Context Protocol (JSON-RPC 2.0) endpoint exp
 
 ## Plugin account management
 
-Feature flag: `plugin_crud`.
+Check `plugin_crud` for account management, `plugin_project_access` for project
+access and `plugin_sharing_batch` for tool sharing.
 
 - `POST /api/local/plugins/accounts` — add a named account for a catalogue service (stores secrets in the OS vault or owner-only `plugin-secrets.json` fallback, never returning secret values).
 - `PUT /api/local/plugins/accounts/{account}` — update non-secret fields, harness enablement, or credentials on a saved account.
 - `DELETE /api/local/plugins/accounts/{account}` — remove a saved account and delete its stored secrets.
+- `POST /api/local/plugins/{account}/install` — an explicit local adapter download for one catalogue service. Send `{"service":"playwright","repair":false}` to install, or `repair:true` to replace an installed version. Connections and grants are unchanged. During new account creation send `install_adapter:true` only on an explicit install action when the service advertises `setup.installable`. The client must refresh the catalogue after success.
 - `POST /api/local/plugins/accounts/{account}/test` — check account settings, stored credentials, and local launcher readiness.
-- `GET /api/local/plugins/{account}/tools` — list tools offered by the account's MCP server and which are allowed without asking.
+- `GET /api/local/plugins/{account}/tools` — list tools offered by the account's MCP server and the saved access choices. OMP Work asks separately before use.
 - `POST /api/local/plugins/{account}/tools` — update the account's stored per-tool allowlist.
+- `POST /api/local/plugins/{account}/project` — grant or revoke access for one saved project. Send `{"project_id":"p_example","enabled":true}`. Other projects retain their settings.
+- `POST /api/local/plugins/{account}/sharing` — send `expected` and `next` objects, each with the full `allowed_tools`, `omp_chat_tools` and `pi_chat_tools` arrays. Preserve any lists outside your edit. If another client changed the stored choices, reload them before asking the owner to review again.
 
 ---
 
@@ -1979,7 +1990,8 @@ Older versions may read these files again on startup. Before downgrading, keep a
 
 ## Persistent Work Sessions, Presets, and Chat Stop
 
-Feature flags: `work_sessions`, `chat_stop`, `model_connections` (API connections), `agent_profiles` (agent sign-ins).
+Check for `work_sessions`, `chat_stop`, `model_connections` (API connections),
+`agent_profiles` (agent sign-ins) and `omp_work_plugins` (OMP Work tools).
 
 - `GET /api/local/presets` — returns secret-free OMP `modelPresets` & capabilities, FreeHand connections & existence-only readiness, live OS sandbox backend detection (`bubblewrap`, `seatbelt`, or `unavailable`), and `trust_modes` (see [Trust modes](#trust-modes)).
 - `GET /api/local/work-hub` — returns aggregated `needs_you` items, projects (with `sandbox_enabled`, git branch/dirty status, and saved profile), and active/recent sessions.
@@ -1992,10 +2004,54 @@ Feature flags: `work_sessions`, `chat_stop`, `model_connections` (API connection
 - `POST /api/local/work-sessions/{id}/input` — submits `send`, `queue`, or `steer` input with optional idempotent `submission_id`.
 - `DELETE /api/local/work-sessions/{id}/queue/{index}` — removes a queued message.
 - `POST /api/local/work-sessions/{id}/interrupt` — aborts the active turn without ending the session.
-- `POST /api/local/work-sessions/{id}/question/{request_id}` — answers a pending interactive question dialog.
-- `POST /api/local/work-sessions/{id}/approval/{request_id}` — decides a pending tool approval (`allow`, `allow_session`, or `deny`). `allow_session` lets later calls of the same tool run without asking when nothing in them is risky; risky and irreversible steps still ask. Eva answers OMP with its one-time option either way, so OMP keeps sending every call to Eva.
+- `POST /api/local/work-sessions/{id}/answer` — answer a pending question with its `request_id` and the response for that dialog, such as `answer` for text input.
+- `POST /api/local/work-sessions/{id}/decide` — send the approval's `request_id` and a `decision` of `allow`, `allow_session` or `deny`. Offer `allow_session` only when the pending request supplies a `session_allow_key`. Eva answers OMP once and rechecks every subsequent call.
 - `POST /api/local/work-sessions/{id}/end` — cleanly terminates the session.
 - `POST /api/dots/{dot_id}/stop` — cancels an active streamed Chat turn on the server (`chat_stop`).
+
+### Plugin tools in OMP Work
+
+Check for `omp_work_plugins` before offering the picker. With owner access, call
+`GET /api/local/work-sessions/omp-plugins?project_id=p_example` using a saved
+project ID. Each entry in `accounts` contains `id`, `service`, `label`, `read_only`
+and a `tools` array of exact names. An empty list includes a `reason`. This reads
+saved sharing choices without retrieving credentials or starting plugin servers.
+Live tool availability and read-only annotations are checked at launch.
+
+Send the selected accounts and tools to `POST /api/local/work-sessions`. Replace
+the example IDs with the saved project, model connection and plugin account IDs.
+
+```json
+{
+  "project_id": "p_example",
+  "harness": "omp",
+  "model_connection": "shared:example",
+  "preset": "default",
+  "trust_mode": "strict",
+  "advisor": false,
+  "worktree": false,
+  "omp_plugins": [
+    { "account_id": "0123456789abcdef", "tools": ["get_scene_info"] }
+  ]
+}
+```
+
+Omit `omp_plugins` or send `[]` for no Eva plugins. A nonempty selection requires
+an explicit API or local model connection, OMP and a saved project. Choose at
+most four distinct accounts and 24 tools in total. A tool must be allowed for
+that account, shared with OMP Chat and enabled for OMP in this project. The Eva
+agent's policy still applies. See [Work requirements](work.md#choose-plugin-tools-for-omp-work).
+The selected model receives tool descriptions, input schemas and approved text
+results. Tool choices and approvals expire when the live session stops. They are
+never restored on resume.
+
+Use the Work `/decide` route above. The first call asks for approval. Session
+approval applies only to routine reads by the same tool on the same account
+for one owner. Sensitive operations and writes always require a decision.
+A `400 omp_plugins_unavailable` means the requested selection was rejected.
+A `409 omp_plugins_unavailable` during approval means access changed and the
+call was denied. Refresh the choices and ask the owner to start a new session.
+If OMP cannot confirm the exact tools at launch, Eva reports `409 driver_start_failed`.
 
 ### Agent sign-ins and chat destinations
 
@@ -2005,13 +2061,20 @@ Send one JSON object with an `action` to `POST /api/local/agent-profiles`. The o
 
 | Action | Additional fields | Result |
 | --- | --- | --- |
-| `add` | `agent` (codex, claude, omp or freehand), `label`, optional `existing` or OMP `profile` | `profile` with a new ID. A named OMP profile links an existing sign-in. |
+| `add` | `agent` (codex, claude, omp, freehand or pi), `label`, optional `existing` or OMP `profile` | `profile` with a new ID. A named OMP profile links an existing sign-in. Pi requires a new profile. |
 | `check` | `id` | Updated `profile`. Check `ready` before using it. |
 | `remove` | `id` | `removed: true`. Leaves vendor files and chat history intact. |
-| `sign_in` | New Codex profile `id`, `method` of `browser` or `device` | `request_id`, `method`, `url`, `expires_in` in seconds and a `user_code` for device sign-in only. |
+| `sign_in` | New profile `id` and `method`. Codex accepts `browser` or `device`. Pi accepts only `device`. | `request_id`, `method`, `url`, `expires_in` in seconds and a `user_code` for device sign-in only. |
 | `poll` or `cancel` | `request_id` from the same owner | `state` is `pending`, `cancelled` or `complete`. A completed request includes the checked profile. Expired requests return 410. |
+| `models` | Checked Codex or Pi profile `id` | `models` with the model IDs reported by the selected agent. |
+| `set_model` | Profile `id` and exact `model` from that list | Updated `profile`. Only Codex accepts an empty string to restore its default. |
+| `prefer` | Profile `id` and boolean `enabled` | Updated `profile`. A Pi profile requires a selected model before it can become a default. |
 
-For a Work session send the exact profile ID as `model_connection` with its matching harness and the default preset. See [agent requirements](agent-sign-ins.md).
+For a Work session send the exact profile ID as `model_connection` with its matching harness and the default preset. Pi profiles support Chat only. See [agent requirements](agent-sign-ins.md).
+
+**Pi device sign-in** requires the `pi_chat_signin` capability and Pi 1.10.0 on macOS or Linux. Create a profile with `agent` set to `pi` and a display label. Omit `existing` and `profile`. Offer device sign-in only when `can_sign_in` is true. Pi uses its own [ChatGPT plan sign-in](https://docs.pi.dev/latest/subscriptions#chatgpt-plan) in a private folder. The owner has up to ten minutes to complete the device step. A status check alone cannot activate a new or cancelled profile.
+
+Pi verifies the profile, not the signed-in person. The `openai-codex` provider must report a ready OAuth sign-in. A verified profile has `ready` set to true and `chat_allowed` stays false until the owner selects a model. Choose a new profile to change accounts. Each turn checks the sign-in and the exact model again. Use the profile ID explicitly with `chat_engine` and `route.agent` both set to `pi`. Pi rejects `default`. The named profile runs without shell, file tools or plugins. Eva sends the reply after Pi confirms the selected provider and model. A failed request stops without trying another account.
 
 For Chat use `POST /api/dots/{id}/chat/routed` or the streaming variant `/chat/routed/stream`. Provide `X-Eva-Latest-Message-Id` with the last saved message ID for this thread (0 if empty). Include the usual `message`, `thread_id` and `chat_engine` fields and a `route` object. Set `route.agent` to the same engine, `route.profile_id` to the exact profile ID or `default`, and `route.confirm_history` to a boolean. Only set it to true after the user has reviewed a change of destination.
 
@@ -2024,6 +2087,8 @@ objects with exactly the listed fields. Account labels are for display. Send
 the ID returned by Eva when choosing the account. Keep keys and codes out of
 query strings, logs and message text.
 
+To look up a public model, send `{}` to `POST /api/local/model-router/openrouter/models`. The owner’s request fetches a bounded public list at a fixed address. It accepts no provider credentials, URLs or search terms. Filter the results locally.
+
 | Method and path under `/api/local/model-connections` | Input and result |
 | --- | --- |
 | `GET` | Lists `model_connections` and `connection_support` for OMP and FreeHand, also included in `GET /api/local/presets` when available. `ready` means configured with no known vault read failure in this process. Listing does not query the vault or the provider. Use `check` to verify a key. |
@@ -2031,8 +2096,8 @@ query strings, logs and message text.
 | `POST /{id}/check` | Empty body or `{}`. Checks the credential with the provider. |
 | `POST /{id}/reconnect` | `api_key`. Replaces the credential for a managed account after checking it. |
 | `DELETE /{id}` | Empty body or `{}`. Removes a managed account. |
-| `POST /authorize` | `label` for a new account or `id` to reconnect. Returns `url`, `request_id` and `expires_in` in seconds. |
-| `POST /complete` | `request_id` and the one-time `code` from OpenRouter. The same owner must finish the attempt. |
+| `POST /authorize` | `label` for a free account or `id` to reconnect. For a chosen OpenRouter model, send `label`, `model`, `reasoning_effort` and `set_default` together. Returns `url`, `request_id` and `expires_in` in seconds. |
+| `POST /complete` | `request_id` and the one-time `code` from OpenRouter. The same owner must finish the attempt. The model and defaults from authorization cannot be changed here. |
 | `POST /cancel` | `request_id`. Discards an unfinished sign-in. A restart also discards pending sign-ins. |
 
 On `POST /api/local/work-sessions`, pass `model_connection` with the exact ID,
