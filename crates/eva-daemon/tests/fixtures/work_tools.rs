@@ -18,9 +18,9 @@ fn numeric_id<'a>(line: &'a str, key: &str) -> &'a str {
 pub fn serve(args: &[String]) {
     assert_eq!(args[1..4], ["mcp", "serve", "--plugins-only"]);
     let dir = PathBuf::from(env::var_os("EVA_HOME").unwrap());
-    assert_eq!(
+    super::assert_same_dir(
         dir.parent().unwrap(),
-        env::current_exe().unwrap().parent().unwrap()
+        env::current_exe().unwrap().parent().unwrap(),
     );
     assert_eq!(
         args[4],

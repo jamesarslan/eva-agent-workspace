@@ -10,6 +10,15 @@ use std::time::Duration;
 
 mod work_tools;
 
+// On Windows the OS can report a drive path while the scratch directory
+// has a verbatim prefix. Both must resolve to the same existing directory.
+fn assert_same_dir(actual: &Path, expected: &Path) {
+    assert_eq!(
+        actual.canonicalize().unwrap(),
+        expected.canonicalize().unwrap()
+    );
+}
+
 // Eva writes compact JSON. This fixture uses only unescaped ASCII fields.
 fn field<'a>(line: &'a str, name: &str) -> &'a str {
     let (_, value) = line.split_once(&format!(r#""{name}":""#)).unwrap();
@@ -91,7 +100,7 @@ fn main() {
             .any(|a| a.contains("ChatQuestion") || a.contains("127.0.0.1")));
         assert!(env::var_os("EVA_HOME").is_none());
         assert_eq!(env::var("PI_OFFLINE").unwrap(), "1");
-        assert_eq!(env::current_dir().unwrap(), home.join("workspace"));
+        assert_same_dir(&env::current_dir().unwrap(), &home.join("workspace"));
         let agent = home.join("agent");
         assert_eq!(Path::new(option("--agent-dir")), agent);
         assert_eq!(

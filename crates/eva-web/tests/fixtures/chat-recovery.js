@@ -38,6 +38,7 @@
   const guards = [];
   const invalidRoutes = [];
   let release, gate, busy = false, wrongThread = false, collision = false;
+  let accountGate, releaseAccounts;
   window.fetch = async (url, opts = {}) => {
     const u = new URL(url, location.href);
     const thread = u.searchParams.get("thread_id");
@@ -48,6 +49,7 @@
     if (u.pathname === "/api/dots/eva/activity") return json({ running: busy });
     if (u.pathname === "/api/local/model-connections") {
       const connections = await (await original.call(window, url, opts)).json();
+      if (accountGate) await accountGate;
       if (routed) connections.vendor_profiles = [];
       else delete connections.vendor_profiles;
       return json(connections);
@@ -105,6 +107,7 @@
     check(input().value === first && input() === document.activeElement, "review did not focus the original text");
     check(send().textContent === "Send again" && !posts.length, "review sent a turn");
     check(document.documentElement.scrollWidth <= innerWidth + 1, "retry overflows the viewport");
+    await wait(() => $("#chat-send-btn:enabled"), "first retry still waiting for the account");
     busy = true;
     send().click();
     await wait(() => $("#chat-retry-note")?.textContent.includes("still be working"), "no active turn guard");
@@ -142,10 +145,18 @@
     check(!transcript().includes("Synthetic diagnostic"), "stored a provider diagnostic");
     location.hash = "#/settings";
     await wait(() => $("#settings-guide-open"), "leave chat");
+    // History can be reviewed while the account is being checked. Sending
+    // must wait for that separate check, even when the thread is cached.
+    accountGate = new Promise(resolve => { releaseAccounts = resolve; });
     location.hash = "#/";
-    await wait(() => transcript().includes("couldn’t finish") && !buttons().at(-1)?.disabled, "reload lost failure");
+    await wait(() => transcript().includes("couldn’t finish") && buttons().at(-1)?.disabled === false, "reload lost failure");
     buttons().at(-1).click();
     check(input().value === "Fail", "wrong failed question");
+    check(send().disabled && posts.length === 3, "retry available before account verification");
+    releaseAccounts();
+    accountGate = null;
+    await wait(() => $("#chat-send-btn:enabled"), "retry still waiting for the account");
+    check(input().value === "Fail" && posts.length === 3, "account refresh changed or sent the retry");
     const late = rows.at(-1);
     late.turn_outcome = "done";
     rows.push({ id: rows.length + 1, sender: "assistant", content: "Already saved", turn_id: late.turn_id });
@@ -190,6 +201,7 @@
     return error.message;
   } finally {
     release?.();
+    releaseAccounts?.();
     window.fetch = original;
   }
 })()
