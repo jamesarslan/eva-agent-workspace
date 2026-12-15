@@ -92,6 +92,7 @@
     await wait(() => $(agent) && $("#setup-project"), "agent picker did not load");
     $(agent).click();
     await wait(() => $(agent)?.getAttribute("aria-pressed") === "true" && !$("#setup-project")?.disabled, "agent preference");
+    $("#setup-mode-work").click();
     $("#setup-project").click();
     await wait(() => $("#proj-create"), "folder picker");
     $("#proj-create").click();

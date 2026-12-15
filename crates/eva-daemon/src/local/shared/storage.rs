@@ -63,6 +63,7 @@ pub(crate) fn new_openrouter_sign_in(
         Uuid::new_v4().simple()
     );
     SharedProviderRecord {
+        account_id: None,
         vault_slot: format!("lane:{id}"),
         id,
         label,
@@ -116,7 +117,7 @@ pub(in crate::local) fn set_provider_default(
         )
         .map_err(conflict)?
     } else {
-        read_setting::<Vec<SharedProviderRecord>>(&tx, MODEL_ROUTER_PROVIDERS_KEY)?.contains(rec)
+        super::models::all(&tx)?.contains(rec)
     };
     if !current || !rec.supported() {
         return Err(LocalError::BadRequest(
@@ -201,7 +202,8 @@ pub(in crate::local) fn remove_default(
             let id = &entry.default_account_id;
             if let Some(rec) = target {
                 id != &rec.connection_id()
-                    && !(id.is_empty()
+                    && !(rec.account_id.is_none()
+                        && id.is_empty()
                         && entry.default_model == shared_provider_preset_id(rec)
                         && entry.default_preset == entry.default_model)
             } else {
@@ -221,8 +223,11 @@ pub(in crate::local) fn remove_default(
 // SQLite NOCASE handles ASCII only. Use the same comparison before login
 // and again under the write lock, including names from the free-account form.
 pub(crate) fn unique_connection_name(conn: &Connection, label: &str) -> Result<bool, LocalError> {
+    unique_label(conn, label, &super::models::all(conn)?)
+}
+
+pub(super) fn unique_label(conn: &Connection, label: &str, providers: &[SharedProviderRecord]) -> Result<bool, LocalError> {
     let folded = label.to_lowercase();
-    let providers: Vec<SharedProviderRecord> = read_setting(conn, MODEL_ROUTER_PROVIDERS_KEY)?;
     if providers.iter().any(|r| r.label.to_lowercase() == folded) {
         return Ok(false);
     }
@@ -248,7 +253,8 @@ pub(crate) fn save_shared_provider(
     set_default: bool,
     apply: bool,
 ) -> Result<(), LocalError> {
-    if !rec.supported()
+    if rec.account_id.is_some()
+        || !rec.supported()
         || !rec.stored_slot_valid()
         || rec.keyless != key.is_empty()
         || crate::model_connections::account_name(&rec.label).is_err()

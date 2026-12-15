@@ -1165,6 +1165,7 @@ fn presets_json(sandbox: Value, level: &str) -> Value {
         "preferred_harness": "eva",
         "sandbox": sandbox,
         "trust_modes": trust_modes_json(level),
+        "omp_session_trust": "experienced_engineer_once",
         "omp": {
             "installed": true,
             "version": "13.2.0",
@@ -1382,7 +1383,16 @@ fn create_session(
                 .filter(|t| normalize_trust(t).is_some_and(|n| trust_allowed(n, level)))
         })
         .unwrap_or_else(|| default_trust(level).to_string());
-    let Some(trust) = normalize_trust(&trust_raw) else {
+    let session_only = trust_raw == "experienced_engineer_once";
+    if session_only && (input["harness"] != "omp" || !input["cwd"].is_null()
+        || !input["resume_session_id"].is_null()
+        || !input["machine"].is_null() && input["machine"] != "local"
+        || !project.as_ref().is_some_and(|p| input["project_id"] == p.id))
+    {
+        return error(stream, "400 Bad Request", "invalid_trust_mode",
+            "Choose OMP and a saved local project for hands-free work.");
+    }
+    let Some(trust) = normalize_trust(if session_only { "experienced_engineer" } else { &trust_raw }) else {
         return error(
             stream,
             "400 Bad Request",
@@ -1467,6 +1477,7 @@ fn create_session(
             "text": format!("Starting {harness} in {project_name}"),
             "harness": harness,
             "trust_mode": trust,
+            "session_only": session_only,
             "worktree": worktree,
             "sandbox_enabled": sandbox_enabled,
             "sandbox_backend": s.sandbox_backend,
@@ -1479,7 +1490,7 @@ fn create_session(
         s.set_status("running", "Working");
         s.start_scripted_reply("I am looking at the project now. I will start with the files you named.");
     }
-    if let Some(p) = &project {
+    if let Some(p) = project.as_ref().filter(|_| !session_only) {
         st.save_profile(
             &p.id,
             json!({

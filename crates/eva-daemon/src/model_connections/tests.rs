@@ -173,6 +173,7 @@ fn native_availability_uses_configured_routes_without_probing_them() {
     Arc::get_mut(&mut accounts).unwrap().cfg = Arc::new(EvaConfig::default());
     for (label, selected) in [("First", false), ("Second", true)] {
         let rec = crate::local::SharedProviderRecord {
+            account_id: None,
             id: Uuid::new_v4().simple().to_string(), label: label.to_string(),
             provider: "openai_compat".to_string(), model: "fixture".to_string(),
             base_url: "http://127.0.0.1:1/v1".to_string(), vault_slot: String::new(),

@@ -346,6 +346,9 @@ pub fn default_omp_config_path() -> Option<PathBuf> {
             return Some(PathBuf::from(trimmed));
         }
     }
+    if let Some(dir) = env::var_os("PI_CODING_AGENT_DIR").filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(dir).join("config.yml"));
+    }
     crate::default_home_dir().map(|h| h.join(".omp").join("agent").join("config.yml"))
 }
 

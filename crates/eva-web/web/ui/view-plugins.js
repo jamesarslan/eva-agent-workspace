@@ -1,11 +1,13 @@
 // Plugins and Starter kits view: grouped plugins with search, and starter kits with folded skills.
 
 import { pluginSetupButton } from "./plugin-start.js";
+import { desktopEntry, desktopRow } from "./plugin-desktop.js";
 import { browserControls, browserState } from "./plugin-browser.js";
 import { OMP_WORK_GUIDE, hasVendorSharing, reviewProjects, reviewSharing } from "./plugin-sharing.js";
 import { pluginAccessReason, CHAT_ENGINES, isVendorEngine } from "./chat-plugins.js";
 import { checkGithubLogin, checkNotionLogin, currentSessionRevision, trialPage } from "./api.js";
 import { clear, el } from "./dom.js";
+import { guardSavedText } from "./secrets.js";
 import { chip, commandBox, empty, mark, notice, panel, skeleton } from "./components.js";
 import {
   adapterActions, launcherIssue, offerAdapter, pluginCategory, pluginGroups, pluginSetupGuide,
@@ -25,7 +27,7 @@ function pluginStateInfo(plugin) {
     return { label: "Key unverified", chipKind: "warn", markState: "warn" };
   }
   if (plugin.added && plugin.needs_key) {
-    return { label: "Needs a key", chipKind: "warn", markState: "warn" };
+    return { label: plugin.preview ? "Offline example" : "Needs a key", chipKind: "warn", markState: "warn" };
   }
   if (plugin.added) {
     return { label: "Added", chipKind: "ok", markState: "ok" };
@@ -111,7 +113,7 @@ export function pluginToolsExpanded(plugin, accountId, overrides) {
 function defaultAccountForm(plugin, existingAccount, labels) {
   const fields = {};
   const secrets = {};
-  const catalogFields = Array.isArray(plugin && plugin.fields) ? plugin.fields : [];
+  const catalogFields = !plugin.preview && Array.isArray(plugin.fields) ? plugin.fields : [];
   for (const f of catalogFields) {
     if (!f || !f.key) continue;
     if (f.secret) {
@@ -240,7 +242,8 @@ function buildPluginAccountForm({
   onCancel,
 }) {
   const isEdit = Boolean(existingAccount);
-  const install = !isEdit && offerAdapter(plugin);
+  const preview = plugin.preview === true;
+  const install = !preview && !isEdit && offerAdapter(plugin);
   const githubCli = plugin.id === "github-cli";
   const notionCli = plugin.id === "notion-cli";
   const fixedScope = (githubCli || notionCli) && isEdit;
@@ -250,9 +253,10 @@ function buildPluginAccountForm({
   const labels = new Set(pluginAccountsList(plugin).filter(a => !a._synthetic)
     .map(a => String(a.label || "").trim().toLowerCase()));
   const state = draft || defaultAccountForm(plugin, existingAccount, labels);
-  const catalogFields = Array.isArray(plugin && plugin.fields) ? plugin.fields : [];
-  const steps = !plugin.setup && Array.isArray(plugin.setup_steps) ? plugin.setup_steps.filter(Boolean) : [];
+  const catalogFields = !preview && Array.isArray(plugin.fields) ? plugin.fields : [];
+  const steps = !preview && !plugin.setup && Array.isArray(plugin.setup_steps) ? plugin.setup_steps.filter(Boolean) : [];
   const prefix = "plugin-form-" + (isEdit ? existingAccount.id : plugin.id);
+  let nameGuard;
 
   const notify = () => {
     if (onChangeDraft) onChangeDraft(formKey, state);
@@ -267,7 +271,7 @@ function buildPluginAccountForm({
     on: {
       submit: async (ev) => {
         ev.preventDefault();
-        if (saving || !onSubmit || needsLauncher) return;
+        if (saving || !onSubmit || needsLauncher || (nameGuard && !nameGuard.valid())) return;
         const cleanLabel = String(state.label || "").trim();
         if (!isEdit && !cleanLabel) {
           onSubmit(formKey, { _validationError: "Enter an account name first." });
@@ -298,14 +302,14 @@ function buildPluginAccountForm({
           return;
         }
         const cleanFields = {};
-        for (const [k, v] of Object.entries(fixedScope ? {} : state.fields || {})) {
+        for (const [k, v] of Object.entries(preview || fixedScope ? {} : state.fields || {})) {
           // Omitting a saved setting keeps it. Only an explicit edit can clear it.
           if (typeof v === "string" && (v.trim() || state.clearedFields?.has(k))) {
             cleanFields[k] = v.trim();
           }
         }
         const cleanSecrets = {};
-        for (const [k, v] of Object.entries(state.secrets || {})) {
+        for (const [k, v] of Object.entries(preview ? {} : state.secrets || {})) {
           if (typeof v === "string" && v.trim()) cleanSecrets[k] = v.trim();
         }
         // The managed install is only attached to the visible install action.
@@ -342,7 +346,7 @@ function buildPluginAccountForm({
     class: "hint", text: notionCli ? "To change the workspace, connection or page, add another account." :
       "To change the login or repository, add another account. This keeps the current permissions here.",
   }));
-  if (plugin.id === "github") form.append(el("p", {
+  if (!preview && plugin.id === "github") form.append(el("p", {
     class: "hint", text: "For file questions, give your token read access to Contents on the repositories you choose.",
   }));
   if (!isEdit && steps.length) {
@@ -361,7 +365,7 @@ function buildPluginAccountForm({
       el(
         "div",
         { class: "field" },
-        el("label", { class: "field-label", attrs: { for: labelId }, text: "Account name" }),
+        el("label", { class: "field-label", attrs: { for: labelId }, text: preview ? "Example name" : "Account name" }),
         el("input", {
           type: "text",
           id: labelId,
@@ -369,7 +373,7 @@ function buildPluginAccountForm({
           disabled: Boolean(saving),
           placeholder: "work",
           required: true,
-          attrs: { autocomplete: "off", spellcheck: "false" },
+          attrs: { autocomplete: "off", spellcheck: "false", maxlength: preview ? 48 : null },
           on: {
             input: (ev) => {
               ev.target.setCustomValidity("");
@@ -380,6 +384,10 @@ function buildPluginAccountForm({
         }),
       ),
     );
+    if (preview) {
+      nameGuard = guardSavedText(grid.querySelector("input"));
+      grid.append(nameGuard.warning);
+    }
   }
 
   for (const field of catalogFields) {
@@ -612,7 +620,8 @@ function buildPluginAccountForm({
   if (hasTools) {
     permissions.append(harnessesWrap, el("small", {
       class: "hint",
-      text: "Leave sharing off to check the connection first. FreeHand can call the whole server without asking. For OMP or Pi Chat, connect first and choose individual tools.",
+      text: preview ? "These choices only change the example. No agent gets access." :
+        "Leave sharing off to check the connection first. FreeHand can call the whole server without asking. For OMP or Pi Chat, connect first and choose individual tools.",
     }));
   }
 
@@ -629,6 +638,7 @@ function buildPluginAccountForm({
         type: "submit",
         disabled: Boolean(saving || needsLauncher),
         text: isEdit ? (saving ? "Saving…" : "Save changes")
+          : preview ? (saving ? "Saving…" : "Add example")
           : install ? (saving ? "Installing and connecting…" : "Install & connect")
           : saving ? "Saving and connecting…" : "Save & Connect",
         attrs: { "data-plugin-save-account": isEdit ? existingAccount.id : plugin.id },
@@ -658,6 +668,7 @@ function buildPluginAccountForm({
 function buildConnectedAccountCard({
   plugin,
   account,
+  reviewNative,
   projectSharing,
   onProjectsChanged,
   toolsState,
@@ -702,9 +713,10 @@ function buildConnectedAccountCard({
   const passed = testResult ? testResult.ok : listed;
   const settingsOnly = plugin.transport === "none" || testResult?.ready === false ||
     (testResult && passed && testResult.tools_count == null);
-  const checkLabel = settingsOnly ? "Settings" : "Connection";
+  const checkLabel = plugin.preview ? "Example" : settingsOnly ? "Settings" : "Connection";
   const listedOnly = signInUnverified(plugin, testResult, toolsState);
-  const setup = missing ? launcherIssue(missing) : unverified ? "Key unverified" :
+  const setup = plugin.preview ? (ready ? "Example" : "Offline example") :
+    missing ? launcherIssue(missing) : unverified ? "Key unverified" :
     ready ? "Configured" : account.needs_key ? "Needs key" : "Needs setup";
   const browser = browserState(plugin, account);
   const busy = Boolean(testing || deleting || editSaving || togglingHarness ||
@@ -759,7 +771,8 @@ function buildConnectedAccountCard({
           class: "btn sm",
           type: "button",
           disabled: busy || Boolean(toolsState?.loading) || Boolean(savingTools),
-          text: testing ? "Checking…" : plugin.transport === "none" ? "Check settings" : listedOnly || browser ? "Check tools" : "Test connection",
+          text: testing ? "Checking…" : plugin.preview ? "Check example" :
+            plugin.transport === "none" ? "Check settings" : listedOnly || browser ? "Check tools" : "Test connection",
           attrs: { "data-plugin-test-account": accId },
           on: { click: () => onTestAccount && onTestAccount(accId) },
         }),
@@ -814,7 +827,7 @@ function buildConnectedAccountCard({
         el("span", { class: "plugin-harness-caption", text: "Share with" }),
         PLUGIN_HARNESS_OPTIONS.map((opt) => {
           const id = "acc-h-" + accId + "-" + opt.id;
-          return el(
+          const toggle = el(
             "label",
             { class: "plugin-harness-pill", attrs: { for: id } },
             el("input", {
@@ -834,6 +847,12 @@ function buildConnectedAccountCard({
             }),
             el("span", { text: opt.label }),
           );
+          if (!reviewNative || opt.id !== "eva") return toggle;
+          card.querySelector(".plugin-account-actions").before(
+            el("p", { class: "hint", text: "Eva Native can request this account’s tools across projects. Each tool needs approval unless already allowed." }),
+            el("div", { class: "actions plugin-native-review" }, toggle,
+              !busy && !editing && el("a", { class: "btn sm link", href: "#/first-steps", text: "Continue setup" })));
+          return null;
         }),
       ),
     );
@@ -901,7 +920,7 @@ function buildConnectedAccountCard({
     card.append(notice("danger", actionError));
   }
 
-  if (!account._synthetic) {
+  if (!account._synthetic && (!reviewNative || checking || checkedAt)) {
     const count = testResult ? testResult.tools_count : toolsState?.data?.tools?.length;
     const summary = checking ? "Checking…" : !checkedAt ? "Not checked in this session" :
       (passed && listedOnly ? "Tools listed · Sign-in unverified" :
@@ -913,7 +932,7 @@ function buildConnectedAccountCard({
       attrs: { role: "status", "data-plugin-check": accId },
       text: summary + (checking ? "" : tools),
     }));
-    if (!checking && passed && Number.isInteger(count)) {
+    if (!plugin.preview && !checking && passed && Number.isInteger(count)) {
       const next = listedOnly ? "The provider may ask you to sign in when you first use a tool." : {
         "free-search": "Share web_search_exa to search the public web. Try asking for Blender’s official documentation.",
         "firecrawl-free": "Firecrawl can still decline anonymous requests. For a failed search, try the API key or Exa options in setup.",
@@ -967,7 +986,8 @@ function buildConnectedAccountCard({
   if (!account._synthetic) {
     const enabled = PLUGIN_HARNESS_OPTIONS.filter(opt => account.enabled_harnesses?.includes(opt.id));
     const label = plugin.transport === "none" ? "Account details"
-      : "Native, FreeHand & projects · " + (enabled.length || "Off");
+      : (reviewNative ? "FreeHand & projects · " : "Native, FreeHand & projects · ") +
+        (enabled.filter(opt => !reviewNative || opt.id !== "eva").length || "Off");
     switches.append(el("div", { class: "hint" }, "Account ID ", el("code", { class: "plugin-account-id", text: accId })));
     card.append(el("details", { class: "plugin-setup-more plugin-agent-sharing" },
       el("summary", { text: label }), switches));
@@ -985,6 +1005,7 @@ function buildConnectedAccountCard({
     individual.append(
       buildPluginToolsSection({
         accountId: accId,
+        preview: plugin.preview,
         savedGrants: account.allowed_tools,
         pluginLabel: account.label || plugin.label || plugin.id,
         // A later test can verify the connection without refreshing the switch list.
@@ -1023,6 +1044,7 @@ function pluginToolSummary(tool, expanded = false) {
 
 function buildPluginToolsSection({
   accountId,
+  preview,
   savedGrants,
   pluginLabel,
   toolsState,
@@ -1074,7 +1096,8 @@ function buildPluginToolsSection({
     wrap.append(
       el("p", {
         class: "plugin-tools-message",
-        text: "This plugin does not expose any configurable tools.",
+        text: preview ? "Try the GitHub example to choose individual tools." :
+          "This plugin does not expose any configurable tools.",
       }),
     );
     return wrap;
@@ -1313,7 +1336,7 @@ function pluginAccess({ plugins, agents, availableAgents, selection, toolsByAcco
     const reason = pluginAccessReason(plugin, account, agent, engine);
     const missing = plugin.setup?.missing_launcher;
     const browser = browserState(plugin, account);
-    const status = missing ? launcherIssue(missing) : account.needs_key ? "Needs key" :
+    const status = missing ? launcherIssue(missing) : account.needs_key ? (plugin.preview ? "Offline example" : "Needs key") :
       tools?.loading || test?.loading ? "Checking…" : checkFailed ? "Check failed" :
       changed ? "Tool list changed" : browser ? browser.label : signInUnverified(plugin, test, tools) ?
         (listed || test?.ok ? "Tools listed · Sign-in unverified" : "Sign-in unverified") : listed ? "Listed " + listed.length + " tools" :
@@ -1393,11 +1416,12 @@ function buildPluginsSection({
   const wrap = el("div", { class: "plugin-directory" });
   const catalog = el("div", { class: "plugin-catalog", id: "plugin-catalog" });
   const categories = [...new Set(plugins.map(pluginCategory))].sort();
+  const examples = plugins.some(p => p.preview === true);
   const select = el("select", {
     id: "plugins-filter", attrs: { "aria-label": "Filter plugins" },
     on: { change: () => onSearchChange(searchQuery) },
   }, el("option", { value: "", text: "All plugins" }),
-    el("option", { value: "saved", text: "Connected" }),
+    el("option", { value: "saved", text: examples ? "Saved examples" : "Connected" }),
     el("option", { value: "new", text: "Available" }),
     el("optgroup", { attrs: { label: "Categories" } }, categories.map(name =>
       el("option", { value: "category:" + name, text: name }))));
@@ -1426,6 +1450,10 @@ function buildPluginsSection({
       attrs: { "aria-label": "Search plugins, accounts and tools" },
       on: { input: ev => onSearchChange(ev.target.value) },
     }), select));
+  if (examples) wrap.append(el("p", {
+    id: "plugins-preview-note", class: "hint",
+    text: "Preview only. Use example names to try accounts and permissions. No sign-in or service connection occurs.",
+  }));
   if (pluginAccountNotice) wrap.append(notice("ok", pluginAccountNotice));
   const reset = () => {
     select.value = "";
@@ -1454,7 +1482,7 @@ function buildPluginsSection({
     tests: pluginTestResults, onSelect: onSelectAccess, review,
   });
   wrap.append(catalog, el("div", { class: "plugin-access-view" },
-    access || noResults("No connected accounts match your search.")));
+    access || noResults(examples ? "No saved examples match your search." : "No connected accounts match your search.")));
   if (!list.length) catalog.append(empty("No plugins available"));
   else if (!filtered.length) catalog.append(noResults(query
     ? "No plugins match “" + searchQuery.trim() + "”" : "No plugins in this view."));
@@ -1464,6 +1492,10 @@ function buildPluginsSection({
     catalog.append(el("section", { class: "plugin-group" },
       el("h2", { class: "plugin-list-heading" }, category, el("span", { text: String(items.length) })), rows));
     for (const plugin of items) {
+      if (plugin === desktopEntry) {
+        rows.append(desktopRow());
+        continue;
+      }
       const st = pluginStateInfo(plugin);
       const pluginId = plugin.id || plugin.label || "plugin";
       const accountId = pluginAccountId(plugin);
@@ -1479,7 +1511,7 @@ function buildPluginsSection({
 
       if (isOpen) {
         let maintenance, accountGuide;
-        if (plugin.setup) {
+        if (!plugin.preview && plugin.setup) {
           const guide = pluginSetupGuide(plugin, onRetry, list, review);
           const adapter = adapterActions(plugin, onInstallAdapter, pluginFormSavingKey, pluginFormErrors["adapter:" + plugin.id]);
           if (adapter) guide.append(adapter);
@@ -1499,6 +1531,7 @@ function buildPluginsSection({
               buildConnectedAccountCard({
                 plugin,
                 account: acc,
+                reviewNative: selection?.reviewNative === acc.id,
                 projectSharing, onProjectsChanged,
                 toolsState: pluginToolsByAccount[acc.id] || null,
                 draftAllowed: pluginToolDrafts[acc.id] || null,
@@ -1561,7 +1594,7 @@ function buildPluginsSection({
               el("button", {
                 class: "btn sm",
                 type: "button",
-                text: plugin.added ? "Add another account" : "Configure",
+                text: plugin.preview ? "Add another example" : plugin.added ? "Add another account" : "Configure",
                 attrs: { "data-plugin-add-open": pluginId },
                 on: { click: () => {
                   onOpenAddAccount?.(plugin);
@@ -1576,7 +1609,7 @@ function buildPluginsSection({
 
       // Secondary collapsible CLI helper + Terminal jump (kept in disclosure body
       // so native <details> hides it while closed and tests/assistive tools can read it).
-      if (!trialPage && plugin.setup?.missing_launcher !== "unsupported") body.append(
+      if (!trialPage && !plugin.preview && plugin.setup?.missing_launcher !== "unsupported") body.append(
         el(
           "details",
           { class: "plugin-cli-helper" },
@@ -2085,6 +2118,7 @@ export function renderPlugins(
     pluginsData,
     kitsData,
     activeTab = "plugins",
+    desktopReview = false,
     searchQuery = "",
     expandedPluginIds = null,
     expandedKitIds = null,
@@ -2269,9 +2303,10 @@ export function renderPlugins(
   } else {
     page.append(
       buildPluginsSection({
-        agents: pluginsData?.agents || [], availableAgents, selection: pluginAccessSelection, onSelectAccess, onShareChatTools, onApplySharing, onRetry,
+        agents: pluginsData?.agents || [], availableAgents, onSelectAccess, onShareChatTools, onApplySharing, onRetry,
+        selection: fromSetup || !pluginAccessSelection?.reviewNative ? pluginAccessSelection : null,
         projectSharing, onProjectsChanged, category, showCatalog: () => showPage("catalog"),
-        plugins,
+        plugins: desktopReview ? [...plugins, desktopEntry] : plugins,
         searchQuery,
         expandedPluginIds,
         pluginToolsByAccount,

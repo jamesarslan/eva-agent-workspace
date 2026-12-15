@@ -16,6 +16,8 @@ import {
 } from "./dom.js";
 import { chatSignIn, checkedSignIn, connectionSummary, directChatAccounts, hasSignIns, modelConnectionPicker, signIns, usesSignIns } from "./model-connections.js";
 import { isSettingsCommand } from "./settings-guide.js";
+import { templateQuery, withTemplates } from "./template-picker.js";
+import { desktopChatPanel, isDesktopCommand } from "./plugin-desktop.js";
 import { attachPastedSecretGuard, guardSavedText } from "./secrets.js";
 import {
   buildQuestionBatchCard,
@@ -1230,7 +1232,11 @@ export function buildApprovalCard(
       el("span", { class: "approval-card-title", text: card.title || "Approval needed" }),
       statusChip,
     ),
-    el("p", { class: "approval-card-body", text: approvalWhatWillHappen(card, draft, payload, dots) }),
+    // Keep the tool's identity for past decisions. Their outcome already
+    // appears below, and approval alone doesn't prove execution.
+    (isPending || (isHarness && payload?.plugin_engine === "claude")) &&
+      el("p", { class: "approval-card-body", text: isPending ? approvalWhatWillHappen(card, draft, payload, dots) :
+        [payload.plugin_service, payload.plugin_account].filter(Boolean).join(" · ") || "Claude Code" }),
   );
 
   if (action && action.text) {
@@ -3254,6 +3260,7 @@ export function renderChat(
     onDismissWelcome = null,
     streaming,
     draft,
+    templateScope,
     decidingApprovalId,
     decidingApprovalSession = false,
     confirmingApproval,
@@ -3310,6 +3317,8 @@ export function renderChat(
     chatSendIssue = "",
     chatReviewProject = null,
     onChangeChatConnection = null,
+    onAddChatSignIn = null,
+    piSignIn = false,
     onChangeReviewProject = null,
     harnessSettings = null,
     onReviewPlugins = null,
@@ -3862,11 +3871,13 @@ export function renderChat(
         disabled: !chatSignIn(p),
       });
     }
+    const source = account => account.shared && account.account_id && account.account_label
+      ? "via " + account.account_label : "";
     for (const account of directAccounts) {
       connOpts.push({
         value: account.id, group: "Chat · API connections",
         shortLabel: account.ready ? account.label : "",
-        label: [account.label, account.model].filter(Boolean).join(" · ") + (account.ready ? "" : " (check account)"),
+        label: [account.label, source(account), account.model].filter(Boolean).join(" · ") + (account.ready ? "" : " (check account)"),
         subtitle: "API · " + (account.provider || account.billing || activeEngine),
         disabled: !account.ready,
       });
@@ -3883,6 +3894,14 @@ export function renderChat(
         });
       }
     }
+    const canAdd = onAddChatSignIn && vendorCapable && hasSignIns(chatAccounts) &&
+      (activeEngine !== "pi" || piSignIn);
+    if (canAdd) connOpts.push({
+      value: "add-sign-in", label: "Add " + ({
+        codex: "Codex", omp: "OMP", pi: "Pi", claude: "Claude Code", freehand: "FreeHand",
+      }[activeEngine] || selectedAgent.label) + " sign-in…",
+      subtitle: "Open Models and keep this draft",
+    });
     connOpts.push({ value: "manage", label: "Add or manage accounts…" });
     const connSelectControl = customSelect({
       id,
@@ -3896,9 +3915,10 @@ export function renderChat(
       value: chatProfile || chatConnection || "",
       options: connOpts,
       onChange: (choice) => {
-        if (choice === "manage") {
+        if (choice === "manage" || (canAdd && choice === "add-sign-in")) {
           connSelectControl.setValue(chatProfile || chatConnection || "");
-          window.location.hash = "#/models";
+          if (choice === "manage") window.location.hash = "#/models";
+          else onAddChatSignIn(activeEngine);
           return;
         }
         onChangeChatConnection(choice, projectSelect.value);
@@ -3908,7 +3928,7 @@ export function renderChat(
     picker.select = connSelectControl;
     if (!chatConnection) {
       const billing = directAccount
-        ? ["API", directAccount.billing || directAccount.model, directAccount.reasoning_effort].filter(Boolean).join(" · ")
+        ? ["API", source(directAccount), directAccount.billing || directAccount.model, directAccount.reasoning_effort].filter(Boolean).join(" · ")
         : selection?.billing || "";
       const note = chatProfileIssue || (offerAgent ? "Choose an account to send." : "") || [
         billing, selection?.agent === "pi" && !directAccount ? "Chat only · no plugins or files" : "",
@@ -3998,13 +4018,16 @@ export function renderChat(
 
   function syncLocalCommand() {
     if (streaming) return;
-    const local = isSettingsCommand(input.value);
+    const template = templateQuery(input.value) !== null;
+    const desktop = isDesktopCommand(input.value);
+    openWorkLink.hidden = desktop;
+    const local = template || desktop || isSettingsCommand(input.value);
     const navigation = ["/today", "/watch-factory"].includes(input.value.trim()) && !chatConnection;
     actionBtn.disabled = Boolean(creatingThread || movingProject || (!local && !navigation && (chatProfileIssue || offerAgent || missing))) ||
       (retryReview ? Boolean(retryReview.blocked || retryReview.checking || chatConnection || local)
         : !local && Boolean(chatConnection && (picker.blocked || !projectSelect.value)));
     actionBtn.textContent = retryReview ? (retryReview.checking ? "Checking…" : "Send again")
-      : local ? "Settings guide" : chatConnection ? "Review in Work" : chatNeedsReview ? "Review switch" : "Send";
+      : template ? "Templates" : desktop ? "Computer Use" : local ? "Settings guide" : chatConnection ? "Review in Work" : chatNeedsReview ? "Review switch" : "Send";
     if (retryReview) {
       actionBtn.setAttribute("aria-describedby", "chat-retry-note");
       return;
@@ -4012,7 +4035,6 @@ export function renderChat(
     if (local) actionBtn.removeAttribute("aria-describedby");
     else if (chatConnection) actionBtn.setAttribute("aria-describedby", picker.hint.id);
   }
-  syncLocalCommand();
   const fh = harnessSettings && harnessSettings.freehand ? harnessSettings.freehand : null;
   const freehandMissing = Boolean(activeEngine === "freehand" && fh && fh.available === false);
   const selectedCliNeedsSignIn = Boolean(
@@ -4064,6 +4086,7 @@ export function renderChat(
       onOpenChatWork(input.value, projectSelectControl.getValue());
     } },
   }, icon("work"), el("span", { text: "Work" }));
+  syncLocalCommand();
 
   const footer = el(
     "div",
@@ -4103,7 +4126,10 @@ export function renderChat(
       }),
       el("button", { class: "btn sm quiet", type: "button", text: "Cancel retry", on: { click: onCancelRetry } }),
     ) : null,
-    input,
+    desktopChatPanel(input, templateScope, {
+      agent: activeEngine, project: selectedProject, unavailable: !!(retryReview || creatingThread || movingProject || streaming),
+    }),
+    retryReview || creatingThread || movingProject || streaming ? input : withTemplates(input, "Chat", templateScope),
     el("div", { id: "chat-secret-paste-bar", class: "secret-paste-bar", hidden: true }),
     footer,
     movingProject ? el("span", { id: "chat-move-progress", class: "hint", attrs: { role: "status" }, text: movingProject }) : null,

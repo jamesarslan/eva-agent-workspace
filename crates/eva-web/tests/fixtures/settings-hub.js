@@ -52,7 +52,7 @@
     $("#settings-level-choice-chat").click();
     check($("#settings-level-choice-chat").getAttribute("aria-pressed") === "true", "Essentials selection");
     const categories = [...document.querySelectorAll(".settings-cat-btn")];
-    check(categories.length === 6 && categories.every(b => b.clientWidth > 0 && b.scrollWidth <= b.clientWidth + 1 &&
+    check(categories.length === 7 && $("#settings-cat-messaging") && categories.every(b => b.clientWidth > 0 && b.scrollWidth <= b.clientWidth + 1 &&
       b.getBoundingClientRect().right <= innerWidth + 1), "category clipped");
     if (innerWidth <= 390) check(new Set(categories.map(b => b.offsetTop)).size === 2, "phone categories need two rows");
     search("model order");

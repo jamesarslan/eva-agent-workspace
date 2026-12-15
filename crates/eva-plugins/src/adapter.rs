@@ -7,6 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub(crate) mod browser;
+pub mod desktop;
 mod install;
 #[cfg(windows)]
 pub(crate) use install::npm_available;
@@ -109,7 +110,7 @@ impl Package {
         // uv records absolute paths in its scripts. Publish a short directory
         // identifier atomically rather than moving the installed environment.
         let root = self.folder(&std::path::absolute(home).ok()?);
-        if (self.pin == FIRECRAWL || self.pin == browser::PIN)
+        if (self.pin == FIRECRAWL || self.pin == browser::PIN || self.pin == desktop::PIN)
             && (!root.symlink_metadata().ok()?.is_dir()
                 || !root.parent()?.symlink_metadata().ok()?.is_dir())
         {
@@ -125,6 +126,9 @@ impl Package {
         }
         let binary = dir.join(self.cli);
         if self.pin == browser::PIN && !browser::intact(dir) {
+            return None;
+        }
+        if self.pin == desktop::PIN && !desktop::intact(dir) {
             return None;
         }
         if self.pin == FIRECRAWL {

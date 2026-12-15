@@ -15,13 +15,18 @@ fn chat_reviews_the_exact_question_and_recovers_without_resending() {
     };
     let deadline = Instant::now() + HEADLESS_TEST_TIMEOUT;
     let mut session = CdpSession::launch(browser, deadline).expect("launch isolated browser");
-    for (width, height, dark) in [(1280, 800, false), (375, 740, true)] {
+    for (width, height, dark, query) in [
+        (1280, 800, false, ""),
+        (375, 740, true, ""),
+        (1280, 800, false, "?profiles"),
+        (375, 740, true, "?profiles"),
+    ] {
         let server = PreviewServer::bind("127.0.0.1:0").unwrap().spawn();
         let addr = server.addr();
         wait_for_http_ready(addr, "/", DEFAULT_SERVER_READY_TIMEOUT).expect("preview ready");
         session
             .open_and_wait(
-                &format!("http://{addr}/#/settings"),
+                &format!("http://{addr}/{query}#/settings"),
                 width,
                 height,
                 dark,
@@ -38,6 +43,10 @@ fn chat_reviews_the_exact_question_and_recovers_without_resending() {
             )
             .unwrap();
         server.stop();
-        assert_eq!(result, serde_json::json!("ok"), "recovery at {width}x{height}");
+        assert_eq!(
+            result,
+            serde_json::json!("ok"),
+            "recovery at {width}x{height} {query}"
+        );
     }
 }

@@ -70,6 +70,7 @@ fn profile_binary_spec(profile: &str) -> (String, bool) {
     let trimmed = profile.trim();
     match trimmed {
         "claude-cli" | "claude" => ("claude".into(), true),
+        p if p.starts_with(crate::harnesses::OMP_PRESET_PREFIX) => ("omp".into(), true),
         "omp-claude" | "omp" | "omp-pareto" => ("omp".into(), true),
         "codex" | "codex-cli" => ("codex".into(), false),
         "pi" | "pi-local" | "pi-local-qwen" => ("pi".into(), false),
@@ -148,6 +149,14 @@ pub fn plan_launch(req: &LaunchRequest) -> Result<LaunchPlan, String> {
         return Err("Profile cannot be empty. Pass `--profile <worker>`.".into());
     }
 
+    let named_omp = if profile.starts_with(crate::harnesses::OMP_PRESET_PREFIX) {
+        let bin = crate::harnesses::resolve_bin("omp").ok_or("OMP is not installed.")?;
+        let caps = crate::harnesses::probe_omp_capabilities(&bin, None);
+        let name = crate::harnesses::named_omp_preset(profile, req.model.as_deref().unwrap_or(""), &caps)?;
+        Some((bin, name))
+    } else {
+        None
+    };
     let repo_norm = normalize_folder_path(&req.repo);
     let already_trusted = is_trusted(&req.repo)?;
     let trust_recorded = if already_trusted {
@@ -162,7 +171,9 @@ pub fn plan_launch(req: &LaunchRequest) -> Result<LaunchPlan, String> {
     };
 
     let (default_bin, supports_mcp_config) = profile_binary_spec(profile);
-    let binary = if let Ok(override_bin) = env::var("WB_LAUNCH_BIN") {
+    let binary = if let Some((bin, _)) = &named_omp {
+        bin.to_string_lossy().to_string()
+    } else if let Ok(override_bin) = env::var("WB_LAUNCH_BIN") {
         let trimmed = override_bin.trim();
         if !trimmed.is_empty() {
             trimmed.to_string()
@@ -202,6 +213,9 @@ pub fn plan_launch(req: &LaunchRequest) -> Result<LaunchPlan, String> {
     }
 
     let mut args: Vec<String> = Vec::new();
+    if let Some((_, name)) = named_omp {
+        args.extend(["--preset".into(), name.into()]);
+    }
     if let Some(provider) = freehand_launch_provider(profile) {
         args.push("--provider".into());
         args.push(provider.into());

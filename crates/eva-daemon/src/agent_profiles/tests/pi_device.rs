@@ -1,5 +1,27 @@
 use super::*;
 
+#[test]
+fn upgraded_pi_profiles_keep_their_name_and_codex_provider_only() {
+    let c = Connection::open_in_memory().unwrap();
+    c.execute_batch(
+        "CREATE TABLE agent_profiles(
+         id TEXT PRIMARY KEY, label TEXT, agent TEXT, profile TEXT, fingerprint BLOB,
+         state TEXT, checked_at TEXT, existing INTEGER, omp_chatgpt INTEGER);
+         INSERT INTO agent_profiles VALUES('vp_0123456789abcdef0123456789abcdef',
+         'Client project','pi',NULL,X'00','ready',NULL,0,0);",
+    )
+    .unwrap();
+    init(&c).unwrap();
+    init(&c).unwrap();
+    let id = "vp_0123456789abcdef0123456789abcdef";
+    let row = lookup_in(&c, id).unwrap();
+    assert_eq!(row.label, "Client project");
+    assert_eq!(pi::provider(&row), "openai-codex");
+    c.execute("UPDATE agent_profiles SET pi_provider='unknown'", [])
+        .unwrap();
+    assert!(lookup_in(&c, id).is_err());
+}
+
 // Synthetic terminal only. No account files, network or actual sign-in.
 const FAKE: &str = r#"
 test "$1" = "--agent-dir" && test "$2" = "$PI_CODING_AGENT_DIR"
@@ -131,7 +153,7 @@ async fn pi_device_owner_only_requires_a_new_private_profile_and_explicit_model(
         let selected = acquire(&a.cfg, &reopened, &row.id, "pi", Some(bin.clone()))
             .await
             .unwrap();
-        assert_eq!(selected.pi_model(), Some("sample"));
+        assert_eq!(selected.pi_route(), Some(("openai-codex", "sample")));
         assert!(acquire(&a.cfg, db, &row.id, "codex", Some(bin.clone()))
             .await
             .is_err());
@@ -227,4 +249,229 @@ async fn pi_rejects_other_formats_links_providers_api_accounts_and_custom_settin
     }
     std::os::unix::fs::symlink(&bin, dir.join("models-store.json")).unwrap();
     assert_eq!(start(bin.clone()).await.unwrap_err(), pi::PRIVATE);
+}
+
+// Public device challenge shapes from Pi 1.10.0. No provider is contacted.
+fn plan_cli(provider: &str, page: &str) -> String {
+    FAKE.replace("openai-codex", provider)
+        .replace(
+            "        echo 'Select OpenAI Codex login method: Device code login (headless)'\n",
+            "",
+        )
+        .replace("https://auth.openai.com/codex/device", page)
+}
+
+#[tokio::test]
+async fn pi_device_providers_keep_separate_logins_models_and_disconnects_across_restarts() {
+    let f = Scratch::new();
+    let a = &f.accounts;
+    let db = &a.db;
+    let mut ids = Vec::new();
+    for (provider, source, billing) in [
+        (
+            "xai",
+            "https://accounts.x.ai/oauth2/device",
+            "xAI plan via Pi",
+        ),
+        (
+            "kimi-coding",
+            "https://www.kimi.com/code",
+            "Kimi Code via Pi",
+        ),
+    ] {
+        let added = change(
+            a.clone(),
+            "owner".into(),
+            serde_json::from_value(json!({
+                "action":"add", "label":provider, "agent":"pi", "provider":provider
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let id = added["profile"]["id"].as_str().unwrap();
+        assert_eq!(added["profile"]["provider"], provider);
+        assert_eq!(added["profile"]["billing"], billing);
+        ids.push(id.to_owned());
+        let script = plan_cli(provider, &format!("{source}?user_code=TEST-1234"));
+        let bin = f.script(provider, &script);
+        let start = codex::begin_using(a.clone(), "owner", id, "device", Some(bin.clone()))
+            .await
+            .unwrap();
+        assert_eq!(start["url"], source);
+        assert_eq!(start["user_code"], "TEST-1234");
+        let flow = start["request_id"].as_str().unwrap();
+        assert_eq!(
+            codex::progress(a, "another", flow, false).unwrap_err(),
+            EXPIRED
+        );
+        assert_eq!(finish(a, flow).await.unwrap()["state"], "complete");
+        assert!(
+            codex::begin_using(a.clone(), "owner", id, "device", Some(bin.clone()))
+                .await
+                .is_err()
+        );
+        let row = lookup(db, id).unwrap();
+        assert_eq!(pi::models(db, &row, &bin).await.unwrap(), ["sample"]);
+        assert!(acquire(&a.cfg, db, id, "pi", Some(bin.clone()))
+            .await
+            .is_err());
+        conn(db)
+            .unwrap()
+            .execute(
+                "INSERT INTO agent_choices(id,model) VALUES(?1,'sample')",
+                [id],
+            )
+            .unwrap();
+        let reopened = EvaDb::open(f.path.join("eva.db")).unwrap();
+        let selected = acquire(&a.cfg, &reopened, id, "pi", Some(bin.clone()))
+            .await
+            .unwrap();
+        assert_eq!(selected.pi_route(), Some((provider, "sample")));
+        let mut cmd = Command::new(&bin);
+        selected.bind(&mut cmd).unwrap();
+        let args = cmd
+            .get_args()
+            .skip(2)
+            .map(|s| s.to_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            args,
+            [
+                "--provider",
+                provider,
+                "--model",
+                "sample",
+                "--no-tools",
+                "--no-mcp"
+            ]
+        );
+        assert!(cmd
+            .get_envs()
+            .all(|(k, _)| !matches!(k.to_str(), Some("KIMI_API_KEY" | "XAI_API_KEY"))));
+        let folder = native::profile_dir(&db.data_dir(), id, false).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(bin.with_extension("profiles"))
+                .unwrap()
+                .trim(),
+            folder.to_str().unwrap()
+        );
+        drop(selected);
+        // An account on the wrong provider, an API credential, or a stale
+        // catalogue can never make a named subscription usable.
+        for bad in [
+            script.replace(
+                &format!(r#""provider":"{provider}""#),
+                r#""provider":"openai-codex""#,
+            ),
+            script.replace("oauth", "api_key"),
+            script.replace(&format!("{provider}  sample"), "openai-codex  sample"),
+            script.replace("sample   64K", "other    64K"),
+        ] {
+            let invalid = f.script("pi-invalid", &bad);
+            assert!(acquire(&a.cfg, &reopened, id, "pi", Some(invalid))
+                .await
+                .is_err());
+            // A failed status requires the owner's Check before a new turn.
+            let saved = lookup(&reopened, id).unwrap();
+            let result = status::probe(&reopened, &saved, &bin).await;
+            record(&reopened, &saved, result).unwrap();
+        }
+        let restored = acquire(&a.cfg, &reopened, id, "pi", Some(bin))
+            .await
+            .unwrap();
+        assert_eq!(restored.pi_route(), Some((provider, "sample")));
+    }
+    assert_ne!(ids[0], ids[1]);
+    let first = &ids[0];
+    change(
+        a.clone(),
+        "owner".into(),
+        Request::Remove { id: first.clone() },
+    )
+    .await
+    .unwrap();
+    let reopened = EvaDb::open(f.path.join("eva.db")).unwrap();
+    assert!(lookup(&reopened, first).is_err());
+    assert_eq!(
+        choice(&conn(&reopened).unwrap(), first).unwrap(),
+        (String::new(), false)
+    );
+    assert!(native::profile_dir(&reopened.data_dir(), first, false).is_ok());
+    let remaining = lookup(&reopened, &ids[1]).unwrap();
+    assert_eq!(pi::provider(&remaining), "kimi-coding");
+    assert_eq!(remaining.state, "ready");
+}
+
+#[tokio::test]
+async fn pi_rejects_unoffered_providers_and_mismatched_device_challenges() {
+    let f = Scratch::new();
+    let a = &f.accounts;
+    for (agent, provider) in [
+        ("pi", "unknown"),
+        ("pi", "openai"),
+        ("pi", "--provider"),
+        ("codex", "xai"),
+        ("omp", "kimi-coding"),
+    ] {
+        assert!(register_provider(
+            &a.db,
+            agent.into(),
+            "Test".into(),
+            None,
+            false,
+            Some(provider.into())
+        )
+        .is_err());
+    }
+    for (provider, source, other) in [
+        (
+            "xai",
+            "https://accounts.x.ai/oauth2/device",
+            "https://www.kimi.com/code",
+        ),
+        (
+            "kimi-coding",
+            "https://www.kimi.com/code",
+            "https://accounts.x.ai/oauth2/device",
+        ),
+    ] {
+        let row = register_provider(
+            &a.db,
+            "pi".into(),
+            provider.into(),
+            None,
+            false,
+            Some(provider.into()),
+        )
+        .unwrap();
+        for address in [
+            other.to_owned(),
+            format!("{source}/extra"),
+            format!("{source}?user_code=WRONG"),
+            format!("{source}?user_code=TEST-1234&another=value"),
+            source.replace("https:", "http:"),
+        ] {
+            let bin = f.script("pi-invalid", &plan_cli(provider, &address));
+            assert!(
+                codex::begin_using(a.clone(), "owner", &row.id, "device", Some(bin))
+                    .await
+                    .is_err()
+            );
+        }
+        let bin = f.script(
+            "pi-cancel",
+            &plan_cli(provider, source).replace("sleep 0.1", "sleep 1"),
+        );
+        let start = codex::begin_using(a.clone(), "owner", &row.id, "device", Some(bin.clone()))
+            .await
+            .unwrap();
+        let flow = start["request_id"].as_str().unwrap();
+        assert_eq!(
+            codex::progress(a, "owner", flow, true).unwrap()["state"],
+            "cancelled"
+        );
+        assert!(status::probe(&a.db, &row, &bin).await.is_err());
+        assert!(lookup(&a.db, &row.id).unwrap().fingerprint.is_none());
+    }
 }

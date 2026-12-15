@@ -6,14 +6,27 @@ use eva_terminal::{
 };
 use tempfile::TempDir;
 
-pub(super) const PROVIDER: &str = "openai-codex";
+const CODEX: &str = "openai-codex";
+pub(super) const PROVIDERS: [&str; 3] = [CODEX, "xai", "kimi-coding"];
 pub(super) const SIGN_IN: &str = "Sign in with a device code in a new Pi profile in Models.";
 pub(super) const VERSION: &str =
     "Pi sign-in requires Pi 1.10.0 on macOS or Linux. You can also use an API connection.";
 pub(super) const PRIVATE: &str =
     "Pi needs an isolated profile without custom settings. Add a new Pi profile in Models.";
-const MODEL: &str = "Choose an available Codex model for this Pi profile in Models.";
-const DEVICE_URL: &str = "https://auth.openai.com/codex/device";
+const MODEL: &str = "Choose an available model for this Pi profile in Models.";
+
+pub(super) fn provider(row: &Row) -> &str {
+    row.pi_provider.as_deref().unwrap_or(CODEX)
+}
+
+pub(super) fn billing(row: &Row) -> &'static str {
+    match provider(row) {
+        CODEX => "ChatGPT plan via Pi",
+        "xai" => "xAI plan via Pi",
+        "kimi-coding" => "Kimi Code via Pi",
+        _ => "",
+    }
+}
 
 pub(super) fn profile(db: &EvaDb, row: &Row) -> Result<PathBuf> {
     if !cfg!(unix) || row.agent != "pi" || row.existing || !row.valid() {
@@ -97,11 +110,11 @@ pub(super) async fn status(db: &EvaDb, row: &Row, bin: &Path) -> Result<Identity
         db,
         row,
         bin,
-        &["auth", "check", "--provider", PROVIDER, "--json"],
+        &["auth", "check", "--provider", provider(row), "--json"],
     )
     .await?;
     let check: Check = serde_json::from_slice(&bytes).map_err(|_| SIGN_IN)?;
-    if check.status != "ready" || check.provider != PROVIDER || check.auth_type != "oauth" {
+    if check.status != "ready" || check.provider != provider(row) || check.auth_type != "oauth" {
         return Err(SIGN_IN);
     }
     // Pi reports no account identifier. A completed profile cannot be rebound.
@@ -131,7 +144,7 @@ pub(super) async fn models(db: &EvaDb, row: &Row, bin: &Path) -> Result<Vec<Stri
             "--no-tools",
             "--no-mcp",
             "--list-models",
-            PROVIDER,
+            provider(row),
         ],
     )
     .await?;
@@ -146,9 +159,9 @@ pub(super) async fn models(db: &EvaDb, row: &Row, bin: &Path) -> Result<Vec<Stri
     let mut models = Vec::new();
     for line in lines {
         let mut cols = line.split_ascii_whitespace();
-        let provider = cols.next();
+        let listed = cols.next();
         let model = cols.next().filter(|s| valid_model(s)).ok_or(MODEL)?;
-        if provider != Some(PROVIDER)
+        if listed != Some(provider(row))
             || cols.count() != 4
             || models.len() >= 256
             || models.iter().any(|id| id == model)
@@ -184,7 +197,7 @@ impl Chat {
         bind(db, row, cmd, &self.home)?;
         cmd.args([
             "--provider",
-            PROVIDER,
+            provider(row),
             "--model",
             &self.model,
             "--no-tools",
@@ -208,7 +221,8 @@ impl Device {
         let home = home()?;
         let mut cmd = Command::new(bin);
         bind(db, row, &mut cmd, &home)?;
-        cmd.args(["auth", "login", PROVIDER, "--no-browser"]);
+        let provider = provider(row);
+        cmd.args(["auth", "login", provider, "--no-browser"]);
         let string = |v: &std::ffi::OsStr| v.to_str().map(str::to_owned).ok_or(PRIVATE);
         let spec = PtySpawnSpec {
             program: string(bin.as_os_str())?,
@@ -229,9 +243,10 @@ impl Device {
         let process = NativePtyBackend.spawn(&spec).map_err(|_| LOGIN_FAILED)?;
         let mut events = process.attach();
         let mut bytes = std::mem::take(&mut events.initial_output);
+        let lines = if provider == CODEX { 3 } else { 2 };
         while bytes.len() <= 4096 && events.exit_code.is_none() {
-            if bytes.iter().filter(|&&b| b == b'\n').count() >= 3 {
-                let prompt = challenge(&bytes)?;
+            if bytes.iter().filter(|&&b| b == b'\n').count() >= lines {
+                let prompt = challenge(provider, &bytes)?;
                 return Ok((
                     Self {
                         _process: process,
@@ -262,28 +277,32 @@ impl Device {
     }
 }
 
-fn challenge(bytes: &[u8]) -> Result<Value> {
+fn challenge(provider: &str, bytes: &[u8]) -> Result<Value> {
     let mut lines = std::str::from_utf8(bytes)
         .map_err(|_| LOGIN_FAILED)?
         .lines();
-    if lines.next() != Some("Select OpenAI Codex login method: Device code login (headless)") {
-        return Err(LOGIN_FAILED);
-    }
-    let code = lines
+    let target = match provider {
+        CODEX
+            if lines.next()
+                == Some("Select OpenAI Codex login method: Device code login (headless)") =>
+        {
+            "https://auth.openai.com/codex/device"
+        }
+        "xai" => "https://accounts.x.ai/oauth2/device",
+        "kimi-coding" => "https://www.kimi.com/code",
+        _ => return Err(LOGIN_FAILED),
+    };
+    let (link, code) = lines
         .next()
-        .and_then(|line| {
-            line.strip_prefix("Open ")?
-                .strip_prefix(DEVICE_URL)?
-                .strip_prefix(" and enter code: ")
-        })
+        .and_then(|line| line.strip_prefix("Open ")?.split_once(" and enter code: "))
         .ok_or(LOGIN_FAILED)?;
-    if lines.next() != Some("Waiting for authentication...") || lines.next().is_some() {
+    // Pi can display a verification_uri_complete for xAI and Kimi. Accept
+    // only the matching public device code. Never forward a query string.
+    if (link != target && (provider == CODEX || link != format!("{target}?user_code={code}")))
+        || lines.next() != Some("Waiting for authentication...")
+        || lines.next().is_some()
+    {
         return Err(LOGIN_FAILED);
     }
-    codex::challenge(
-        &json!({
-            "type":"chatgptDeviceCode","verificationUrl":DEVICE_URL,"userCode":code
-        }),
-        true,
-    )
+    codex::device_challenge(target, code)
 }

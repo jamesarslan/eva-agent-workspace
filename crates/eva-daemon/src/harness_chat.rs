@@ -1106,6 +1106,7 @@ impl<V: Vault + Send + Sync> PluginLoader for StorePluginLoader<V> {
 pub struct HarnessTurnExtras {
     pub chat_mode: Option<String>,
     pub questions: Option<Arc<crate::questions_api::QuestionBroker>>,
+    pub(crate) desktop: Option<crate::local::plugin_desktop::chat::Turn>,
 }
 
 /// Loader combining `eva-plugins` accounts with enabled custom MCP servers (`custom-mcp-servers.json`).
@@ -3764,6 +3765,12 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
     // A chat in a project works in the project's folder. When that folder is gone the turn stops
     // here with a plain sentence instead of working in another folder.
     let project = crate::projects::project_for_turn(db, thread_id)?;
+    let desktop = extras.desktop.is_some();
+    if desktop && (dot_id != "eva" || extras.chat_mode.as_deref() != Some("chat")
+        || db.chat_bridge().is_none() || project.as_ref().is_some_and(|p| p.sandbox_enabled))
+    {
+        return Err("Choose Eva Native in Chat and review the desktop request again.".into());
+    }
 
     let lanes = crate::local::native_lanes(cfg, db);
     let purpose = purpose_for_dot(dot_id);
@@ -3832,7 +3839,7 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         .as_deref()
         .and_then(crate::config::normalize_chat_mode)
         .unwrap_or("chat");
-    if active_mode == "plan" {
+    if active_mode == "plan" || desktop {
         role = ToolRole::ReadOnly;
     }
 
@@ -3922,7 +3929,7 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         tg_override: None,
     };
     let plugin_selection = cfg.plugins_for_agent(dot_id, cap).within(db.chat_plugins());
-    let plugin_session: Option<Arc<PluginSession>> = plugin_loader.and_then(|loader| {
+    let plugin_session: Option<Arc<PluginSession>> = plugin_loader.filter(|_| !desktop).and_then(|loader| {
         let candidates = loader.chat_candidates(&plugin_selection);
         if candidates.is_empty() {
             None
@@ -3952,7 +3959,11 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         .unwrap_or_default();
     let available_agents_block = build_available_agents_prompt_block(cfg, bin_env);
     let specialist_block = specialist_prompt_block(dot_id);
-    let mode_block = interactive_mode_prompt_block(active_mode);
+    let mode_block = if desktop {
+        "For this message, only propose one action via request_desktop_action. Use the exact app the person named. If unclear, ask in plain text. Never use files or other tools to infer or perform desktop actions. Report only the observed result."
+    } else {
+        interactive_mode_prompt_block(active_mode)
+    };
     let sys_prompt = format!(
         "You are {} ({}). Capability: {}.\n{}\n{}\n{}{}\n\n{}{}{}{}{}{}{}{}",
         dot.name,
@@ -4066,6 +4077,9 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         Arc::clone(&delivered_artifacts),
         bin_env,
     ));
+    if let Some(turn) = extras.desktop {
+        extra_tools = vec![turn.tool(db, user_text, cancel_arc.clone(), lane_read_only.clone())?];
+    }
     let extra_skills = kit_skills_for_agent(cfg, dot_id, cap, &ws_path);
 
     let request = TurnRequest {
@@ -7857,6 +7871,7 @@ mod tests {
             HarnessTurnExtras {
                 chat_mode: None, // default "chat" mode
                 questions: Some(broker),
+                desktop: None,
             },
         )
         .unwrap();
@@ -7973,6 +7988,7 @@ mod tests {
             HarnessTurnExtras {
                 chat_mode: Some("freeform".to_string()),
                 questions: Some(broker),
+                desktop: None,
             },
         )
         .unwrap();

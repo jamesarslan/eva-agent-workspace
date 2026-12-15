@@ -33,6 +33,9 @@ use crate::remote_machines::{
     parse_machine_selection, MachineSelection, RemoteMachineClient, RemoteWarning,
     SshRemoteMachineClient,
 };
+
+mod batch;
+
 /// Default lifetime of a one-time creation confirmation id (5 minutes).
 pub const DEFAULT_CONFIRM_TTL_SECS: u64 = 300;
 
@@ -61,6 +64,7 @@ pub struct FactoriesState {
     pending_ttl: Duration,
     pending: Arc<Mutex<HashMap<String, PendingFactory>>>,
     wb_help_cache: WbHelpCache,
+    batches: batch::Batches,
 }
 
 impl FactoriesState {
@@ -75,6 +79,7 @@ impl FactoriesState {
             pending_ttl: Duration::from_secs(DEFAULT_CONFIRM_TTL_SECS),
             pending: Arc::new(Mutex::new(HashMap::new())),
             wb_help_cache: Arc::new(Mutex::new(None)),
+            batches: batch::Batches::default(),
         }
     }
 
@@ -96,6 +101,7 @@ impl FactoriesState {
             pending_ttl,
             pending: Arc::new(Mutex::new(HashMap::new())),
             wb_help_cache: Arc::new(Mutex::new(None)),
+            batches: batch::Batches::default(),
         }
     }
 
@@ -175,6 +181,7 @@ pub fn routes_with_state<S: Clone + Send + Sync + 'static>(state: FactoriesState
             put(api_set_level).post(api_set_level),
         )
         .route("/api/local/factories/{name}/run", post(api_run_factory))
+        .route("/api/local/factories/{name}/batch", get(batch::read).post(batch::change))
         .with_state(state)
 }
 
@@ -265,6 +272,10 @@ struct ImportFactoryRequest {
 struct FactoryListItem {
     name: String,
     folder: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    batch_supported: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    batch: Option<serde_json::Value>,
     level: FactoryLevel,
     /// The level the factory really runs at on this computer (never above the safety level).
     #[serde(default)]
@@ -742,6 +753,8 @@ async fn api_list_factories(
                 if let Ok((recipe, state)) = store.load(&name) {
                     let autonomous = recipe.level == FactoryLevel::Autonomous;
                     items.push(FactoryListItem {
+                        batch_supported: Some(true),
+                        batch: st.batches.summary(&recipe),
                         name: recipe.name,
                         folder: recipe.folder,
                         level: recipe.level,
@@ -779,6 +792,8 @@ async fn api_list_factories(
                         let autonomous = r.level == FactoryLevel::Autonomous;
                         // The other computer's own safety level decides there; it is not known here.
                         items.push(FactoryListItem {
+                            batch_supported: None,
+                            batch: None,
                             name: r.name,
                             folder: r.folder,
                             level: r.level,
@@ -1504,6 +1519,7 @@ async fn api_run_factory(
 
     enum RunOutcome {
         Ok(RunFactoryResponse),
+        Busy,
         NotFound(String),
         Rejected(RunError),
         BadRequest(String),
@@ -1526,6 +1542,13 @@ async fn api_run_factory(
                 Err(e) => return RunOutcome::Failed(e.0),
             }
         }
+        let _claim = if req.dry_run {
+            None
+        } else if let Some(claim) = st.batches.single(&recipe) {
+            Some(claim)
+        } else {
+            return RunOutcome::Busy;
+        };
         let help_text = match host.probe_wb_run_help(&wb_bin) {
             Ok(h) => h,
             Err(e) => return RunOutcome::Failed(e.0),
@@ -1596,6 +1619,9 @@ async fn api_run_factory(
 
     match result {
         Ok(RunOutcome::Ok(resp)) => Json(resp).into_response(),
+        Ok(RunOutcome::Busy) => err(
+            StatusCode::CONFLICT, "batch_active", "Wait for the active task list in this folder to finish.",
+        ),
         Ok(RunOutcome::NotFound(msg)) => err(StatusCode::NOT_FOUND, "not_found", msg),
         Ok(RunOutcome::Rejected(RunError::Limit(e))) => {
             err(StatusCode::TOO_MANY_REQUESTS, "limit_reached", e.0)
@@ -1634,6 +1660,9 @@ async fn api_delete_factory(
     }
     let eva_home = st.resolve_eva_home();
     let name_for_resp = name.clone();
+    if st.batches.active(&name) {
+        return err(StatusCode::CONFLICT, "batch_active", "Stop the task list and wait for its current task before removing this factory.");
+    }
     match tokio::task::spawn_blocking(move || {
         let store = FactoryStore::new(&eva_home);
         store.remove(&name)

@@ -3,6 +3,21 @@
 #agent-profiles .row-meta + .row-meta { margin-top: var(--space-1); }
 #agent-profile-dialog .segmented { display: flex; }
 #agent-profile-dialog .seg-btn { flex: 1; justify-content: center; }
+#agent-profile-dialog .model-account-form > label:not([hidden]) {
+  display: grid;
+  gap: var(--space-2);
+}
+#agent-profile-dialog .field-label { color: var(--text); font-weight: var(--weight-medium); }
+#agent-profile-dialog .profile-guidance .hint {
+  font-size: var(--text-md);
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+#agent-profile-dialog .profile-guidance .notice { margin-block: 0; }
+#agent-profile-dialog #agent-name-hint { margin-top: calc(-1 * var(--space-2)); }
+#agent-profile-dialog .model-account-actions { gap: var(--space-3); }
+#agent-profile-dialog .model-account-actions .btn { min-height: var(--control-h); }
+#agent-profile-dialog .model-account-actions .btn:first-child { margin-right: auto; }
 #agent-profile-dialog .cmd-row code {
   white-space: normal;
   overflow-wrap: anywhere;
@@ -22,12 +37,34 @@
 
 @media (max-width: 720px) {
   #agent-profiles .btn,
+  #agent-profile-dialog .profile-guidance .btn,
+  #agent-profile-dialog .dialog-head .btn,
+  #agent-profile-dialog .model-account-actions .btn,
+  #agent-profile-dialog .custom-select-trigger,
   #agent-profile-dialog .seg-btn { min-height: 44px; }
+  #agent-profile-dialog input { font-size: var(--text-lg); min-height: 44px; }
   #agent-profiles .btn.icon { min-width: 44px; }
   #agent-profiles .panel-head { gap: var(--space-2); }
   #agent-profiles .panel-count { display: none; }
   #agent-profiles { padding-inline: var(--space-5); }
   #agent-profile-dialog .seg-btn { padding-inline: var(--space-2); }
+}
+@media (max-height: 700px) {
+  #agent-profile-dialog .model-account-form { gap: var(--space-4); }
+  #agent-profile-dialog .model-account-actions { gap: var(--space-2); }
+}
+@media (max-width: 480px) {
+  #agent-profile-dialog .model-account-actions:has(.btn:nth-child(3)) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  #agent-profile-dialog .model-account-actions:has(.btn:nth-child(3)) .btn:first-child {
+    order: 1;
+    margin-right: 0;
+    border-color: transparent;
+    background: transparent;
+  }
+  #agent-profile-dialog .btn { white-space: normal; }
 }
 
 /* Shared by the agent choices in First Steps and Models. */

@@ -68,7 +68,6 @@ expect(detail.includes("ADC available") && detail.includes("Model access has not
 query("#models-add-provider-btn").click();
 const wizard = "#models-add-wizard";
 (await ready(wizard + ' [data-provider="vertex"]')).click();
-query(wizard + " .wizard-foot .primary").click();
 const guide = await ready("#vertex-guide");
 for (const el of guide.querySelectorAll("details")) el.open = true;
 expect(guide.textContent.includes("gcloud auth application-default login") &&

@@ -19,7 +19,62 @@ const box = (cls, ...children) => el("div", { class: "wf-" + cls }, ...children)
 const note = text => el("span", { class: "wf-note", text });
 const agentName = name => name === "eva" ? "Eva Native" : name === "pi" ? "Pi" : friendlyWorkerName(name);
 const param = encodeURIComponent;
+const workflowRoute = "#/watch-factory?view=automation";
 let mounted;
+
+// Automation lists runs on this computer. The return link remembers only
+// project and Work IDs. It never restores a terminal pane or session file.
+function automationAddress(project, session) {
+  return workflowRoute + (project ? "&fromProject=" + param(project) : "") +
+    (project && typeof session === "string" ? "&fromSession=" + param(session) : "");
+}
+
+function watchNavigation(current, params = {}) {
+  const nav = el("nav", { class: "wf-nav", attrs: { "aria-label": "Watch views" } });
+  let sessions = "#/watch-factory";
+  if (current === "automation" && params.fromProject) {
+    sessions += "?project=" + param(params.fromProject);
+    if (typeof params.fromSession === "string") sessions += "&session=" + param(params.fromSession);
+  }
+  for (const [view, label, href] of [
+    ["sessions", "Sessions", sessions],
+    ["automation", "Automation", workflowRoute],
+    ["example", current === "example" ? "Example replay" : current === "demo" ? "Workflow replay" : "Play example",
+      workflowRoute + "&demo=1"],
+  ]) {
+    nav.append(el("a", { href, text: label, class: "wf-" + view,
+      attrs: { "aria-current": current === view ? "page" : null } }));
+  }
+  return nav;
+}
+
+function openAutomation(host, params, key) {
+  const area = box("automation-area", note("Loading map…"));
+  const page = el("div", { class: "view watch-view" },
+    el("h1", { class: "sr-only", text: "Watch factory", attrs: { tabindex: "-1" } }),
+    watchNavigation(params.demo === "1" ? "example" : "automation", params), area);
+  host.append(page);
+  let board, address = window.location.hash;
+  const owner = { key, page, stop() { board?.stop(); clear(page); } };
+  mounted = owner;
+  const remember = changes => {
+    if (mounted !== owner) return;
+    for (const [name, value] of Object.entries(changes)) {
+      if (value) params[name] = value;
+      else delete params[name];
+    }
+    if (window.location.hash === address && address.startsWith("#/watch-factory?")) {
+      address = "#/watch-factory?" + new URLSearchParams(params);
+      window.history.replaceState(window.history.state, "", address);
+    }
+    owner.key = JSON.stringify({ ...params, embedded: false });
+  };
+  import("./watch-automation.js").then(({ mountAutomation }) => {
+    if (mounted === owner) board = mountAutomation(area, params, remember);
+  }).catch(() => {
+    if (mounted === owner) area.replaceChildren(note("Could not load the map. Reload this tab to try again."));
+  });
+}
 
 export function stopWatch() {
   mounted?.stop();
@@ -48,6 +103,7 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
   if (mounted?.key === key && host.contains(mounted.page)) return;
   stopWatch();
   clear(host);
+  if (!embedded && params.view === "automation") return openAutomation(host, params, key);
   const demo = params.demo === "1";
   const factory = embedded && Boolean(params.factory);
   let targetSession = !factory && !demo && typeof params.session === "string" ? params.session : null;
@@ -64,8 +120,6 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
   const title = embedded
     ? el("h2", { class: "wf-embedded-title", text: params.factory ? "Factory monitor · " + params.factory : "Live activity monitor" })
     : el("h1", { class: "title", attrs: { tabindex: "-1" }, text: demo ? "Date filter demo" : "Watch factory" });
-  const mode = box("mode", link("Live", "#/watch-factory"), link("Demo", "#/watch-factory?demo=1"));
-  mode.children[demo ? 1 : 0].setAttribute("aria-current", "page");
   let projectSelectVal = params.project || "";
   const projectControl = customSelect({
     id: "wf-project-picker",
@@ -181,10 +235,15 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
     auto = !auto;
     pause.textContent = auto ? "Pause demo" : "Play demo";
   });
-  const heading = demo ? box("head", box("name", title, stamp), embedded ? null : mode) : title;
+  const heading = demo ? box("head", box("name", title, stamp)) :
+    factory ? box("embedded-head", title, link("Factory map →", workflowRoute + "&factory=" + param(params.factory))) : title;
   if (!embedded && !demo) title.classList.add("sr-only");
+  const firstProject = box("first-project", el(embedded ? "h3" : "h2", { text: "Follow your first session" }),
+    note("Add a project in Work to see its agents, activity and local resource readings here."),
+    box("actions", link("Open Work", "#/work"), link("Try a sample handoff", workflowRoute + "&demo=1")));
+  firstProject.hidden = true;
   const bar = demo ? box("bar", pause, btn("Next step", () => step()), btn("Reset", resetDemo), showFloor)
-    : box("bar", factory ? projectLabel : projectControl, refresh, stamp, folderInfo, newTask, embedded ? null : mode);
+    : box("bar", factory ? projectLabel : projectControl, firstProject, refresh, stamp, folderInfo, newTask);
   const toolbar = demo ? box("toolbar", count) :
     box("toolbar", el("label", { class: "wf-search" }, icon("search"), filter), scopeControl, count);
   const missing = box("keynote", note("A dash means no reading."));
@@ -200,7 +259,12 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
       focusList();
     }
   });
-  page.append(heading, bar, status, screen, grid);
+  const agentMap = box("agent-map");
+  agentMap.hidden = true;
+  agentMap.tabIndex = -1;
+  if (!embedded) page.append(watchNavigation(demo ? "demo" : "sessions"));
+  const automation = !demo && page.querySelector(".wf-nav a.wf-automation");
+  page.append(heading, bar, status, agentMap, screen, grid);
   host.append(page);
   mounted = { key, page, stop() {
     destroyed = true;
@@ -343,6 +407,15 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
         projectPicker.disabled = !projects.length;
       }
       launch.disabled = !project;
+      const empty = !projects.length && !factory && targetSession === null && !params.project;
+      projectControl.hidden = empty;
+      firstProject.hidden = !empty;
+      if (empty) {
+        clear(status);
+        stamp.textContent = "";
+        paint();
+        return;
+      }
       if (!project) {
         status.replaceChildren(note(factory
           ? "This factory needs a matching saved project. Add or restore its folder in Work."
@@ -400,6 +473,8 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
       paint();
     } catch (error) {
       if (stale()) return;
+      firstProject.hidden = true;
+      projectControl.hidden = false;
       stamp.textContent = "Disconnected";
       folderInfo.hidden = true;
       suspendDetail();
@@ -447,10 +522,10 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
     if (replay) closeExchange();
     const row = visible.find(r => r.id === id);
     if (!row) return;
-    if (targetSession !== null) {
+    if (targetSession !== null || (!embedded && row.source === "Work")) {
       targetSession = row.source === "Work" ? row.data.id : null;
       targetMatches = targetSession !== null;
-      if (!embedded && window.location.hash.startsWith("#/watch-factory?")) {
+      if (!embedded && /^#\/watch-factory(?:\?|$)/.test(window.location.hash)) {
         // Keep reload and the address bar on the explicit choice. Avoid
         // remounting the monitor, which would discard filters and samples.
         params.project = project.id;
@@ -519,6 +594,7 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
   }
 
   function paint() {
+    if (automation) automation.href = automationAddress(project?.id, targetSession);
     grid.hidden = !demo && !project;
     newTask.hidden = !project;
     const query = filter.value.trim().toLowerCase();
@@ -614,6 +690,7 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
   function stopDetail() {
     if (!detail) return;
     if (replay) closeExchange();
+    closeAgentMap(detail);
     detail.abort.abort();
     clearTimeout(detail.retry);
     cancelAnimationFrame(detail.frame);
@@ -623,9 +700,10 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
   function openDetail(row, identity) {
     const key = JSON.stringify([project?.id, project?.folder, project?.sandbox_enabled, row.id, row.cwd]);
     const draft = detail?.key === key ? draftOf(detail) : suspended?.key === key ? suspended.draft : "";
+    const reopen = detail?.key === key && detail?.mapPreferences;
     suspended = null;
     stopDetail();
-    const d = detail = { id: row.id, key, identity, abort: new AbortController(), draft,
+    const d = detail = { id: row.id, key, identity, abort: new AbortController(), draft, reopen,
       heading: el("h2", { text: row.label }), links: box("links"),
       activity: el("h3", { text: row.source === "Saved" ? "Recent turns" : row.source === "Outside" ? "Terminal" : "Recent activity" }),
       text: box("lines"), tools: box("actions"), meta: note(""), stages: box("stages"), resources: box("resources"), usage: note(""),
@@ -648,7 +726,8 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
     if (row.source === "Outside") readOutside(row, d);
     if (row.source === "Saved") readSaved(row, d);
     if (row.source === "Work") readWork(row, d);
-    if (row.source === "Run") d.links.append(link("Open run →", "#/runs/" + param(row.data.id)));
+    if (row.source === "Run") d.links.append(
+      link("Stage map", automationAddress(project.id) + "&run=" + param(row.data.id)), link("Open run →", "#/runs/" + param(row.data.id)));
   }
 
   function lineNode(item) {
@@ -708,9 +787,67 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
     finally { d.busy = false; }
   }
 
+  function closeAgentMap(d) {
+    d.board?.stop();
+    d.board = null;
+    d.mapPreferences = null;
+    d.showMap?.setAttribute("aria-expanded", "false");
+    agentMap.hidden = true;
+    clear(agentMap);
+  }
+
+  function agentMapControl(d, s, events) {
+    const show = btn("Agent map", () => toggle(null));
+    async function toggle(previous) {
+      if (d.board) return closeAgentMap(d);
+      show.disabled = true;
+      try {
+        const { mountAgentMap } = await import("./watch-automation.js");
+        if (d !== detail || d.showMap !== show || show.hidden) return;
+        const area = box("map-body");
+        const close = btn("Close map", () => { closeAgentMap(d); show.focus(); });
+        agentMap.replaceChildren(box("head", note(s.title || "Work session"), close), area);
+        agentMap.hidden = false;
+        d.mapPreferences = previous || { studio: false };
+        d.board = mountAgentMap(area, s, events, d.mapPreferences);
+        show.setAttribute("aria-expanded", "true");
+        if (!previous) {
+          agentMap.focus({ preventScroll: true });
+          agentMap.scrollIntoView({ block: "start" });
+        }
+      } catch {
+        if (d === detail) {
+          closeAgentMap(d);
+          d.feedback.textContent = "Could not load the agent map.";
+        }
+      } finally { show.disabled = false; }
+    }
+    show.setAttribute("aria-expanded", "false");
+    show.hidden = true;
+    d.showMap = show;
+    d.links.prepend(show);
+    let latest;
+    return lastTurn => {
+      const event = events.findLast((e, i) => {
+        if (i <= lastTurn || e.kind !== "status" || !Number.isSafeInteger(e.seq) || e.seq <= 0) return false;
+        const item = handoff(e.payload);
+        const id = e.payload?.detail?.id;
+        return item && (item.kind !== "activity" || (typeof id === "string" && id.trim()));
+      });
+      show.hidden = !event;
+      if (!event && d.board) closeAgentMap(d);
+      else if (event && d.reopen) toggle(d.reopen);
+      else if (latest !== event?.seq) d.board?.update(s, events);
+      d.reopen = null;
+      latest = event?.seq;
+    };
+  }
+
   async function readWork(row, d) {
     const id = row.data.id;
     const signal = d.abort.signal;
+    d.reopen ||= d.mapPreferences;
+    closeAgentMap(d);
     const open = link("Open in Work →", "#/work/s/" + param(id));
     d.links.replaceChildren(open);
     try {
@@ -729,6 +866,7 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
         return;
       }
       const events = (session.events || []).slice();
+      const updateMap = agentMapControl(d, s, events);
       const todo = items => {
         if (!Array.isArray(items)) return;
         const done = items.filter(i => i.status === "completed").length;
@@ -751,6 +889,7 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
       d.tools.append(replayButton);
       const update = () => {
         const lastTurn = events.findLastIndex(e => e.kind === "user_message");
+        updateMap(lastTurn);
         d.activity.textContent = lastTurn < 0 ? "Recent activity" :
           s.live && ["running", "starting", "needs_you"].includes(s.status) ? "Current turn" : "Latest turn";
         const current = workLines(lastTurn > 0 ? events.slice(lastTurn) : events);
@@ -828,6 +967,8 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
     } catch (error) {
       if (d !== detail) return;
       if ([401, 403, 404].includes(error.status)) {
+        closeAgentMap(d);
+        d.showMap?.remove();
         d.tools.replaceChildren();
         d.meta.textContent = "Stream unavailable";
         d.plan.hidden = d.earlier.hidden = d.activity.hidden = true;

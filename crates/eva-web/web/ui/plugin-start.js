@@ -39,17 +39,17 @@ function sameAccount(account, row) {
     Object.entries(row.fields).every(([key, value]) => account.fields?.[key] === value);
 }
 
-export function pluginSetupButton(plugins, available, refresh) {
+export function pluginSetupButton(plugins, available, refresh, reviewNative) {
   const options = services.flatMap(([id, title, about]) => {
     const plugin = plugins.find((p) => p.id === id);
     if (!plugin?.setup || plugin.added || plugin.account_id || plugin.accounts?.length) return [];
     return [{ plugin, id, title, about, issue: launcherIssue(plugin.setup.missing_launcher) }];
   });
   if (!options.some((row) => !row.issue)) return null;
-  return control("Add several", () => openSetup(options, available, refresh), "add-plugins");
+  return control("Add several", () => openSetup(options, available, refresh, reviewNative), "add-plugins");
 }
 
-function openSetup(options, available, refresh) {
+function openSetup(options, available, refresh, reviewNative) {
   if (document.getElementById("plugin-first-setup")) return;
   const revision = currentSessionRevision();
   const hash = location.hash;
@@ -171,6 +171,25 @@ function openSetup(options, available, refresh) {
     return engines;
   }
   function showReview() {
+    // Native can request a whole server. Its account switch has different
+    // scope from the per-tool approvals for CLI agents.
+    if (reviewNative && rows.some(r => r.account)) {
+      title.textContent = "Eva Native access";
+      close.textContent = "Keep sharing off";
+      apply.hidden = true;
+      status.textContent = "Connected accounts start with sharing off.";
+      body.replaceChildren(note("Enabling an account lets Eva Native request its tools across projects. Review each account in Plugins."),
+        ...rows.map(row => {
+          const card = resultCard(row);
+          if (row.account) card.append(control("Review " + row.title, () => {
+            if (!active() || busy) return;
+            dialog.close();
+            reviewNative(row.id, row.account.id);
+          }));
+          return card;
+        }));
+      return;
+    }
     const ready = rows.filter((r) => r.tools && !r.shared);
     if (!ready.length) return finish();
     title.textContent = "Share with Chat";
@@ -295,7 +314,7 @@ function openSetup(options, available, refresh) {
     if (!active()) return;
     body.inert = busy = false;
     if (sharing) finish();
-    else if (retry && !retry.tools && rows.every((r) => !r.tools || r.shared)) finish();
+    else if (!reviewNative && retry && !retry.tools && rows.every((r) => !r.tools || r.shared)) finish();
     else showReview();
     body.scrollTop = 0;
     close.focus();

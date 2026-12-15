@@ -1,5 +1,6 @@
 // Runs list view and Run detail view (timeline, live steps, result, and checks).
 
+import { handleTemplateCommand, withTemplates } from "./template-picker.js";
 import {
   clear,
   currentActivity,
@@ -275,6 +276,7 @@ function buildNewRunPanel(newRun, { onChange, onSubmit, onCancel, onRetryLoad })
       on: {
         submit: (ev) => {
           ev.preventDefault();
+          if (handleTemplateCommand(form.querySelector("#new-run-task"), "Runs")) return;
           onSubmit();
         },
       },
@@ -308,7 +310,7 @@ function buildNewRunPanel(newRun, { onChange, onSubmit, onCancel, onRetryLoad })
       "div",
       { class: "field" },
       el("label", { class: "field-label", attrs: { for: "new-run-task" }, text: "Task" }),
-      el("textarea", {
+      withTemplates(el("textarea", {
         id: "new-run-task",
         rows: 4,
         value: newRun.task || "",
@@ -320,7 +322,7 @@ function buildNewRunPanel(newRun, { onChange, onSubmit, onCancel, onRetryLoad })
           ...(fieldErr("task") ? { "aria-describedby": "new-run-task-error" } : {}),
         },
         on: { input: (ev) => onChange("task", ev.target.value) },
-      }),
+      }), "Runs"),
       fieldErr("task") ? el("small", { class: "field-error", id: "new-run-task-error", text: fieldErr("task") }) : null,
     ),
     modeField,

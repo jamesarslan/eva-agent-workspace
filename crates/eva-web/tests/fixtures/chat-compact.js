@@ -82,6 +82,14 @@
     check(!writes.length && q("#chat-input").value === input.value, "draft changed or dispatched");
     check(!q("#chat-send-btn").disabled && hit(q("#chat-send-btn")), "send is unreachable");
     check(document.documentElement.scrollWidth <= innerWidth + 1, "horizontal overflow");
+    const long = "A longer draft with ten requirements and a full set of checks.\n".repeat(12);
+    input.value = long;
+    input.dispatchEvent(new Event("input", { bubbles:true }));
+    await frame();
+    const nav = q("#bottom-bar");
+    check(hit(q("#chat-send-btn")) && box(q("#chat-send-btn")).bottom <=
+      (nav?.getClientRects().length ? box(nav).top : innerHeight) + 1, "long draft covered Send");
+    check(!writes.length && q("#chat-input").value === long, "edited the long draft");
   } finally { window.fetch = real; }
   return "ok";
 })()

@@ -531,6 +531,10 @@ pub struct NeedsYouItem {
     pub created_at: String,
 }
 
+/// Wire-only choice for one new OMP session. Older daemons must reject the
+/// unfamiliar value instead of silently saving broader project defaults.
+pub(crate) const OMP_SESSION_TRUST: &str = "experienced_engineer_once";
+
 /// Request parameters for creating a Work Session.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct CreateWorkSessionRequest {
@@ -2389,7 +2393,22 @@ impl WorkSessionManager {
                 .map_err(|msg| WorkSessionError::bad_request("model_unavailable", msg))?;
         }
 
-        let trust_mode = match req.trust_mode.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let requested = req.trust_mode.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let session_only = requested == Some(OMP_SESSION_TRUST);
+        let trust_mode = match requested {
+            Some(OMP_SESSION_TRUST) => {
+                if req.harness.as_deref() != Some("omp")
+                    || req.cwd.is_some()
+                    || req.resume_session_id.is_some()
+                    || !project.as_ref().is_some_and(|p| req.project_id.as_ref() == Some(&p.id))
+                {
+                    return Err(WorkSessionError::bad_request(
+                        "invalid_trust_mode",
+                        "Choose OMP and a saved local project for hands-free work.",
+                    ));
+                }
+                TrustMode::ExperiencedEngineer
+            }
             Some(raw) => TrustMode::parse(raw)
                 .map_err(|m| WorkSessionError::bad_request("invalid_trust_mode", m))?,
             None => saved_profile
@@ -2581,6 +2600,7 @@ impl WorkSessionManager {
                 "text": format!("Starting {} session in {}", harness.as_str(), project_name),
                 "harness": harness.as_str(),
                 "trust_mode": trust_mode.as_str(),
+                "session_only": session_only,
                 "worktree": live.worktree,
                 "sandbox_enabled": live.sandbox_enabled,
                 "sandbox_backend": live.sandbox_backend,
@@ -2624,8 +2644,9 @@ impl WorkSessionManager {
                 .await?;
         }
 
-        // A failed launch must not replace the project's last working profile.
-        if let Some(ref pid) = project_id.filter(|_| live.is_live()) {
+        // A failed or one-session launch must not replace the project's last
+        // working profile. This session still records its actual trust mode.
+        if let Some(ref pid) = project_id.filter(|_| !session_only && live.is_live()) {
             let _ = db_save_profile(
                 &self.db,
                 &WorkSessionProfile {
@@ -5794,6 +5815,9 @@ mkdir -p "$DIR/state"
 ask_file() {
   printf '{"type":"extension_ui_request","id":"%s","method":"select","title":"Allow tool: %s\\nPath: ../%s","options":["Approve Directory: ../docs","Approve Once","Always approve","Deny"]}\n' "$1" "$2" "$3"
 }
+ask_step() {
+  printf '{"type":"extension_ui_request","id":"%s","method":"select","title":"Allow tool: %s\\n%s","options":["Approve Once","Deny"]}\n' "$1" "$2" "$3"
+}
 ok() {
   if [ -n "$2" ]; then
     printf '{"type":"response","id":"%s","success":true,"data":%s}\n' "$1" "$2"
@@ -5832,6 +5856,11 @@ while IFS= read -r line; do
           ok "$id"
           printf '%s\n' '{"type":"agent_start"}'
           ask_file write-1 write docs/notes.md ;;
+        routine-work)
+          [ "$EVA_STARTED_BY_EVA" = "1" ] || exit 9
+          ok "$id"
+          printf '%s\n' '{"type":"agent_start"}'
+          ask_step edit write 'Path: notes.md' ;;
         pause|watch-progress)
           ok "$id"
           printf '%s\n' '{"type":"agent_start"}'
@@ -5855,6 +5884,11 @@ while IFS= read -r line; do
     extension_ui_response)
       printf '%s\n' "$line" >> "$DIR/approval-replies"
       case "$id" in
+        edit) ask_step test bash 'Command: cargo test' ;;
+        test) ask_step publish bash 'Command: git push' ;;
+        publish) ask_step force bash 'Command: git push --force' ;;
+        force) ask_step after write 'Path: notes.md' ;;
+        after) printf '%s\n' '{"type":"agent_end","isTerminal":true}' ;;
         write-1) ask_file write-2 write docs/notes.md ;;
         write-2) ask_file read-1 read docs/notes.md ;;
         read-1) ask_file read-2 read docs/notes.md ;;
@@ -6954,6 +6988,66 @@ done
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn omp_hands_free_is_one_launch_keeps_project_trust_and_obeys_live_lowering() {
+        let home = TestHome::new("one-launch");
+        let (mgr, db, project) = test_manager(&home);
+        mgr.set_test_bin("omp", write_fake_omp(&home.0));
+        let mut req = omp_request(&project, Some("routine-work"));
+        req.trust_mode = Some(OMP_SESSION_TRUST.into());
+        assert!(matches!(mgr.create_session("owner", req.clone()).await, Err(WorkSessionError::Forbidden(_))));
+        assert!(db_get_profile(&db, &project).unwrap().is_none());
+        eva_worklevel::set(&db.data_dir(), WorkLevel::Balanced, eva_worklevel::SetFrom::Computer).unwrap();
+        for bad in [
+            json!({"harness":"omp","project_id":"example-project"}),
+            json!({"harness":"omp","cwd":home.0}),
+            json!({"harness":"omp","project_id":project,"resume_session_id":"unrelated"}),
+            json!({"harness":"omp","project_id":project,"machine":"other"}),
+            json!({"harness":"codex","project_id":project}),
+            json!({"project_id":project}),
+        ] {
+            let mut bad: CreateWorkSessionRequest = serde_json::from_value(bad).unwrap();
+            bad.trust_mode = Some(OMP_SESSION_TRUST.into());
+            assert!(matches!(mgr.create_session("owner", bad).await, Err(WorkSessionError::BadRequest { .. })));
+        }
+        assert!(!home.0.join("launches.log").exists());
+        let first = mgr.create_session("owner", omp_request(&project, None)).await.unwrap();
+        mgr.end_session("owner", &first.id).await.unwrap();
+        let saved = || db_get_profile(&db, &project).unwrap().unwrap();
+        let before = saved();
+        assert_eq!(before.trust_mode, "strict");
+        req.advisor = Some(false);
+        let session = mgr.create_session("owner", req).await.unwrap();
+        assert_eq!(session.trust_mode, "experienced_engineer");
+        assert_eq!(saved(), before);
+        let sid = &session.id;
+        let live = mgr.get_live(sid).unwrap();
+        let pending = || live.inner.lock().unwrap().pending_approvals.first().cloned();
+        wait_until("push confirmation", || pending().is_some()).await;
+        let push = pending().unwrap();
+        assert_eq!(push.request_id, "publish");
+        assert!(!push.irreversible && push.session_allow_key.is_none());
+        let events = all_events(&db, sid);
+        assert_eq!(events.iter().filter(|e| e.payload["state"] == "policy_auto_approved").count(), 2);
+        assert!(events.iter().any(|e| e.payload["session_only"] == true));
+        mgr.decide_approval("owner", sid, "publish", "deny").await.unwrap();
+        wait_until("force push confirmation", || pending().is_some()).await;
+        let force = pending().unwrap();
+        assert_eq!(force.request_id, "force");
+        assert!(force.irreversible && force.session_allow_key.is_none());
+        eva_worklevel::lower(&db.data_dir(), WorkLevel::Safe, eva_worklevel::SetFrom::App).unwrap();
+        mgr.decide_approval("owner", sid, "force", "deny").await.unwrap();
+        wait_until("strict after lowering", || pending().is_some()).await;
+        assert_eq!(pending().unwrap().request_id, "after");
+        mgr.decide_approval("owner", sid, "after", "deny").await.unwrap();
+        wait_until("stopped", || live.status() == "idle").await;
+        mgr.end_session("owner", sid).await.unwrap();
+        assert_eq!(saved(), before);
+        let launches = std::fs::read_to_string(home.0.join("launches.log")).unwrap();
+        assert!(launches.lines().all(|args| args.contains("--approval-mode always-ask")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn omp_session_grants_cover_immediate_repeats_and_only_send_one_shot_replies() {
         let home = TestHome::new("folder-grants");
         let (mgr, db, project_id) = test_manager(&home);
@@ -7124,6 +7218,7 @@ done
         let db = EvaDb::open(dir.join("eva.db")).unwrap();
         let slot = "lane:test-or-max";
         let rec = crate::local::SharedProviderRecord {
+            account_id: None,
             id: "test-or-max".into(),
             label: "OpenRouter Test".into(),
             provider: "openrouter".into(),

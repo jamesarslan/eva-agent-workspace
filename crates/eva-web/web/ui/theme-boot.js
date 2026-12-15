@@ -19,6 +19,15 @@
   }
   root.dataset.themeChoice = choice;
   root.dataset.theme = choice === "system" ? (dark ? "dark" : "light") : choice;
+  // Keep the palette independent of the light/dark switch and device changes.
+  var palette = "classic";
+  try {
+    var storedPalette = localStorage.getItem("eva.palette");
+    if (storedPalette === "ocean" || storedPalette === "paper") palette = storedPalette;
+  } catch (_err) {
+    palette = "classic";
+  }
+  root.dataset.palette = palette;
   var level = "chat";
   try {
     var storedLevel = localStorage.getItem("eva.level");

@@ -22,11 +22,12 @@
   const action = (root, label) => Array.from(root?.querySelectorAll("button") || [])
     .find(el => el.textContent === label && !el.disabled);
   await request("/api/preview/shared-model", {});
-  await request("/api/local/model-router/provider", {
+  const example = await request("/api/local/model-router/provider", {
     label: "Budget", provider: "openai_compat", model: "example/small",
-    base_url: "http://127.0.0.1:8080/v1", api_key: "", keyless: true,
-    reasoning_effort: "max", set_default: false, apply_to_all_agents: false,
+    reasoning_effort: "max", set_default: false,
   });
+  expect(example.preview && example.id, "missing example");
+  const accountId = "shared:" + example.id;
   const first = "Studio Router", other = "Budget";
   const writes = [], external = [];
   const original = window.fetch;
@@ -49,7 +50,7 @@
     await wait(() => action(row(first), "Make default") && row(other)?.textContent.includes("Default"), "refresh after switch");
     const defaults = (await connections()).default_harnesses;
     for (const agent of ["eva", "omp", "pi", "freehand"]) {
-      expect(defaults[agent]?.connection_id === "shared:budget", "default lost on " + agent);
+      expect(defaults[agent]?.connection_id === accountId, "default lost on " + agent);
     }
     action(row(first), "Remove").click();
     await wait(() => action(dialog(), "Cancel"), "review before removal");
@@ -62,7 +63,7 @@
     action(dialog(), "Remove").click();
     await wait(() => !dialog() && !row(first) && row(other)?.textContent.includes("Default"), "remove & refresh");
     const left = await connections();
-    expect(left.model_connections.length === 1 && left.default_harnesses.omp.connection_id === "shared:budget",
+    expect(left.model_connections.length === 1 && left.default_harnesses.omp.connection_id === accountId,
       "removed the active provider");
     expect(JSON.stringify(writes) === JSON.stringify([
       ["PUT", "/api/local/model-router/default"], ["DELETE", "/api/local/model-router/provider/studio-router"],

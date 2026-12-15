@@ -47,7 +47,7 @@ export function pluginGroups(plugins, grouped) {
     categories.get(title).push(plugin);
   }
   return [
-    ["Connected", saved.sort(byName)],
+    [saved.every(p => p.preview === true) ? "Saved examples" : "Connected", saved.sort(byName)],
     ["Quick picks", quick, recommended],
     ...[...categories].sort(([a], [b]) => a.localeCompare(b)),
   ].filter(([, rows]) => rows.length);

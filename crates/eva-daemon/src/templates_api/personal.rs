@@ -78,7 +78,7 @@ trait PersonalFiles {
         -> io::Result<()>;
 }
 
-pub(super) struct Local<'a>(pub(super) &'a Path);
+struct Local<'a>(&'a Path);
 
 impl PersonalFiles for Local<'_> {
     fn lookup(&self, id: &str) -> Option<LoadedTemplate> {
@@ -107,7 +107,7 @@ impl PersonalFiles for Local<'_> {
     ) -> io::Result<()> {
         let dir = user_templates_dir(self.0);
         if prior.is_none() && !dir.try_exists()? {
-            let mut builder = fs::DirBuilder::new();
+            let builder = &mut fs::DirBuilder::new();
             #[cfg(unix)]
             {
                 use std::os::unix::fs::DirBuilderExt;
@@ -206,9 +206,9 @@ fn apply(
             Err(_) => storage_error(),
         };
     };
-    let prepared = draft.prepare(&id, original.as_ref().map(|t| &t.template));
-    let Ok(template) = prepared else {
-        return invalid(prepared.unwrap_err());
+    let template = match draft.prepare(&id, original.as_ref().map(|t| &t.template)) {
+        Ok(t) => t,
+        Err(msg) => return invalid(msg),
     };
     let Ok(raw) = personal_toml(&template) else {
         return storage_error();

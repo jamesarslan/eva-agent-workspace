@@ -20,7 +20,7 @@ function description(row) {
   return hints.join(" · ");
 }
 
-export function openRouterPicker({ input, browse, select }) {
+export function openRouterPicker({ input, browse, select, example = false }) {
   const note = el("p", { class: "hint", attrs: { role: "status" }, hidden: true });
   const control = el("div", { class: "catalog-picker" }, note);
   let rows = [];
@@ -64,12 +64,14 @@ export function openRouterPicker({ input, browse, select }) {
     return ok;
   }
 
+  // Clear a pasted key or invalid link before the shared draft handler
+  // can restore a previous, valid model and make the mistake easy to miss.
   input.addEventListener("input", ev => {
     input.setCustomValidity("");
     if (/^sk-/i.test(input.value.trim()) ||
         (/^https?:/i.test(input.value.trim()) && (ev.inputType !== "insertText" || ev.data?.length > 1))) parse();
     else showInfo();
-  });
+  }, true);
   input.addEventListener("change", () => { if (input.value.trim()) parse(); });
 
   if (browse) {
@@ -137,7 +139,7 @@ export function openRouterPicker({ input, browse, select }) {
       toggle(true);
     });
     control.append(el("div", { class: "actions" }, button,
-      el("span", { class: "hint", text: "Public OpenRouter list · no key sent" })), panel);
+      el("span", { class: "hint", text: example ? "Example models only" : "Public OpenRouter list · no key sent" })), panel);
   }
   return { control, parse };
 }

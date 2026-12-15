@@ -61,7 +61,7 @@
 
 /* General preferences apply only to the current browser. */
 .settings-cat-pane [data-settings-category="general"] .hint { margin: 0; }
-.settings-cat-pane [data-settings-category="general"] .segmented {
+.settings-cat-pane [data-settings-category="general"] :is(.segmented, .settings-palettes) {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   width: min(100%, 19rem);
@@ -73,6 +73,35 @@
   font-size: var(--text-base);
 }
 .settings-cat-pane .seg-btn:focus-visible { z-index: 2; }
+.settings-palettes {
+  gap: var(--space-2);
+  margin-top: var(--space-4);
+}
+.settings-palettes .btn {
+  padding-inline: var(--space-2);
+  min-height: 40px;
+  font-size: var(--text-base);
+  color: var(--text-muted);
+}
+.settings-palettes .btn[aria-pressed="true"] {
+  color: var(--text);
+  border-color: var(--accent);
+  background: var(--surface);
+}
+.settings-swatch {
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  color: var(--on-accent);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-strong);
+}
+#settings-palette-classic .settings-swatch { background: var(--classic); }
+#settings-palette-ocean .settings-swatch { background: var(--ocean); }
+#settings-palette-paper .settings-swatch { background: var(--paper); }
+.settings-palettes [aria-pressed="true"] .settings-swatch::before { content: "✓"; }
 .settings-cat-pane .settings-setup-row, .settings-cat-pane .offline-caption {
   display: flex;
   align-items: center;
@@ -101,6 +130,8 @@
   }
   .settings-cat-pane [data-settings-category="general"]:has(.segmented) .panel-body { display: contents; }
   .settings-cat-pane [data-settings-category="general"] .segmented { grid-column: 2; grid-row: 1 / span 2; }
+  #settings-appearance-panel .segmented { grid-row: 1; }
+  #settings-appearance-panel .settings-palettes { grid-column: 2; grid-row: 2; }
 }
 
 /* Chat and Work keep their separate defaults. */
@@ -177,7 +208,9 @@
 
 @media (max-width: 999px) {
   .settings-view .settings-shell { gap: var(--space-7); }
-  .settings-cat-pane [data-settings-category="general"] .segmented + .hint { margin-top: var(--space-4); }
+  .settings-cat-pane [data-settings-category="general"] :is(.segmented, .settings-palettes) + .hint {
+    margin-top: var(--space-4);
+  }
 }
 @media (max-width: 860px) {
   .settings-view .settings-shell { grid-template-columns: minmax(0, 1fr); }
@@ -209,5 +242,5 @@
   .settings-cat-pane :is(select, textarea, input[type="text"], input[type="search"]) { font-size: 16px; }
   .settings-cat-pane .settings-setup-row, .settings-cat-pane .offline-caption { flex-wrap: wrap; gap: var(--space-2); }
   .settings-cat-pane .memory-entry-actions { margin-left: 0; }
-  .settings-cat-pane [data-settings-category="general"] .segmented { width: 100%; }
+  .settings-cat-pane [data-settings-category="general"] :is(.segmented, .settings-palettes) { width: 100%; }
 }

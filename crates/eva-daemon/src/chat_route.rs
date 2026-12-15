@@ -55,6 +55,7 @@ impl ChatPlugins {
 pub(crate) struct Route {
     pub(crate) selected: Option<Arc<Selected>>,
     api: Option<Arc<crate::model_connections::Bridge>>,
+    messenger: bool,
     implicit: bool,
     confirm_history: bool,
     plugins: Option<ChatPlugins>,
@@ -62,6 +63,8 @@ pub(crate) struct Route {
 }
 
 impl Route {
+    pub(crate) fn folder(&self) -> Option<&str> { self.expected_project_id.as_deref() }
+    pub(crate) fn messenger(&self) -> bool { self.messenger }
     pub(crate) fn profile(&self) -> Option<&str> {
         self.selected.as_ref().map(|s| s.id()).or_else(|| self.api.as_ref().map(|b| b.id()))
     }
@@ -113,6 +116,48 @@ pub(crate) async fn prepare(
         (choice, engine)
     };
     crate::work_sessions_api::check_owner(&st.cfg, headers)?;
+    resolve(st, choice, engine, implicit).await
+}
+
+/// Already authenticated via the desktop-paired messaging connection. No account
+/// IDs, tool selections or history handoff switches come from the messenger.
+pub(crate) async fn channel(
+    st: &AppState,
+    engine: ChatEngine,
+    project: &str,
+) -> Result<Route, ()> {
+    let harness = match engine {
+        ChatEngine::Harness | ChatEngine::Classic => "eva",
+        ChatEngine::Omp => "omp",
+        ChatEngine::Pi => "pi",
+        _ => return Err(()),
+    };
+    let preferred = crate::agent_profiles::preferred_for(&st.db, engine.as_str()).map_err(|_| ())?;
+    let profile_id = if let Some(id) = preferred {
+        id
+    } else {
+        crate::local::checked_provider_default(&st.db, harness).map_err(|_| ())?
+            .map(|r| r.connection_id()).unwrap_or_else(|| "default".into())
+    };
+    let choice = Choice {
+        agent: engine.as_str().into(),
+        profile_id,
+        confirm_history: false,
+        plugins: Some(ChatPlugins::Accounts(Vec::new())),
+        expected_project_id: Some(project.into()),
+    };
+    let mut route = resolve(st, choice, engine, false).await.map_err(|_| ())?.ok_or(())?;
+    route.messenger = true;
+    Ok(route)
+}
+
+async fn resolve(
+    st: &AppState,
+    choice: Choice,
+    engine: ChatEngine,
+    implicit: bool,
+) -> Result<Option<Route>, Response> {
+    let invalid = || rejected(StatusCode::BAD_REQUEST, "Choose the agent and account for this message.");
     if choice.agent != engine.as_str() || choice.plugins.as_ref().is_some_and(|p| !p.valid()) {
         return Err(invalid());
     }
@@ -136,6 +181,7 @@ pub(crate) async fn prepare(
         bridge.chat_bin = chat_bin;
         return Ok(Some(Route {
             selected: None,
+            messenger: false,
             api: Some(Arc::new(bridge)),
             implicit,
             plugins: choice.plugins,
@@ -174,6 +220,7 @@ pub(crate) async fn prepare(
     };
     Ok(Some(Route {
         selected,
+        messenger: false,
         api: None,
         implicit,
         plugins: choice.plugins,
@@ -233,8 +280,8 @@ pub(crate) fn history(
         Some(ChatPlugins::Accounts(ids)) => {
             // Moving a chat does not change its latest message ID. Check the
             // reviewed folder under the same lock as the claim and any move.
-            if !ids.is_empty() && matches!(engine, ChatEngine::Codex | ChatEngine::Claude) {
-                let expected = route.and_then(|r| r.expected_project_id.as_deref());
+            let expected = route.and_then(|r| r.expected_project_id.as_deref());
+            if expected.is_some() || (!ids.is_empty() && matches!(engine, ChatEngine::Codex | ChatEngine::Claude)) {
                 let matches = if thread.is_empty() {
                     expected.unwrap_or_default().is_empty()
                 } else {

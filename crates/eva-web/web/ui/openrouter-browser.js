@@ -88,8 +88,8 @@ export function openRouterApproval({ url, shared, secret, submit, complete }) {
     submit.textContent = "Complete sign-in";
     secret.required = !auto;
     help.textContent = auto
-      ? "Leave Eva open. Approve on OpenRouter to connect."
-      : "After approval, paste the code here within 10 minutes.";
+      ? "Leave Eva open. Check the account and limit on OpenRouter before approving."
+      : "Check the account and limit on OpenRouter. Paste only its approval code here within 10 minutes.";
     updateLink();
   }
   if (local) box.append(method);

@@ -45,7 +45,7 @@ fn host(confirm_history: bool) -> Route {
     Route {
         selected: None,
         api: None,
-        implicit: false, plugins: None,
+        messenger: false, implicit: false, plugins: None,
         expected_project_id: None,
         confirm_history,
     }
@@ -360,7 +360,7 @@ echo '{"type":"agent_end","messages":[{"role":"assistant","provider":"openai-cod
         let select = |id: &'static str| {
             let result = agent_profiles::acquire(&cfg, db, id, "pi", Some(bin.clone()));
             async move {
-                Route { expected_project_id: None, api: None, implicit: false, plugins: None, selected: Some(result.await.unwrap()), confirm_history: false }
+                Route { expected_project_id: None, api: None, messenger: false, implicit: false, plugins: None, selected: Some(result.await.unwrap()), confirm_history: false }
             }
         };
         let initial = select(first).await;
@@ -398,6 +398,38 @@ echo '{"type":"agent_end","messages":[{"role":"assistant","provider":"openai-cod
     }
 
     #[tokio::test]
+    async fn pi_plan_chat_requires_the_pinned_provider_even_when_model_names_match() {
+        for provider in ["xai", "kimi-coding"] {
+            let f = Fixture::new();
+            let db = &f.db;
+            let id = "vp_55555555555555555555555555555555";
+            let cfg = EvaConfig::default();
+            agent_profiles::seed_test(db, id, "pi", provider, id);
+            let conn = db.open_conn().unwrap();
+            conn.execute("UPDATE agent_profiles SET pi_provider=?1 WHERE id=?2", params![provider,id]).unwrap();
+            conn.execute("INSERT INTO agent_choices(id,model) VALUES(?1,'sample')", [id]).unwrap();
+            let script = PI.replace("openai-codex", provider);
+            for matched in [true, false] {
+                let cli = if matched { script.clone() } else {
+                    script.replace(&format!(r#""provider":"{provider}","model""#), r#""provider":"openai-codex","model""#)
+                };
+                let selected = agent_profiles::acquire(&cfg, db, id, "pi", Some(helper(&f,"pi",&cli))).await.unwrap();
+                let route = Route {
+                    expected_project_id: None, api: None, messenger: false, implicit: false,
+                    plugins: None, selected: Some(selected), confirm_history: false,
+                };
+                let result = turn(&f, ChatEngine::Pi, route, "Test prompt").await;
+                if matched {
+                    assert_eq!(result.unwrap(), "Verified reply.");
+                } else {
+                    assert!(result.is_err());
+                }
+            }
+            assert_eq!(db.list_messages("eva", 32).unwrap().iter().filter(|m| m.sender == "assistant").count(), 1);
+        }
+    }
+
+    #[tokio::test]
     async fn pinned_chat_continues_with_recent_messages_but_never_partially_hands_off() {
         let f = Fixture::new();
         let db = &f.db;
@@ -408,7 +440,7 @@ echo '{"type":"agent_end","messages":[{"role":"assistant","provider":"openai-cod
         ).await.unwrap();
         let route = Route {
             expected_project_id: None,
-            api: None, implicit: false, plugins: None, selected: Some(selected), confirm_history: false,
+            api: None, messenger: false, implicit: false, plugins: None, selected: Some(selected), confirm_history: false,
         };
         let conn = db.open_conn().unwrap();
         for i in 0..=MAX_MESSAGES / 2 {
@@ -475,7 +507,7 @@ echo '{"type":"agent_end","messages":[{"role":"assistant","provider":"openai-cod
         let initial = Route {
             expected_project_id: None,
             api: None,
-            implicit: false, plugins: None,
+            messenger: false, implicit: false, plugins: None,
             selected: Some(
                 agent_profiles::acquire(&cfg, db, first, "omp", Some(omp.clone()))
                     .await
@@ -486,7 +518,7 @@ echo '{"type":"agent_end","messages":[{"role":"assistant","provider":"openai-cod
         let mut next = Route {
             expected_project_id: None,
             api: None,
-            implicit: false, plugins: None,
+            messenger: false, implicit: false, plugins: None,
             selected: Some(
                 agent_profiles::acquire(&cfg, db, second, "codex", Some(codex))
                     .await

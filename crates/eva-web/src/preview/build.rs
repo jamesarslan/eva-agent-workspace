@@ -1,8 +1,8 @@
 //! Preview answers for Build and harness connections: `/api/local/proofs`,
-//! `/api/local/freehand/connection`, `/api/local/freehand/callback-relay`.
+//! `/api/local/freehand/connection`. The preview never accepts sign-in callbacks.
 //!
 //! All fixture data is neutral (`demo-repo`, `web-app`, `api-service`, `/home/user`,
-//! `127.0.0.1`). Callback URL query strings are validated and never echoed or logged.
+//! `127.0.0.1`). Callback bodies are rejected without parsing or echoing them.
 
 use std::io;
 use std::net::TcpStream;
@@ -49,7 +49,6 @@ impl MockConnection {
 pub(crate) struct BuildPreview {
     proofs: Vec<Value>,
     connections: Vec<MockConnection>,
-    chatgpt_signed_in: bool,
 }
 
 impl BuildPreview {
@@ -75,7 +74,7 @@ impl BuildPreview {
                 auth_kind: "google".to_string(),
                 active: true,
                 ready: true,
-                detail: "Signed in with Google application credentials.".to_string(),
+                detail: "Example Vertex AI connection.".to_string(),
             },
             MockConnection {
                 id: "chatgpt".to_string(),
@@ -85,7 +84,7 @@ impl BuildPreview {
                 auth_kind: "chatgpt".to_string(),
                 active: false,
                 ready: false,
-                detail: "Sign in to ChatGPT in FreeHand first.".to_string(),
+                detail: "Example only. ChatGPT sign-in is unavailable in this preview.".to_string(),
             },
             MockConnection {
                 id: "anthropic".to_string(),
@@ -95,7 +94,7 @@ impl BuildPreview {
                 auth_kind: "api_key".to_string(),
                 active: false,
                 ready: false,
-                detail: "No API key is set for this connection.".to_string(),
+                detail: "Example only. This preview does not use API keys.".to_string(),
             },
             MockConnection {
                 id: "local".to_string(),
@@ -105,13 +104,12 @@ impl BuildPreview {
                 auth_kind: "none".to_string(),
                 active: false,
                 ready: true,
-                detail: "Uses the local model server at 127.0.0.1:8080.".to_string(),
+                detail: "Example local model server.".to_string(),
             },
         ];
         Self {
             proofs,
             connections,
-            chatgpt_signed_in: false,
         }
     }
 }
@@ -124,7 +122,8 @@ impl BuildPreview {
             "active_connection": active.map(|c| c.id.clone()),
             "active_connection_name": active.map(|c| c.name.clone()),
             "active_is_chatgpt": active.is_some_and(MockConnection::uses_chatgpt_plan),
-            "chatgpt_signed_in": self.chatgpt_signed_in,
+            "chatgpt_signed_in": false,
+            "sign_in_preview": true,
             "connections": self.connections.iter().map(MockConnection::to_json).collect::<Vec<Value>>(),
         })
     }
@@ -273,52 +272,6 @@ fn match_connection_index(connections: &[MockConnection], raw: &str) -> Option<u
     connections.iter().position(|c| c.id == canonical)
 }
 
-/// Validates a FreeHand remote OAuth callback URL (`http://127.0.0.1:<port>/auth/callback?code=...&state=...`).
-/// Rejects non-loopback hosts, userinfo, fragments, wrong paths, or missing query params.
-fn validate_loopback_callback_url(raw: &str) -> Result<u16, &'static str> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("Paste the http://127.0.0.1:<port>/auth/callback?... address from your browser.");
-    }
-    if trimmed.contains('#') || trimmed.bytes().any(|b| b.is_ascii_control() || b == b' ') {
-        return Err("Callback address must be a plain http://127.0.0.1:<port>/auth/callback?... URL without spaces or fragments.");
-    }
-    let Some(rest) = trimmed.strip_prefix("http://127.0.0.1:") else {
-        return Err("Callback address must start with http://127.0.0.1:<port>/auth/callback?.");
-    };
-    let Some((port_str, path_and_query)) = rest.split_once('/') else {
-        return Err("Callback address must use the /auth/callback path.");
-    };
-    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
-        return Err("Callback address must include a numeric port on 127.0.0.1.");
-    }
-    let port: u16 = port_str
-        .parse()
-        .ok()
-        .filter(|&p| p >= 1)
-        .ok_or("Callback port must be between 1 and 65535.")?;
-    let Some((path, query)) = path_and_query.split_once('?') else {
-        return Err("Callback address must include the query string from sign-in.");
-    };
-    if path != "auth/callback" {
-        return Err("Callback path must be /auth/callback.");
-    }
-    let mut has_code = false;
-    let mut has_state = false;
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if k == "code" && !v.is_empty() {
-                has_code = true;
-            } else if k == "state" && !v.is_empty() {
-                has_state = true;
-            }
-        }
-    }
-    if !has_code || !has_state {
-        return Err("Callback address must include both code and state parameters.");
-    }
-    Ok(port)
-}
 
 /// Answers Build routes. Returns `Ok(true)` when the request was handled.
 pub(crate) fn handle(
@@ -395,13 +348,8 @@ pub(crate) fn handle(
             st.connections[idx].model = m;
         }
         let active = st.connections[idx].clone();
-        let signed_in = st.chatgpt_signed_in;
         let connections_json: Vec<Value> = st.connections.iter().map(MockConnection::to_json).collect();
-        let message = if active.provider == "openai-responses" && !signed_in {
-            format!("Switched FreeHand to {}. Sign in to ChatGPT to finish setup.", active.name)
-        } else {
-            format!("Switched FreeHand to {} ({}).", active.name, active.model)
-        };
+        let message = format!("Selected the {} example. No account was contacted.", active.name);
         write_json(
             stream,
             "200 OK",
@@ -410,7 +358,7 @@ pub(crate) fn handle(
                 "active_connection": active.id,
                 "provider": active.provider,
                 "model": active.model,
-                "chatgpt_signed_in": signed_in,
+                "chatgpt_signed_in": false,
                 "message": message,
                 "status_line": message,
                 "connections": connections_json,
@@ -420,41 +368,11 @@ pub(crate) fn handle(
         return Ok(true);
     }
 
-    if path == "/api/local/freehand/callback-relay" && method == "POST" {
-        let input = body_json(body);
-        let raw_url = input["url"]
-            .as_str()
-            .or_else(|| input["callback_url"].as_str())
-            .unwrap_or("");
-        if let Err(msg) = validate_loopback_callback_url(raw_url) {
-            write_json(
-                stream,
-                "400 Bad Request",
-                &json!({
-                    "error": msg,
-                    "code": "invalid_callback_url"
-                }),
-                false,
-            )?;
-            return Ok(true);
-        }
-        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-        st.chatgpt_signed_in = true;
-        if let Some(chatgpt) = st.connections.iter_mut().find(|c| c.id == "chatgpt") {
-            chatgpt.ready = true;
-            chatgpt.detail = "Signed in with ChatGPT.".to_string();
-        }
-        let connections_json: Vec<Value> = st.connections.iter().map(MockConnection::to_json).collect();
+    if method == "POST" && matches!(path, "/api/local/freehand/callback-relay" | "/api/local/oauth/relay-callback") {
         write_json(
             stream,
-            "200 OK",
-            &json!({
-                "ok": true,
-                "status": 200,
-                "message": "Delivered callback to local FreeHand sign-in listener.",
-                "chatgpt_signed_in": true,
-                "connections": connections_json,
-            }),
+            "403 Forbidden",
+            &json!({ "ok": false, "code": "preview_only", "error": "Sign-in callbacks are disabled in this preview." }),
             false,
         )?;
         return Ok(true);

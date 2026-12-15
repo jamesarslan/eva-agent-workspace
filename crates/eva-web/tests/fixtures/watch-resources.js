@@ -293,6 +293,44 @@
     }
     renderFactories(host, { ...build, machine: "paired" });
     check(!$(".watch-view") && host.textContent.includes("local projects"), "paired device used local Work");
+    hub.projects = [];
+    renderWatch(host, {}, {});
+    await wait(() => $(".wf-first-project:not([hidden])"), "first project guidance");
+    check(!$(".wf-bar .custom-select").offsetWidth && $('.wf-first-project a[href="#/work"]') &&
+      $('.wf-first-project a[href="#/watch-factory?view=automation&demo=1"]') && !$(".wf-status").textContent,
+      "first visit repeated disabled controls");
+    hub.projects = [second];
+    refresh();
+    await wait(() => $(".wf-first-project[hidden]") && $(".wf-bar .custom-select").offsetWidth && rows().length,
+      "no sessions after adding a project");
+    // Enter Watch directly, not through an existing link. A deliberate selection
+    // should survive reload and an Automation round trip, even if an earlier
+    // session still sorts first. Do not copy transcript or process identifiers.
+    hub.projects = [project, second];
+    reading = snapshot;
+    const visit = hash => {
+      stopWatch();
+      window.history.replaceState(null, "", hash);
+      renderWatch(host, Object.fromEntries(new URLSearchParams(hash.split("?")[1])), {});
+    };
+    for (const hash of ["#/watch-factory", "#/watch-factory?project=p"]) {
+      visit(hash);
+      await wait(() => $('.wf-inspector a[href="#/work/s/one"]'), "first sorted agent");
+      $('.wf-row[data-row="Work:two"]').click();
+      await wait(() => $('.wf-inspector a[href="#/work/s/two"]'), "explicit agent");
+      const selected = "#/watch-factory?project=p&session=two";
+      check(location.hash === selected, "ordinary selection would reload the first agent");
+      visit(location.hash);
+      await wait(() => $('.wf-inspector a[href="#/work/s/two"]'), "lost selection on reload");
+      const destination = $(".wf-nav a.wf-automation").hash;
+      check(!destination.includes("demo/") && !destination.includes("PID") && !destination.includes("archive"),
+        "non-session detail in URL");
+      visit(destination);
+      check($(".wf-nav a.wf-sessions").hash === selected, "return route lost the chosen project or agent");
+      visit($(".wf-nav a.wf-sessions").hash);
+      await wait(() => $('.wf-inspector a[href="#/work/s/two"]'), "changed agent after Automation");
+    }
+    window.history.replaceState(null, "", address);
     check(!writes && !previews, "unexpected external action or preview");
     return "ok";
   } finally {

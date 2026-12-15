@@ -32,6 +32,43 @@ If installation fails, Eva leaves the new account unsaved. Check the prerequisit
 - **Broken installation** — Choose **Repair installation → Reinstall adapter**. If Eva detects a missing file, choose **Install adapter** instead. Eva downloads a fresh copy, checks that it starts and switches only after success. It keeps one previous copy for running sessions. Reinstalling leaves all accounts and permissions unchanged.
 - **Check the result** — Select **Test connection**. It lists tools without installing or repairing an Eva-managed copy.
 
+## DeepSeek Computer Use (beta)
+
+Open Eva directly on the Mac or Windows PC running it. Set up **Plugins → DeepSeek Computer Use** first. An action can open the named app.
+
+### Ask a model for one action
+
+1. In the **Eva** assistant, use **Chat** mode, **Eva Native** and a saved local or API model that supports function calls. Choose a project without sandboxing or no project.
+2. Enter `/desktop ask How many windows does Calculator have?` or `/desktop ask Please bring Visual Studio Code forward.` Include the exact app name in your question.
+3. **Ask model** sends the question and usual Chat context to the selected account. For this message alone, the model can propose one window count or activation. A model without tool support may only answer in text.
+4. Check the proposed action, app and destination. Choose **Decline** or **Request approval**. To proceed, confirm once more in the desktop prompt. Eva returns the count or dispatch result to the same model for its answer. A dispatch means the request was sent. Check the app to verify focus.
+
+The model can use the normal read-only Chat context. This turn excludes other plugins and job actions. The question, tool result and reply can remain in chat history. Eva saves no permission. The review expires after two minutes. **Stop waiting** closes a pending review. It cannot undo an action already approved.
+
+Only the initiating local browser tab receives the review. Phones, messaging channels, Work and other agents cannot request desktop actions. This tool never shares screenshots or window titles, and it accepts no keystrokes or scripts.
+
+### Keep the result local
+
+With any agent, even without a model, enter `/desktop` to choose an app or type a shortcut.
+
+| Type in Chat | Review |
+| --- | --- |
+| `/desktop count Calculator` | Count Calculator’s open windows. |
+| `/desktop front Visual Studio Code` | Ask to bring Visual Studio Code forward. |
+
+Use the exact display name without a path or extension. The action names `count_windows` and `activate` also work. Choose **Request approval** and confirm once on the desktop. Escape keeps a typed action in your draft.
+
+The result stays in this Chat tab until you dismiss it, change chats or leave the page. **Add to draft** copies a plain-text summary into an empty message. To share it with a model, choose **Send**.
+
+### Set up Computer Use
+
+1. Use macOS 14 or later or an unlocked x64 Windows desktop. Install Node.js with npm (24.22.3 or later in the 24 series, or 26.13.1 or later). On Mac, **DSH Computer Use.app** may need Accessibility and Screen Recording in Privacy & Security.
+2. Choose **Review installation → Install**. Allow 2 GiB free. The private copy used about 740 MiB on Mac. Eva downloads [DeepSeek Harness 0.3.0-rc.2](https://www.npmjs.com/package/@deepseek-ai/dsh/v/0.3.0-rc.2) with locked npm dependencies and install scripts disabled. Your global packages stay unchanged.
+3. **Check tools** verifies the [official MCP profile](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/computer-use/cua-mcp/README.md) offline. It lists the tools and reads the API reference without opening an app.
+4. Enter an exact app name such as `Calculator`. Choose **Count windows** or **Bring to front**, review the action and request approval. DeepSeek asks for broad control of that app and may launch it. Deny unexpected prompts on the desktop.
+
+Each request starts a fresh profile and closes it afterward. Eva returns only a count or dispatch result. **Setup and permissions** lets you repair or remove the private copy. Manage system permissions separately.
+
 ## Listing accounts and the catalogue
 
 List the plugin accounts you have already added:
@@ -160,6 +197,8 @@ eva plugins disable work freehand
 ```
 
 ## Managing plugins in the web interface
+
+If you see **Preview only**, use an **Example name** and choose **Add example**. You can try sharing and permissions without signing in or contacting any service. The examples stay in the preview server’s memory. Use the installed app to connect a real account.
 
 Open **Plugins**. Choose a service under **Quick setup** or search the catalogue. When connecting from a phone, install dependencies on the computer running Eva. Follow the links beside the missing program and choose **Check again**. If the program still isn’t detected after a change to `PATH`, restart Eva.
 

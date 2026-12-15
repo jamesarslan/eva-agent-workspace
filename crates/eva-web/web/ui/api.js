@@ -479,6 +479,8 @@ function dispatchSseBlock(block, handlers) {
     handlers.onQuestions(payload);
   } else if (eventName === "todo" && handlers.onTodo) {
     handlers.onTodo(payload);
+  } else if (eventName === "desktop_request" && handlers.onDesktopRequest) {
+    handlers.onDesktopRequest(payload);
   } else if (eventName === "reply") {
     return { type: "reply", payload };
   } else if (eventName === "error") {
@@ -490,11 +492,17 @@ function dispatchSseBlock(block, handlers) {
 export async function streamChat(
   dotId = "eva",
   { message, thread_id = "", chat_mode = "", chat_engine = "", latest_message_id = null, route = null },
-  { onActivity, onStatus, onChunk, onQuestions, onTodo, signal } = {},
+  { onActivity, onStatus, onChunk, onQuestions, onTodo, onDesktopRequest, signal } = {},
 ) {
   const base = "/api/dots/" + encodeURIComponent(dotId);
   const revision = sessionRevision;
   const guard = latest_message_id == null ? null : { "X-Eva-Latest-Message-Id": String(latest_message_id) };
+  if (onDesktopRequest) {
+    if (!guard || route?.agent !== "harness" || chat_engine !== "harness" || chat_mode !== "chat" || dotId !== "eva") {
+      throw new ApiError("Review this desktop request in Eva Native.", { code: "local_desktop" });
+    }
+    guard["X-Eva-Local-Desktop"] = "review";
+  }
   const headers = buildHeaders({ accept: "text/event-stream", hasBody: true, extra: guard });
   const reqBody = { message, thread_id, notices: "separate" };
   if (route) reqBody.route = route;
@@ -505,6 +513,7 @@ export async function streamChat(
   try {
     response = await fetch(base + (route ? "/chat/routed/stream" : "/chat/stream"), {
       method: "POST",
+      ...(onDesktopRequest ? { redirect: "error" } : {}),
       headers,
       body: JSON.stringify(reqBody),
       signal,
@@ -569,7 +578,7 @@ export async function streamChat(
       while (sepIdx !== -1) {
         const block = buffer.slice(0, sepIdx);
         buffer = buffer.slice(sepIdx + 2);
-        const result = dispatchSseBlock(block, { onActivity, onStatus, onChunk, onQuestions, onTodo });
+        const result = dispatchSseBlock(block, { onActivity, onStatus, onChunk, onQuestions, onTodo, onDesktopRequest });
         if (result && result.type === "error") {
           const msg =
             result.payload && typeof result.payload.error === "string"
@@ -584,7 +593,7 @@ export async function streamChat(
       }
     }
     if (buffer.trim()) {
-      const result = dispatchSseBlock(buffer, { onActivity, onStatus, onChunk, onQuestions, onTodo });
+      const result = dispatchSseBlock(buffer, { onActivity, onStatus, onChunk, onQuestions, onTodo, onDesktopRequest });
       if (result && result.type === "error") {
         const msg =
           result.payload && typeof result.payload.error === "string"
@@ -1057,10 +1066,24 @@ export function fetchLocalTemplate(id) {
   return request("/api/local/templates/" + encodeURIComponent(id));
 }
 
-export function renderLocalTemplate(id, values = {}) {
+export function renderLocalTemplate(id, values = {}, revision) {
   return request("/api/local/templates/" + encodeURIComponent(id) + "/render", {
     method: "POST",
-    body: { values: values && typeof values === "object" ? values : {} },
+    redirect: "error",
+    body: { values: values && typeof values === "object" ? values : {}, revision },
+  });
+}
+
+export function saveLocalTemplate(id, fields) {
+  const suffix = id ? "/" + encodeURIComponent(id) : "";
+  return request("/api/local/templates" + suffix, {
+    method: id ? "PUT" : "POST", redirect: "error", body: fields,
+  });
+}
+
+export function deleteLocalTemplate(id, revision) {
+  return request("/api/local/templates/" + encodeURIComponent(id), {
+    method: "DELETE", redirect: "error", body: { revision },
   });
 }
 
@@ -1370,6 +1393,14 @@ export const completeModelConnection = (requestId, code) =>
   connectionPost("/complete", { request_id: requestId, code });
 export const cancelModelConnection = (requestId) => connectionPost("/cancel", { request_id: requestId });
 
+// Only the isolated preview serves this path. Keep it separate from OAuth
+// and allow only the public fields reviewed in the example dialog.
+export function addOpenRouterExample(label, { model, reasoning_effort, set_default }) {
+  return request("/api/preview/openrouter-account", {
+    method: "POST", redirect: "error", body: { label, model, reasoning_effort, set_default },
+  });
+}
+
 export function fetchWorkSessions({ signal, activity = false } = {}) {
   return request("/api/local/work-sessions" + (activity ? "?activity=true" : ""), { signal });
 }
@@ -1616,6 +1647,15 @@ export function addModelRouterProvider(body) {
     method: "POST",
     redirect: "error",
     body,
+  });
+}
+
+// A model inherits its account's connection. Never send provider settings here.
+export function addAccountModel(id, { label, model, reasoning_effort }) {
+  return request("/api/local/model-router/provider/" + encodeURIComponent(id) + "/models", {
+    method: "POST",
+    redirect: "error",
+    body: { label, model, reasoning_effort },
   });
 }
 

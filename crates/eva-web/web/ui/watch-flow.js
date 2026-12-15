@@ -2,7 +2,7 @@
 // execution. A Work exchange is scoped to the already-open session's events.
 // No import from the API, no clock and no linkage by title, folder or model.
 import { currentActivity, formatClockTime, formatDuration, friendlyWorkerName,
-  heldBackReason, isHeldBack, runPaused, runQueued, runStageState, runStateLabel } from "./dom.js";
+  heldBackReason, isHeldBack, runPaused, runQueued, runStageState, runStateLabel, shortRunTitle } from "./dom.js";
 import { handoff } from "./watch-sources.js";
 
 const rows = value => Array.isArray(value) ? value.filter(row => row && typeof row === "object") : [];
@@ -25,21 +25,24 @@ export function stagedFlow(run) {
   const active = !held && !stopped && run.state === "running";
   const activity = held ? heldBackReason(run) : currentActivity(run);
   const nodes = [], links = [], events = [];
-  for (const step of rows(run.timeline)) {
+  const steps = rows(run.timeline);
+  if (steps.length !== run.timeline?.length) steps.length = 0;
+  for (const step of steps) {
     const id = "step-" + nodes.length;
     const raw = runStageState(run, step.state);
-    const state = held && raw === "failed" ? "blocked" : labels.has(raw) ? raw : "unknown";
+    const stale = (raw === "running" && !active) || (raw === "waiting" && (held || run.state !== "waiting"));
+    const state = held && raw === "failed" ? "blocked" : !stale && labels.has(raw) ? raw : "unknown";
     const title = text(step.title) || text(step.id) || "Stage";
     const known = !["pending", "unknown", "queued", "paused"].includes(state);
     const stamp = known ? clock(step.finished_at) || clock(step.started_at) : "";
     const elapsed = known ? formatDuration(step.seconds) : "";
-    const details = state === "blocked" ? activity : raw !== step.state ? "" : text(step.detail);
+    const details = state === "blocked" ? activity : known ? text(step.detail) : "";
     const current = step.id && run.stage?.id === step.id;
-    const note = details || (current ? activity : "");
+    const note = current && ["waiting", "paused", "queued", "running"].includes(state) ? activity || details : details;
     const worker = known ? friendlyWorkerName(step.model) : "";
     if (nodes.length) links.push({ from: nodes.at(-1).id, to: id });
     nodes.push({ id, title, symbol: step.id, state, elapsed, worker, note,
-      metadata: known ? join(step.started_at && formatClockTime(step.started_at),
+      metadata: known ? join(step.started_at && ("Started " + formatClockTime(step.started_at)),
         step.finished_at && ("Ended " + formatClockTime(step.finished_at))) : "" });
     if (state !== "pending" && state !== "unknown") {
       events.push({ id, stamp, label: title, text: join(phase(state), elapsed, details) });
@@ -54,8 +57,9 @@ export function stagedFlow(run) {
     }
   }
   return {
-    kind: "run", title: run.title || run.id, caption: join(runStateLabel(run), formatDuration(run.elapsed_s),
-      friendlyWorkerName(run.harness)), activity, current: current?.id, nodes, links,
+    kind: "run", title: run.title || run.id, caption: join(runStateLabel(run),
+      !stopped && run.state !== "waiting" && formatDuration(run.elapsed_s),
+      run.harness !== "agent" && friendlyWorkerName(run.harness)), activity, current: current?.id, nodes, links,
     events: events.reverse(), relation: "Stage order", log: "Run activity",
     action: { href: "#/runs/" + encodeURIComponent(run.id), label: "Open run" },
   };
@@ -86,11 +90,94 @@ export function factoryFlow(graph, inspection) {
   }
   return {
     kind: "factory", title: graph.name, caption: join("Factory plan", graph.effective_level || graph.level,
-      friendlyWorkerName(graph.worker)), current: nodes[0]?.id, nodes, links, events,
+      graph.worker !== "auto" && friendlyWorkerName(graph.worker),
+      active.length && active.length + (active.length === 1 ? " active command" : " active commands")),
+    current: nodes[0]?.id, nodes, links, events,
     relation: "Recipe order", log: "Factory commands",
-    activity: graph.level_note || "Planned steps only. Choose a staged run to see execution.",
+    activity: graph.level_note || "These are planned steps. Choose a staged run to see execution.",
     empty: Array.isArray(inspection?.active_runs) ? "No current command or recent result reported." : "Command status unavailable.",
     action: { href: "#/factories/" + encodeURIComponent(graph.name), label: "Open factory" },
+  };
+}
+
+const listStates = new Map(Object.entries({
+  running: "Running", stopping: "Stopping", completed: "Finished",
+  stopped: "Stopped", failed: "Failed", blocked: "Blocked",
+}));
+const taskStates = new Map(Object.entries({
+  pending: "pending", running: "running", completed: "done", blocked: "blocked", failed: "failed", skipped: "skipped",
+}));
+const workerName = name => name === "replay" ? "Offline replay" : name === "auto" ? "" : text(name);
+
+// Task order is explicit. Never infer a live Workbench ID from titles, timestamps or
+// folder names. In particular, a configured worker can resolve to a different profile.
+export function batchFlow(report) {
+  const batch = report?.batch;
+  const tasks = rows(batch?.tasks);
+  if (!listStates.has(batch?.status) || tasks.length !== batch.tasks?.length ||
+      tasks.length < 2 || tasks.length > 10) return null;
+  const live = ["running", "stopping"].includes(batch.status);
+  const runs = new Set(), nodes = [], links = [], events = [];
+  for (const [i, task] of tasks.entries()) {
+    let state = taskStates.get(task.status);
+    const title = text(task.task);
+    if (!title || !state || (live ? !["done", "running", "pending"].includes(state) :
+        ["running", "pending"].includes(state)) || (batch.status === "completed" && state !== "done") ||
+        (!["pending", "skipped"].includes(state) && i && tasks[i - 1].status !== "completed")) return null;
+    const settled = ["done", "blocked", "failed"].includes(state);
+    const run = settled && typeof task.run_id === "string" && /^run-[A-Za-z0-9_-]{5,76}$/.test(task.run_id) && task.run_id;
+    if (run && runs.has(run)) return null;
+    if (run) runs.add(run);
+    const request = run && state === "blocked" && ["input", "approval"].includes(task.request) && task.request;
+    if (request) state = "waiting";
+    if (!run && state === "done") state = "recorded";
+    const id = "task-" + (i + 1), number = "Task " + (i + 1);
+    const worker = run && workerName(task.worker);
+    const configured = !settled && state !== "skipped" && (batch.worker === "auto" ? "Auto" : workerName(batch.worker));
+    const started = (settled || state === "running") && clock(task.started_at);
+    const ended = settled && clock(task.finished_at);
+    const ms = started && ended ? Date.parse(task.finished_at) - Date.parse(task.started_at) : -1;
+    const elapsed = ms < 0 ? "" : ms > 0 && ms < 1000 ? "<1s" : formatDuration(ms / 1000);
+    const waiting = state === "pending" && i && tasks[i - 1].status !== "completed";
+    const badge = request === "approval" ? "Approval" : request ? "Question" :
+      state === "done" ? "Verified" : state === "blocked" ? "Blocked" : waiting ? "Waiting" : phase(state);
+    let note = text(task.message);
+    if (request) note = "Open the run to check whether it still needs you. The list stays stopped.";
+    if (settled && started && !run) note = join(note, "No matching run ID was confirmed.");
+    if (state === "running") note = "Waiting for a verified Workbench result.";
+    if (state === "pending") note = batch.status === "stopping" ? "Eva will skip this task." :
+      waiting ? "Waiting for task " + i + " to finish and pass its checks." : "Checking the factory before launch.";
+    if (state === "recorded") note = "The list reported completion without a matching run ID.";
+    const symbol = request ? "approval" : state === "running" ? "build" : state === "done" ? "review" :
+      settled ? "reproduce" : "plan";
+    if (i) links.push({ from: nodes.at(-1).id, to: id });
+    nodes.push({
+      id, title, symbol, state, elapsed, badge, note, run, request,
+      worker: worker || (configured && "Configured worker · " + configured) || "",
+      role: join(number, worker), short: number,
+      metadata: join(started && ("Started " + started), ended && ("Ended " + ended)),
+    });
+    if (settled || state === "running") {
+      events.push({ id, stamp: ended || started || "", label: join(number, badge, worker), text: shortRunTitle(title) });
+    }
+  }
+  const verified = nodes.filter(n => n.state === "done").length;
+  const current = nodes.find(n => ["waiting", "running", "blocked", "failed"].includes(n.state)) ||
+    nodes.find(n => n.state === "pending") || nodes.findLast(n => n.state !== "skipped") || nodes[0];
+  const missing = nodes.some(n => n.state === "recorded");
+  const status = batch.status === "completed" && missing ? "Check results" : listStates.get(batch.status);
+  const skipped = nodes.filter(n => n.state === "skipped").length;
+  let activity = text(batch.message) || status;
+  if (current.request) activity = join(current.short, (current.worker || "The worker") + " requested " + current.request);
+  else if (batch.status === "running") activity = join(current.short, shortRunTitle(current.title, 64));
+  else if (["blocked", "failed"].includes(current.state)) {
+    activity = join(current.short + " " + current.state, skipped && skipped + " skipped");
+  } else if (missing) activity = "Some tasks have no matching run ID.";
+  const target = new URLSearchParams({ factory: report.name, batch: batch.id });
+  return {
+    kind: "batch", title: report.name, caption: verified + " of " + nodes.length + " verified",
+    relation: status, activity, current: current.id, nodes, links, events: events.reverse(),
+    log: "Task activity", empty: "No tasks have started.", action: { href: "#/factories?" + target, label: "Manage in Build" },
   };
 }
 
@@ -98,14 +185,15 @@ export function factoryFlow(graph, inspection) {
 // one turn can connect a reply or tool call. An orphan is still worth reading.
 export function helperFlow(session, events) {
   const nodes = [], links = [], log = [], helpers = new Map(), refs = new Map();
+  const messageKeys = new Map();
   function record(key, id) {
     if (key) refs.set(key, refs.has(key) ? null : id);
   }
-  const lastTurn = events.findLastIndex(e => e?.kind === "user_message");
-  const turn = events.slice(Math.max(0, lastTurn));
+  const own = events.filter(e => e && (!e.session_id || e.session_id === session.id));
+  const lastTurn = own.findLastIndex(e => e.kind === "user_message");
+  const turn = own.slice(Math.max(0, lastTurn));
   const tools = new Map();
   for (const e of turn) {
-    if (!e || e.session_id && e.session_id !== session.id) continue;
     const p = e.payload || {}, d = p.detail || {};
     const id = "event-" + e.seq;
     if (!Number.isSafeInteger(e.seq) || e.seq <= 0) continue;
@@ -122,46 +210,79 @@ export function helperFlow(session, events) {
       if (!text(d.id)) continue;
       const start = p.state === "helper_start";
       let n = helpers.get(d.id);
-      if (!n || start || n.worker !== relay.from) {
+      const parent = text(d.parent_tool_call_id) ? "tool:" + d.parent_tool_call_id : "";
+      if (!n || start || n.agent !== d.agent || (parent && n.parent && parent !== n.parent)) {
+        if (n?.state === "running") n.state = "recorded";
         n = { id, seq: e.seq, title: relay.from, worker: relay.from, symbol: "build" };
+        n.agent = d.agent;
         helpers.set(d.id, n);
         nodes.push(n);
       }
-      n.note = relay.text;
-      n.metadata = stamp;
+      n.latest = e.seq;
+      n.note ||= relay.text;
+      n.metadata = join(stamp, n.note !== relay.text && relay.text);
       if (start) n.began = Date.parse(text(e.created_at));
+      // Only a second, later observation can establish a duration.
+      const duration = Date.parse(text(e.created_at)) - n.began;
+      n.elapsed = duration > 0 ? duration < 1000 ? "<1s" : formatDuration(duration / 1000) : "";
       if (p.state === "helper_done") {
-        n.state = new Map([["completed", "done"], ["failed", "failed"], ["aborted", "stopped"]]).get(d.status) || "unknown";
-        n.elapsed = formatDuration((Date.parse(text(e.created_at)) - n.began) / 1000);
+        n.state = d.status === "completed" ? "done" : d.status === "failed" ? "failed" :
+          d.status === "aborted" ? "stopped" : "unknown";
+        helpers.delete(d.id);
       } else {
         n.state = session.live && ["running", "starting", "needs_you"].includes(session.status) ? "running" : "recorded";
       }
-      if (text(d.parent_tool_call_id)) n.parent = "tool:" + d.parent_tool_call_id;
-      log.push({ id: n.id, stamp, label: join(relay.from, start ? "Started" : ""), text: relay.text });
+      if (parent) n.parent = parent;
+      log.push({ id: n.id, seq: e.seq, stamp, label: join(relay.from, start ? "Started" : ""), text: relay.text });
     } else {
       const kind = { answer: "Reply", advice: "Advice", question: "Question", message: "Message" }[relay.kind];
       const who = [relay.from, relay.to].filter(Boolean).join(" → ");
       const n = { id, seq: e.seq, title: kind || "Message", worker: who, note: relay.text,
         symbol: "message", state: "recorded", metadata: stamp };
-      if (text(d.message_id)) record("msg:" + d.message_id, id);
-      if (text(d.reply_to)) n.parent = "msg:" + d.reply_to;
+      n.exchange = ["question", "message", "answer"].includes(relay.kind);
+      if (n.exchange && text(d.message_id)) {
+        const key = "msg:" + d.message_id;
+        record(key, id);
+        if (!text(d.reply_to)) messageKeys.set(id, key);
+      }
+      if (n.exchange && text(d.reply_to)) n.parent = "msg:" + d.reply_to;
       nodes.push(n);
-      log.push({ id, stamp, label: join(who, kind), text: relay.text });
+      log.push({ id, seq: e.seq, stamp, label: join(who, kind), text: relay.text });
     }
   }
   if (!nodes.length) return null;
   const parents = new Set(nodes.map(n => refs.get(n.parent)).filter(Boolean));
   for (const id of parents) if (tools.has(id)) nodes.push(tools.get(id));
+  // Counts describe the session. Do not assign a person's decision to a
+  // particular helper or copy the raw approval payload onto the map.
+  const pending = session.live &&
+    (session.status === "needs_you" || session.pending_approvals_count > 0 || session.pending_questions_count > 0);
+  if (pending) nodes.push({ id: "request", seq: Number.MAX_SAFE_INTEGER, title: "Needs you", symbol: "approval",
+    worker: "Work session", state: "waiting", note: "Open the session to review the request." });
   // Bound DOM work on a streaming tail. Do not draw arrows to missing events.
-  const shown = nodes.sort((a, b) => a.seq - b.seq).slice(-12);
+  const shown = nodes.sort((a, b) => (a.latest || a.seq) - (b.latest || b.seq)).slice(-12).sort((a, b) => a.seq - b.seq);
   for (const child of shown) {
     const parent = shown.find(n => n.id === refs.get(child.parent));
     if (parent && parent.seq < child.seq) links.push({ from: parent.id, to: child.id });
   }
+  // A message can be informational. Even a question mark does not establish
+  // that an agent is blocked. Describe only what the recorded IDs can prove.
+  for (const n of shown) {
+    const key = messageKeys.get(n.id);
+    if (key && refs.get(key) === n.id && !links.some(l => l.from === n.id)) {
+      n.metadata = join(n.metadata, "No linked reply in recent events.");
+    }
+  }
+  const exchange = shown.find(n => n.exchange && n.id === log.at(-1)?.id);
+  const active = shown.filter(n => n.state === "running").length;
+  const period = lastTurn < 0 ? "Recent events" : session.live && ["starting", "running", "needs_you"].includes(session.status) ? "Current turn" : "Latest turn";
   return {
-    kind: "work", title: "Agent activity", caption: "Latest turn", relation: "Calls & replies",
-    activity: "Lines connect matching tool calls and replies in this session’s recent events.",
-    current: shown.find(n => n.state === "running")?.id || shown.at(-1).id, nodes: shown, links,
+    kind: "work", title: "Agent activity", caption: active ? active + " working" : period,
+    relation: active || pending ? period : "Calls & replies",
+    activity: "Arrows show matched tool calls and replies.",
+    current: pending ? "request" : exchange?.id || shown.find(n => n.state === "running")?.id || shown.at(-1).id,
+    nodes: shown, links,
+    action: { label: pending ? "Review in Work" : "Open in Work", href: "#/work/s/" + encodeURIComponent(session.id) },
     log: "Recent exchanges", events: log.reverse().slice(0, 20),
   };
 }
@@ -221,8 +342,14 @@ export function replayFlow(index) {
     }
     events.push({ id, stamp: replayClock(i), label: [from, to].filter(Boolean).join(" → "), text: line, seek: i });
   }
+  const review = nodes.find(n => n.id === "review");
+  if (review.state === "waiting") review.note = "The reviewer needs an answer from the builder. Testing can continue in parallel.";
+  if (nodes.at(-1).state === "pending") {
+    const missing = nodes.filter(n => ["review", "gate"].includes(n.id) && n.state !== "done");
+    nodes.at(-1).note = "The planner needs " + missing.map(n => n.id === "review" ? "the review" : "the test results").join(" and ") + " before preparing a preview.";
+  }
   return {
-    kind: "example", title: "Keep the selected date after refresh", caption: "Example replay · No live actions",
+    kind: "example", title: "Keep the selected date after refresh", caption: "Simulation only",
     current: story[index][1], nodes, links, events: events.reverse(),
     relation: "Dependencies", log: "Team messages",
   };

@@ -41,11 +41,13 @@ import { openFolderPickerDialog } from "./folder-picker.js";
 import { attachPastedSecretGuard, clearDraftSecrets, credentialSettingsLinks, detectSecrets, setCachedSecretsConfig } from "./secrets.js";
 import { isLevelVisible, LEVELS, LEVEL_META, normalizeLevel } from "./router.js";
 import { settingsGuideButton } from "./settings-guide.js";
+import { clearMessaging, messagingPanel } from "./settings-messaging.js";
 const APPEARANCE_OPTIONS = [
   { id: "system", label: "System" },
   { id: "light", label: "Light" },
   { id: "dark", label: "Dark" },
 ];
+let temporaryPalette = false;
 
 const ROUTE_CHOICES = [
   {
@@ -70,7 +72,7 @@ const SETTINGS_MAP_GROUPS = [
         id: "general",
         title: "General",
         desc: "Appearance and how much Eva shows.",
-        keywords: "theme light dark system display sidebar essentials all tools everything",
+        keywords: "theme light dark system display color palette classic ocean paper sidebar essentials all tools everything",
         anchor: "settings-level-panel",
       },
       {
@@ -121,6 +123,14 @@ const SETTINGS_MAP_GROUPS = [
         anchor: "settings-connection-panel",
       },
       {
+        id: "messaging",
+        title: "Messaging",
+        desc: "Connect Telegram or WhatsApp Business and practice private chat commands.",
+        keywords: "channels bot number",
+        anchor: "settings-messaging-panel",
+        feature: "chat_channels",
+      },
+      {
         id: "phone",
         title: "Phone",
         desc: "Connect the iPhone app with a code to scan.",
@@ -130,7 +140,8 @@ const SETTINGS_MAP_GROUPS = [
       {
         id: "templates",
         title: "Templates",
-        desc: "Browse starter prompts and reusable recipes.",
+        desc: "Create and reuse prompts in Chat and Work.",
+        keywords: "starter palette personal saved recipes prompt slash template mall mallar",
         href: "#/templates",
       },
       {
@@ -388,7 +399,48 @@ function buildAppearancePanel(themeChoice, onThemeChange) {
       on: { click: () => onThemeChange(opt.id) },
     }));
   }
-  p.body.append(seg, el("p", { class: "hint", text: "System follows your device’s light or dark setting." }));
+  const palettes = el("div", {
+    class: "settings-palettes", attrs: { role: "group", "aria-label": "Color palette" },
+  });
+  const currentPalette = document.documentElement?.dataset?.palette || "classic";
+  const hint = el("p", { class: "hint", attrs: { role: "status" } });
+  const explain = () => {
+    hint.textContent = temporaryPalette
+      ? "Your browser couldn’t save this palette. It applies until you reload."
+      : "System follows your device. Each palette has a light and a dark version.";
+  };
+  for (const name of ["Classic", "Ocean", "Paper"]) {
+    const id = name.toLowerCase();
+    const button = el("button", {
+      id: "settings-palette-" + id, class: "btn quiet", type: "button",
+      attrs: { "aria-pressed": String(currentPalette === id) },
+      on: { click: () => {
+        document.documentElement.dataset.palette = id;
+        try {
+          localStorage.setItem("eva.palette", id);
+          temporaryPalette = localStorage.getItem("eva.palette") !== id;
+        } catch { temporaryPalette = true; }
+        for (const other of palettes.children) other.setAttribute("aria-pressed", String(other === button));
+        explain();
+      } },
+    }, el("span", { class: "settings-swatch", attrs: { "aria-hidden": "true" } }), name);
+    palettes.append(button);
+  }
+  explain();
+  p.body.append(seg, palettes, hint);
+  return p.el;
+}
+
+function buildTemplatesPanel(editable) {
+  const p = panel("Templates", { id: "settings-templates-panel" });
+  p.el.dataset.level = "chat";
+  p.body.append(el("div", { class: "settings-setup-row" },
+    el("p", { class: "hint", text: editable
+      ? "Save prompts and reuse them with /template in Chat or Work."
+      : "Type /template in Chat or Work to choose a prompt." }),
+    el("a", { class: "btn link", id: "settings-templates-link", href: "#/templates" },
+      editable ? "Manage templates" : "Open templates", icon("forward")),
+  ));
   return p.el;
 }
 
@@ -797,9 +849,11 @@ function buildWorkLevelPanel(props) {
   p.body.append(
     notice(
       "info",
-      "OMP asks before reading or editing files outside the project unless you’ve approved that tool and folder. Commands can reach other files. Check the project’s Sandbox switch for operating system limits.",
-      { title: "Project access in Work" },
+      "In Work, choose OMP → Use once when offered. Balanced is enough. Pushes, installs and secrets still need approval.",
+      { title: "Hands-free edits and tests" },
     ),
+    el("p", { class: "work-level-intro", text:
+      "Turbo gives workers wider access across this computer. Even on Balanced, commands can reach files outside the project. Turn on the project’s Sandbox for operating system limits." }),
     el("p", {
       class: "work-level-intro",
       text: trialPage
@@ -2251,7 +2305,7 @@ function buildFreehandConnectionsBlock({
   return block;
 }
 
-function buildHarnessPanel(props) {
+function buildHarnessPanel(props, preview = false) {
   const {
     loading = false,
     unavailable = false,
@@ -2402,6 +2456,7 @@ function buildHarnessPanel(props) {
         ? fh.connections
         : [];
   const activeId = freehandActiveConnection || fh.active_connection || "";
+  const example = preview || fh.sign_in_preview === true;
   const chatgptSignedIn =
     typeof freehandChatgptSignedIn === "boolean"
       ? freehandChatgptSignedIn
@@ -2438,9 +2493,9 @@ function buildHarnessPanel(props) {
     callbackBusy: freehandCallbackBusy,
     callbackMessage: freehandCallbackMessage,
     callbackError: freehandCallbackError,
-    isRemoteHost,
+    isRemoteHost: example ? false : isRemoteHost,
     onSwitchConnection: onSwitchFreehandConnection,
-    onRelayCallback: onRelayFreehandCallback,
+    onRelayCallback: example ? null : onRelayFreehandCallback,
   });
   if (connectionsBlock) {
     freehandPanel.append(connectionsBlock);
@@ -2623,7 +2678,7 @@ function buildHarnessPanel(props) {
   );
   if (data.agent_setup?.os !== "windows") freehandPanel.append(
     el("div", { class: "harness-actions" },
-      el("span", { class: "hint", text: "Sign in through Terminal" }),
+      el("span", { class: "hint", text: example ? "Example Terminal presets. No sign-in occurs." : "Sign in through Terminal" }),
       el("a", {
         class: "btn sm quiet",
         id: "settings-freehand-login-vertex",
@@ -2745,6 +2800,7 @@ function newMemoryPanel() {
 let memoryPanelState = newMemoryPanel();
 
 export function clearSettingsSession() {
+  clearMessaging();
   closeRemoteMemory();
   document.getElementById("folder-picker-dialog")?.close();
   clearDraftSecrets();
@@ -3312,6 +3368,7 @@ const SETTINGS_CATEGORIES = [
   { id: "memory", label: "Memory & Best Practices", short: "Memory" },
   { id: "safety", label: "Safety & Sandbox", short: "Safety" },
   { id: "connections", label: "Connections & Phone", short: "Connections" },
+  { id: "messaging", label: "Messaging" },
   { id: "maintenance", label: "Maintenance" },
 ];
 
@@ -3353,6 +3410,13 @@ export function renderSettings(
   },
 ) {
   let categoryHost = null;
+  const messaging = health?.features?.includes("chat_channels") ?
+    messagingPanel(root, { preview: health.service === "eva-web-preview", signedIn }) : null;
+  if (messaging) messaging.el.classList.remove("is-cat-hidden");
+  else {
+    clearMessaging();
+    if (settingsActiveCategory === "messaging") settingsActiveCategory = "general";
+  }
   const applyCategory = (catId) => {
     settingsActiveCategory = catId || "general";
     if (!categoryHost) return;
@@ -3363,6 +3427,7 @@ export function renderSettings(
       const match = sec.dataset.settingsCategory === settingsActiveCategory;
       sec.className = sec.className.replace(/\bis-cat-hidden\b/g, "").trim() + (match ? "" : " is-cat-hidden");
     }
+    messaging?.show(settingsActiveCategory === "messaging");
   };
 
   const tagPanel = (node, catId) => {
@@ -3377,7 +3442,7 @@ export function renderSettings(
   const { nav, filter, browse, close } = buildSettingsMap(
     level,
     [phonePair?.available && "phone_pairing", workLevel?.available && "work_level",
-      harnessSettings && !harnessSettings.unavailable && "chat_defaults"],
+      harnessSettings && !harnessSettings.unavailable && "chat_defaults", messaging && "chat_channels"],
     typeof root.querySelector === "function" ? root.querySelector("#settings-map-filter") : null,
     (anchor) => scrollToSettingsAnchor(anchor, applyCategory),
   );
@@ -3390,7 +3455,7 @@ export function renderSettings(
   const catNav = el(
     "nav",
     { class: "settings-cat-nav", attrs: { "aria-label": "Settings categories" } },
-    SETTINGS_CATEGORIES.map((c) =>
+    SETTINGS_CATEGORIES.filter(c => c.id !== "messaging" || messaging).map((c) =>
       el("button", {
         type: "button",
         class: "settings-cat-btn",
@@ -3416,9 +3481,10 @@ export function renderSettings(
     { class: "settings-cat-pane" },
     tagPanel(buildLevelPanel(level, onLevelChange), "general"),
     tagPanel(buildAppearancePanel(themeChoice, onThemeChange), "general"),
+    tagPanel(buildTemplatesPanel(health?.features?.includes("personal_templates")), "general"),
     tagPanel(buildFirstStepsPanel(checks), "general"),
     tagPanel(buildAboutPanel(health), "general"),
-    tagPanel(buildHarnessPanel(harnessSettings), "models"),
+    tagPanel(buildHarnessPanel(harnessSettings, health?.service === "eva-web-preview"), "models"),
     tagPanel(
       buildRoutePanel({
         loading: routeLoading,
@@ -3451,6 +3517,7 @@ export function renderSettings(
     tagPanel(buildSecretsPanel(), "safety"),
     tagPanel(buildConnectionPanel({ authEnforced, signedIn, onSignOut }), "connections"),
     tagPanel(phonePair && phonePair.available ? buildPhonePanel(phonePair) : null, "connections"),
+    tagPanel(messaging?.el, "messaging"),
     tagPanel(
       buildMaintenancePanel({
         loading: updateStatusLoading,
@@ -3488,4 +3555,5 @@ export function renderSettings(
     if (node) node.open = true;
   }
   root.append(page);
+  messaging?.show(settingsActiveCategory === "messaging");
 }

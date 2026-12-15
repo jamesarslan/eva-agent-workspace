@@ -20,14 +20,17 @@
   /* text */
   --text: #191f24;
   --text-muted: #515f68;
-  --text-faint: #64727b;
+  --text-faint: #5f6d76;
 
   /* accent */
   --ink: #1c2327;
   --ink-hover: #313e44;
   --on-ink: #fff;
   --rail: #f2f4f5;
-  --accent: #08776b;
+  --classic: #08776b;
+  --ocean: #155bac;
+  --paper: #984321;
+  --accent: var(--classic);
   --brand-dot: #0284c7;
   --accent-hover: #066358;
   --on-accent: #ffffff;
@@ -141,7 +144,10 @@
   --ink-hover: #cdd7db;
   --on-ink: #17191c;
   --rail: #101213;
-  --accent: #74d6c6;
+  --classic: #74d6c6;
+  --ocean: #83c4ff;
+  --paper: #ffb389;
+  --accent: var(--classic);
   --brand-dot: #5ab0ff;
   --accent-hover: #a6ebdf;
   --on-accent: #072e2c;
@@ -165,6 +171,125 @@
   --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.28);
   --shadow-2: 0 12px 30px rgba(0, 0, 0, 0.5);
   --shadow-3: 0 18px 75px rgba(0, 0, 0, 0.6);
+}
+
+/* A palette changes the canvas, ink and accents together. Keep the shared
+   status colors and their meanings consistent in each light/dark mode. */
+:root[data-palette="ocean"] {
+  --bg: #eff5fd;
+  --surface: #fbfdff;
+  --surface-sunken: #e4eefb;
+  --surface-control: #e9f1fb;
+  --surface-hover: #dce8f8;
+  --surface-elevated: #ffffff;
+  --rail: #deebfa;
+  --border: #cdddef;
+  --border-strong: #b7cde5;
+  --border-control: #98b3d1;
+  --text: #132846;
+  --text-muted: #405775;
+  --text-faint: #526882;
+  --ink: #14365e;
+  --ink-hover: #204e82;
+  --accent: var(--ocean);
+  --accent-hover: #0c488b;
+  --link: #104f9a;
+  --accent-soft: #d9eaff;
+  --accent-soft-text: #0d448a;
+  --focus: #1a65bb;
+  --feature-bg: #0c2747;
+  --feature-border: #244568;
+  --feature-rule: #6787ad;
+  --feature-spot: #8dd9ff;
+  --feature-copy: #d4e6f9;
+  --info-text: #194879;
+  --info-soft: #e5f1ff;
+  --info-border: #c1d9f6;
+}
+:root[data-palette="ocean"][data-theme="dark"] {
+  --bg: #0b172b;
+  --surface: #11233d;
+  --surface-sunken: #071123;
+  --surface-control: #172d4a;
+  --surface-hover: #1d385c;
+  --surface-elevated: #152b47;
+  --rail: #071123;
+  --border: #263d5a;
+  --border-strong: #365475;
+  --border-control: #506d8d;
+  --text: #eff6ff;
+  --text-muted: #aec4df;
+  --text-faint: #99b1ce;
+  --ink: #dbecff;
+  --ink-hover: #bddcff;
+  --on-ink: #0b1c34;
+  --accent-hover: #a4d5ff;
+  --on-accent: #092442;
+  --link: #93cbff;
+  --accent-soft: #173a62;
+  --accent-soft-text: #bbdbff;
+  --focus: #86c5ff;
+  --info-text: #b6dafe;
+  --info-soft: #122f52;
+  --info-border: #30557f;
+}
+:root[data-palette="paper"] {
+  --bg: #fbf5e9;
+  --surface: #fffaf1;
+  --surface-sunken: #f3ead9;
+  --surface-control: #f6eede;
+  --surface-hover: #ede2ce;
+  --surface-elevated: #fffcf6;
+  --rail: #f0e5d1;
+  --border: #e3d6c3;
+  --border-strong: #cebea7;
+  --border-control: #b7a38b;
+  --text: #32251e;
+  --text-muted: #624f42;
+  --text-faint: #735f50;
+  --ink: #412e24;
+  --ink-hover: #604230;
+  --accent: var(--paper);
+  --accent-hover: #793419;
+  --link: #8b3c18;
+  --accent-soft: #f5dfc9;
+  --accent-soft-text: #71320f;
+  --focus: #a45126;
+  --feature-bg: #39291f;
+  --feature-border: #664a33;
+  --feature-rule: #9c816b;
+  --feature-spot: #fed0a3;
+  --feature-copy: #efdfcc;
+  --info-text: #654931;
+  --info-soft: #f6ebd9;
+  --info-border: #e6d3b9;
+}
+:root[data-palette="paper"][data-theme="dark"] {
+  --bg: #211a16;
+  --surface: #2b221d;
+  --surface-sunken: #19130f;
+  --surface-control: #372b23;
+  --surface-hover: #46362b;
+  --surface-elevated: #332720;
+  --rail: #19130f;
+  --border: #47382f;
+  --border-strong: #614d40;
+  --border-control: #806858;
+  --text: #fbf3e7;
+  --text-muted: #d0bdac;
+  --text-faint: #bba695;
+  --ink: #f6e8d6;
+  --ink-hover: #e1c9ad;
+  --on-ink: #291a12;
+  --accent-hover: #ffcca7;
+  --on-accent: #391e0b;
+  --link: #ffbc97;
+  --accent-soft: #52311d;
+  --accent-soft-text: #ffd5b5;
+  --focus: #ffb486;
+  --info-text: #f1d8bd;
+  --info-soft: #392a20;
+  --info-border: #60432f;
 }
 
 @media (max-width: 1030px) {

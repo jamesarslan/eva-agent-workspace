@@ -63,7 +63,8 @@ pub(crate) fn init(conn: &Connection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS agent_profiles(
         id TEXT PRIMARY KEY, label TEXT NOT NULL, agent TEXT NOT NULL,
         profile TEXT UNIQUE, fingerprint BLOB, state TEXT NOT NULL DEFAULT 'saved',
-        checked_at TEXT, existing INTEGER NOT NULL DEFAULT 0, omp_chatgpt INTEGER NOT NULL DEFAULT 0
+        checked_at TEXT, existing INTEGER NOT NULL DEFAULT 0, omp_chatgpt INTEGER NOT NULL DEFAULT 0,
+        pi_provider TEXT
     );
     CREATE TABLE IF NOT EXISTS agent_choices(
         id TEXT PRIMARY KEY, model TEXT NOT NULL DEFAULT '', preferred INTEGER NOT NULL DEFAULT 0
@@ -80,6 +81,12 @@ pub(crate) fn init(conn: &Connection) -> Result<()> {
     let column = "SELECT omp_chatgpt FROM agent_profiles LIMIT 0";
     if conn.prepare(column).is_err() {
         let _ = conn.execute("ALTER TABLE agent_profiles ADD COLUMN omp_chatgpt INTEGER NOT NULL DEFAULT 0", []);
+        conn.prepare(column).map_err(|_| STORAGE)?;
+    }
+    // Pi profiles created before this column always used openai-codex.
+    let column = "SELECT pi_provider FROM agent_profiles LIMIT 0";
+    if conn.prepare(column).is_err() {
+        let _ = conn.execute("ALTER TABLE agent_profiles ADD COLUMN pi_provider TEXT", []);
         conn.prepare(column).map_err(|_| STORAGE)?;
     }
     Ok(())
@@ -181,6 +188,7 @@ struct Row {
     checked_at: Option<String>,
     existing: bool,
     omp_chatgpt: bool,
+    pi_provider: Option<String>,
 }
 impl Row {
     fn read(r: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
@@ -194,10 +202,13 @@ impl Row {
             checked_at: r.get(6)?,
             existing: r.get(7)?,
             omp_chatgpt: r.get(8)?,
+            pi_provider: r.get(9)?,
         })
     }
     fn valid(&self) -> bool {
-        native::matches_link(
+        self.pi_provider.as_deref().is_none_or(|provider| {
+            self.agent == "pi" && pi::PROVIDERS.contains(&provider)
+        }) && native::matches_link(
             &self.id,
             &self.agent,
             self.profile.as_deref(),
@@ -256,7 +267,7 @@ impl Row {
             "omp" => "OMP profile",
             "claude" => "Claude account",
             "freehand" | "codex" => "ChatGPT account",
-            "pi" => "ChatGPT plan via Pi",
+            "pi" => pi::billing(self),
             _ => "",
         };
         let mut out = json!({"id":self.id,"label":self.label,"agent":self.agent,"installed":installed,
@@ -272,7 +283,7 @@ impl Row {
                 && host_browser::has_desktop() && host_browser::eligible(self));
         }
         if self.agent == "pi" {
-            out["provider"] = json!(pi::PROVIDER);
+            out["provider"] = json!(pi::provider(self));
             out["can_sign_in"] = json!(cfg!(unix) && !occupied && installed && private
                 && self.fingerprint.is_none() && state != "pi_version");
             out["chat_allowed"] = json!(cfg!(unix) && out["ready"] == true && pi::valid_model(&model));
@@ -308,7 +319,7 @@ impl Row {
     }
 }
 const SELECT: &str =
-    "SELECT id,label,agent,profile,fingerprint,state,checked_at,existing,omp_chatgpt FROM agent_profiles";
+    "SELECT id,label,agent,profile,fingerprint,state,checked_at,existing,omp_chatgpt,pi_provider FROM agent_profiles";
 fn conn(db: &EvaDb) -> Result<Connection> {
     db.open_conn().map_err(|_| STORAGE)
 }
@@ -373,17 +384,41 @@ pub(crate) fn list_all(cfg: &EvaConfig, db: &EvaDb) -> Result<Vec<Value>> {
 pub(crate) fn sign_in_options(cfg: &EvaConfig) -> Value {
     let desktop = host_browser::has_desktop();
     let mut options = serde_json::Map::new();
-    for agent in ["codex", "omp", "pi", "claude", "freehand"] {
+    for (agent, setup) in [
+        ("codex", "https://developers.openai.com/codex/cli/"),
+        ("omp", "https://github.com/can1357/oh-my-pi"),
+        (
+            "pi",
+            "https://github.com/earendil-works/pi/tree/main/packages/coding-agent",
+        ),
+        ("claude", "https://code.claude.com/docs/en/setup"),
+        ("freehand", "https://github.com/microsoft/FreeHand"),
+    ] {
         let installed = binary(cfg, agent, None).is_ok();
         options.insert(
             agent.into(),
             json!({
                 "installed": installed,
                 "host_browser": installed && desktop && host_browser::supports(agent),
+                "setup": setup,
             }),
         );
     }
-    Value::Object(options)
+    let mut options = Value::Object(options);
+    if cfg!(unix) {
+        options["pi"]["providers"] = json!(pi::PROVIDERS);
+    }
+    options
+}
+
+/// Keep the same account identity on a paired message as in the local picker.
+/// A profile that needs attention must fail acquisition, never fall back silently.
+pub(crate) fn preferred_for(db: &EvaDb, agent: &str) -> Result<Option<String>> {
+    conn(db)?.query_row(
+        "SELECT a.id FROM agent_choices c JOIN agent_profiles a ON c.id=a.id
+         WHERE c.preferred=1 AND a.agent=?1",
+        [agent], |r| r.get(0),
+    ).optional().map_err(|_| STORAGE)
 }
 
 pub(crate) fn set_preferred_profile(db: &EvaDb, id: &str, actor: &str) -> Result<()> {
@@ -411,15 +446,21 @@ pub(crate) fn set_preferred_profile(db: &EvaDb, id: &str, actor: &str) -> Result
 fn add(db: &EvaDb, agent: String, label: String, profile: Option<String>) -> Result<Row> {
     register(db, agent, label, profile, false)
 }
-fn register(
+#[cfg(test)]
+fn register(db: &EvaDb, agent: String, label: String, profile: Option<String>, existing: bool) -> Result<Row> {
+    register_provider(db, agent, label, profile, existing, None)
+}
+fn register_provider(
     db: &EvaDb,
     agent: String,
     label: String,
     profile: Option<String>,
     existing: bool,
+    provider: Option<String>,
 ) -> Result<Row> {
     let id = format!("vp_{}", Uuid::new_v4().simple());
     if !native::valid_label(&label)
+        || provider.as_deref().is_some_and(|p| agent != "pi" || !pi::PROVIDERS.contains(&p))
         || profile
             .as_deref()
             .is_some_and(|p| !native::valid_profile(p))
@@ -480,8 +521,8 @@ fn register(
         return Err(NAME_TAKEN);
     }
     tx.execute(
-        "INSERT INTO agent_profiles(id,label,agent,profile,existing) VALUES(?,?,?,?,?)",
-        params![id, label, agent, profile, existing],
+        "INSERT INTO agent_profiles(id,label,agent,profile,existing,pi_provider) VALUES(?,?,?,?,?,?)",
+        params![id, label, agent, profile, existing, provider],
     )
     .map_err(|_| STORAGE)?;
     native::profile_dir(&db.data_dir(), &id, true)?;
@@ -608,8 +649,8 @@ impl Selected {
     pub(crate) fn omp_provider(&self) -> Option<&str> {
         (self.row.agent == "omp").then_some(&self.provider)
     }
-    pub(crate) fn pi_model(&self) -> Option<&str> {
-        self.pi.as_ref().map(|p| p.model.as_str())
+    pub(crate) fn pi_route(&self) -> Option<(&str, &str)> {
+        self.pi.as_ref().map(|p| (self.provider.as_str(), p.model.as_str()))
     }
     pub(crate) fn bind(&self, cmd: &mut Command) -> Result<()> {
         if cmd.get_program() != self.bin.as_os_str() || cmd.get_args().next().is_some() {
@@ -698,6 +739,7 @@ enum Request {
         agent: String,
         label: String,
         profile: Option<String>,
+        provider: Option<String>,
         #[serde(default)]
         existing: bool,
     },
@@ -768,8 +810,9 @@ async fn change(accounts: Arc<Accounts>, owner: String, action: Request) -> Resu
             agent,
             label,
             profile,
+            provider,
             existing,
-        } => register(db, agent, label, profile, existing)?,
+        } => register_provider(db, agent, label, profile, existing, provider)?,
         Request::Check { id } => {
             let _lease = Lease::claim(db, &id, true)?;
             let row = lookup(db, &id)?;

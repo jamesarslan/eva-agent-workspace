@@ -59,7 +59,7 @@ impl SharedProviderRecord {
         if self.keyless {
             self.vault_slot.is_empty()
         } else {
-            self.vault_slot == format!("lane:{}", self.id)
+            self.vault_slot == format!("lane:{}", self.account_id.as_ref().unwrap_or(&self.id))
         }
     }
 
@@ -93,8 +93,16 @@ impl SharedProviderRecord {
     pub(crate) fn provider_name(&self) -> &'static str {
         if self.provider == "openrouter" {
             "OpenRouter"
+        } else if self.base_url == super::DEEPSEEK_API_BASE {
+            "DeepSeek"
+        } else if self.base_url == super::XAI_API_BASE {
+            "xAI"
         } else {
-            "OpenAI-compatible"
+            let base = self.api_base();
+            super::HOSTED_APIS
+                .iter()
+                .find(|(_, _, url)| *url == base)
+                .map_or("OpenAI-compatible", |(_, name, _)| *name)
         }
     }
 
@@ -135,6 +143,7 @@ pub(crate) fn shareable_providers(db: &EvaDb) -> Vec<SharedProviderRecord> {
                 for (id, label) in rows.flatten() {
                     if crate::model_connections::managed_id(&id) {
                         providers.push(SharedProviderRecord {
+                            account_id: None,
                             vault_slot: format!("model-connection:{id}"),
                             id,
                             label,
@@ -154,6 +163,8 @@ pub(crate) fn shareable_providers(db: &EvaDb) -> Vec<SharedProviderRecord> {
     providers
 }
 
+mod models;
+pub(super) use models::{add_model, all, remove_model, MODELS_ATTACHED};
 mod storage;
 pub(crate) use storage::{clear_shared_default, unique_connection_name, new_openrouter_sign_in, save_shared_provider};
 pub(super) use storage::{begin_edit, check_preferred, conflict, prefer_lane, read_setting, remove_default, set_provider_default, write_setting};

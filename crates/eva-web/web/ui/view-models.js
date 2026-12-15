@@ -35,7 +35,6 @@ import {
   installHarnessBatteries,
   currentSessionRevision,
   installLocalEngine,
-  relayOAuthCallback,
   saveHarnessDefault,
   saveOmpWorkPreset,
   setModelRouterDefault,
@@ -43,8 +42,9 @@ import {
   stopLocalServer,
 } from "./api.js";
 import { plainLaneKind } from "./view-settings.js";
-import { addAgentProfile, agentProfiles } from "./agent-profiles.js";
-import { addOpenRouterAccount, connectionAccounts, invalidKeyFile, openRouterKeyFile, refreshConnectionAccounts } from "./connection-accounts.js";
+import { addAgentProfile, agentProfiles, piSignInTitle, preferRemoteSignIn } from "./agent-profiles.js";
+import { accountSetupPreview, addOpenRouterAccount, connectionAccounts, deepSeekModels, effortOptions, invalidKeyFile, openRouterKeyFile, refreshConnectionAccounts } from "./connection-accounts.js";
+import { guardSavedText } from "./secrets.js";
 
 function fitLabel(fit) {
   switch (String(fit || "").toLowerCase()) {
@@ -341,20 +341,29 @@ function confirmVertexDefault(route, apply) {
   activeProviderWizard = handle;
 }
 
-function openAddProviderWizard(refreshHost, { piSignIn, openRouterModels, providerPresets }) {
+function openAddProviderWizard(refreshHost, options, returning = null) {
+  const { piSignIn, openRouterModels, providerPresets } = options;
+  let preview = returning?.preview || false;
   activeProviderWizard?.close();
   let providerChoice = "openrouter";
   // First steps opens the picker before the account list has finished loading.
   const grokPreset = providerPresets?.xai ?? modelsHubState.router?.provider_presets?.xai;
+  const deepSeekPreset = providerPresets?.deepseek ?? modelsHubState.router?.provider_presets?.deepseek;
+  const presets = providerPresets?.compatible ?? modelsHubState.router?.provider_presets?.compatible;
+  const services = Array.isArray(presets) ? presets.filter(s => s?.id && s.name && s.base_url) : [];
+  const sample = (providerPresets ?? modelsHubState.router?.provider_presets)?.sign_in_preview === true;
   const providers = [
-    { id: "codex", title: "ChatGPT with Codex", sub: "Existing sign-in or device code", kind: "cli" },
-    ...(piSignIn ? [{ id: "pi", title: "ChatGPT with Pi", sub: "Device code · Chat only", kind: "cli" }] : []),
-    { id: "claude", title: "Claude Code", sub: "Claude subscription", kind: "cli" },
-    { id: "omp", title: "Oh-My-Pi (OMP)", sub: "Link an OMP profile", kind: "cli" },
-    { id: "freehand", title: "FreeHand", sub: "macOS, Linux or WSL", kind: "cli" },
-    { id: "openrouter", title: "OpenRouter API", sub: "Browser sign-in or API key", kind: "api" },
-    { id: "openai_compat", title: "OpenAI-compatible server", sub: "Local server or HTTPS provider", kind: "api" },
-    ...(grokPreset ? [{ id: "xai", title: "Grok API", sub: "Use an xAI API key", kind: "api" }] : []),
+    { id: "codex", title: "ChatGPT with Codex",
+      sub: preferRemoteSignIn() ? "Chat and Work · device code" : "Chat and Work · browser or code", kind: "cli" },
+    { id: "omp", title: "ChatGPT with OMP", sub: "Chat and Work · other providers too", kind: "cli" },
+    ...(piSignIn ? [{ id: "pi", title: piSignInTitle(), sub: "Chat only · device code · no tools", kind: "cli" }] : []),
+    { id: "claude", title: "Claude Code", sub: "Claude plan · Chat and Work", kind: "cli" },
+    { id: "freehand", title: "FreeHand", sub: "Requires Turbo · Mac, Linux or WSL", kind: "cli" },
+    { id: "openrouter", title: "OpenRouter API", sub: sample ? "Try a model and effort" : "Browser sign-in or API key", kind: "api" },
+    ...(deepSeekPreset ? [{ id: "deepseek", title: "DeepSeek API", sub: sample ? "Try Flash or Pro" : "Flash or Pro with an API key", kind: "api" }] : []),
+    { id: "openai_compat", title: services.length ? "OpenAI & compatible APIs" : "OpenAI-compatible server",
+      sub: services.length ? "Groq, Mistral, Together or your server" : "Local server or HTTPS provider", kind: "api" },
+    ...(grokPreset ? [{ id: "xai", title: "Grok API", sub: sample ? "Try an xAI example" : "Use an xAI API key", kind: "api" }] : []),
     { id: "vertex", title: "Google Vertex AI", sub: "Gemini setup guide", kind: "guide" },
     { id: "local_gguf", title: "Local model", sub: "Choose a download for this computer", kind: "local" },
   ];
@@ -380,38 +389,49 @@ function openAddProviderWizard(refreshHost, { piSignIn, openRouterModels, provid
     steps: [
       {
         title: "Choose provider",
-        nextLabel: "Next",
-        render: () => {
+        hideNext: true,
+        render: ({ next }) => {
           stepTitle(chooserTitle);
           const group = el("div", { class: "provider-groups" });
           const entries = [
-            ["API & local models", providers.filter(p => p.kind !== "cli")],
-            ["Agent sign-ins", providers.filter(p => p.kind === "cli")],
+            ["Agent sign-ins", sample ? "Preview only. No account needed." : "Each agent signs in separately.", providers.filter(p => p.kind === "cli")],
+            ["API & local models", sample ? "Examples only. No API charges." : "Hosted APIs can charge separately.", providers.filter(p => p.kind !== "cli")],
           ];
-          for (const [title, options] of entries) {
+          for (const [title, note, options] of entries) {
             const grid = el("div", { class: "wizard-provider-grid", attrs: { role: "group", "aria-label": title } });
-            group.append(el("div", { class: "provider-group" }, el("h3", { text: title }), grid));
+            group.append(el("div", { class: "provider-group" }, el("h3", { text: title }),
+              el("p", { class: "hint", text: note }), grid));
             for (const p of options) {
-              const selected = providerChoice === p.id;
               grid.append(el("button", {
-                type: "button", class: "choice-card" + (selected ? " is-selected" : ""),
-                attrs: { "aria-pressed": String(selected), "data-provider": p.id, "aria-description": p.sub },
+                type: "button", class: "choice-card",
+                attrs: { "data-provider": p.id, "aria-description": p.sub },
                 on: { click: () => {
                   providerChoice = p.id;
-                  for (const card of group.querySelectorAll("[data-provider]")) {
-                    const active = card.dataset.provider === p.id;
-                    card.classList.toggle("is-selected", active);
-                    card.setAttribute("aria-pressed", String(active));
-                  }
+                  next();
                 } },
               }, el("span", { class: "choice-card-title", text: p.title }),
               el("span", { class: "choice-card-desc", text: p.sub })));
             }
           }
+          group.append(el("p", { class: "field-error", id: "provider-selection-error", attrs: { role: "alert" } }));
           return group;
         },
         onNext: async () => {
           const picked = providers.find((p) => p.id === providerChoice);
+          if (picked?.kind === "api") {
+            preview = (await accountSetupPreview()) ?? sample;
+            if (!wizardHandle.dialog.isConnected || providerChoice !== picked.id) return false;
+          }
+          if (picked?.kind === "cli") {
+            const opened = await addAgentProfile(picked.id, wizardHandle, () =>
+              openAddProviderWizard(refreshHost, { piSignIn, openRouterModels, providerPresets }));
+            const error = wizardHandle?.dialog.querySelector("#provider-selection-error");
+            if (!opened && error) {
+              error.textContent = "Agent sign-ins aren’t available right now. Refresh Agent sign-ins in Models and try again.";
+              error.scrollIntoView({ block: "nearest" });
+            }
+            return false;
+          }
           if (picked && picked.kind === "local") {
             wizardHandle?.close();
             window.location.hash = "#/models?tab=local";
@@ -428,96 +448,39 @@ function openAddProviderWizard(refreshHost, { piSignIn, openRouterModels, provid
           stepTitle(picked.title);
           if (picked.kind === "guide") return vertexGuide();
           const wrap = el("div", { class: "wizard-step-body" });
-          if (picked.kind === "cli") {
-            const guidance = {
-              codex: "Use the Codex account on this computer or sign in with a device code. OMP and Pi need separate sign-ins.",
-              pi: "Pi 1.10.0 on macOS or Linux uses a device code for Chat. For tools, choose a shared API account.",
-              claude: "Link an existing Claude Code sign-in or create a separate profile for your subscription.",
-              omp: "Link an existing profile or create one on this computer. Each OMP profile supports one signed-in account.",
-              freehand: "Run Eva and FreeHand together on macOS, Linux or in WSL. FreeHand can run commands without asking.",
-            };
-            const progress = el("p", { class: "muted", attrs: { role: "status" } });
-            wrap.append(
-              el("p", { text: guidance[picked.id] }),
-              el("div", { class: "actions" }, el("button", {
-                id: "wizard-open-profile", type: "button", class: "btn primary",
-                text: "Choose sign-in",
-                on: { click: () => {
-                  if (addAgentProfile(picked.id)) wizardHandle?.close();
-                  else progress.textContent = "Agent profiles aren’t ready. Check the connection to Eva and try again.";
-                } },
-              })),
-              progress,
-            );
-            if (picked.id !== "omp") return wrap;
-            let relayBusy = false;
-            let relayMsg = "";
-            let relayErr = "";
-            const relayStatus = el("div", { class: "wizard-relay-status" });
-            const relayInput = el("input", {
-              type: "password",
-              id: "wizard-oauth-relay-url",
-              placeholder: "Local redirect link",
-              attrs: { "aria-label": "OAuth redirect callback URL", autocomplete: "off", spellcheck: "false" },
-            });
-            const paintRelayStatus = () => {
-              clear(relayStatus);
-              if (relayErr) relayStatus.append(notice("danger", relayErr));
-              else if (relayMsg) relayStatus.append(notice("ok", relayMsg));
-            };
-            const relayBtn = el("button", {
-              type: "button",
-              class: "btn sm",
-              id: "wizard-oauth-relay-btn",
-              text: "Deliver callback link",
-              on: {
-                click: async () => {
-                  const relayUrl = relayInput.value.trim();
-                  if (relayBusy || !relayUrl) return;
-                  relayInput.value = "";
-                  relayBusy = true;
-                  relayErr = "";
-                  relayMsg = "";
-                  relayBtn.disabled = true;
-                  relayBtn.textContent = "Delivering…";
-                  paintRelayStatus();
-                  try {
-                    await relayOAuthCallback(relayUrl);
-                    relayMsg = "Link delivered. Check OMP to confirm sign-in.";
-                  } catch {
-                    relayErr = "Could not deliver the link. Start a new sign-in on this computer and try again.";
-                  } finally {
-                    relayBusy = false;
-                    relayBtn.disabled = false;
-                    relayBtn.textContent = "Deliver callback link";
-                    paintRelayStatus();
-                  }
-                },
-              },
-            });
-
-            wrap.append(el("details", { class: "wizard-relay" },
-              el("summary", { text: "Using OMP over SSH?" }),
-              el("p", { class: "muted", text: "Run omp login on the computer running Eva. If the browser can’t finish sign-in there, deliver the final localhost redirect here." }),
-              el("a", { class: "btn sm", href: "#/terminal", text: "Open terminal",
-                on: { click: () => wizardHandle?.close() } }),
-              el("div", { class: "field" },
-                el("label", { attrs: { for: "wizard-oauth-relay-url" }, text: "Redirect link from this sign-in" }),
-                el("div", { class: "proj-inline" }, relayInput, relayBtn),
-              ),
-              relayStatus,
-            ));
-          } else {
+          if (picked.kind === "api") {
             const grok = picked.id === "xai";
+            const deepSeek = picked.id === "deepseek";
             const compatible = picked.id === "openai_compat";
-            let labelVal = grok ? "Grok" : compatible ? "OpenAI-compatible server" : "OpenRouter";
-            let modelVal = grok ? grokPreset.model : compatible ? "" : "openrouter/free";
+            const example = picked.id === "openrouter" && preview;
+            const sampleService = preview && !example;
+            let service = null;
+            const labelBase = grok ? "Grok" : deepSeek ? "DeepSeek" : compatible ? "OpenAI-compatible server"
+              : example ? "OpenRouter example" : "OpenRouter";
+            const labels = new Set((modelsHubState.router?.routes || []).map(r => r.label?.toLowerCase()));
+            const unusedLabel = base => {
+              let name = base;
+              for (let n = 2; labels.has(name.toLowerCase()); n++) name = base + " " + n;
+              return name;
+            };
+            let labelVal = unusedLabel(labelBase + (sampleService ? " example" : ""));
+            let modelVal = grok ? grokPreset.model : deepSeek ? deepSeekPreset.model : compatible ? "" : "openrouter/free";
             let effortVal = "auto";
             let baseUrlVal = "";
+            let previousUrl = "";
             let keyless = false;
-            const preferred = modelsHubState.router?.active_default?.kind === "vendor_profile"
-              ? modelsHubState.router.active_default : null;
-            let setDefVal = !preferred;
+            const current = modelsHubState.router?.active_default;
+            const preferred = ["vendor_profile", "shared_provider", "api_connection"].includes(current?.kind) ? current : null;
+            const separate = Object.values(modelsHubState.defaultsData?.defaults?.local || {})
+              .some(d => d?.default_account_id || (d?.default_preset && d.default_preset !== "default"));
+            let setDefVal = Boolean(modelsHubState.router) && !preferred && !separate;
+            if (returning && picked.id === "openrouter") {
+              labelVal = returning.label;
+              modelVal = returning.model;
+              effortVal = returning.reasoning_effort;
+              setDefVal = returning.set_default;
+              returning = null;
+            }
             let keyEntry = picked.id !== "openrouter";
             let busy = false;
             let errText = "";
@@ -525,11 +488,13 @@ function openAddProviderWizard(refreshHost, { piSignIn, openRouterModels, provid
             const pane = el("div", { class: "wizard-step-body" });
             const renderPane = () => {
               clear(pane);
+              const manual = compatible && !service && !preview;
               const footer = wizardHandle.dialog.querySelector(".wizard-foot");
               footer.querySelector("#wizard-provider-save-btn")?.remove();
               if (okText) {
                 pane.append(notice("ok", okText), el("p", {
-                  text: setDefVal ? "Selected for new sessions with compatible agents. Send a message to test it."
+                  text: sampleService ? "Example only. Try selecting it in a new chat."
+                    : setDefVal ? "Selected for new sessions with compatible agents. Send a message to test it."
                     : "Choose it from the account menu when starting a chat or session.",
                 }), el("div", { class: "actions" },
                   el("a", { class: "btn primary", href: "#/first-steps", text: "Continue setup", on: { click: () => wizardHandle?.close() } }),
@@ -544,17 +509,23 @@ function openAddProviderWizard(refreshHost, { piSignIn, openRouterModels, provid
                 on: { submit: async (event) => {
                   event.preventDefault();
                   if (busy || okText || !form.isConnected) return;
+                  if (manual && addressChanged()) return;
+                  if (fields && !fields.valid()) return;
                   if (catalog && !catalog.parse()) {
                     modelInput.reportValidity();
                     return;
                   }
-                  if (file && !credentials.open) {
+                  if (fields) {
+                    labelVal = label.value;
+                    if (!deepSeek) modelVal = modelInput.value;
+                  }
+                  if (example || (file && !credentials.open)) {
                     form.querySelector("#wizard-provider-sign-in").click();
                     return;
                   }
                   const importing = file?.selected();
-                  const missing = !labelVal.trim() ? "label" : compatible && !baseUrlVal.trim() ? "url" :
-                    !modelVal.trim() ? "model" : !keyless && !importing && !keyInput.value.trim() ? "key" : "";
+                  const missing = !labelVal.trim() ? "label" : manual && !baseUrlVal.trim() ? "url" :
+                    !modelVal.trim() ? "model" : !sampleService && !keyless && !importing && !keyInput.value.trim() ? "key" : "";
                   if (missing) {
                     const input = form.querySelector("#wizard-provider-" + missing);
                     input.setCustomValidity(missing === "key" ? "Enter an API key." : "Fill in this field.");
@@ -583,21 +554,23 @@ function openAddProviderWizard(refreshHost, { piSignIn, openRouterModels, provid
                   try {
                     const saved = await addModelRouterProvider({
                       label: labelVal.trim(),
-                      provider: picked.id,
-                      base_url: baseUrlVal.trim(),
-                      api_key: keyless ? "" : key,
-                      keyless,
+                      provider: service?.id || picked.id,
+                      ...(!sampleService && {
+                        base_url: service ? "" : baseUrlVal.trim(),
+                        api_key: keyless ? "" : key,
+                        keyless,
+                        apply_to_all_agents: setDefVal,
+                      }),
                       model: modelVal.trim(),
-                      reasoning_effort: effortVal,
+                      reasoning_effort: service ? "auto" : effortVal,
                       set_default: setDefVal,
-                      apply_to_all_agents: setDefVal,
                     });
                     if (!pane.isConnected) return;
                     await refreshConnectionAccounts();
                     okText = "Saved " + (saved?.label || labelVal) + " (" + (saved?.model || modelVal) + ").";
                     if (refreshHost && pane.isConnected) refreshHost(true);
                   } catch (err) {
-                    errText = err?.status === 409
+                    errText = sampleService ? "Choose an unused example name and a public model ID." : err?.status === 409
                       ? "Check the account name and vault, then try again."
                       : "Could not save this provider. Check the name, key, model and server URL.";
                   } finally {
@@ -615,30 +588,45 @@ function openAddProviderWizard(refreshHost, { piSignIn, openRouterModels, provid
                 placeholder: picked.id === "openrouter" ? "sk-or-v1-..." : "API key or token",
                 attrs: { autocomplete: "off", spellcheck: "false", autocapitalize: "none", autocorrect: "off" },
               });
+              // Never carry private inputs, a model or a billing choice to a new destination.
+              const clearDestination = () => {
+                keyInput.value = modelVal = errText = "";
+                keyless = setDefVal = false;
+                effortVal = "auto";
+              };
+              const addressChanged = () => {
+                const next = form.querySelector("#wizard-provider-url").value.trim();
+                const changed = previousUrl && next !== previousUrl;
+                previousUrl = baseUrlVal = next;
+                if (!changed) return false;
+                clearDestination();
+                renderPane();
+                pane.querySelector(next ? "#wizard-provider-model" : "#wizard-provider-url")?.focus();
+                return true;
+              };
               const file = picked.id === "openrouter" ? openRouterKeyFile(keyInput, "wizard-provider-key-file") : null;
               const effortSel = customSelect({
                 id: "wizard-provider-effort",
                 ariaLabel: "Reasoning effort",
                 compact: true,
                 value: effortVal,
-                options: [
-                  { value: "auto", label: "Auto" },
-                  { value: "low", label: "Low" },
-                  { value: "medium", label: "Medium" },
-                  { value: "high", label: "High" },
-                  { value: "xhigh", label: "XHigh" },
-                  ...(!grok ? [{ value: "max", label: "Max" }] : []),
-                ],
+                options: effortOptions(deepSeek, grok),
                 onChange: (v) => { effortVal = v; },
               });
 
-              const modelInput = el("input", {
+              const modelInput = deepSeek ? customSelect({
+                id: "wizard-provider-model", ariaLabel: "DeepSeek model", value: modelVal,
+                options: deepSeekModels,
+                onChange: v => { modelVal = v; },
+              }) : el("input", {
                 type: "text", id: "wizard-provider-model", value: modelVal, required: true,
                 attrs: { spellcheck: "false", autocapitalize: "none", autocorrect: "off" },
-                placeholder: picked.id === "openrouter" ? "provider/model or OpenRouter link" : "Server model ID",
+                placeholder: picked.id === "openrouter" ? "provider/model or OpenRouter link"
+                  : service ? "Exact " + service.name + " model ID" : "Server model ID",
                 on: { input: ev => { modelVal = ev.target.value; } },
               });
               const catalog = picked.id === "openrouter" ? openRouterPicker({
+                example,
                 input: modelInput, browse: openRouterModels,
                 select: (model, effort) => {
                   modelVal = model;
@@ -649,12 +637,12 @@ function openAddProviderWizard(refreshHost, { piSignIn, openRouterModels, provid
               // so its key action belongs inside the optional key fields.
               const submit = el("button", {
                 type: "submit", class: "btn primary", id: "wizard-provider-save-btn",
-                attrs: { form: form.id }, disabled: busy, text: busy ? "Saving…" : "Save & connect",
+                attrs: { form: form.id }, disabled: busy, text: busy ? "Saving…" : sampleService ? "Add example" : "Save & connect",
               });
               if (!file) footer.querySelector(".wizard-foot-actions").append(submit);
               const keyFields = el("div", { class: "wizard-key-fields" },
                 keyless ? null : el("div", { class: "field" },
-                  el("label", { attrs: { for: "wizard-provider-key" }, text: "API key" }),
+                  el("label", { attrs: { for: "wizard-provider-key" }, text: service ? service.name + " API key" : "API key" }),
                   keyInput,
                 ),
                 file?.control,
@@ -673,27 +661,49 @@ function openAddProviderWizard(refreshHost, { piSignIn, openRouterModels, provid
                   }
                 } },
               }, el("summary", { text: "Use an API key or .txt file" }), keyFields);
-              form.append(el("div", { class: "wizard-model-fields" },
+              if (compatible && services.length) {
+                const selector = customSelect({
+                  id: "wizard-provider-service", ariaLabel: "Service", value: service?.id || "custom",
+                  options: [{ value: "custom", label: "Local or custom server" },
+                    ...services.map(s => ({ value: s.id, label: s.name + " API" }))],
+                  onChange: id => {
+                    if (busy || !form.isConnected || id === (service?.id || "custom")) return;
+                    service = services.find(s => s.id === id) || null;
+                    clearDestination();
+                    previousUrl = baseUrlVal = "";
+                    labelVal = unusedLabel((service?.name || labelBase) + (preview ? " example" : ""));
+                    renderPane();
+                    pane.querySelector("#wizard-provider-service + button")?.focus({ preventScroll: true });
+                  },
+                });
+                form.append(el("div", { class: "field" },
+                  el("label", { attrs: { for: "wizard-provider-service" }, text: "Service" }), selector,
+                  service && el("p", { class: "hint", id: "wizard-provider-target" },
+                    el("code", { text: service.base_url }), " · Automatic effort.",
+                    !sampleService && service.id === "openai_api" ? " API billing is separate from ChatGPT." : "")));
+              }
+              form.append(el("div", { class: service ? "wizard-key-fields" : "wizard-model-fields" },
                 el("div", { class: "field" },
-                  el("label", { attrs: { for: "wizard-provider-label" }, text: "Display name" }),
+                  el("label", { attrs: { for: "wizard-provider-label" }, text: example || sampleService ? "Example name" : "Display name" }),
                   el("input", {
                     type: "text",
                     id: "wizard-provider-label",
+                    attrs: catalog || service ? { maxlength: "48" } : {},
                     required: true,
                     value: labelVal,
                     placeholder: "e.g. Studio",
                     on: { input: (ev) => { labelVal = ev.target.value; } },
                   }),
                 ),
-                compatible ? el("div", { class: "field" },
+                manual ? el("div", { class: "field" },
                   el("label", { attrs: { for: "wizard-provider-url" }, text: "Base URL" }),
                   el("input", {
                     type: "url", id: "wizard-provider-url", required: true,
                     value: baseUrlVal, placeholder: "Server URL ending in /v1",
-                    on: { input: (ev) => { baseUrlVal = ev.target.value; } },
+                    on: { input: (ev) => { baseUrlVal = ev.target.value; }, change: addressChanged },
                   }),
                 ) : null,
-                compatible
+                manual
                   ? el("label", { class: "memory-toggle-row" },
                       el("input", {
                         type: "checkbox",
@@ -714,16 +724,16 @@ function openAddProviderWizard(refreshHost, { piSignIn, openRouterModels, provid
                     )
                   : null,
                 el("div", { class: "field" },
-                  el("label", { attrs: { for: "wizard-provider-model" }, text: catalog ? "Model ID or page link" : "Model ID" }),
+                  el("label", { attrs: { for: "wizard-provider-model" }, text: catalog ? "Model ID or page link" : deepSeek ? "Model" : "Model ID" }),
                   modelInput,
                 ),
-                el("div", { class: "field" },
+                !service && el("div", { class: "field" },
                   el("label", { attrs: { for: "wizard-provider-effort" }, text: "Reasoning effort" }),
                   effortSel,
                 ),
                 catalog?.control,
               ));
-              if (!file && !keyless) form.append(credentials);
+              if (!file && !keyless && !sampleService) form.append(credentials);
               form.append(
                 el("label", { class: "memory-toggle-row" },
                   el("input", {
@@ -735,28 +745,43 @@ function openAddProviderWizard(refreshHost, { piSignIn, openRouterModels, provid
                   el("span", { class: "memory-toggle-copy" },
                     el("span", { class: "memory-toggle-title", text: "Use by default with compatible agents" }),
                     el("span", { class: "memory-toggle-desc", text: "Eva Native and OMP, plus Pi Chat and supported FreeHand Work sessions." }),
-                    preferred ? el("span", { class: "memory-toggle-desc", text: "Turning this on replaces " + preferred.label + " as your preferred sign-in. It stays saved." }) : null,
+                    preferred ? el("span", { class: "memory-toggle-desc", text: "Turning this on replaces " + preferred.label + " as the default. That account stays saved." }) : null,
+                    separate ? el("span", { class: "memory-toggle-desc", text: "This also replaces separate default choices for those agents on this computer." }) : null,
                   ),
                 ),
-                el("p", { class: "hint", text: keyless
+                el("p", { class: "hint", text: example || sampleService ? "Preview only. Use example names and public model IDs. No sign-in or key needed." : keyless
                   ? "Your local server receives prompts and tool results."
                   : "Your provider receives prompts and tool results. Usage may cost money." }),
               );
-              if (grok) form.append(el("p", { class: "hint", id: "wizard-provider-target" },
+              if (grok && !preview) form.append(el("p", { class: "hint", id: "wizard-provider-target" },
                 "Use an xAI API key for ", el("code", { text: grokPreset.base_url }), ". Grok subscriptions are separate."));
-              if (picked.id === "openrouter") form.append(el("div", { class: "actions wizard-login" },
+              if (deepSeek && !preview) form.append(el("p", { class: "hint", id: "wizard-provider-target" },
+                "Use a DeepSeek API key for ", el("code", { text: deepSeekPreset.base_url }),
+                ". DeepSeek Harness and OpenRouter use separate sign-ins."));
+              const label = form.querySelector("#wizard-provider-label");
+              const fields = catalog || service || preview
+                ? guardSavedText(label, ...(deepSeek ? [] : [modelInput])) : null;
+              if (fields) form.append(fields.warning);
+              if (catalog) {
+                form.append(el("div", { class: "actions wizard-login" },
                   el("button", {
                     id: "wizard-provider-sign-in", class: file && !keyEntry ? "btn primary" : "btn", type: "button",
-                    text: openRouterModels ? "Sign in with OpenRouter" : "Sign in for OpenRouter Free",
+                    text: example ? "Preview OpenRouter" : openRouterModels ? "Sign in with OpenRouter" : "Sign in for OpenRouter Free",
                     on: { click: () => {
-                      if (busy || !form.isConnected) return;
+                      if (busy || !form.isConnected || !fields.valid()) return;
                       if (!catalog?.parse()) { modelInput.reportValidity(); return; }
-                      const label = form.querySelector("#wizard-provider-label");
                       if (!label.reportValidity() || !label.value.trim()) return label.focus();
-                      const choice = openRouterModels ? {
-                        model: modelVal.trim(), reasoning_effort: effortVal, set_default: setDefVal,
+                      const choice = openRouterModels || example ? {
+                        model: modelInput.value.trim(), reasoning_effort: effortVal, set_default: setDefVal,
                       } : null;
-                      if (addOpenRouterAccount(labelVal.trim(), choice)) {
+                      const name = label.value.trim();
+                      const revision = currentSessionRevision();
+                      const back = choice && (() => {
+                        if (!activeProviderWizard && revision === currentSessionRevision()) {
+                          openAddProviderWizard(refreshHost, options, { ...choice, label: name, preview });
+                        }
+                      });
+                      if (addOpenRouterAccount(name, choice, back, preview)) {
                         keyInput.value = "";
                         file.clear();
                         wizardHandle?.close();
@@ -766,11 +791,12 @@ function openAddProviderWizard(refreshHost, { piSignIn, openRouterModels, provid
                       }
                     } },
                   }),
-                  el("span", { class: "hint", text: openRouterModels
+                  !example && el("span", { class: "hint", text: openRouterModels
                     ? "Continue in your browser or paste a one-time code."
                     : "Choose the API key option for a specific model." }),
-              ));
-              if (file) form.append(credentials);
+                ));
+              }
+              if (file && !example) form.append(credentials);
             };
 
             renderPane();
@@ -782,6 +808,7 @@ function openAddProviderWizard(refreshHost, { piSignIn, openRouterModels, provid
     ],
   });
   activeProviderWizard = wizardHandle;
+  if (returning) wizardHandle.goTo(1);
 }
 
 function buildDefaultRouterPanel(lanesData, lanesUnavailable, onRefresh) {
@@ -1157,7 +1184,8 @@ function buildAgentsDefaultsTab(onRefresh) {
       seen.add(val);
       out.push({
         value: val,
-        label: [r.label, r.raw_model || r.model, agentId === "freehand" && r.connection_id ? "Work only" : ""].filter(Boolean).join(" · "),
+        label: [r.label, r.account_id && r.account_label, r.raw_model || r.model,
+          agentId === "freehand" && r.connection_id ? "Work only" : ""].filter(Boolean).join(" · "),
       });
     }
     return out;

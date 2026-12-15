@@ -194,9 +194,23 @@ const ASSETS: &[(&str, Asset)] = &[
         },
     ),
     (
+        "css/watch-flow.css",
+        Asset {
+            bytes: include_bytes!("../web/css/watch-flow.css"),
+            content_type: "text/css; charset=utf-8",
+        },
+    ),
+    (
         "css/settings-hub.css",
         Asset {
             bytes: include_bytes!("../web/css/settings-hub.css"),
+            content_type: "text/css; charset=utf-8",
+        },
+    ),
+    (
+        "css/settings-messaging.css",
+        Asset {
+            bytes: include_bytes!("../web/css/settings-messaging.css"),
             content_type: "text/css; charset=utf-8",
         },
     ),
@@ -355,6 +369,13 @@ const ASSETS: &[(&str, Asset)] = &[
         },
     ),
     (
+        "ui/plugin-desktop.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/plugin-desktop.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
         "ui/plugin-setup.js",
         Asset {
             bytes: include_bytes!("../web/ui/plugin-setup.js"),
@@ -404,9 +425,30 @@ const ASSETS: &[(&str, Asset)] = &[
         },
     ),
     (
+        "ui/settings-messaging.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/settings-messaging.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
         "ui/view-settings.js",
         Asset {
             bytes: include_bytes!("../web/ui/view-settings.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/template-picker.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/template-picker.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/template-editor.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/template-editor.js"),
             content_type: "application/javascript; charset=utf-8",
         },
     ),
@@ -449,6 +491,34 @@ const ASSETS: &[(&str, Asset)] = &[
         "ui/watch-sources.js",
         Asset {
             bytes: include_bytes!("../web/ui/watch-sources.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/watch-flow.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/watch-flow.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/watch-art.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/watch-art.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/watch-automation.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/watch-automation.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/factory-batch.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/factory-batch.js"),
             content_type: "application/javascript; charset=utf-8",
         },
     ),

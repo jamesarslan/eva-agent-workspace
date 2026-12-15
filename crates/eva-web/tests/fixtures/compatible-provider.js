@@ -16,11 +16,23 @@
   check(detectSecrets(marker).some(hit => hit.kind === "XAI_KEY"), "key missing from paste guard");
   check(!detectSecrets("xai-grok-api").length, "ordinary text flagged");
   const writes = [];
+  let probes = 0;
+  const rows = ["xAI", "DeepSeek"].map((provider, i) => ({
+    id: "shared:vendor" + i, provider, label: "Example " + i, ready: true, shared: true,
+    managed: false, billing: provider + " sample", model: "sample",
+  }));
   let releaseRouter;
   const delayed = new Promise(resolve => { releaseRouter = resolve; });
   window.fetch = (url, opts = {}) => {
     const target = new URL(url, location.href);
     if (target.origin !== location.origin) throw new Error("unexpected remote request");
+    if (target.pathname === "/api/local/model-connections") {
+      return Response.json({ model_connections: rows, vendor_profiles: [], connection_support: {} });
+    }
+    if (opts.method === "POST" && rows.some(r => target.pathname === "/api/local/model-connections/" + encodeURIComponent(r.id) + "/check")) {
+      probes++;
+      return Response.json({ ok: true });
+    }
     if (target.pathname === "/api/local/model-router/provider" && opts.method === "POST") {
       const { api_key, ...fields } = JSON.parse(opts.body);
       writes.push({ ...fields, hasKey: api_key === marker });
@@ -32,7 +44,6 @@
   };
   const pick = async id => {
     $('[data-provider="' + id + '"]').click();
-    $("#models-add-wizard .wizard-foot .primary").click();
     await wait(() => $("#wizard-provider-key"), "API input");
     const modal = $("#models-add-wizard");
     check(!modal.textContent.includes("null") && !modal.textContent.includes("undefined"), "placeholder shown");
@@ -72,6 +83,41 @@
       !post.apply_to_all_agents && !post.set_default && post.reasoning_effort === "auto" &&
       post.provider === "xai" && post.base_url === "" &&
       post.model === "grok-4.7" && !document.body.innerText.includes(marker), "wrong provider payload");
+    $("#models-add-wizard .dialog-head button").click();
+    $("#models-add-provider-btn").click();
+    await pick("deepseek");
+    const secret = $("#wizard-provider-key");
+    const model = $("#wizard-provider-model");
+    const effort = $("#wizard-provider-effort");
+    const target = $("#wizard-provider-target");
+    check(!secret.value && secret.type === "password" && !$("#wizard-provider-url") && !$("#wizard-provider-keyless") &&
+      target.textContent.includes("https://api.deepseek.com/v1") && target.textContent.includes("DeepSeek Harness") &&
+      target.textContent.includes("OpenRouter"), "wrong DeepSeek destination or billing");
+    check(model.value === "deepseek-flash" && [...model.options].map(o => o.value).join() === "deepseek-flash,deepseek-v4-pro" &&
+      [...effort.options].map(o => o.value).join() === "auto,low,high,max", "wrong DeepSeek preset");
+    for (const [select, value] of [[model, "deepseek-v4-pro"], [effort, "max"]]) {
+      select.value = value;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    type("#wizard-provider-label", "Lab");
+    type("#wizard-provider-key", marker);
+    if ($("#wizard-provider-apply-all").checked) $("#wizard-provider-apply-all").click();
+    $("#wizard-provider-save-btn").click();
+    await wait(() => $("#models-add-wizard")?.innerText.includes("Saved Lab"), "saved DeepSeek account");
+    const second = writes.at(-1);
+    check(writes.length === 2 && second.hasKey && !secret.value && !second.keyless && !second.apply_to_all_agents &&
+      !second.set_default && second.provider === "deepseek" && second.base_url === "" &&
+      second.model === "deepseek-v4-pro" && second.reasoning_effort === "max" &&
+      !document.body.innerText.includes(marker), "wrong DeepSeek payload");
+    $("#models-add-wizard .dialog-head button").click();
+    for (const row of rows) {
+      const selector = '.model-account-row[aria-label="' + row.label + '"]';
+      await wait(() => $(selector) && !$("#model-accounts").inert, "provider row");
+      [...$(selector).querySelectorAll("button")].find(b => b.textContent === "Check").click();
+      await wait(() => $("#model-accounts")?.innerText.includes(row.label + " · The saved key is available"), "local key check");
+      check(!$("#model-accounts").innerText.includes("OpenRouter accepted"), "claimed verification from the wrong provider");
+    }
+    check(probes === 2, "wrong probe count");
     return "ok";
   } finally { releaseRouter(); window.fetch = original; }
 })()

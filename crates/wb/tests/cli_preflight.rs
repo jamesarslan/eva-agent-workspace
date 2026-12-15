@@ -228,8 +228,56 @@ fn run_wb_isolated(profile_dir: &std::path::Path, bin_dir: &std::path::Path, arg
         .env_remove("WB_CLAUDE_BIN")
         .env_remove("WB_PI_BIN")
         .env_remove("WB_AGY_BIN")
+        .env_remove("WB_LAUNCH_BIN")
+        .env_remove("OMP_PROFILE")
+        .env_remove("PI_CODING_AGENT_DIR")
         .env_remove("WB_OMP_CONFIG");
     cmd.output().expect("spawn wb")
+}
+
+#[test]
+fn pinned_omp_preflight_launch_and_run_use_only_one_named_worker() {
+    let (root, repo) = init_temp_git_repo("pinned-omp");
+    let home = root.join("home");
+    let cfg = home.join(".omp").join("agent");
+    std::fs::create_dir_all(&cfg).unwrap();
+    let path = cfg.join("config.yml");
+    std::fs::write(&path, "modelPresets:\n  Studio.v2_A:\n    default: example\n  Backup:\n    default: backup\n").unwrap();
+    let bin = make_isolated_bin_dir(&root);
+    stub_new_omp(&bin);
+    let name = "omp-preset:Studio.v2_A";
+    let project = repo.to_str().unwrap();
+    let call = |args: &[&str]| run_wb_isolated(&home, &bin, args);
+    let check = call(&["doctor", "--profile", name, "--read-only", "--json"]);
+    let doc: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
+    let route = &doc["route_preflight"];
+    assert!(check.status.success(), "{route}");
+    assert_eq!(route["fallback_chain"], serde_json::json!(["Studio.v2_A"]));
+    assert_eq!(route["resolved_argv"], serde_json::json!([
+        "-p", "--no-session", "--mode", "json", "--preset", "Studio.v2_A",
+        "--no-tools", "--tools", "read,grep,glob", "<stdin>"
+    ]));
+    let launch = ["launch", "--repo", project, "--profile", name, "--trust", "--dry-run", "--json"];
+    let result = call(&launch);
+    let plan: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert!(result.status.success(), "{plan}");
+    assert_eq!(plan["plan"]["args"], serde_json::json!(["--preset", "Studio.v2_A"]));
+    assert_eq!(plan["launched"], false);
+    let run = ["run", "pinned review", "--workflow", "direct", "--repo", project, "--profile", name,
+        "--min-free-ram-gb", "0.05", "--verify-cmd", VERIFY_PASS, "--json"];
+    let result = call(&run);
+    let receipt: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert!(result.status.success(), "{receipt}");
+    assert_eq!(receipt["profile"], name);
+    assert_eq!(receipt["check_outcome"], "pass");
+    // A rename after a saved selection is a refusal, never permission to pick another account.
+    std::fs::write(path, "modelPresets:\n  Backup:\n    default: backup\n").unwrap();
+    for args in [&launch[..], &run[..]] {
+        let rejected = call(args);
+        assert!(!rejected.status.success());
+        assert!(String::from_utf8_lossy(&rejected.stdout).contains("selected OMP preset"));
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 fn stub_old_omp(bin_dir: &std::path::Path) {
@@ -251,11 +299,11 @@ fn stub_new_omp(bin_dir: &std::path::Path) {
         "omp",
         r#"
 if [ "$1" = "--version" ]; then echo "omp/19.4.0"; exit 0; fi
-if [ "$1" = "--help" ]; then echo "Usage: omp [options]"; echo "  --preset <name>"; echo "  --approval-mode <mode>"; exit 0; fi
+if [ "$1" = "--help" ]; then echo "Usage: omp [options]"; echo "  --preset <name>"; echo "  --no-tools"; echo "  --tools <names>"; echo "  --approval-mode <mode>"; exit 0; fi
 echo "change from omp" > changed.txt
 echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"done"}],"usage":{"input":10,"output":5}}}'
 "#,
-        "if \"%1\"==\"--version\" (echo omp/19.4.0 & exit /b 0)\r\nif \"%1\"==\"--help\" (echo   --preset & echo   --approval-mode & exit /b 0)\r\necho change from omp > changed.txt\r\necho {\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"done\"}],\"usage\":{\"input\":10,\"output\":5}}}",
+        "if \"%1\"==\"--version\" (echo omp/19.4.0 & exit /b 0)\r\nif \"%1\"==\"--help\" (echo   --preset & echo   --no-tools & echo   --tools & echo   --approval-mode & exit /b 0)\r\necho change from omp > changed.txt\r\necho {\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"done\"}],\"usage\":{\"input\":10,\"output\":5}}}",
     );
 }
 
@@ -886,7 +934,7 @@ fn three_stage_run_cost_equals_sum_in_list_status_and_distil_event() {
         &format!(
             r#"
 if [ "$1" = "--version" ]; then echo "omp/19.4.0"; exit 0; fi
-if [ "$1" = "--help" ]; then echo "Usage: omp [options]"; echo "  --preset <name>"; echo "  --approval-mode <mode>"; exit 0; fi
+if [ "$1" = "--help" ]; then echo "Usage: omp [options]"; echo "  --preset <name>"; echo "  --no-tools"; echo "  --tools <names>"; echo "  --approval-mode <mode>"; exit 0; fi
 COUNT=0
 if [ -f "{counter}" ]; then read -r COUNT < "{counter}"; fi
 COUNT=$((COUNT + 1))

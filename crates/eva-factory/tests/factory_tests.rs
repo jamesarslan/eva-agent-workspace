@@ -205,6 +205,27 @@ fn trust_store_invalidates_when_command_changes() {
 }
 
 #[test]
+fn list_baseline_requires_explicit_evidence_for_the_trusted_commands() {
+    let tmp = TempDir::new("batch-trust");
+    let repo = tmp.path().join("demo-repo");
+    fs::create_dir(&repo).unwrap();
+    let store = FactoryStore::new(&tmp.path().join("demo-home"));
+    let mut recipe = sample_recipe(&repo);
+    store.save(&recipe, &mut FactoryState::default()).unwrap();
+    assert!(store.trusted_baseline(&recipe).unwrap().is_none());
+    let mut trust = TrustStore::default();
+    trust.record_trust(&repo, &recipe.checks, Utc::now());
+    store.save_trust(&trust).unwrap();
+    assert!(store.trusted_baseline(&recipe).unwrap().is_some());
+    recipe.checks.reverse();
+    assert!(store.trusted_baseline(&recipe).unwrap().is_none());
+    recipe.checks.reverse();
+    fs::write(store.state_path("demo"), "keep_in_folder = false\n").unwrap();
+    assert!(store.load("demo").unwrap().1.checks_proven);
+    assert!(store.trusted_baseline(&recipe).unwrap().is_none());
+}
+
+#[test]
 fn limits_enforced_for_concurrency_and_daily_count() {
     let mut ledger = RunLedger::default();
     let limits = LimitsConfig {

@@ -1,9 +1,12 @@
 // Code Factories view: list, guided creation wizard, and interactive SVG pipeline node view.
 
 import { clear, el, formatClockTime, formatDateTime, formatDuration } from "./dom.js";
+import { currentSessionRevision, fetchLocalPresets } from "./api.js";
 import { chip, commandBox, customSelect, errorWithCommand, factoryLevelBlock, icon, notice, panel, skeleton, tabBar } from "./components.js";
 import { openFolderPickerDialog } from "./folder-picker.js";
-import { guardSavedText } from "./secrets.js";
+import { batchSnapshot, withTaskList } from "./factory-batch.js";
+import { detectSecrets, guardSavedText } from "./secrets.js";
+import { handleTemplateCommand, withTemplates } from "./template-picker.js";
 import { mountEmbeddedWatch, stopWatch } from "./view-watch.js";
 
 const LOOPBACK_EXAMPLE_URL = "http" + "://127.0.0.1:4173/";
@@ -263,6 +266,108 @@ function buildLookFindings(look) {
   return wrap;
 }
 
+// Match the existing Change level suggestions. Keep an empty edit empty so
+// a missing limit can never turn back into a default during review.
+const runLimits = [
+  { field: "minutes_per_run", label: "Minutes per run", initial: 20, max: 240 },
+  { field: "runs_at_once", label: "Runs at once", initial: 1, max: 10 },
+  { field: "runs_per_day", label: "Runs per day", initial: 5, max: 100 },
+];
+
+const ompPrefix = "omp-preset:";
+const workerPresets = new WeakMap();
+
+// Model accounts, synthetic defaults and other agents can also appear in
+// this response. Only offer an unambiguous name from OMP's own config.
+function savedOmpNames(report) {
+  const omp = report?.omp;
+  if (omp?.installed !== true || omp.supports_preset !== true || omp.config_found !== true ||
+      !Array.isArray(omp.presets) || !Array.isArray(report.presets)) return [];
+  const unique = rows => {
+    const names = new Map();
+    for (const row of rows) {
+      if (typeof row?.name === "string") names.set(row.name, names.has(row.name) ? null : row);
+    }
+    return names;
+  };
+  const profiles = unique(report.presets.filter(row => row?.harness === "omp"));
+  const names = [];
+  for (const [name, entry] of unique(omp.presets)) {
+    const row = profiles.get(name);
+    if (entry && row?.source === "omp_config" && row.id === "omp:" + name && row.ready === true &&
+        /^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$/.test(name) && !detectSecrets(name).length) names.push(name);
+  }
+  return names;
+}
+
+function workerField(wizard, props) {
+  const hint = el("p", { class: "field-hint", id: "factory-worker-hint" });
+  const input = el("input", {
+    id: "factory-wizard-worker", type: "text", value: wizard.worker ?? "auto",
+    attrs: { placeholder: "auto", autocomplete: "off", autocapitalize: "none", spellcheck: "false",
+      "aria-describedby": hint.id },
+    on: { input: () => { updateHint(); props.onWizardField("worker", input.value); } },
+  });
+  function updateHint() {
+    hint.textContent = input.value.trim().startsWith(ompPrefix)
+      ? "Review and approve this preset before saving. OMP keeps its own permission checks."
+      : "Leave auto for Eva to choose.";
+  }
+  updateHint();
+  const controls = el("div", { class: "factory-inline-row" }, input);
+  // Starting a new step refreshes the names. An in-step redraw must never
+  // repeat a slow probe or replace an in-progress manual edit.
+  const session = currentSessionRevision();
+  if (workerPresets.get(wizard)?.session !== session) {
+    workerPresets.set(wizard, { session, names: fetchLocalPresets().then(savedOmpNames).catch(() => []) });
+  }
+  workerPresets.get(wizard).names.then(names => {
+    const current = () => controls.isConnected && currentSessionRevision() === session;
+    if (!current() || !names.length) return;
+    const selected = () => names.find(name => input.value === ompPrefix + name) || "";
+    const picker = customSelect({
+      id: "factory-wizard-omp", ariaLabel: "Use a saved OMP preset", compact: true, align: "right",
+      value: selected(),
+      options: [{ value: "", label: "OMP presets", disabled: true },
+        ...names.map(name => ({ value: name, label: name, shortLabel: "OMP presets" }))],
+      onChange: name => {
+        if (!current() || !names.includes(name)) return;
+        input.value = ompPrefix + name;
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      },
+    });
+    input.addEventListener("input", () => {
+      const value = selected();
+      if (value !== picker.getValue()) picker.setValue(value);
+    });
+    controls.append(picker);
+  });
+  return el("div", { class: "field" }, el("label", { attrs: { for: input.id }, text: "Worker profile" }), controls, hint);
+}
+
+export function factoryWizardLimits(wizard) {
+  const limits = {};
+  for (const { field, initial, max } of runLimits) {
+    const n = Number(wizard[field] ?? initial);
+    if (!Number.isInteger(n) || n < 1 || n > max) return null;
+    limits[field] = n;
+  }
+  return limits;
+}
+
+export function matchesFactoryReview(wizard, prepared) {
+  const recipe = prepared?.recipe;
+  const worker = String(wizard.worker || "").trim() || "auto";
+  if ((worker.startsWith(ompPrefix) || String(recipe?.worker).startsWith(ompPrefix)) &&
+      recipe?.worker !== worker) return false;
+  if (wizard.level !== "autonomous") return !prepared?.autonomous && recipe?.level !== "autonomous";
+  const limits = factoryWizardLimits(wizard);
+  return prepared?.autonomous === true && recipe?.level === "autonomous" &&
+    recipe.name === wizard.name.trim() && recipe.deliver?.mode === "branch" &&
+    recipe.worker === worker && Boolean(limits) &&
+    runLimits.every(({ field }) => limits[field] === recipe.limits?.[field]);
+}
+
 function buildWizard(props) {
   const { wizard, uiLevel, workLevel } = props;
   const p = panel("New factory", {
@@ -498,13 +603,6 @@ function buildWizard(props) {
       attrs: { placeholder: "AGENTS.md (optional)", autocomplete: "off" },
       on: { input: (ev) => props.onWizardField("rulesFile", ev.target.value) },
     });
-    const workerInput = el("input", {
-      id: "factory-wizard-worker",
-      type: "text",
-      value: wizard.worker || "auto",
-      attrs: { placeholder: "auto", autocomplete: "off" },
-      on: { input: (ev) => props.onWizardField("worker", ev.target.value) },
-    });
     const wizardLevelIds = uiLevel === "build" ? ["guarded", "assisted", "autonomous"] : ["guarded", "assisted"];
     const wizardLevelText = {
       guarded: "Guarded (pause for approval before edits)",
@@ -550,13 +648,7 @@ function buildWizard(props) {
           el("label", { attrs: { for: "factory-wizard-rules" }, text: "Rules file (optional)" }),
           rulesInput,
         ),
-        el(
-          "div",
-          { class: "field" },
-          el("label", { attrs: { for: "factory-wizard-worker" }, text: "Worker profile" }),
-          workerInput,
-          el("p", { class: "field-hint", text: "Leave auto for Eva to choose." }),
-        ),
+        workerField(wizard, props),
         el(
           "div",
           { class: "field" },
@@ -567,6 +659,20 @@ function buildWizard(props) {
     );
     if (wizardBlockedHints.length) {
       prepForm.append(el("div", { class: "factory-level-blocked-list" }, wizardBlockedHints));
+    }
+    if (wizard.level === "autonomous" && uiLevel === "build") {
+      prepForm.append(el("fieldset", { class: "factory-proof-fieldset", id: "factory-wizard-limits" },
+        el("legend", { class: "factory-proof-legend", text: "Autonomous limits" }),
+        el("div", { class: "factory-limits-grid" }, runLimits.map(({ field, label, initial, max }) => {
+          const id = "factory-wizard-" + field.replaceAll("_", "-");
+          return el("div", { class: "field" },
+            el("label", { attrs: { for: id }, text: label }),
+            el("input", { id, type: "number", value: String(wizard[field] ?? initial),
+              attrs: { min: "1", max: String(max), step: "1", required: "", inputmode: "numeric" },
+              on: { input: event => props.onWizardField(field, event.target.value) } }));
+        })),
+        el("p", { class: "field-hint", text:
+          "Adjust these limits for this factory. Lists run one task at a time and need at least two runs left today. Provider costs can vary." })));
     }
 
     const requireArtifactsCheck = el("input", {
@@ -605,7 +711,7 @@ function buildWizard(props) {
       },
       on: { input: (ev) => props.onWizardField("proofProtectedPaths", ev.target.value) },
     });
-    const prepGuard = guardSavedText(checkInput, browserUrlsInput);
+    const prepGuard = guardSavedText(checkInput, browserUrlsInput, prepForm.querySelector("#factory-wizard-worker"));
     prepForm.append(prepGuard.warning);
 
     prepForm.append(
@@ -723,6 +829,13 @@ function buildWizard(props) {
         el("div", { class: "factory-look-value", text: levelLabel(recipe.level || wizard.level) }),
       ),
     );
+    if (prep.autonomous) {
+      const limits = recipe.limits;
+      reviewGrid.append(el("div", { class: "factory-look-card", id: "factory-review-limits" },
+        el("div", { class: "factory-look-label", text: "Autonomous limits" }),
+        el("div", { class: "factory-look-value", text: limits.minutes_per_run + " min per run · " +
+          limits.runs_at_once + " at once · " + limits.runs_per_day + " per day" })));
+    }
     const reviewPurpose = recipe.purpose || wizard.purpose;
     if (reviewPurpose) {
       reviewGrid.append(
@@ -806,7 +919,9 @@ function buildWizard(props) {
           text:
             "I trust " +
             (prep.folder || recipe.folder || wizard.folder) +
-            " and allow Eva to run the check command shown above.",
+            " and allow Eva to run the check command shown above." +
+            (String(recipe.worker).startsWith(ompPrefix)
+              ? " I approve OMP preset “" + recipe.worker.slice(ompPrefix.length) + "” for this factory." : ""),
         }),
       ),
     );
@@ -825,7 +940,30 @@ function buildWizard(props) {
       }
     }
 
-    const canConfirm = Boolean(wizard.trustConfirmed) && !wizard.confirmLoading;
+    const canConfirm = () => Boolean(wizard.trustConfirmed) && !wizard.confirmLoading &&
+      (!prep.autonomous || (wizard.confirmName === recipe.name && uiLevel === "build" && workLevel?.level === "turbo"));
+    const save = el("button", {
+      class: "btn primary", type: "submit", id: "factory-wizard-confirm-btn",
+      text: wizard.confirmLoading ? "Running checks and saving…" : "Confirm and save",
+      disabled: !canConfirm(),
+    });
+    if (prep.autonomous) {
+      const id = "factory-wizard-confirm-name";
+      confirmForm.append(el("div", { class: "field" },
+        el("p", { class: "field-hint", id: "factory-wizard-access", text:
+          "Once started, tasks can edit without another prompt and use model credits. Each Git run gets its own branch. Outside Git, edits happen in this folder." }),
+        el("label", { attrs: { for: id }, text: "Type " + recipe.name + " to confirm Autonomous" }),
+        el("input", { id, type: "text", value: wizard.confirmName || "", disabled: wizard.confirmLoading,
+          attrs: { autocomplete: "off", autocapitalize: "none", spellcheck: "false", required: "",
+            "aria-describedby": "factory-wizard-access" },
+          on: { input: event => {
+            props.onWizardField("confirmName", event.target.value);
+            save.disabled = !canConfirm();
+          } } })));
+      if (uiLevel !== "build" || workLevel?.level !== "turbo") {
+        confirmForm.append(notice("warn", "Autonomous requires Everything in Settings and Turbo on this computer. Go back to review the level."));
+      }
+    }
     confirmForm.append(
       el(
         "div",
@@ -837,19 +975,20 @@ function buildWizard(props) {
           disabled: wizard.confirmLoading,
           on: { click: () => props.onWizardBack() },
         }),
-        el("button", {
-          class: "btn primary",
-          type: "submit",
-          id: "factory-wizard-confirm-btn",
-          text: wizard.confirmLoading ? "Running checks and saving…" : "Confirm and save",
-          attrs: { disabled: canConfirm ? null : "" },
-        }),
+        save,
       ),
     );
     p.body.append(confirmForm);
   } else if (stepNum >= 5 && wizard.confirmResult) {
     const saved = wizard.confirmResult;
     const recipe = saved.recipe || {};
+    const local = props.data?.factories?.filter(f => !f.machine && f.name === recipe.name) || [];
+    const canDraft = recipe.level === "autonomous" && recipe.limits?.runs_per_day >= 2 &&
+      local.length === 1 && local[0].batch_supported === true && !local[0].batch_preview &&
+      local[0].folder === recipe.folder && local[0].worker === recipe.worker &&
+      JSON.stringify(local[0].checks) === JSON.stringify(recipe.checks) &&
+      local[0].effective_level === "autonomous" && local[0].checks_proven &&
+      !props.runState?.loading && !props.runState?.listPosting && !props.runState?.task && !props.runState?.hasListDraft;
     p.body.append(
       notice(
         "ok",
@@ -861,8 +1000,12 @@ function buildWizard(props) {
       el(
         "div",
         { class: "actions" },
+        canDraft && el("button", {
+          class: "btn primary", id: "factory-wizard-prepare-list", type: "button", text: "Prepare a list",
+          on: { click: () => props.onPrepareCreatedList(recipe) },
+        }),
         el("button", {
-          class: "btn primary",
+          class: canDraft ? "btn" : "btn primary",
           type: "button",
           text: "Watch factory",
           on: { click: () => props.onWatchFactory?.({
@@ -1304,6 +1447,7 @@ function buildFactoryCard(factory, props) {
       factory.source === "discovered" ? chip("discovered") : null,
       chip(levelLabel(factory.level), levelChipKind(factory.level)),
       el("span", { class: "factory-check-state" + (factory.checks_proven ? "" : " unproven"), text: checksText }),
+      batchSnapshot(factory),
     ),
     isRemote
       ? null
@@ -1414,9 +1558,9 @@ function buildFactoryCard(factory, props) {
 
   // Inline Run a task panel
   if (!isRemote && runState && runPanelName === factory.name) {
-    const taskInput = el("input", {
+    const taskInput = el("textarea", {
       id: "factory-run-task-input",
-      type: "text",
+      rows: 3,
       value: runState.task || "",
       disabled: runState.loading,
       attrs: { placeholder: "Describe the coding task to run…", autocomplete: "off" },
@@ -1439,6 +1583,7 @@ function buildFactoryCard(factory, props) {
         on: {
           submit: (ev) => {
             ev.preventDefault();
+            if (handleTemplateCommand(taskInput, "Factory")) return;
             if (taskGuard.valid()) props.onSubmitRun(runState);
           },
         },
@@ -1461,7 +1606,7 @@ function buildFactoryCard(factory, props) {
         "div",
         { class: "field" },
         el("label", { attrs: { for: "factory-run-task-input" }, text: "Task" }),
-        taskInput,
+        withTemplates(taskInput, "Factory"),
         taskGuard.warning,
       ),
       el(
@@ -1511,7 +1656,7 @@ function buildFactoryCard(factory, props) {
         el("pre", { class: "factory-output-pre", text: lines.join("\n") }),
       );
     }
-    card.append(runForm);
+    card.append(withTaskList(runForm, factory, runState, props));
   }
 
   // Inline Change level panel
@@ -1549,7 +1694,7 @@ function buildFactoryCard(factory, props) {
       sub.append(
         el("p", {
           class: "field-hint",
-          text: "Autonomous mode is only available at the Build level in Settings.",
+          text: "To see Autonomous, choose Everything in Settings → General. It also needs Turbo, proven checks and limits.",
         }),
       );
     }
@@ -1643,7 +1788,7 @@ function buildFactoryCard(factory, props) {
               atOnceVal +
               " run at once, " +
               perDayVal +
-              " runs per day. Eva will run without pausing for approval.",
+              " runs per day. Tasks can start without another prompt. A worker may still ask for review.",
           }),
           el(
             "div",
@@ -2513,6 +2658,7 @@ export function renderFactories(host, props) {
   const machines = Array.isArray(props.data?.machines) ? props.data.machines : [];
   const importOpen = local && Boolean(props.importDrawer?.open);
   const setupOpen = local && props.wizard.open && !importOpen;
+  if (previous.step !== "3" || !setupOpen || props.wizard.step !== 3) workerPresets.delete(props.wizard);
   const editing = importOpen || (setupOpen && props.wizard.step < 5);
   const rows = Array.isArray(props.data?.factories) ? props.data.factories : [];
   // Some hosts return every computer when the local filter is implicit.
@@ -2616,7 +2762,7 @@ export function renderFactories(host, props) {
         wizard.scrollIntoView({ block: "start", behavior: "instant" });
       });
     }
-  } else if (previous.step && !importOpen && local) {
+  } else if (previous.step && !importOpen && local && !props.runState?.prepareList) {
     queueMicrotask(() => {
       if (createButton.isConnected && document.activeElement === document.body) createButton.focus();
     });

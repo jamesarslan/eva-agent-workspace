@@ -92,8 +92,24 @@ fn chat_profile_switches_require_review_and_never_resend_on_another_route() {
 }
 
 #[test]
+fn pi_named_subscriptions_bind_the_provider_device_page_model_and_chat_only_access() {
+    check_viewports(
+        include_str!("fixtures/pi-subscriptions.js"),
+        "Pi subscription profiles",
+    );
+}
+
+#[test]
 fn first_project_preserves_the_shared_model_and_isolates_paired_folder_notes() {
     check_viewports(include_str!("fixtures/first-project.js"), "first project");
+}
+
+#[test]
+fn hands_free_omp_work_is_one_launch_with_a_visible_stop_and_no_machine_change() {
+    check_viewports(
+        include_str!("fixtures/work-once.js"),
+        "hands-free Work",
+    );
 }
 
 #[test]
@@ -109,6 +125,14 @@ fn pins_and_folders_follow_the_current_chat_filter_without_duplicates() {
     check_viewports(
         include_str!("fixtures/chat-history.js"),
         "chat history filters",
+    );
+}
+
+#[test]
+fn saved_account_models_are_scoped_by_source_and_leave_defaults_unchanged() {
+    check_viewports(
+        include_str!("fixtures/account-models.js"),
+        "add models to an existing account",
     );
 }
 
@@ -137,6 +161,14 @@ fn memory_grouping_keeps_drafts_pages_and_late_responses_in_the_selected_folder(
 }
 
 #[test]
+fn openrouter_examples_choose_named_models_and_cancel_returns_to_public_fields() {
+    check_viewports(
+        include_str!("fixtures/openrouter-preview.js"),
+        "OpenRouter examples and review cancellation",
+    );
+}
+
+#[test]
 fn openrouter_approval_uses_one_local_return_or_an_explicit_headless_code() {
     check_viewports(
         include_str!("fixtures/openrouter-return.js"),
@@ -161,10 +193,42 @@ fn firecrawl_local_install_checks_the_host_and_leaves_sharing_off() {
 }
 
 #[test]
+fn plugin_preview_collects_only_example_names_and_explicit_permissions() {
+    check_viewports(
+        include_str!("fixtures/plugin-examples.js"),
+        "plugin example accounts",
+    );
+}
+
+#[test]
+fn preview_account_picker_uses_examples_without_login_links_codes_or_commands() {
+    check_viewports(
+        include_str!("fixtures/provider-preview.js"),
+        "offline preview sign-ins",
+    );
+}
+
+#[test]
+fn provider_sign_ins_start_directly_check_installation_and_keep_chat_drafts() {
+    check_viewports(
+        include_str!("fixtures/provider-signins.js"),
+        "named provider sign-ins",
+    );
+}
+
+#[test]
+fn hosted_api_service_switches_clear_private_model_and_billing_choices() {
+    check_viewports(
+        include_str!("fixtures/hosted-api.js"),
+        "hosted API accounts",
+    );
+}
+
+#[test]
 fn compatible_provider_shortcut_isolated_from_manual_server_input() {
     check_viewports(
         include_str!("fixtures/compatible-provider.js"),
-        "Grok API provider",
+        "Grok and DeepSeek API providers",
     );
 }
 
@@ -214,4 +278,9 @@ fn unsent_chats_keep_separate_projects_accounts_and_in_memory_drafts() {
 #[test]
 fn send_and_work_wait_for_the_selected_chat_project_to_finish_saving() {
     check_viewports(include_str!("fixtures/chat-project-moves.js"), "pending project switch");
+}
+
+#[test]
+fn task_lists_pin_review_recover_progress_and_stop_only_the_shown_list() {
+    check_viewports(include_str!("fixtures/factory-batch.js"), "factory task lists");
 }

@@ -829,7 +829,7 @@ timeout_secs = 45
 
 [[lanes]]
 id = "cli-primary"
-label = "Codex (codex-sol)"
+label = "OMP (codex-sol)"
 kind = "cli"
 enabled = true
 bin = "omp"

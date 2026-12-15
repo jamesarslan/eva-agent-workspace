@@ -669,6 +669,7 @@ impl Accounts {
             };
             entries.push(json!({
                 "id": id, "label": rec.label, "model": rec.model, "provider": rec.provider_name(),
+                "account_id": rec.account_id, "account_label": rec.account_label(&providers),
                 "billing": billing, "keyless":rec.keyless, "reasoning_effort": rec.reasoning_effort, "chat_agents": ["harness", "omp", "pi"],
                 "ready": ready, "managed": false, "shared": true, "preferred": preferred.as_ref() == Some(&rec.id),
                 "detail": if ready { "Saved in Models." } else { "Check this connection in Models." }

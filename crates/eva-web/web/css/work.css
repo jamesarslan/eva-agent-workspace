@@ -660,6 +660,17 @@ a.work-project-name:hover { color: var(--link); text-decoration: underline; }
 .work-model-fields select[aria-invalid="true"] { border-color: var(--warn); }
 .work-account-status .notice-actions { align-items: center; }
 
+.work-launch-settings .work-once:not([hidden]) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--space-4);
+  align-items: center;
+  padding-block: 0 var(--space-5);
+}
+.work-once .hint { display: block; margin-top: var(--space-1); line-height: 1.45; }
+.work-once strong { font-weight: var(--weight-medium); }
+.work-once.is-selected strong, .work-once .btn:not(:disabled) { color: var(--link); }
+.work-once .btn { min-height: 40px; }
 .work-launch-settings > details { min-width: 0; border-top: 1px solid var(--border); }
 .work-launch-settings > details > summary {
   display: flex;
@@ -951,6 +962,15 @@ a.work-project-name:hover { color: var(--link); text-decoration: underline; }
   color: var(--text-muted);
 }
 .work-session-head-actions .btn { min-height: 34px; }
+.work-session-head-actions .work-stop-turn, .work-composer-btns .work-stop-turn {
+  color: var(--danger-text);
+  border-color: currentColor;
+}
+@media (max-width: 720px) {
+  .work-once .btn, .work-session-head-actions .work-stop-turn, .work-composer-btns .work-stop-turn {
+    min-height: 44px;
+  }
+}
 
 .work-session-title {
   font-size: clamp(1.25rem, 2vw, 1.65rem);

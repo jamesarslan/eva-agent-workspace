@@ -2,6 +2,8 @@
 import { el } from "./dom.js";
 import { empty, notice, skeleton } from "./components.js";
 import { isLevelVisible, LEVEL_META, nextLevelFor, normalizeLevel } from "./router.js";
+import { guardSavedText } from "./secrets.js";
+import { editTemplate } from "./template-editor.js";
 
 const SECTIONS = [
   { key: "chat", label: "Chat", title: "Chat starters", level: "chat" },
@@ -11,7 +13,7 @@ const SECTIONS = [
 
 const MULTILINE = new Set([
   "notes", "text", "tasks", "report", "expected", "evidence", "symptom", "feature",
-  "examples", "first", "second", "targets",
+  "examples", "first", "second", "targets", "desktop", "phone",
 ]);
 
 function sectionFor(item) {
@@ -28,7 +30,7 @@ function button(text, click, props) {
   return el("button", { type: "button", class: "btn", text, on: { click }, ...props });
 }
 
-function setupNotice(detail, preview) {
+function setupNotice(detail, preview, inComposer) {
   const status = preview?.needs_status ? preview : detail;
   const needs = detail.needs || {};
   const missing = (status.missing_needs?.length ? status.missing_needs : status.needs_status?.filter((n) => !n.met)) || [];
@@ -47,7 +49,7 @@ function setupNotice(detail, preview) {
   const labels = missing.map((n) => n.label || n.name || n.kind || String(n));
   return el("div", { id: "template-missing-needs", class: "template-needs", attrs: { role: "status" } },
     el("span", { text: labels.length ? "To run this, set up " + labels.join(" and ") + "." : "Setup needed before running." }),
-    links,
+    inComposer ? null : links,
   );
 }
 
@@ -69,7 +71,9 @@ function previewBox(props, preview) {
     el("div", { class: "template-actions" }, el("h2", { text: "Prompt preview" }), expand),
     prompt,
     chatBlock ? el("p", { class: "hint", text: chatBlock }) : null,
-    el("div", { class: "template-actions" },
+    props.onInsert ? button(props.insertLabel, () => props.onInsert(text), {
+      class: "btn primary", id: "template-insert",
+    }) : el("div", { class: "template-actions" },
       canDraft ? button("Review in Runs", () => onDraftRun(text), {
         class: "btn primary", id: "template-open-factories-btn",
       }) : null,
@@ -91,8 +95,16 @@ function buildDetail(props) {
   const box = el("section", {
     id: "template-detail-panel", class: "template-detail", attrs: { "aria-labelledby": "template-detail-title" },
   });
-  box.append(
+  const toolbar = el("div", { class: "template-tools" },
     button("Back to templates", () => props.onCloseDetail?.(), { id: "template-detail-close", class: "template-back" }),
+  );
+  if (props.onTemplateChange && detail?.revision) {
+    const open = duplicate => editTemplate({ detail, duplicate, onChange: props.onTemplateChange });
+    toolbar.append(button("Duplicate", () => open(true), { class: "btn sm quiet", id: "template-duplicate" }));
+    if (detail.editable) toolbar.append(button("Edit", () => open(false), { class: "btn sm", id: "template-edit" }));
+  }
+  box.append(
+    toolbar,
     el("h1", {
       id: "template-detail-title", class: "title", tabIndex: -1,
       text: detail ? detail.title || selectedId : detailError ? "Template unavailable" : "Loading template",
@@ -105,26 +117,32 @@ function buildDetail(props) {
     return box;
   }
   const preview = rendered?.id === detail.id && typeof rendered.rendered === "string" ? rendered : null;
-  const setup = setupNotice(detail, preview);
-  if (detail.summary) box.append(el("p", { class: "template-summary", text: detail.summary }));
+  const setup = setupNotice(detail, preview, props.onInsert);
+  if (detail.summary && detail.summary !== detail.title) box.append(el("p", { class: "template-summary", text: detail.summary }));
+  if (props.onTemplateChange && detail.source === "user" && !detail.editable) {
+    box.append(el("p", { class: "hint", text: "Managed in a file. Duplicate it to make an editable copy." }));
+  }
   if (setup) box.append(setup);
 
   const form = el("form", { id: "template-render-form", class: "template-form" });
   for (const input of detail.inputs || []) {
     const name = input.name;
     const id = "template-input-" + name.replace(/[^a-zA-Z0-9_-]/g, "_");
-    const multiline = MULTILINE.has(name);
+    const multiline = MULTILINE.has(name) || detail.source === "user";
     const field = el(multiline ? "textarea" : "input", {
-      id, name, type: multiline ? undefined : "text", rows: multiline ? 3 : undefined,
-      value: inputValues?.[name] ?? input.default ?? "",
+      id, type: multiline ? undefined : "text", rows: multiline ? (MULTILINE.has(name) ? 3 : 2) : undefined,
+      value: Object.hasOwn(inputValues || {}, name) ? inputValues[name] : input.default ?? "",
       placeholder: input.default ?? "", required: input.required,
       attrs: { "data-template-input": name },
     });
+    // Keep named controls for form readers without masking submit(), append()
+    // or other methods when a personal question happens to share a name.
+    if (!(name in form)) field.name = name;
     field.addEventListener("input", () => {
       field.setCustomValidity("");
       // Remove only the stale result. Keep focus and the insertion point.
       box.querySelector("#template-rendered-box")?.remove();
-      form.querySelector('[role="alert"]')?.remove();
+      form.querySelector('.notice[role="alert"]')?.remove();
       form.querySelector("#template-render-btn").hidden = false;
       props.onInputChange?.(name, field.value);
     });
@@ -134,6 +152,8 @@ function buildDetail(props) {
       field,
     ));
   }
+  const guard = guardSavedText(...form.querySelectorAll("[data-template-input]"));
+  form.append(guard.warning);
   if (renderError) form.append(notice("danger", renderError));
   form.append(
     el("div", { class: "template-actions" },
@@ -146,6 +166,7 @@ function buildDetail(props) {
   );
   form.addEventListener("submit", (event) => {
     event.preventDefault();
+    if (!guard.valid()) return;
     for (const field of form.querySelectorAll("[required]")) {
       if (!field.value.trim()) {
         field.setCustomValidity("Fill in this field.");
@@ -163,11 +184,12 @@ function buildDetail(props) {
 function buildRow(item, showSetup, select) {
   return el("button", {
     type: "button", class: "template-card",
-    attrs: { "data-template-id": item.id, "data-template-kind": item.kind },
+    attrs: { "data-template-id": item.id, "data-template-kind": item.kind, "data-source": item.source },
     on: { click: () => select?.(item.id) },
   },
-    el("span", { class: "template-card-title", text: item.title || item.id }),
-    item.summary ? el("span", { class: "template-card-summary", text: item.summary }) : null,
+    el("span", { class: "template-card-title" }, item.title || item.id,
+      item.source === "user" ? el("span", { class: "template-personal", text: "Personal" }) : null),
+    item.summary && item.summary !== item.title ? el("span", { class: "template-card-summary", text: item.summary }) : null,
     showSetup && item.ready === false ? el("span", { class: "template-setup", text: "Needs setup" }) : null,
   );
 }
@@ -175,11 +197,17 @@ function buildRow(item, showSetup, select) {
 function buildCatalog(props, previous) {
   const level = normalizeLevel(props.uiLevel);
   const items = props.data?.templates || [];
-  const visible = items.filter((item) => visibleAt(item, level));
+  const visible = items.filter((item) => visibleAt(item, level))
+    .sort((a, b) => Number(b.source === "user") - Number(a.source === "user"));
   const groups = SECTIONS.filter((group) => isLevelVisible(group.level, level));
   const tab = groups.some((group) => group.key === props.activeTab) ? props.activeTab : "all";
   const catalog = el("div", { id: "template-catalog", hidden: !!props.selectedId });
-  const head = el("div", { class: "page-head templates-head" }, el("h1", { class: "title", text: "Templates", tabIndex: -1 }));
+  const head = el("div", { class: "page-head templates-head" },
+    props.onInsert ? null : el("h1", { class: "title", text: "Templates", tabIndex: -1 }),
+    props.onTemplateChange ? button("New template", () => editTemplate({ level, onChange: props.onTemplateChange }), {
+      id: "template-new", class: "btn sm primary", attrs: { "aria-haspopup": "dialog" },
+    }) : null,
+  );
   catalog.append(head);
   if (!props.data && props.loading) {
     catalog.append(skeleton(4, "templates"));
@@ -194,11 +222,12 @@ function buildCatalog(props, previous) {
 
   const search = el("input", {
     type: "search", id: "templates-search", placeholder: "Find a template", autocomplete: "off",
-    value: previous?.querySelector("#templates-search")?.value || "",
+    value: previous?.querySelector("#templates-search")?.value ?? props.initialSearch ?? "",
     attrs: { "aria-label": "Search templates" },
   });
-  const filter = el("select", { id: "templates-filter", attrs: { "aria-label": "Setup status" } },
-    el("option", { value: "all", text: "All statuses" }),
+  const filter = el("select", { id: "templates-filter", attrs: { "aria-label": "Filter templates" } },
+    el("option", { value: "all", text: "All" }),
+    el("option", { value: "personal", text: "Personal" }),
     el("option", { value: "ready", text: "Ready" }),
     el("option", { value: "setup", text: "Needs setup" }),
   );
@@ -238,7 +267,8 @@ function buildCatalog(props, previous) {
     const words = search.value.toLowerCase().trim().split(/\s+/).filter(Boolean);
     list.classList.toggle("has-search", !!words.length);
     const hits = visible.filter((item) => {
-      if (filter.value !== "all" && (item.ready === false ? "setup" : "ready") !== filter.value) return false;
+      if (filter.value === "personal" ? item.source !== "user"
+        : filter.value !== "all" && (item.ready === false ? "setup" : "ready") !== filter.value) return false;
       const terms = [item.id, item.title, item.summary, sectionFor(item).title, ...(item.needs_status || []).map((n) => n.label)];
       const text = terms.join(" ").toLowerCase();
       return words.every((word) => text.includes(word));
@@ -261,7 +291,9 @@ function buildCatalog(props, previous) {
     }
     if (tabs.firstChild) tabs.firstChild.lastChild.textContent = hits.length;
     live.textContent = count + (count === 1 ? " template" : " templates");
-    if (!count) results.append(empty(visible.length ? "No matching templates" : "No templates available", {
+    const noPersonal = filter.value === "personal" && !visible.some((t) => t.source === "user");
+    if (!count) results.append(empty(noPersonal ? "No personal templates here yet" : visible.length ? "No matching templates" : "No templates available", {
+      detail: noPersonal ? "Create one in Settings → Templates." : "",
       actions: visible.length ? [button("Clear filters", reset, { id: "templates-clear" })] : [],
     }));
     list.replaceChildren(results);
@@ -270,12 +302,25 @@ function buildCatalog(props, previous) {
   filter.addEventListener("change", update);
   search.addEventListener("keydown", (event) => {
     if (event.isComposing) return;
-    if (event.key === "Escape") {
+    if (event.key === "ArrowDown" || event.key === "Enter" && props.onInsert) {
+      event.preventDefault();
+      const first = list.querySelector(".template-card");
+      if (event.key === "Enter") first?.click();
+      else first?.focus();
+    } else if (event.key === "Escape") {
+      if (props.onInsert && !search.value && filter.value === "all" && tab === "all") return;
       event.preventDefault();
       reset();
     } else if (event.key === "Enter" && list.querySelectorAll(".template-card").length === 1) {
       list.querySelector(".template-card").click();
     }
+  });
+  list.addEventListener("keydown", (event) => {
+    if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+    event.preventDefault();
+    const rows = [...list.querySelectorAll(".template-card")];
+    const index = rows.indexOf(event.target) + (event.key === "ArrowUp" ? -1 : 1);
+    (rows[index] || search).focus();
   });
   update();
 
@@ -284,8 +329,9 @@ function buildCatalog(props, previous) {
     const next = LEVEL_META[nextLevelFor(level)]?.label || "All tools";
     head.append(el("div", { id: "templates-show-more-note", class: "templates-more-note" },
       el("span", { text: hidden + " more in " + next }),
-      props.onOpenShowMore ? button("Show more", (event) => props.onOpenShowMore(event.currentTarget), {
-        id: "templates-show-more-btn", class: "btn sm",
+      props.onOpenShowMore ? button(level === "chat" ? "Show more tools" : "Show folder details",
+        (event) => props.onOpenShowMore(event.currentTarget), {
+        id: "templates-show-more-btn", class: "btn sm", attrs: { "aria-haspopup": "dialog" },
       }) : null,
     ));
   }
@@ -316,8 +362,8 @@ export function renderTemplates(root, props) {
   if (props.selectedId) {
     if (prompt && !previous?.querySelector("#template-rendered-text")) {
       target = prompt;
-    } else if (props.renderError && !previous?.querySelector('[role="alert"]')) {
-      target = page.querySelector('[role="alert"]');
+    } else if (props.renderError && !previous?.querySelector('.notice[role="alert"]')) {
+      target = page.querySelector('.notice[role="alert"]');
       if (target) target.tabIndex = -1;
     } else if (props.detail && !previous?.querySelector("#template-render-form")) {
       target = page.querySelector("#template-detail-title");

@@ -18,6 +18,7 @@ pub mod vault;
 pub mod vendor_cli;
 
 pub use adapter::AdapterState;
+pub use adapter::desktop;
 pub use adapter::browser::{BrowserAction, BrowserSetup};
 pub use catalog::{
     expand_local_path, harnesses, is_local_path, AuthKind, Catalog, FieldKind, FieldSpec, Harness,

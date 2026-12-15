@@ -278,6 +278,7 @@ async fn api_presets(
                     "trust_modes".to_string(),
                     json!(crate::work_policy::trust_mode_options(st.manager.current_work_level())),
                 );
+                obj.insert("omp_session_trust".into(), json!(crate::work_sessions::OMP_SESSION_TRUST));
             }
             work_list_response(body)
         }

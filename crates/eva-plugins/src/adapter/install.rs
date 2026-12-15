@@ -77,14 +77,16 @@ pub(super) fn publish(
         // Only this attempt’s fresh directory can be removed.
         let _ = fs::remove_dir_all(&dir);
     } else {
-        prune(&root, &id, previous.as_deref());
+        // Desktop installation and actions are mutually exclusive. There is
+        // no active MCP session that could need its older, large generation.
+        prune(&root, &id, previous.as_deref().filter(|_| package.pin != super::desktop::PIN));
     }
     result
 }
 
 // Keep one previous generation for tools still running during a repair.
 // Only remove directories created and marked by this installer.
-fn prune(root: &Path, active: &str, previous: Option<&str>) {
+pub(super) fn prune(root: &Path, active: &str, previous: Option<&str>) {
     let Ok(items) = fs::read_dir(root) else {
         return;
     };
@@ -121,7 +123,8 @@ impl Installer for System {
             firecrawl::install(dir, &work)?;
             return fs::remove_dir_all(work).map_err(storage);
         }
-        let deadline = Instant::now() + Duration::from_secs(90);
+        let desktop = package.pin == super::desktop::PIN;
+        let deadline = Instant::now() + Duration::from_secs(if desktop { 240 } else { 90 });
         let mut check = if package.pin == BLENDER {
             let mut uv = Command::new(program("uv")?);
             program("git")?;
@@ -166,6 +169,13 @@ impl Installer for System {
             cli
         };
         isolate(&mut check, dir, &work);
+        if desktop {
+            check.args(["--profile", "cua-mcp"])
+                .env("DSH_HOME", &work)
+                .env("DSH_CUA_WORKSPACE", &work)
+                .env("DSH_CUA_CONSENT", "elicit")
+                .env("DSH_PERMISSION_MODE", "read-only");
+        }
         check
             .arg("--help")
             .env("CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS", "1");
@@ -198,11 +208,11 @@ fn npm_install(lock: &str, dir: &Path, work: &Path, deadline: Instant) -> Result
             "--fetch-retries=1",
             "--fetch-timeout=20000",
         ]);
-    run(&mut npm, deadline, "Browser adapter installation failed. Check Node.js LTS with npm and access to registry.npmjs.org, then retry.")?;
+    run(&mut npm, deadline, "Adapter installation failed. Check the required Node.js version, npm, disk space and access to registry.npmjs.org, then retry.")?;
     Ok(node)
 }
 
-fn program(name: &str) -> Result<PathBuf, Error> {
+pub(super) fn program(name: &str) -> Result<PathBuf, Error> {
     let file = format!("{name}{}", env::consts::EXE_SUFFIX);
     host_paths().map(|dir| dir.join(&file))
         .find(|p| PathLookup.exists(&p.to_string_lossy()))
@@ -218,7 +228,6 @@ fn npm_command(node: &Path) -> Result<Command, Error> {
     Ok(Command::new(program("npm")?))
 }
 
-#[cfg(windows)]
 pub(crate) fn npm_available() -> bool {
     program("node").and_then(|node| npm_command(&node)).is_ok()
 }

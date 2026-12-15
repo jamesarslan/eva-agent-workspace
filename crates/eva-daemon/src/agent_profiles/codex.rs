@@ -171,18 +171,18 @@ pub(super) fn challenge(v: &Value, device: bool) -> Result<Value> {
     {
         return Err(LOGIN_FAILED);
     }
-    let mut result = json!({"url":url.as_str(),"method":if device{"device"}else{"browser"},"expires_in":LIFETIME.as_secs()});
     if device {
-        let code = v["userCode"]
-            .as_str()
-            .filter(|c| {
-                (4..=32).contains(&c.len())
-                    && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            })
-            .ok_or(LOGIN_FAILED)?;
-        result["user_code"] = json!(code);
+        return device_challenge(url.as_str(), v["userCode"].as_str().ok_or(LOGIN_FAILED)?);
     }
-    Ok(result)
+    Ok(json!({"url":url.as_str(),"method":"browser","expires_in":LIFETIME.as_secs()}))
+}
+
+// Each CLI's parser validates the exact provider URL before reaching here.
+pub(super) fn device_challenge(url: &str, code: &str) -> Result<Value> {
+    if !(4..=32).contains(&code.len()) || !code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err(LOGIN_FAILED);
+    }
+    Ok(json!({"url":url,"method":"device","user_code":code,"expires_in":LIFETIME.as_secs()}))
 }
 struct Flow {
     owner: String,

@@ -43,6 +43,7 @@ pub(crate) mod omp_work;
 mod openrouter_catalog;
 mod plugin_sharing;
 mod plugin_browser;
+pub(crate) mod plugin_desktop;
 
 /// One tool advertised by a plugin account, together with whether the user has allowed it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2234,8 +2235,16 @@ pub(crate) use shared::{checked_provider_default, clear_shared_default};
 pub(crate) use shared::{unique_connection_name, new_openrouter_sign_in, save_shared_provider, clear_provider_defaults, default_harnesses, native_lanes, provider_default, shareable_providers};
 use shared::{provider_vault, set_provider_default, SHARED_HARNESSES};
 
+pub(crate) fn connection_vault(db: &EvaDb) -> Box<dyn eva_plugins::Vault> {
+    provider_vault(db, false)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct SharedProviderRecord {
+    // Set only by joining a saved model to its account. A serialized
+    // provider record must never be able to nominate another vault slot.
+    #[serde(skip)]
+    pub account_id: Option<String>,
     pub id: String,
     pub label: String,
     pub provider: String,
@@ -2306,15 +2315,7 @@ pub(crate) fn list_shared_providers(db: &EvaDb) -> Vec<SharedProviderRecord> {
     let Ok(conn) = db.open_conn() else {
         return Vec::new();
     };
-    let raw: Option<String> = conn
-        .query_row(
-            "SELECT value FROM settings WHERE key = ?1",
-            [MODEL_ROUTER_PROVIDERS_KEY],
-            |r| r.get(0),
-        )
-        .ok();
-    raw.and_then(|s| serde_json::from_str::<Vec<SharedProviderRecord>>(&s).ok())
-        .unwrap_or_default()
+    shared::all(&conn).unwrap_or_default()
 }
 
 pub(crate) fn read_default_provider_id(db: &EvaDb) -> Option<String> {
@@ -2610,10 +2611,26 @@ async fn api_model_delete(
 // A provider shortcut uses the same vault and request path as other
 // compatible accounts. The client cannot override its destination.
 const XAI_API_BASE: &str = "https://api.x.ai/v1";
+const DEEPSEEK_API_BASE: &str = "https://api.deepseek.com/v1";
+
+// Keep "openai" as the legacy manual-server alias. Only these distinct IDs
+// select fixed API destinations. None supplies a model or a subscription.
+const HOSTED_APIS: [(&str, &str, &str); 4] = [
+    ("openai_api", "OpenAI", "https://api.openai.com/v1"),
+    ("groq", "Groq", "https://api.groq.com/openai/v1"),
+    ("mistral", "Mistral", "https://api.mistral.ai/v1"),
+    ("together", "Together", "https://api.together.ai/v1"),
+];
 
 /// Static public choices only. Never include a configured account or destination.
 pub(super) fn provider_presets() -> Value {
-    json!({"xai":{"base_url":XAI_API_BASE, "model":"grok-4.7"}})
+    json!({
+        "xai":{"base_url":XAI_API_BASE, "model":"grok-4.7"},
+        "deepseek":{"base_url":DEEPSEEK_API_BASE, "model":"deepseek-flash"},
+        "compatible": HOSTED_APIS.map(|(id, name, base_url)| json!({
+            "id": id, "name": name, "base_url": base_url
+        }))
+    })
 }
 
 async fn api_model_router(
@@ -2716,7 +2733,10 @@ async fn api_model_router(
                 "id": sp.id,
                 "kind": "shared_provider",
                 "label": sp.label,
-                "provider": if sp.provider == "openrouter" { "OpenRouter" } else { "OpenAI-compatible" },
+                "account_id": sp.account_id,
+                "account_label": sp.account_label(&shared_providers),
+                "can_add_model": sp.can_add_model(),
+                "provider": sp.provider_name(),
                 "provider_id": sp.provider,
                 "keyless": sp.keyless,
                 "model": preset_id,
@@ -2828,7 +2848,7 @@ async fn api_model_router(
                 "kind": "shared_provider",
                 "id": sp.id,
                 "label": sp.label,
-                "provider": if sp.provider == "openrouter" { "OpenRouter" } else { "OpenAI-compatible" },
+                "provider": sp.provider_name(),
                 "model": shared_provider_preset_id(sp),
                 "raw_model": sp.model,
                 "reasoning_effort": sp.reasoning_effort,
@@ -2988,9 +3008,11 @@ async fn api_model_router_provider_add(
     let model = input.model.trim().to_string();
     let api_key = input.api_key.trim().to_string();
     let kind = input.provider.trim().to_ascii_lowercase();
+    let hosted = HOSTED_APIS.iter().find(|(id, _, _)| *id == kind);
     let provider = match kind.as_str() {
         "" | "openrouter" => "openrouter".to_string(),
-        "xai" => "openai_compat".to_string(),
+        "xai" | "deepseek" => "openai_compat".to_string(),
+        _ if hosted.is_some() => "openai_compat".to_string(),
         "openai_compat" | "openai-compatible" | "openai" => "openai_compat".to_string(),
         other => {
             return err(
@@ -3000,12 +3022,31 @@ async fn api_model_router_provider_add(
             )
         }
     };
-    let base_url = if kind == "xai" {
+    let base_url = if let Some((_, _, base)) = hosted {
+        let effort = input.reasoning_effort.trim();
+        if !input.base_url.is_empty() || input.keyless || api_key.is_empty()
+            || !(effort.is_empty() || effort.eq_ignore_ascii_case("auto"))
+        {
+            return err(StatusCode::BAD_REQUEST, "bad_request",
+                "This API requires its own key, a fixed destination and automatic reasoning effort.");
+        }
+        (*base).to_string()
+    } else if kind == "xai" {
         if !input.base_url.is_empty() || input.keyless || input.reasoning_effort.trim().eq_ignore_ascii_case("max") {
             return err(StatusCode::BAD_REQUEST, "bad_request",
                 "The Grok shortcut uses the xAI API endpoint and needs a key. Choose Auto or an effort up to XHigh.");
         }
         XAI_API_BASE.to_string()
+    } else if kind == "deepseek" {
+        let effort = input.reasoning_effort.trim().to_ascii_lowercase();
+        if !input.base_url.is_empty() || input.keyless
+            || !matches!(model.as_str(), "deepseek-flash" | "deepseek-v4-pro")
+            || !matches!(effort.as_str(), "" | "auto" | "low" | "high" | "max")
+        {
+            return err(StatusCode::BAD_REQUEST, "bad_request",
+                "Choose a listed DeepSeek model and effort. This shortcut requires a DeepSeek API key and a fixed destination.");
+        }
+        DEEPSEEK_API_BASE.to_string()
     } else if input.base_url.trim().is_empty() {
         if provider == "openrouter" {
             "https://openrouter.ai/api/v1".to_string()
@@ -3039,6 +3080,7 @@ async fn api_model_router_provider_add(
     let id = format!("{}-{}", sanitize_provider_slug(&label), Uuid::new_v4().simple());
     let vault_slot = if input.keyless { String::new() } else { format!("lane:{id}") };
     let rec = SharedProviderRecord {
+        account_id: None,
         id: id.clone(),
         label: label.clone(),
         provider: provider.clone(),
@@ -3107,6 +3149,12 @@ async fn api_model_router_provider_delete(
     match tokio::task::spawn_blocking(move || {
         let mut conn = db.open_conn().map_err(eva_local::LocalError::Conflict)?;
         let tx = shared::begin_edit(&mut conn)?;
+        if let Some(model) = shared::remove_model(&tx, &target, &actor)? {
+            shared::remove_default(&tx, Some(&model), &actor)?;
+            tx.commit().map_err(shared::conflict)?;
+            db.append_audit(&actor, "model_preset_removed", &target);
+            return Ok(json!({ "ok": true, "deleted": target }));
+        }
         let mut providers: Vec<SharedProviderRecord> = shared::read_setting(&tx, MODEL_ROUTER_PROVIDERS_KEY)?;
         let Some(pos) = providers.iter().position(|p| p.id == target) else {
             return Err(eva_local::LocalError::NotFound(
@@ -3135,6 +3183,8 @@ async fn api_model_router_provider_delete(
     .await
     {
         Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(eva_local::LocalError::Conflict(msg))) if msg == shared::MODELS_ATTACHED =>
+            err(StatusCode::CONFLICT, "models_attached", msg),
         Ok(Err(e)) => local_err(e),
         Err(_) => err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -3405,6 +3455,10 @@ pub fn routes_with_provider_and_db<S: Clone + Send + Sync + 'static>(
             post(api_model_router_provider_add),
         )
         .route(
+            "/api/local/model-router/provider/{id}/models",
+            post(shared::add_model),
+        )
+        .route(
             "/api/local/model-router/provider/{id}",
             delete(api_model_router_provider_delete),
         )
@@ -3421,6 +3475,10 @@ pub fn routes_with_provider_and_db<S: Clone + Send + Sync + 'static>(
         .route("/api/local/machines", get(api_machines))
         .route("/api/local/machines/{name}/check", post(api_machine_check))
         .route("/api/local/plugins", get(api_plugins))
+        .route(
+            "/api/local/plugins/desktop",
+            post(plugin_desktop::handle).layer(axum::extract::DefaultBodyLimit::max(512)),
+        )
         .route(
             "/api/local/plugins/github-cli/login",
             post(plugin_sharing::github_login).layer(axum::extract::DefaultBodyLimit::max(64)),

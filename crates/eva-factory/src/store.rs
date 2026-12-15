@@ -412,6 +412,29 @@ impl FactoryStore {
             .map_err(|e| FactoryError::new(format!("Could not parse trust.toml: {e}.")))
     }
 
+    /// Evidence for a reviewed list. Legacy state without a checks_proven field defaults to
+    /// true for single runs. Never infer permission to run a list from that default.
+    pub fn trusted_baseline(
+        &self,
+        recipe: &FactoryRecipe,
+    ) -> Result<Option<TrustEntry>, FactoryError> {
+        validate_factory_name(&recipe.name)?;
+        #[derive(Deserialize)]
+        struct Evidence {
+            checks_proven: bool,
+        }
+        let raw = fs::read_to_string(self.state_path(&recipe.name))?;
+        if !toml::from_str::<Evidence>(&raw).is_ok_and(|e| e.checks_proven) {
+            return Ok(None);
+        }
+        let folder = crate::clean_canonical_path(Path::new(&recipe.folder));
+        let trust = self.load_trust()?;
+        if !folder.is_dir() || !trust.is_trusted(&folder, &recipe.checks) {
+            return Ok(None);
+        }
+        Ok(trust.folders.get(folder.to_string_lossy().as_ref()).cloned())
+    }
+
     /// Persist the folder trust store.
     pub fn save_trust(&self, store: &TrustStore) -> Result<(), FactoryError> {
         fs::create_dir_all(&self.root)?;

@@ -142,6 +142,40 @@
     await wait(() => !$("#plugin-first-setup"), "stop");
     await new Promise(resolve => requestAnimationFrame(resolve));
     check(created.length === 7 && shares.length === 2, "stop must prevent further connects");
+    // A native-only computer has no CLI tool recipients. Its direct handoff
+    // must not grant a server or silently approve its individual tools.
+    const native = service("blender");
+    plugins.splice(0, plugins.length, native);
+    let target;
+    pluginSetupButton(plugins, [], null, (...ids) => { target = ids; }).click();
+    select("blender");
+    apply().click();
+    const review = () => [...document.querySelectorAll(".plugin-start-result button")]
+      .find(b => b.textContent === "Review Blender");
+    await wait(review, "missing Native review");
+    check(!$("[data-share-engine]") && !target && apply().hidden, "Native offered automatic sharing");
+    fit();
+    review().click();
+    await wait(() => !$("#plugin-first-setup"), "Native handoff");
+    check(target?.join() === "blender,local-blender" && shares.length === 2 &&
+      !native.accounts[0].enabled_harnesses.length && !native.accounts[0].allowed_tools.length,
+      "wrong account or unrequested grant");
+    const { renderPlugins } = await import("/ui/view-plugins.js");
+    const host = $("#view-host");
+    let enabled;
+    renderPlugins(host, {
+      fromSetup: true,
+      pluginsData: { plugins: [{ ...native, label: "Blender" }] },
+      expandedPluginIds: new Set([target[0]]),
+      pluginAccessSelection: { reviewNative: target[1] },
+      onToggleAccountHarness: (account, id, on) => { enabled = [account.id, id, on]; },
+    });
+    const toggle = $(".plugin-native-review input");
+    check(toggle && !toggle.checked && !enabled && $(".plugin-native-review a")?.hash === "#/first-steps",
+      "Native setup omitted the return or preselected access");
+    fit();
+    toggle.click();
+    check(enabled?.join() === "local-blender,eva,true", "wrong Native account or agent");
     return "ok";
   } finally { window.fetch = old; }
 })()

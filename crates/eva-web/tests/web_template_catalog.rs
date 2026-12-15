@@ -8,6 +8,15 @@ use std::time::Instant;
 
 #[test]
 fn template_catalog_search_preview_and_draft_protection() {
+    check_catalog(include_str!("fixtures/template-catalog.js"));
+}
+
+#[test]
+fn personal_templates_manage_previews_and_preserve_local_drafts() {
+    check_catalog(include_str!("fixtures/personal-templates.js"));
+}
+
+fn check_catalog(script: &'static str) {
     let Some(browser) = find_headless_browser() else {
         eprintln!("Skipping template catalog checks because no test browser is installed");
         return;
@@ -28,11 +37,7 @@ fn template_catalog_search_preview_and_draft_protection() {
             )
             .unwrap();
         let issues = session
-            .eval_promise(
-                include_str!("fixtures/template-catalog.js"),
-                deadline,
-                "template search and draft handoff",
-            )
+            .eval_promise(script, deadline, "template search and draft handoff")
             .unwrap();
         handle.stop();
         assert_eq!(issues, serde_json::json!([]), "catalog at {width}x{height}");

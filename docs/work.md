@@ -112,6 +112,28 @@ the daemon.
 
 ## Trust modes
 
+### Hands-free edits and tests for one session
+
+1. Open a saved local project in **Work** and choose **OMP**.
+2. Select **Use once**, check the folder and model, then choose **Start session**.
+   **Undo** restores your previous access choice before you start.
+
+OMP can make routine edits and run tests without interrupting you. Eva still
+reviews each tool request. Pushes, installs, access to secrets and actions
+outside the project can still pause for your approval. The choice needs
+**Balanced** or higher on the host. It leaves the computer’s safety level,
+your project’s saved settings and plugin permissions unchanged.
+
+**Stop turn** interrupts the current step. The session keeps its access when
+you send another message or resume it. Choose **End session** to close it for
+good. Start a new session to use the project’s saved access again.
+
+Commands can reach other files on the same computer. Enable the project
+sandbox for operating system limits. **Turbo** gives coding workers wider
+access across the computer. You can leave it off for this workflow.
+
+### What each mode allows
+
 For requests a tool sends to Eva, the trust mode decides which Eva answers for you and which wait for you.
 
 | Trust mode | Runs without asking | Asks you |
@@ -162,7 +184,7 @@ For example, if OMP asks to read `notes/brief.md` outside your project, choose *
 | Send a message. When the tool is busy, it waits for the end of the current turn. | **Send** | `eva session send <ID> <TEXT>` |
 | Add a follow-up for after the current turn. | **Queue** (`Enter` while a turn runs) | `eva session queue <ID> <TEXT>` |
 | Change direction now, inside the running turn. | **Steer** (`Alt+Enter`) | `eva session steer <ID> <TEXT>` |
-| Stop the current turn. The session stays open. | **Interrupt** (`Esc`) | `eva session stop <ID>` |
+| Stop the current turn. The session stays open. | **Stop turn** or **Stop** (`Esc`) | `eva session stop <ID>` |
 | Close the session for good. | **End session** | `eva session end <ID>` |
 
 `eva session ls` lists sessions, `eva session show <ID>` shows one with its latest events, and `eva session attach <ID>` follows it live in the terminal (leaving does not end it). Both load the most recent part of a long session first.

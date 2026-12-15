@@ -20,6 +20,8 @@
   } };
   approval = openRouterApproval(args);
   check(!approval.automatic() && approval.element.querySelector("a").href === docs, "preview uses code");
+  check(approval.element.textContent.includes("Check the account") &&
+    approval.element.textContent.includes("approval code"), "missing remote account guidance");
   approval.close();
   history.replaceState(null, "", "/app/");
   try {

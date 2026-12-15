@@ -8,6 +8,7 @@ import { mountEmbeddedWatch, stopWatch } from "./view-watch.js";
 import { openAddProjectDialog } from "./view-projects.js";
 import { renderMarkdown } from "./markdown.js";
 import { attachPastedSecretGuard, protectedDraftText } from "./secrets.js";
+import { handleTemplateCommand, withTemplates } from "./template-picker.js";
 import {
   directChatAccounts, hasModelConnections, hasSignIns, manageAccountsLink, modelConnectionInfo, modelConnectionPicker, signIns, usesSignIns,
 } from "./model-connections.js";
@@ -294,6 +295,7 @@ function currentWorkLevel(report = state.hub?.work_level) {
 
 function trustModes() {
   const list = state.presets && Array.isArray(state.presets.trust_modes) ? state.presets.trust_modes : null;
+  const safe = currentWorkLevel() === "safe";
   if (list && list.length) {
     return list
       .filter((m) => m && m.id)
@@ -301,13 +303,12 @@ function trustModes() {
         id: String(m.id),
         label: m.label || trustLabel(m.id),
         description: m.description || "",
-        allowed: m.allowed !== false,
+        allowed: m.allowed !== false && (!safe || m.id === "strict"),
         reason: m.reason || "",
         isDefault: Boolean(m.default),
       }));
   }
   // Older servers: the safety level decides (Safe allows only Strict).
-  const safe = currentWorkLevel() === "safe";
   return TRUST_FALLBACK.map((m) => ({
     ...m,
     allowed: !safe || m.id === "strict",
@@ -1730,6 +1731,8 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   }
   let selectedTrust = initialTrust();
   let trustTouched = false;
+  let canUseOnce = false;
+  let once = null;
   let advisor = Boolean(initProf && initProf.advisor);
   const savedTree = initProf?.worktree ?? (reviewedProfile ? initProj?.last_profile?.worktree : undefined);
   let worktree = typeof savedTree === "boolean" ? savedTree : Boolean(initProj?.active_sessions > 0);
@@ -1757,6 +1760,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     options: projects.map((p) => ({ value: p.id, label: p.name, subtitle: p.folder || "" })),
     onChange: (nextVal) => {
       if (pinnedProject) return;
+      once = null;
       selectedProjectId = nextVal;
       const p = findProject();
       const profile = p?.last_profile || {};
@@ -1881,6 +1885,54 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   const connectionField = el("div", { class: "field" });
   const connectionHint = el("div", { class: "work-connection-summary" });
   const accessValue = el("span", { class: "work-setting-value" });
+  const onceTitle = el("strong");
+  const onceHint = el("span", { id: "work-once-hint", class: "hint" });
+  const onceButton = el("button", {
+    class: "btn sm", type: "button", id: "work-once-btn",
+    attrs: { "aria-describedby": "work-once-hint" },
+    on: { click: () => {
+      if (submitting || onceButton.disabled || onceBox.hidden) return;
+      if (once) {
+        selectedTrust = once.previous;
+        once = null;
+      } else {
+        once = { previous: selectedTrust, scope: launchScope() };
+        selectedTrust = "experienced_engineer";
+      }
+      trustTouched = true;
+      syncTrust();
+      syncProjectWarnings();
+      announce(once ? "Hands-free for this session. Project settings stay unchanged." : "Previous access restored.");
+    } },
+  });
+  const onceBox = el("div", { class: "work-once", hidden: true },
+    el("div", {}, onceTitle, onceHint), onceButton);
+  const launchScope = () => JSON.stringify([selectedProjectId, selectedHarness, selectedPreset, connection, worktree, advisor]);
+
+  function syncSessionAccess() {
+    const show = canUseOnce && selectedHarness === "omp" && Boolean(findProject()) &&
+      Array.isArray(state.presets?.trust_modes);
+    const allowed = show && ["balanced", "turbo"].includes(currentWorkLevel()) &&
+      state.presets.trust_modes.some(m => m?.id === "experienced_engineer" && m.allowed === true);
+    // A one-session choice never follows a change of folder, account or agent.
+    if (once && (!allowed || once.scope !== launchScope())) {
+      selectedTrust = once.previous;
+      once = null;
+      paintTrust();
+      syncProjectWarnings();
+    }
+    onceBox.hidden = !show;
+    if (!show) return;
+    onceBox.classList.toggle("is-selected", Boolean(once));
+    onceTitle.textContent = once ? "Hands-free this session" : "Hands-free edits and tests";
+    onceHint.textContent = !allowed ? "Requires at least Balanced on the computer running Eva."
+      : once ? "OMP still asks before pushes, installs and secrets. Project settings stay unchanged."
+      : selectedTrust === "experienced_engineer" ? "Already allowed. Use once to keep your saved project settings unchanged."
+      : "Let OMP make routine changes here without asking. Pushes, installs and secrets still need approval.";
+    onceButton.disabled = !allowed || refreshing;
+    onceButton.textContent = once ? "Undo" : "Use once";
+    onceButton.setAttribute("aria-label", once ? "Undo hands-free access for this session" : "Use once for hands-free work in this session");
+  }
   const optionsValue = el("span", { class: "work-setting-value" });
   const optionsPanel = el("details", { class: "work-advanced" });
   const pluginPicker = workPluginPicker();
@@ -1928,12 +1980,13 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       prompt: promptInput.value, choice,
       options: {
         harness: selectedHarness, preset: selectedPreset, model_connection: connection,
-        trust_mode: selectedTrust, advisor, worktree,
+        trust_mode: once?.previous ?? selectedTrust, advisor, worktree,
       },
     };
   }
 
   function syncConnection() {
+    syncSessionAccess();
     const picker = workConnectionPicker({
       report: connectionReport, harness: selectedHarness, value: connection, trust: selectedTrust, conflict: conflict(),
       onChange: (value) => {
@@ -1970,7 +2023,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     // Describe the flags actually used by each CLI. OMP alone uses Eva's
     // per-tool approval policy. Never alter the user's selected trust level.
     const modes = trustModes();
-    accessValue.textContent = selectedTrust
+    accessValue.textContent = once ? "Experienced engineer · once" : selectedTrust
       ? modes.find(m => m.id === selectedTrust)?.label || trustLabel(selectedTrust)
       : "Choose access";
     optionsValue.textContent = [
@@ -2125,6 +2178,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
         on: {
           change: () => {
             if (!m.allowed) return;
+            once = null;
             selectedTrust = m.id;
             trustTouched = true;
             syncTrust();
@@ -2157,7 +2211,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     }
   }
 
-  function syncTrust() {
+  function paintTrust() {
     const modes = trustModes();
     if (!modes.some((m) => m.id === selectedTrust && m.allowed)) {
       selectedTrust = initialTrust();
@@ -2168,6 +2222,10 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       const row = input.closest(".work-trust-option");
       if (row) row.classList.toggle("is-selected", input.checked);
     }
+  }
+
+  function syncTrust() {
+    paintTrust();
     syncConnection();
   }
 
@@ -2265,6 +2323,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       on: {
         submit: async (ev) => {
           ev.preventDefault();
+          if (!submitting && handleTemplateCommand(promptInput, "Work")) return;
           if (submitting || submitBtn.disabled || !selectedTrust || presetUnavailable() || conflict() ||
               workConnectionInfo(connectionReport, selectedHarness, connection).blocked) return;
           const p = findProject();
@@ -2283,7 +2342,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
               project_id: p.id,
               harness: selectedHarness,
               preset: selectedPreset,
-              trust_mode: selectedTrust,
+              trust_mode: once ? "experienced_engineer_once" : selectedTrust,
               advisor: !advisorCheck.disabled && advisor,
               worktree,
             };
@@ -2347,7 +2406,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       el("div", { class: "field work-launch-task" },
         el("label", { class: "field-label", htmlFor: "work-launch-prompt" },
           "Task", el("span", { class: "work-task-optional", text: "Optional" })),
-        promptInput,
+        withTemplates(promptInput, "Work"),
         promptSecrets,
       ),
       el("div", { class: "field work-launch-agent" },
@@ -2361,6 +2420,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
         connectionHint,
       ),
       el("div", { class: "work-launch-settings" },
+        onceBox,
         el("details", { class: "work-access" },
           el("summary", {},
             el("span", { id: "work-launch-trust-label", text: "Access" }), accessValue, icon("chevron")),
@@ -2429,6 +2489,8 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       connectionReport = res;
       if (!res) return reviewingNativePreset() ? syncPresets() : syncConnection();
       state.presets = res;
+      canUseOnce = Boolean(liveLevel) && res.omp_session_trust === "experienced_engineer_once" && res.omp?.installed === true &&
+        res.omp.supports_rpc_ui === true && res.omp.supports_approval_mode === true;
       if (!modelTouched && !findProject()?.last_profile?.harness) {
         selectedHarness = defaultHarness();
         connection = defaults().model_connection;
@@ -2668,9 +2730,10 @@ function mountSessionShell(host) {
   const nextSlot = el("div", { class: "work-next-session" });
 
   const interruptBtn = el("button", {
-    class: "btn sm",
+    class: "btn sm work-stop-turn",
     type: "button",
-    text: "Interrupt",
+    text: "Stop turn",
+    title: "Interrupt the current turn and keep this session open.",
     attrs: { "data-session-interrupt": "true" },
     on: { click: () => handleInterruptSession() },
   });
@@ -2678,6 +2741,7 @@ function mountSessionShell(host) {
     class: "btn sm quiet",
     type: "button",
     text: "End session",
+    title: "Close this session and clear its queue.",
     attrs: { "data-session-end": "true" },
     on: { click: () => handleEndSession() },
   });
@@ -2757,9 +2821,10 @@ function mountSessionShell(host) {
   });
   const composerHint = el("div", { class: "work-composer-hint" });
   const stopBtn = el("button", {
-    class: "btn sm",
+    class: "btn sm work-stop-turn",
     type: "button",
     text: "Stop",
+    title: "Interrupt the current turn and keep this session open (Esc).",
     hidden: true,
     attrs: { "data-composer-stop": "true" },
     on: { click: () => handleInterruptSession() },
@@ -2831,7 +2896,7 @@ function mountSessionShell(host) {
     el("div", { class: "work-monitor" }, stage, destination, reviewBtn, retryBtn, latestBtn),
     queueBar,
     workSecretBar,
-    composerInput,
+    withTemplates(composerInput, "Work"),
     composerActions,
     nextSlot,
     composerErrorEl,
@@ -3870,7 +3935,7 @@ function renderSessionHeader() {
   const canInterrupt = Boolean(s && (!s.capabilities || s.capabilities.interrupt !== false) && busy);
   slots.interruptBtn.hidden = !canInterrupt && state.headerActionBusy !== "interrupt";
   slots.interruptBtn.disabled = Boolean(state.headerActionBusy);
-  slots.interruptBtn.textContent = state.headerActionBusy === "interrupt" ? "Stopping…" : "Interrupt";
+  slots.interruptBtn.textContent = state.headerActionBusy === "interrupt" ? "Stopping…" : "Stop turn";
   slots.endBtn.hidden = ended;
   slots.endBtn.disabled = Boolean(state.headerActionBusy);
   slots.endBtn.textContent = state.headerActionBusy === "end" ? "Ending…" : "End session";
@@ -4313,7 +4378,7 @@ function fieldOptions(field) {
     .filter((o) => o.label || o.value);
 }
 
-function buildFormField(reqId, field, busy) {
+function buildFormField(reqId, field, busy, headingId = "") {
   const name = String(field.name || "");
   const kind = String(field.kind || "text").toLowerCase();
   const baseId = "wq-" + safeId(reqId) + "-" + safeId(name);
@@ -4323,7 +4388,11 @@ function buildFormField(reqId, field, busy) {
   const setDraft = (val) => {
     fieldDraft(reqId)[name] = val;
   };
-  const labelChildren = [label, required ? el("span", { class: "work-q-required", text: " Required" }) : null];
+  // A single prompt can name the card from inside its native label or legend.
+  const prompt = headingId ? el("span", {
+    class: "work-card-title", id: headingId, text: label, attrs: { role: "heading", "aria-level": "2" },
+  }) : label;
+  const labelChildren = [prompt, required ? el("span", { class: "work-q-required", text: " Required" }) : null];
   const wrap = el("div", { class: "work-q-field", attrs: { "data-field-name": name, "data-field-kind": kind } });
   const options = fieldOptions(field);
 
@@ -4459,8 +4528,12 @@ function buildQuestionCard(q) {
   const errText = state.questionError.get(reqId) || "";
   const fields = Array.isArray(q.fields) ? q.fields.filter((f) => f && f.name) : [];
   const method = String(q.method || "").toLowerCase();
-  const text = questionText(q);
-  const title = q.title && String(q.title).trim() && q.title !== text ? String(q.title).trim() : "";
+  // OMP ask supplies the labels joined by newlines when it has no separate
+  // message. Drop only the exact list, preserving any additional instructions.
+  const fieldList = fields.map(f => String(f.label || f.name).trim()).join("\n");
+  const text = fields.length ? String(q.text || q.message || "").trim() : questionText(q);
+  const [title, description] = [String(q.title || "").trim(), text]
+    .filter((line, i, all) => line && line !== fieldList && all.indexOf(line) === i);
   const headId = "work-question-" + safeId(reqId);
   const options = (Array.isArray(q.options) ? q.options : [])
     .map((o) => (o && typeof o === "object" ? String(o.label || o.value || o.id || "") : String(o || "")))
@@ -4474,11 +4547,13 @@ function buildQuestionCard(q) {
       "data-question-method": fields.length ? "form" : method || "input",
     },
   });
-  card.append(el("p", { class: "work-card-eyebrow", attrs: { "data-tone": "accent" }, text: "Question" }));
-  if (title) {
-    card.append(el("h2", { class: "work-card-title", id: headId, text: title }), el("p", { class: "work-question-text", text }));
+  if (!title && fields.length > 1) {
+    card.append(el("h2", { class: "work-card-eyebrow", id: headId, attrs: { "data-tone": "accent" },
+      text: fields.length + " questions" }));
   } else {
-    card.append(el("h2", { class: "work-card-title", id: headId, text }));
+    card.append(el("p", { class: "work-card-eyebrow", attrs: { "data-tone": "accent" }, text: "Question" }));
+    if (title) card.append(el("h2", { class: "work-card-title", id: headId, text: title }));
+    if (description) card.append(el("p", { class: "work-question-text", text: description }));
   }
 
   const errorNode = el("div", { class: "work-question-error", attrs: { role: "alert" } });
@@ -4517,7 +4592,8 @@ function buildQuestionCard(q) {
         },
       },
     });
-    for (const field of fields) form.append(buildFormField(reqId, field, busy));
+    const headingId = !title && fields.length === 1 ? headId : "";
+    for (const field of fields) form.append(buildFormField(reqId, field, busy, headingId));
     form.append(
       errorNode,
       el(
@@ -4782,6 +4858,7 @@ function syncComposerButtons() {
 
   slots.stopBtn.hidden = !busy || !canInterrupt;
   slots.stopBtn.disabled = Boolean(state.headerActionBusy);
+  slots.stopBtn.textContent = state.headerActionBusy === "interrupt" ? "Stopping…" : "Stop";
 
   if (closed) {
     slots.composerHint.textContent = "";
@@ -5404,6 +5481,7 @@ async function loadEarlier() {
 async function handleComposerSubmit(mode) {
   const slots = state.sessionSlots;
   if (!slots || state.composerBusy || state.resumeBusy || !state.session) return;
+  if (handleTemplateCommand(slots.composerInput, "Work")) return;
   const before = state.lastSeq;
   const text = protectedDraftText(slots.composerInput.value.trim());
   if (!text) return;

@@ -1,0 +1,412 @@
+use super::*;
+use crate::telegram::Tg;
+use serde_json::{json, Value};
+use std::time::Duration;
+
+pub(super) trait Clients: Send + Sync {
+    fn check(&self, link: &mut Link, keys: &Keys) -> Result<()>;
+    fn updates(&self, keys: &Keys, offset: i64) -> Result<Value>;
+    fn send(&self, link: &Link, keys: &Keys, body: &str) -> Result<()>;
+    fn commands(&self, _link: &Link, _keys: &Keys) -> Result<()> {
+        Ok(())
+    }
+}
+
+pub(super) struct Official {
+    telegram: &'static str,
+    meta: &'static str,
+}
+
+impl Default for Official {
+    fn default() -> Self {
+        Self {
+            telegram: "https://api.telegram.org",
+            meta: "https://graph.facebook.com/v27.0",
+        }
+    }
+}
+
+impl Official {
+    #[cfg(test)]
+    pub(super) fn mock(endpoint: &'static str) -> Self {
+        Self {
+            telegram: endpoint,
+            meta: endpoint,
+        }
+    }
+    fn api(&self) -> ureq::Agent {
+        ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(12))
+            .redirects(0)
+            .build()
+    }
+    fn bot(&self, keys: &Keys) -> Tg {
+        Tg::new(self.telegram, &keys.token)
+    }
+}
+
+impl Clients for Official {
+    fn check(&self, link: &mut Link, keys: &Keys) -> Result<()> {
+        match link.kind {
+            Kind::Telegram => {
+                let tg = self.bot(keys);
+                let why = "Could not verify that bot with Telegram. Check its BotFather token.";
+                let user = tg.call("getMe", &json!({})).map_err(|_| why)?;
+                let name = user["username"].as_str().ok_or(why)?;
+                if user["is_bot"] != true
+                    || user["id"].as_i64().map(|n| n.to_string()).as_ref() != Some(&link.remote_id)
+                    || !(5..=32).contains(&name.len())
+                    || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                {
+                    return Err(why);
+                }
+                let hook = tg.call("getWebhookInfo", &json!({})).map_err(|_| why)?;
+                if hook["url"].as_str() != Some("") {
+                    return Err(
+                        "This bot already has a webhook. Choose a separate Telegram bot for Eva.",
+                    );
+                }
+                link.bot_name = name.to_string();
+            }
+            Kind::Whatsapp => {
+                let why = "Could not verify the phone number ID with Meta. Check the ID and access token.";
+                let url = format!("{}/{}?fields=id", self.meta, link.remote_id);
+                let v: Value = self
+                    .api()
+                    .get(&url)
+                    .set("Authorization", &format!("Bearer {}", keys.token))
+                    .call()
+                    .map_err(|_| why)?
+                    .into_json()
+                    .map_err(|_| why)?;
+                if v["id"].as_str() != Some(&link.remote_id) {
+                    return Err(why);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn updates(&self, keys: &Keys, offset: i64) -> Result<Value> {
+        self.bot(keys)
+            .call_with_timeout(
+                "getUpdates",
+                &json!({
+                    "timeout":20, "offset":offset,"allowed_updates":["message"],"limit":50
+                }),
+                Duration::from_secs(30),
+            )
+            .map_err(|_| "Could not receive Telegram messages.")
+    }
+
+    fn commands(&self, link: &Link, keys: &Keys) -> Result<()> {
+        if link.kind != Kind::Telegram {
+            return Ok(());
+        }
+        let commands = conversation::COMMANDS
+            .iter()
+            .map(|(key, description)| {
+                json!({
+                    "command":key, "description":description
+                })
+            })
+            .collect::<Vec<_>>();
+        let target = link.peer.parse::<i64>().map_err(|_| NO_STORAGE)?;
+        self.bot(keys)
+            .call(
+                "setMyCommands",
+                &json!({
+                    "scope":{"type":"chat","chat_id":target},"commands":commands,
+                }),
+            )
+            .map(|_| ())
+            .map_err(|_| "Could not show shortcuts in Telegram.")
+    }
+
+    fn send(&self, link: &Link, keys: &Keys, body: &str) -> Result<()> {
+        let why = "Could not send this reply.";
+        match link.kind {
+            Kind::Telegram => {
+                let peer = link.peer.parse::<i64>().map_err(|_| why)?;
+                let tg = if link.existing {
+                    Tg::from_env()
+                        .filter(|bot| bot.bot_number() == Some(&link.remote_id))
+                        .ok_or(why)?
+                } else {
+                    self.bot(keys)
+                };
+                tg.call(
+                    "sendMessage",
+                    &json!({
+                        "chat_id":peer,"text":body,"link_preview_options":{"is_disabled":true}
+                    }),
+                )
+                .map(|_| ())
+                .map_err(|_| why)
+            }
+            Kind::Whatsapp => {
+                let url = format!("{}/{}/messages", self.meta, link.remote_id);
+                let v: Value = self
+                    .api()
+                    .post(&url)
+                    .set("Authorization", &format!("Bearer {}", keys.token))
+                    .send_json(json!({"messaging_product":"whatsapp","to":link.peer,
+                        "type":"text","text":{"body":body,"preview_url":false}
+                    }))
+                    .map_err(|_| why)?
+                    .into_json()
+                    .map_err(|_| why)?;
+                if v["messages"][0]["id"].as_str().is_none_or(str::is_empty) {
+                    return Err(why);
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+const MESSAGE_TTL: i64 = 10 * 60;
+const MAX_PROMPT: usize = 4096;
+
+pub(super) struct Incoming {
+    pub id: String,
+    pub peer: String,
+    pub sent: i64,
+    pub text: String,
+}
+
+pub(super) fn direct(update: &Value) -> Option<Incoming> {
+    let m = &update["message"];
+    let from = m["from"]["id"].as_i64()?;
+    if m["chat"]["type"] != "private"
+        || m["from"]["is_bot"] != false
+        || from <= 0
+        || m["chat"]["id"].as_i64() != Some(from)
+        || [
+            "forward_origin",
+            "forward_from",
+            "forward_date",
+            "sender_chat",
+            "via_bot",
+            "business_connection_id",
+        ]
+        .iter()
+        .any(|key| m.get(*key).is_some())
+    {
+        return None;
+    }
+    let id = update["update_id"].as_i64()?;
+    if id < 0 {
+        return None;
+    }
+    Some(Incoming {
+        id: id.to_string(),
+        sent: m["date"].as_i64()?,
+        peer: from.to_string(),
+        text: m["text"].as_str()?.trim().into(),
+    })
+}
+
+fn remember(db: &EvaDb, id: &str, msg: &str) -> Result<bool> {
+    let mut c = db.open_conn().map_err(|_| NO_STORAGE)?;
+    let tx = c.transaction().map_err(|_| NO_STORAGE)?;
+    let now = Utc::now().timestamp();
+    tx.execute(
+        "DELETE FROM messaging_receipts WHERE received < ?1",
+        [now - 86400],
+    )
+    .map_err(|_| NO_STORAGE)?;
+    let fresh = tx
+        .execute(
+            "INSERT OR IGNORE INTO messaging_receipts(link,event,received) VALUES(?1,?2,?3)",
+            params![id, msg, now],
+        )
+        .map_err(|_| NO_STORAGE)?
+        == 1;
+    tx.commit().map_err(|_| NO_STORAGE)?;
+    Ok(fresh)
+}
+
+fn bound(text: &str) -> String {
+    let mut n = 0;
+    for (i, c) in text.char_indices() {
+        n += c.len_utf16();
+        if n > 3840 {
+            return format!("{}\n… Open the chat in Eva for the rest.", &text[..i]);
+        }
+    }
+    text.to_owned()
+}
+
+pub(super) async fn reply(hub: Hub, session: Arc<Session>, link: Link, answer: String) {
+    if session.closed() {
+        return;
+    }
+    let text = bound(&hub.st.db.secrets_vault.scrub_output(&answer));
+    let s = session.clone();
+    let ok = tokio::task::spawn_blocking(move || {
+        if s.closed() || s.lock().link.scope_revision != link.scope_revision {
+            return None;
+        }
+        let result = s
+            .keys
+            .get()
+            .ok_or(NO_VAULT)
+            .and_then(|keys| hub.clients.send(&link, keys, &text));
+        Some((link.scope_revision, result.is_ok()))
+    })
+    .await;
+    if let Ok(Some((revision, sent))) = ok {
+        let mut live = session.lock();
+        if !session.closed() && live.link.scope_revision == revision {
+            live.send_failed = !sent;
+        }
+    }
+}
+
+/// One bounded, ordered sender per WhatsApp connection. Reserve before
+/// recording receipt so a full queue can signal retry without losing a message.
+/// No task retains the Hub between sends or keeps an unlinked session alive.
+fn queued_reply(
+    session: &Arc<Session>,
+) -> Result<tokio::sync::mpsc::Permit<'_, (Hub, Link, String)>> {
+    let queue = session.command_replies.get_or_init(|| {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let target = Arc::downgrade(session);
+        let mut close = session.closed.subscribe();
+        tokio::spawn(async move {
+            loop {
+                let item = tokio::select! {
+                    biased;
+                    _ = close.changed() => break,
+                    item = rx.recv() => item,
+                };
+                let (Some((hub, link, text)), Some(session)) = (item, target.upgrade()) else {
+                    break;
+                };
+                if session.closed() {
+                    break;
+                }
+                reply(hub, session, link, text).await;
+            }
+        });
+        tx
+    });
+    queue
+        .try_reserve()
+        .map_err(|_| "Too many pending replies. Try again.")
+}
+
+pub(super) async fn receive(hub: &Hub, session: &Arc<Session>, msg: Incoming) -> Result<()> {
+    let _guard = session.serial.lock().await;
+    if session.closed() || msg.text.is_empty() || msg.id.is_empty() || msg.id.len() > 256 {
+        return Ok(());
+    }
+    let now = Utc::now().timestamp();
+    if msg.sent < now - MESSAGE_TTL || msg.sent > now + 45 {
+        return Ok(());
+    }
+    let link = {
+        let mut live = session.lock();
+        if live.expired() || msg.sent < live.link.created {
+            return Ok(());
+        }
+        if let Some(pair) = live.pair.as_mut() {
+            if let Some(payload) = msg.text.strip_prefix("/start ") {
+                if pair.candidate.is_empty()
+                    && crate::ct_eq(payload.as_bytes(), pair.code.as_bytes())
+                {
+                    pair.candidate.clone_from(&msg.peer);
+                    pair.code.clear();
+                }
+            }
+            return Ok(());
+        }
+        if !live.link.enabled() || msg.peer != live.link.peer {
+            return Ok(());
+        }
+        live.waiting = false;
+        live.verified = true;
+        live.link.clone()
+    };
+    let pending = (link.kind == Kind::Whatsapp)
+        .then(|| queued_reply(session))
+        .transpose()?;
+    if !remember(&hub.st.db, &link.id, &msg.id)? {
+        return Ok(());
+    }
+    let immediate = if msg.text.chars().count() > MAX_PROMPT {
+        Some("That message is too long. Send up to 4,096 characters at once.".into())
+    } else if hub.st.db.secrets_vault.scrub_output(&msg.text) != msg.text {
+        Some("That looks like a credential. It was not sent to the model. Manage credentials in Eva’s settings.".into())
+    } else {
+        conversation::dispatch(hub, session, &link, &msg.text)
+    };
+    if let Some(text) = immediate {
+        if let Some(permit) = pending {
+            permit.send((hub.clone(), link, text));
+        } else {
+            reply(hub.clone(), session.clone(), link, text).await;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn poll(hub: Hub, session: Arc<Session>, keys: Arc<Keys>) {
+    let mut close = session.closed.subscribe();
+    tokio::spawn(async move {
+        let mut offset = 0;
+        let mut failures = 0;
+        let mut commands = false;
+        while !session.closed() && !session.lock().expired() {
+            let client = hub.clients.clone();
+            let key = keys.clone();
+            let link = session.lock().link.clone();
+            if !commands && link.enabled() {
+                let api = client.clone();
+                let k = key.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _ = api.commands(&link, &k);
+                });
+                commands = true;
+            }
+            let result = tokio::select! {
+                _ = close.changed() => break,
+                response = tokio::task::spawn_blocking(move ||client.updates(&key,offset)) => response,
+            };
+            if session.closed() {
+                break;
+            }
+            if let Ok(Ok(Value::Array(updates))) = result {
+                failures = 0;
+                session.lock().offline = false;
+                for u in &updates {
+                    if session.closed() {
+                        break;
+                    }
+                    if let Some(m) = direct(u) {
+                        if receive(&hub, &session, m).await.is_err() {
+                            failures = 1;
+                            break;
+                        }
+                    }
+                    if let Some(n) = u["update_id"].as_i64() {
+                        offset = offset.max(n.saturating_add(1));
+                    }
+                }
+            } else {
+                failures = (failures + 1).min(5);
+            }
+            session.lock().offline = failures > 0;
+            let pause = if failures > 0 {
+                Duration::from_secs(1 << failures)
+            } else {
+                Duration::from_millis(100)
+            };
+            tokio::select! {
+                _ = close.changed() => break,
+                _ = tokio::time::sleep(pause) => {}
+            }
+        }
+    });
+}

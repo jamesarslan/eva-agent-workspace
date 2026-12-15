@@ -109,7 +109,7 @@ pub fn personal_toml(template: &Template) -> Result<String, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{fill_template, get_template};
+    use crate::{bundled_templates, fill_template};
 
     fn draft(prompt: &str) -> TemplateDraft {
         TemplateDraft {
@@ -139,14 +139,23 @@ mod tests {
     }
 
     #[test]
+    fn preview_bounds_repeated_answers_before_expanding_them() {
+        let t = draft(&"{a}".repeat(64)).prepare("my-test", None).unwrap();
+        let mut values = [("a".into(), "x".repeat(32 * 1024))].into();
+        assert_eq!(
+            crate::fill_preview(&t, &values).unwrap().words.len(),
+            2 * 1024 * 1024
+        );
+        values.get_mut("a").unwrap().push('x');
+        assert_eq!(
+            crate::fill_preview(&t, &values),
+            Err(crate::TemplateError::PreviewTooLarge)
+        );
+    }
+
+    #[test]
     fn copied_templates_keep_their_action_inputs_and_preconditions() {
-        for id in [
-            "morning-brief",
-            "sort-inbox-drafts",
-            "fix-failing-test",
-            "explain-new",
-        ] {
-            let t = get_template(None, id).unwrap().template;
+        for t in bundled_templates() {
             let mut copy = draft(&t.words);
             copy.kind = t.kind;
             let edited = copy.prepare("my-test", Some(&t)).unwrap();

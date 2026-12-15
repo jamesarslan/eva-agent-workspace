@@ -35,7 +35,7 @@ Try `/settings Open Today first` in Chat. [The settings guide](docs/guide.md) wo
 
 Keep **Agent default** for your usual setup or [connect an agent account](docs/agent-sign-ins.md) in Models. Choose who answers the next message and review a switch before sharing chat history. For an OpenRouter Free account, [try one file in Work](docs/model-connections.md). The provider receives your prompts and tool results.
 
-Start with a [bug report, meeting recap or release check](docs/recipes.md), or [draft a skill from two examples](docs/templates.md#a-first-run-in-english-or-swedish). Eva includes [27 templates](docs/templates.md). To follow work as it happens, type `/watch-factory` in Chat. [Play the sample](https://jamesarslan.github.io/eva-agent-workspace/#watch-factory) without installing Eva.
+Start with a [bug report, meeting recap or release check](docs/recipes.md), or [draft a skill from two examples](docs/templates.md#a-first-run-in-english-or-swedish). Eva includes [30 templates](docs/templates.md). Save your own under **Settings → General → Templates** and type `/template` to reuse one. To follow work as it happens, type `/watch-factory` in Chat. [Play the sample](https://jamesarslan.github.io/eva-agent-workspace/#watch-factory) without installing Eva.
 
 ## Quick start
 
@@ -121,6 +121,8 @@ A folder is a project. Add it once with `eva project add <folder>` (or `--sandbo
 
 - **[Work sessions](docs/work.md)** keep OMP, FreeHand, Claude Code and Codex working on the host. Preview the current task and queue from your project list. Open a session to steer it or review a request. Available controls depend on the tool.
 - **[Repeatable runs](docs/web.md)** start with `eva look <folder>`. Save a recipe and at least one check using `eva factory new`. Review the branch and its evidence before merging.
+- **[Task lists](docs/factory-batches.md)** run two to ten reviewed tasks on one local Autonomous factory in Turbo. A failed check, missing evidence or open question stops the list.
+- **[Messaging](docs/messaging.md)** lets you choose an assistant, ask about a project or switch chats from Telegram or WhatsApp Business. Try **Settings → Messaging → Practice commands** without connecting a phone.
 - **[Web Terminal](docs/web.md)** gives the signed-in owner a terminal on the host when enabled. Outside agents can be previewed only when Eva can verify their pane.
 - **[Tools](docs/plugins.md)** connect through MCP. [Routines](docs/routines.md) run saved requests by hand, on a schedule or after a run. [Packs](docs/packs.md) add optional capabilities.
 - **[Local models](docs/local-models.md)** can run on a server you already operate. Cloud models may receive prompts and project context. Check [what leaves the machine](docs/privacy-and-security.md).

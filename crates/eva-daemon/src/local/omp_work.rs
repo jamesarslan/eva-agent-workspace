@@ -55,7 +55,7 @@ fn store(
     if !name.is_empty()
         && (!valid_name(name)
             || presets.iter().filter(|p| p.name == *name).count() != 1
-            || shared::read_setting::<Vec<SharedProviderRecord>>(&tx, MODEL_ROUTER_PROVIDERS_KEY)?
+            || shared::all(&tx)?
                 .iter()
                 .any(|p| shared_provider_preset_id(p) == *name))
     {

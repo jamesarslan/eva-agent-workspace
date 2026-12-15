@@ -116,7 +116,7 @@ private_folders = ["backup", "dump", "secret", "credential", "private", "=sql"]
 # label = "CLI backup"
 # kind = "cli"
 # bin = "omp"
-# preset = "codex-sol"
+# preset = "my-subscription"  # Replace with the exact name you set in OMP.
 # timeout_secs = 90
 #
 # [[lanes]]
@@ -145,7 +145,11 @@ timeout_secs = 45
 [models.tier3_codex_wrapper]
 enabled = true
 omp_bin = "omp"
-omp_preset = "codex-sol"
+# Empty uses OMP's own default for this tier. To keep a previous preset,
+# enter its exact name here, for example omp_preset = "my-subscription".
+# Read-only live lookups follow enabled named OMP presets in order. With
+# none configured, the legacy lookup order no longer adds a Codex preset.
+omp_preset = ""
 codex_bin = "codex"
 timeout_secs = 90
 

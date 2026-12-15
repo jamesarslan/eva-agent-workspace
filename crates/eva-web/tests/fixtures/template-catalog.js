@@ -54,6 +54,12 @@
   check(!q("[data-templates-tab]") && !q("[data-template-kind=work]") && !q("[data-template-kind=factory]"), "hidden groups");
   fill("#templates-search", "inbox-triage");
   check(rows() === 0 && q("#templates-show-more-btn"), "search included hidden entries");
+  const more = q("#templates-show-more-btn");
+  check(more.textContent === "Show more tools" && more.getAttribute("aria-haspopup") === "dialog", "unclear visibility change");
+  more.click();
+  await wait(() => q("#show-more-dialog[open]"), "tools confirmation");
+  q("#show-more-cancel").click();
+  check(!q("#show-more-dialog[open]") && !q("[data-templates-tab]") && !rows(), "cancel changed visibility");
   fits("Essentials");
 
   location.hash = "#/settings";
@@ -61,7 +67,7 @@
   q('[data-level-choice="work"]').click();
   location.hash = "#/templates";
   await wait(() => q("[data-templates-tab=all]"), "All tools");
-  check(rows() >= 32 && rows() === count("all") && count("all") === count("chat") + count("work") + count("factory"), "catalog totals");
+  check(rows() >= 35 && rows() === count("all") && count("all") === count("chat") + count("work") + count("factory"), "catalog totals");
   const total = rows();
   fits("gallery");
   key("[data-templates-tab=all]", "ArrowRight");

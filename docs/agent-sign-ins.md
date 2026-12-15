@@ -2,34 +2,44 @@
 
 If the coding agent on your computer already works, **Agent default** keeps its current setup. Use **Models → Agent sign-ins** to name a specific sign-in, keep two accounts separate or continue a conversation with another agent.
 
-**Why does my Codex account only appear under Codex?** That sign-in belongs to Codex. To use the same eligible ChatGPT plan in another agent, choose **OMP · Chat and Work** or **Pi · Chat only** in **Agent sign-ins** and sign in with that agent. Eva never transfers your Codex sign-in. Claude Code uses its own Claude account.
+**Already have a ChatGPT plan?** In **Models → Add account**, choose **ChatGPT with Codex** or **ChatGPT with OMP** for Chat and Work. Choose **Pi → ChatGPT** for Chat without tools. Each agent signs in separately. You can use the same eligible account on the provider’s page. A saved Codex sign-in stays under Codex.
 
 To choose one model across several agents, save an [API connection](model-connections.md) such as OpenRouter. Eva Native, OMP and Pi can use it in Chat. Eva Native and OMP can use it in Work, as can supported FreeHand installations in Turbo. API usage is billed separately.
 
+For DeepSeek, choose the route that matches your account. **DeepSeek API** uses a DeepSeek API key and the [official model names](https://api-docs.deepseek.com/) `deepseek-flash` and `deepseek-v4-pro`. **OpenRouter API** uses your OpenRouter model ID and billing. The [DeepSeek Harness account](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/account/deepseek-account/README.md) stays with that client.
+
 ## Connect an agent
 
-1. Install the agent on the computer running Eva. For a remote Eva host, this is the remote computer. On Windows, Eva needs the agent's `.exe` file. A `.cmd` wrapper alone won't work.
-2. Open **Models → Agent sign-ins → Add sign-in**. Pick the agent and a short display name such as **Studio**.
-3. Choose **Existing sign-in** to use an account already signed in there. Choose **New profile** to keep a second sign-in separate. Pi always creates a new profile. Choose **Save profile**.
-4. Choose **Check** for an existing sign-in, or **Sign in** for a new one. Finish in the provider's own app or page. Keep login codes and keys out of messages.
+1. In **Models → Add account**, choose the agent, for example **ChatGPT with Codex**. From Chat, open the account menu below your draft and choose **Add Codex sign-in** or the matching action for your agent.
+2. If the agent is missing, use **Install guide** on the computer running Eva, then choose **Recheck**. On Windows, Eva needs the agent's `.exe` file. A `.cmd` wrapper alone won't work. **Save for later** keeps a profile without starting sign-in.
+3. Keep **New profile** to sign in separately. Use the suggested name or enter a short label such as **Studio**. Choose a method below and finish with the provider. Keep codes and keys out of messages.
+4. If the agent is already signed in on Eva’s computer, you can instead select **Existing sign-in → Link and check**. Pi always creates a new profile.
+
+**On a phone or another computer?** For Codex or Pi, choose **Device code**. Enter the code only on the selected provider’s page opened from this request. If you connect through a tunnel, Eva may show **Browser** first. Choose **Device code** whenever the browser and agent run on different computers. For ChatGPT, you or your workspace administrator may need to enable [OpenAI’s device code setting](https://developers.openai.com/codex/auth/#login-on-headless-devices).
+
+OMP, Claude Code and FreeHand open a browser on the computer running Eva. If you can’t use that browser, choose **Terminal command**, run the displayed command on that computer and follow the agent’s prompts. Return to Eva and choose **Check**. Closing a sign-in keeps the saved profile. It does not sign you out of the provider.
 
 **Using `eva try`?** The [trial](setup-and-service.md) has its own temporary home. A regular terminal connects to your usual Eva installation. Use that installation for terminal sign-ins with OMP, Claude Code or FreeHand.
+
+**Preview only** means you’re looking at a sample installation. Choose **Finish preview** to try separate accounts without opening a sign-in page. These example names live only in the preview server’s memory. FreeHand sign-in callbacks are disabled in the preview. Use the installed app for real sign-ins.
 
 On a new installation with a checked account and no available native model, Chat asks **Who should answer?** Pick an account to select its agent too. Your draft stays in the composer until you send it. Only accounts allowed at the current safety level are offered there. You can still open the settings guide with `/settings`.
 
 | Agent | Sign-in for a new profile | What to check |
 | --- | --- | --- |
 | Codex | Choose **Browser** on the Eva host or **Device code** from another device. Complete sign-in with ChatGPT. | Use a Codex installation with app-server support. [Device sign-in](https://developers.openai.com/codex/auth/) depends on your account and workspace. |
-| Claude Code | Run the command shown in Models in a terminal on the host. [Sign in with Claude](https://code.claude.com/docs/en/authentication). | Use Claude Code 2.1.268 or newer so Eva can check the selected profile directory. |
-| OMP | Run the command shown in Models on the host. For ChatGPT, choose OpenAI Codex in OMP. | Use a profile with one signed-in provider account. See [OMP and Vertex](#use-omp-with-chatgpt-or-vertex). |
-| Pi | Use **Device code** to sign in with ChatGPT through Pi, then choose a model. | Requires Pi 1.10.0 on macOS or Linux. This profile works in Chat only, without tools. |
-| FreeHand | Run the command in Models on the host. Sign in with ChatGPT. | Use macOS or Linux. On Windows run both programs in WSL. FreeHand can run commands without asking. Eva requires Turbo for this route. |
+| Claude Code | Choose **Sign in with Claude** for [Claude’s browser flow](https://code.claude.com/docs/en/authentication) or **Terminal command**. | Use Claude Code 2.1.268 or newer so Eva can check the selected profile directory. |
+| OMP | Choose **Sign in with ChatGPT** or **Terminal command** for another provider. | Use a profile with one signed-in provider account. See [OMP and Vertex](#use-omp-with-chatgpt-or-vertex). |
+| Pi | Choose [ChatGPT, Grok or Kimi Code](#sign-in-with-pi), use **Device code** and choose a model. | Requires Pi 1.10.0 on macOS or Linux. This profile works in Chat only, without tools. |
+| FreeHand | Choose **Sign in with ChatGPT** or **Terminal command**. | Use macOS or Linux. On Windows run both programs in WSL. FreeHand can run commands without asking. Eva requires Turbo for this route. |
 
 Eva runs the agent's own tool. A named profile selects that tool and its account. The provider controls plan eligibility, billing, model availability and limits. OMP uses its own profile settings. A successful check doesn't guarantee a particular model or remaining quota.
 
 ## Add a second account
 
-Choose **Add sign-in** again, pick the same agent and choose **New profile**. For Pi, this is automatic. Give each sign-in a different display name across all agents, such as **Studio Codex** and **Studio OMP**. Check the account and workspace on the provider’s page before confirming. The display name is your label and cannot confirm which account you selected.
+Choose **Add sign-in** again and pick the same agent. Eva starts with **New profile**. Give each sign-in a different name, such as **Studio** and **Personal**. Check the account and workspace on the provider’s page before confirming. Your display name only labels the profile in Eva.
+
+The profile belongs to the computer running Eva. To use a second computer as the host, open that computer’s Eva and sign in there. Opening the same Eva from a phone still uses the original host. For a second [OpenRouter API account](model-connections.md#sign-in-to-openrouter-without-handling-a-key), check the account and spending limit on OpenRouter before approving. Its API billing is separate from ChatGPT.
 
 If the **display name is taken**, change it. If the **sign-in is already linked**, use its existing row, choose a different named OMP profile or select **New profile**. Changing the label alone cannot link a second account. Removing a profile keeps the agent’s sign-in and previous conversations.
 
@@ -43,9 +53,9 @@ On macOS or Fedora, use OMP on the computer running Eva, under the same operatin
 
 **Already signed in to OMP?** Choose **Add sign-in → OMP → Existing sign-in**. Leave the profile field blank for OMP’s default profile. For a named profile, enter just its name, such as `studio` if you normally run `omp --profile studio`. To check [which settings folder OMP uses](https://github.com/can1357/oh-my-pi/blob/main/docs/settings.md), run `omp config path` or `omp --profile studio config path` on the Eva host.
 
-Choose **Save profile → Check**. Eva shows **ChatGPT via OMP** when [OMP reports](https://github.com/can1357/oh-my-pi/blob/main/docs/cli-reference.md) one verifiable OpenAI Codex sign-in. Check older profiles again to see the label. OMP still chooses the model from its settings. For ChatGPT, make sure that profile uses an OpenAI Codex model.
+Choose **Link and check**. Eva shows **ChatGPT via OMP** when [OMP reports](https://github.com/can1357/oh-my-pi/blob/main/docs/cli-reference.md) one verifiable OpenAI Codex sign-in. Check older profiles again to see the label. OMP still chooses the model from its settings. For ChatGPT, make sure that profile uses an OpenAI Codex model.
 
-**New OMP profile for ChatGPT?** Choose **Save profile → Sign in** and run the displayed command in a terminal on the Eva host. Choose OpenAI Codex in OMP, finish sign-in with ChatGPT, then choose **Check** in Eva. If the shortcut is hidden, use **Add sign-in → OMP → New profile**.
+**New OMP profile for ChatGPT?** Choose **ChatGPT with OMP → New profile → Sign in with ChatGPT**. This uses [OMP’s own OpenAI Codex login](https://github.com/can1357/oh-my-pi/blob/main/docs/cli-reference.md). On a host without a desktop, choose **Terminal command**, run the command there, choose OpenAI Codex in OMP and finish with **Check** in Eva.
 
 **Multiple sign-ins** means OMP reported several accounts. Choose a separate profile with one sign-in so Eva can check it before use. Your other profiles stay in place.
 
@@ -63,13 +73,17 @@ See [OMP’s model presets](https://github.com/can1357/oh-my-pi/blob/main/docs/m
 
 ## Sign in with Pi
 
-1. Choose **Pi** under **Add sign-in**, give the profile a name and choose **Save profile**. Eva keeps it separate from any existing Pi or Codex sign-in.
-2. Choose **Sign in → Device code**. Follow **Continue to OpenAI** and enter the code only on the OpenAI sign-in page. Confirm the account there. **Pi verifies the profile, not the signed-in person.**
+Choose an eligible [ChatGPT plan via Codex](https://docs.pi.dev/latest/subscriptions#chatgpt-plan), [SuperGrok or X Premium](https://docs.pi.dev/latest/subscriptions#supergrok-or-x-premium) or [Kimi Code](https://docs.pi.dev/latest/subscriptions#kimi-code). Each service sets its own model access, limits and charges.
+
+1. In **Models → Add account**, choose **Pi**, select **ChatGPT**, **Grok** or **Kimi Code** under **Pi subscription** and give the profile a name. Older versions that show **ChatGPT with Pi** support only ChatGPT. Existing Pi profiles keep their original names and Codex provider.
+2. Choose **Device code**. Follow **Continue to OpenAI**, **Continue to xAI** or **Continue to Kimi**. Check the provider and account before entering the code on that page. **Pi verifies the profile, not the signed-in person.**
 3. After sign-in, choose **Choose model**, pick a model offered by the installed Pi tool and choose **Save**. You must select a model before using this profile. Choose **Pi** and the saved profile below your draft in Chat.
 
-This sign-in uses [Pi’s OpenAI Codex connection](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/subscriptions.md#chatgpt-plan). It has no project file access, shell, plugins or Work sessions. Enabled [folder notes](memory.md) can still accompany your question. Choose another agent for projects that require a sandbox. To use a different account, add a separate profile. After a cancelled or expired sign-in, start a new device sign-in if the profile still needs one.
+Repeat these steps with a new name to use a second account. Each profile has its own provider and model. **Remove** disconnects that profile from Eva and leaves Pi’s files and the provider’s authorization in place.
 
-For Pi Chat with approved plugin tools, use a compatible [saved API connection](model-connections.md) and enable the tools for Pi. Any API charges are separate from your ChatGPT plan. Eva never switches a failed Pi request to another account.
+This sign-in has no project file access, shell, plugins or Work sessions. Enabled [folder notes](memory.md) can still accompany your question. Choose another agent for projects that require a sandbox. After a cancelled or expired sign-in, start a new device sign-in if the profile still needs one.
+
+For Pi Chat with approved plugin tools, use a compatible [saved API connection](model-connections.md) and enable the tools for Pi. API usage, including the **Grok API** option, is billed separately from your subscription. Eva never switches a failed Pi request to another account.
 
 ## Choose a model and a default
 

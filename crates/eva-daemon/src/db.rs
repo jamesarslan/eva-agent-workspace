@@ -356,6 +356,7 @@ impl EvaDb {
         }
         let counts = crate::memory::initialize_memory(&mut conn, seeds)?;
         crate::notes::init_schema(&conn)?;
+        crate::channels::init_schema(&conn)?;
         crate::runs::init_schema(&conn)?;
         // v0.9.4: `settings` (owner's run route) and `run_launches` (policy each launch used).
         crate::route::init_schema(&conn)?;

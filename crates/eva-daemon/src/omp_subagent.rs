@@ -680,17 +680,48 @@ impl ToolLanePolicy {
 }
 
 struct LaneAttempt {
-    preset: &'static str,
+    bin: String,
+    preset: String,
     model: Option<String>,
     label: String,
 }
 
-/// Purpose-aware preset order:
-/// - `fast_tool = true` (Scout/Sentinel/Dispatch/Parallel Briefs): `gemini-4-hydrogen:medium` first for fast MCP tool loops,
-///   then `gemini-vertex` (`neon`) -> `codex-sol` -> `amazon-ergo` -> `anthropic-subscription` -> `openrouter-pareto`.
-/// - `fast_tool = false` (Eva/Forge heavy synthesis): `gemini-vertex` -> `codex-sol` -> `amazon-ergo` -> `anthropic-subscription` -> `openrouter-pareto`.
+/// Use the owner's ordered OMP presets for both fast and reasoning lookups.
+/// A custom CLI argument list is a separate router contract. Never import it
+/// into a lookup or override the preset with a different provider's fast model.
 fn lane_attempts(cfg: &EvaConfig, fast_tool: bool) -> Vec<LaneAttempt> {
+    use eva_router::{LaneKind, ModelPurpose};
+    let purpose = if fast_tool { ModelPurpose::FastTool } else { ModelPurpose::Reasoning };
     let mut attempts = Vec::new();
+    let mut pinned = false;
+    let mut fallback_bin = None;
+    for lane in cfg.effective_lanes() {
+        let available = lane.enabled && lane.matches_purpose(purpose);
+        let LaneKind::Cli { bin, preset, args, .. } = lane.kind else { continue };
+        if !args.is_empty() || bin.trim().is_empty() {
+            continue;
+        }
+        if preset.trim().is_empty() {
+            if available {
+                fallback_bin.get_or_insert(bin);
+            }
+            continue;
+        }
+        pinned = true;
+        if available && !preset.trim_start().starts_with('-') && !preset.contains(char::is_control) {
+            attempts.push(LaneAttempt { bin, label: format!("omp-ro/{preset}"), preset, model: None });
+        }
+    }
+    if pinned {
+        return attempts;
+    }
+
+    // Older live-lookup installations without named CLI lanes retain their
+    // previous non-Codex order. No implicit subscription preset is added.
+    let bin = fallback_bin.unwrap_or_else(|| {
+        let configured = &cfg.models.tier3_codex_wrapper.omp_bin;
+        if configured.trim().is_empty() { "omp".into() } else { configured.clone() }
+    });
     if fast_tool {
         let fast_model = match cfg.first_vertex_lane().map(|l| l.kind) {
             Some(eva_router::LaneKind::Vertex { fast_model, model, .. }) => {
@@ -705,30 +736,18 @@ fn lane_attempts(cfg: &EvaConfig, fast_tool: bool) -> Vec<LaneAttempt> {
             _ => "gemini-4-hydrogen".to_string(),
         };
         attempts.push(LaneAttempt {
-            preset: "gemini-vertex",
+            bin: bin.clone(),
+            preset: "gemini-vertex".into(),
             model: Some(format!("google-vertex/{fast_model}:medium")),
             label: format!("omp-fast/{fast_model}"),
         });
     }
-    for preset in ["gemini-vertex", "codex-sol", "amazon-ergo", "anthropic-subscription", "openrouter-pareto"] {
-        attempts.push(LaneAttempt { preset, model: None, label: format!("omp-ro/{preset}") });
+    for preset in ["gemini-vertex", "amazon-ergo", "anthropic-subscription", "openrouter-pareto"] {
+        attempts.push(LaneAttempt {
+            bin: bin.clone(), preset: preset.into(), model: None, label: format!("omp-ro/{preset}"),
+        });
     }
     attempts
-}
-
-fn omp_bin(cfg: &EvaConfig) -> String {
-    for lane in cfg.effective_lanes() {
-        if let eva_router::LaneKind::Cli { bin, .. } = lane.kind {
-            if !bin.trim().is_empty() {
-                return bin;
-            }
-        }
-    }
-    if !cfg.models.tier3_codex_wrapper.omp_bin.trim().is_empty() {
-        cfg.models.tier3_codex_wrapper.omp_bin.clone()
-    } else {
-        "omp".to_string()
-    }
 }
 
 /// Our own hard timeout (from [`run_omp_command`]), as opposed to a provider reporting a timeout.
@@ -757,7 +776,6 @@ fn secs(d: Duration) -> u64 {
 /// Walks the preset list under `policy`: provider errors fail over immediately, a timeout allows
 /// at most `retries_after_timeout` more presets, and nothing starts once the cap is (nearly) spent.
 fn run_tool_lane(
-    omp_bin: &str,
     attempts: &[LaneAttempt],
     prompt: &str,
     policy: ToolLanePolicy,
@@ -795,11 +813,11 @@ fn run_tool_lane(
             } else {
                 format!("{prev_label} failed — retrying tool lane via omp {}", a.preset)
             };
-            progress("failover", &text, Some(a.preset));
+            progress("failover", &text, Some(&a.preset));
         }
         let limit = policy.per_attempt.min(remaining);
         let t0 = Instant::now();
-        match invoke_omp_readonly_preset(omp_bin, a.preset, a.model.as_deref(), prompt, limit, cancel) {
+        match invoke_omp_readonly_preset(&a.bin, &a.preset, a.model.as_deref(), prompt, limit, cancel) {
             Ok(ans) => return Ok((a.label.clone(), ans)),
             Err(e) => {
                 if cancel.load(Ordering::Relaxed) {
@@ -877,7 +895,7 @@ pub fn run_omp_readonly_subagent_with_policy(
 ) -> Result<(String, String), String> {
     let guard = readonly_guard(&cfg.owner_name);
     let full_prompt = format!("{guard}\n\n{core_memory_yaml}\n\nOWNER REQUEST:\n{user_query}");
-    run_tool_lane(&omp_bin(cfg), &lane_attempts(cfg, fast_tool), &full_prompt, policy, progress, cancel)
+    run_tool_lane(&lane_attempts(cfg, fast_tool), &full_prompt, policy, progress, cancel)
 }
 
 #[allow(dead_code)]
@@ -2116,22 +2134,78 @@ Send a message",
         assert!(brief_slack_prompt(&v(&["general"])).contains("check recent messages in #general and recent direct messages."));
     }
 
+    #[test]
+    fn lookup_follows_named_omp_lanes_without_adding_unselected_subscriptions() {
+        use crate::config::{load_config_str, LaneChoice};
+        let cfg = load_config_str(r#"
+[[lanes]]
+id = "studio"
+kind = "cli"
+bin = "/studio/omp"
+preset = "studio-plan"
+
+[[lanes]]
+id = "personal"
+kind = "cli"
+bin = "/personal/omp"
+preset = "personal-plan"
+purposes = ["reasoning"]
+
+[[lanes]]
+id = "other-command"
+kind = "cli"
+args = ["custom"]
+preset = "unrelated"
+"#).unwrap();
+        cfg.lane_choice.set(Some(LaneChoice { order: vec!["personal".into()], ..LaneChoice::default() }));
+        let collect = |fast| lane_attempts(&cfg, fast).into_iter()
+            .map(|a| (a.bin, a.preset, a.model)).collect::<Vec<_>>();
+        let studio = ("/studio/omp".to_owned(), "studio-plan".to_owned(), None);
+        assert_eq!(collect(true), [studio.clone()]);
+        assert_eq!(collect(false), [("/personal/omp".into(), "personal-plan".into(), None), studio]);
+        cfg.lane_choice.set(Some(LaneChoice { off: ["studio".into()].into(), ..LaneChoice::default() }));
+        assert!(collect(true).is_empty(), "no eligible preset must fail closed");
+        assert_eq!(collect(false).len(), 1);
+        let defaults = lane_attempts(&EvaConfig::default(), false);
+        assert_eq!(defaults.iter().map(|a| a.preset.as_str()).collect::<Vec<_>>(),
+            ["gemini-vertex", "amazon-ergo", "anthropic-subscription", "openrouter-pareto"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pinned_lookup_keeps_approval_flags_and_never_switches_after_provider_failure() {
+        let (bin, log) = fake_omp_bin(&format!("echo '{}'", err_end("429 rate_limit")));
+        let mut cfg = cfg_with_omp(&bin);
+        cfg.models.tier3_codex_wrapper.enabled = true;
+        cfg.models.tier3_codex_wrapper.omp_preset = "selected-plan".into();
+        for fast in [true, false] {
+            let error = run_omp_readonly_subagent_with_purpose(&cfg, "", "q", fast, 5).unwrap_err();
+            assert!(error.starts_with("omp-ro/selected-plan:"));
+        }
+        let expected = lookup_args("selected-plan", None).join(" ");
+        assert_eq!(invocations(&log), [expected.clone(), expected]);
+        cfg.models.tier3_codex_wrapper.omp_preset = "--no-extensions".into();
+        assert!(lane_attempts(&cfg, true).is_empty());
+        let _ = std::fs::remove_file(bin);
+        let _ = std::fs::remove_file(log);
+    }
+
     #[cfg(unix)]
     #[test]
     fn provider_errors_still_fail_over_quickly_through_presets() {
         let (bin, log) = fake_omp_bin(&format!(
-            "case \"$*\" in *'--preset gemini-vertex'*) echo '{}';; *'--preset codex-sol'*) echo '{}';; esac",
+            "case \"$*\" in *'--preset gemini-vertex'*) echo '{}';; *'--preset amazon-ergo'*) echo '{}';; esac",
             err_end("429 RESOURCE_EXHAUSTED rate_limit"),
-            ok_end("- codex answer")
+            ok_end("- backup answer")
         ));
         let seen = Seen::default();
         let t = Instant::now();
         let out = run_omp_readonly_subagent_with_progress(&cfg_with_omp(&bin), "", "q", false, 20, &sink(&seen)).unwrap();
-        assert_eq!(out, ("omp-ro/codex-sol".to_string(), "- codex answer".to_string()));
+        assert_eq!(out, ("omp-ro/amazon-ergo".to_string(), "- backup answer".to_string()));
         assert!(t.elapsed() < Duration::from_secs(5), "took {:?}", t.elapsed());
         assert_eq!(
             seen.into_inner(),
-            vec![("failover".into(), "omp-ro/gemini-vertex failed — retrying tool lane via omp codex-sol".into())]
+            vec![("failover".into(), "omp-ro/gemini-vertex failed — retrying tool lane via omp amazon-ergo".into())]
         );
         assert_eq!(invocations(&log).len(), 2);
         let _ = std::fs::remove_file(bin);
@@ -2144,15 +2218,15 @@ Send a message",
         let (bin, log) = fake_omp_bin("sleep 30");
         let seen = Seen::default();
         let t = Instant::now();
-        let err = run_tool_lane(bin.to_str().unwrap(), &lane_attempts(&EvaConfig::default(), false), "q", test_policy(1000, 60_000, 1, 200), &sink(&seen), &NEVER_CANCELLED)
+        let err = run_tool_lane(&lane_attempts(&cfg_with_omp(&bin), false), "q", test_policy(1000, 60_000, 1, 200), &sink(&seen), &NEVER_CANCELLED)
             .unwrap_err();
-        assert!(err.starts_with("omp-ro/codex-sol:") && err.contains("timed out"), "{err}");
+        assert!(err.starts_with("omp-ro/amazon-ergo:") && err.contains("timed out"), "{err}");
         assert_eq!(invocations(&log).len(), 2, "exactly one retry after a timeout");
         assert!(t.elapsed() < Duration::from_secs(12), "took {:?}", t.elapsed());
         let seen = seen.into_inner();
         assert_eq!(seen.len(), 2, "{seen:?}");
-        assert!(seen[0].1.starts_with("omp-ro/gemini-vertex timed out after ") && seen[0].1.contains("— one more try via omp codex-sol"), "{seen:?}");
-        assert!(seen[1].1.starts_with("omp-ro/codex-sol also timed out after ") && seen[1].1.ends_with("giving up on the live tool lane"), "{seen:?}");
+        assert!(seen[0].1.starts_with("omp-ro/gemini-vertex timed out after ") && seen[0].1.contains("— one more try via omp amazon-ergo"), "{seen:?}");
+        assert!(seen[1].1.starts_with("omp-ro/amazon-ergo also timed out after ") && seen[1].1.ends_with("giving up on the live tool lane"), "{seen:?}");
         assert!(seen.iter().all(|(s, _)| s == "failover"));
         let _ = std::fs::remove_file(bin);
         let _ = std::fs::remove_file(log);
@@ -2165,9 +2239,9 @@ Send a message",
             "case \"$*\" in *'--preset gemini-vertex'*) sleep 30;; *) echo '{}';; esac",
             ok_end("- second preset")
         ));
-        let out = run_tool_lane(bin.to_str().unwrap(), &lane_attempts(&EvaConfig::default(), false), "q", test_policy(1000, 60_000, 1, 200), &no_progress, &NEVER_CANCELLED)
+        let out = run_tool_lane(&lane_attempts(&cfg_with_omp(&bin), false), "q", test_policy(1000, 60_000, 1, 200), &no_progress, &NEVER_CANCELLED)
             .unwrap();
-        assert_eq!(out.0, "omp-ro/codex-sol");
+        assert_eq!(out.0, "omp-ro/amazon-ergo");
         assert_eq!(invocations(&log).len(), 2);
         let _ = std::fs::remove_file(bin);
         let _ = std::fs::remove_file(log);
@@ -2179,7 +2253,7 @@ Send a message",
         let (bin, log) = fake_omp_bin(&format!("sleep 0.8; echo '{}'", err_end("429 rate_limit")));
         let seen = Seen::default();
         let t = Instant::now();
-        let err = run_tool_lane(bin.to_str().unwrap(), &lane_attempts(&EvaConfig::default(), false), "q", test_policy(5000, 2000, 1, 500), &sink(&seen), &NEVER_CANCELLED)
+        let err = run_tool_lane(&lane_attempts(&cfg_with_omp(&bin), false), "q", test_policy(5000, 2000, 1, 500), &sink(&seen), &NEVER_CANCELLED)
             .unwrap_err();
         assert!(err.contains("tool-lane cap of 2s reached"), "{err}");
         assert_eq!(invocations(&log).len(), 2, "third preset not started with <min_attempt left");
@@ -2303,7 +2377,7 @@ esac"#,
         let cancel = Arc::new(AtomicBool::new(false));
         let trigger = cancel_after_start(log.clone(), cancel.clone());
         let seen = Seen::default();
-        let err = run_tool_lane(bin.to_str().unwrap(), &lane_attempts(&EvaConfig::default(), true), "q", test_policy(20_000, 60_000, 1, 200), &sink(&seen), &cancel)
+        let err = run_tool_lane(&lane_attempts(&cfg_with_omp(&bin), true), "q", test_policy(20_000, 60_000, 1, 200), &sink(&seen), &cancel)
             .unwrap_err();
         trigger.join().unwrap();
         assert_eq!(err, CANCELLED_ERR);

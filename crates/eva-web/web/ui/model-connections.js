@@ -4,6 +4,13 @@ import { el } from "./dom.js";
 // A sign-in names the installed agent. Never treat a duplicate identifier as
 // a usable account, even if the labels or agents disagree.
 export const hasSignIns = (report) => Array.isArray(report?.vendor_profiles);
+export const piSubscriptions = {
+  "openai-codex": "ChatGPT",
+  xai: "Grok",
+  "kimi-coding": "Kimi Code",
+};
+export const namedPiProfile = (row) => row.agent === "pi" && row.existing === false &&
+  typeof row.provider === "string" && Object.hasOwn(piSubscriptions, row.provider);
 export const usesSignIns = (agent) => ["codex", "claude", "omp", "freehand"].includes(agent);
 export const checkedSignIn = (row) => row?.installed === true && row.ready === true && row.state === "ready";
 // Account status and permission to use this agent in Chat are independent.
@@ -16,8 +23,7 @@ export function signIns(report) {
   const found = new Map();
   for (const row of report.vendor_profiles) {
     if (typeof row?.id !== "string" || !/^vp_[a-f0-9]{32}$/.test(row.id)) continue;
-    const namedPi = row.agent === "pi" && row.existing === false && row.provider === "openai-codex";
-    if (found.has(row.id) || !(usesSignIns(row.agent) || namedPi) ||
+    if (found.has(row.id) || !(usesSignIns(row.agent) || namedPiProfile(row)) ||
         typeof row.label !== "string" || !row.label.trim()) {
       found.set(row.id, null);
     } else {
@@ -40,7 +46,8 @@ export function connectionSummary(row) {
   const effort = row.shared && row.reasoning_effort && row.reasoning_effort !== "auto"
     ? row.reasoning_effort + " effort" : "";
   const model = row.model && !row.billing?.includes(row.model) ? row.model : "";
-  return [row.billing, model, effort].filter(Boolean).join(" · ");
+  const account = row.shared && row.account_id && row.account_label ? "via " + row.account_label : "";
+  return [account, row.billing, model, effort].filter(Boolean).join(" · ");
 }
 
 export function modelConnectionInfo(report, harness, id) {
@@ -111,7 +118,8 @@ export function modelConnectionPicker({ report, harness, value, chat = false, lo
       value: row.id,
       selected: value === row.id,
       disabled: !info.supported || row.ready !== true,
-      text: choiceName(row, info.choices) + (row.ready === true ? "" : " (needs attention)"),
+      text: choiceName(row, info.choices) + (row.account_id && row.account_label ? " · " + row.account_label : "")
+        + (row.ready === true ? "" : " (needs attention)"),
     })),
   );
   let note = info.reason;

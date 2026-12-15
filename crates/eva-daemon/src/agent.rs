@@ -232,6 +232,7 @@ pub(crate) fn run_classic_fallback_turn(
 /// Per-turn options forwarded from HTTP chat handlers (`chat_engine`, `chat_mode`, `QuestionBroker`, MCP details).
 #[derive(Clone, Default)]
 pub struct TurnRunOptions {
+    pub(crate) desktop: Option<crate::local::plugin_desktop::chat::Turn>,
     /// Optional optimistic concurrency check for a reviewed retry or handoff.
     pub latest_message_id: Option<i64>,
     pub(crate) route: Option<crate::chat_route::Route>,
@@ -291,6 +292,11 @@ pub fn run_dot_turn_with_options(
         return Err(format!("Dot `{dot_id}` not found"));
     };
     let engine = opts.chat_engine.unwrap_or_else(|| cfg.chat_engine_for(dot_id));
+    if let Some(route) = opts.route.as_ref().filter(|r| r.messenger()) {
+        return crate::channels::text_turn(
+            cfg, db, &dot, thread_id, user_text, engine, route, progress, cancel,
+        );
+    }
     match engine {
         crate::config::ChatEngine::Harness => crate::harness_chat::run_harness_turn_with_extras(
             cfg,
@@ -307,6 +313,7 @@ pub fn run_dot_turn_with_options(
             crate::harness_chat::HarnessTurnExtras {
                 chat_mode: opts.chat_mode,
                 questions: opts.questions,
+                desktop: opts.desktop,
             },
         ),
         crate::config::ChatEngine::Freehand => crate::freehand_chat::run_freehand_turn(

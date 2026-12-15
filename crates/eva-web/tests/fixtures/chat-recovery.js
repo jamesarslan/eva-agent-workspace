@@ -1,6 +1,9 @@
 // Only loopback fixtures. Pause the final check to exercise duplicate clicks
 // and vary the persisted transcript independently of the live stream.
 (async () => {
+  // Run the same failure and recovery sequence against both generations of
+  // the connection report. Only a current server understands routed streams.
+  const routed = new URLSearchParams(location.search).has("profiles");
   const original = window.fetch;
   const $ = selector => document.querySelector(selector);
   const input = () => $("#chat-input");
@@ -33,6 +36,7 @@
   ];
   const posts = [];
   const guards = [];
+  const invalidRoutes = [];
   let release, gate, busy = false, wrongThread = false, collision = false;
   window.fetch = async (url, opts = {}) => {
     const u = new URL(url, location.href);
@@ -42,18 +46,31 @@
       return json({ dot_id: "eva", thread_id: wrongThread ? "other" : thread, messages: rows });
     }
     if (u.pathname === "/api/dots/eva/activity") return json({ running: busy });
-    if (u.pathname === "/api/dots/eva/chat/stream") {
+    if (u.pathname === "/api/local/model-connections") {
+      const connections = await (await original.call(window, url, opts)).json();
+      if (routed) connections.vendor_profiles = [];
+      else delete connections.vendor_profiles;
+      return json(connections);
+    }
+    const route = u.pathname === "/api/dots/eva/chat/routed/stream";
+    if (route || u.pathname === "/api/dots/eva/chat/stream") {
       const body = JSON.parse(opts.body);
       posts.push(body);
       guards.push(new Headers(opts.headers).get("X-Eva-Latest-Message-Id"));
+      if (route !== Boolean(body.route) || route !== (routed && posts.length > 1) ||
+          (route && (body.route?.agent !== "harness" || body.route.profile_id !== "default" ||
+            body.route.confirm_history || guards.at(-1) !== String(rows.at(-1).id)))) {
+        invalidRoutes.push(posts.length);
+      }
       if (collision) {
         rows.push({ id: rows.length + 1, sender: "user", content: "From another tab", turn_id: "new", turn_outcome: "running" });
         return stream(frame("error", { code: "chat_changed", error: "Conversation changed" }));
       }
       const turn_id = "send-" + posts.length;
       const content = body.message;
-      if (content === "Not saved" && guards.at(-1) === null) throw new TypeError("Disconnected");
-      const question = { id: rows.length + 1, sender: "user", content, turn_id, turn_outcome: "running" };
+      if (content === "Not saved" && posts.length === 4) throw new TypeError("Disconnected");
+      const question = { id: rows.length + 1, sender: "user", content, turn_id, turn_outcome: "running",
+        ...(routed ? { route_engine: "harness" } : {}) };
       rows.push(question);
       let out = frame("activity", { turn_id, running: true });
       if (content === "Disconnect") {
@@ -117,7 +134,8 @@
     busy = false;
     $(".chat-turn-status button:not(:disabled)").click();
     await wait(() => transcript().includes("Detached result"), "failed to recover a late result");
-    check(posts.length === 2 && guards[1] === null, "recovery replayed a question or guarded an ordinary send");
+    check(posts.length === 2 && guards[1] === (routed ? "8" : null) &&
+      Boolean(posts[1].route) === routed, "recovery replayed the question or used the wrong guard");
     type("Fail");
     send().click();
     await wait(() => transcript().includes("couldn’t finish"), "no provider failure outcome");
@@ -143,7 +161,8 @@
     check(input().value === "Not saved", "lost unsaved question");
     send().click();
     await wait(() => posts.length === 5 && send() && !$("#chat-retry-note"), "unsaved retry failed");
-    check(guards[4] === String(rows.length - 2), "missing last saved ID after early disconnect");
+    check(guards[3] === (routed ? String(rows.length - 2) : null) &&
+      guards[4] === String(rows.length - 2), "wrong guard before or after early disconnect");
     buttons()[0].click();
     collision = true;
     send().click();
@@ -165,6 +184,7 @@
     await wait(() => transcript().includes("Original folder"), "reload repeated turn IDs");
     check(/Missing reply.*No answer was written.*First run.*Changed folder.*Second run.*Original folder/s.test(transcript()),
       "reused turn IDs reordered answers or hid a missing reply");
+    check(!invalidRoutes.length, "wrong stream or stale route guard on POST " + invalidRoutes.join(", "));
     return "ok";
   } catch (error) {
     return error.message;

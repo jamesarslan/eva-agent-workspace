@@ -143,12 +143,14 @@
       $("#models-add-provider-btn").click();
       const wizard = $("#models-add-wizard");
       wizard.querySelector('[data-provider="' + engine + '"]').click();
-      wizard.querySelector(".wizard-foot .primary").click();
-      await wait(() => $("#wizard-open-profile"), "sign-in action missing");
-      const relay = $("#wizard-oauth-relay-url");
-      check(engine === "omp" ? relay?.type === "password" : !relay, "wrong sign-in instructions");
-      $("#wizard-open-profile").click();
-      check(!$("#models-add-wizard") && modal()?.querySelector("select")?.value === engine, "wrong agent after provider selection");
+      await wait(modal, "selecting a provider should open its real sign-in form");
+      check(!$("#wizard-open-profile") && !$("#wizard-oauth-relay-url") &&
+        btn(modal(), "New profile").getAttribute("aria-pressed") === "true", "redundant sign-in screen");
+      check(engine === "codex" ? btn(modal(), "Browser") && btn(modal(), "Device code")
+        : btn(modal(), "Terminal command"), "wrong sign-in options");
+      const expected = { claude: "Claude Code", codex: "ChatGPT with Codex", omp: "OMP", freehand: "FreeHand" };
+      check(!$("#models-add-wizard") && !modal().querySelector("select") &&
+        $("#agent-profile-title").textContent.startsWith(expected[engine]), "wrong agent after provider selection");
       noOverflow();
       click("Cancel");
       check(!modal() && sent.length === 0, "picker started a sign-in without consent");
@@ -162,35 +164,39 @@
     const agent = modal().querySelector("select");
     agent.value = "freehand";
     agent.dispatchEvent(new Event("change"));
-    check(btn(modal(), "Save profile").disabled && modal().innerText.includes("already linked"), "duplicate native account");
+    check(btn(modal(), "New profile").getAttribute("aria-pressed") === "true" &&
+      !btn(modal(), "Terminal command").disabled && modal().innerText.includes("Confirm the right account"),
+      "adding a second account led to a disabled link");
+    click("Existing sign-in");
+    check(btn(modal(), "Link and check").disabled && modal().innerText.includes("already linked"), "duplicate native account");
     agent.value = "omp";
     agent.dispatchEvent(new Event("change"));
     check(modal().innerText.includes("Vertex") && modal().innerText.includes("Agent default"),
       "existing OMP setup did not distinguish Vertex");
     $("#agent-profile-label").value = "Personal";
     $("#agent-omp-profile").value = "../invalid";
-    click("Save profile");
+    click("Link and check");
     check(!sent.length && modal().querySelector("[role=alert]").textContent, "accepted a path");
     $("#agent-omp-profile").value = "linked";
-    click("Save profile");
+    click("Link and check");
     await wait(() => modal().innerText.includes("already linked"), "missing sign-in conflict");
     check(document.activeElement === $("#agent-omp-profile") && $("#agent-profile-label").value === "Personal",
       "wrong account conflict focus");
     $("#agent-omp-profile").value = "daily";
     $("#agent-profile-label").value = "Taken";
-    click("Save profile");
+    click("Link and check");
     await wait(() => modal().innerText.includes("display name is taken"), "missing duplicate message");
     check(document.activeElement === $("#agent-profile-label") && $("#agent-omp-profile").value === "daily",
       "wrong name conflict focus");
     noChallenge();
     $("#agent-profile-label").value = "Personal";
     noOverflow();
-    click("Save profile");
+    click("Link and check");
     await wait(() => settled() && row("Personal"), "saved existing OMP");
     check(sent[0].existing && sent[0].profile === "daily" && row("Personal").innerText.includes("daily") &&
       !btn(row("Personal"), "Sign in"),
       "changed existing sign-in");
-    btn(row("Personal"), "Check").click();
+    check(sent[1].action === "check" && sent[1].id === rows.at(-1).id, "existing account was not checked directly");
     await wait(() => settled() && row("Personal").textContent.includes("Account changed"), "changed identity");
     $("#agent-profile-add").click();
     const field = modal().querySelector("select");
@@ -199,7 +205,10 @@
     $("#agent-omp-profile").value = "daily";
     click("New profile");
     $("#agent-profile-label").value = "Separate";
-    click("Save profile");
+    click("Terminal command");
+    await wait(() => modal()?.querySelector(".cmd-row"), "new OMP command");
+    check($("#wizard-oauth-relay-url")?.type === "password" && !$(".wizard-relay").open, "wrong OMP callback handling");
+    click("Close");
     await wait(() => settled() && row("Separate"), "saved new OMP");
     check(sent.length === 3 && !sent[2].existing && !("profile" in sent[2]), "leaked existing OMP profile");
     btn(row("Notes"), "Sign in").click();
@@ -259,7 +268,7 @@
     const empty = rows.find(p => p.label === "Personal");
     Object.assign(empty, { state: "omp_no_oauth", detail: "For Vertex use OMP with Agent default." });
     btn(row("Separate"), "Sign in").click();
-    check(modal().innerText.includes("OpenAI Codex") && !modal().querySelector("a"),
+    check(modal().innerText.includes("OpenAI Codex") && !modal().querySelector("a[href^=http]"),
       "wrong OMP subscription flow");
     click("Check");
     await wait(() => settled() && row("Separate").innerText.includes("ChatGPT via OMP"), "verified OMP billing");
@@ -297,14 +306,14 @@
     $("#models-add-provider-btn").click();
     const piWizard = $("#models-add-wizard");
     piWizard.querySelector('[data-provider="pi"]').click();
-    piWizard.querySelector(".wizard-foot .primary").click();
-    await wait(() => $("#wizard-open-profile"), "Pi setup");
-    $("#wizard-open-profile").click();
+    await wait(modal, "direct Pi setup");
     const profileKind = modal().querySelector('[aria-label="Profile type"]');
-    check(modal().querySelector("select").value === "pi" && profileKind.hidden, "Pi never links the everyday profile");
+    check($("#agent-profile-title").textContent === "Pi sign-in" && profileKind.hidden, "Pi never links the everyday profile");
     $("#agent-profile-label").value = "Reading";
     noOverflow();
-    click("Save profile");
+    click("Device code");
+    await wait(() => modal()?.innerText.includes(code), "direct Pi device challenge");
+    click("Cancel sign-in");
     await wait(() => settled() && row("Reading"), "saved new Pi");
     check(btn(row("Reading"), "Check").disabled && !btn(row("Reading"),"Make default"),"unverified Pi action");
     btn(row("Reading"),"Sign in").click();
@@ -355,7 +364,7 @@
     $("#signout-btn").click();
     await wait(() => cancelled.includes(requestId()) && !modal(), "cancel on sign out");
     noChallenge();
-    check(!unexpected && cancelled.length === 6 && new Set(cancelled).size === cancelled.length,
+    check(!unexpected && cancelled.length === 7 && new Set(cancelled).size === cancelled.length,
       "unexpected write or duplicate cancellation");
     return "ok";
   } catch (error) {

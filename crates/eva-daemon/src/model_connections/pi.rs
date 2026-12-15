@@ -71,9 +71,9 @@ fn matches_route(frame: &serde_json::Value, provider: &str, model: &str) -> bool
 
 // Named Pi has no tools and no relay to confirm its upstream. Only publish
 // text from a completed, provider- and model-matched turn after a clean exit.
-pub(crate) fn signed_in_reply(frame: &serde_json::Value, model: &str) -> Result<Option<String>, ()> {
+pub(crate) fn signed_in_reply(frame: &serde_json::Value, provider: &str, model: &str) -> Result<Option<String>, ()> {
     let kind = frame["type"].as_str().ok_or(())?;
-    if !matches_route(frame, "openai-codex", model) || kind.starts_with("tool")
+    if !matches_route(frame, provider, model) || kind.starts_with("tool")
         || kind == "error" || frame["message"]["role"] == "toolResult" {
         return Err(());
     }

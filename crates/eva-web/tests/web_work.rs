@@ -1406,6 +1406,23 @@ fn work_hub_projects_launcher_and_options_in_headless_browser() {
 }
 
 #[test]
+fn work_questions_keep_each_label_once_and_preserve_required_answers() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::Default,
+        "#/today",
+        "/work-question-driver.js",
+        include_str!("fixtures/work-question.js"),
+        "work-question-result",
+        &[("320,640", false), ("390,844", true), ("1280,800", false)],
+    );
+}
+
+#[test]
 fn work_needs_you_session_approval_and_form_in_headless_browser() {
     let Some(browser_bin) = find_headless_browser() else {
         eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
@@ -3609,7 +3626,6 @@ fn model_connections_import_one_device_key_only_on_save_and_keep_model_effort() 
     const wizard="#models-add-wizard";
     const step = await ready(wizard+" .choice-card");
     Array.from(query(wizard).querySelectorAll(".choice-card")).find(b=>b.innerText.includes("OpenRouter")).click();
-    query(wizard+" .wizard-foot .primary").click();
     const field = await ready("#wizard-provider-model");
     expect(listReads === 0, "no automatic requests for models");
     const enter = (el, value) => {
@@ -3665,7 +3681,6 @@ fn model_connections_import_one_device_key_only_on_save_and_keep_model_effort() 
     query(wizard + " .dialog-head button").click();
     (await ready("#models-add-provider-btn")).click();
     (await ready(wizard + ' [data-provider="openrouter"]')).click();
-    query(wizard+" .wizard-foot .primary").click();
     await ready("#wizard-provider-key");
     const actions = [];
     const orig = window.fetch;

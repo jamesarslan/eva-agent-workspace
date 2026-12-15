@@ -819,7 +819,8 @@ pub struct CodexWrapperConfig {
     pub enabled: bool,
     #[serde(default = "default_omp_bin")]
     pub omp_bin: String,
-    #[serde(default = "default_omp_preset")]
+    /// An empty name leaves the choice of model to OMP.
+    #[serde(default)]
     pub omp_preset: String,
     #[serde(default = "default_codex_bin")]
     pub codex_bin: String,
@@ -977,6 +978,24 @@ pub fn vertex_lane_label(v: &VertexAdcConfig) -> String {
     }
 }
 
+impl CodexWrapperConfig {
+    fn cli_lane(&self, bin: String) -> eva_router::LaneKind {
+        // The router supplies print-mode arguments only for a named preset.
+        // Keep the same headless, disposable invocation for OMP's own default.
+        let args = if self.omp_preset.trim().is_empty() {
+            ["-p", "--no-session", "--mode", "text"].map(String::from).to_vec()
+        } else {
+            Vec::new()
+        };
+        eva_router::LaneKind::Cli {
+            bin,
+            args,
+            preset: self.omp_preset.clone(),
+            probe_bin: self.codex_bin.clone(),
+        }
+    }
+}
+
 /// Convert the legacy `[models.tier...]` sections into the equivalent ordered lane list,
 /// preserving the legacy tier identifiers and defaults.
 pub fn lanes_from_models(m: &ModelsConfig) -> Vec<eva_router::Lane> {
@@ -1040,14 +1059,13 @@ pub fn lanes_from_models(m: &ModelsConfig) -> Vec<eva_router::Lane> {
     if t3.enabled && !t3.omp_bin.trim().is_empty() {
         lanes.push(eva_router::Lane {
             id: "tier3_codex_wrapper".into(),
-            label: format!("Codex ({})", t3.omp_preset),
-            enabled: t3.enabled,
-            kind: eva_router::LaneKind::Cli {
-                bin: t3.omp_bin.clone(),
-                args: Vec::new(),
-                preset: t3.omp_preset.clone(),
-                probe_bin: t3.codex_bin.clone(),
+            label: if t3.omp_preset.trim().is_empty() {
+                "OMP (agent default)".into()
+            } else {
+                format!("OMP ({})", t3.omp_preset)
             },
+            enabled: t3.enabled,
+            kind: t3.cli_lane(t3.omp_bin.clone()),
             purposes: Vec::new(),
             limits: eva_router::LaneLimits {
                 timeout_secs: t3.timeout_secs,
@@ -1062,14 +1080,13 @@ pub fn lanes_from_models(m: &ModelsConfig) -> Vec<eva_router::Lane> {
     if t4_ergo.enabled && !ergo_bin.trim().is_empty() {
         lanes.push(eva_router::Lane {
             id: "tier4_amazon_ergo".into(),
-            label: format!("Backup CLI ({})", t4_ergo.omp_preset),
-            enabled: t4_ergo.enabled,
-            kind: eva_router::LaneKind::Cli {
-                bin: ergo_bin,
-                args: Vec::new(),
-                preset: t4_ergo.omp_preset.clone(),
-                probe_bin: t4_ergo.codex_bin.clone(),
+            label: if t4_ergo.omp_preset.trim().is_empty() {
+                "Backup CLI (agent default)".into()
+            } else {
+                format!("Backup CLI ({})", t4_ergo.omp_preset)
             },
+            enabled: t4_ergo.enabled,
+            kind: t4_ergo.cli_lane(ergo_bin),
             purposes: Vec::new(),
             limits: eva_router::LaneLimits {
                 timeout_secs: t4_ergo.timeout_secs,
@@ -1583,7 +1600,6 @@ fn default_thinking_headroom() -> u32 { 6144 }
 fn default_thinking_level() -> String { "low".into() }
 fn default_timeout() -> u64 { 60 }
 fn default_omp_bin() -> String { "omp".into() }
-fn default_omp_preset() -> String { "codex-sol".into() }
 fn default_codex_bin() -> String { "codex".into() }
 fn default_imap_port() -> u16 { 993 }
 pub fn default_telegram_api_base() -> String { "https://api.telegram.org".into() }
@@ -1608,7 +1624,7 @@ fn default_tier3_codex() -> CodexWrapperConfig {
     CodexWrapperConfig {
         enabled: false,
         omp_bin: default_omp_bin(),
-        omp_preset: default_omp_preset(),
+        omp_preset: String::new(),
         codex_bin: default_codex_bin(),
         timeout_secs: 90,
     }
@@ -1712,7 +1728,7 @@ impl Default for CodexWrapperConfig {
         Self {
             enabled: true,
             omp_bin: default_omp_bin(),
-            omp_preset: default_omp_preset(),
+            omp_preset: String::new(),
             codex_bin: default_codex_bin(),
             timeout_secs: 90,
         }
@@ -2792,6 +2808,28 @@ chat_engine = "classic"
         assert!(cfg.agent_workspace("forge", &data_dir).is_err());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_omp_tier_uses_agent_default_unless_a_preset_is_explicit() {
+        for (setting, expected) in [
+            ("", ""),
+            (r#"omp_preset = """#, ""),
+            (r#"omp_preset = "personal-plan""#, "personal-plan"),
+        ] {
+            let cfg = load_config_str(&format!("[models.tier3_codex_wrapper]\nenabled = true\n{setting}")).unwrap();
+            let lane = cfg.effective_lanes().pop().unwrap();
+            assert_eq!(lane.id, "tier3_codex_wrapper");
+            let eva_router::LaneKind::Cli { args, preset, .. } = lane.kind else { panic!() };
+            assert_eq!(preset, expected);
+            if expected.is_empty() {
+                assert_eq!(lane.label, "OMP (agent default)");
+                assert_eq!(args, ["-p", "--no-session", "--mode", "text"]);
+            } else {
+                assert_eq!(lane.label, "OMP (personal-plan)");
+                assert!(args.is_empty(), "the router must supply the selected preset");
+            }
+        }
     }
 
     #[test]

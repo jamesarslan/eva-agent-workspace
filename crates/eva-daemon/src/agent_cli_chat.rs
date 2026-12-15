@@ -1350,6 +1350,38 @@ fn apply_codex_cwd_flags(engine: CliAgentKind, ws_path: &Path, argv: &mut Vec<St
     }
 }
 
+/// Text-only messengers never inherit the project as the child’s working directory.
+/// Both paths already disable built-in tools in Plan mode. Reuse the same account
+/// binding and parser without local previews, file attachments or a plugin bridge.
+pub(crate) fn reply_to_paired_chat(
+    db: &EvaDb, engine: ChatEngine, route: &crate::chat_route::Route, prompt: &str,
+    progress: Progress, cancel: &AtomicBool,
+) -> Result<(String, String), String> {
+    let kind = match engine {
+        ChatEngine::Omp => CliAgentKind::Omp,
+        ChatEngine::Pi => CliAgentKind::Pi,
+        _ => return Err("Choose OMP, Pi, or Eva for this chat.".into()),
+    };
+    let bin = route.selected.as_deref().map(|s| s.bin().to_path_buf())
+        .or_else(|| db.chat_bridge().and_then(|b| b.chat_bin.clone()))
+        .or_else(|| resolve_cli_bin(&BinEnv::from_process(), kind.binary_name()))
+        .ok_or("Install this agent on this computer first.")?;
+    if is_windows_batch_script(&bin) { return Err("Choose an installed executable for this agent.".into()); }
+    let dir = tempfile::Builder::new().prefix("eva-text-").tempdir()
+        .map_err(|_| "Could not open a temporary chat folder.")?;
+    let out = invoke_cli_once(
+        db, kind, route.selected.as_deref(), None, None, &bin, dir.path(), "plan",
+        eva_worklevel::WorkLevel::Safe, prompt, progress,
+        &crate::harness_chat::no_delta, cancel,
+        Some("You are Eva, a text-only planning assistant. Answer the message from the supplied conversation. You cannot use tools, access files or run commands."),
+    )?;
+    if out.cancelled { return Err(STOPPED_ERR.into()); }
+    if !out.tools_used.is_empty() || out.tools_used_omitted > 0 || !out.tool_outputs.is_empty() {
+        return Err("Only text answers can go to this connection.".into());
+    }
+    Ok((out.model_used, out.answer))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn invoke_cli_once(
     db: &EvaDb,
@@ -1365,8 +1397,13 @@ fn invoke_cli_once(
     progress: Progress,
     on_delta: DeltaSink<'_>,
     cancel: &AtomicBool,
+    text_instructions: Option<&'static str>,
 ) -> Result<CliInvocationOutcome, String> {
     let (mut argv, stdin_payload) = build_cli_command_args(engine, bin, mode, work_level, prompt);
+    if let Some(system) = text_instructions {
+        // Omit coding instructions and paths unrelated to the paired chat.
+        argv.extend(["--system-prompt".into(), system.into()]);
+    }
     apply_codex_cwd_flags(engine, ws_path, &mut argv);
     let mut cmd = Command::new(bin);
     cmd.current_dir(ws_path);
@@ -1383,7 +1420,7 @@ fn invoke_cli_once(
         None
     };
     let bridge = db.chat_bridge();
-    let pi_model = selected.and_then(|s| s.pi_model());
+    let pi_route = selected.and_then(|s| s.pi_route());
     let mut acp = if let Some(sharing) = sharing.filter(|_| engine == CliAgentKind::Omp) {
         omp_plugins::Session::prepare(sharing, &db.data_dir(), ws_path, &mut argv)?
     } else {
@@ -1401,7 +1438,7 @@ fn invoke_cli_once(
             )?;
             Some(run)
         }
-        (CliAgentKind::Pi, None, Some(_)) if pi_model.is_some() && sharing.is_none() => None,
+        (CliAgentKind::Pi, None, Some(_)) if pi_route.is_some() && sharing.is_none() => None,
         (CliAgentKind::Pi, _, _) => return Err(crate::model_connections::pi::CHOOSE.into()),
         (CliAgentKind::Omp, Some(b), None) => {
             Some(crate::model_connections::omp::prepare_chat(&mut cmd, b, ws_path)?)
@@ -1523,10 +1560,10 @@ fn invoke_cli_once(
                 }
             }
             if parser.saw_terminal_event { acp_stdin = None; }
-        } else if let Some(model) = pi_model {
+        } else if let Some((provider, model)) = pi_route {
             if parser.error.is_some() { return; }
             let reply = serde_json::from_str::<Value>(line).map_err(|_| ())
-                .and_then(|frame| crate::model_connections::pi::signed_in_reply(&frame, model));
+                .and_then(|frame| crate::model_connections::pi::signed_in_reply(&frame, provider, model));
             match reply {
                 Ok(None) => (),
                 Ok(Some(answer)) if !parser.saw_terminal_event => {
@@ -1604,7 +1641,7 @@ fn invoke_cli_once(
     parser.finalize(on_delta);
 
     if cancelled {
-        if pi_model.is_some() {
+        if pi_route.is_some() {
             parser.answer.clear();
         }
         return Ok(CliInvocationOutcome {
@@ -1645,7 +1682,7 @@ fn invoke_cli_once(
     if selected.is_some() && (parser.error.is_some() || !status.is_some_and(|s| s.success())) {
         return Err(format!("{} stopped on the selected account. Check it in Models. No other account was tried.", engine.label()));
     }
-    if let Some(model) = pi_model {
+    if let Some((_, model)) = pi_route {
         if !parser.saw_terminal_event {
             return Err("Pi ended before confirming the selected model. Check the profile in Models.".into());
         }
@@ -1702,7 +1739,7 @@ pub fn run_agent_cli_turn(
 
     if engine == CliAgentKind::Pi {
         match (ctx.selected.as_deref(), db.chat_bridge()) {
-            (Some(s), None) if s.pi_model().is_some() => (),
+            (Some(s), None) if s.pi_route().is_some() => (),
             (None, Some(b)) if b.chat_bin.is_some() => (),
             _ => return Err(crate::model_connections::pi::CHOOSE.into()),
         }
@@ -1797,7 +1834,7 @@ pub fn run_agent_cli_turn(
         }
     });
     let mut outcome = invoke_cli_once(
-        db, engine, ctx.selected.as_deref(), sharing.as_ref(), vendor.as_ref(), &bin, &ws_path, &mode, work_level, &prompt, progress, on_delta, cancel,
+        db, engine, ctx.selected.as_deref(), sharing.as_ref(), vendor.as_ref(), &bin, &ws_path, &mode, work_level, &prompt, progress, on_delta, cancel, None,
     )?;
 
     if outcome.cancelled {
@@ -1863,6 +1900,7 @@ pub fn run_agent_cli_turn(
                         progress,
                         on_delta,
                         cancel,
+                        None,
                     );
                     if let Err(e) = &follow_up {
                         if ctx.selected.is_some() || db.chat_bridge().is_some() || vendor.is_some() { return Err(e.clone()); }

@@ -49,6 +49,12 @@ impl Turn {
     }
 }
 
+// One bridge cannot change purpose or gain tools partway through a turn.
+enum Scope {
+    OmpWork(Option<Arc<Host>>),
+    PairedText(Value),
+}
+
 struct Route {
     accounts: Arc<Accounts>,
     id: String,
@@ -58,8 +64,7 @@ struct Route {
     cancelled: watch::Sender<u64>,
     // At most one active call plus two obsolete upstream calls winding down.
     workers: Arc<Semaphore>,
-    // Set only for a verified OMP Work driver. Ordinary OMP gets no host tools.
-    omp_work: std::sync::OnceLock<Option<Arc<Host>>>,
+    scope: std::sync::OnceLock<Scope>,
 }
 impl Route {
     fn state(&self) -> MutexGuard<'_, Turn> {
@@ -72,7 +77,7 @@ impl Route {
         state.epoch = state.epoch.wrapping_add(1);
         state.permit = Arc::new(Semaphore::new(1));
         self.cancelled.send_replace(state.epoch);
-        if let Some(Some(host)) = self.omp_work.get() {
+        if let Some(Scope::OmpWork(Some(host))) = self.scope.get() {
             host.cancel_all();
         }
     }
@@ -101,7 +106,7 @@ impl Route {
         Ok(key)
     }
     fn check_access(&self) -> Result<()> {
-        if self.omp_work.get().is_some_and(|host| host.as_ref().is_some_and(|h| !h.current())) {
+        if matches!(self.scope.get(), Some(Scope::OmpWork(Some(host))) if !host.current()) {
             return Err(CHANGED);
         }
         Ok(())
@@ -232,7 +237,7 @@ impl Bridge {
             }),
             cancelled: watch::channel(0).0,
             workers: Arc::new(Semaphore::new(3)),
-            omp_work: std::sync::OnceLock::new(),
+            scope: std::sync::OnceLock::new(),
         });
         let router = Router::new()
             .route(&format!("{path}/chat/completions"), post(completions))
@@ -253,10 +258,17 @@ impl Bridge {
     }
 
     pub(crate) fn pin_omp_work(&self, tools: Option<Arc<Host>>) -> Result<()> {
-        self.route.omp_work.set(tools).map_err(|_| WRONG)
+        self.route.scope.set(Scope::OmpWork(tools)).map_err(|_| WRONG)
+    }
+    pub(crate) fn pin_paired_text(&self, transcript: &[eva_harness::Message]) -> Result<()> {
+        let messages = serde_json::to_value(transcript).map_err(|_| WRONG)?;
+        self.route.scope.set(Scope::PairedText(messages)).map_err(|_| WRONG)
     }
     pub(crate) fn plugins(&self) -> Option<&Arc<Host>> {
-        self.route.omp_work.get()?.as_ref()
+        match self.route.scope.get()? {
+            Scope::OmpWork(host) => host.as_ref(),
+            Scope::PairedText(_) => None,
+        }
     }
     pub(crate) fn active(&self, epoch: u64) -> bool {
         self.route.check(epoch).is_ok()
@@ -351,6 +363,50 @@ fn work_tools(body: &Value, extra: &[String]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Coding CLIs can insert their working directory even with a custom system
+/// prompt. For paired text, use only Eva's reviewed transcript. Run after
+/// pinned() so model selection, streaming and price limits are still enforced.
+fn paired_text(mut body: Value, messages: &Value) -> Result<Value> {
+    if body.get("tools").is_some_and(|t| !t.as_array().is_some_and(Vec::is_empty))
+        || body.get("tool_choice").is_some_and(|c| c != "none")
+        || body["parallel_tool_calls"] == true
+    {
+        return Err(WRONG);
+    }
+    let obj = body.as_object_mut().ok_or(WRONG)?;
+    obj.retain(|name, value| match name.as_str() {
+        "model" | "stream" | "provider" => true,
+        "max_tokens" | "max_completion_tokens" => value.is_u64(),
+        "reasoning_effort" => matches!(
+            value.as_str(), Some("none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")
+        ),
+        _ => false,
+    });
+    obj.insert("messages".into(), messages.clone());
+    Ok(body)
+}
+
+#[test]
+fn paired_text_limits_the_cli_to_the_reviewed_chat_without_tools() {
+    let chat = json!([{"role":"user","content":"hello"}]);
+    let policy = json!({"max_price":{"prompt":0,"completion":0,"request":0}});
+    let mut body = json!({
+        "model":"sample/free","stream":true,"provider":policy,
+        "messages":[{"role":"user","content":"local working folder"}],
+        "tools":[],"tool_choice":"none","stream_options":{"extra":"path"},
+        "reasoning_effort":"max","max_tokens":1234,"stop":["other path"]
+    });
+    assert_eq!(paired_text(body.clone(), &chat).unwrap(), json!({
+        "model":"sample/free","stream":true,"provider":policy,
+        "messages":chat,"reasoning_effort":"max","max_tokens":1234
+    }));
+    body["tool_choice"] = json!("required");
+    assert!(paired_text(body.clone(), &chat).is_err());
+    body["tool_choice"] = json!("none");
+    body["tools"] = json!([{"type":"function","function":{"name":"read"}}]);
+    assert!(paired_text(body, &chat).is_err());
 }
 
 fn pinned(mut body: Value, revision: &Revision) -> Result<Value> {
@@ -548,8 +604,12 @@ async fn completions(State(route): State<Arc<Route>>, h: HeaderMap, raw: Bytes) 
         .map_err(|_| WRONG)
         .and_then(|body| pinned(body, &route.revision))
         .and_then(|body| {
-            if let Some(plugins) = route.omp_work.get() {
-                work_tools(&body, plugins.as_ref().map_or(&[], |h| h.names()))?;
+            match route.scope.get() {
+                Some(Scope::OmpWork(plugins)) => {
+                    work_tools(&body, plugins.as_ref().map_or(&[], |h| h.names()))?;
+                }
+                Some(Scope::PairedText(messages)) => return paired_text(body, messages),
+                None => {}
             }
             Ok(body)
         })

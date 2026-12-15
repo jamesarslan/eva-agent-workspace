@@ -59,7 +59,7 @@ const makeDefault = () => [...document.querySelectorAll(".model-account-actions 
 location.hash = "#/models";
 await waitForState(makeDefault,"shared account action");
 query("#models-add-provider-btn").click();
-(await ready("#models-add-wizard .wizard-foot .primary")).click();
+(await ready('#models-add-wizard [data-provider="openrouter"]')).click();
 const apply = await ready("#wizard-provider-apply-all");
 expect(!apply.checked && apply.closest("label").innerText.includes(signed.label), "wizard hid preferred sign-in change");
 query("#models-add-wizard .wizard-foot .quiet").click();

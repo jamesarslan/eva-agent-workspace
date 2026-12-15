@@ -17,7 +17,13 @@ fn in_browser(route: &str, ready: &str, task: &str, script: &str) {
     let handle = PreviewServer::bind("127.0.0.1:0").unwrap().spawn();
     let addr = handle.addr();
     wait_for_http_ready(addr, "/", DEFAULT_SERVER_READY_TIMEOUT).expect("preview ready");
-    for (width, height, dark) in [(1280, 800, false), (390, 844, true), (320, 740, false)] {
+    for (width, height, dark) in [
+        (1280, 800, false),
+        (768, 1024, true),
+        (568, 320, false),
+        (390, 844, true),
+        (320, 740, false),
+    ] {
         session
             .open_and_wait(
                 &format!("http://{addr}/#/{route}"),
@@ -46,6 +52,36 @@ fn watch_resources_follow_verified_sessions_filters_and_project_changes() {
         "!!document.querySelector('.watch-view .wf-row')",
         "Watch resource readings",
         include_str!("fixtures/watch-resources.js"),
+    );
+}
+
+#[test]
+fn watch_automation_separates_recorded_stages_plans_and_local_replay() {
+    in_browser(
+        "watch-factory?view=automation&demo=1",
+        "!!document.querySelector('.fa-board[data-source=example] .fa-node')",
+        "Watch automation",
+        include_str!("fixtures/watch-automation.js"),
+    );
+}
+
+#[test]
+fn watch_follows_only_the_pinned_local_task_list_and_confirmed_receipts() {
+    in_browser(
+        "watch-factory?view=automation&demo=1",
+        "!!document.querySelector('.fa-board[data-source=example] .fa-node')",
+        "Watch reviewed task list",
+        include_str!("fixtures/watch-batch.js"),
+    );
+}
+
+#[test]
+fn watch_agent_links_require_explicit_turn_and_tool_evidence() {
+    in_browser(
+        "watch-factory?view=automation&demo=1",
+        "!!document.querySelector('.fa-board[data-source=example] .fa-node')",
+        "Watch helper activity",
+        include_str!("fixtures/watch-agent-map.js"),
     );
 }
 

@@ -3921,6 +3921,33 @@ fn preview_serves_packs_approvals_and_plugin_tools() {
     let (status, _, _) = http_get(addr, "/api/local/plugins/slack/tools");
     assert_eq!(status, "HTTP/1.1 404 Not Found");
 
+    // A second example cannot inherit or overwrite the first account's grants.
+    let (status, _, body) = http_post(
+        addr,
+        "/api/local/plugins/accounts",
+        r#"{"service":"github","label":"Second example"}"#,
+    );
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let created: Value = serde_json::from_str(&body).unwrap();
+    let id = created["account"]["id"].as_str().unwrap();
+    let second = format!("/api/local/plugins/{id}/tools");
+    let grants = |url: &str| {
+        let (status, _, body) = http_get(addr, url);
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        let data: Value = serde_json::from_str(&body).unwrap();
+        data["tools"].as_array().unwrap().iter()
+            .filter(|tool| tool["allowed"] == true)
+            .map(|tool| tool["name"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert!(grants(&second).is_empty());
+    assert_eq!(http_post(addr, &second, r#"{"allowed":["read_pr"]}"#).0, "HTTP/1.1 200 OK");
+    let (status, _, body) = http_post(addr, &second, r#"{"allowed":[{"key":"sample-private-value"}]}"#);
+    assert_eq!(status, "HTTP/1.1 400 Bad Request");
+    assert!(!body.contains("sample-private-value"));
+    assert_eq!(grants(&second), ["read_pr"]);
+    assert_eq!(grants("/api/local/plugins/a1b2c3d4e5f60001/tools"), ["list_issues", "read_pr"]);
+
     handle.stop();
 }
 
@@ -4170,9 +4197,15 @@ fn plugin_settings_and_live_checks_stay_distinct_in_headless_browser() {
         if (!options.signal?.aborted) issues.push("request did not abort at the deadline");
       }, 0);
     });
-    window.fetch = (url, opts) => {
+    window.fetch = async (url, opts) => {
       const path = new URL(url, location.href).pathname;
-      if (path === "/api/local/plugins" && ++catalogues === 1) return hang(opts);
+      if (path === "/api/local/plugins") {
+        if (++catalogues === 1) return hang(opts);
+        // Simulate production status responses, including a failed live connection check.
+        const catalogue = await (await originalFetch(url, opts)).json();
+        for (const plugin of catalogue.plugins) delete plugin.preview;
+        return Response.json(catalogue);
+      }
       if (path === "/api/local/plugins/" + id + "/tools") {
         if (opts.method !== "GET") issues.push("a check saved permissions");
         if (++listCalls === 1) return hang(opts);
@@ -4316,13 +4349,19 @@ fn plugin_tools_switches_save_and_errors_in_headless_browser() {
       issues.push("unreachable Linear showed switches");
     }
 
+    // Keep an actual 404 response in the account-level UI test.
+    const fetchTools = window.fetch;
+    window.fetch = (url, opts) => new URL(url, location.href).pathname === "/api/local/plugins/a1b2c3d4e5f60003/tools"
+      ? fetchTools("/api/local/plugins/slack/tools", opts) : fetchTools(url, opts);
     const slackSummary = Array.from(document.querySelectorAll("details.disclosure-row > summary"))
       .find((s) => s.textContent.includes("Slack"));
     slackSummary?.click();
     await waitForState(
-      () => document.querySelector('.plugin-tools-box[data-plugin-tools-account="a1b2c3d4e5f60003"] .plugin-tools-message'),
+      () => document.querySelector('.plugin-tools-box[data-plugin-tools-account="a1b2c3d4e5f60003"] .plugin-tools-message')
+        ?.textContent.includes("Tool settings are not available"),
       "Slack 404 message",
     );
+    window.fetch = fetchTools;
     if (document.querySelectorAll('.plugin-tools-box[data-plugin-tools-account="a1b2c3d4e5f60003"] input[role="switch"]').length !== 0) {
       issues.push("404 Slack showed switches");
     }
@@ -4550,17 +4589,28 @@ fn plugin_account_engines_and_tools_refresh_in_headless_browser() {
       box.click();
       box.click();
     }
+    // Simulate an unavailable server on the new account's first discovery.
+    const originalFetch = window.fetch;
+    let failedProbe;
+    window.fetch = (url, opts) => {
+      const match = new URL(url, location.href).pathname.match(/^\/api\/local\/plugins\/([a-f0-9]{16})\/tools$/);
+      if (match && match[1] !== gh) {
+        failedProbe = match[1];
+        return Response.json({ error: "Server offline." }, { status: 503 });
+      }
+      return originalFetch(url, opts);
+    };
     add.querySelector("button[type=submit]").click();
     const retry = await waitForState(
       () => document.querySelector('[data-plugin-id="calendar"] [data-plugin-retry-tools]'),
       "created account loaded tools and showed retry after a failed probe",
     );
     const id = retry.dataset.pluginRetryTools;
+    if (failedProbe !== id) issues.push("retry offered before trying the new account");
     if (eva(id).checked || byId("acc-h-" + id + "-freehand").checked) {
       issues.push("empty engine selection reverted to defaults");
     }
     if (!ghTool()?.checked || !eva(gh)?.checked) issues.push("unrelated account lost state");
-    const originalFetch = window.fetch;
     const saved = [];
     const names = ["list_events", "get_event", "create_event", "update_event", "delete_event"];
     const description = "Read events from a calendar. ".repeat(20) + "End of manual.";
@@ -5022,6 +5072,9 @@ window.fetch = async (url, init) => {
     const afterCard = document.querySelector('.approval-card.is-inline[data-approval-id="apr-harness-wait-01"]');
     if (!afterCard || !afterCard.textContent.includes("You approved this")) {
       issues.push("card reverted after stream completed: " + (afterCard ? afterCard.textContent : "missing"));
+    }
+    if (afterCard && afterCard.textContent.includes("Approving will")) {
+      issues.push("decided card still asks for approval");
     }
     if (afterCard && afterCard.querySelectorAll("button").length !== 0) {
       issues.push("approved card still has buttons after stream completed");
@@ -8324,7 +8377,7 @@ fn templates_gallery_and_settings_map_in_headless_browser() {
       issues.push("Chat Settings Map groups mismatch: " + visibleMapGroups().join(","));
     }
     const chatItems = visibleMapItems().join(",");
-    if (chatItems !== "general,models,chat-defaults,plugins,memory,safety,privacy,connection,phone,templates,system,updates") {
+    if (chatItems !== "general,models,chat-defaults,plugins,memory,safety,privacy,connection,messaging,phone,templates,system,updates") {
       issues.push("Chat Settings Map items mismatch: " + chatItems);
     }
 
@@ -8395,7 +8448,7 @@ fn templates_gallery_and_settings_map_in_headless_browser() {
       issues.push("Work Settings Map groups mismatch: " + visibleMapGroups().join(","));
     }
     const workItems = visibleMapItems().join(",");
-    if (workItems !== "general,models,chat-defaults,plugins,memory,safety,privacy,connection,phone,templates,system,updates,packs,routines,factories,machines,model-order,run-route") {
+    if (workItems !== "general,models,chat-defaults,plugins,memory,safety,privacy,connection,messaging,phone,templates,system,updates,packs,routines,factories,machines,model-order,run-route") {
       issues.push("Work Settings Map items mismatch: " + workItems);
     }
 
@@ -8443,7 +8496,7 @@ fn templates_gallery_and_settings_map_in_headless_browser() {
     const buildItems = visibleMapItems().join(",");
     if (
       buildItems !==
-      "general,models,chat-defaults,plugins,memory,safety,privacy,connection,phone,templates,system,updates,packs,routines,factories,machines,model-order,run-route"
+      "general,models,chat-defaults,plugins,memory,safety,privacy,connection,messaging,phone,templates,system,updates,packs,routines,factories,machines,model-order,run-route"
     ) {
       issues.push("Build Settings Map items mismatch: " + buildItems);
     }
@@ -11402,8 +11455,9 @@ fn preview_serves_harness_questions_plugin_crud_and_terminal_routes() {
     let gh = plugins.iter().find(|p| p["id"] == "github").expect("github plugin");
     assert_eq!(gh["account_id"], "a1b2c3d4e5f60001");
     assert!(!gh["accounts"].as_array().unwrap().is_empty());
-    assert!(!gh["fields"].as_array().unwrap().is_empty());
-    assert!(!gh["setup_steps"].as_array().unwrap().is_empty());
+    assert!(plugins.iter().all(|p| p["preview"] == true
+        && p["fields"] == serde_json::json!([])
+        && p["setup_steps"] == serde_json::json!([])));
 
     let (status, _, body) = http_get(addr, "/api/local/plugins/a1b2c3d4e5f60001/tools");
     assert_eq!(status, "HTTP/1.1 200 OK");
@@ -11415,15 +11469,46 @@ fn preview_serves_harness_questions_plugin_crud_and_terminal_routes() {
         "/api/local/plugins/accounts",
         r#"{"service":"gmail","label":"Work Mail","fields":{"email":"user@example.com"},"secrets":{"app_password":"demo-secret-value"},"read_only":true,"enabled_harnesses":["eva","freehand"]}"#,
     );
+    assert_eq!(status, "HTTP/1.1 400 Bad Request");
+    assert!(!body.contains("demo-secret-value") && !body.contains("user@example.com"));
+    let (status, _, body) = http_post(
+        addr,
+        "/api/local/plugins/accounts",
+        r#"{"service":"gmail","label":"Work Mail","read_only":true,"enabled_harnesses":["eva","freehand"]}"#,
+    );
     assert_eq!(status, "HTTP/1.1 200 OK");
     let created: Value = serde_json::from_str(&body).expect("created account JSON");
     assert_eq!(created["ok"], true);
     let new_acc_id = created["account"]["id"].as_str().expect("new account id").to_string();
     assert_eq!(new_acc_id.len(), 16, "account id should be 16 hex chars");
-    assert!(
-        !body.contains("demo-secret-value"),
-        "secret must never be echoed back in response"
-    );
+    assert_eq!(created["account"]["fields"], serde_json::json!({}));
+    for (field, value) in [
+        ("fields", serde_json::json!({"host":"demo-private-value"})),
+        ("secrets", serde_json::json!({"token":"demo-private-value"})),
+        ("api_key", serde_json::json!("demo-private-value")),
+        ("enabled_harnesses", serde_json::json!(["demo-private-value"])),
+    ] {
+        let mut input = serde_json::json!({"read_only":false});
+        input[field] = value;
+        let (status, _, body) = http_put(
+            addr,
+            &format!("/api/local/plugins/accounts/{new_acc_id}"),
+            &input.to_string(),
+        );
+        assert_eq!(status, "HTTP/1.1 400 Bad Request");
+        assert!(!body.contains("demo-private-value"));
+        input["label"] = serde_json::json!("Second");
+        input["service"] = serde_json::json!("github");
+        let (status, _, body) = http_post(addr, "/api/local/plugins/accounts", &input.to_string());
+        assert_eq!(status, "HTTP/1.1 400 Bad Request");
+        assert!(!body.contains("demo-private-value"));
+    }
+    let (_, _, check) = http_get(addr, "/api/local/plugins");
+    let refreshed: Value = serde_json::from_str(&check).unwrap();
+    assert!(!check.contains("demo-private-value"));
+    let gmail = refreshed["plugins"].as_array().unwrap().iter().find(|p| p["id"] == "gmail").unwrap();
+    assert_eq!(gmail["accounts"].as_array().unwrap().len(), 1);
+    assert_eq!(gmail["accounts"][0]["read_only"], true);
 
     let (status, _, body) = http_post(
         addr,
@@ -11433,6 +11518,7 @@ fn preview_serves_harness_questions_plugin_crud_and_terminal_routes() {
     assert_eq!(status, "HTTP/1.1 200 OK");
     let tested: Value = serde_json::from_str(&body).expect("tested account JSON");
     assert_eq!(tested["ready"], true);
+    assert_eq!(tested["tools_count"], 0);
 
     let (status, _, body) = http_put(
         addr,
@@ -14144,18 +14230,20 @@ fn redesign_features_and_preview_endpoints_work_end_to_end() {
     assert!(status.contains("400 Bad Request"));
 
     // Cross-harness shared provider endpoints + OAuth callback relay + Memory global scope sync + SSH folders + UI markers.
-    let fake_or = concat!("sk-or-v1-", "previewtestkey0123456789abcdef");
     let add_sp = serde_json::json!({
         "label": "OpenRouter Preview",
         "provider": "openrouter",
-        "api_key": fake_or,
         "model": "deepseek/deepseek-v4.1-flash-1214",
         "reasoning_effort": "max",
-        "set_default": true,
-        "apply_to_all_agents": true
-    })
-    .to_string();
-    let (status, _, body) = http_post(addr, "/api/local/model-router/provider", &add_sp);
+        "set_default": true
+    });
+    for field in ["api_key", "code", "base_url"] {
+        let mut private = add_sp.clone();
+        private[field] = serde_json::json!("unsupported");
+        let (status, _, _) = http_post(addr, "/api/local/model-router/provider", &private.to_string());
+        assert!(status.contains("400 Bad Request"), "preview accepted {field}");
+    }
+    let (status, _, body) = http_post(addr, "/api/local/model-router/provider", &add_sp.to_string());
     assert!(status.contains("201 Created"), "add shared provider status: {status}");
     let sp_res: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(sp_res["preset_id"], "openrouter/deepseek/deepseek-v4.1-flash-1214:max");
@@ -14183,7 +14271,7 @@ fn redesign_features_and_preview_endpoints_work_end_to_end() {
         "/api/local/oauth/relay-callback",
         r#"{"url":"http://localhost:1455/auth/callback?code=sample_code&state=sample_state"}"#,
     );
-    assert!(status.contains("200 OK"));
+    assert!(status.contains("403 Forbidden"));
 
     let (status, _, _) = http_put(
         addr,

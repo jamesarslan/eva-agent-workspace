@@ -44,6 +44,11 @@
     $(agent).click();
     await wait(() => $(agent)?.getAttribute("aria-pressed") === "true" && !$("#setup-project")?.disabled, "agent preference");
     await wait(() => $(".setup-path")?.innerText.includes("Studio Router"), "setup account differs from launcher");
+    const order = [...document.querySelectorAll(".setup-path > [data-setup-step], .setup-path > .setup-start")]
+      .map(row => row.dataset.setupStep || "start").join(",");
+    check(order === "1,2,3,start", "model, agent, optional plugins and start moved out of order");
+    check($("#setup-mode-chat")?.getAttribute("aria-pressed") === "true", "first question defaulted to Work");
+    $("#setup-mode-work").click();
     fit($(".setup-path"));
     const back = () => $('.page-head a[href="#/first-steps"]');
     for (const route of ["models", "plugins"]) {
@@ -78,6 +83,7 @@
       await wait(() => $(".offline-result")?.innerText.includes("Preview only · 3 of 3"), "second check");
       check($("#view-host").scrollTop === 0, "offline result stole scroll");
     }
+    check($("#setup-mode-work")?.getAttribute("aria-pressed") === "true", "lost the explicit Work destination");
     $("#setup-project").click();
     await wait(() => $("#proj-create"), "folder picker");
     $("#proj-create").click();
@@ -160,6 +166,7 @@
     $(pi).click();
     await wait(() => $(pi)?.getAttribute("aria-pressed") === "true" && !$("#setup-project")?.disabled, "Pi preference");
     check(!$('[data-setup-destination="work"]'), "Pi should only use this account in chat");
+    check(!$(".setup-path").innerText.includes("Choose a shared model"), "Pi asked for the selected account again");
     $("#setup-project").click();
     await wait(() => $("#proj-create"), "Pi folder");
     $("#proj-create").click();
@@ -168,7 +175,31 @@
     await wait(() => $("#chat-composer-engine")?.value === "pi" && $("#chat-model-connection")?.value === id, "Pi account lost");
     await wait(() => $("#chat-composer-project")?.selectedOptions[0]?.textContent.includes("pi-studio"), "Pi folder lost");
     fit($("#chat-composer-form"));
+    if (matchMedia("(min-width: 760px) and (hover: hover)").matches) {
+      await wait(() => document.activeElement === $("#chat-input"), "desktop did not focus the new project chat");
+    } else {
+      check(document.activeElement !== $("#chat-input"), "small screens should not open a keyboard automatically");
+    }
     check(!posts.some(p => p.includes("/chat/") || p.endsWith("/chat") || p.endsWith("/sessions")), "setup started work");
+    const { renderFirstSteps } = await import("/ui/view-first-steps.js");
+    const standalone = document.createElement("section");
+    let destination;
+    renderFirstSteps(standalone, {
+      harnessSettings: { chat_engine: "omp", available_agents: [
+        { id: "omp", available: true, supports_chat: true, supports_runs: true },
+      ] },
+      accounts: {
+        model_connections: [{ id, label: "Work server", chat_agents: ["pi"], ready: true }],
+        default_harnesses: { omp: { connection_id: id } },
+        connection_support: { omp: { supported: true } },
+      },
+      folderChat: true,
+      onAddFolder: (chat, agent) => { destination = [chat, agent]; },
+    });
+    check(standalone.textContent.includes("Work server") && !standalone.querySelector("#setup-mode-chat, #setup-chat"),
+      "offered Chat on a Work-only account");
+    standalone.querySelector("#setup-project").click();
+    check(destination?.join() === "false,omp", "Work-only account opened the wrong destination");
     return "ok";
   } finally { window.fetch = original; }
 })()

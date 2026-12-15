@@ -4,23 +4,43 @@ Save a model once in **Models** and use it with **Eva Native** or **OMP** in Cha
 
 ## Choose a model
 
-1. Open **Models → Routing & Accounts → Add account or provider**.
-2. Choose **OpenRouter** or **OpenAI-compatible server**. Name the connection, enter the model ID and select the reasoning effort your provider supports. **Auto** leaves the effort to the model.
-3. For OpenRouter, choose **Sign in with OpenRouter**, or paste a key or choose its text file. For a compatible server, enter the key and API base URL. A server running on the computer that hosts Eva can use **My local server needs no API key** with `localhost`, `127.0.0.1` or `[::1]`. Remote servers require HTTPS and a key.
+1. Open **Models → Routing & Accounts → Add account or provider**. On a phone, use **Accounts → Add account**.
+2. Choose **OpenRouter API** or **OpenAI & compatible APIs**. For the latter, select a **Service**. Name the connection and enter a model ID your account can use.
+3. For OpenRouter, choose **Sign in with OpenRouter**, paste a key or choose its text file. For a hosted service, enter its own API key. For **Local or custom server**, enter the API base URL and key. **Auto** leaves reasoning effort to the model.
 4. Choose **Use by default with compatible agents** before starting sign-in, or before **Save & connect** when using a key. To give one agent a different default, use **Models → Agents & Defaults**.
 5. Check the selected account in Chat or Work. Send a short message. Changing accounts in a conversation can share its history with a different provider. Review the destination when Eva asks.
 
 The model ID determines which model the provider receives. The same model can appear under two accounts. Eva keeps their identities separate. Paid models may use your provider credits. Choose `openrouter/free` for the free router or follow the example below.
 
-### Sign in without handling a key
+### Use another model on the same account
 
-Set the account name, model, effort and default first. **Sign in with OpenRouter** opens a review. Cancel to change the selection. Eva ignores any key file during browser sign-in.
+1. In **Models → Accounts**, find the saved API account or local server and choose **Add model**.
+2. Enter a model ID or choose one of the available models. OpenRouter also accepts a model page link. Give the choice a distinct name for Chat and Work. Set the reasoning effort if offered.
+3. Choose **Save model**. It appears under the original account. Pick it for one session or choose **Make default** separately.
+
+The new model uses the same server, authorization, billing and limits. You do not need to enter the key or sign in again. Saving does not contact the provider or change defaults. The provider may charge for use. You can save the same model again with a different effort. For separate billing, add another account.
+
+**Add model** appears on supported original connections. For an agent subscription, use [Agent sign-ins](agent-sign-ins.md). The **OpenRouter Free** shortcut is fixed to the free router. An OpenRouter API account set up with a free model accepts only `openrouter/free` or model IDs ending in `:free`. To use paid models, add a separate OpenRouter API account with a paid model.
+
+### Use a hosted API or your own server
+
+The **Service** menu has fixed destinations for [OpenAI](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create), [Groq](https://console.groq.com/docs/openai), [Mistral](https://docs.mistral.ai/inference/conversations/chat-completion) and [Together](https://docs.together.ai/docs/inference/openai-compatibility). Use a model that supports Chat Completions. Check its tool support before using plugins. Eva leaves effort on automatic for these services. Switching services clears the entered key, model and default choice.
+
+[OpenAI bills API usage separately from ChatGPT](https://help.openai.com/en/articles/9039756-billing-settings-in-chatgpt-vs-platform). To use your subscription, see [Agent sign-ins](agent-sign-ins.md). To add a second API account, give it a different name. Saving the account does not test the model.
+
+For **Local or custom server**, use the server's base URL ending in `/v1` or the full endpoint ending in `/chat/completions`. Changing that address resets the model, key and default choice. A server running on the computer that hosts Eva can use **My local server needs no API key** with `localhost`, `127.0.0.1` or `[::1]`. Remote servers require HTTPS and a key.
+
+### Sign in to OpenRouter without handling a key
+
+Set the account name, model, effort and default first. **Sign in with OpenRouter** opens a review. **Cancel** returns to those choices and clears private inputs. Eva ignores any key file during browser sign-in.
 
 - On a local computer, keep Eva open and select **This browser → Continue to OpenRouter**. Approve the request in the new tab. The original tab saves the account and reports whether it worked. This option needs the built-in app at `localhost` or `127.0.0.1` and two tabs in the same browser profile.
 - For a server, another device or a browser that blocks tab communication, choose **Paste a code** when offered. Approve on the provider's page, paste the single-use code into Eva's **Authorization code** field and choose **Complete sign-in** within ten minutes.
 - **Suggest $5 for one day** asks OpenRouter to prefill a $5 key limit and one-day expiry. Check both on the provider's page before approving. You can change them there. Eva cannot enforce them. Creating a key and buying credits are separate actions.
 
 The **OpenRouter Free** shortcut is for a separate free-router account. It does not replace the default without your choice.
+
+In the sample workspace, choose **Preview OpenRouter** and **Add example account** to try the same choices with an example name and a public model ID. For other API services, choose **Add example**. These settings live in preview memory only. The sample forms do not collect keys or connect to a provider.
 
 ### Find an OpenRouter model
 
@@ -74,6 +94,7 @@ When you choose the free router, Eva asks [OpenRouter Free](https://openrouter.a
 - Older versions of Eva cannot honor a named connection. Before downgrading, finish connected sessions and back up your data. Use a matching version of Eva to resume them.
 - **Reconnect** updates the same named connection. Review which account you are authorizing, then resume the original session. Eva checks the connection and verifies the conversation before sending new input.
 - **Remove** forgets a managed connection in Eva. It doesn't delete conversations or revoke the provider's key. A new account with the same name has a different identity.
+- **Remove model** forgets just that choice. Other models on the same account stay available. Select another model for sessions that used it. Remove the added models individually before removing their account.
 - If a connection says **CLI**, it comes from an eligible active OpenRouter Free lane stored in the system vault. Change it in the CLI.
 
 ## When Work stops

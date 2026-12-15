@@ -45,6 +45,7 @@ Response (`200 OK`):
     "machines",
     "models",
     "templates",
+    "personal_templates",
     "sessions",
     "custom_mcp",
     "makers",
@@ -89,6 +90,7 @@ Newer feature flags:
 - `machines` — other computers under `/api/local/machines`.
 - `models` — local and configured models under `/api/local/models`.
 - `templates` — template gallery routes under `/api/local/templates` (also advertised as `"templates": true` at the top level of `GET /api/health`).
+- `personal_templates` — [save, duplicate, edit or remove a personal template](#personal-templates).
 - `sessions` — coding session routes under `/api/local/sessions` (also advertised as `"sessions": true` at the top level of `GET /api/health`).
 - `custom_mcp` — custom MCP server registry and sandbox validation routes under `/api/local/mcp-servers` (also advertised as `"custom_mcp": true` at the top level of `GET /api/health`).
 - `projects` — projects (folders that chats belong to) under `/api/local/projects`, the folder picker at `GET /api/local/folders`, `project_id` on chats, and `PATCH /api/dots/{id}/threads/{thread_id}`. See [Projects](#projects).
@@ -620,6 +622,12 @@ The CLI and HTTP share each factory’s active records in the same Eva home. A r
 
 ---
 
+### `GET` and `POST /api/local/factories/{name}/batch`
+
+Local entries with `batch_supported: true` offer [reviewed task lists](factory-batches.md#local-api). Read the current revisions and status with GET. An owner may confirm a finite list for an eligible Autonomous factory, or stop that list after the current task. A competing web launch on the same folder and a request to remove the active factory return `409 batch_active`. The daemon never replays a list after restart.
+
+---
+
 ### `DELETE /api/local/factories/{name}`
 
 Remove a saved factory recipe from Eva. An active run prevents removal and returns `409 factory_active` with `active_run_id`. The code folder and Git branches stay untouched.
@@ -706,11 +714,11 @@ Response (`200 OK`):
 
 ## Templates gallery
 
-Read-only gallery of built-in and user TOML templates (`<EVA_HOME>/templates/*.toml`), prerequisite checks against this computer's packs, plugins, factories, and model lanes, and variable rendering.
+Use the authenticated owner's gallery on the connected Eva server. Built-ins and local TOML files in `<EVA_HOME>/templates/` share one catalog. Listing and rendering use the host's setup checks. They do not start an agent, launch a job or install tools.
 
 ### `GET /api/local/templates`
 
-List available templates with prerequisite status. Optional query filters:
+List available templates with prerequisite status. Filters are optional.
 
 - `level`: `chat`, `work`, or `build`
 - `kind`: `chat`, `work`, or `factory`
@@ -718,42 +726,48 @@ List available templates with prerequisite status. Optional query filters:
 
 Returns `400 Bad Request` if any filter value is invalid.
 
-Request:
+Example request
 
 ```http
 GET /api/local/templates?level=chat&kind=chat HTTP/1.1
 Authorization: Bearer <token>
 ```
 
-Response (`200 OK`):
+One entry from the `200 OK` response
 
 ```json
 {
   "templates": [
     {
-      "id": "explain-topic",
-      "title": "Explain a topic plainly",
-      "summary": "Break a concept down in plain words with concrete examples.",
-      "level": "chat",
-      "kind": "chat",
-      "source": "built_in",
-      "overrides_built_in": false,
-      "needs": {
-        "packs": [],
-        "plugins": [],
-        "code_folder": false,
-        "factory": false,
-        "tool_model": false
-      },
-      "needs_status": [],
-      "ready": true,
+      "id": "explain-new",
       "inputs": [
         {
           "name": "topic",
-          "question": "What topic do you want explained?",
+          "question": "What would you like explained?",
           "required": true
+        },
+        {
+          "default": "a few short paragraphs",
+          "name": "length",
+          "question": "How long should the explanation be?",
+          "required": false
         }
-      ]
+      ],
+      "kind": "chat",
+      "level": "chat",
+      "needs": {
+        "code_folder": false,
+        "factory": false,
+        "packs": [],
+        "plugins": [],
+        "tool_model": false
+      },
+      "needs_status": [],
+      "overrides_built_in": false,
+      "ready": true,
+      "source": "built_in",
+      "summary": "Explain a topic in plain words as if I were completely new to it.",
+      "title": "Explain something from scratch"
     }
   ]
 }
@@ -767,32 +781,40 @@ When a user template in `<EVA_HOME>/templates/` uses the same `id` as a built-in
 
 Return the full details of one template, including its `prompt` / `body`, input definitions, prerequisite status, and any unmet prerequisites (`missing_needs`). Returns `404 Not Found` if no template has that `id`.
 
-Request:
+Example request
 
 ```http
-GET /api/local/templates/explain-topic HTTP/1.1
+GET /api/local/templates/explain-new HTTP/1.1
 Authorization: Bearer <token>
 ```
 
-Response (`200 OK`):
+Example response (`200 OK`)
 
 ```json
 {
-  "id": "explain-topic",
-  "title": "Explain a topic plainly",
-  "summary": "Break a concept down in plain words with concrete examples.",
+  "id": "explain-new",
+  "revision": "e8f3838f5b55f82b4c05256a2d1752a4384dfa5af591af5dbdef1df47a9101d1",
+  "editable": false,
+  "title": "Explain something from scratch",
+  "summary": "Explain a topic in plain words as if I were completely new to it.",
   "level": "chat",
   "kind": "chat",
   "action": "chat",
   "source": "built_in",
   "overrides_built_in": false,
-  "prompt": "Explain {topic} in plain words with one small example.",
-  "body": "Explain {topic} in plain words with one small example.",
+  "prompt": "Please explain {topic} as if I am completely new to it. Use plain words, one everyday example, and keep it to {length}. At the end, suggest two good follow-up questions I could ask next.\n",
+  "body": "Please explain {topic} as if I am completely new to it. Use plain words, one everyday example, and keep it to {length}. At the end, suggest two good follow-up questions I could ask next.\n",
   "inputs": [
     {
       "name": "topic",
-      "question": "What topic do you want explained?",
+      "question": "What would you like explained?",
       "required": true
+    },
+    {
+      "name": "length",
+      "question": "How long should the explanation be?",
+      "default": "a few short paragraphs",
+      "required": false
     }
   ],
   "needs": {
@@ -810,14 +832,39 @@ Response (`200 OK`):
 
 ---
 
+### Personal templates
+
+Look for `personal_templates` in the health feature list before offering changes. A detail response includes an opaque `revision` and an `editable` flag. Keep the revision from the detail shown to the user. Reopen after a `409 Conflict` and let the user review the current template before trying to save again.
+
+| Request | JSON body | Successful response |
+|---|---|---|
+| `POST /api/local/templates` | `title`, `kind`, `prompt` and optional `summary` | Generated `id` and `revision` |
+| `POST /api/local/templates` to duplicate | Same fields plus `copy_from` (source ID) and source `revision` | New `id` and `revision` |
+| `PUT /api/local/templates/{id}` | Full replacement fields plus the current `revision` | Same `id` and updated `revision` |
+| `DELETE /api/local/templates/{id}` | Current `revision` only | `ok: true` and deleted `id` |
+
+Example creation body
+
+```json
+{
+  "title": "Shift handoff",
+  "kind": "chat",
+  "prompt": "Prepare a handoff for {team} using these notes. {notes}"
+}
+```
+
+Choose `chat`, `work` or `factory`. An edit or duplicate retains the original category and prerequisites. Matching questions keep their defaults. New `{names}` create required inputs. Names are ASCII identifiers and can contain hyphens after the first character. The title and optional summary take up to 100 and 240 characters respectively. The prompt takes up to 16 KiB, 64 opening braces and 16 distinct inputs with names up to 64 characters. Use `{{name}}` to preserve literal braces.
+
+Only files saved by this editor and still in its format allow replacement or deletion. Built-ins and manually maintained files can be duplicated. A missing source returns `404`. Invalid fields or recognized secrets return `400`. All storage paths come from the serving Eva instance.
+
 ### `POST /api/local/templates/{id}/render`
 
-Substitute template inputs using the provided `values` map (and any default values defined on the template). Returns `400 Bad Request` with `"missing_inputs"` when one or more required inputs are omitted, and `404 Not Found` if the template does not exist.
+Substitute inputs using the `values` map and any defaults. The app supplies the optional detail `revision` to reject a stale preview with `409 Conflict`. Filled answers are not written into the template. The expanded prompt is limited to 2 MiB. Returns `400 Bad Request` with `"missing_inputs"` when one or more required inputs are omitted, and `404 Not Found` if the template does not exist.
 
-Request:
+Example request
 
 ```http
-POST /api/local/templates/explain-topic/render HTTP/1.1
+POST /api/local/templates/explain-new/render HTTP/1.1
 Authorization: Bearer <token>
 Content-Type: application/json
 
@@ -828,15 +875,15 @@ Content-Type: application/json
 }
 ```
 
-Response (`200 OK`):
+Example response (`200 OK`)
 
 ```json
 {
-  "id": "explain-topic",
-  "title": "Explain a topic plainly",
+  "id": "explain-new",
+  "title": "Explain something from scratch",
   "kind": "chat",
   "level": "chat",
-  "rendered": "Explain demo-repo build caching in plain words with one small example.",
+  "rendered": "Please explain demo-repo build caching as if I am completely new to it. Use plain words, one everyday example, and keep it to a few short paragraphs. At the end, suggest two good follow-up questions I could ask next.\n",
   "missing_inputs": [],
   "needs_status": [],
   "missing_needs": [],
@@ -844,13 +891,13 @@ Response (`200 OK`):
 }
 ```
 
-Missing required inputs (`400 Bad Request`):
+Missing required inputs (`400 Bad Request`)
 
 ```json
 {
   "error": "Missing required input(s): topic",
   "code": "missing_inputs",
-  "id": "explain-topic",
+  "id": "explain-new",
   "missing_inputs": ["topic"]
 }
 ```
@@ -1939,6 +1986,23 @@ Authenticated Streamable HTTP Model Context Protocol (JSON-RPC 2.0) endpoint exp
 
 ---
 
+## Messaging
+
+Look for `chat_channels` in the health response. The [pairing and command guide](messaging.md) explains the owner checks. `GET /api/local/channels` returns the available assistants and projects, connection state and pairing steps. The response is private and must never be cached. Keep pairing links and webhook URLs out of logs.
+
+The owner sends JSON to `POST /api/local/channels` to manage up to eight connections. A successful request returns the current state. Project IDs must be unique and point to visible local projects with existing folders outside a sandbox. Each account can use up to 32. Omit `project_ids` on new dedicated connections or pass an empty list for no projects.
+
+| Operation | Fields |
+| --- | --- |
+| Add a dedicated bot | `kind` = `telegram`, `label`, `token`, `project_ids`, `confirm` = true |
+| Confirm the private sender after pairing | `action` = `approve`, `id`, `peer_hint` from the current confirmation |
+| Share an existing bot | `action` = `existing`, `expected_bot` and `expected_peer` from `existing_telegram`, `project_ids`, `confirm` = true |
+| Add a WhatsApp Business number | `kind` = `whatsapp`, `label`, `token`, `phone_id`, `owner_number`, `app_secret`, `verify_token`, `project_ids`, `confirm` = true |
+| Change project access | `action` = `projects`, `id`, original `expected_project_ids`, replacement `project_ids` |
+| Remove one connection | `action` = `disconnect`, `id` |
+
+For WhatsApp, only the separately returned loopback callback path handles the verification challenge and signed deliveries. Never expose the dashboard for this callback. Eva ignores other senders, duplicate deliveries, forwarded and group messages. Disconnecting stops queued replies. A request already delivered to a provider may finish.
+
 ## Plugin account management
 
 Check `plugin_crud` for account management, `plugin_project_access` for project
@@ -2104,6 +2168,20 @@ All routes below require the same bearer and owner checks as Work. Use JSON
 objects with exactly the listed fields. Account labels are for display. Send
 the ID returned by Eva when choosing the account. Keep keys and codes out of
 query strings, logs and message text.
+
+To save another model on an existing API account, send `label`, `model` and
+`reasoning_effort` as strings to `POST /api/local/model-router/provider/{id}/models`.
+Use the original account ID. The request creates a choice without another key
+or provider call. It leaves the current default alone. A `201` response includes
+`id`, `account_id`, `preset_id`, `label`, `model` and `reasoning_effort`.
+Use the new `id` to choose that model in a supported agent. The same model and
+effort can be saved on a different account with a different label.
+
+An invalid model or effort returns `400`. A missing account returns `404`.
+A `409` indicates `duplicate_label`, `duplicate_model` or `account_unavailable`.
+To remove a saved choice, send `DELETE /api/local/model-router/provider/{id}`
+with the choice ID. This leaves its account and other models in place.
+Removing the original account first returns `409 models_attached`.
 
 To look up a public model, send `{}` to `POST /api/local/model-router/openrouter/models`. The owner’s request fetches a bounded public list at a fixed address. It accepts no provider credentials, URLs or search terms. Filter the results locally.
 

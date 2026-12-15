@@ -8,8 +8,7 @@ function svg(tag, attributes, ...children) {
   return shape;
 }
 
-const ink = "currentColor", paper = "var(--fa-paper)", tint = "var(--fa-tint)", paint = "var(--fa-paint)";
-const edge = "var(--fa-edge)", dark = "var(--fa-dark)", glow = "var(--fa-glow)";
+const ink = "currentColor", paper = "#fffcf5", dark = "#193744", glow = "#ffd86a";
 const path = (d, fill = "none", stroke = ink, width = 1.65) =>
   svg("path", { d, fill, stroke, "stroke-width": width });
 const dot = (cx, cy, r, fill, stroke = "none") => svg("circle", { cx, cy, r, fill, stroke, "stroke-width": 1.7 });
@@ -58,7 +57,7 @@ export function sketch(index) {
 
 // Each small illustration is built from a handful of paths and an isometric
 // ceramic base. The role changes the object on the base, not its progress.
-function model(type) {
+function model(type, tint, paint, edge) {
   switch (type) {
     case "build":
       return [
@@ -122,14 +121,17 @@ function model(type) {
 }
 export function station(name) {
   const type = keyFor(name);
+  const [tint, paint, edge] = ["approval", "deliver", "message"].includes(type) ? ["#ffe3b8", "#ffaa55", "#d97735"] :
+    ["build", "reproduce"].includes(type) ? ["#c4d9fd", "#77a6f2", "#4c70ad"] :
+    type === "review" ? ["#d6cffd", "#9884e8", "#6656a6"] : ["#c4eeeb", "#49b3a5", "#32857d"];
   const surface = plate("station", "0 0 100 100",
     svg("ellipse", { cx: 50, cy: 80, rx: 42, ry: 13, fill: "var(--fa-shadow)" }),
     path("M5 66v7q0 3 6 5l34 13q5 2 10 0l34-13q6-2 6-5v-7Z", edge),
     path("M10 62l35-13q5-2 10 0l35 13q10 4 0 8L55 84q-5 2-10 0L10 70q-10-4 0-8Z", paper),
     path("M21 66l29-11 29 11-29 12Z", tint, "none"),
     dot(75, 79, 1.7, glow),
-    svg("g", { class: "fa-object" }, ...model(type)));
-  surface.dataset.type = type;
+    svg("g", { class: "fa-object" }, ...model(type, tint, paint, edge)));
+  surface.setAttribute("color", "#233641");
   return surface;
 }
 
@@ -138,11 +140,21 @@ function connection(a, b, flow, stack, studio) {
   // messages. Route these in the margins rather than drawing over a label.
   const across = a.row === b.row || (flow.kind === "example" && !stack);
   let d, x, y, angle;
-  if (flow.kind === "work" && across && Math.abs(a.col - b.col) > 1) {
+  if (!across && a.row > b.row) {
+    // A repair pass can lead back to a build. Both endpoints face the
+    // intervening gap so the arrow cannot hide beneath the earlier step.
+    const side = Math.sign(a.cx - b.cx);
+    x = b.cx + side * b.half * .58;
+    y = b.bottom + 5;
+    angle = -90;
+    const start = a.cx - side * a.half * .58, bend = (a.top - y) * .63;
+    d = "M" + start + " " + a.top + "C" + start + " " + (a.top - bend) + " " +
+      x + " " + (y + bend) + " " + x + " " + y;
+  } else if (flow.kind !== "example" && across && Math.abs(a.col - b.col) > 1) {
     const top = a.top - 16;
     x = b.cx; y = b.top - 3; angle = 90;
     d = "M" + a.cx + " " + a.top + "V" + top + "H" + x + "V" + y;
-  } else if (flow.kind === "work" && Math.abs(a.row - b.row) > 1) {
+  } else if (Math.abs(a.row - b.row) > 1) {
     const side = Math.max(5, a.pad - 7);
     x = b.cx; y = b.top - 3; angle = 90;
     d = "M" + a.cx + " " + a.bottom + "v13H" + side + "V" + (b.top - 13) + "H" + x + "V" + y;
@@ -166,47 +178,56 @@ function connection(a, b, flow, stack, studio) {
   return route;
 }
 
+let paperId = 0;
+function printedGrid(lines, studio) {
+  const id = "watch-paper-" + (++paperId);
+  const tile = svg("pattern", { id, width: studio ? 64 : 19, height: studio ? 27 : 19, patternUnits: "userSpaceOnUse" },
+    studio ? path("M0 0L64 27 M64 0L0 27", "none", "var(--fa-grid)", .7) : dot(9, 9, .92, "var(--fa-grid)"));
+  lines.append(svg("defs", {}, tile), svg("rect", { width: "100%", height: "100%", fill: "url(#" + id + ")" }));
+}
+
 export function layoutFlow(sheet, flow, studio) {
   const width = sheet.clientWidth, count = flow.nodes.length;
   if (!width || !count) return;
-  const stack = width < 756;
-  const phone = width < 510;
-  const pad = phone ? 10 : stack ? 15 : 23;
-  const gap = phone ? 24 : stack ? 32 : 40;
-  const rise = phone ? 31 : 48;
+  const stack = width < 756, phone = width < 510;
   const example = flow.kind === "example";
-  const fit = Math.max(2, Math.floor((width - 2 * pad + gap) / (gap + (phone ? 100 : 130))));
+  const fit = flow.kind === "batch" ? Math.min(5, Math.max(2, Math.floor(width / 204))) :
+    Math.min(7, Math.max(2, Math.floor(width / (phone ? 124 : 172))));
   const cols = example ? stack ? 2 : 5 : Math.ceil(count / Math.ceil(count / fit));
-  const w = Math.min(174, Math.floor((width - 2 * pad - gap * (cols - 1)) / cols));
-  const h = studio ? phone ? 104 : 152 : phone ? 83 : 108;
-  const spacing = cols > 1 ? Math.min((width - 2 * pad - cols * w) / (cols - 1), 92) : 0;
-  const inset = (width - cols * w - spacing * (cols - 1)) / 2;
-  const points = new Map(), buttons = sheet.querySelectorAll(".fa-node");
-  let height = 0;
-  flow.nodes.forEach(({ id, state }, i) => {
-    let row = Math.floor(i / cols), col = row % 2 ? cols - i % cols - 1 : i % cols;
-    if (example) {
-      // The scripted example has two parallel branches and a join. Live
-      // records never inherit this layout or its dependencies.
-      [col, row] = (stack
-        ? [[0, 0], [1, 0], [0, 1], [1, 1], [0, 2], [1, 2], [.5, 3]]
-        : [[0, .5], [1, .5], [2, 0], [2, 1], [3, 0], [3, 1], [4, .5]])[i];
+  const buttons = [...sheet.querySelectorAll(".fa-node")];
+  const focus = sheet.contains(document.activeElement) && document.activeElement;
+  sheet.classList.toggle("is-stack", stack);
+  sheet.classList.toggle("is-phone", phone);
+  // CSS lays out the real buttons. Reverse every other row so consecutive
+  // steps always touch and the map never needs a horizontal scrollbar.
+  if (!example && (Number(sheet.dataset.columns) !== cols || !sheet.querySelector(".fa-lane"))) {
+    const lanes = [];
+    for (let i = 0; i < count; i += cols) {
+      const row = document.createElement("div");
+      row.className = "fa-lane";
+      row.append(...buttons.slice(i, i + cols));
+      lanes.push(row);
     }
-    const left = Math.round(inset + col * (w + spacing));
-    const top = Math.round(22 + row * (h + rise));
+    sheet.replaceChildren(...lanes);
+  }
+  sheet.dataset.columns = cols;
+  const points = new Map(), height = sheet.clientHeight;
+  const tight = buttons[0].offsetWidth < 125;
+  flow.nodes.forEach(({ id, state }, i) => {
     const node = buttons[i];
-    Object.assign(node.style, { left: left + "px", top: top + "px", width: w + "px", height: h + "px" });
-    node.classList.toggle("is-tight", w < 125);
-    points.set(id, { id, row, col, top, pad, state, cx: left + w / 2,
-      cy: top + (studio ? h * .41 : h * .5), half: studio ? phone ? 31 : 48 : w * .49, bottom: top + h });
-    height = Math.max(height, top + h + 22);
+    const left = node.offsetLeft, top = node.offsetTop, w = node.offsetWidth, h = node.offsetHeight;
+    const row = Math.floor(i / cols), col = row % 2 ? cols - i % cols - 1 : i % cols;
+    points.set(id, { id, row, col, top, pad: phone ? 10 : 20, state, cx: left + w / 2,
+      cy: top + (studio ? h * .41 : h * .5), half: studio ? phone ? 26 : 48 : w * .49, bottom: top + h });
   });
   const lines = plate("lines", "0 0 " + width + " " + height);
+  printedGrid(lines, studio);
   for (const link of flow.links) {
     const a = points.get(link.from), b = points.get(link.to);
     if (a && b) lines.append(connection(a, b, flow, stack, studio));
   }
-  sheet.style.height = height + "px";
   sheet.querySelector(".fa-lines")?.remove();
   sheet.prepend(lines);
+  sheet.classList.toggle("is-tight", tight);
+  if (focus && focus !== document.activeElement) focus.focus({ preventScroll: true });
 }

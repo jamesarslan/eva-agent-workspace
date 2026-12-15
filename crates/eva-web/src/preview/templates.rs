@@ -2,7 +2,7 @@
 
 use super::{percent_decode, query_param, PreviewScenario, PreviewState, ServerContext};
 use eva_templates::{
-    bundled_templates, evaluate_needs, fill_template, parse_and_validate, personal::TemplateDraft,
+    bundled_templates, evaluate_needs, fill_preview, parse_and_validate, personal::TemplateDraft,
     EnvironmentCheck, Template, TemplateError, TemplateKind, TemplateLevel,
 };
 use serde_json::{json, Value};
@@ -306,7 +306,7 @@ fn render(t: &Template, env: &PreviewEnv<'_>, body: &[u8]) -> Reply {
             Err(_) => return bad_request("Template values must be text."),
         },
     };
-    match fill_template(t, &values) {
+    match fill_preview(t, &values) {
         Ok(filled) => {
             let status = evaluate_needs(&t.needs, env);
             let missing: Vec<_> = status.iter().filter(|n| !n.met).collect();
@@ -501,7 +501,10 @@ mod tests {
                     (b.name.clone(), format!("Sample {}{extra}", b.name))
                 })
                 .collect();
-            assert_eq!(rendered, fill_template(&t, &answers).unwrap().words);
+            assert_eq!(
+                rendered,
+                eva_templates::fill_template(&t, &answers).unwrap().words
+            );
             if t.kind == TemplateKind::Factory {
                 page.eval_promise(
                     "document.getElementById('template-open-factories-btn').click()",
