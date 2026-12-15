@@ -22,6 +22,9 @@ fn in_browser(route: &str, ready: &str, task: &str, script: &str) {
         (768, 1024, true),
         (568, 320, false),
         (390, 844, true),
+        // The example cards just leave the tight layout at this width.
+        // Both names in a handoff still have to fit.
+        (328, 740, true),
         (320, 740, false),
     ] {
         session

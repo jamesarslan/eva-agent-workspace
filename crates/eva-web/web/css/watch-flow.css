@@ -284,6 +284,14 @@
 .fa-sheet.is-tight .fa-parties { gap: 1px; letter-spacing: -.02em; }
 .fa-sheet.is-tight .fa-glyph { width: 16px; height: 16px; }
 
+/* A handoff can be wider than a compact card in some system fonts.
+   Keep both example names intact and let the map row grow if they wrap. */
+.fa-board[data-source=example] .fa-parties { flex-wrap: wrap; row-gap: 0; }
+.fa-board[data-source=example][data-view=map] .fa-node:has(.fa-parties) {
+  height: auto;
+  min-height: var(--fa-node-h);
+}
+
 /* Studio uses the same nodes, edges and accessible actions as Map. Only
    running stations move. Dotted routes are decorative, not particle counts. */
 .fa-board[data-view=studio] .fa-node {
