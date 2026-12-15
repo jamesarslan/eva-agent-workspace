@@ -45,6 +45,17 @@ async function selectFile(text, name = "secrets.env") {
   check(!field.value && !field.files.length, "retained a private file reference");
 }
 
+async function dropFile(text, target, count = 1) {
+  const data = new DataTransfer();
+  for (let i = 0; i < count; ++i) data.items.add(new File([text], "secrets.env"));
+  for (const type of ["dragover", "drop"]) {
+    check(!target.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: data })),
+      "drop could open the private file");
+  }
+  await waitFor(() => !$("signin-submit").disabled, "drop did not finish");
+  check(!$("signin-trial-file").classList.contains("is-over"), "drop zone not reset");
+}
+
 async function checkTrialFile() {
   const original = window.fetch;
   let credentialSent = false;
@@ -73,6 +84,11 @@ async function checkTrialFile() {
       check(!document.body.innerText.includes("private-example"), "selected filename was shown");
       checkPage();
     }
+    await dropFile(line + marker, $("signin-token"));
+    await dropFile(line + marker, $("signin-trial-file"), 2);
+    await dropFile(line, $("signin-choose-file"));
+    check(!credentialSent, "wrong target, extra or unrelated files produced a request");
+    checkPage();
     replaced = true;
     await selectFile(line + marker);
     checkPage();
@@ -80,7 +96,9 @@ async function checkTrialFile() {
   } finally {
     window.fetch = original;
   }
-  await selectFile("EVA_API_BEARER_TOKEN=" + fromFile + "\r\n" + marker.replace("\n", "\r\n"));
+  const valid = "EVA_API_BEARER_TOKEN=" + fromFile + "\r\n" + marker.replace("\n", "\r\n");
+  if (sessionStorage.getItem("trial-test-reload")) await dropFile(valid, $("signin-choose-file"));
+  else await selectFile(valid);
 }
 
 const result = document.createElement("div");

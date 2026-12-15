@@ -128,7 +128,7 @@ impl Home {
 // Storage
 // ------------------------------------------------------------------------------------------------
 
-/// Create the `projects` table and add `threads.project_id` to older databases.
+/// Create the `projects` table and add chat project fields to older databases.
 pub fn init_schema(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS projects (
@@ -151,6 +151,10 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
     if conn.prepare("SELECT project_id FROM threads LIMIT 0").is_err() {
         conn.execute("ALTER TABLE threads ADD COLUMN project_id TEXT", [])
             .map_err(|e| format!("SQLite threads migration failed: {e}"))?;
+    }
+    if conn.prepare("SELECT plugin_reset_through FROM threads LIMIT 0").is_err() {
+        conn.execute("ALTER TABLE threads ADD COLUMN plugin_reset_through INTEGER", [])
+            .map_err(|e| format!("SQLite chat plugin migration failed: {e}"))?;
     }
     conn.execute_batch("CREATE INDEX IF NOT EXISTS threads_by_project ON threads(project_id);")
         .map_err(|e| format!("SQLite projects index failed: {e}"))?;
@@ -389,6 +393,22 @@ pub fn update_project_with_sandbox(
     get_project(db, id)
 }
 
+pub(crate) const ACTIVE_PLUGIN_CHAT: &str =
+    "Wait for the active plugin request to finish or stop it before moving the chat or removing its project.";
+
+// Call under the same write transaction as the move. A vendor CLI keeps the
+// folder and plugin selection from launch until this turn has ended.
+fn check_plugin_turns(conn: &Connection, thread: Option<&str>, project: Option<&str>) -> Result<(), String> {
+    let active: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM threads t JOIN messages m ON m.thread_id=t.id AND m.dot_id=t.dot_id
+         WHERE (t.id=?1 OR t.project_id=?2) AND m.sender='user' AND m.turn_outcome='running'
+           AND m.route_engine IN ('codex','claude') AND m.route_plugins IS NOT NULL AND m.route_plugins <> '[]')",
+        params![thread, project], |r| r.get(0),
+    ).map_err(|e| e.to_string())?;
+    if active { return Err(ACTIVE_PLUGIN_CHAT.into()); }
+    Ok(())
+}
+
 /// Remove a project. Its chats stay and no longer belong to a project; the folder is never
 /// touched. Returns the chats that were in it as `(agent id, chat id)`, or `None` when there is no
 /// such project.
@@ -396,7 +416,10 @@ pub fn remove_project(db: &EvaDb, id: &str) -> Result<Option<Vec<(String, String
     if get_project(db, id)?.is_none() {
         return Ok(None);
     }
-    let conn = db.open_conn()?;
+    let mut db_conn = db.open_conn()?;
+    let conn = db_conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    check_plugin_turns(&conn, None, Some(id))?;
     let chats: Vec<(String, String)> = {
         let mut stmt = conn
             .prepare("SELECT dot_id, id FROM threads WHERE project_id = ?1")
@@ -406,20 +429,28 @@ pub fn remove_project(db: &EvaDb, id: &str) -> Result<Option<Vec<(String, String
             .map_err(|e| e.to_string())?;
         rows.flatten().collect()
     };
-    conn.execute("UPDATE threads SET project_id = NULL WHERE project_id = ?1", params![id])
+    // Message IDs are global and increasing. Mark the boundary on affected chats
+    // only, without modifying their history or scanning it once per chat.
+    conn.execute("UPDATE threads SET project_id = NULL, plugin_reset_through = (SELECT MAX(id) FROM messages)
+                  WHERE project_id = ?1", params![id])
         .map_err(|e| e.to_string())?;
     conn.execute("DELETE FROM projects WHERE id = ?1", params![id])
         .map_err(|e| e.to_string())?;
+    conn.commit().map_err(|e| e.to_string())?;
     Ok(Some(chats))
 }
 
 /// Move a chat into a project (`Some`) or out of any project (`None`). Does not change the
 /// chat's place in the newest-first list.
 pub fn set_thread_project(db: &EvaDb, thread_id: &str, project_id: Option<&str>) -> Result<(), String> {
-    let conn = db.open_conn()?;
-    conn.execute("UPDATE threads SET project_id = ?1 WHERE id = ?2", params![project_id, thread_id])
+    let mut db_conn = db.open_conn()?;
+    let conn = db_conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    Ok(())
+    check_plugin_turns(&conn, Some(thread_id), None)?;
+    conn.execute("UPDATE threads SET project_id = ?1, plugin_reset_through = (SELECT MAX(id) FROM messages)
+                  WHERE id = ?2 AND project_id IS NOT ?1", params![project_id, thread_id])
+        .map_err(|e| e.to_string())?;
+    conn.commit().map_err(|e| e.to_string())
 }
 
 /// Clean a chat title: trimmed, one line, at most 80 characters. `None` when nothing is left.

@@ -40,6 +40,34 @@ fn check_viewports(script: &str, task: &str) {
 }
 
 #[test]
+fn agent_setup_is_host_specific_and_rechecks_without_running_an_installer() {
+    check_viewports(include_str!("fixtures/agent-setup.js"), "optional agent guides");
+}
+
+#[test]
+fn freehand_tools_are_scoped_to_the_current_host_and_click_and_ignore_late_installs() {
+    check_viewports(include_str!("fixtures/freehand-tools.js"), "FreeHand tools");
+}
+
+#[test]
+fn offline_trial_chat_checks_only_the_selected_folder_and_discards_late_results() {
+    check_viewports(include_str!("fixtures/trial-chat.js"), "offline trial practice");
+}
+
+#[test]
+fn missing_native_model_keeps_chat_and_work_drafts_without_starting_or_sending() {
+    check_viewports(include_str!("fixtures/native-start.js"), "Native model setup and return");
+}
+
+#[test]
+fn fresh_chats_follow_assistant_engines_and_only_matching_accounts() {
+    check_viewports(
+        include_str!("fixtures/assistant-engines.js"),
+        "assistant-specific chat defaults",
+    );
+}
+
+#[test]
 fn unavailable_chat_agents_keep_the_saved_choice_without_sending_or_switching() {
     check_viewports(
         include_str!("fixtures/unavailable-chat.js"),
@@ -146,4 +174,44 @@ fn managed_browser_selection_matches_one_account_and_checks_current_state() {
         include_str!("fixtures/browser-choice.js"),
         "browser selection",
     );
+}
+
+#[test]
+fn vendor_tool_matrix_preserves_grants_and_limits_each_chat_to_its_project() {
+    check_viewports(include_str!("fixtures/vendor-tools.js"), "vendor tool review");
+}
+
+#[test]
+fn first_folder_opens_before_diagnostics_and_never_uses_an_unreviewed_destination() {
+    check_viewports(include_str!("fixtures/first-folder.js"), "first folder");
+}
+
+#[test]
+fn memory_folder_review_applies_only_on_the_paired_project_and_keeps_local_drafts() {
+    check_viewports(include_str!("fixtures/memory-remote.js"), "paired folder memory");
+}
+
+#[test]
+fn first_plugin_connections_require_review_and_preserve_unselected_accounts() {
+    check_viewports(include_str!("fixtures/plugin-start.js"), "first plugin connections");
+}
+
+#[test]
+fn chat_composer_keeps_every_menu_visible_and_the_draft_intact() {
+    check_viewports(include_str!("fixtures/chat-compact.js"), "chat menus");
+}
+
+#[test]
+fn late_chat_or_folder_response_cannot_overwrite_a_different_form() {
+    check_viewports(include_str!("fixtures/dialog-lifetime.js"), "folder dialog race");
+}
+
+#[test]
+fn unsent_chats_keep_separate_projects_accounts_and_in_memory_drafts() {
+    check_viewports(include_str!("fixtures/chat-draft-folders.js"), "project drafts");
+}
+
+#[test]
+fn send_and_work_wait_for_the_selected_chat_project_to_finish_saving() {
+    check_viewports(include_str!("fixtures/chat-project-moves.js"), "pending project switch");
 }

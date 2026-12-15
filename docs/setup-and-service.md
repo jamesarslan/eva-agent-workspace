@@ -18,6 +18,10 @@ The `?trial=1` in the printed address tells the page to show trial instructions.
 
 **Try a project.** On Windows, macOS and Linux, each launch creates a separate temporary home and prints a work folder inside it. Put a practice project in that folder, then add it under **Projects**. The browser accepts paths inside the trial home. Use a disposable copy because approved tools can change files and run with your computer user's permissions.
 
+**Explore before connecting a model.** In a new trial Chat, choose a project below the message box and select **Inspect project**. Eva checks the selected folder locally, identifies file types and may suggest a test command. It flags partial scans and leaves the command for you to review. With no project selected, **Run offline checks** exercises the file tools and folder memory in temporary folders. Neither action sends a message or calls a model. Choose **Connect a model** for a conversation.
+
+If you already have accounts in this Eva, select one in Chat. With no configured model, Eva Native lets you draft a message and keeps **Send** off. Use **Connect a model**, then **Back to Chat** in the same tab to return to your folder and draft. Review the account before sending. A command-line agent may use its own sign-in and billing.
+
 **What stays separate.** A trial starts at Safe with no selected model. It does not import your normal Eva projects, model accounts, plugin settings or conversations. It registers no startup service and leaves your normal configuration and PATH unchanged. On Windows, choose a private local temporary folder because the trial inherits its permissions.
 
 If a launcher offers **Trial safety**, a change there applies to that whole trial. **Balanced** unlocks the other Work trust modes. Reopen Work and check the selected mode before starting. The browser can lower the safety level. A plain `eva level` command in another terminal normally targets your regular installation.

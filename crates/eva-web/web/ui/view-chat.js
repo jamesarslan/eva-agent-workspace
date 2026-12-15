@@ -14,7 +14,7 @@ import {
   runPaused,
   runWantsReply,
 } from "./dom.js";
-import { chatSignIn, checkedSignIn, directChatAccounts, hasSignIns, modelConnectionPicker, signIns, usesSignIns } from "./model-connections.js";
+import { chatSignIn, checkedSignIn, connectionSummary, directChatAccounts, hasSignIns, modelConnectionPicker, signIns, usesSignIns } from "./model-connections.js";
 import { isSettingsCommand } from "./settings-guide.js";
 import { attachPastedSecretGuard, guardSavedText } from "./secrets.js";
 import {
@@ -113,10 +113,10 @@ export const STARTER_FLOWS = [
 ];
 
 const QUICK_LINKS = [
-  ["today", "Review requests", "#/today"],
-  ["work", "Follow a session", "#/work"],
-  ["templates", "Start from a template", "#/templates"],
-  ["factories", "Watch a sample run", "#/watch-factory?demo=1"],
+  ["today", "Inbox", "#/today"],
+  ["work", "Sessions", "#/work"],
+  ["templates", "Templates", "#/templates"],
+  ["watch", "Watch demo", "#/watch-factory?demo=1"],
 ];
 
 export function buildReadinessStrip({
@@ -534,6 +534,7 @@ export function buildThreadsPanelContent({
   onHistoryFilter,
   onAddProject,
   onNewChatIn,
+  draftHistory = null,
   onProjectActions,
   onFocusProject,
 }) {
@@ -592,12 +593,11 @@ export function buildThreadsPanelContent({
   // New chat button
   frag.append(
     el("button", {
-      class: "btn sm primary chat-new-btn",
+      class: "btn chat-new-btn",
       type: "button",
       disabled: Boolean(creatingThread),
-      text: creatingThread ? "Starting…" : "New chat",
       on: { click: () => onNewThread() },
-    }),
+    }, icon("plus"), creatingThread ? "Starting…" : "New chat"),
   );
 
   const threadList = Array.isArray(threads) ? [...threads] : [];
@@ -616,7 +616,8 @@ export function buildThreadsPanelContent({
     const when = formatDateTime(item.updated_at || item.created_at);
     const isPinned = pinnedSet.has(String(item.id));
     const projectName = projectsById.get(item.project_id)?.name;
-    const context = isPinned ? [projectName, when].filter(Boolean).join(" · ") : when;
+    const status = draftHistory?.threads.has(item.id) ? "Draft" : when;
+    const context = isPinned ? [projectName, status].filter(Boolean).join(" · ") : status;
     const mainBtn = el(
       "button",
       {
@@ -625,6 +626,8 @@ export function buildThreadsPanelContent({
         attrs: {
           "aria-current": isActive ? "true" : undefined,
           "data-title": item.title || "Conversation",
+          "data-project-search": [projectName, projectsById.get(item.project_id)?.folder].filter(Boolean).join(" "),
+          title: [item.title || "Conversation", context].filter(Boolean).join(" · "),
         },
         on: { click: () => onSelectThread(item.id) },
       },
@@ -635,7 +638,7 @@ export function buildThreadsPanelContent({
     const pinBtn = el("button", {
       class: "btn icon sm quiet chat-pin-btn" + (isPinned ? " is-pinned" : ""),
       type: "button",
-      text: isPinned ? "★" : "☆",
+      // Pinned chats remain recognizable even without color.
       attrs: {
         "data-pin-thread": item.id,
         title: isPinned ? "Unpin chat" : "Pin chat",
@@ -649,7 +652,7 @@ export function buildThreadsPanelContent({
           renderHistory(item.id);
         },
       },
-    });
+    }, icon("pin"));
     return el("div", { class: "chat-thread-row" }, mainBtn, pinBtn);
   };
 
@@ -665,10 +668,9 @@ export function buildThreadsPanelContent({
           class: "btn sm quiet chat-add-project",
           type: "button",
           id: idPrefix + "-add-project",
-          text: "Add project",
           attrs: { "aria-haspopup": "dialog" },
           on: { click: () => onAddProject(idPrefix + "-add-project") },
-        })
+        }, icon("plus"), "Add project")
       : null,
   );
 
@@ -676,7 +678,7 @@ export function buildThreadsPanelContent({
     class: "chat-threads-list",
     attrs: { role: "group", "aria-label": "Chats" },
   });
-  const filter = threadList.length > FILTER_MIN_CHATS ? buildHistoryFilter({
+  const filter = (historyFilter || threadList.length + projectsById.size > FILTER_MIN_CHATS) ? buildHistoryFilter({
     value: historyFilter,
     onChange: onHistoryFilter,
     getRoot: () => historyRoot,
@@ -698,7 +700,18 @@ export function buildThreadsPanelContent({
         el("span", { class: "chat-sidebar-label", text: "Pinned" }),
         el("div", { class: "chat-threads-list" }, pinned.map(threadItem))));
     }
-    if (!threadList.length && !grouped) historyRoot.append(empty("No earlier chats yet"));
+    // Only show the destination, never the contents of an unsent message.
+    for (const id of draftHistory?.folders || []) {
+      const project = projectsById.get(id);
+      const name = id ? project?.name || "Unavailable project" : "No project";
+      historyRoot.append(el("button", {
+        type: "button", class: "chat-thread-item chat-draft",
+        attrs: { "data-resume-draft": id, "data-title": name, title: "Resume draft in " + name },
+        on: { click: () => onNewChatIn(id) },
+      }, el("span", { class: "chat-thread-title", text: name }),
+      el("span", { class: "chat-thread-time", text: "Draft" })));
+    }
+    if (!threadList.length && !grouped && !draftHistory?.folders.length) historyRoot.append(empty("No earlier chats yet"));
     for (const item of general) historyRoot.append(threadItem(item));
     if (grouped) {
       const projectHistory = buildProjectHistory({
@@ -715,7 +728,7 @@ export function buildThreadsPanelContent({
       historyRoot.append(folderGroup);
     }
     historyRoot.append(el("p", { class: "chat-threads-empty chat-history-nomatch",
-      hidden: true, text: "No matching chats." }));
+      hidden: true, text: "No chats or projects found." }));
     if (filter?.value) applyHistoryFilter(historyRoot, filter.value);
     if (refocusId != null) {
       const button = Array.from(historyRoot.querySelectorAll("[data-pin-thread]"))
@@ -769,7 +782,7 @@ function attentionSummaryText(runs) {
   if (held) parts.push(held === 1 ? "1 held back" : held + " held back");
   if (failed) parts.push(failed === 1 ? "1 failed" : failed + " failed");
   if (!parts.length) return "";
-  return "Runs needing attention: " + parts.join(", ") + ".";
+  return parts.join(" · ");
 }
 
 function buildAttentionStrip(runsData) {
@@ -795,8 +808,11 @@ function buildAttentionStrip(runsData) {
       { class: "attention-strip-main" },
       mark("warn"),
       el("span", { class: "attention-strip-text", text: summary }),
+      el("span", { class: "attention-strip-count",
+        text: attentionRuns.length === 1 ? "1 run needs attention" : attentionRuns.length + " runs need attention",
+        attrs: { title: summary } }),
     ),
-    el("a", { class: "link", href: "#/runs", text: "Open Runs ›" }),
+    el("a", { class: "link", href: "#/runs", text: "View runs", attrs: { "aria-label": "View runs. " + summary } }),
   );
 }
 
@@ -865,6 +881,10 @@ function approvalWhatWillHappen(card, draft, payload, dots) {
   if (kind === "wb_approval") {
     return "Approving will let the paused Workbench run continue to the next stage.";
   }
+  if (kind === "harness_tool" && payload?.plugin_engine === "claude") {
+    const name = [payload.plugin_service, payload.plugin_account].filter(Boolean).join(" · ");
+    return name || payload.summary || "Claude Code requests this tool once.";
+  }
   if (kind === "harness_tool") {
     const agent = resolveAgentName(
       (card && card.source_dot) || (payload && payload.dot_id),
@@ -889,6 +909,11 @@ function stripCommandPrefix(raw) {
 function approvalActionDetails(card, draft, payload, inline) {
   const kind = String((card && card.kind) || "").toLowerCase();
   const toolName = String((payload && payload.tool) || "").toLowerCase();
+  if (kind === "harness_tool" && payload?.plugin_engine === "claude") {
+    const detail = payload.detail || draft;
+    return detail === "{}" ? { text: "No arguments", isCommand: false, label: "" }
+      : { text: detail, isCommand: false, label: "Arguments" };
+  }
   const payloadCmd =
     payload && typeof payload.command === "string" && payload.command.trim()
       ? payload.command
@@ -2970,10 +2995,10 @@ function accountWelcome(choices, selected, choose, dismiss, busy) {
   }, el("summary", { text: "More accounts (" + (choices.length - 3) + ")" })) : null;
   const list = el("div", {
     class: "chat-start-choices",
-    attrs: { role: "group", "aria-label": "Signed-in accounts" },
+    attrs: { role: "group", "aria-label": "Available accounts" },
   });
   for (const [index, p] of choices.entries()) {
-    const name = ENGINE_FALLBACK_LABELS[p.agent];
+    const name = p.agent ? ENGINE_FALLBACK_LABELS[p.agent] : connectionSummary(p) || "API account";
     (index < 3 ? list : extra).append(el("button", {
       id: "chat-use-" + p.id, class: "chat-start-choice", type: "button", disabled: busy,
       attrs: { "aria-pressed": selected === p.id },
@@ -3181,9 +3206,8 @@ function buildFirstRunWelcome({
   return card;
 }
 
-function buildNoModelBar(lanesData, lanesUnavailable) {
-  if (lanesUnavailable || !lanesData) return null;
-  if (findReadyLane(lanesData)) return null;
+function buildNoModelBar(lanesData, lanesUnavailable, missing = false) {
+  if (!missing && (lanesUnavailable || !lanesData || findReadyLane(lanesData))) return null;
   return el(
     "div",
     {
@@ -3195,9 +3219,10 @@ function buildNoModelBar(lanesData, lanesUnavailable) {
     el(
       "span",
       { class: "chat-no-model-text" },
-      "Connect a model or check ",
-      el("a", { class: "link", href: "#/settings", text: "Settings" }),
-      ".",
+      el("a", { class: "link", href: "#/models", text: "Connect a model" }),
+      missing ? " to send a message." : " or check ",
+      missing ? null : el("a", { class: "link", href: "#/settings", text: "Settings" }),
+      missing ? null : ".",
     ),
   );
 }
@@ -3221,6 +3246,7 @@ export function renderChat(
     lanesData = null,
     lanesUnavailable = false,
     showFirstRunWelcome = false,
+    trialPractice = null,
     recommendation = null,
     machinesData = null,
     packsData = null,
@@ -3241,6 +3267,7 @@ export function renderChat(
     onOpenBringChat,
     onDraftChange,
     onSend,
+    onOpenChatWork = null,
     onStop,
     onContinue,
     retryReview = null,
@@ -3263,10 +3290,12 @@ export function renderChat(
     onHistoryFilter,
     onAddProject,
     onNewChatIn,
+    draftHistory = null,
     onProjectActions,
     onFocusProject,
     onPickNewChatProject,
     onPickThreadProject = null,
+    movingProject = "",
     onChatActions,
     // Chat mode, engine selector, multi-questions, live todo strip & quick run composer
     chatMode = "chat",
@@ -3277,6 +3306,7 @@ export function renderChat(
     chatNeedsReview = false,
     chatProfileIssue = "",
     chatProfileChecking = false,
+    chatPluginIssue = false,
     chatSendIssue = "",
     chatReviewProject = null,
     onChangeChatConnection = null,
@@ -3284,6 +3314,7 @@ export function renderChat(
     harnessSettings = null,
     onReviewPlugins = null,
     chatPluginLimit = null,
+    chatPluginOptIn = false,
     onChoosePlugins = null,
     onChangeChatMode = null,
     onChangeChatEngine = null,
@@ -3317,6 +3348,7 @@ export function renderChat(
       ? document.activeElement
       : null;
   const filterSel = prevFilter ? [prevFilter.selectionStart, prevFilter.selectionEnd] : null;
+  const openReview = root.querySelector?.("#chat-approvals[open]")?.dataset.owner;
   const openAssistant = root.querySelector?.(".chat-sidebar .chat-agent-box[open]")?.dataset.assistant;
 
   clear(root);
@@ -3351,6 +3383,7 @@ export function renderChat(
       onHistoryFilter,
       onAddProject,
       onNewChatIn,
+      draftHistory,
       onProjectActions,
       onFocusProject,
     }),
@@ -3458,15 +3491,27 @@ export function renderChat(
   const hasPendingApprovals = visibleApprovals.some((a) => a.status === "pending");
 
   if (visibleApprovals.length) {
+    // Workspace decisions stay easy to find, without burying the active
+    // conversation. Tool prompts for the current turn remain inline.
+    const pending = visibleApprovals.filter(a => a.status === "pending");
+    const count = pending.length;
+    const owner = JSON.stringify([activeDot.id, activeThreadId, Boolean(newDraft)]);
     const approvalsWrap = el(
-      "section",
+      "details",
       {
         class: "chat-approvals",
         id: "chat-approvals",
+        open: owner === openReview,
         tabindex: -1,
-        attrs: { "aria-label": "Waiting for your approval" },
+        attrs: { "data-owner": owner, "aria-label": count ? "Waiting for your approval" : "Recent decisions" },
       },
-      visibleApprovals.map((card) => buildApprovalCard(card, approvalProps)),
+      el("summary", { class: "chat-review-heading" },
+        icon("today"),
+        el("strong", { text: count === 1 ? "1 approval" : count ? count + " approvals" : "Reviewed" }),
+        el("span", { text: (pending[0] || visibleApprovals[0]).title || "Review activity" }),
+        icon("chevron")),
+      el("div", { class: "chat-review-body" },
+        visibleApprovals.map((card) => buildApprovalCard(card, approvalProps))),
     );
     view.append(approvalsWrap);
   }
@@ -3477,9 +3522,23 @@ export function renderChat(
     on: { click: handleArtifactClick },
   });
 
+  const rawEngine = String(chatEngine || harnessSettings?.chat_engine || "harness").trim().toLowerCase();
+  const agents = chatCapableAgents(harnessSettings, rawEngine);
+  const activeEngine = agents.some((a) => a.id === rawEngine) ? rawEngine : agents[0].id;
+  const selectedAgent = agents.find((a) => a.id === activeEngine) || agents[0];
+  const directAccounts = directChatAccounts(chatAccounts, activeEngine);
+  const directAccount = directAccounts.find((row) => row.id === chatProfile);
+  const native = selectedAgent.kind === "native" && !chatConnection && !chatProfile;
+  const missing = native && chatAccounts?.native_default_configured === false;
+  const configured = native && chatAccounts?.native_default_configured === true;
   const profiles = signIns(chatAccounts);
   const checked = profiles.filter(p => chatSignIn(p) && canUseChatEngine(harnessSettings, p.agent));
-  const usableAccounts = !lanesUnavailable && lanesData && !findReadyLane(lanesData) && checked.length > 0;
+  const choices = [...checked, ...directAccounts.filter(row => row.ready === true)];
+  const usableAccounts = choices.length > 0 && (missing || !findReadyLane(lanesData));
+  const practice = !loading && !error && !streaming && !msgList.length && !activeThreadId && !creatingThread &&
+    !visibleApprovals.length && !chatProfile && !chatConnection && !configured && !usableAccounts && !findReadyLane(lanesData)
+    ? trialPractice?.panel() : null;
+  if (!practice) trialPractice?.clear();
 
   if (loading && !msgList.length && !visibleApprovals.length && !streaming) {
     thread.append(skeleton(4, "conversation"));
@@ -3495,20 +3554,18 @@ export function renderChat(
     }
 
     if (!msgList.length && !streaming) {
-      const api = directChatAccounts(chatAccounts, chatEngine || "harness").find((a) => a.id === chatProfile);
-      if (showFirstRunWelcome && api?.ready) {
-        thread.append(el("section", { class: "chat-welcome chat-model-start", id: "chat-welcome" },
-          el("div", { class: "chat-start-mark", attrs: { "aria-hidden": "true" } }, icon("chat")),
-          el("h2", { class: "chat-welcome-title", text: activeProjectId ? "What should we do in this project?" : "What are we working on?" }),
-          el("p", { class: "chat-welcome-lede", text: [api.label, api.model].filter(Boolean).join(" · ") }),
-          el("div", { class: "chat-start-more" },
-            el("a", { class: "btn sm", href: activeProjectId ? "#/work/p/" + encodeURIComponent(activeProjectId) : "#/work",
-              text: activeProjectId ? "Project sessions" : "Start a project" }),
-            el("a", { class: "btn sm quiet", href: "#/plugins", text: "Add tools",
-              on: { click: () => onReviewPlugins?.(activeDot.id, chatEngine || "harness") } }),
-            el("a", { class: "btn sm quiet", href: "#/models", text: "Manage accounts" }))));
+      const api = directAccount;
+      if (practice) {
+        thread.setAttribute("role", "region");
+        thread.setAttribute("aria-label", "Try Eva offline");
+        thread.append(practice);
+      } else if (showFirstRunWelcome && api?.ready) {
+        const name = projects?.find(p => p.id === activeProjectId)?.name;
+        thread.append(el("section", { class: "chat-welcome chat-empty", id: "chat-welcome" },
+          el("h2", { class: "chat-empty-title", text: activeProjectId ? "What should we work on?" : "What can I help with?" }),
+          el("p", { class: "chat-empty-lede", text: name || "Ask a question, or take your draft into Work." })));
       } else if (showFirstRunWelcome && usableAccounts && onChangeChatConnection) {
-        thread.append(accountWelcome(checked, chatProfile,
+        thread.append(accountWelcome(choices, chatProfile,
           (id) => onChangeChatConnection(id, projectSelectControl.getValue()), onDismissWelcome, creatingThread));
       } else if (showFirstRunWelcome) {
         thread.append(
@@ -3523,30 +3580,14 @@ export function renderChat(
           }),
         );
       } else {
-        const prompts = el("div", { class: "chat-prompts" });
-        for (const [mark, label, href] of QUICK_LINKS) {
-          prompts.append(el("a", { class: "chat-prompt-btn", href }, icon(mark), label));
-        }
-        thread.append(
-          el(
-            "div",
-            { class: "chat-empty" },
-            el("p", {
-              class: "chat-empty-title",
-              text: "Ask " + agentName + " anything",
-            }),
-            el("p", {
-              class: "chat-empty-lede",
-              // Eva herself gets the one sentence that says what Chat is; other agents keep their role.
-              text:
-                (isOrchestratorDot(activeDot) ? "" : dotDescription(activeDot)) ||
-                (activeProjectId
-                  ? "Working in " + ((projects || []).find((p) => p.id === activeProjectId)?.name || "the selected project") + "."
-                  : "Ask a question or choose a project folder below."),
-            }),
-            prompts,
-          ),
-        );
+        const project = (projects || []).find(p => p.id === activeProjectId);
+        const title = project ? "What should we work on?" : "What can I help with?";
+        const sub = isOrchestratorDot(activeDot)
+          ? project ? project.name || "Project chat" : "Ask a question, or take your draft into Work."
+          : dotDescription(activeDot) || agentName;
+        thread.append(el("div", { class: "chat-empty" },
+          el("h2", { class: "chat-empty-title", text: title }),
+          el("p", { class: "chat-empty-lede", text: sub })));
       }
     }
 
@@ -3647,7 +3688,7 @@ export function renderChat(
     id: "chat-input",
     readOnly: Boolean(creatingThread),
     rows: 1,
-    placeholder: "Ask " + agentName + " anything…",
+    placeholder: missing ? "Draft a message…" : "Message " + agentName + "…",
     value: draft || "",
     attrs: { "aria-label": "Message " + agentName },
     on: {
@@ -3701,21 +3742,6 @@ export function renderChat(
         text: chatConnection ? "Review in Work" : "Send",
       });
 
-  // The account picker is available only when this agent and daemon support it.
-  const rawEngine = String(
-    chatEngine ||
-      (harnessSettings && typeof harnessSettings.chat_engine === "string"
-        ? harnessSettings.chat_engine
-        : "harness"),
-  )
-    .trim()
-    .toLowerCase();
-  const agents = chatCapableAgents(harnessSettings, rawEngine);
-  const activeEngine = agents.some((a) => a.id === rawEngine) ? rawEngine : agents[0].id;
-  const selectedAgent = agents.find((a) => a.id === activeEngine) || agents[0];
-
-  const directAccounts = directChatAccounts(chatAccounts, activeEngine);
-  const directAccount = directAccounts.find((row) => row.id === chatProfile);
   const selectedProject = chatConnection ? chatReviewProject ?? activeProjectId : activeProjectId;
   const allProjects = Array.isArray(projects) ? projects : [];
   const projectOptions = allProjects.filter(
@@ -3730,7 +3756,7 @@ export function renderChat(
     ariaLabel: "Project",
     compact: true,
     dropUp: true,
-    disabled: Boolean(streaming || creatingThread),
+    disabled: Boolean(streaming || creatingThread || movingProject || (!chatConnection && !newDraft && activeThreadId && !activeThreadObj)),
     value: selectedProject || "",
     options: projectSelectOpts,
     onChange: (nextId) => {
@@ -3753,6 +3779,7 @@ export function renderChat(
   const engineSelectOpts = [
     ...agents.map((eng) => ({
       value: eng.id,
+      shortLabel: eng.available && eng.id === "omp" ? "OMP" : "",
       disabled: !eng.available,
       label: !eng.available ? eng.label + " (unavailable)" :
         eng.kind === "cli" && !eng.ready && !chatConnection &&
@@ -3798,7 +3825,7 @@ export function renderChat(
   const vendorCapable = activeEngine === "pi" || usesSignIns(activeEngine);
   // When the native model is offline, offer a checked agent and account in
   // one choice. Never automatically redirect a message to another provider.
-  const offerAgent = !vendorCapable && selectedAgent.kind === "native" && !chatConnection && !chatProfile && usableAccounts;
+  const offerAgent = !vendorCapable && native && !configured && usableAccounts;
   if (activeEngine === "pi" || chatProfile || directAccounts.length || offerAgent || (vendorCapable && hasSignIns(chatAccounts))) {
     const id = "chat-model-connection";
     const choices = offerAgent ? checked : profiles.filter(p => p.agent === activeEngine);
@@ -3838,6 +3865,7 @@ export function renderChat(
     for (const account of directAccounts) {
       connOpts.push({
         value: account.id, group: "Chat · API connections",
+        shortLabel: account.ready ? account.label : "",
         label: [account.label, account.model].filter(Boolean).join(" · ") + (account.ready ? "" : " (check account)"),
         subtitle: "API · " + (account.provider || account.billing || activeEngine),
         disabled: !account.ready,
@@ -3890,8 +3918,10 @@ export function renderChat(
       picker.hint = note ? el("span", { id: id + "-hint",
         class: "hint model-connection-hint" + (chatProfileIssue && !chatProfileChecking ? " is-blocked" : ""),
         attrs: { "aria-live": "polite" } }, note, " ",
-        chatProfileIssue && !chatProfileChecking
+        chatPluginIssue && onChoosePlugins ? el("button", { class: "link", type: "button", text: "Review plugins",
+          on: { click: onChoosePlugins } }) : chatProfileIssue && !chatProfileChecking
           ? el("a", { class: "link", text: "Manage accounts", href: "#/models" }) : null) : null;
+      if (!picker.hint) connSelectControl.querySelector?.(".custom-select-trigger")?.removeAttribute("aria-describedby");
     }
   } else if (picker.select) {
     const rawOpts = Array.from(picker.select.options || []).map((o) => ({
@@ -3925,33 +3955,37 @@ export function renderChat(
   const modeSelectControl = onChangeChatMode
     ? customSelect({
         id: "chat-composer-mode",
-        ariaLabel: "Chat mode",
+        ariaLabel: "Mode for this conversation",
         compact: true,
         dropUp: true,
         disabled: Boolean(streaming || creatingThread),
         value: chatMode || "chat",
         options: [
-          { value: "chat", label: "Chat" },
-          { value: "plan", label: "Plan" },
-          { value: "freeform", label: "Autonomous" },
+          { value: "chat", label: "Chat", subtitle: "Questions and answers" },
+          { value: "plan", label: "Plan", subtitle: "Review before making changes" },
+          { value: "build", label: "Build", subtitle: "Edits and tools" },
+          { value: "freeform", label: "Autonomous", subtitle: "Work through a task independently" },
         ],
         onChange: (nextMode) => onChangeChatMode(nextMode),
       })
     : null;
   if (modeSelectControl) modeSelectControl.className += " chat-composer-select";
 
-  if (!chatConnection && !selectedAgent.available && !picker.hint) {
-    picker.hint = el("span", { class: "hint model-connection-hint is-blocked", text: chatProfileIssue });
+  if (!chatConnection && !picker.hint && (!selectedAgent.available || (chatProfileIssue && !missing))) {
+    picker.hint = el("span", {
+      class: "hint model-connection-hint" + (chatProfileChecking ? "" : " is-blocked"),
+      text: chatProfileIssue, attrs: { "aria-live": "polite" },
+    });
   }
   if (!chatProfile && !chatConnection && activeEngine === "omp" && !picker.hint) {
-    picker.hint = el("span", { class: "hint model-connection-hint" }, "Uses OMP’s own model, sign-in and billing. ",
+    picker.hint = el("span", { class: "hint model-connection-hint" }, "OMP sign-in and billing · ",
       el("a", { class: "link", text: "Set up OMP", href: "#/models?tab=agents" }));
   }
   const review = "Review plugin access for " + agentName + " in " + selectedAgent.label;
   const pluginsPill = onChoosePlugins && !chatConnection ? el("button", {
     class: "btn sm quiet chat-plugins-pill" + (chatPluginLimit ? " limited" : ""),
     type: "button", disabled: Boolean(streaming || creatingThread),
-    text: !chatPluginLimit ? "Plugins" : chatPluginLimit.length ? "Plugins · " + chatPluginLimit.length : "Plugins off",
+    text: chatPluginLimit?.length ? "Plugins · " + chatPluginLimit.length : chatPluginLimit || chatPluginOptIn ? "Plugins off" : "Plugins",
     attrs: { title: review, "aria-label": review, "aria-haspopup": "dialog" },
     on: { click: onChoosePlugins },
   }) : el("a", {
@@ -3966,7 +4000,7 @@ export function renderChat(
     if (streaming) return;
     const local = isSettingsCommand(input.value);
     const navigation = ["/today", "/watch-factory"].includes(input.value.trim()) && !chatConnection;
-    actionBtn.disabled = Boolean(creatingThread || (!local && !navigation && (chatProfileIssue || offerAgent))) ||
+    actionBtn.disabled = Boolean(creatingThread || movingProject || (!local && !navigation && (chatProfileIssue || offerAgent || missing))) ||
       (retryReview ? Boolean(retryReview.blocked || retryReview.checking || chatConnection || local)
         : !local && Boolean(chatConnection && (picker.blocked || !projectSelect.value)));
     actionBtn.textContent = retryReview ? (retryReview.checking ? "Checking…" : "Send again")
@@ -4018,10 +4052,18 @@ export function renderChat(
   const openWorkLink = el("a", {
     class: "btn sm quiet chat-open-work-link",
     id: "chat-open-work",
-    href: openWorkHref,
-    text: "Work →",
-    attrs: { title: "Start or inspect a live coding session in Work", "aria-label": "Open in Work" },
-  });
+    ...(movingProject ? {} : { href: openWorkHref }),
+    attrs: { title: "Review this draft as a background task", "aria-label": "Open in Work",
+      "aria-disabled": movingProject ? "true" : undefined },
+    on: { click: event => {
+      if (movingProject) { event.preventDefault(); return; }
+      // Preserve standard links for the keyboard modifier / middle-click cases.
+      if (!onOpenChatWork || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button > 0) return;
+      if (streaming || creatingThread || retryReview || (!input.value.trim() && !activeProjectId)) return;
+      event.preventDefault();
+      onOpenChatWork(input.value, projectSelectControl.getValue());
+    } },
+  }, icon("work"), el("span", { text: "Work" }));
 
   const footer = el(
     "div",
@@ -4064,12 +4106,15 @@ export function renderChat(
     input,
     el("div", { id: "chat-secret-paste-bar", class: "secret-paste-bar", hidden: true }),
     footer,
+    movingProject ? el("span", { id: "chat-move-progress", class: "hint", attrs: { role: "status" }, text: movingProject }) : null,
     chatSendIssue ? el("div", { class: "chat-send-issue", attrs: { role: "alert" }, text: chatSendIssue }) : null,
     picker.hint,
+    !chatConnection && !chatProfileIssue && activeProjectId && activeEngine === "omp"
+      ? el("span", { class: "hint chat-file-hint", text: "Chat uses project notes. Use Work for files." }) : null,
   );
 
-  const noModelBar = chatConnection || chatProfile || offerAgent || selectedAgent.kind === "cli"
-    ? null : buildNoModelBar(lanesData, lanesUnavailable);
+  const noModelBar = practice || chatConnection || chatProfile || offerAgent || configured || selectedAgent.kind === "cli"
+    ? null : buildNoModelBar(lanesData, lanesUnavailable, missing);
 
   view.append(
     el(
@@ -4079,6 +4124,22 @@ export function renderChat(
       form,
     ),
   );
+
+  if (thread.querySelector?.(".chat-empty")) {
+    const shortcuts = el("nav", { class: "chat-prompts", attrs: { "aria-label": "Shortcuts" } });
+    const first = showFirstRunWelcome && directAccount?.ready;
+    const links = first ? [
+      ["work", activeProjectId ? "Project sessions" : "Start a project", activeProjectId ? "#/work/p/" + encodeURIComponent(activeProjectId) : "#/work"],
+      ["plugins", "Add tools", "#/plugins"],
+      ["models", "Manage accounts", "#/models"],
+    ] : QUICK_LINKS;
+    for (const [mark, label, href] of links) {
+      shortcuts.append(el("a", { class: "chat-prompt-btn", href,
+        on: mark === "plugins" ? { click: () => onReviewPlugins?.(activeDot.id, chatEngine || "harness") } : null,
+      }, icon(mark), label));
+    }
+    view.append(shortcuts);
+  }
 
   if (openAssistant && openAssistant === activeDot.id) {
     const switcher = sidebar.querySelector("details.chat-agent-box");

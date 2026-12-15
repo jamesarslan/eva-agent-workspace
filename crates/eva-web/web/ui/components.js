@@ -833,6 +833,7 @@ function normalizeSelectOptions(options) {
       return {
         value: opt.value !== undefined ? String(opt.value) : String(opt.id || opt.label || ""),
         label: String(opt.label || opt.value || opt.id || ""),
+        shortLabel: opt.shortLabel ? String(opt.shortLabel) : "",
         subtitle: opt.subtitle ? String(opt.subtitle) : "",
         group: opt.group ? String(opt.group) : "",
         disabled: Boolean(opt.disabled),
@@ -919,7 +920,11 @@ export function customSelect({
 
   const syncDisplay = () => {
     const picked = opts.find((o) => o.value === current) || opts[0];
-    labelNode.textContent = picked ? picked.label : "Select…";
+    labelNode.textContent = picked ? (picked.shortLabel || picked.label) : "Select…";
+    if (picked) {
+      trigger.title = [picked.label, picked.subtitle].filter(Boolean).join(" · ");
+      trigger.setAttribute("aria-description", trigger.title);
+    }
     const builtNodes = [];
     let currentGroup = "";
     let groupEl = null;
@@ -978,6 +983,7 @@ export function customSelect({
           disabled: opt.disabled,
           attrs: {
             role: "option",
+            tabindex: "-1",
             "aria-selected": selected ? "true" : "false",
             "data-value": opt.value,
           },
@@ -1004,6 +1010,40 @@ export function customSelect({
   // At most one menu is active. Repainting an account list must not retain
   // a document listener (and the detached page) per select for the whole visit.
   const closeMenu = () => setOpen(false);
+  const focusOption = (node) => {
+    if (!node?.focus) return;
+    node.focus({ preventScroll: true });
+    if (!node.getBoundingClientRect) return;
+    const rect = node.getBoundingClientRect();
+    const box = listbox.getBoundingClientRect();
+    if (rect.top < box.top) listbox.scrollTop += rect.top - box.top;
+    if (rect.bottom > box.bottom) listbox.scrollTop += rect.bottom - box.bottom;
+  };
+  // Only measure open menus. Keep the list inside the viewport, including
+  // compact phone layouts and editors that open near the top of a dialog.
+  const placeMenu = () => {
+    if (!open || !listbox.getBoundingClientRect) return;
+    const host = root.closest("dialog[open]");
+    const frame = host?.getBoundingClientRect();
+    const top = frame?.top ?? document.getElementById("header")?.getBoundingClientRect().bottom ?? 0;
+    const barTop = document.getElementById("bottom-bar")?.getBoundingClientRect().top || window.innerHeight;
+    const bottom = frame?.bottom ?? barTop;
+    const box = root.getBoundingClientRect();
+    const roomAbove = box.top - top - 8;
+    const roomBelow = bottom - box.bottom - 8;
+    const clip = (frame?.right ?? window.innerWidth) - 6;
+    const left = (frame?.left ?? 0) + 6;
+    const menu = listbox.getBoundingClientRect();
+    const above = roomAbove < menu.height && roomBelow > roomAbove ? false
+      : roomBelow < menu.height && roomAbove > roomBelow ? true : dropUp;
+    const right = box.left + menu.width > clip && box.right - menu.width >= left
+      ? true : box.right - menu.width < left ? false : align === "right";
+    root.classList.toggle("is-drop-up", above);
+    root.classList.toggle("is-align-right", right);
+    const space = above ? roomAbove : roomBelow;
+    listbox.classList.toggle("short-list", space < menu.height && space >= 150);
+    listbox.classList.toggle("tight-list", space < menu.height && space < 150);
+  };
   const outsideClick = ev => {
     if (!root.contains || !root.contains(ev.target)) setOpen(false);
   };
@@ -1018,19 +1058,25 @@ export function customSelect({
       document.removeEventListener?.("click", outsideClick);
       if (closeActiveSelect === closeMenu) closeActiveSelect = null;
     }
-    root.className = baseRootClass + (open ? " is-open" : "");
+    // Keep classes applied by the caller, including responsive grid placement.
+    if (root.classList) root.classList.toggle("is-open", open);
+    else root.className = baseRootClass + (open ? " is-open" : "");
     trigger.setAttribute("aria-expanded", open ? "true" : "false");
     listbox.hidden = !open;
     if (open) {
-      activeIndex = Math.max(0, opts.findIndex((o) => o.value === current));
+      activeIndex = opts.findIndex(o => !o.disabled && o.value === current);
+      if (activeIndex < 0) activeIndex = opts.findIndex(o => !o.disabled);
       renderList();
+      placeMenu();
       const firstActive =
         (typeof listbox.querySelector === "function" &&
           (listbox.querySelector(".select-option.is-active") || listbox.querySelector(".select-option"))) ||
         null;
-      if (firstActive && typeof firstActive.focus === "function") {
-        firstActive.focus({ preventScroll: true });
-      }
+      focusOption(firstActive);
+    } else if (root.classList) {
+      root.classList.toggle("is-drop-up", dropUp);
+      root.classList.toggle("is-align-right", align === "right");
+      listbox.classList.remove("short-list", "tight-list");
     }
   };
 
@@ -1055,9 +1101,7 @@ export function customSelect({
         activeIndex = idx;
         renderList();
         const nodes = typeof listbox.querySelectorAll === "function" ? listbox.querySelectorAll(".select-option") : [];
-        if (nodes[activeIndex] && typeof nodes[activeIndex].focus === "function") {
-          nodes[activeIndex].focus({ preventScroll: true });
-        }
+        focusOption(nodes[activeIndex]);
         return;
       }
     }
@@ -1076,7 +1120,12 @@ export function customSelect({
   });
 
   listbox.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape") {
+    if (ev.key === "Tab") {
+      // Return to the trigger so the browser tabs to the adjacent control.
+      setOpen(false);
+      trigger.focus({ preventScroll: true });
+    } else if (ev.key === "Escape") {
+      ev.stopPropagation();
       ev.preventDefault();
       setOpen(false);
       if (typeof trigger.focus === "function") trigger.focus({ preventScroll: true });

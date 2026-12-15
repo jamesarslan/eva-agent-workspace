@@ -1,6 +1,7 @@
 //! Build the published, locked package only on an explicit installation request.
 use super::{isolate, program, run, storage, Error};
 use crate::adapter::FIRECRAWL;
+#[cfg(unix)]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;

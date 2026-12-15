@@ -535,6 +535,8 @@ pub struct NeedsYouItem {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct CreateWorkSessionRequest {
     #[serde(default)]
+    pub machine: Option<String>,
+    #[serde(default)]
     pub project_id: Option<String>,
     #[serde(default)]
     pub cwd: Option<String>,
@@ -2251,6 +2253,13 @@ impl WorkSessionManager {
         let work_level = self.current_work_level();
 
         // 1. Resolve project & saved profile defaults.
+        if req.machine.as_deref().is_some_and(|m| m != "local")
+            || req.cwd.as_deref().is_some_and(|p| crate::memory::paired_folder(p.trim()))
+        {
+            return Err(WorkSessionError::bad_request(
+                "paired_folder", "Start Work in Eva on the paired computer.",
+            ));
+        }
         let project = match req.project_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(target) => match self.resolve_project(target)? {
                 Some(p) => Some(p),
@@ -2660,7 +2669,7 @@ impl WorkSessionManager {
                 not_resumable_reason(&row),
             ));
         }
-        if !Path::new(&row.cwd).is_dir() {
+        if crate::memory::paired_folder(&row.cwd) || !Path::new(&row.cwd).is_dir() {
             return Err(WorkSessionError::conflict(
                 "not_resumable",
                 format!(
@@ -5748,6 +5757,7 @@ mod tests {
     }
 
     /// Like eva-d starting again on the same database: boot recovery, then a new manager.
+    #[cfg(unix)]
     fn restart_manager(db: &EvaDb, fake: &Path) -> Arc<WorkSessionManager> {
         recover_interrupted(db).unwrap();
         let mgr = Arc::new(WorkSessionManager::new(Arc::new(EvaConfig::default()), db.clone()));
@@ -5883,12 +5893,27 @@ done
             .collect()
     }
 
+    #[cfg(unix)]
     fn launches(dir: &Path) -> Vec<String> {
         std::fs::read_to_string(dir.join("launches.log"))
             .unwrap_or_default()
             .lines()
             .map(str::to_string)
             .collect()
+    }
+
+    #[tokio::test]
+    async fn paired_folder_and_remote_machine_never_start_local_work() {
+        let home = TestHome::new("remote");
+        let (mgr, db, project) = test_manager(&home);
+        for request in [
+            json!({"cwd": "paired-box:/home/user/demo"}),
+            json!({"project_id": project, "machine": "paired-box"}),
+        ] {
+            let result = mgr.create_session("owner", serde_json::from_value(request).unwrap()).await;
+            assert!(matches!(result, Err(WorkSessionError::BadRequest { code: "paired_folder", .. })));
+        }
+        assert_eq!(db.open_conn().unwrap().query_row("SELECT COUNT(*) FROM work_sessions", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     }
 
     fn omp_request(project_id: &str, prompt: Option<&str>) -> CreateWorkSessionRequest {
@@ -5903,6 +5928,7 @@ done
         }
     }
 
+    #[cfg(unix)]
     fn is_idle_with_reply(mgr: &WorkSessionManager, db: &EvaDb, sid: &str, replies: usize) -> bool {
         mgr.get_session(sid).map(|s| s.status == "idle").unwrap_or(false)
             && all_events(db, sid).iter().filter(|e| e.kind == "assistant_text").count() >= replies

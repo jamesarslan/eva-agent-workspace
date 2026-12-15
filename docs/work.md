@@ -10,11 +10,13 @@ Eva has three spaces. They do different jobs.
 - **Work** (`#/work`, `eva work`) is a coding tool that keeps running in a project folder. You talk to it, it reads and changes files and runs commands, and it asks you when it needs you. One project can have several sessions.
 - **Build** (`#/factories`) runs repeatable factory runs: a task goes through fixed steps, and checks prove the result before anything is kept.
 
-From a chat, **Open in Work →** opens Work at the chat's project, where you can start a session. The chat itself stays in Chat.
+When you bring a draft from Chat, Work keeps the project fixed. Check the agent, model and account before you start. For Eva Native, a shared Chat account appears as a model preset. If that model becomes unavailable, choose a replacement or refresh the form. **Back to Chat** returns to the original draft and discards edits made in the Work form.
+
+Work starts the review at **Ask for everything**. If your server lacks that option, choose access explicitly. Chat history, tool selections and approvals stay in Chat. Check the agent’s own limits below before starting.
 
 ## Check progress
 
-Press **G W** to open Work. **Working** means the agent is busy. **Ready** means it is waiting for input. A project can have several live sessions, even when none is working.
+Press **G W** to open Work. **Working** means the agent is busy. **Ready** means it is waiting for input. **Needs model** means Eva Native has no configured route for the session. A project can have several live sessions, even when none is working.
 
 ![A project list with requests, a running test and its task preview](images/work.png)
 
@@ -24,13 +26,17 @@ Use **Requests** to open the original question or approval. Filtering by status 
 
 Select **Live stats** in a live session’s preview to see its CPU, memory and any available GPU readings in [Watch factory](web.md#watch-factory). **Open in Work** returns to the selected session.
 
+Inside a session, check the project, agent and access under the title. On a small screen, open **Details** for the folder, tasks and session settings. Press Escape or choose **Close** to return.
+
 While this page is visible, Eva checks session activity every ten seconds. Use **Refresh** to check branches, local changes and project settings again. **Watch factory** also shows supported sessions that started outside Eva.
 
 ## Starting a session
 
 You need a [project](projects.md) first: the folder the tool works in.
 
-- **Web interface:** open **Work**. Each project row has a **Start** button. It starts with what you used last time in that project. The arrow next to it opens the full form: the coding tool, the preset, the trust mode, the advisor, and whether to work in a separate Git work copy.
+- In **Work**, **Start** reuses the project’s last settings. The arrow beside it opens the form to draft a task and choose the agent, model preset and account. Open **Access** to review trust modes and **Session options** for Advisor or a separate Git worktree.
+- Open **Project options** beside **Start** to change the sandbox or [folder memory](memory.md). **Memory on** appears under the project name when enabled. Turning it off keeps notes already saved.
+- If you see **Choose model** or **Choose agent**, open the form and select an available option. **Connect a model** takes you to Models. Choose **Back to Work** in the same tab to recover the folder and unsent draft, then review the model before starting. Refreshing or signing out can discard a draft. An installed agent may still need its own sign-in.
 - **Command line:**
 
   ```sh

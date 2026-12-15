@@ -15,6 +15,23 @@ pub(crate) mod linux_browsers;
 /// The shipped service catalogue JSON embedded in this crate.
 pub const DEFAULT_CATALOG_JSON: &str = include_str!("../assets/integrations_catalog.json");
 
+/// Create a prefilled app on Slack's own domain. No connection or account
+/// values are part of the link. The user reviews and installs it in Slack.
+pub fn slack_manifest_url() -> Option<String> {
+    let manifest = serde_json::json!({
+        "display_information": {"name": "Eva Reader"},
+        "features": {"bot_user": {"display_name": "Eva Reader", "always_online": false}},
+        "oauth_config": {"scopes": {"bot": [
+            "channels:history", "channels:read", "groups:history", "groups:read", "users:read"
+        ]}}
+    });
+    let mut url = Url::parse("https://api.slack.com/apps").ok()?;
+    url.query_pairs_mut()
+        .append_pair("new_app", "1")
+        .append_pair("manifest_json", &manifest.to_string());
+    Some(url.into())
+}
+
 const PROGRAMS: &[&str] = &["npx", "uvx", "docker", "python"];
 const TRANSPORTS: &[&str] = &["stdio", "http", "none"];
 const AUTHS: &[&str] = &["token", "none", "server-login"];

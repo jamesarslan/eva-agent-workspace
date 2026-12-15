@@ -1,6 +1,8 @@
 use super::*;
 
 #[cfg(unix)]
+mod host_browser;
+#[cfg(unix)]
 mod pi_device;
 
 struct Scratch {

@@ -13,6 +13,18 @@ const FAILED: &str = "OMP could not finish this plugin session. Test the shared 
 const CLI_MISSING: &str =
     "OMP Chat needs the Eva CLI installed beside eva-d to use the tools shared in Plugins.";
 
+/// Print mode and ACP both lack Work's approval loop. In particular, declining
+/// an ACP file read can make OMP read the file itself. Disable native tools at
+/// launch, before the first prompt. Only session/new can add Eva's MCP tools.
+pub(super) fn chat_args(mode: &[&str]) -> Vec<String> {
+    let mut args = mode.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+    args.extend([
+        "--no-title", "--no-prewalk", "--no-tools", "--no-extensions",
+        "--no-lsp", "--no-skills", "--no-rules", "--no-context-files",
+    ].map(str::to_owned));
+    args
+}
+
 pub(super) struct Access {
     pub policy: PluginSelection,
     pub read_only: bool,
@@ -42,8 +54,14 @@ impl Access {
             if self.read_only {
                 args.push("--read-only");
             }
-            let mut env =
-                vec![json!({"name":"EVA_HOME", "value":data_dir.to_str().ok_or(FAILED)?})];
+            // OMP can reuse a cached catalogue for the same command and env,
+            // even with shared processes off. Eva's helper must discover its
+            // own live tools before accepting a call. Keep server names stable
+            // for OMP policies, and make this launch distinct without a secret.
+            let mut env = vec![
+                json!({"name":"EVA_HOME", "value":data_dir.to_str().ok_or(FAILED)?}),
+                json!({"name":"EVA_OMP_CHAT_RUN", "value":uuid::Uuid::new_v4().simple().to_string()}),
+            ];
             if let Some((name, value)) = eva_plugins::vendor_cli::helper_profile(&account.service) {
                 env.push(json!({"name":name, "value":value}));
             }
@@ -133,14 +151,11 @@ impl Session {
         .map_err(|_| FAILED)?;
         // OMP's print mode cannot take session-local MCP servers. The model
         // profile, if selected, is already pinned on Command, outside argv.
-        *argv = vec![
-            "--mode".into(),
-            "acp".into(),
-            "--session-dir".into(),
-            session.directory.to_str().ok_or(FAILED)?.into(),
-            "--config".into(),
-            overlay.to_str().ok_or(FAILED)?.into(),
-        ];
+        *argv = chat_args(&[
+            "--mode", "acp",
+            "--session-dir", session.directory.to_str().ok_or(FAILED)?,
+            "--config", overlay.to_str().ok_or(FAILED)?,
+        ]);
         Ok(session)
     }
 
@@ -306,9 +321,21 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .all(|v| matches!(v["name"].as_str(), Some("EVA_HOME" | "PATH"))));
+            .all(|v| matches!(v["name"].as_str(), Some("EVA_HOME" | "EVA_OMP_CHAT_RUN" | "PATH"))));
+        let next = access.servers(&data, &cli).unwrap();
+        assert_eq!(servers[0]["name"], next[0]["name"]);
+        assert_eq!(servers[0]["args"], next[0]["args"]);
+        let marker = |server: &Value| {
+            server["env"].as_array().unwrap().iter()
+                .find(|var| var["name"] == "EVA_OMP_CHAT_RUN").unwrap()["value"].clone()
+        };
+        assert_ne!(marker(&servers[0]), marker(&next[0]));
         let mut session = Session::with_servers(servers, &data, &mut argv).unwrap();
         assert_eq!(&argv[..3], ["--mode", "acp", "--session-dir"]);
+        assert_eq!(&argv[6..], [
+            "--no-title", "--no-prewalk", "--no-tools", "--no-extensions",
+            "--no-lsp", "--no-skills", "--no-rules", "--no-context-files",
+        ]);
         let overlay = std::fs::read_to_string(&argv[5]).unwrap();
         assert!(overlay.contains("shared: false") && overlay.contains("startupTimeoutMs: 0"));
         assert!(!overlay.contains(&first));

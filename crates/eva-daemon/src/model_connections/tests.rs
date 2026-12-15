@@ -147,6 +147,46 @@ impl Drop for Scratch {
 }
 
 #[test]
+fn native_availability_uses_configured_routes_without_probing_them() {
+    let scratch = Scratch::new();
+    let (mut accounts, fixture) = scratch.accounts(0);
+    for (lanes, chat, work) in [
+        ("", false, false),
+        ("kind='openai'\nenabled=false", false, false),
+        ("kind='openai'\napi_key_env='MISSING_FIXTURE_KEY'", false, false),
+        ("kind='openai'\npurposes=['fast_tool']", true, false),
+        ("kind='openai'\nmodel='test'\nbase_url='http://127.0.0.1:1/v1'", true, true),
+        ("kind='cli'\nbin='fixture-only'", true, true),
+    ] {
+        let mut cfg = if lanes.is_empty() {
+            EvaConfig::default()
+        } else {
+            toml::from_str(&format!("[[lanes]]\nid='example'\n{lanes}")).unwrap()
+        };
+        cfg.resolve_lane_keys_with(|_| None, &MemoryVault::default());
+        Arc::get_mut(&mut accounts).unwrap().cfg = Arc::new(cfg);
+        let view = accounts.report().unwrap();
+        assert_eq!(view["native_default_configured"], chat, "{lanes}");
+        assert_eq!(view["native_work_configured"], work, "{lanes}");
+        assert!(!view.to_string().contains("127.0.0.1:1"));
+    }
+    Arc::get_mut(&mut accounts).unwrap().cfg = Arc::new(EvaConfig::default());
+    for (label, selected) in [("First", false), ("Second", true)] {
+        let rec = crate::local::SharedProviderRecord {
+            id: Uuid::new_v4().simple().to_string(), label: label.to_string(),
+            provider: "openai_compat".to_string(), model: "fixture".to_string(),
+            base_url: "http://127.0.0.1:1/v1".to_string(), vault_slot: String::new(),
+            reasoning_effort: String::new(), created_at: String::new(), keyless: true, enabled: true,
+        };
+        crate::local::save_shared_provider(&accounts.db, "owner", &rec, "", selected, false).unwrap();
+        let view = accounts.report().unwrap();
+        assert_eq!(view["native_work_configured"], selected);
+        assert_eq!(view["native_default_configured"], false);
+    }
+    assert_eq!(fixture.calls(), 0);
+}
+
+#[test]
 fn connection_lifecycle_stores_only_metadata_never_changes_default_and_refuses_stale_writes() {
     let scratch = Scratch::new();
     let (mut a, _) = scratch.accounts(0);

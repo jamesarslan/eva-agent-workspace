@@ -279,10 +279,14 @@ function buildPlanSection({
   onConfirmRemove,
   onRetryPlan,
 }) {
-  const wrap = el("div", { class: "pack-plan" });
+  const wrap = el("div", {
+    class: "pack-plan", id: "pack-plan-" + pack.id,
+    attrs: { "aria-busy": Boolean(planLoading) },
+  });
 
-  if (planLoading && !plan) {
-    wrap.append(skeleton(3, "setup plan"));
+  if (planLoading) {
+    // Never leave an older plan actionable while checking a different model choice.
+    wrap.append(skeleton(2, "setup plan"));
     return wrap;
   }
 
@@ -322,19 +326,7 @@ function buildPlanSection({
         ),
       );
     } else if (lm.status === "existing_server") {
-      if (lm.note || lm.address) {
-        wrap.append(
-          el(
-            "div",
-            { class: "pack-model-box" },
-            el("div", {
-              class: "pack-model-title",
-              text: "Uses the model already answering here: " + (lm.label || lm.model || lm.address || "Local server"),
-            }),
-            lm.note ? el("p", { class: "pack-model-reason", text: lm.note }) : null,
-          ),
-        );
-      }
+      if (lm.note) wrap.append(el("p", { class: "pack-model-reason", text: lm.note }));
     } else if (lm.status === "no_fit") {
       const noFitBox = el(
         "div",
@@ -371,7 +363,7 @@ function buildPlanSection({
           el("div", { class: "pack-model-title", text: "Setting up without a local model" }),
           el("p", {
             class: "pack-model-reason",
-            text: "Eva will skip the local model download and use your configured cloud or remote model instead.",
+            text: "Eva will use your configured cloud or remote model.",
           }),
           el(
             "label",
@@ -478,6 +470,7 @@ function buildPlanSection({
         }),
         el("button", {
           class: "btn sm danger",
+          id: "pack-confirm-" + pack.id,
           type: "button",
           disabled: isRemoving,
           text: isRemoving ? "Removing…" : "Confirm remove",
@@ -485,6 +478,7 @@ function buildPlanSection({
         }),
         el("button", {
           class: "btn sm",
+          id: "pack-cancel-" + pack.id,
           type: "button",
           disabled: isRemoving,
           text: "Cancel",
@@ -503,6 +497,7 @@ function buildPlanSection({
     actions.append(
       el("button", {
         class: "btn sm primary",
+        id: "pack-setup-" + pack.id,
         type: "button",
         disabled: Boolean(!plan.can_apply || hasActiveJob || isStarting || isRemoving),
         text: isStarting ? "Starting…" : setupLabel,
@@ -520,6 +515,7 @@ function buildPlanSection({
       actions.append(
         el("button", {
           class: "btn sm",
+          id: "pack-remove-" + pack.id,
           type: "button",
           disabled: Boolean(hasActiveJob || isStarting || isRemoving),
           text: "Remove",
@@ -566,11 +562,13 @@ export function renderPacks(
     onRetry,
   },
 ) {
+  const focused = root.contains(document.activeElement) ? document.activeElement : null;
+  const priorPack = focused?.closest(".pack-card");
   clear(root);
 
   const page = el(
     "div",
-    { class: "view" },
+    { class: "view packs-view" },
     el(
       "div",
       { class: "page-head" },
@@ -578,10 +576,6 @@ export function renderPacks(
         "div",
         { class: "page-head-main" },
         el("h1", { class: "title", text: "What do you want to use Eva for?", tabindex: -1 }),
-        el("p", {
-          class: "lede",
-          text: "Choose a pack to set up a matching local model, starter helpers, and suggested connections on this computer.",
-        }),
       ),
     ),
   );
@@ -634,7 +628,8 @@ export function renderPacks(
   for (const pack of packs) {
     const st = packStatusInfo(pack.status);
     const isOpen = Boolean(expandedPackIds && expandedPackIds.has(pack.id));
-    const plan = plansById[pack.id] || null;
+    const pending = Boolean(planLoadingById[pack.id]);
+    const plan = pending || planErrorsById[pack.id] ? null : plansById[pack.id] || null;
     const downloadBytes =
       plan && typeof plan.total_download_bytes === "number"
         ? plan.total_download_bytes
@@ -664,7 +659,7 @@ export function renderPacks(
     const removeResult = removeResultsById ? removeResultsById[pack.id] : null;
 
     const card = el("article", {
-      class: "panel pack-card" + (isOpen ? " is-open" : ""),
+      class: "pack-card" + (isOpen ? " is-open" : ""),
       attrs: { role: "listitem", "data-pack-id": pack.id },
     });
 
@@ -675,7 +670,9 @@ export function renderPacks(
       el(
         "div",
         { class: "pack-card-meta" },
-        el("span", { class: "pack-size-text", text: formatDownloadSize(downloadBytes) }),
+        isOpen && plan ? null : el("span", {
+          class: "pack-size-text", text: pending ? "Checking…" : downloadBytes === null ? "" : formatDownloadSize(downloadBytes),
+        }),
         el(
           "span",
           { class: "pack-state is-" + st.markState },
@@ -709,9 +706,10 @@ export function renderPacks(
           }),
           el("button", {
             class: "btn link sm pack-own-model-btn",
+            id: "pack-own-model-" + pack.id,
             type: "button",
             disabled: Boolean(
-              hasActiveJob || startingPackId === pack.id || removingPackId === pack.id,
+              pending || hasActiveJob || startingPackId || removingPackId === pack.id,
             ),
             text: "Download this pack's own model instead",
             on: {
@@ -741,6 +739,7 @@ export function renderPacks(
       );
     }
 
+    if (!isOpen && actionErrorsById[pack.id]) body.append(notice("danger", actionErrorsById[pack.id]));
     if (removeResult) {
       body.append(
         buildRemoveResultNotice(pack.name || pack.id, removeResult, () =>
@@ -756,8 +755,11 @@ export function renderPacks(
         el("button", {
           class: "btn sm",
           type: "button",
+          id: "pack-toggle-" + pack.id,
           attrs: {
             "aria-expanded": String(isOpen),
+            "aria-controls": isOpen ? "pack-plan-" + pack.id : null,
+            "aria-label": (isOpen ? "Hide plan for " : "View plan for ") + (pack.name || pack.id),
           },
           text: isOpen ? "Hide plan" : "View plan",
           on: { click: () => onTogglePack(pack.id, !isOpen) },
@@ -769,8 +771,8 @@ export function renderPacks(
       body.append(
         buildPlanSection({
           pack,
-          plan: plansById[pack.id] || null,
-          planLoading: Boolean(planLoadingById[pack.id]),
+          plan,
+          planLoading: pending,
           planError: planErrorsById[pack.id] || "",
           withoutLocalModel: Boolean(withoutLocalModelById[pack.id]),
           hasActiveJob,
@@ -794,4 +796,24 @@ export function renderPacks(
 
   page.append(grid);
   root.append(page);
+  const id = priorPack?.dataset.packId;
+  if (!id) return;
+  const toggle = document.getElementById("pack-toggle-" + id);
+  if (!toggle) return;
+  let next = document.getElementById(focused.id);
+  if (focused.id === "pack-remove-" + id) next = document.getElementById("pack-cancel-" + id);
+  if (focused.id === "pack-cancel-" + id) next = document.getElementById("pack-remove-" + id);
+  if (focused.id === "pack-no-local-" + id || focused.dataset.restoreChoice) {
+    if (planLoadingById[id]) toggle.dataset.restoreChoice = "true";
+    else next = document.getElementById("pack-no-local-" + id);
+  }
+  const target = next && !next.disabled ? next : toggle;
+  target.focus({ preventScroll: true });
+  requestAnimationFrame(() => {
+    if (target !== document.activeElement) return;
+    const plan = toggle.closest(".pack-card").querySelector(".pack-plan");
+    const justLoaded = plan && priorPack.querySelector('[aria-busy="true"]') && !planLoadingById[id];
+    if (justLoaded && target === toggle) toggle.closest(".pack-card").scrollIntoView({ block: "start" });
+    else target.scrollIntoView({ block: "nearest" });
+  });
 }

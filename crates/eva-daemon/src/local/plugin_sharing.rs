@@ -185,7 +185,7 @@ pub(super) async fn save(
         return err(
             StatusCode::BAD_REQUEST,
             "bad_request",
-            "Send the previous and new permissions for the account, OMP and Pi.",
+            "Send previous and new permissions for the account and each Chat engine.",
         );
     };
     match tokio::task::spawn_blocking(move || {
@@ -331,6 +331,8 @@ async fn plugin_sharing_batch_route_requires_owner_and_current_permissions() {
     store.allow_tool(&id, tool).unwrap();
     store.set_omp_chat_tools(&id, &[tool.into()]).unwrap();
     store.set_pi_chat_tools(&id, &[tool.into()]).unwrap();
+    store.set_codex_chat_tools(&id, &[tool.into()]).unwrap();
+    store.set_claude_chat_tools(&id, &[tool.into()]).unwrap();
     let mut cfg = crate::config::EvaConfig::default();
     cfg.server.cf_access_allowed_emails = vec!["owner@example.com".into()];
     let app: axum::Router = super::routes_with_data_dir(cfg.into(), home.path().to_owned());
@@ -369,16 +371,32 @@ async fn plugin_sharing_batch_route_requires_owner_and_current_permissions() {
             };
             (r.status(), r.into_json::<Value>().unwrap())
         };
-        let full = json!({"allowed_tools":[tool],"omp_chat_tools":[tool],"pi_chat_tools":[tool]});
-        let empty = json!({"allowed_tools":[],"omp_chat_tools":[],"pi_chat_tools":[]});
-        let revoke = json!({"expected":full,"next":empty});
-        assert_eq!(read()["pi_chat_tools"], json!([tool]));
+        let old = json!({"allowed_tools":[tool],"omp_chat_tools":[tool],"pi_chat_tools":[tool]});
+        let unchanged = json!({"expected":old,"next":old});
+        assert_eq!(post(&id, unchanged, true).0, 200);
+        let full = json!({
+            "allowed_tools":[tool],"omp_chat_tools":[tool],"pi_chat_tools":[tool],
+            "codex_chat_tools":[tool],"claude_chat_tools":[tool]
+        });
+        let empty = json!({
+            "allowed_tools":[],"omp_chat_tools":[],"pi_chat_tools":[],
+            "codex_chat_tools":[],"claude_chat_tools":[]
+        });
+        let mut revoke = json!({"expected":full,"next":empty});
+        revoke["expected"]["enabled_projects"] = json!([]);
+        let initial = read();
+        for field in ["pi_chat_tools", "codex_chat_tools", "claude_chat_tools"] {
+            assert_eq!(initial[field], json!([tool]));
+        }
         assert_eq!(post(&id, revoke.clone(), false).0, 403);
         assert_eq!(post("github", revoke.clone(), true).0, 404);
         for bad in [
             json!({"expected":full,"next":{"allowed_tools":[]}}),
             json!({"expected":full,"next":empty,"secrets":{"key":"unexpected-value"}}),
             json!({"expected":full,"next":[[],[],[]]}),
+            json!({"expected":full,"next":old}),
+            json!({"expected":old,"next":full}),
+            json!({"expected":old,"next":{"allowed_tools":[tool],"omp_chat_tools":[],"pi_chat_tools":[],"codex_chat_tools":null}}),
             json!([full, empty]),
         ] {
             let (status, error) = post(&id, bad, true);
@@ -392,10 +410,15 @@ async fn plugin_sharing_batch_route_requires_owner_and_current_permissions() {
         assert_eq!(account["needs_key"], true);
         assert_eq!(account["allowed_tools"], json!([]));
         assert_eq!(account["omp_chat_tools"], json!([]));
-        assert_eq!(account["pi_chat_tools"], json!([]));
-        assert_eq!(read()["pi_chat_tools"], json!([]));
+        let saved = read();
+        for field in ["pi_chat_tools", "codex_chat_tools", "claude_chat_tools"] {
+            assert_eq!(account[field], json!([]));
+            assert_eq!(saved[field], json!([]));
+        }
         assert_eq!(post(&id, revoke, true).0, 409);
-        let (code, error) = post(&id, json!({"expected":empty,"next":full}), true);
+        let mut restore = json!({"expected":empty,"next":full});
+        restore["expected"]["enabled_projects"] = json!([]);
+        let (code, error) = post(&id, restore, true);
         assert_eq!(code, 409);
         assert_eq!(error["code"], "conflict");
         assert!(!error.to_string().contains("token"));
@@ -553,6 +576,8 @@ async fn plugin_project_access_requires_owner_and_changes_only_one_saved_folder(
             "allowed_tools",
             "omp_chat_tools",
             "pi_chat_tools",
+            "codex_chat_tools",
+            "claude_chat_tools",
             "enabled_harnesses",
         ] {
             assert_eq!(account[field], json!([]));

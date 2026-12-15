@@ -15,7 +15,9 @@ use eva_doctor::checks::{
     check_ssh, check_ssh_kex, check_vault, probe_google_signin, GoogleSignInState, LaneKeySource,
     LaneKeySpec, NO_SIGN_IN_TOKEN_MSG,
 };
-use eva_doctor::env::{ensure_dir_writable, run_command_discard_stdout, CommandOutcome};
+#[cfg(unix)]
+use eva_doctor::env::run_command_discard_stdout;
+use eva_doctor::env::{ensure_dir_writable, CommandOutcome};
 use eva_doctor::{
     counts, first_line, local_text_with_timeout, quote_path, render, run, strip_verbatim_path,
     strip_verbatim_prefix, to_json, AgentEntry, Counts, HostEnv, Os, ProcessIdentity, RealEnv, Row,
@@ -804,11 +806,16 @@ fn test_cli_rows_and_summary() {
     let rows = check_clis(&env);
     let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(ids, vec!["agents", "git"]);
-    assert_row(&rows[0], Status::Fail, "No agent CLI", "eva setup");
+    assert_row(&rows[0], Status::Fail, "No agent CLI", "Eva Native works without an extra agent");
+    assert!(rows[0].fix.contains("First steps → Set up OMP or Pi") && !rows[0].fix.contains("eva setup"));
     assert_row(&rows[1], Status::Warn, "Git was not found.", "Install Git");
 
     env.agents = AGENTS.iter().map(|&n| uninstalled_agent(n)).collect();
     let rows = check_clis(&env);
+    for id in ["cli-omp", "cli-pi"] {
+        let row = rows.iter().find(|r| r.id == id).unwrap();
+        assert_row(row, Status::Skip, "Not installed.", "First steps → Set up OMP or Pi");
+    }
     assert_eq!(rows[rows.len() - 2].status, Status::Fail);
 }
 

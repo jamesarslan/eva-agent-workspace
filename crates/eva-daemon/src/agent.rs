@@ -349,6 +349,7 @@ pub fn run_dot_turn_with_options(
                 on_delta,
                 cancel,
                 crate::agent_cli_chat::AgentCliTurnContext {
+                    turn_id: turn_id.to_string(),
                     selected: opts.route.and_then(|route| route.selected),
                     chat_mode: opts.chat_mode,
                     local_mcp_url: opts.local_mcp_url,

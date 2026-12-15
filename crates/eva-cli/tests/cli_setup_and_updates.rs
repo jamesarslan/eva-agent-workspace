@@ -3,8 +3,10 @@
 
 mod common;
 
+#[cfg(unix)]
+use common::write_fake_executable;
 use common::{
-    accept_with_timeout, prepend_path, run_eva_cmd, wait_child_with_timeout, write_fake_executable,
+    accept_with_timeout, prepend_path, run_eva_cmd, wait_child_with_timeout,
     DEFAULT_ACCEPT_TIMEOUT, DEFAULT_CMD_TIMEOUT,
 };
 

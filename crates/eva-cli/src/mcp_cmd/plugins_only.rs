@@ -1,7 +1,7 @@
 //! One Chat engine and account per stdio server. This handler has no workspace
 //! methods, custom-server fallback, account lookup by label, or general proxy.
 
-use super::{convert_call_tool_result, CliProgramLookup};
+use super::{convert_call_tool_result, CliProgramLookup, McpServeArgs};
 use eva_mcp::server::{serve_stdio, BoxFuture, McpServerError, McpServerHandler, ServerToolResult};
 use eva_mcp::{McpClient, McpToolDef, ServerInfo};
 use eva_plugins::{tool_reads_only, AccountRecord, ChainedVault, PluginStore};
@@ -14,9 +14,15 @@ const REFUSED: &str = "Check this account’s tool permissions and Chat sharing 
 pub(super) enum Engine {
     Omp,
     Pi,
+    Codex,
+    Claude,
 }
 
 impl Engine {
+    fn scoped(self) -> bool {
+        matches!(self, Self::Codex | Self::Claude)
+    }
+
     fn accounts(
         self,
         store: &PluginStore<ChainedVault>,
@@ -24,6 +30,8 @@ impl Engine {
         match self {
             Self::Omp => store.omp_chat_accounts(),
             Self::Pi => store.pi_chat_accounts(),
+            Self::Codex => store.codex_chat_accounts(),
+            Self::Claude => store.claude_chat_accounts(),
         }
     }
 
@@ -31,6 +39,8 @@ impl Engine {
         match self {
             Self::Omp => &account.enabled.omp_chat_tools,
             Self::Pi => &account.enabled.pi_chat_tools,
+            Self::Codex => &account.enabled.codex_chat_tools,
+            Self::Claude => &account.enabled.claude_chat_tools,
         }
     }
 }
@@ -39,6 +49,7 @@ struct SharedPlugin {
     engine: Engine,
     store: PluginStore<ChainedVault>,
     account: AccountRecord,
+    project: Option<PathBuf>,
     read_only: bool,
     upstream: OnceLock<Result<Upstream, &'static str>>,
 }
@@ -55,7 +66,12 @@ impl Drop for Upstream {
 }
 
 impl SharedPlugin {
-    fn open(dir: PathBuf, id: &str, read_only: bool, engine: Engine) -> Result<Self, &'static str> {
+    fn open(
+        dir: PathBuf,
+        id: &str,
+        args: &McpServeArgs,
+        engine: Engine,
+    ) -> Result<Self, &'static str> {
         let store = PluginStore::open_default(dir).map_err(|_| REFUSED)?;
         let account = engine
             .accounts(&store)
@@ -63,11 +79,21 @@ impl SharedPlugin {
             .into_iter()
             .find(|row| row.id == id)
             .ok_or(REFUSED)?;
+        // A new grant between planning a turn and the helper's first read
+        // must not change its exposed tools, even without a read-only filter.
+        let project = args.chat_project.clone();
+        if engine.scoped()
+            && (args.chat_tools.as_ref() != Some(&engine.tools(&account).join(","))
+                || !account.allows_chat_project(project.as_deref()))
+        {
+            return Err(REFUSED);
+        }
         Ok(Self {
             engine,
             store,
+            read_only: args.read_only || (engine.scoped() && account.read_only),
+            project,
             account,
-            read_only,
             upstream: OnceLock::new(),
         })
     }
@@ -94,6 +120,14 @@ impl SharedPlugin {
             .client
             .list_tools()
             .map_err(|_| "Could not list the shared tools. Test the connection in Plugins.")?;
+        if self.engine.scoped() {
+            let mut seen = std::collections::BTreeSet::new();
+            if tools.iter().any(|tool| {
+                self.engine.tools(&self.account).contains(&tool.name) && !seen.insert(&tool.name)
+            }) {
+                return Err(REFUSED);
+            }
+        }
         server.tools = tools
             .into_iter()
             .filter(|tool| {
@@ -101,15 +135,22 @@ impl SharedPlugin {
                     && (!self.read_only || tool_reads_only(tool))
             })
             .collect();
+        // A selected server with no usable tools must fail startup. Codex
+        // otherwise treats the empty inventory as a successful connection.
+        if self.engine.scoped() && server.tools.is_empty() {
+            return Err(REFUSED);
+        }
         Ok(server)
     }
 
     // Re-check the saved account on every request. Revocations take effect
     // immediately. Additional tools need a fresh connection.
     fn unchanged(&self) -> bool {
-        self.engine
-            .accounts(&self.store)
-            .is_ok_and(|rows| rows.contains(&self.account))
+        (!self.engine.scoped() || self.account.allows_chat_project(self.project.as_deref()))
+            && self
+                .engine
+                .accounts(&self.store)
+                .is_ok_and(|rows| rows.contains(&self.account))
     }
 }
 
@@ -170,10 +211,10 @@ impl McpServerHandler for SharedPlugin {
 pub(super) fn serve(
     dir: PathBuf,
     id: &str,
-    read_only: bool,
+    args: &McpServeArgs,
     engine: Engine,
 ) -> io::Result<ExitCode> {
-    let server = SharedPlugin::open(std::path::absolute(dir)?, id, read_only, engine)
+    let server = SharedPlugin::open(std::path::absolute(dir)?, id, args, engine)
         .map_err(io::Error::other)?;
     // This dedicated process serves no workspace. Launch packages from the
     // installation directory so a project cannot supply local package files.

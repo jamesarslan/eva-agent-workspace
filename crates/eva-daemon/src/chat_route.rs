@@ -28,6 +28,9 @@ pub(crate) struct Choice {
     confirm_history: bool,
     #[serde(default)]
     plugins: Option<ChatPlugins>,
+    /// Project reviewed alongside the selected vendor accounts. "" means no project.
+    #[serde(default)]
+    expected_project_id: Option<String>,
 }
 
 /// Only catalog account IDs. No grants, tool names, URLs, paths or model input.
@@ -55,6 +58,7 @@ pub(crate) struct Route {
     implicit: bool,
     confirm_history: bool,
     plugins: Option<ChatPlugins>,
+    expected_project_id: Option<String>,
 }
 
 impl Route {
@@ -100,6 +104,7 @@ pub(crate) async fn prepare(
             profile_id: rec.connection_id(),
             confirm_history: false,
             plugins: None,
+            expected_project_id: None,
         }, engine)
     } else {
         let (Some(choice), Some(engine), Some(_), true) = (choice, engine, latest, routed) else {
@@ -134,6 +139,7 @@ pub(crate) async fn prepare(
             api: Some(Arc::new(bridge)),
             implicit,
             plugins: choice.plugins,
+            expected_project_id: choice.expected_project_id,
             confirm_history: choice.confirm_history,
         }));
     }
@@ -171,6 +177,7 @@ pub(crate) async fn prepare(
         api: None,
         implicit,
         plugins: choice.plugins,
+        expected_project_id: choice.expected_project_id,
         confirm_history: choice.confirm_history,
     }))
 }
@@ -224,6 +231,22 @@ pub(crate) fn history(
     };
     let plugins = match route.and_then(|r| r.plugins.as_ref()) {
         Some(ChatPlugins::Accounts(ids)) => {
+            // Moving a chat does not change its latest message ID. Check the
+            // reviewed folder under the same lock as the claim and any move.
+            if !ids.is_empty() && matches!(engine, ChatEngine::Codex | ChatEngine::Claude) {
+                let expected = route.and_then(|r| r.expected_project_id.as_deref());
+                let matches = if thread.is_empty() {
+                    expected.unwrap_or_default().is_empty()
+                } else {
+                    c.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM threads WHERE id=?2 AND dot_id=?1 AND COALESCE(project_id,'')=?3)",
+                        params![dot, thread, expected], |r| r.get::<_, bool>(0),
+                    ).map_err(|e| e.to_string())?
+                };
+                if !matches {
+                    return Err(CHAT_CHANGED.into());
+                }
+            }
             let mut ids = ids.clone();
             ids.sort();
             Some(ids)

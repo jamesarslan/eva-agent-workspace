@@ -30,6 +30,7 @@ use crate::router::Progress;
 
 mod omp_plugins;
 mod pi_tools;
+mod vendor_tools;
 
 /// Grace period after a CLI emits a terminal NDJSON event (`agent_end` / `result` / `turn.completed`)
 /// before tearing down any lingering worker subprocess.
@@ -91,6 +92,7 @@ impl CliAgentKind {
 /// Runtime context for running a connected CLI agent chat turn.
 #[derive(Clone, Default)]
 pub struct AgentCliTurnContext {
+    pub(crate) turn_id: String,
     pub(crate) selected: Option<Arc<crate::agent_profiles::Selected>>,
     pub chat_mode: Option<String>,
     pub local_mcp_url: Option<String>,
@@ -144,12 +146,7 @@ pub fn build_cli_command_args(
     let read_only = mode == "plan";
     match engine {
         CliAgentKind::Omp => (
-            vec![
-                "-p".to_string(),
-                "--no-session".to_string(),
-                "--mode".to_string(),
-                "json".to_string(),
-            ],
+            omp_plugins::chat_args(&["-p", "--no-session", "--mode", "json"]),
             Some(prompt.to_string()),
         ),
         CliAgentKind::Pi => (
@@ -234,7 +231,17 @@ pub fn build_cli_prompt(
         "build" => "Mode: build. Implement and verify changes cleanly in the workspace and report exact results.",
         _ => "Mode: chat. Be concise, direct, and helpful in plain language.",
     };
-    if engine == CliAgentKind::Pi {
+    if engine == CliAgentKind::Omp {
+        let task = if mode == "plan" {
+            "Plan only. Use the supplied context without taking any actions."
+        } else {
+            "Use only the tools available in this chat. Report which actions actually finished."
+        };
+        parts.push(format!(
+            "[Eva Context]\nAssistant: {} ({})\nMode: {mode}. {task}\nOMP Chat has no built-in file or shell tools. For project file access, suggest opening Work with the task and folder.",
+            dot.name, dot.role
+        ));
+    } else if engine == CliAgentKind::Pi {
         parts.push(format!(
             "[Eva Context]\nAssistant: {} ({})\n{}\nYou are in a private Pi Chat folder. You have no project file access or shell. Use only explicitly available tools.",
             dot.name, dot.role, mode_line
@@ -246,7 +253,7 @@ pub fn build_cli_prompt(
         ));
     }
 
-    if let Some(url) = local_mcp_url.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(url) = local_mcp_url.map(str::trim).filter(|s| !s.is_empty() && engine != CliAgentKind::Omp) {
         parts.push(format!(
             "Eva MCP endpoint on this server: {url} (exposes eva_ask_user, eva_todo_update, eva_send_file, eva_runs_start, eva_runs_list, eva_memory_search when configured in your CLI MCP settings)."
         ));
@@ -1349,6 +1356,7 @@ fn invoke_cli_once(
     engine: CliAgentKind,
     selected: Option<&crate::agent_profiles::Selected>,
     sharing: Option<&omp_plugins::Access>,
+    vendor: Option<&vendor_tools::Turn<'_>>,
     bin: &Path,
     ws_path: &Path,
     mode: &str,
@@ -1366,6 +1374,14 @@ fn invoke_cli_once(
         selected.bind(&mut cmd)?;
         selected.apply_model(&mut argv)?;
     }
+    let mut claude = if let Some(plugins) = vendor {
+        if is_windows_batch_script(bin) {
+            return Err("Choose a native CLI executable to use these Chat plugins.".into());
+        }
+        plugins.configure(&mut argv)?
+    } else {
+        None
+    };
     let bridge = db.chat_bridge();
     let pi_model = selected.and_then(|s| s.pi_model());
     let mut acp = if let Some(sharing) = sharing.filter(|_| engine == CliAgentKind::Omp) {
@@ -1431,6 +1447,14 @@ fn invoke_cli_once(
             return Err(reason);
         }
         acp_stdin = Some(stdin);
+    } else if let Some(session) = &claude {
+        let mut stdin = child.stdin.take().ok_or(vendor_tools::FAILED)?;
+        if let Err(reason) = session.start(&mut stdin) {
+            terminate_child(&mut child);
+            let _ = child.wait();
+            return Err(reason);
+        }
+        acp_stdin = Some(stdin);
     } else if let Some(payload) = stdin_payload {
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(payload.as_bytes());
@@ -1484,6 +1508,21 @@ fn invoke_cli_once(
             if parser.saw_terminal_event {
                 acp_stdin = None;
             }
+        } else if let Some(session) = &mut claude {
+            if parser.saw_terminal_event || parser.error.is_some() { return; }
+            let Some(stdin) = &mut acp_stdin else { return };
+            let handled = serde_json::from_str::<Value>(line)
+                .map_err(|_| vendor_tools::FAILED.to_owned())
+                .and_then(|frame| session.handle(stdin, &frame, prompt, progress, cancel));
+            match handled {
+                Ok(true) => (),
+                Ok(false) => parser.feed_line(line, progress, on_delta),
+                Err(reason) => {
+                    parser.error = Some(reason);
+                    parser.saw_terminal_event = true;
+                }
+            }
+            if parser.saw_terminal_event { acp_stdin = None; }
         } else if let Some(model) = pi_model {
             if parser.error.is_some() { return; }
             let reply = serde_json::from_str::<Value>(line).map_err(|_| ())
@@ -1585,6 +1624,11 @@ fn invoke_cli_once(
 
     if acp.is_some() && !parser.saw_terminal_event {
         return Err("OMP ended before confirming the plugin session. Check OMP and the accounts shared in Plugins.".into());
+    }
+    if vendor.is_some() && (claude.as_ref().is_some_and(|s| !s.connected())
+        || !parser.saw_terminal_event || !status.is_some_and(|s| s.success()) || parser.error.is_some())
+    {
+        return Err(vendor_tools::FAILED.into());
     }
 
     if let Some(b) = bridge {
@@ -1725,7 +1769,8 @@ pub fn run_agent_cli_turn(
         engine,
         &mode,
         &ws_path,
-        ctx.local_mcp_url.as_deref().filter(|_| engine != CliAgentKind::Pi && db.chat_bridge().is_none() && db.chat_plugins().is_none()),
+        ctx.local_mcp_url.as_deref().filter(|_| !matches!(engine, CliAgentKind::Pi | CliAgentKind::Codex | CliAgentKind::Claude)
+            && db.chat_bridge().is_none() && db.chat_plugins().is_none()),
         &recent_history,
         request,
     );
@@ -1734,18 +1779,25 @@ pub fn run_agent_cli_turn(
         Some(block) => format!("{block}\n\n{prompt}"),
         None => prompt,
     };
+    use crate::policy::CapabilityLevel;
+    let cap = CapabilityLevel::from_str_lossy(&dot.capability);
+    let read_only = matches!(cap, CapabilityLevel::ReadOnly | CapabilityLevel::DraftOnly)
+        || work_level == eva_worklevel::WorkLevel::Safe;
+    let vendor = vendor_tools::Turn {
+        db, dot: dot_id, thread: thread_id, id: &ctx.turn_id, engine,
+        profile: ctx.selected.as_deref().map(|account| account.id()),
+        timeout: Duration::from_secs(cfg.chat.approval_wait_secs.clamp(1, DEFAULT_CLI_TURN_TIMEOUT.as_secs())),
+        project: project.as_ref(), read_only, accounts: Vec::new(),
+    }.select(cfg.plugins_for_agent(dot_id, cap), &mode)?;
     let sharing = (matches!(engine, CliAgentKind::Omp | CliAgentKind::Pi) && ctx.selected.is_none() && mode != "plan"
         && !project.as_ref().is_some_and(|p| p.sandbox_enabled)).then(|| {
-        use crate::policy::CapabilityLevel;
-        let cap = CapabilityLevel::from_str_lossy(&dot.capability);
         omp_plugins::Access {
             policy: cfg.plugins_for_agent(dot_id, cap).within(db.chat_plugins()),
-            read_only: matches!(cap, CapabilityLevel::ReadOnly | CapabilityLevel::DraftOnly)
-                || work_level == eva_worklevel::WorkLevel::Safe,
+            read_only,
         }
     });
     let mut outcome = invoke_cli_once(
-        db, engine, ctx.selected.as_deref(), sharing.as_ref(), &bin, &ws_path, &mode, work_level, &prompt, progress, on_delta, cancel,
+        db, engine, ctx.selected.as_deref(), sharing.as_ref(), vendor.as_ref(), &bin, &ws_path, &mode, work_level, &prompt, progress, on_delta, cancel,
     )?;
 
     if outcome.cancelled {
@@ -1802,6 +1854,7 @@ pub fn run_agent_cli_turn(
                         engine,
                         ctx.selected.as_deref(),
                         sharing.as_ref(),
+                        vendor.as_ref(),
                         &bin,
                         &ws_path,
                         &mode,
@@ -1812,7 +1865,7 @@ pub fn run_agent_cli_turn(
                         cancel,
                     );
                     if let Err(e) = &follow_up {
-                        if ctx.selected.is_some() || db.chat_bridge().is_some() { return Err(e.clone()); }
+                        if ctx.selected.is_some() || db.chat_bridge().is_some() || vendor.is_some() { return Err(e.clone()); }
                     }
                     if let Ok(next) = follow_up {
                         if !next.answer.trim().is_empty() {
@@ -1965,6 +2018,39 @@ mod tests {
     }
 
     #[test]
+    fn omp_chat_disables_native_tools_in_every_mode_and_at_every_level() {
+        let dot = DotProfile {
+            id: "demo".into(), name: "Demo".into(), role: "Coder".into(),
+            capability: "worktree_write".into(), model_tier: "tier0_local_gpu".into(),
+            instructions: String::new(), schedule_cron: String::new(), enabled: true,
+            updated_at: String::new(),
+        };
+        let folder = Path::new("demo-application");
+        for mode in ["plan", "chat", "freeform", "build"] {
+            for level in eva_worklevel::WorkLevel::ALL {
+                let (args, stdin) = build_cli_command_args(
+                    CliAgentKind::Omp, Path::new("omp"), mode, level, "hello",
+                );
+                assert_eq!(stdin.as_deref(), Some("hello"));
+                assert_eq!(args, [
+                    "-p", "--no-session", "--mode", "json", "--no-title", "--no-prewalk",
+                    "--no-tools", "--no-extensions", "--no-lsp", "--no-skills",
+                    "--no-rules", "--no-context-files",
+                ]);
+            }
+            let request = build_cli_prompt(
+                &dot, CliAgentKind::Omp, mode, folder, Some("local-endpoint"), &[], "Review this",
+            );
+            assert!(!request.contains("demo-application"));
+            assert!(!request.contains("local-endpoint"));
+            assert!(!request.contains("eva_send_file"));
+            assert!(request.contains("no built-in file or shell tools"));
+            assert!(request.contains("opening Work"));
+            assert_eq!(request.contains("Plan only"), mode == "plan");
+        }
+    }
+
+    #[test]
     fn parses_omp_ndjson_streaming_tools_and_html_ask_questions() {
         let ndjson = concat!(
             r#"{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"hmm"}}"#, "\n",
@@ -2084,7 +2170,7 @@ mod tests {
         };
         let prompt = build_cli_prompt(
             &dot,
-            CliAgentKind::Omp,
+            CliAgentKind::Agy,
             "freeform",
             Path::new("/tmp/ws"),
             Some("http://127.0.0.1:4310/api/local/mcp"),

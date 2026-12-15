@@ -1,7 +1,7 @@
-//! Compare all three saved permissions before changing any of them.
+//! Compare all saved permissions before changing any of them.
 use super::{
-    is_valid_tool_name, now_utc, valid_pi_chat_names, AccountRecord, Error, PluginStore, Vault,
-    INVALID_PI_NAMES,
+    is_valid_tool_name, now_utc, valid_pi_chat_names, validate_cli_names, AccountRecord, Error,
+    PluginStore, Vault, INVALID_PI_NAMES,
 };
 use serde::Deserialize;
 use std::collections::BTreeSet;
@@ -15,10 +15,29 @@ pub struct ToolSharing {
     pub allowed_tools: Vec<String>,
     pub omp_chat_tools: Vec<String>,
     pub pi_chat_tools: Vec<String>,
+    /// Older clients omit these from both snapshots. Explicit null is invalid.
+    #[serde(default, deserialize_with = "present")]
+    pub codex_chat_tools: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present")]
+    pub claude_chat_tools: Option<Vec<String>>,
+    /// Only accepted on the previous snapshot, never a project edit.
+    #[serde(default, deserialize_with = "present")]
+    pub enabled_projects: Option<Vec<String>>,
+}
+
+fn present<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Vec<String>>, D::Error> {
+    Vec::deserialize(input).map(Some)
 }
 
 impl ToolSharing {
     fn normalize(&mut self) -> Result<(), Error> {
+        for names in [&mut self.codex_chat_tools, &mut self.claude_chat_tools]
+            .into_iter()
+            .flatten()
+        {
+            names.sort_unstable();
+            validate_cli_names(names)?;
+        }
         for names in [
             &mut self.allowed_tools,
             &mut self.omp_chat_tools,
@@ -40,6 +59,8 @@ impl ToolSharing {
         self.allowed_tools == account.allowed_tools
             && self.omp_chat_tools == account.enabled.omp_chat_tools
             && self.pi_chat_tools == account.enabled.pi_chat_tools
+            && self.codex_chat_tools.as_ref() == Some(&account.enabled.codex_chat_tools)
+            && self.claude_chat_tools.as_ref() == Some(&account.enabled.claude_chat_tools)
     }
 
     fn additions<'a>(&'a self, old: &Self) -> Result<BTreeSet<&'a str>, Error> {
@@ -47,6 +68,8 @@ impl ToolSharing {
             .omp_chat_tools
             .iter()
             .chain(&self.pi_chat_tools)
+            .chain(self.codex_chat_tools.iter().flatten())
+            .chain(self.claude_chat_tools.iter().flatten())
             .any(|name| self.allowed_tools.binary_search(name).is_err())
         {
             return Err(Error::validation(
@@ -61,7 +84,18 @@ impl ToolSharing {
             (&self.allowed_tools, &old.allowed_tools),
             (&self.omp_chat_tools, &old.omp_chat_tools),
             (&self.pi_chat_tools, &old.pi_chat_tools),
-        ] {
+        ]
+        .into_iter()
+        .chain(
+            self.codex_chat_tools
+                .as_ref()
+                .zip(old.codex_chat_tools.as_ref()),
+        )
+        .chain(
+            self.claude_chat_tools
+                .as_ref()
+                .zip(old.claude_chat_tools.as_ref()),
+        ) {
             for name in next {
                 if previous.binary_search(name).is_err() {
                     if name.contains(['*', '?', '[', ']']) {
@@ -94,6 +128,47 @@ impl<V: Vault> PluginStore<V> {
             .accounts
             .remove(id)
             .ok_or_else(Error::no_account)?;
+        if next.enabled_projects.is_some() {
+            return Err(Error::validation(
+                "Use the existing project list only in the previous permissions.",
+            ));
+        }
+        let mut adds_scoped_tool = false;
+        for (old, new, current) in [
+            (
+                &mut expected.codex_chat_tools,
+                &mut next.codex_chat_tools,
+                &original.enabled.codex_chat_tools,
+            ),
+            (
+                &mut expected.claude_chat_tools,
+                &mut next.claude_chat_tools,
+                &original.enabled.claude_chat_tools,
+            ),
+        ] {
+            if old.is_some() != new.is_some() {
+                return Err(Error::validation(
+                    "Send both previous and new permissions for each Chat engine.",
+                ));
+            }
+            if let Some(names) = new.as_ref() {
+                adds_scoped_tool |= names
+                    .iter()
+                    .any(|name| current.binary_search(name).is_err());
+            } else {
+                *old = Some(current.clone());
+                *new = Some(current.clone());
+            }
+        }
+        // A stale tab must not turn a folder-limited approval into global access.
+        if let Some(mut projects) = expected.enabled_projects.take() {
+            projects.sort_unstable();
+            if projects.iter().ne(original.enabled.projects.keys()) {
+                return Err(Error::conflict(STALE));
+            }
+        } else if adds_scoped_tool {
+            return Err(Error::conflict(STALE));
+        }
         if !expected.matches(&original) {
             return Err(Error::conflict(STALE));
         }
@@ -132,6 +207,12 @@ impl<V: Vault> PluginStore<V> {
         record.allowed_tools = next.allowed_tools;
         record.enabled.omp_chat_tools = next.omp_chat_tools;
         record.enabled.pi_chat_tools = next.pi_chat_tools;
+        if let Some(tools) = next.codex_chat_tools {
+            record.enabled.codex_chat_tools = tools;
+        }
+        if let Some(tools) = next.claude_chat_tools {
+            record.enabled.claude_chat_tools = tools;
+        }
         record.updated = now_utc();
         self.write_store_atomic(&store)
     }

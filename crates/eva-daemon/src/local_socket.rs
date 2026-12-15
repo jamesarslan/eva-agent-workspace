@@ -220,7 +220,7 @@ pub fn verify_owner_only(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), test))]
 pub fn verify_owner_only(_path: &Path) -> Result<(), String> {
     Err("local Unix socket is not supported on this platform".into())
 }
@@ -379,6 +379,7 @@ pub fn http_over_socket(
     Err("local Unix socket is not supported on this platform".into())
 }
 
+#[cfg(any(unix, test))]
 pub fn parse_response(raw: &[u8]) -> Result<(u16, String), String> {
     let split = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or("incomplete answer")?;
     let head = String::from_utf8_lossy(&raw[..split]).to_string();
@@ -662,5 +663,6 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("eva-sock-win-{}", uuid::Uuid::new_v4().simple()));
         let path = dir.join("run").join("eva.sock");
         assert!(bind(&path).expect("non-unix bind is a no-op").is_none());
+        assert!(verify_owner_only(&path).is_err());
     }
 }

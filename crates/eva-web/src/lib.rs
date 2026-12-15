@@ -103,6 +103,27 @@ const ASSETS: &[(&str, Asset)] = &[
         },
     ),
     (
+        "css/models.css",
+        Asset {
+            bytes: include_bytes!("../web/css/models.css"),
+            content_type: "text/css; charset=utf-8",
+        },
+    ),
+    (
+        "css/first-steps.css",
+        Asset {
+            bytes: include_bytes!("../web/css/first-steps.css"),
+            content_type: "text/css; charset=utf-8",
+        },
+    ),
+    (
+        "css/plugins.css",
+        Asset {
+            bytes: include_bytes!("../web/css/plugins.css"),
+            content_type: "text/css; charset=utf-8",
+        },
+    ),
+    (
         "css/local.css",
         Asset {
             bytes: include_bytes!("../web/css/local.css"),
@@ -169,6 +190,13 @@ const ASSETS: &[(&str, Asset)] = &[
         "css/watch.css",
         Asset {
             bytes: include_bytes!("../web/css/watch.css"),
+            content_type: "text/css; charset=utf-8",
+        },
+    ),
+    (
+        "css/settings-hub.css",
+        Asset {
+            bytes: include_bytes!("../web/css/settings-hub.css"),
             content_type: "text/css; charset=utf-8",
         },
     ),
@@ -264,6 +292,13 @@ const ASSETS: &[(&str, Asset)] = &[
         },
     ),
     (
+        "ui/agent-setup.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/agent-setup.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
         "ui/agent-profiles.js",
         Asset {
             bytes: include_bytes!("../web/ui/agent-profiles.js"),
@@ -323,6 +358,13 @@ const ASSETS: &[(&str, Asset)] = &[
         "ui/plugin-setup.js",
         Asset {
             bytes: include_bytes!("../web/ui/plugin-setup.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/plugin-start.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/plugin-start.js"),
             content_type: "application/javascript; charset=utf-8",
         },
     ),
@@ -435,6 +477,20 @@ const ASSETS: &[(&str, Asset)] = &[
         "ui/folder-picker.js",
         Asset {
             bytes: include_bytes!("../web/ui/folder-picker.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/memory-remote.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/memory-remote.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/trial-chat.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/trial-chat.js"),
             content_type: "application/javascript; charset=utf-8",
         },
     ),

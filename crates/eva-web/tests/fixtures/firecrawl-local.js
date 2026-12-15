@@ -46,7 +46,9 @@
     if (get("setup")) return "unsupported install shortcut";
     row().querySelector("summary").click();
     await wait(() => row()?.querySelector('[data-plugin-alternative="firecrawl-free"]'), "hosted option");
-    if (get("account-form") || row().textContent.includes("Needs unsupported") || !checkFit()) return "unsupported install";
+    if (get("account-form")) return "offered unsupported install";
+    if (row().textContent.includes("Needs unsupported")) return "missing platform explanation";
+    if (!checkFit()) return "unsupported guide overflow";
     location.hash = "#/settings";
     await wait(() => !row(), "settings");
     Object.assign(setup, { host_os: "linux", installable: true, launcher: "cargo",

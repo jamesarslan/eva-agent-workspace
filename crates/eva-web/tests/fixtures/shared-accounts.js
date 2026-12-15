@@ -1,5 +1,5 @@
-// Two saved providers, one switch. Exercise preview's real state instead of
-// injecting account rows after each write. No provider requests are expected.
+// The API accounts use real preview state. One synthetic agent sign-in
+// exercises the replacement review without contacting any provider.
 (async () => {
   const expect = (ok, message) => { if (!ok) throw new Error(message); };
   const wait = async (probe, label) => {
@@ -68,6 +68,42 @@
       ["PUT", "/api/local/model-router/default"], ["DELETE", "/api/local/model-router/provider/studio-router"],
     ]) && !external.length, "extra requests");
     expect(document.documentElement.scrollWidth <= innerWidth + 1, "account row overflows");
+
+    // A vendor default and an API connection live in different sections of
+    // the same list. Both sections must reflect an approved replacement.
+    location.hash = "#/settings";
+    await wait(() => !row(other), "left accounts");
+    const agent = {
+      id: "vp_" + "1".repeat(32), agent: "codex", label: "Editorial", state: "ready",
+      existing: false, installed: true, ready: true, preferred: true, in_use: false,
+    };
+    const previous = window.fetch;
+    window.fetch = async (input, options) => {
+      const path = new URL(input, location.href).pathname;
+      const response = await previous(input, options);
+      if (path === "/api/local/model-router/default" && options?.method === "PUT") {
+        expect(JSON.parse(options.body).expected_preferred === agent.id, "unreviewed sign-in");
+        if (response.ok) agent.preferred = false;
+      }
+      if (path === "/api/local/model-router" && agent.preferred) {
+        return Response.json({ ...await response.json(), active_default: { ...agent, kind: "vendor_profile" } });
+      }
+      if (path === "/api/local/model-connections") {
+        return Response.json({ ...await response.json(), vendor_profiles: [agent] });
+      }
+      return response;
+    };
+    location.hash = "#/models";
+    const signIn = () => row("Codex · Editorial");
+    await wait(() => action(signIn(), "Clear default") && action(row(other), "Make default"), "preferred sign-in");
+    action(row(other), "Make default").click();
+    const review = document.querySelector("#shared-default-confirm");
+    expect(review && review.innerText.includes(agent.label) && writes.length === 2, "missing default review");
+    action(review, "Use " + other).click();
+    await wait(() => row(other)?.textContent.includes("Default") && action(signIn(), "Make default"), "sign-in refresh");
+    expect(!action(signIn(), "Clear default") && document.querySelectorAll(".model-account-row.is-default").length === 1,
+      "stale sign-in default");
+    expect(writes.length === 3 && !external.length, "unexpected account change");
     return "ok";
   } finally { window.fetch = original; }
 })()

@@ -155,6 +155,44 @@ fn windows_npx_setup_requires_a_complete_installation_in_one_directory() {
 }
 
 #[test]
+fn slack_template_and_read_only_launch_use_only_the_reviewed_permissions() {
+    let url = eva_plugins::catalog::slack_manifest_url().unwrap();
+    let url = url::Url::parse(&url).unwrap();
+    assert_eq!(url.origin().ascii_serialization(), "https://api.slack.com");
+    assert_eq!(url.path(), "/apps");
+    let query: Vec<_> = url.query_pairs().collect();
+    assert_eq!(query.len(), 2);
+    assert_eq!(query[0], ("new_app".into(), "1".into()));
+    assert_eq!(query[1].0, "manifest_json");
+    let manifest: serde_json::Value = serde_json::from_str(&query[1].1).unwrap();
+    assert_eq!(manifest["oauth_config"], json!({"scopes":{"bot":[
+        "channels:history","channels:read","groups:history","groups:read","users:read"
+    ]}}));
+    assert!(manifest["features"]["bot_user"]["display_name"].is_string());
+    let tmp = TempDir::new().unwrap();
+    let store = PluginStore::with_default_catalog(tmp.path(), MemoryVault::new()).unwrap();
+    let token = "demo-slack-app-value-123456";
+    let account = store
+        .save_unassigned_account("slack", "Team", &map(&[]), &map(&[("bot_token", token)]))
+        .unwrap();
+    assert!(account.read_only);
+    assert!(account.allowed_tools.is_empty());
+    let cfg = store
+        .mcp_config(&account.id, &FakeProgramLookup::new(&["node", "npx"]))
+        .unwrap();
+    let TransportConfig::Stdio { args, env, secret_env, .. } = cfg.transport else {
+        panic!("expected local Slack adapter");
+    };
+    assert!(env.is_empty());
+    assert_eq!(secret_env.len(), 1);
+    assert_eq!(secret_env["SLACK_MCP_XOXB_TOKEN"], SecretValue::new(token));
+    assert_eq!(args, [
+        "-y", "slack-mcp-server@1.3.0", "--transport", "stdio", "--no-cache",
+        "--enabled-tools", "channels_me,conversations_history,conversations_replies",
+    ]);
+}
+
+#[test]
 fn browser_plugins_launch_with_isolated_profiles() {
     let tmp = TempDir::new().unwrap();
     let store = PluginStore::with_default_catalog(tmp.path(), CountingVault::new()).unwrap();

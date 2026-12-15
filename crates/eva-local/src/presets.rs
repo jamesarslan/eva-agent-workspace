@@ -12,12 +12,14 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::sandbox::{detect_sandbox_backend, SandboxStatus};
+
+pub use eva_doctor::env::AgentSearch;
 
 /// One OMP preset discovered from `~/.omp/agent/config.yml` (strictly non-secret fields).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -625,6 +627,14 @@ fn gcloud_adc_exists(home: Option<&Path>) -> bool {
 
 /// Find a CLI binary in PATH or standard user bin directories (`~/.local/bin`, `~/.cargo/bin`, `~/.bun/bin`).
 pub fn resolve_binary(name: &str, home: Option<&Path>) -> Option<PathBuf> {
+    if matches!(name, "omp" | "pi") {
+        return AgentSearch {
+            windows: cfg!(windows),
+            requested: env::var(format!("WB_{}_BIN", name.to_ascii_uppercase())).ok().as_deref(),
+            path: env::var_os("PATH").as_deref(),
+            home,
+        }.resolve(name);
+    }
     let candidates: Vec<String> = if cfg!(windows) {
         vec![
             name.to_string(),
@@ -664,23 +674,79 @@ pub fn resolve_binary(name: &str, home: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
-fn run_cli_capture(bin: &Path, args: &[&str]) -> String {
-    Command::new(bin)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .ok()
-        .map(|o| {
-            let mut combined = String::from_utf8_lossy(&o.stdout).into_owned();
-            if !o.stderr.is_empty() {
-                if !combined.is_empty() {
-                    combined.push('\n');
-                }
-                combined.push_str(&String::from_utf8_lossy(&o.stderr));
+fn omp_flags(bin: &Path) -> OmpCapabilities {
+    use eva_doctor::{HostEnv, RealEnv};
+    // Both checks can take seconds on a cold Windows launch. Reuse Doctor's
+    // timeout, output limit and hidden console for each short-lived process.
+    let read = |arg| {
+        let Some(path) = bin.to_str() else { return String::new() };
+        match RealEnv.run(&[path, arg], Duration::from_secs(5)) {
+            (Some(0), text) => text,
+            _ => String::new(),
+        }
+    };
+    std::thread::scope(|s| {
+        let version = s.spawn(|| read("--version"));
+        let help = read("--help");
+        parse_omp_capabilities(true, &version.join().unwrap_or_default(), &help, None)
+    })
+}
+
+#[derive(Debug)]
+pub(super) struct OmpProbe {
+    path: PathBuf,
+    modified: SystemTime,
+    bytes: u64,
+    flags: OmpCapabilities,
+}
+
+impl crate::LocalCache {
+    // One slot per cache. Keep only the parsed binary capabilities. Never
+    // cache help output, user presets, account state or launch permissions.
+    fn omp_flags(
+        &self,
+        bin: Option<&Path>,
+        fresh: bool,
+        probe: impl FnOnce(&Path) -> OmpCapabilities,
+    ) -> OmpCapabilities {
+        let started = Instant::now();
+        // Hold only this probe's lock, so concurrent setup requests share
+        // one pair of child processes without blocking other local checks.
+        let mut slot = self.omp.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(path) = bin else {
+            *slot = None;
+            return OmpCapabilities::default();
+        };
+        let stamp = || {
+            let m = fs::metadata(path).ok()?;
+            Some((m.modified().ok()?, m.len()))
+        };
+        let before = stamp();
+        if let Some(entry) = slot.as_ref() {
+            let saved = &entry.value;
+            if (!fresh || entry.stored_at >= started)
+                && entry.stored_at.elapsed() < self.ttl
+                && path == saved.path
+                && before == Some((saved.modified, saved.bytes))
+            {
+                return saved.flags.clone();
             }
-            combined
-        })
-        .unwrap_or_default()
+        }
+        let flags = probe(path);
+        *slot = before.filter(|_| before == stamp()).map(|(modified, bytes)| crate::TimedEntry {
+            stored_at: Instant::now(),
+            value: OmpProbe { path: path.to_owned(), modified, bytes, flags: flags.clone() },
+        });
+        flags
+    }
+}
+
+fn with_omp_config(mut flags: OmpCapabilities, path: Option<&Path>) -> OmpCapabilities {
+    if let Some(text) = path.and_then(|p| fs::read_to_string(p).ok()) {
+        flags.config_found = true;
+        flags.presets = parse_omp_presets(&text);
+    }
+    flags
 }
 
 /// Probe the installed `omp` binary (if present) and read its non-secret preset definitions.
@@ -688,13 +754,7 @@ pub fn probe_omp_capabilities(
     omp_bin: Option<&Path>,
     config_path: Option<&Path>,
 ) -> OmpCapabilities {
-    let config_text = config_path.and_then(|p| fs::read_to_string(p).ok());
-    let Some(bin) = omp_bin else {
-        return parse_omp_capabilities(false, "", "", config_text.as_deref());
-    };
-    let ver = run_cli_capture(bin, &["--version"]);
-    let help = run_cli_capture(bin, &["--help"]);
-    parse_omp_capabilities(true, &ver, &help, config_text.as_deref())
+    with_omp_config(omp_bin.map(omp_flags).unwrap_or_default(), config_path)
 }
 
 /// Build the unified [`PresetsReport`] from pre-probed components (pure and fully testable).
@@ -860,13 +920,28 @@ pub fn build_presets_report(
 
 /// Discover all coding harness presets, capabilities, and OS sandbox status on this computer.
 pub fn discover_presets() -> PresetsReport {
-    let home = crate::default_home_dir();
-    let omp_bin = resolve_binary("omp", home.as_deref());
-    let omp_cfg = default_omp_config_path();
-    let omp = probe_omp_capabilities(omp_bin.as_deref(), omp_cfg.as_deref());
+    discover_presets_with_refresh(false)
+}
 
-    let fh_installed = resolve_binary("freehand", home.as_deref()).is_some();
-    let adc = gcloud_adc_exists(home.as_deref());
+/// Recheck the executable on every call. A forced refresh also reruns the
+/// OMP version and help checks even when the binary has not changed.
+pub fn discover_presets_with_refresh(fresh: bool) -> PresetsReport {
+    let home = crate::default_home_dir();
+    discover_presets_with_resolver(fresh, |name| resolve_binary(name, home.as_deref()))
+}
+
+/// Let the Work host apply the same binary overrides it uses at launch.
+pub fn discover_presets_with_resolver(
+    fresh: bool,
+    resolve: impl Fn(&str) -> Option<PathBuf>,
+) -> PresetsReport {
+    let omp_bin = resolve("omp");
+    let omp_cfg = default_omp_config_path();
+    let flags = crate::default_cache().omp_flags(omp_bin.as_deref(), fresh, omp_flags);
+    let omp = with_omp_config(flags, omp_cfg.as_deref());
+
+    let fh_installed = resolve("freehand").is_some();
+    let adc = gcloud_adc_exists(crate::default_home_dir().as_deref());
     let freehand = match default_freehand_home() {
         Some(fh_home) => inspect_freehand_presets(&fh_home, fh_installed, adc),
         None => FreehandPresetsInfo {
@@ -878,8 +953,8 @@ pub fn discover_presets() -> PresetsReport {
         },
     };
 
-    let claude_installed = resolve_binary("claude", home.as_deref()).is_some();
-    let codex_installed = resolve_binary("codex", home.as_deref()).is_some();
+    let claude_installed = resolve("claude").is_some();
+    let codex_installed = resolve("codex").is_some();
     let sandbox = detect_sandbox_backend();
 
     build_presets_report(
@@ -963,6 +1038,53 @@ otherSection:
         assert!(caps.supports_session_id);
         assert!(caps.config_found);
         assert_eq!(caps.presets.len(), 1);
+    }
+
+    #[test]
+    fn omp_cache_shares_binary_checks_but_always_reads_current_presets() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let root = env::temp_dir().join(format!("eva-probe-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let bin = root.join("omp");
+        let cfg = root.join("config.yml");
+        fs::write(&bin, "first").unwrap();
+        let cache = crate::LocalCache::with_ttl(Duration::from_secs(300));
+        let count = AtomicUsize::new(0);
+        let probe = |_: &Path| {
+            count.fetch_add(1, Ordering::SeqCst);
+            parse_omp_capabilities(true, "1.0", "--mode rpc --preset", None)
+        };
+        let read = || with_omp_config(cache.omp_flags(Some(&bin), false, probe), Some(&cfg));
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| assert!(read().supports_rpc));
+            }
+        });
+        fs::write(&cfg, "modelPresets:\n  demo:\n    defaultThinkingLevel: low\n").unwrap();
+        assert_eq!(read().presets[0].name, "demo");
+        fs::remove_file(&cfg).unwrap();
+        assert!(read().presets.is_empty());
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        cache.omp_flags(Some(&bin), true, probe);
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        fs::write(&bin, "replacement").unwrap();
+        read();
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+        assert!(!cache.omp_flags(None, false, probe).installed);
+        read();
+        assert_eq!(count.load(Ordering::SeqCst), 4);
+        // Never keep a result if the binary changed while we were checking.
+        cache.omp_flags(Some(&bin), true, |path| {
+            fs::write(path, "changed while probing").unwrap();
+            OmpCapabilities::default()
+        });
+        assert!(read().installed);
+        assert_eq!(count.load(Ordering::SeqCst), 5);
+        let expired = crate::LocalCache::with_ttl(Duration::ZERO);
+        expired.omp_flags(Some(&bin), false, probe);
+        expired.omp_flags(Some(&bin), false, probe);
+        assert_eq!(count.load(Ordering::SeqCst), 7);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

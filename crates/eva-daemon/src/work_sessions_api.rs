@@ -203,11 +203,23 @@ fn eva_model_presets(cfg: &EvaConfig) -> Vec<eva_local::presets::HarnessPreset> 
 ///
 /// The harness report plus `trust_modes`: each trust mode with its label, a one-line
 /// description and whether this computer's work level allows it.
-async fn api_presets(State(st): State<WorkSessionsApiState>, headers: HeaderMap) -> Response {
+async fn api_presets(
+    State(st): State<WorkSessionsApiState>,
+    headers: HeaderMap,
+    Query(q): Query<crate::local::FreshQuery>,
+) -> Response {
     if let Err(r) = check_owner(&st.cfg, &headers) {
         return r;
     }
-    match tokio::task::spawn_blocking(eva_local::presets::discover_presets).await {
+    let fresh = q.is_fresh();
+    let cfg = Arc::clone(&st.cfg);
+    match tokio::task::spawn_blocking(move || {
+        let env = crate::route::BinEnv::from_process();
+        eva_local::presets::discover_presets_with_resolver(fresh, |name| match name {
+            "freehand" => crate::freehand_chat::resolve_freehand_bin_with_env(&cfg.freehand, &env),
+            other => crate::freehand_chat::resolve_cli_bin(&env, other),
+        })
+    }).await {
         Ok(mut report) => {
             let providers = crate::local::shareable_providers(&st.manager.db);
             let default = crate::local::provider_default(&st.manager.db, "eva");
@@ -215,9 +227,17 @@ async fn api_presets(State(st): State<WorkSessionsApiState>, headers: HeaderMap)
             native.retain(|p| !providers.iter().any(|sp| p.name == format!("lane:{}", sp.id)));
             let prefer_eva = (!native.is_empty() || default.is_some())
                 && st.cfg.effective_chat_engine() == ChatEngine::Harness;
+            let connections = st.manager.accounts.describe().await.ok();
             if let Some(auto) = report.presets.iter_mut().find(|p| p.id == "eva:local") {
                 auto.label = "Follow Eva’s model order".into();
-                auto.detail = "Use Eva’s default model or the model order in Settings.".into();
+                auto.ready = !connections.as_ref().is_some_and(|c| c["native_work_configured"] == false);
+                auto.detail = if !auto.ready {
+                    "Choose a model preset or connect a model before starting.".into()
+                } else if let Some(rec) = &default {
+                    format!("Uses the default account, {}.", rec.label_with_model())
+                } else {
+                    "Use Eva’s default model or the model order in Settings.".into()
+                };
             }
             report.presets.extend(native);
             if default.is_some() {
@@ -248,7 +268,7 @@ async fn api_presets(State(st): State<WorkSessionsApiState>, headers: HeaderMap)
                 if let Ok(preset) = crate::local::omp_work::saved(&st.manager.db) {
                     obj.insert("omp_work_preset".into(), json!(preset));
                 }
-                if let Ok(Value::Object(connections)) = st.manager.accounts.describe().await {
+                if let Some(Value::Object(connections)) = connections {
                     obj.extend(connections);
                 }
                 if prefer_eva {
@@ -1216,6 +1236,12 @@ mod tests {
         assert_eq!(code, 200, "{presets_body}");
         assert!(presets_body["presets"].is_array());
         assert!(presets_body["sandbox"]["backend"].is_string());
+        // The legacy API accepts the offline session above, but a browser
+        // must not offer to send a new question without a configured route.
+        let native = presets_body["presets"].as_array().unwrap().iter()
+            .find(|row| row["id"] == "eva:local").unwrap();
+        assert_eq!(native["ready"], false);
+        assert_eq!(presets_body["native_work_configured"], false);
         // Trust modes come with the presets; at Safe only "Ask for everything" is allowed.
         let modes = presets_body["trust_modes"].as_array().expect("trust_modes array");
         let ids: Vec<&str> = modes.iter().filter_map(|m| m["id"].as_str()).collect();

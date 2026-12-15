@@ -6,7 +6,7 @@ const lane = { kind: "lane", provider: "Google Vertex", label: "Cloud Demo", mod
   id: "cloud-demo", enabled:true, ready:true, detail:"unfiltered diagnostic", compatible_harnesses:["eva"] };
 const prior = { ...account, id:"shared:studio", shared: true, model:"studio/demo", provider:"Compatible" };
 const writes = [];
-let first = false, profile = null, available = true;
+let first = false, profile = null, available = true, legacyPreset = false;
 Object.assign(report, {
   model_connections:[prior], vendor_profiles:[], preferred_harness:"omp", omp_work_preset:"",
   default_harnesses:{ omp:{model_connection:prior.id, preset:"default", connection_id:prior.id} },
@@ -36,7 +36,8 @@ window.fetch = async (target, options) => {
   });
   if (path === "/api/local/harness-defaults") return json({
     harnesses:[{id:"omp",label:"OMP"}],
-    defaults:{local:{omp:{default_model:prior.model,default_account_id:prior.id,default_preset:"default"}}},
+    defaults:{local:{omp:legacyPreset ? {default_preset:"old-demo"} :
+      {default_model:prior.model,default_account_id:prior.id,default_preset:"default"}}},
   });
   if (path === workPath && method === "POST") {
     creates.push(JSON.parse(options.body));
@@ -139,3 +140,11 @@ quick.click();
 await waitForState(() => creates.length === 2, "quick start on an unpinned project");
 expect(creates[1].harness === "eva" && creates[1].preset === "lane:cloud-demo" && !creates[1].model_connection,
   "quick start did not match the reviewed native model");
+legacyPreset = true;
+location.hash = "#/models?tab=agents";
+await ready("#agent-default-omp");
+query("#refresh-btn").click();
+await waitForState(() => query("#agent-default-omp")?.closest(".models-agent-row")?.textContent.includes("Older preset"),
+  "missing legacy OMP explanation");
+expect(query("#agent-default-omp")?.value === prior.id && writes.length === 2,
+  "ignored legacy OMP preset hid the actual shared account or wrote a new default");

@@ -128,6 +128,9 @@ pub struct CreatePluginAccountInput {
     /// Only the owner's explicit Install & connect action requests a download.
     #[serde(default)]
     pub install_adapter: bool,
+    /// Multi-service setup never writes into an existing account or assigns grants.
+    #[serde(default)]
+    pub first_connection: bool,
     #[serde(default)]
     pub fields: BTreeMap<String, String>,
     #[serde(default)]
@@ -138,6 +141,34 @@ pub struct CreatePluginAccountInput {
     pub enabled_harnesses: Option<Vec<String>>,
     #[serde(default)]
     pub allow_read_only_tools: Option<bool>,
+}
+
+#[cfg(test)]
+#[test]
+fn first_plugin_setup_never_enables_accounts_or_replaces_a_saved_service() {
+    let dir = tempfile::tempdir().unwrap();
+    let setup = |body| create_plugin_account_in_dir(dir.path(), serde_json::from_value(body).unwrap());
+    for unsupported in [
+        serde_json::json!({"service":"slack"}),
+        serde_json::json!({"allow_read_only_tools":true}),
+        serde_json::json!({"read_only":false}),
+        serde_json::json!({"fields":{"base_url":"unused"}}),
+        serde_json::json!({"secrets":{"unused":"example"}}),
+        serde_json::json!({"enabled_harnesses":["eva"]}),
+    ] {
+        let mut body = serde_json::json!({"service":"playwright","label":"Browser","first_connection":true});
+        body.as_object_mut().unwrap().extend(unsupported.as_object().unwrap().clone());
+        assert!(matches!(setup(body), Err(eva_local::LocalError::BadRequest(_))));
+    }
+    let row = setup(serde_json::json!({"service":"playwright","label":"Browser","first_connection":true})).unwrap();
+    assert!(row.allowed_tools.is_empty() && row.enabled_harnesses.is_empty() && !row.freehand_chat_only);
+    assert!(row.omp_chat_tools.is_empty() && row.pi_chat_tools.is_empty());
+    assert!(row.codex_chat_tools.is_empty() && row.claude_chat_tools.is_empty());
+    assert!(matches!(setup(serde_json::json!({
+        "service":"playwright","label":"Other","first_connection":true,"install_adapter":true
+    })), Err(eva_local::LocalError::Conflict(_))));
+    let extra = setup(serde_json::json!({"service":"playwright","label":"Other"})).unwrap();
+    assert_ne!(extra.id, row.id);
 }
 
 /// Request body for `PUT /api/local/plugins/accounts/{account}`.
@@ -365,26 +396,41 @@ pub fn create_plugin_account_in_dir(
     input: CreatePluginAccountInput,
 ) -> Result<eva_local::LocalPluginAccount, eva_local::LocalError> {
     let store = eva_plugins::PluginStore::open_default(data_dir).map_err(map_plugin_err)?;
+    if input.first_connection {
+        if !matches!(
+            input.service.as_str(),
+            "playwright" | "chrome-devtools" | "blender" | "free-search" | "firecrawl-local" | "github-cli"
+        ) || !input.secrets.is_empty()
+            || input.allow_read_only_tools == Some(true)
+            || input.enabled_harnesses.as_ref().is_some_and(|h| !h.is_empty())
+            || input.read_only.is_some()
+            || (!input.fields.is_empty() && input.service != "github-cli")
+        {
+            return Err(eva_local::LocalError::BadRequest(
+                "Add a new connection first, then choose its tools.".into(),
+            ));
+        }
+        if store.account_records().map_err(map_plugin_err)?.iter().any(|a| a.service == input.service) {
+            return Err(eva_local::LocalError::Conflict(
+                "This plugin already has a connection. Refresh to see it.".into(),
+            ));
+        }
+    }
     if input.install_adapter {
         store.install_adapter(input.service.trim()).map_err(map_plugin_err)?;
     }
-    let created = store
-        .save_unassigned_account(
-            input.service.trim(),
-            input.label.trim(),
-            &input.fields,
-            &input.secrets,
-        )
-        .map_err(map_plugin_err)?;
-
-    if let Some(ro) = input.read_only {
-        store
-            .set_read_only(&created.id, ro)
-            .map_err(map_plugin_err)?;
-    }
-
-    let harnesses = input.enabled_harnesses.unwrap_or_default();
-    apply_harnesses(&store, &created.id, &harnesses)?;
+    let created = if input.first_connection {
+        store.add_first_connection(&input.service, input.label.trim(), &input.fields).map_err(map_plugin_err)?
+    } else {
+        let saved = store.save_unassigned_account(
+            input.service.trim(), input.label.trim(), &input.fields, &input.secrets,
+        ).map_err(map_plugin_err)?;
+        if let Some(ro) = input.read_only {
+            store.set_read_only(&saved.id, ro).map_err(map_plugin_err)?;
+        }
+        apply_harnesses(&store, &saved.id, &input.enabled_harnesses.unwrap_or_default())?;
+        saved
+    };
 
     if input.allow_read_only_tools == Some(true) {
         if let Ok(mut cfg) = store.mcp_config_system(&created.id) {
@@ -1393,13 +1439,13 @@ struct LocalState {
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct FreshQuery {
+pub(crate) struct FreshQuery {
     #[serde(default)]
     fresh: Option<String>,
 }
 
 impl FreshQuery {
-    fn is_fresh(&self) -> bool {
+    pub(crate) fn is_fresh(&self) -> bool {
         matches!(
             self.fresh
                 .as_deref()
@@ -1687,6 +1733,8 @@ fn plugin_agent_access(
             enabled: agent.enabled,
             omp_read_only: read_only,
             pi_read_only: read_only,
+            codex_read_only: read_only,
+            claude_read_only: read_only,
             freehand_server_access: crate::freehand_chat::permits_plugin_servers(cap, level, "chat", false),
             policy_accounts,
         }
@@ -2736,6 +2784,8 @@ async fn api_model_router(
                 "enabled": lane.enabled,
                 "reachable": lane.reachable,
                 "ready": lane.enabled && lane.reachable,
+                "native_default": cfg_lanes.iter().any(|l| l.id == lane.id && l.enabled
+                    && !matches!(l.kind, eva_router::LaneKind::Cli { .. })),
                 "active": is_default,
                 "is_default": is_default,
                 "is_first": is_first,
@@ -3135,6 +3185,7 @@ async fn api_harness_defaults_get(
         json!({
             "machines": machines,
             "harnesses": harness_settings.available_agents,
+            "agent_setup": harness_settings.agent_setup,
             "freehand": harness_settings.freehand,
             "defaults": defaults,
         })
@@ -3176,14 +3227,19 @@ async fn api_harness_defaults_put(
             )
         }
     };
-    let machine = if input.machine.trim().is_empty() {
-        "local".to_string()
-    } else {
-        input.machine.trim().to_string()
-    };
+    // This route only updates this daemon. Legacy machine records are still
+    // listed and preserved, but never acted as settings on the paired host.
+    if !matches!(input.machine.trim(), "" | "local") {
+        return err(StatusCode::BAD_REQUEST, "bad_request",
+            "Open Models on the paired computer to change its defaults.");
+    }
     let mut harness = input.harness.trim().to_ascii_lowercase();
     if harness == "harness" {
         harness = "eva".into();
+    }
+    if !SHARED_HARNESSES.contains(&harness.as_str()) {
+        return err(StatusCode::BAD_REQUEST, "bad_request",
+            "Choose a compatible agent or use Agent sign-ins for a named profile.");
     }
     let mut entry = HarnessDefaultEntry {
         default_model: input.default_model.trim().to_string(),
@@ -3192,7 +3248,7 @@ async fn api_harness_defaults_put(
     };
     match tokio::task::spawn_blocking(move || {
         let id = &entry.default_account_id;
-        if machine == "local" && entry.unsupported_freehand_choice(&harness).is_some() {
+        if entry.unsupported_freehand_choice(&harness).is_some() {
             return Err(eva_local::LocalError::BadRequest(
                 "Choose FreeHand default or a saved API account for Work.".into()));
         }
@@ -3203,14 +3259,23 @@ async fn api_harness_defaults_put(
         }) || (!id.is_empty() && !id.starts_with("shared:") && !crate::model_connections::managed_id(id)) {
             return Err(eva_local::LocalError::BadRequest("Choose a default sign-in in Models → Agent sign-ins.".into()));
         }
+        if id.is_empty() {
+            let preset = entry.default_preset.as_str();
+            let model = entry.default_model.as_str();
+            let native = harness == "eva" && preset.strip_prefix("lane:").is_some_and(|lane| {
+                s.cfg.effective_lanes().iter().any(|l| l.id == lane && l.enabled
+                    && !matches!(l.kind, eva_router::LaneKind::Cli { .. }))
+            });
+            if (!native && !matches!(preset, "" | "default")) || (!model.is_empty() && model != preset) {
+                return Err(eva_local::LocalError::BadRequest(
+                    "Choose an available model in Models. Set OMP Work presets separately.".into()));
+            }
+        }
         // Hold one write lock from checking the account through updating the
         // map so a removal or an edit to another agent cannot be overwritten.
         let mut conn = db.open_conn().map_err(eva_local::LocalError::Conflict)?;
         let tx = shared::begin_edit(&mut conn)?;
         if !id.is_empty() {
-            if machine != "local" || !SHARED_HARNESSES.contains(&harness.as_str()) {
-                return Err(eva_local::LocalError::BadRequest("Choose a compatible agent on this computer.".into()));
-            }
             let rec = shareable_providers(&db).into_iter()
                 .find(|p| p.connection_id() == *id && p.supported())
                 .ok_or_else(|| eva_local::LocalError::BadRequest("Choose a saved connection in Models.".into()))?;
@@ -3226,7 +3291,7 @@ async fn api_harness_defaults_put(
             return Err(eva_local::LocalError::BadRequest("Choose a saved API connection in Models.".into()));
         }
         let mut map: HarnessDefaults = shared::read_setting(&tx, HARNESS_DEFAULTS_KEY)?;
-        let per_machine = map.entry(machine.clone()).or_default();
+        let per_machine = map.entry("local".into()).or_default();
         if entry.default_model.is_empty()
             && entry.default_preset.is_empty()
             && entry.default_account_id.is_empty()
@@ -3240,7 +3305,7 @@ async fn api_harness_defaults_put(
         db.append_audit(
             &actor,
             "harness_defaults_updated",
-            &format!("machine={machine} harness={harness}"),
+            &format!("machine=local harness={harness}"),
         );
         Ok::<_, eva_local::LocalError>(json!({ "ok": true, "defaults": map }))
     })
@@ -3264,53 +3329,9 @@ async fn api_harnesses_install_batteries(
         Ok(a) => a,
         Err(e) => return e,
     };
-    let freehand_home = crate::freehand_chat::default_user_freehand_home();
-    let mcp_url = crate::freehand_chat::local_mcp_url_for_bind(&s.cfg.server.bind);
-    let mut trusted_paths = Vec::new();
-    if let Some(repo) = s.cfg.workbench.effective_default_repo() {
-        if repo.is_dir() {
-            trusted_paths.push(repo);
-        }
-    }
-    let db = s.db.clone();
-    match tokio::task::spawn_blocking(move || {
-        let opts = eva_kits::FreehandInstallOpts {
-            update_existing: true,
-            install_hooks: true,
-            mcp: Some(eva_kits::FreehandMcpTransport::eva_http(&mcp_url)),
-            trusted_paths,
-            ..eva_kits::FreehandInstallOpts::default()
-        };
-        let report = eva_kits::install_freehand_batteries(&freehand_home, &opts)
-            .map_err(|e| eva_local::LocalError::Conflict(format!("Installing batteries failed: {e}")))?;
-        let mut installed_files = Vec::new();
-        installed_files.extend(report.written);
-        installed_files.extend(report.updated);
-        installed_files.extend(report.unchanged);
-        if let Some(db) = db {
-            db.append_audit(
-                &actor,
-                "harness_batteries_installed",
-                &format!("files={}", installed_files.len()),
-            );
-        }
-        Ok::<_, eva_local::LocalError>(json!({
-            "ok": true,
-            "installed_files": installed_files,
-            "mcp_configured": true,
-            "hooks_configured": true,
-        }))
-    })
-    .await
-    {
-        Ok(Ok(v)) => Json(v).into_response(),
-        Ok(Err(e)) => local_err(e),
-        Err(_) => err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            "Installing harness batteries failed.",
-        ),
-    }
+    crate::freehand_chat::install_user_batteries(
+        &s.cfg, s.db.as_ref(), &actor, "harness_batteries_installed",
+    ).await
 }
 
 /// Mount all `/api/local/*` routes using the real host provider with the default data directory.
@@ -4224,6 +4245,8 @@ mod tests {
             assert!(!main.policy_accounts.contains(&second));
             assert_eq!(main.omp_read_only, level == eva_worklevel::WorkLevel::Safe);
             assert_eq!(main.pi_read_only, level == eva_worklevel::WorkLevel::Safe);
+            assert_eq!(main.codex_read_only, main.pi_read_only);
+            assert_eq!(main.claude_read_only, main.pi_read_only);
             assert_eq!(main.freehand_server_access, cfg!(unix) && level != eva_worklevel::WorkLevel::Safe);
         }
     }
@@ -6448,6 +6471,42 @@ api_key_vault = "lane:present"
     }
 
     #[tokio::test]
+    async fn coding_defaults_change_only_local_routes_and_preserve_legacy_machine_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = EvaDb::open(dir.path().join("eva.db")).unwrap();
+        let mut defaults = HarnessDefaults::new();
+        defaults.entry("gpu-box".into()).or_default().insert(
+            "omp".into(), HarnessDefaultEntry {
+                default_model: "demo-model".into(), default_preset: "local-demo".into(),
+                ..Default::default()
+            },
+        );
+        write_harness_defaults_map(&db, &defaults, "test").unwrap();
+        let state = LocalState {
+            cfg: Arc::new(EvaConfig::default()), provider: Arc::new(FakeProvider::new()),
+            db: Some(db.clone()),
+        };
+        let put = |body: Value| api_harness_defaults_put(
+            State(state.clone()), HeaderMap::new(), Bytes::from(body.to_string()),
+        );
+        for rejected in [
+            json!({"machine":"gpu-box","harness":"omp","default_preset":"default"}),
+            json!({"machine":"new-box","harness":"eva","default_preset":"lane:local"}),
+            json!({"harness":"codex","default_model":"demo-model"}),
+            json!({"harness":"omp","default_preset":"local-demo"}),
+            json!({"harness":"pi","default_preset":"lane:local"}),
+            json!({"harness":"eva","default_preset":"lane:missing"}),
+        ] {
+            assert_eq!(put(rejected).await.status(), StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(put(json!({"harness":"omp","default_preset":"default"})).await.status(), StatusCode::OK);
+        let saved = read_harness_defaults_map(&db).unwrap();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved["gpu-box"]["omp"].default_preset, "local-demo");
+        assert_eq!(default_harnesses(&db)["omp"]["preset"], "default");
+    }
+
+    #[tokio::test]
     async fn harness_defaults_reject_mismatched_accounts_without_replacing_a_working_choice() {
         let dir = tempfile::tempdir().unwrap();
         let db = EvaDb::open(dir.path().join("eva.db")).unwrap();
@@ -6709,18 +6768,24 @@ api_key_vault = "lane:present"
             let router2: Value = ureq::get(&format!("{base}/api/local/model-router")).call().unwrap().into_json().unwrap();
             assert_eq!(router2["active_default"]["kind"], "vendor_profile");
 
-            // Harness defaults persist per machine (local and remote).
+            // A native model can be selected locally. Writing a paired label
+            // here cannot change a different daemon's settings.
+            let err = ureq::put(&format!("{base}/api/local/harness-defaults"))
+                .send_json(json!({"machine":"gpu-box","harness":"eva","default_preset":"lane:primary"}))
+                .unwrap_err();
+            assert!(matches!(err, ureq::Error::Status(400, _)));
             let saved: Value = ureq::put(&format!("{base}/api/local/harness-defaults"))
                 .send_json(json!({
-                    "machine": "gpu-box",
-                    "harness": "omp",
-                    "default_model": "qwen-32b",
-                    "default_preset": "local-qwen"
+                    "machine": "local",
+                    "harness": "eva",
+                    "default_model": "lane:primary",
+                    "default_preset": "lane:primary"
                 }))
                 .unwrap().into_json().unwrap();
-            assert_eq!(saved["defaults"]["gpu-box"]["omp"]["default_model"], "qwen-32b");
+            assert_eq!(saved["defaults"]["local"]["eva"]["default_model"], "lane:primary");
             let got: Value = ureq::get(&format!("{base}/api/local/harness-defaults")).call().unwrap().into_json().unwrap();
-            assert_eq!(got["defaults"]["gpu-box"]["omp"]["default_preset"], "local-qwen");
+            assert_eq!(got["defaults"]["local"]["eva"]["default_preset"], "lane:primary");
+            assert!(got["defaults"]["gpu-box"].is_null());
         })
         .await
         .unwrap();

@@ -29,11 +29,23 @@
   q(".chat-agent-item:last-child").click();
   check(!switcher.open, "assistant picker still open");
   check(q(".proj-group")?.innerText.includes("Gallery"), "empty project disappeared");
+  projects.push(...Array.from({ length: 10 }, (_, n) =>
+    ({ id: "p_" + n, name: "Library " + n, folder: "/home/user/sketches/" + n })));
+  render([]);
+  search("SKETCHES/5");
+  check(!q(".chat-project-chats-group").hidden && !q('[data-group="p_5"]').hidden &&
+    count(".proj-group:not([hidden])") === 1 && q(".chat-history-nomatch").hidden, "empty folder path not searchable");
+  search("library 6");
+  check(!q('[data-group="p_6"]').hidden && q('[data-group="p_5"]').hidden, "folder name not searchable");
+  projects.length = 1;
   render(threads);
   check(count(".chat-thread-item") === 10, "duplicate history");
   pin().click();
   check(pin().closest(".chat-pinned-box") && pin().title === "Unpin chat", "pin not moved");
   check(document.activeElement === pin(), "lost focus while pinning");
+  search("gallery");
+  check(!q(".chat-pinned-box").hidden && count(".chat-thread-item:not([hidden])") === 1, "pinned project not searchable");
+  search("");
   check(count(".chat-thread-item") === 10 && q(".chat-pinned-box").innerText.includes("Gallery"), "lost project");
   render(threads);
   check(pin().closest(".chat-pinned-box"), "lost pin after re-render");

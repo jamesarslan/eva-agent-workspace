@@ -36,7 +36,8 @@ Anything above the level is refused with a plain sentence that names the level a
 - **OMP in Work** uses the [session trust mode](work.md#trust-modes). Balanced and Turbo allow the same trust modes. At any level, you can grant a single file tool access to ordinary files directly in one other folder for that live session. Granting reads leaves writes and edits subject to separate approval.
 - **Terminal chat**: `eva chat --allow files` and `eva run --allow files` need Balanced; `--allow all` needs Turbo.
 - **Swarms** (`POST /api/wb/swarm`) are refused at Safe: `wb swarm` cannot be held to it.
-- **Live lookups** (the read-only `omp` helper used for chat, mail and ticket lookups): at Safe it runs with `--approval-mode always-ask`, so only omp's own read tools run (a headless run cannot answer a question, so anything else is not done). At Balanced and Turbo it passes `--auto-approve` as before; the lookup preset and its prompt keep it to reading.
+- **OMP Chat** has no built-in file or shell tools. It can use [shared plugin tools](plugins.md#sharing-tools-with-omp-chat) and enabled folder notes. Plan mode gets no tools. Open [Work](work.md) for local file access with a trust mode.
+- **Live lookups** in Classic, Eva Native’s `live_lookup` helper and scheduled briefs use OMP’s own MCP settings. At every safety level Eva runs these lookups with [`--approval-mode always-ask`](https://github.com/can1357/oh-my-pi/blob/main/docs/approval-mode.md) and no built-in file or shell tools. Existing OMP tool permissions still apply, so keep the profile’s grants limited to trusted reads. The helper cannot answer a permission prompt. If it cannot check a source, use Chat with the [specific read tools](plugins.md#sharing-tools-with-omp-chat) you approved in Eva.
 
 ### What each level does to a coding run
 

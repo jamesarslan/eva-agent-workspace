@@ -101,6 +101,9 @@ pub struct ChatMessage {
     /// None uses the existing grants, an empty list mutes all Eva plugins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_plugins: Option<Vec<String>>,
+    /// Keep the recorded choice, but never reuse it after changing projects.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub route_plugins_reset: bool,
     pub sender: String, // user | assistant | system
     pub model_used: String,
     pub content: String,
@@ -656,7 +659,11 @@ impl EvaDb {
         }
         let conn = self.conn()?;
         let mut stmt = conn
-            .prepare("SELECT id, dot_id, COALESCE(thread_id,''), sender, model_used, content, COALESCE(notices,'[]'), COALESCE(tools_used,'[]'), COALESCE(tools_used_omitted,0), created_at, turn_id, turn_outcome, route_engine, route_profile, route_plugins FROM messages
+            .prepare("SELECT id, dot_id, COALESCE(thread_id,''), sender, model_used, content, COALESCE(notices,'[]'), COALESCE(tools_used,'[]'), COALESCE(tools_used_omitted,0), created_at, turn_id, turn_outcome, route_engine, route_profile, route_plugins,
+                CASE WHEN sender='user' AND route_engine IN ('codex','claude') AND route_plugins <> '[]'
+                    AND id <= (SELECT plugin_reset_through FROM threads WHERE id=?2 AND dot_id=?1)
+                    THEN 1 ELSE 0 END
+                FROM messages
                 WHERE dot_id = ?1 AND COALESCE(thread_id,'') = ?2 AND id < ?4
                 AND (?5 = 0 OR sender IN ('user','assistant')) ORDER BY id DESC LIMIT ?3")
             .map_err(|e| e.to_string())?;
@@ -686,6 +693,7 @@ impl EvaDb {
                     route_profile: r.get(13)?,
                     route_plugins: r.get::<_, Option<String>>(14)?
                         .map(|s| serde_json::from_str(&s).unwrap_or_default()),
+                    route_plugins_reset: r.get(15)?,
                 })
             })
             .map_err(|e| e.to_string())?
@@ -874,6 +882,7 @@ impl EvaDb {
             route_engine: None,
             route_profile: None,
             route_plugins: None,
+            route_plugins_reset: false,
             sender: sender.into(),
             model_used: model_used.into(),
             content,

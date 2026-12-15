@@ -13,8 +13,10 @@ use crate::{asset, CSP};
 
 mod build;
 mod model_connections;
+mod paired_memory;
 mod projects;
 mod templates;
+mod threads;
 mod work;
 
 const FIXTURE_JSON: &str = include_str!("../testdata/runs.json");
@@ -132,6 +134,7 @@ struct PreviewState {
     next_routine_run_id: u64,
     threads: Vec<Value>,
     messages: Vec<Value>,
+    active_plugin_turns: std::collections::HashMap<(String, String), usize>,
     approvals: Vec<Value>,
     machines: Vec<Value>,
     pack_states: std::collections::HashMap<String, Value>,
@@ -144,6 +147,7 @@ struct PreviewState {
     next_factory_confirm_id: u64,
     // Synthetic generation for this in-memory preview. No worker is launched.
     factory_revision: u64,
+    personal_templates: templates::PersonalGallery,
     local_checks: u64,
     route_policy: String,
     route_source: String,
@@ -197,6 +201,7 @@ struct PreviewState {
     engine_job_seq: u64,
     model_downloads: std::collections::HashMap<String, Value>,
     downloaded_local_models: std::collections::HashSet<String>,
+    paired_memory: paired_memory::Demo,
     memory_config: Value,
     memory_scopes: Vec<Value>,
     memory_entries: Vec<Value>,
@@ -580,6 +585,7 @@ impl PreviewState {
         Self {
             next_msg_id: 10,
             next_thread_id: 5,
+            active_plugin_turns: Default::default(),
             next_pack_job_id: 1,
             next_routine_id: 6,
             next_routine_run_id: 502,
@@ -592,6 +598,7 @@ impl PreviewState {
                 json!({
                     "id": "th-main",
                     "dot_id": "eva",
+                    "project_id": null,
                     "title": "General",
                     "created_at": "2026-12-03T09:00:00Z",
                     "updated_at": "2026-12-03T16:35:00Z"
@@ -599,6 +606,7 @@ impl PreviewState {
                 json!({
                     "id": "th-morning",
                     "dot_id": "eva",
+                    "project_id": null,
                     "title": "Morning check-in",
                     "created_at": "2026-12-03T08:15:00Z",
                     "updated_at": "2026-12-03T08:22:00Z"
@@ -606,6 +614,7 @@ impl PreviewState {
                 json!({
                     "id": "th-scout-1",
                     "dot_id": "scout",
+                    "project_id": null,
                     "title": "Repository health",
                     "created_at": "2026-12-02T14:00:00Z",
                     "updated_at": "2026-12-02T14:12:00Z"
@@ -613,6 +622,7 @@ impl PreviewState {
                 json!({
                     "id": "th-builder-1",
                     "dot_id": "builder",
+                    "project_id": null,
                     "title": "Settings page refactor",
                     "created_at": "2026-12-03T11:00:00Z",
                     "updated_at": "2026-12-03T11:30:00Z"
@@ -620,6 +630,7 @@ impl PreviewState {
                 json!({
                     "id": "th-forge-1",
                     "dot_id": "forge",
+                    "project_id": null,
                     "title": "Build checks",
                     "created_at": "2026-12-03T13:00:00Z",
                     "updated_at": "2026-12-03T13:05:00Z"
@@ -837,6 +848,7 @@ impl PreviewState {
             local_checks: 1,
             route_policy: "default".to_string(),
             route_source: "config".to_string(),
+            personal_templates: templates::PersonalGallery::default(),
             route_changed_at: None,
             route_first_pick: None,
             route_agy_installed: true,
@@ -985,6 +997,7 @@ impl PreviewState {
             engine_job_seq: 0,
             model_downloads: std::collections::HashMap::new(),
             downloaded_local_models: std::collections::HashSet::new(),
+            paired_memory: paired_memory::Demo::default(),
             memory_config: json!({
                 "global_memory_enabled": false,
                 "folder_memory_default": false,
@@ -1213,7 +1226,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
     let is_get = method == "GET" || method == "HEAD";
 
     // --- Projects, folder picker, Work sessions, Build proofs, FreeHand connections ---
-    if projects::handle(&mut stream, method, path, query, &req_body, &ctx.projects)? {
+    if projects::handle(&mut stream, method, path, query, &req_body, &ctx.projects, &ctx.state)? {
         return Ok(());
     }
     let work_level = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).work_level.clone();
@@ -1266,6 +1279,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
             "machines",
             "models",
             "templates",
+            "personal_templates",
             "makers",
             "work_level",
         ];
@@ -1298,7 +1312,9 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         features.push("offline_checks");
         features.push("plugin_sharing_batch");
         features.push("chat_plugin_scope");
+        features.push("vendor_chat_plugins");
         features.push("memory_consolidation");
+        features.push("paired_project_memory");
         features.push("pi_chat_signin");
         features.push("openrouter_models");
         features.push("plugin_project_access");
@@ -1625,47 +1641,17 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         if let Some((dot_id, sub)) = rest.split_once('/') {
             match (method, sub) {
                 ("GET" | "HEAD", "threads") => {
-                    let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut threads: Vec<Value> = st
-                        .threads
-                        .iter()
-                        .filter(|t| t["dot_id"].as_str() == Some(dot_id))
-                        .cloned()
-                        .collect();
-                    threads.sort_by(|a, b| {
-                        let bt = b["updated_at"].as_str().unwrap_or("");
-                        let at = a["updated_at"].as_str().unwrap_or("");
-                        bt.cmp(at)
-                    });
-                    return write_json(
-                        &mut stream,
-                        "200 OK",
-                        &json!({ "dot_id": dot_id, "threads": threads }),
-                        head_only,
-                    );
+                    let body = threads::list(ctx, dot_id, query);
+                    return write_json(&mut stream, "200 OK", &body, head_only);
                 }
                 ("POST", "threads") => {
-                    let input: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
-                    let title = input["title"]
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("New conversation")
-                        .to_string();
-                    let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let id = format!("th-{}", st.next_thread_id);
-                    let secs = (st.next_thread_id % 60) as u64;
-                    st.next_thread_id += 1;
-                    let ts = format!("2026-12-03T16:41:{secs:02}Z");
-                    let thread = json!({
-                        "id": id,
-                        "dot_id": dot_id,
-                        "title": title,
-                        "created_at": ts,
-                        "updated_at": ts
-                    });
-                    st.threads.push(thread.clone());
-                    return write_json(&mut stream, "200 OK", &json!({ "thread": thread }), false);
+                    let (status, body) = threads::save(ctx, dot_id, None, &req_body);
+                    return write_json(&mut stream, status, &body, false);
+                }
+                ("PATCH", path) if path.starts_with("threads/") => {
+                    let id = percent_decode(&path["threads/".len()..]);
+                    let (status, body) = threads::save(ctx, dot_id, Some(&id), &req_body);
+                    return write_json(&mut stream, status, &body, false);
                 }
                 ("GET" | "HEAD", "messages") => {
                     let thread_id = query_param(query, "thread_id").unwrap_or_default();
@@ -1801,6 +1787,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                     }
                     let thread_id = input["thread_id"].as_str().unwrap_or("th-main").to_string();
                     let separate_notices = input["notices"].as_str() == Some("separate");
+                    let _pending = threads::plugin_turn(ctx, dot_id, &thread_id, &input);
                     return stream_canned_chat(
                         &mut stream,
                         ctx,
@@ -3206,13 +3193,13 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
 
     if path == "/api/local/harness-defaults" && (method == "PUT" || method == "POST") {
         let parsed: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
-        let machine = parsed["machine"].as_str().unwrap_or("local").trim().to_string();
+        let machine = parsed["machine"].as_str().unwrap_or("local").trim();
         let harness = parsed["harness"].as_str().unwrap_or("").trim().to_string();
-        if harness.is_empty() {
-            return write_json(&mut stream, "400 Bad Request", &json!({ "error": "Harness is required." }), false);
+        if !matches!(machine, "" | "local") || !matches!(harness.as_str(), "eva" | "omp" | "pi" | "freehand") {
+            return write_json(&mut stream, "400 Bad Request", &json!({ "error": "Choose a compatible agent on this computer." }), false);
         }
         let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.harness_defaults.entry(machine).or_insert_with(|| json!({}))[&harness] = json!({
+        st.harness_defaults.entry("local".into()).or_insert_with(|| json!({}))[&harness] = json!({
             "default_model": parsed["default_model"].as_str().unwrap_or("").trim(),
             "default_preset": parsed["default_preset"].as_str().unwrap_or("").trim(),
             "default_account_id": parsed["default_account_id"].as_str().unwrap_or("").trim(),
@@ -3322,6 +3309,11 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.seed_memory();
         return write_json(&mut stream, "200 OK", &json!({"ok":true}), false);
+    }
+    if path == "/api/local/memory/paired-project" && method == "POST" {
+        let input: Value = serde_json::from_slice(&req_body).unwrap_or_default();
+        let (status, report) = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).paired_memory.review(input);
+        return write_json(&mut stream, status, &report, false);
     }
     if path == "/api/local/memory/config" {
         if is_get {
@@ -3898,7 +3890,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                 if let Some(projects) = input.get("enabled_projects").and_then(Value::as_array) {
                     acc["enabled_projects"] = Value::Array(projects.clone());
                 }
-                for field in ["allowed_tools", "omp_chat_tools", "pi_chat_tools"] {
+                for field in ["allowed_tools", "omp_chat_tools", "pi_chat_tools", "codex_chat_tools", "claude_chat_tools"] {
                     if let Some(allowed) = input.get(field).and_then(Value::as_array) {
                         acc[field] = Value::Array(allowed.clone());
                     }
@@ -3956,6 +3948,10 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
             if current.contains(&folder) == on {
                 return write_json(&mut stream, "409 Conflict", &json!({"error":"Project access changed."}), false);
             }
+            if (on && !current.is_empty()) || (!on && current.len() == 1) {
+                acc["codex_chat_tools"] = json!([]);
+                acc["claude_chat_tools"] = json!([]);
+            }
             if on { current.push(folder); } else { current.retain(|p| p != &folder); }
             acc["enabled_projects"] = Value::Array(current);
             return write_json(&mut stream, "200 OK", &json!({"ok":true,"account":preview_public_account_json(acc)}), false);
@@ -3967,7 +3963,10 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                 return write_json(&mut stream, "404 Not Found", &json!({"error":"Unknown preview account."}), false);
             };
             let current = preview_public_account_json(acc);
-            let fields = ["allowed_tools", "omp_chat_tools", "pi_chat_tools"];
+            if input["expected"]["enabled_projects"] != current["enabled_projects"] {
+                return write_json(&mut stream, "409 Conflict", &json!({"error":"Review project access again."}), false);
+            }
+            let fields = ["allowed_tools", "omp_chat_tools", "pi_chat_tools", "codex_chat_tools", "claude_chat_tools"];
             for field in fields {
                 let mut old: Vec<String> = serde_json::from_value(current[field].clone()).unwrap_or_default();
                 old.sort();
@@ -4052,7 +4051,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                     if let Some(pos) = find_preview_plugin_account_idx(&st.plugin_accounts, &account) {
                         let acc = &mut st.plugin_accounts[pos];
                         acc["allowed_tools"] = json!(allowed);
-                        for field in ["omp_chat_tools", "pi_chat_tools"] {
+                        for field in ["omp_chat_tools", "pi_chat_tools", "codex_chat_tools", "claude_chat_tools"] {
                             if let Some(grants) = acc[field].as_array_mut() {
                                 grants.retain(|v| allowed.iter().any(|name| v == name));
                             }
@@ -6281,6 +6280,8 @@ fn preview_public_account_json(acc: &Value) -> Value {
         "allowed_tools": acc["allowed_tools"],
         "omp_chat_tools": acc.get("omp_chat_tools").cloned().unwrap_or(json!([])),
         "pi_chat_tools": acc.get("pi_chat_tools").cloned().unwrap_or(json!([])),
+        "codex_chat_tools": acc.get("codex_chat_tools").cloned().unwrap_or(json!([])),
+        "claude_chat_tools": acc.get("claude_chat_tools").cloned().unwrap_or(json!([])),
         "fields": acc["fields"],
         "enabled_harnesses": acc["enabled_harnesses"],
         "enabled_projects": acc["enabled_projects"]
@@ -6454,8 +6455,14 @@ fn local_plugins_json(checked_at: &str, accounts: &[Value]) -> Value {
         })
         .collect();
 
+    let ids: Vec<_> = accounts.iter().map(|a| &a["id"]).collect();
     json!({
         "checked_at": checked_at,
+        "agents": [{
+            "id": "eva", "name": "Eva", "engine": "harness", "enabled": true,
+            "policy_accounts": ids, "omp_read_only": false, "pi_read_only": false,
+            "codex_read_only": false, "claude_read_only": false
+        }],
         "plugins": plugins
     })
 }
@@ -6605,10 +6612,14 @@ fn local_lanes_json(checked_at: &str, scenario: PreviewScenario) -> Value {
     }
 }
 
+const SESSION_BUILD: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const SESSION_MIGRATIONS: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+const SESSION_README: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+
 fn preview_sessions_list() -> Vec<Value> {
     vec![
         json!({
-            "id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "id": SESSION_BUILD,
             "tool": "claude-code",
             "harness": "claude-code",
             "store": "claude",
@@ -6616,11 +6627,11 @@ fn preview_sessions_list() -> Vec<Value> {
             "when": "2026-12-03T15:40:00Z",
             "date": "2026-12-03T15:10:00Z",
             "updated": "2026-12-03T15:40:00Z",
-            "turns": 8,
-            "command": "claude --resume 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            "turns": preview_session_turns(SESSION_BUILD).len(),
+            "command": format!("claude --resume {SESSION_BUILD}")
         }),
         json!({
-            "id": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+            "id": SESSION_MIGRATIONS,
             "tool": "codex-cli",
             "harness": "codex-cli",
             "store": "codex",
@@ -6628,11 +6639,11 @@ fn preview_sessions_list() -> Vec<Value> {
             "when": "2026-12-03T11:15:00Z",
             "date": "2026-12-03T10:45:00Z",
             "updated": "2026-12-03T11:15:00Z",
-            "turns": 5,
-            "command": "codex resume fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+            "turns": preview_session_turns(SESSION_MIGRATIONS).len(),
+            "command": format!("codex resume {SESSION_MIGRATIONS}")
         }),
         json!({
-            "id": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+            "id": SESSION_README,
             "tool": "agy/agy-default",
             "harness": "agy/agy-default",
             "store": "agy",
@@ -6640,14 +6651,28 @@ fn preview_sessions_list() -> Vec<Value> {
             "when": "2026-12-02T17:05:00Z",
             "date": "2026-12-02T16:50:00Z",
             "updated": "2026-12-02T17:05:00Z",
-            "turns": 3,
-            "command": "agy --resume abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+            "turns": preview_session_turns(SESSION_README).len(),
+            "command": format!("agy --resume {SESSION_README}")
         }),
     ]
 }
 
 fn preview_session_turns(id: &str) -> Vec<Value> {
-    if id.starts_with("fedcba") {
+    if id == SESSION_README {
+        return vec![
+            json!({
+                "speaker": "user",
+                "text": "Put the quick start first and make the README examples use the same project.",
+                "timestamp": "2026-12-02T16:51:00Z"
+            }),
+            json!({
+                "speaker": "assistant",
+                "text": "The README opens with the quick start. All three examples now use demo-repo.",
+                "timestamp": "2026-12-02T17:05:00Z"
+            }),
+        ];
+    }
+    if id == SESSION_MIGRATIONS {
         return vec![
             json!({
                 "speaker": "user",
@@ -6660,6 +6685,9 @@ fn preview_session_turns(id: &str) -> Vec<Value> {
                 "timestamp": "2026-12-03T11:15:00Z"
             }),
         ];
+    }
+    if id != SESSION_BUILD {
+        return Vec::new();
     }
     vec![
         json!({

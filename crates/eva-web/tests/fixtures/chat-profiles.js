@@ -96,6 +96,13 @@
       unexpected.push("external");
       throw new Error("external request");
     }
+    if (path === "/api/local/plugins" && method === "GET") return json({
+      agents: [{ id: "eva", policy_accounts: ["a".repeat(16)] }],
+      plugins: [{ label: "Browser", transport: "stdio", accounts: [{
+        id: "a".repeat(16), label: "Research", ready: true, enabled_projects: [],
+        codex_chat_tools: ["inspect_page"], claude_chat_tools: ["inspect_page"],
+      }] }],
+    });
     if (path === "/api/local/lanes" && method === "GET") return json({ lanes: [] });
     if (path === "/api/local/model-connections" && method === "GET") {
       reads++;
@@ -183,14 +190,29 @@
     check(!location.hash.includes("first-steps"), "sent a checked account back to setup");
     const labelled = (text) => [...document.querySelectorAll(".chat-msg-label")].some((el) => el.textContent.endsWith(text));
     check(labelled("Codex CLI · Everyday"), "missing saved destination");
+    const pickTool = async () => {
+      const pill = () => $(".chat-plugins-pill");
+      check(pill()?.textContent === "Plugins off", "vendor tools inherited another sign-in’s selection");
+      pill().click();
+      await wait(() => $("[data-chat-plugin]"), "vendor account missing");
+      const box = $("[data-chat-plugin]");
+      check(!box.disabled && !box.checked && !$("#chat-plugins-default"), "implicit agent permission");
+      box.click();
+      $("#chat-plugins .chat-plugins-actions .primary").click();
+      await wait(() => !$("#chat-plugins") && pill()?.textContent === "Plugins · 1", "plugin filter not applied");
+    };
+    await pickTool();
     const draft = "Summarize the pending changes.";
     type(draft);
     choose(engine(), "claude");
+    await pickTool();
     choose(engine(), "codex");
+    await pickTool();
     check(account().value === primary.id && input().value === draft && send().textContent === "Send",
       "return to the saved destination proposed a different account");
     choose(account(), other.id);
     check(account().value === other.id && input().value === draft && engine().value === "codex", "same-agent switch");
+    check($(".chat-plugins-pill").textContent === "Plugins off", "same-agent switch inherited tool consent");
     check(labelled("Codex CLI · Everyday") && !labelled("Codex CLI · Workshop"), "draft rewrote history");
     send().click();
     await wait(dialog, "same-agent handoff review");
@@ -205,6 +227,7 @@
     await share();
     await wait(() => transcript().includes("Reply 1") && send(), "first reviewed reply");
     assertPost(main, "codex", other.id, true, 12, draft);
+    check(posts[0].body.route.plugins?.accounts?.length === 0, "a different account received a tool selection");
     check(labelled("Codex CLI · Everyday") && labelled("Codex CLI · Workshop"), "reply lost provenance");
     check(posts.length === 1 && !creates && !input().value, "extra send after approval");
     const another = "Include the tests.";

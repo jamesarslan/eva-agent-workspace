@@ -2703,7 +2703,8 @@ async function runWalkthrough() {
     await waitFor(
       () => {
         const h1 = document.querySelector("#main-content h1");
-        return h1 && h1.textContent.trim() === "Models" && document.querySelector(".rec-card");
+        return h1 && h1.textContent.trim() === "Models" && document.querySelector(".models-accounts #models-who-answers")
+          && document.querySelector('.models-local-link[href="#/models?tab=local"]');
       },
       "Models heading",
     );
@@ -2963,7 +2964,7 @@ fn per_view_loading_cost_audit_in_headless_browser() {
         (
             "#/models",
             "Models",
-            r##"document.querySelector("#main-content h1")?.textContent.trim() === "Models" && Boolean(document.querySelector(".rec-card"))"##,
+            r##"document.querySelector("#main-content h1")?.textContent.trim() === "Models" && Boolean(document.querySelector(".models-accounts #models-who-answers") && document.querySelector('.models-local-link[href="#/models?tab=local"]'))"##,
         ),
         (
             "#/machines",
@@ -7690,14 +7691,16 @@ fn three_levels_chat_work_build_in_headless_browser() {
         if (!node || !node.hidden) issues.push(id + " should exist and be hidden at Chat level");
       }
 
-      // Models at Chat level: Default model & routing tab
+      // Models at Chat level: one Accounts view and an explicit Native routing panel
       window.location.hash = "#/models";
       await waitForState(
         () => document.getElementById("models-who-answers") && document.getElementById("models-tabs"),
         "Models loaded at Chat",
       );
       const chatModelPanels = visiblePanelTitles();
-      if (!chatModelPanels.includes("Default model & routing")) {
+      if (!chatModelPanels.includes("Eva Native") ||
+          document.querySelectorAll(".models-accounts #models-who-answers").length !== 1 ||
+          !document.querySelector('#models-tabs [data-tab="routing"][aria-selected="true"]')) {
         issues.push("Chat models panels mismatch: " + chatModelPanels.join("|"));
       }
 
@@ -7708,7 +7711,7 @@ fn three_levels_chat_work_build_in_headless_browser() {
         "Routines opened with hidden-view banner",
       );
       const bannerText = document.getElementById("level-hidden-banner").textContent || "";
-      if (!bannerText.includes("This tool is not in your side bar yet. Show it under Tools & System?")) {
+      if (!bannerText.includes("This tool is hidden in Essentials.")) {
         issues.push("Unexpected hidden-view banner text: " + bannerText);
       }
       if (localStorage.getItem("eva.level") !== "chat") {
@@ -8321,7 +8324,7 @@ fn templates_gallery_and_settings_map_in_headless_browser() {
       issues.push("Chat Settings Map groups mismatch: " + visibleMapGroups().join(","));
     }
     const chatItems = visibleMapItems().join(",");
-    if (chatItems !== "general,models,plugins,memory,safety,privacy,connection,phone,templates,system,updates") {
+    if (chatItems !== "general,models,chat-defaults,plugins,memory,safety,privacy,connection,phone,templates,system,updates") {
       issues.push("Chat Settings Map items mismatch: " + chatItems);
     }
 
@@ -8392,7 +8395,7 @@ fn templates_gallery_and_settings_map_in_headless_browser() {
       issues.push("Work Settings Map groups mismatch: " + visibleMapGroups().join(","));
     }
     const workItems = visibleMapItems().join(",");
-    if (workItems !== "general,models,plugins,memory,safety,privacy,connection,phone,templates,system,updates,packs,routines,factories,machines,model-order,run-route") {
+    if (workItems !== "general,models,chat-defaults,plugins,memory,safety,privacy,connection,phone,templates,system,updates,packs,routines,factories,machines,model-order,run-route") {
       issues.push("Work Settings Map items mismatch: " + workItems);
     }
 
@@ -8440,7 +8443,7 @@ fn templates_gallery_and_settings_map_in_headless_browser() {
     const buildItems = visibleMapItems().join(",");
     if (
       buildItems !==
-      "general,models,plugins,memory,safety,privacy,connection,phone,templates,system,updates,packs,routines,factories,machines,model-order,run-route"
+      "general,models,chat-defaults,plugins,memory,safety,privacy,connection,phone,templates,system,updates,packs,routines,factories,machines,model-order,run-route"
     ) {
       issues.push("Build Settings Map items mismatch: " + buildItems);
     }
@@ -11084,6 +11087,8 @@ fn run_approval_card_folder_and_agent_in_headless_browser() {
       );
       input.value = "Start a workbench run that needs approval";
       input.dispatchEvent(new Event("input", { bubbles: true }));
+      await waitForState(() => byId("chat-send-btn")?.disabled === false, "account ready to request a run");
+      if (byId("chat-input")?.value !== input.value) issues.push("run prompt lost before sending");
       byId("chat-send-btn").click();
       return waitForState(
         () => {
@@ -12455,6 +12460,10 @@ fn phase4_artifacts_lightbox_freeform_vertex_in_headless_browser() {
     const input = byId("chat-input");
     input.value = "Render a 3D scene";
     input.dispatchEvent(new Event("input", { bubbles: true }));
+    // The draft can be edited before the host account has been checked.
+    // Send only when the reviewed destination becomes available.
+    await waitForState(() => byId("chat-send-btn")?.disabled === false, "render account ready");
+    if (byId("chat-input")?.value !== "Render a 3D scene") issues.push("render prompt lost during account check");
     byId("chat-send-btn")?.click();
 
     await waitForState(
@@ -12978,6 +12987,7 @@ fn session_allow_approval_flow_in_headless_browser() {
       byId("chat-send-btn")?.click();
     };
 
+    await waitForState(() => byId("chat-send-btn")?.disabled === false, "ready to request approval");
     sendPrompt("Run raw shell command that needs approval and wait");
     const noSessionSel = '.approval-card.is-inline[data-approval-id="apr-harness-nosession-01"][data-approval-status="pending"]';
     const noSessionCard = await waitForState(() => document.querySelector(noSessionSel), "raw shell card");
@@ -13236,6 +13246,10 @@ fn keyboard_question_nav_and_chat_stop_in_headless_browser() {
     const input = document.getElementById("chat-input");
     input.value = "Run check that needs approval and wait";
     input.dispatchEvent(new Event("input", { bubbles: true }));
+    await waitForState(() => document.getElementById("chat-send-btn")?.disabled === false, "agent and account ready");
+    if (document.getElementById("chat-input")?.value !== "Run check that needs approval and wait") {
+      issues.push("approval prompt lost during account check");
+    }
     document.getElementById("chat-send-btn")?.click();
     const stopBtn = await waitForState(() => document.getElementById("chat-stop-btn"), "stop button visible");
     stopBtn?.click();
@@ -13965,10 +13979,10 @@ fn redesign_features_and_preview_endpoints_work_end_to_end() {
     }
     let view_factories_js = std::str::from_utf8(eva_web::asset("ui/view-factories.js").unwrap().bytes).unwrap();
     for expected in [
-        "1. Project & folder",
-        "2. Purpose & checks",
-        "3. Execution & proof",
-        "4. Review & confirm",
+        r#"["Choose a folder", "Purpose and checks", "Run settings", "Review and confirm"]"#,
+        r#""Step " + stepNum + " of " + steps.length"#,
+        "factory-wizard-steps",
+        r#""aria-current": "step""#,
         "factories-tabs",
         "mountEmbeddedWatch",
     ] {
@@ -14003,6 +14017,18 @@ fn redesign_features_and_preview_endpoints_work_end_to_end() {
         addr,
         "/api/local/harness-defaults",
         r#"{"machine":"local","harness":"codex","default_model":"gpt-5.3-codex"}"#,
+    );
+    assert!(status.contains("400 Bad Request"));
+    let (status, _, _) = http_put(
+        addr,
+        "/api/local/harness-defaults",
+        r#"{"machine":"gpu-box","harness":"omp","default_preset":"default"}"#,
+    );
+    assert!(status.contains("400 Bad Request"));
+    let (status, _, _) = http_put(
+        addr,
+        "/api/local/harness-defaults",
+        r#"{"machine":"local","harness":"omp","default_preset":"default"}"#,
     );
     assert!(status.contains("200 OK"));
 

@@ -1,6 +1,7 @@
 // Work deliberately starts with no plugins. A selection belongs to this open
 // launch dialog and to one combination of project, model and trust settings.
 import { el, clear } from "./dom.js";
+import { icon } from "./components.js";
 import { fetchWorkPlugins } from "./api.js";
 
 const MAX_ACCOUNTS = 4;
@@ -38,7 +39,8 @@ export function workPluginLaunch(session) {
 
 export function workPluginPicker() {
   const box = el("details", { class: "work-plugins", id: "work-launch-plugins", hidden: true });
-  const title = el("summary", { text: "Choose plugin tools" });
+  const label = el("span", { text: "Choose plugin tools" });
+  const title = el("summary", {}, label, icon("chevron"));
   const panel = el("div", { class: "work-plugins-body" });
   const status = hint("");
   status.setAttribute("role", "status");
@@ -61,7 +63,7 @@ export function workPluginPicker() {
 
   function update() {
     const n = count();
-    title.textContent = n ? n + (n === 1 ? " plugin tool selected" : " plugin tools selected") +
+    label.textContent = n ? n + (n === 1 ? " plugin tool selected" : " plugin tools selected") +
       (selected.size > 1 ? " · " + selected.size + " accounts" : "") : "Choose plugin tools";
     const inputs = groups.querySelectorAll("input");
     const total = inputs.length, sources = groups.childElementCount;

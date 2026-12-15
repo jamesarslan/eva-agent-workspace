@@ -709,8 +709,28 @@ impl Accounts {
             "FreeHand runs shell commands without asking. Eva plugins, including GitHub, are unavailable here."
         };
         let vendor_profiles = crate::agent_profiles::list(&self.cfg, &self.db, &conn)?;
+        // A saved API account only participates when chosen. In particular,
+        // Chat's explicit Agent default must never silently pick a paid account.
+        // Use configuration, not reachability, so a stopped server can be retried.
+        let defaults = crate::local::default_harnesses(&self.db);
+        let native = &defaults["eva"];
+        let account = native["connection_id"].as_str().filter(|id| !id.is_empty());
+        let pin = native["preset"].as_str().and_then(|p| p.strip_prefix("lane:"))
+            .filter(|_| account.is_none());
+        let lanes = self.cfg.ready_lanes();
+        let mut routes = lanes.iter().filter(|lane| {
+            lane.enabled && !providers.iter().any(|p| p.id == lane.id)
+                && pin.is_none_or(|id| lane.id == id && !matches!(lane.kind, crate::router::LaneKind::Cli { .. }))
+        }).peekable();
+        let native_default_configured = routes.peek().is_some();
+        let native_work_configured = match account {
+            Some(id) => entries.iter().any(|entry| entry["id"] == id && entry["ready"] == true),
+            None => routes.any(|lane| lane.matches_purpose(ModelPurpose::Reasoning)),
+        };
         Ok(json!({"model_connections":entries,"vendor_profiles":vendor_profiles,
-        "default_harnesses":crate::local::default_harnesses(&self.db),"connection_support":{
+        "agent_sign_in":crate::agent_profiles::sign_in_options(&self.cfg),
+        "native_default_configured":native_default_configured, "native_work_configured":native_work_configured,
+        "default_harnesses":defaults,"connection_support":{
             "omp":{"supported":omp,"detail":omp_reason},
             "freehand":{"supported":fh,"detail":freehand_reason}
         }}))

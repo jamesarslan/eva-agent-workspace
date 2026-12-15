@@ -534,6 +534,38 @@ fn preview_serves_proofs_and_freehand_connection_and_callback_routes() {
 }
 
 #[test]
+fn build_hub_preserves_maker_drafts_and_keeps_setup_local() {
+    let Some(browser) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+    let mut session = launch_cdp_session(browser);
+    for (width, height, dark) in [(1360, 860, false), (390, 844, true), (320, 640, false)] {
+        let handle = spawn_preview_ready(PreviewScenario::Default);
+        session
+            .open_and_wait(
+                &format!("http://{}/#/factories", handle.addr()),
+                width,
+                height,
+                dark,
+                "!!document.querySelector('#maker-skill-open')",
+                "local makers",
+                DEFAULT_STATE_WAIT_TIMEOUT,
+            )
+            .expect("open Build");
+        let result = session
+            .eval_promise(
+                include_str!("fixtures/build-hub.js"),
+                Instant::now() + DEFAULT_STATE_WAIT_TIMEOUT,
+                "Build disclosures and separate drafts",
+            )
+            .expect("evaluate Build");
+        handle.stop();
+        assert_eq!(result, serde_json::json!("ok"), "Build at {width}x{height}");
+    }
+}
+
+#[test]
 fn build_factory_folder_picker_proofs_sandbox_and_freehand_in_headless_browser() {
     let Some(browser_bin) = find_headless_browser() else {
         eprintln!(
@@ -747,11 +779,21 @@ function checkNoOverflow(screen) {
     );
     setInputValue(document.getElementById("factory-proof-browser-urls"), "http" + "://127.0.0.1:4173/");
     setInputValue(document.getElementById("factory-proof-protected-paths"), "Cargo.lock\ntests/**");
+    // A long form can leave the owner looking straight at the trust checkbox.
+    // Starting the review must show the exact folder and command first.
+    document.getElementById("factory-wizard-prepare-btn").scrollIntoView({ block: "end", behavior: "instant" });
     document.getElementById("factory-wizard-prepare-btn").click();
     await waitForState(
       () => document.getElementById("factory-prepare-review")?.textContent.includes("Proof checking"),
       "Prepare succeeded with proof options",
     );
+    const review = document.getElementById("factory-prepare-review");
+    const viewport = document.getElementById("view-host").getBoundingClientRect();
+    if (review.getBoundingClientRect().top < viewport.top ||
+        document.getElementById("factory-review-command").getBoundingClientRect().bottom > viewport.bottom ||
+        document.getElementById("factory-wizard-trust").checked) {
+      issues.push("Trust review skipped the folder or command, or preselected approval");
+    }
     checkNoOverflow("factories-wizard-step2");
 
     // 2. Per-project Sandbox toggle round-trip in Chat project options

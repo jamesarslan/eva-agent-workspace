@@ -98,7 +98,10 @@
   const original = window.fetch;
   const $ = sel => host.querySelector(sel);
   const rows = () => [...host.querySelectorAll(".wf-row")];
-  const refresh = () => [...host.querySelectorAll(".wf-bar button")].find(b => b.textContent === "Refresh").click();
+  const key = (node, name) => node.dispatchEvent(new KeyboardEvent("keydown", {
+    key: name, bubbles: true, cancelable: true,
+  }));
+  const refresh = () => $('.wf-bar button[aria-label="Refresh"]').click();
   const metric = (id, name) => $('.wf-row[data-row="' + id + '"] [data-metric="' + name + '"]').lastChild.textContent;
   window.fetch = async (input, init) => {
     const url = new URL(input.url || input, location.href);
@@ -121,7 +124,13 @@
     if (url.pathname.startsWith("/api/local/work-sessions/")) {
       const id = url.pathname.split("/").pop();
       transcripts.push(id);
-      return Response.json({ session: sessions.find(s => s.id === id), events: [] });
+      return Response.json({ session: sessions.find(s => s.id === id),
+        events: [
+          { kind: "user_message", payload: { message: "Earlier prompt" } },
+          { kind: "assistant_text", payload: { text: "Earlier reply" } },
+          { kind: "user_message", payload: { message: "Current prompt" } },
+          { kind: "assistant_text", payload: { text: "Current reply" } },
+        ] });
     }
     if (url.pathname.startsWith("/api/local/watch/") || url.pathname.startsWith("/api/local/sessions/")) {
       previews++;
@@ -140,6 +149,17 @@
       check($(".wf-inspector").getBoundingClientRect().top < $(".wf-roster").getBoundingClientRect().top,
         "linked usage hidden below the roster");
     }
+    key($(".wf-inspector"), "Escape");
+    check(document.activeElement.dataset.row === "Work:two", "return to selected row");
+    key(document.activeElement, "End");
+    check(document.activeElement.dataset.row === "Saved:archive", "End moved to the wrong row");
+    key(document.activeElement, "ArrowUp");
+    check(document.activeElement === rows().at(-2), "previous row");
+    key(document.activeElement, "Home");
+    key(document.activeElement, "ArrowDown");
+    check(document.activeElement === rows()[1] && transcripts.length === 1 && !previews && !writes,
+      "keyboard browsing selected an agent or opened history");
+    check(!$(".wf-readout canvas"), "chart without two readings");
     const address = location.href;
     window.history.replaceState(null, "", "#/watch-factory?project=p&session=two");
     for (const id of ["one", "two"]) {
@@ -174,6 +194,10 @@
     check($('.wf-row[data-row="Work:one"] .wf-same-title')?.textContent.includes("PID 112") &&
       $('.wf-row[data-row="Work:two"] .wf-same-title')?.textContent.includes("PID 113"), "indistinguishable sessions");
     check($(".wf-readout").textContent.includes("Session age 3m 5s"), "wrong session age");
+    check($(".wf-activity h3").textContent === "Current turn" && $(".wf-lines").textContent.includes("Current reply") &&
+      !$(".wf-lines").textContent.includes("Earlier prompt") &&
+      $(".wf-earlier").textContent.includes("Earlier reply") && !$(".wf-earlier").open, "wrong activity scope");
+    check(!$('.wf-row[data-row="Saved:archive"] .wf-value:not([hidden])'), "empty saved-session metrics");
     check($(".wf-list").innerText.includes("1/3 tasks") && $(".wf-list").innerText.includes("Check size"), "reported task progress");
     const filter = $('.wf-toolbar input[type="search"]');
     filter.value = "PID 11";
@@ -196,12 +220,17 @@
     refresh();
     await wait(() => metric("Work:one", "cpu") === "4.5%", "refresh");
     check($(".wf-readout canvas") && $(".wf-explain").open && $(".wf-composer input").value === "Draft", "refresh lost detail");
+    check($(".wf-metric[data-metric=cpu] canvas")?.getAttribute("aria-label")?.includes("Latest 4.5%") &&
+      $(".wf-metric[data-metric=gpu] canvas")?.getAttribute("aria-label")?.includes("Latest 0%") &&
+      $(".wf-window").textContent.includes("Last 7 s"), "missing current value, zero, or time span");
     check(!$(".wf-child-use").textContent, "old child usage remained");
     check($(".wf-inspector .wf-head").textContent.includes("Renamed task"), "old title remained");
     $('.wf-sort[data-metric="memory"]').click();
     check(rows()[0].dataset.row === "Work:two" && rows().at(-1).dataset.row === "Saved:archive", "sort");
     $('.wf-key[data-state="saved"]').click();
     check(rows().length === 1 && rows()[0].dataset.row === "Saved:archive" && !$(".wf-readout"), "saved filter");
+    check($(".wf-columns").hidden && $(".wf-keynote").hidden && !$(".wf-sort") &&
+      !$(".wf-value:not([hidden])"), "empty process columns or misleading controls");
     $('.wf-key[data-state=""]').click();
     reading = { ...snapshot, outside_unavailable: true };
     refresh();
@@ -213,6 +242,8 @@
     refresh();
     await wait(() => metric("Work:one", "cpu") === "36.5%", "direct Windows reading");
     check(metric("Work:one", "memory") === "32 MiB" && metric("Work:one", "gpu") === "—", "Windows working set or GPU");
+    check(!$('.wf-sort[data-metric="gpu"]') && !$('.wf-metric[data-metric="gpu"] canvas') &&
+      $('.wf-window [data-metric="gpu"]').textContent.includes("No data"), "unavailable GPU shown as measured");
     check($(".wf-readout").textContent.includes("Direct process only") &&
       $(".wf-explain").textContent.includes("child’s usage is excluded") &&
       host.textContent.includes("Windows measures only"), "Direct process scope");
@@ -222,6 +253,7 @@
     await wait(() => $(".wf-resources").textContent.includes("Child processes are excluded"), "Windows missing process");
     check(!$(".wf-readout") && $(".wf-resources").textContent.includes("Session age 3m 24s"),
       "missing Windows reading left a stale chart or lost session age");
+    check(!$(".wf-sort") && !$(".wf-value:not([hidden])"), "stale metric controls");
     reading = snapshot;
     localStorage.setItem("eva.watch.outside", "0");
     refresh();

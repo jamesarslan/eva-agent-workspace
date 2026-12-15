@@ -8,6 +8,7 @@ import { announce, el } from "./dom.js";
 import { chip, mark, notice, panel, stepWizardDialog } from "./components.js";
 import { openRouterApproval, validApprovalCode } from "./openrouter-browser.js";
 import { hasModelConnections } from "./model-connections.js";
+import { syncAgentDefaults } from "./agent-profiles.js";
 
 let visit = null;
 export function stopConnectionAccounts() {
@@ -114,9 +115,13 @@ export function connectionAccounts(router = null) {
     if (changed && visit.report && !visit.card.el.inert) showRoutes(visit);
     return visit.card.el;
   }
-  const add = button("OpenRouter Free", () => editAccount(scope));
+  const add = button("OpenRouter Free", () => editAccount(scope), "btn sm quiet");
   add.id = "model-account-add";
+  add.title = "Add a separate OpenRouter Free account";
   const card = panel("Model connections", { id: "model-accounts", actions: [add] });
+  card.el.querySelector(".panel-title").replaceChildren(
+    el("span", { class: "models-wide", text: "Model connections" }),
+    el("span", { class: "models-narrow", text: "API & local" }));
   card.el.hidden = true;
   const scope = { card, add, router, seq: 0, controller: new AbortController() };
   visit = scope;
@@ -149,6 +154,7 @@ async function refresh(scope, message = "", problem = false, focusId = "") {
     if (visit !== scope || seq !== scope.seq) return;
     card.el.hidden = !hasModelConnections(report);
     if (card.el.hidden) return;
+    if (scope.report) syncAgentDefaults(report);
     scope.report = report;
     scope.message = message;
     scope.problem = problem;
@@ -175,11 +181,11 @@ function showRoutes(scope) {
   const { card, add, router, report, message, problem, focusId } = scope;
   const accounts = report.model_connections;
   const routes = Array.isArray(router?.routes) ? router.routes : [];
-  card.countNode.textContent = accounts.length;
+  card.countNode.textContent = accounts.length || "";
   add.hidden = false;
   card.body.replaceChildren(el("p", { class: "model-account-intro", text: accounts.length
-    ? "API and local models. Check verifies the saved settings. Send a message to test the model."
-    : "Share an API or a local model with Eva, OMP and Pi. External providers receive prompts and tool results." }));
+    ? "Defaults apply to new chats. Existing chats keep their account."
+    : "Add an API account or local server to use with Eva Native, OMP or Pi." }));
   if (message) {
     card.body.append(notice(problem ? "danger" : "info", message));
     if (scope.announced !== scope.seq) {
@@ -191,10 +197,15 @@ function showRoutes(scope) {
   const rows = el("div", { class: "rows" });
   for (const account of accounts) {
     const route = routes.find(r => r.connection_id === account.id && ["shared_provider", "api_connection"].includes(r.kind));
-    const selected = route ? route.active || route.is_default ||
-      (route.kind === router?.active_default?.kind && route.id === router.active_default.id) : account.preferred;
-    const actions = el("div", { class: "model-account-actions" },
-      button("Check", () => check(scope, account)));
+    const selected = route && router?.active_default
+      ? route.kind === router.active_default.kind && route.id === router.active_default.id
+      : route ? route.active || route.is_default : account.preferred;
+    const probe = button("Check", () => check(scope, account), "btn sm quiet");
+    probe.title = account.provider === "OpenRouter"
+      ? "Ask OpenRouter to verify the saved key."
+      : "Check the saved settings. Send a message to test the model.";
+    probe.setAttribute("aria-description", probe.title);
+    const actions = el("div", { class: "model-account-actions" }, probe);
     if (account.id === focusId) focus = actions.firstElementChild;
     const ready = account.ready === true;
     if (route && !selected && ready && route.can_set_default === true) {
@@ -209,12 +220,14 @@ function showRoutes(scope) {
     const details = [account.billing, !account.shared && account.model,
       account.reasoning_effort && account.reasoning_effort !== "auto" && account.reasoning_effort + " effort",
       !ready && account.detail, !account.managed && !account.shared && "Manage this connection in the CLI."].filter(Boolean);
-    rows.append(el("div", { class: "row model-account-row", attrs: { role: "group", "aria-label": account.label } },
-      mark(ready ? "ok" : "warn"),
+    rows.append(el("div", { class: "row model-account-row" + (selected ? " is-default" : ""),
+      attrs: { role: "group", "aria-label": account.label } },
+      mark(ready ? selected ? "ok" : "idle" : "warn"),
       el("div", { class: "row-main" },
         el("div", { class: "model-account-name" },
           el("span", { class: "row-title", text: account.label }),
-          chip(!ready ? "Needs attention" : selected ? "Default" : "Saved", !ready ? "warn" : selected ? "accent" : "ok")),
+          selected ? chip("Default", "accent") : null,
+          !ready ? chip("Needs attention", "warn") : !selected ? chip("Saved") : null),
         el("span", { class: "row-meta", text: details.join(" · ") }),
         chats.length ? el("span", { class: "row-meta account-agents", text: "Chat with " + chats.join(", ") }) : null),
       actions));
@@ -227,7 +240,7 @@ function reviewDefault(scope, route, account) {
   if (visit !== scope || scope.dismiss) return;
   const active = scope.router?.active_default;
   const current = active?.kind === "vendor_profile" ? active :
-    scope.report?.vendor_profiles?.find(r => r.preferred);
+    !active && scope.report?.vendor_profiles?.find(r => r.preferred);
   if (!current) return preferAccount(scope, route, "");
   const handle = stepWizardDialog({
     id: "shared-default-confirm", title: "Replace the preferred sign-in?",

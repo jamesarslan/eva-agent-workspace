@@ -26,6 +26,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::config::{default_data_dir, EvaConfig};
+use crate::secrets::SessionSecretVault;
+
+mod personal;
 
 /// Shared state for template gallery routes, with injectable seams for unit tests.
 #[derive(Clone)]
@@ -34,6 +37,7 @@ pub struct TemplatesState {
     eva_home: Option<PathBuf>,
     cwd: Option<PathBuf>,
     use_system_vault: bool,
+    vault: Arc<SessionSecretVault>,
 }
 
 impl TemplatesState {
@@ -44,6 +48,7 @@ impl TemplatesState {
             cwd: None,
             // Avoid touching the OS keychain during automated tests.
             use_system_vault: !cfg!(test),
+            vault: Arc::new(SessionSecretVault::new()),
         }
     }
 
@@ -54,6 +59,7 @@ impl TemplatesState {
             eva_home: Some(eva_home),
             cwd: None,
             use_system_vault: false,
+            vault: Arc::new(SessionSecretVault::new()),
         }
     }
 
@@ -68,6 +74,7 @@ impl TemplatesState {
             eva_home: Some(eva_home),
             cwd: Some(cwd),
             use_system_vault: false,
+            vault: Arc::new(SessionSecretVault::new()),
         }
     }
 
@@ -92,15 +99,18 @@ impl TemplatesState {
 }
 
 /// Mount `/api/local/templates*` using the daemon's real data directory.
-pub fn routes<S: Clone + Send + Sync + 'static>(cfg: Arc<EvaConfig>) -> Router<S> {
-    routes_with_state(TemplatesState::new(cfg))
+pub fn routes<S: Clone + Send + Sync + 'static>(cfg: Arc<EvaConfig>, db: &crate::db::EvaDb) -> Router<S> {
+    let mut state = TemplatesState::new(cfg);
+    state.eva_home = Some(db.data_dir());
+    state.vault = Arc::clone(&db.secrets_vault);
+    routes_with_state(state)
 }
 
 /// Mount `/api/local/templates*` with explicit [`TemplatesState`].
 pub fn routes_with_state<S: Clone + Send + Sync + 'static>(state: TemplatesState) -> Router<S> {
     Router::new()
-        .route("/api/local/templates", get(api_list_templates))
-        .route("/api/local/templates/{id}", get(api_get_template))
+        .route("/api/local/templates", get(api_list_templates).post(personal::create))
+        .route("/api/local/templates/{id}", get(api_get_template).put(personal::edit).delete(personal::delete))
         .route("/api/local/templates/{id}/render", post(api_render_template))
         .with_state(state)
 }
@@ -272,6 +282,8 @@ struct TemplateListItem {
 #[derive(Debug, Serialize)]
 struct TemplateDetailResponse {
     id: String,
+    revision: String,
+    editable: bool,
     title: String,
     summary: String,
     level: TemplateLevel,
@@ -292,6 +304,7 @@ struct TemplateDetailResponse {
 struct RenderTemplateRequest {
     #[serde(default)]
     values: BTreeMap<String, String>,
+    revision: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -411,6 +424,7 @@ async fn api_get_template(
                 format!("No template with id '{id}'."),
             ));
         };
+        let editable = personal::editable(&data_dir, &loaded);
         let env = st.env_check(data_dir);
         let needs_status = evaluate_needs(&loaded.template.needs, &env);
         let missing_needs = missing_needs_from(&needs_status);
@@ -424,6 +438,8 @@ async fn api_get_template(
             .collect();
         let prompt = loaded.template.words.clone();
         Ok(TemplateDetailResponse {
+            editable,
+            revision: personal::revision(&loaded.template),
             id: loaded.template.id,
             title: loaded.template.title,
             summary: loaded.template.description,
@@ -473,12 +489,19 @@ async fn api_render_template(
                 format!("No template with id '{id}'."),
             ));
         };
+        if req.revision.is_some_and(|r| r != personal::revision(&loaded.template)) {
+            return Err(personal::conflict());
+        }
+        if req.values.values().any(|v| st.vault.unsafe_for_memory(v)) {
+            return Err(personal::private_text());
+        }
         let env = st.env_check(data_dir);
         let needs_status = evaluate_needs(&loaded.template.needs, &env);
         let missing_needs = missing_needs_from(&needs_status);
         let ready = missing_needs.is_empty();
 
         match fill_template(&loaded.template, &req.values) {
+            Ok(filled) if st.vault.unsafe_for_memory(&filled.words) => Err(personal::private_text()),
             Ok(filled) => Ok(RenderTemplateResponse {
                 id: filled.id,
                 title: filled.title,
@@ -564,11 +587,131 @@ mod tests {
     }
 
     fn post_json(url: &str, body: Value) -> (u16, Value) {
-        match ureq::post(url).send_json(body) {
+        write_json("POST", url, body)
+    }
+
+    fn write_json(method: &str, url: &str, body: Value) -> (u16, Value) {
+        match ureq::request(method, url).send_json(body) {
             Ok(r) => (r.status(), r.into_json().unwrap_or(Value::Null)),
             Err(ureq::Error::Status(c, r)) => (c, r.into_json().unwrap_or(Value::Null)),
-            Err(e) => panic!("POST {url} failed: {e}"),
+            Err(e) => panic!("{method} {url} failed: {e}"),
         }
+    }
+
+    #[tokio::test]
+    async fn personal_templates_use_cli_files_and_reject_stale_writes() {
+        let tmp = TempDir::new("personal");
+        let home = tmp.path().to_path_buf();
+        let base = spawn_test_server(TemplatesState::with_test_home(
+            Arc::new(EvaConfig::default()), home.clone(),
+        )).await;
+        tokio::task::spawn_blocking(move || {
+            let url = format!("{base}/api/local/templates");
+            let draft = json!({"kind":"chat","title":"Draft handoff","prompt":"Record {notes}"});
+            let (code, saved) = post_json(&url, draft.clone());
+            assert_eq!(code, 200, "{saved}");
+            let id = saved["id"].as_str().unwrap();
+            let file = home.join("templates").join(format!("{id}.toml"));
+            let user = get_template(Some(&home), id).unwrap();
+            assert_eq!(user.template.words, "Record {notes}");
+            assert_eq!(user.path.as_ref(), Some(&file));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(file.metadata().unwrap().permissions().mode() & 0o077, 0);
+            }
+            let item = format!("{url}/{id}");
+            let detail = get_json(&item).1;
+            assert_eq!(detail["editable"], true);
+            assert_eq!(detail["revision"], saved["revision"]);
+            let mut edit = draft;
+            edit["revision"] = saved["revision"].clone();
+            edit["prompt"] = json!("Check {notes} for {audience}.");
+            let (a, b) = std::thread::scope(|s| {
+                let first = s.spawn(|| write_json("PUT", &item, edit.clone()));
+                let second = write_json("PUT", &item, edit.clone());
+                (first.join().unwrap(), second)
+            });
+            assert!(matches!((a.0,b.0), (200,409) | (409,200)));
+            let stale = json!({"revision":saved["revision"]});
+            assert_eq!(post_json(&format!("{item}/render"), stale.clone()).0, 409);
+            assert_eq!(write_json("DELETE", &item, stale).0, 409);
+            let next = get_json(&item).1;
+            assert_eq!(next["inputs"].as_array().unwrap().len(), 2);
+            let answers = json!({"values":{"notes":"progress","audience":"review"},"revision":next["revision"]});
+            let preview = post_json(&format!("{item}/render"), answers).1;
+            assert_eq!(preview["rendered"], "Check progress for review.");
+            assert!(!std::fs::read_to_string(&file).unwrap().contains("progress"));
+            let deletion = json!({"revision":next["revision"]});
+            assert_eq!(write_json("DELETE", &item, deletion).0, 200);
+            assert!(!file.exists());
+            assert_eq!(get_json(&item).0, 404);
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn personal_template_copy_protects_files_setup_secrets_and_owner_boundary() {
+        let tmp = TempDir::new("copy");
+        let home = tmp.path().to_path_buf();
+        let mut locked = EvaConfig::default();
+        locked.server.cf_access_allowed_emails = vec!["owner@example.com".into()];
+        let guarded = spawn_test_server(TemplatesState::with_test_home(Arc::new(locked), home.clone())).await;
+        let base = spawn_test_server(TemplatesState::with_test_home(
+            Arc::new(EvaConfig::default()), home.clone(),
+        )).await;
+        tokio::task::spawn_blocking(move || {
+            let url = format!("{base}/api/local/templates");
+            let src = format!("{url}/fix-failing-test");
+            let source = get_json(&src).1;
+            assert_eq!(source["editable"], false);
+            let mut draft = json!({"kind":source["kind"],"prompt":source["prompt"],
+                "title":"My test check","revision":source["revision"]});
+            assert_eq!(post_json(&format!("{guarded}/api/local/templates"), draft.clone()).0, 403);
+            assert_eq!(write_json("PUT", &src, draft.clone()).0, 409);
+            let delete = json!({"revision":source["revision"]});
+            assert_eq!(write_json("DELETE", &src, delete).0, 409);
+            let bad = format!("{}={}", "password", "example-for-test");
+            for value in [bad, "protected:L$$".into()] {
+                let body = json!({"kind":"chat","title":"Demo","prompt":value});
+                let (code, error) = post_json(&url, body);
+                assert_eq!(code, 400);
+                assert!(!error.to_string().contains(&value));
+            }
+            let path_input = json!({"kind":"chat","title":"Demo","prompt":"Hello","path":"other.toml"});
+            assert_eq!(post_json(&url, path_input).0, 400);
+            assert!(!home.join("templates").exists());
+            draft["copy_from"] = source["id"].clone();
+            let copy = post_json(&url, draft).1;
+            let id = copy["id"].as_str().unwrap();
+            let copy_url = format!("{url}/{id}");
+            let current = get_json(&copy_url).1;
+            assert_eq!(current["needs"], source["needs"]);
+            assert_eq!(current["inputs"], source["inputs"]);
+            assert_eq!(current["editable"], true);
+            let file = home.join("templates").join(format!("{id}.toml"));
+            let manual = format!("{}\n# A manual edit\n", std::fs::read_to_string(&file).unwrap());
+            std::fs::write(&file, &manual).unwrap();
+            assert_eq!(get_json(&copy_url).1["editable"], false);
+            let remove = json!({"revision":copy["revision"]});
+            assert_eq!(write_json("DELETE", &copy_url, remove).0, 409);
+            assert_eq!(std::fs::read_to_string(file).unwrap(), manual);
+        }).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn personal_template_writes_refuse_linked_directories() {
+        let tmp = TempDir::new("links");
+        let elsewhere = TempDir::new("elsewhere");
+        std::os::unix::fs::symlink(elsewhere.path(), tmp.path().join("templates")).unwrap();
+        let base = spawn_test_server(TemplatesState::with_test_home(
+            Arc::new(EvaConfig::default()), tmp.path().to_path_buf(),
+        )).await;
+        let (code, _) = tokio::task::spawn_blocking(move || {
+            post_json(&format!("{base}/api/local/templates"), json!({"kind":"work","title":"Task","prompt":"Draft {task}."}))
+        }).await.unwrap();
+        assert_eq!(code, 409);
+        assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
     }
 
     #[tokio::test]

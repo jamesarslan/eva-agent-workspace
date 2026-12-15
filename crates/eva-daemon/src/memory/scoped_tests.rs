@@ -281,6 +281,54 @@ fn older_marked_notes_resurface_only_for_their_enabled_project_after_restart() {
 }
 
 #[test]
+fn conversational_recall_finds_the_subject_after_introductory_words() {
+    let home = Home::new();
+    let folder = home.folder("shipments");
+    let db = home.open();
+    let scope = db.bind_memory_scope(folder.to_str(), None, true, true).unwrap();
+    for decision in [
+        "Decision: Retain Cobalt webhook identities for 41 hours.",
+        "Decision: Kontrollera mätvärden i 37 minuter.",
+        "Decision: 受信記録 は 22 時間",
+    ] {
+        assert!(db.remember_marked_line(Some(&folder), decision).unwrap());
+    }
+    for i in 0..15 {
+        save_note(&db, &scope.id, &format!("Check the release report for batch {i}"));
+    }
+    drop(db);
+    let db = home.open();
+    for (prompt, expected) in [
+        ("Could you remind me what we decided about the Cobalt webhook retention window?", "41 hours"),
+        ("Kan du påminna mig om vad vi bestämde om våra mätvärden?", "37 minuter"),
+        ("Could you pull up our previous decision about 受信記録?", "22 時間"),
+    ] {
+        let context = db.render_scoped_for_request(Some(&folder), prompt).unwrap();
+        assert!(context.contains(expected), "{prompt}");
+        assert!(!context.contains(prompt));
+        assert!(context.chars().count() <= MAX_SCOPED_CONTEXT_CHARS);
+    }
+    db.bind_memory_scope(folder.to_str(), None, false, false).unwrap();
+    assert!(db.render_scoped_for_request(Some(&folder), "Cobalt webhook").is_none());
+}
+
+#[test]
+fn conversational_terms_stay_bounded_and_keep_distinct_words_at_both_ends() {
+    let mut prompt = "Mått mått MÅTT _ --- ".to_string();
+    for i in 0..30 {
+        prompt.push_str(&format!("part{i} "));
+    }
+    prompt.push_str("機器");
+    let terms = scoped_terms(NoteReader::Agent, &prompt);
+    assert_eq!(terms.len(), 24);
+    assert_eq!(terms[0], "\"Mått\"");
+    assert_eq!(terms[1], "\"part0\"");
+    assert_eq!(terms[23], "\"機器\"");
+    assert_eq!(scoped_terms(NoteReader::Agent, &format!("{} hidden", "å ".repeat(256))), ["\"å\""]);
+    assert_eq!(scoped_terms(NoteReader::Owner, "Part 4"), ["\"Part\"", "\"4\""]);
+}
+
+#[test]
 fn crowded_folder_context_keeps_enabled_shared_notes_within_the_same_budget() {
     let home = Home::new();
     let local = home.folder("lanterns");

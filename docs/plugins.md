@@ -99,6 +99,18 @@ Eva starts `gh` with its [default profile](https://cli.github.com/manual/gh_help
 
 Eva asks the CLI to use the saved workspace for each [API request](https://developers.notion.com/cli/guides/api-requests). It checks the workspace and connection IDs before and after each read. If Notion omits a required ID or the sign-in changes, the read stops. To select a different workspace, connection or page, add another account. The separate **Notion** plugin uses an internal integration secret and has its own permissions.
 
+## Slack for invited channels
+
+Open **Plugins → Slack**. The computer running Eva needs Node.js and npx for the [community Slack adapter](https://github.com/korotovsky/slack-mcp-server/tree/v1.3.0).
+
+1. Open the app template in Plugins. Choose a workspace in Slack, review the [app manifest](https://docs.slack.dev/app-manifests/configuring-apps-with-app-manifests/) and install the app. Workspace rules may require an administrator’s approval or prevent creating apps.
+2. In Slack’s **OAuth & Permissions**, copy the **Bot User OAuth Token** into the account form in Eva. Keep **Read-only** on. Save and test the connection.
+3. Invite the bot to a channel in Slack. Share only the tools your agent needs. Ask it to list the bot’s channels with `channels_me`, then use a channel ID to read messages with `conversations_history` or thread replies with `conversations_replies`.
+
+The template requests channel metadata, [history in channels the bot has joined](https://docs.slack.dev/reference/methods/conversations.history/) and user details to identify message authors. It requests no direct messages or posting. Read-only mode starts only those three tools and skips the startup directory cache. Prefer channel IDs because a name lookup can trigger a directory refresh.
+
+Posting requires a separate permission change in Slack, reinstalling the app and turning off read-only mode in Eva. Review the additional tools before sharing. Leave read-only on for the template above.
+
 ## Listing and allowing tools
 
 Eva Native and terminal chats ask before running a tool on a new account. FreeHand can run tools on an enabled server without asking. OMP and native Pi Chat each need a separate tool selection.
@@ -161,9 +173,10 @@ Under **Chat access**, choose an agent and engine to preview which saved account
 | Default FreeHand Chat | **FreeHand** shares the entire server through ACP, subject to agent policy. FreeHand can call its tools without asking. Saved CLI profiles and the text fallback receive no direct plugin links. |
 | OMP Chat | Select the **OMP** column in **Choose Chat tools**. See the steps below. |
 | Native Pi Chat | Select the **Pi** column in **Choose Chat tools** and use an API connection. Pi starts with no tools. |
-| Claude, Codex, Antigravity and Classic | Eva does not attach these accounts to Chat. Switches labelled **project** save separate project launch preferences. |
+| Codex or Claude Code | Choose the tools for that engine. In the Chat composer, open **Plugins** and select the account for this conversation. Claude asks before each call. |
+| Antigravity and Classic | Eva does not attach catalogue accounts to these chats. |
 
-Enabled custom MCP servers follow agent policy in Eva Native and default FreeHand Chat. OMP and Pi Chat sharing and the [OMP Work picker](#using-selected-tools-in-omp-work) cover catalogue accounts only.
+Enabled custom MCP servers follow agent policy in Eva Native and default FreeHand Chat. OMP, Pi, Codex and Claude Chat sharing and the [OMP Work picker](#using-selected-tools-in-omp-work) cover catalogue accounts only.
 
 [FreeHand ACP](https://github.com/microsoft/FreeHand/blob/main/docs/acp.md#trust-and-permissions) runs commands through its shell. Eva’s per-tool approval checkboxes do not limit FreeHand. Only share servers you trust as a whole. Eva withholds catalogue accounts and custom servers from FreeHand in Safe or Plan mode, sandboxed projects, and read-only or draft agents. The core Eva connection remains available for questions and checklists. Settings and servers in FreeHand’s own profile are separate. On Windows, run Eva and FreeHand together in WSL.
 
@@ -175,12 +188,20 @@ Once the account is saved, Eva loads its tools. If the list fails to load, check
 
 Open the account or choose **Review** in **Chat access**. After its list loads, select **Choose Chat tools**. Some accounts offer a shortcut such as **Show tools to open and read a page**. This filters the list without selecting anything. Choose **Show all tools** to see the rest.
 
-- **Allow** gives the account permission to run that tool without asking. Account permission alone does not share the tool with OMP or Pi.
-- **OMP** and **Pi** each select a Chat engine. Checking either also selects **Allow**. Clearing **Allow** removes both selections.
+- **Allow** gives Eva permission to call that tool without an account prompt. Agents can have stricter rules.
+- Select each engine that should have the tool. A check in **OMP**, **Pi**, **Codex** or **Claude** selects **Allow** too. Clearing **Allow** removes all four choices. On a narrow screen, switch between the two pairs of columns.
 - Search for a tool by name. Open its row to see the exact name and description. Each column has a menu to add read-only tools, add all shown tools or clear the shown selection. Adding read-only tools keeps existing selections, including writes.
-- Review the counts and select **Save changes**. The account and both Chat selections save together. If another window changed the choices, reopen the review. Unlisted tools keep their existing permissions. Tools added later start off.
+- Review the counts and select **Save changes**. The account and all Chat selections save together. If another window changed the choices, reopen the review. Unlisted tools keep their existing permissions. Tools added later start off.
 
 To read a repository file in OMP, use the separate hosted **GitHub** plugin with a fine-grained token that has read access to Contents for that repository. Look for `get_file_contents` and select **OMP** on that row. Save, check the selected agent in **Chat access**, then ask OMP Chat to read the README.
+
+### Limit tools for a conversation
+
+Choose **Plugins** beside your message. Choosing fewer accounts here only changes this conversation. It cannot grant a tool that is off for the account or agent. After changing an agent, an account or a folder, check the selection again.
+
+**Eva Native, OMP and Pi** use their saved Chat permissions by default. Linking an account to a project for Work does not limit those Chat permissions to that folder. If an account should stay out of other chats, turn sharing off for that engine. OMP and Pi can use catalogue accounts only.
+
+**Codex and Claude** start with no Eva accounts. Once you share tools in Plugins, select the account again in the conversation. A project link limits these agents to the linked folders. Expanding that set of folders turns their tool choices off until you review them. Moving a chat preserves the messages but clears the selection. Plan mode and sandboxed projects do not support this option. [Read about approvals and supported tools](agent-sign-ins.md#use-eva-plugins-in-codex-and-claude-chat).
 
 ### Individual permissions
 
@@ -189,7 +210,7 @@ Expand **Individual permissions** for separate controls, including **Stop sharin
 For a long list, choose **Select all** to include every tool currently shown for that
 account, including tools that can change or delete data. Review the selection and press
 **Save**. Those tools can run without asking, subject to the agent's other permissions.
-This does not enable engines or share additional tools with OMP or Pi Chat. In **Chat access**,
+This leaves engine choices unchanged and does not add tools to OMP, Pi, Claude or Codex Chat. In **Chat access**,
 each preview shows how many shared tools match the agent policy and current list.
 Tools added later still need approval. **Clear all** followed by **Save** removes these
 account grants. To replace a mixed selection with read-only tools, choose **Clear all**,
@@ -214,7 +235,7 @@ choice. Giving FreeHand access in a project is a separate decision.
 3. Use default OMP Chat or an API connection. Shared results go to the selected model. Safe mode and read-only or draft agents also require a server-provided read-only label. Plan mode, sandboxed projects and saved CLI profiles receive no tools through this bridge.
 4. Choose **Stop sharing** to revoke access. Removing a tool approval also removes its OMP selection. Reapproving it later requires a fresh selection. Changing the account credentials, settings or read-only mode clears the selection.
 
-Eva starts a separate `eva mcp serve --plugins-only <ACCOUNT_ID>` process for each selected account and adds `--read-only` when needed. Install matching `eva` and `eva-d` binaries together. The helper lists only shared names still approved for that account and checks for changes before each call. Ordinary OMP Chat can still have its own built-in tools. The private API connection runs with those tools disabled.
+Eva starts a separate `eva mcp serve --plugins-only <ACCOUNT_ID>` process for each selected account and adds `--read-only` when needed. Install matching `eva` and `eva-d` binaries together. The helper lists only shared names still approved for that account and checks for changes before each call. OMP Chat runs with built-in tools disabled on every account. For local file edits, choose [Work](work.md) and review the project and trust mode.
 
 ### Using selected tools in OMP Work
 

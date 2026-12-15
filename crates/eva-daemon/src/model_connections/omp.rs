@@ -85,26 +85,15 @@ fn resolve_for(
             .map(PathBuf::from)
     });
     let candidate = explicit.or_else(|| {
-        let lookup = BinEnv {
-            path: env
-                .path
-                .as_ref()
-                .and_then(|path| {
-                    std::env::join_paths(std::env::split_paths(path).filter(|p| p.is_absolute()))
-                        .ok()
-                })
-                .filter(|p| !p.is_empty()),
-            home: env
-                .home
-                .clone()
-                .filter(|p| p.is_absolute())
-                .or_else(|| profile.filter(|p| p.is_absolute())),
-            ..BinEnv::default()
-        };
-        lookup.resolve(if windows { "omp.exe" } else { "omp" })
+        eva_local::presets::AgentSearch {
+            windows,
+            requested: None,
+            path: env.path.as_deref(),
+            home: env.home.as_deref().filter(|p| p.is_absolute()).or(profile.as_deref()),
+        }.resolve("omp")
     });
     candidate
-        .filter(|p| p.is_absolute() && (!windows || windows_exe(p)) && p.is_file())
+        .filter(|p| p.is_absolute() && (!windows || windows_exe(p)) && crate::route::is_executable(p))
         .ok_or(if windows {
             WINDOWS_BINARY
         } else {
@@ -123,6 +112,9 @@ impl Drop for RunHome {
 }
 
 pub(super) fn private_dir(path: &Path) -> io::Result<()> {
+    #[cfg(not(unix))]
+    let b = fs::DirBuilder::new();
+    #[cfg(unix)]
     let mut b = fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -310,9 +302,8 @@ pub(super) fn isolate(cmd: &mut Command, run: &RunHome, cwd: &Path) -> Result<()
     Ok(())
 }
 
-/// Chat has no Work approval loop. Disable all built-in tools and use the same
-/// private profile and per-turn endpoint as the RPC driver. ACP session/new
-/// can separately supply only tools explicitly shared with OMP Chat.
+/// Use the same private profile and per-turn endpoint as the RPC driver.
+/// Both print and ACP get their tool restrictions from omp_plugins::chat_args.
 pub(crate) fn prepare_chat(
     cmd: &mut Command,
     bridge: &super::Bridge,
@@ -325,10 +316,7 @@ pub(crate) fn prepare_chat(
     }
     let run = PrivateProfiles(&[]).fresh(&bridge.home, cwd, &bridge.base, bridge.model())?;
     isolate(cmd, &run, cwd)?;
-    cmd.args([
-        "--offline", "--no-title", "--no-prewalk", "--no-tools", "--no-extensions",
-        "--no-lsp", "--no-skills", "--no-rules", "--no-context-files", "--model",
-    ]).arg(format!("{PROVIDER}/{}", bridge.model()));
+    cmd.args(["--offline", "--model"]).arg(format!("{PROVIDER}/{}", bridge.model()));
     Ok(run)
 }
 

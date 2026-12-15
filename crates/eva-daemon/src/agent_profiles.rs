@@ -3,6 +3,7 @@
 //! comparison, never account output, a browser link or a sign-in code.
 
 mod codex;
+mod host_browser;
 mod pi;
 mod status;
 #[cfg(test)]
@@ -266,6 +267,10 @@ impl Row {
         if let Some(name) = &self.profile {
             out["profile"] = json!(name);
         }
+        if host_browser::supports(&self.agent) {
+            out["can_open_browser"] = json!(installed && private && !occupied
+                && host_browser::has_desktop() && host_browser::eligible(self));
+        }
         if self.agent == "pi" {
             out["provider"] = json!(pi::PROVIDER);
             out["can_sign_in"] = json!(cfg!(unix) && !occupied && installed && private
@@ -361,6 +366,24 @@ pub(crate) fn list(cfg: &EvaConfig, db: &EvaDb, c: &Connection) -> Result<Vec<Va
 pub(crate) fn list_all(cfg: &EvaConfig, db: &EvaDb) -> Result<Vec<Value>> {
     let c = conn(db)?;
     list(cfg, db, &c)
+}
+
+/// File detection only. Never start an agent, query its identity or open
+/// the host browser just because the owner visited Models.
+pub(crate) fn sign_in_options(cfg: &EvaConfig) -> Value {
+    let desktop = host_browser::has_desktop();
+    let mut options = serde_json::Map::new();
+    for agent in ["codex", "omp", "pi", "claude", "freehand"] {
+        let installed = binary(cfg, agent, None).is_ok();
+        options.insert(
+            agent.into(),
+            json!({
+                "installed": installed,
+                "host_browser": installed && desktop && host_browser::supports(agent),
+            }),
+        );
+    }
+    Value::Object(options)
 }
 
 pub(crate) fn set_preferred_profile(db: &EvaDb, id: &str, actor: &str) -> Result<()> {

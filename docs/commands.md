@@ -984,7 +984,7 @@ linear               Linear                                            Issues, p
 
 ### `eva freehand`
 
-Set up or inspect Eva's built-in Microsoft FreeHand batteries (5 embedded skills, 5 slash commands, the `pre_bash` safety hook, and the Eva MCP server entry) in `$FREEHAND_HOME` (default `~/.freehand`), without touching `~/.freehand/auth.json`. See [Models and lanes](models-and-lanes.md#connected-agents-and-freehand).
+Set up or inspect Eva's built-in Microsoft FreeHand batteries (6 embedded skills, 5 slash commands, the `pre_bash` safety hook, and the Eva MCP server entry) in `$FREEHAND_HOME` (default `~/.freehand`), without touching `~/.freehand/auth.json`. See [Models and lanes](models-and-lanes.md#connected-agents-and-freehand).
 
 ```sh
 eva freehand setup [--home <DIR>] [--stdio | --eva-url <URL>] [--with-hooks | --no-hooks] \
@@ -995,7 +995,7 @@ eva freehand switch <CONNECTION_OR_PROVIDER> [--model <MODEL>]
 eva freehand callback <LOOPBACK_CALLBACK_URL>
 ```
 
-- `setup`: writes Eva's 5 skills (`eva-workspace`, `eva-plan-and-ask`, `eva-verify-and-ship`, `eva-context-hygiene`, `eva-plugins`), 5 slash commands (`/plan`, `/verify`, `/eva-runs`, `/eva-sync`, `/eva-plugins`), merges `hooks.pre_bash` (`eva hook freehand-pre-bash`, unless `--no-hooks`) and `mcp_servers.eva` (`eva mcp serve` over stdio by default, or Streamable HTTP with `--eva-url <URL>` referencing `Bearer ${EVA_TOKEN}`), and optionally writes an isolated local OpenAI-compatible config to `<EVA_HOME>/freehand-local/config.json` when `--local-base-url` and `--local-model` are given.
+- `setup`: writes Eva's 6 skills (`eva-workspace`, `eva-plan-and-ask`, `eva-verify-and-ship`, `eva-context-hygiene`, `eva-plugins`, `eva-memory-practices`), 5 slash commands (`/plan`, `/verify`, `/eva-runs`, `/eva-sync`, `/eva-plugins`), merges `hooks.pre_bash` (`eva hook freehand-pre-bash`, unless `--no-hooks`) and `mcp_servers.eva` (`eva mcp serve` over stdio by default, or Streamable HTTP with `--eva-url <URL>` referencing `Bearer ${EVA_TOKEN}`), and optionally writes an isolated local OpenAI-compatible config to `<EVA_HOME>/freehand-local/config.json` when `--local-base-url` and `--local-model` are given.
 - `status`: reports whether `freehand` is installed, its version and ACP support, sign-in and Google Vertex AI (gcloud ADC) readiness (by checking `config.json` and ADC file presence, never reading credentials), which connection is active, whether Eva switches to your ChatGPT plan when a limit is reached (`[freehand] switch_on_limit`, on by default), how many batteries are installed, configured MCP servers, and whether the `pre_bash` hook is active.
 - `switch`: atomically switches the active FreeHand connection (e.g. `vertex`, `chatgpt`, `anthropic`, or a saved connection name) under `$FREEHAND_HOME/config.lock`, clears stale provider-specific keys so outgoing settings never bleed into the new provider, and invalidates stale saved ACP sessions. `chatgpt`, `openai` and `openai-responses` reuse FreeHand's own ChatGPT connection and set no model unless you pass `--model`, so FreeHand uses its own ChatGPT default. See [When Gemini reaches its limit](models-and-lanes.md#when-gemini-reaches-its-limit).
 - `callback`: relays a strictly validated local loopback OAuth callback URL (`http://127.0.0.1:<port>/auth/callback?...`) to the running `freehand login --no-browser` listener on the server without logging or storing query parameters.

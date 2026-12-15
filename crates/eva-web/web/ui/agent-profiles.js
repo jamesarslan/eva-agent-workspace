@@ -36,7 +36,7 @@ export function stopAgentProfiles() {
 export function agentProfiles(piSignIn = false) {
   if (visit && current(visit) && visit.piSignIn === piSignIn) return visit.panel.el;
   stopAgentProfiles();
-  const add = button("Add sign-in", () => edit(scope));
+  const add = button("Add sign-in", () => edit(scope), "btn sm quiet");
   add.id = "agent-profile-add";
   const refresh = button("", () => load(scope));
   refresh.classList.add("icon");
@@ -127,37 +127,41 @@ function busy(scope, active) {
   else scope.panel.el.removeAttribute("aria-busy");
 }
 
-async function load(scope, message = "", warning = false, focusId = "") {
+// A new API default can replace an agent sign-in. Use the same read that
+// refreshed the API rows, and leave open dialogs and sign-in checks alone.
+export function syncAgentDefaults(report) {
+  const scope = visit;
+  if (!scope || !current(scope) || scope.dismiss || scope.panel.el.inert ||
+      !Array.isArray(report?.vendor_profiles)) return;
+  const preferred = rows => rows?.find(row => row?.preferred)?.id;
+  if (preferred(scope.rows) !== preferred(report.vendor_profiles) ||
+      scope.apiDefault !== hasApiDefault(report)) load(scope, "", false, "", report);
+}
+
+function hasApiDefault(report) {
+  return Object.values(report.default_harnesses || {}).some(d => d?.connection_id || d?.model_connection);
+}
+
+async function load(scope, message = "", warning = false, focusId = "", report = null) {
   if (!current(scope)) return;
   const seq = ++scope.seq;
   const { panel: card, add } = scope;
   busy(scope, true);
   let next = add;
   try {
-    const report = await fetchModelConnections({ signal: scope.controller.signal });
+    report ??= await fetchModelConnections({ signal: scope.controller.signal });
     if (!current(scope) || seq !== scope.seq) return;
     const profiles = report?.vendor_profiles;
     card.el.hidden = !Array.isArray(profiles);
     if (card.el.hidden) return;
     if (!profiles.every(valid)) throw new Error();
     scope.rows = profiles;
-    card.countNode.textContent = String(profiles.length);
+    scope.apiDefault = hasApiDefault(report);
+    card.countNode.textContent = profiles.length ? String(profiles.length) : "";
     add.hidden = false;
     card.body.replaceChildren(el("p", { class: "model-account-intro",
-      text: "Subscriptions stay with their agent. Plan limits apply. OpenRouter and other API accounts are billed separately.",
+      text: "Plan limits apply. OpenRouter and other APIs bill separately.",
     }));
-    if (profiles.some(p => p.agent === "codex" && ready(p))) {
-      const links = [];
-      if (!profiles.some(p => p.agent === "omp" && ready(p) && p.billing === "ChatGPT via OMP")) {
-        links.push(button("OMP · Chat and Work", () => edit(scope, null, "omp", false)));
-      }
-      if (scope.piSignIn && !profiles.some(p => p.agent === "pi" && ready(p))) {
-        links.push(button("Pi · Chat only", () => edit(scope, null, "pi", false)));
-      }
-      if (links.length) card.body.append(
-        hint("To use ChatGPT outside Codex, add a separate sign-in with the other agent."),
-        actions(...links));
-    }
     if (message) {
       card.body.append(notice(warning ? "warn" : "info", message));
       announce(message);
@@ -169,7 +173,7 @@ async function load(scope, message = "", warning = false, focusId = "") {
     for (const [agent, name] of Object.entries(agents)) {
       for (const row of profiles.filter(p => p.agent === agent)) {
         const pi = row.agent === "pi";
-        const checkBtn = button("Check", () => check(scope, row, checkBtn));
+        const checkBtn = button("Check", () => check(scope, row, checkBtn), "btn sm quiet");
         const remove = button("Remove", () => edit(scope, row), "btn sm quiet");
         const controls = actions();
         if (!row.existing && row.installed && !row.in_use && !ready(row) && row.state !== "claude_update" &&
@@ -196,8 +200,7 @@ async function load(scope, message = "", warning = false, focusId = "") {
           };
           const prefer = button(row.preferred ? "Clear default" : "Make default", () => {
             // A single profile in an empty installation has nothing to replace.
-            const replacing = profiles.some(p => p.preferred) || Object.values(report.default_harnesses || {})
-              .some(d => d?.connection_id || d?.model_connection);
+            const replacing = profiles.some(p => p.preferred) || scope.apiDefault;
             if (row.preferred || !replacing) return apply();
             if (!current(scope) || scope.panel.el.inert || scope.dismiss) return;
             const ui = modal(scope, "Change your default?");
@@ -221,7 +224,7 @@ async function load(scope, message = "", warning = false, focusId = "") {
         const account = agent === "omp" ? [
           row.existing && row.profile, ready(row) && row.billing === "ChatGPT via OMP" && row.billing,
         ].filter(Boolean).join(" · ") : row.billing;
-        const meta = [name, row.agent === "codex" && (row.model || "Codex default model"), pi && row.model, account, pi ? "Chat only · no tools" : row.existing ? "Existing sign-in" : "Separate profile"];
+        const meta = [name, (row.agent === "codex" || pi) && row.model, account, pi ? "Chat only · no tools" : row.existing ? "Existing sign-in" : "Separate profile"];
         let detail = ready(row) ? (pi ? "Pi checks the profile. Confirm the right account at sign-in." : "") : row.detail;
         if (row.state === "busy") detail = "This account is being updated. Refresh when it finishes.";
         else if (row.in_use) detail = "Finish the session to edit or remove this account.";
@@ -230,19 +233,31 @@ async function load(scope, message = "", warning = false, focusId = "") {
           detail = row.existing ? "Sign in with the agent on Eva’s computer, then choose Check."
             : "Sign in to finish setup, or check a completed sign-in.";
         }
-        rows.append(el("div", { class: "row model-account-row", attrs: { role: "group", "aria-label": name + " · " + row.label } },
+        rows.append(el("div", { class: "row model-account-row" + (row.preferred ? " is-default" : ""),
+          attrs: { role: "group", "aria-label": name + " · " + row.label } },
           mark(ready(row) ? "ok" : "warn"),
           el("div", { class: "row-main" },
             el("div", { class: "model-account-name" },
               el("span", { class: "row-title", text: row.label }),
-              chip(state, ready(row) ? "ok" : "warn"),
-              row.preferred ? chip("Default", "accent") : null),
+              row.preferred ? chip("Default", "accent") : null,
+              row.preferred && state === "Checked" ? null : chip(state, ready(row) ? "ok" : "warn")),
             el("span", { class: "row-meta", text: meta.filter(Boolean).join(" · ") }),
             detail ? el("span", { class: "row-meta", text: detail }) : null),
           controls));
       }
     }
     card.body.append(rows);
+    if (profiles.some(p => p.agent === "codex" && ready(p))) {
+      const links = [];
+      if (!profiles.some(p => p.agent === "omp" && ready(p) && p.billing === "ChatGPT via OMP")) {
+        links.push(button("OMP · Chat and Work", () => edit(scope, null, "omp", false)));
+      }
+      if (scope.piSignIn && !profiles.some(p => p.agent === "pi" && ready(p))) {
+        links.push(button("Pi · Chat only", () => edit(scope, null, "pi", false)));
+      }
+      if (links.length) card.body.append(el("div", { class: "profile-links" },
+        hint("Use ChatGPT with a separate sign-in"), ...links));
+    }
   } catch (err) {
     if (!current(scope) || seq !== scope.seq) return;
     card.el.hidden = err?.status === 404;
@@ -344,7 +359,7 @@ function edit(scope, removing = null, selected = "codex", existing = true) {
       : "Save a separate profile on Eva’s computer. Sign in after saving to keep the agent’s usual account unchanged.";
     if (pi) help.textContent = "Create a separate Pi profile. Sign in with a device code, then choose a model. Chat only, without plugins or file access.";
     if (currentAgent === "omp") help.textContent = existing
-      ? "Leave the profile blank for OMP’s default, or enter its name. Choose Check after saving. Eva needs one sign-in per profile. For Vertex, use OMP with Agent default."
+      ? "Leave blank for OMP’s default profile. Keep one sign-in per profile and choose Check after saving. For Vertex, use Agent default."
       : "Save the profile, then choose Sign in. For ChatGPT, select OpenAI Codex in OMP. This sign-in works in Chat and Work.";
     if (currentAgent === "freehand") help.textContent += " FreeHand runs commands without asking. On Windows, run Eva and FreeHand together in WSL.";
     status.textContent = "";
@@ -354,7 +369,7 @@ function edit(scope, removing = null, selected = "codex", existing = true) {
   } else {
     form.append(field("Agent", agent),
       kind,
-      help, omp, field("Display name", label), hint("Up to 48 characters. Use a short name only. Keep keys and codes out of this field."));
+      help, omp, field("Display name", label), hint("Up to 48 characters. Keep keys and codes out of this field."));
     select(existing);
   }
   form.append(status, actions(ui.cancel, submit));

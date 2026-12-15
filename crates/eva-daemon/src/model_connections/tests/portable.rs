@@ -429,6 +429,10 @@ async fn loopback_api_defaults_route_native_and_omp_chat_and_work_without_a_key(
         let row = &data["model_connections"][0];
         assert_eq!(row["keyless"], true);
         assert_eq!(row["model"], "demo/local");
+        // The fixture's original lanes are unreachable, but configured.
+        // Selecting an account doesn't remove the Agent default option.
+        assert_eq!(data["native_work_configured"], true);
+        assert_eq!(data["native_default_configured"], true);
         for agent in ["harness", "omp"] {
             let reply = send(
                 "POST",

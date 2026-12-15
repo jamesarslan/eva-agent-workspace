@@ -1814,7 +1814,15 @@ Feature flag: `freehand`.
 
 ### `GET /api/settings/harness`
 
-Returns the active `chat_engine` (`harness`, `freehand`, `omp`, `claude`, `codex`, `agy`, or `classic`), `chat_mode` (`chat`, `freeform`, `plan`, or `build`), detected `available_agents` (with `available`, `ready`, `supports_chat`, `supports_runs`, `supports_plan`, `login_preset`, and `wb_profile` — without ever reading vendor tokens), `wb_options` (`workflows` and `profiles` for the Chat quick-run launcher), `freehand` capability/Vertex ADC readiness status, and reachable `local_lanes`.
+The read-only `assistant_engines` map contains explicit engine overrides from `[agents.<id>]`, such as `{"scout":"omp"}`. The same map is included after a successful settings update. A fresh chat uses an assistant override before the global preference. An explicit draft or an existing conversation retains its own destination.
+
+Returns the active `chat_engine` (`harness`, `freehand`, `omp`, `pi`, `claude`, `codex`, `agy`, or `classic`), `chat_mode` (`chat`, `freeform`, `plan`, or `build`), detected `available_agents` (with `available`, `ready`, `supports_chat`, `supports_runs`, `supports_plan`, `login_preset`, and `wb_profile` — without ever reading vendor tokens), `wb_options` (`workflows` and `profiles` for the Chat quick-run launcher), `freehand` capability/Vertex ADC readiness status, and reachable `local_lanes`.
+
+### `GET /api/local/harness-defaults` and `PUT /api/local/harness-defaults`
+
+These owner routes manage defaults on the computer running this Eva server. GET retains historical machine entries for compatibility. PUT accepts only `machine: "local"` or an omitted machine. A paired label returns 400 and leaves stored choices intact. Open Eva on the paired computer to change its settings.
+
+Specify `harness` as `eva`, `omp`, `pi` or `freehand`. Supply a saved API connection in `default_account_id`, or omit the account and set `default_preset` to `default` or an enabled Eva Native `lane:<id>`. When replacing a preferred sign-in with an API connection, supply its reviewed ID in `expected_preferred`. A changed preference returns 409. FreeHand’s API choice affects Work only. Pi uses its account in Chat only.
 
 ### `PUT /api/settings/harness`
 
@@ -1842,7 +1850,7 @@ The `freehand` status in `GET /api/settings/harness` also reports `active_connec
 
 ### `POST /api/local/freehand/install-batteries`
 
-Installs Eva's 5 embedded FreeHand skills, 5 slash commands, `pre_bash` safety hook, and Streamable HTTP Eva MCP server config into `$FREEHAND_HOME` without touching `auth.json`. Writes audit line `freehand_batteries_installed`. Returns `{ "ok": true, "installed_files": [...], "mcp_configured": true, "hooks_configured": true }`.
+Both this owner action and `POST /api/local/harnesses/install-batteries` set up FreeHand on the computer running Eva. They write six skills, five commands, a `pre_bash` hook and the Eva MCP connection. They preserve existing project trust and leave `auth.json` untouched. The result includes `ok`, `installed_files`, `written_count`, `updated_count`, `unchanged_count`, `config_updated`, `trusted_paths_added` (zero), `hooks_configured` and `mcp_configured`. The audit entry records the file count.
 
 ---
 
@@ -1978,6 +1986,14 @@ Revokes one specific allowance (when `allow_key` is given) or clears all session
 
 ---
 
+## Folder memory on another computer
+
+### `POST /api/local/memory/paired-project`
+
+When health lists `paired_project_memory`, the owner can check a paired computer's registered project by sending `machine` (its saved SSH name) and `folder` (its exact path). Eva returns the resolved `target` and optional `port`, the project location, whether a scope `exists`, its `enabled` and `auto_practices` settings, `entry_count` and a single-use `confirmation_id`. It returns no note text.
+
+To save, send the same location with the reviewed confirmation ID and both booleans within `expires_in_seconds` (120 seconds). The remote helper checks that project and its settings again. If the review expires or state has changed, fetch a new review. This operation never enables local notes or creates a project. **Keep notes here** saves an independent local reference. See [Memory](memory.md#use-folder-memory-on-a-paired-computer).
+
 ## Memory on first start and after an upgrade
 
 Eva reads optional `core_state_seed.json` and `archive_seed.json` in the Eva data folder when it first creates memory. Later starts keep the current preferences and archive, including deletions. This applies to existing installations too. A missing or malformed file is skipped.
@@ -1994,6 +2010,8 @@ Check for `work_sessions`, `chat_stop`, `model_connections` (API connections),
 `agent_profiles` (agent sign-ins) and `omp_work_plugins` (OMP Work tools).
 
 - `GET /api/local/presets` — returns secret-free OMP `modelPresets` & capabilities, FreeHand connections & existence-only readiness, live OS sandbox backend detection (`bubblewrap`, `seatbelt`, or `unavailable`), and `trust_modes` (see [Trust modes](#trust-modes)).
+- The `eva:local` preset reports `ready: false` when Eva Native has no configured model for Work’s automatic selection. Named presets report their own availability. OMP and FreeHand report `installed` separately from their accounts. The built-in Claude Code and Codex default presets report whether the program is installed. None of these checks verifies billing.
+  Concurrent requests share the OMP version and help checks, each limited to five seconds. Eva reuses the result for up to 30 seconds when the executable path, size and modification time match. Use `?fresh=1` to repeat these checks. Presets, account availability and trust modes are read on every request.
 - `GET /api/local/work-hub` — returns aggregated `needs_you` items, projects (with `sandbox_enabled`, git branch/dirty status, and saved profile), and active/recent sessions.
   Each `needs_you` item carries `kind` (`approval` or `question`), `request_id`, `summary` (one plain line), and for approvals `command`, `path` and `reason`; for questions `method`, `fields`, `placeholder` and `secret`, so a list can act without opening the session.
 - `GET /api/local/work-sessions` / `POST /api/local/work-sessions` — list or launch a persistent daemon-owned Work Session (`omp`, `freehand`, `claude`, `codex`, or `eva`). Enforces `eva-worklevel` ceilings (`403`) and per-project OS sandboxing fail-closed (`409 sandbox_unavailable`).
@@ -2088,6 +2106,8 @@ the ID returned by Eva when choosing the account. Keep keys and codes out of
 query strings, logs and message text.
 
 To look up a public model, send `{}` to `POST /api/local/model-router/openrouter/models`. The owner’s request fetches a bounded public list at a fixed address. It accepts no provider credentials, URLs or search terms. Filter the results locally.
+
+`GET /api/local/model-connections` and `GET /api/local/presets` include two optional booleans. `native_default_configured` covers the built-in agent’s own enabled model routes in Chat. Saved API accounts require their own selection. `native_work_configured` covers the automatic Work preset, including a selected default account. Both describe configuration without contacting a model. A server outage can still be retried. Older daemons may omit these fields. The browser prevents a start or send when the selected route is known to be empty. Direct Work API clients can still create an offline session.
 
 | Method and path under `/api/local/model-connections` | Input and result |
 | --- | --- |

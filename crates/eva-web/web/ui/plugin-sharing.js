@@ -6,7 +6,7 @@ export const OMP_WORK_GUIDE = "OMP Work requires a shared API or local model acc
 
 // Only the server knows host paths. Match its Windows folder forms for display,
 // never submit a path or replace the account's full project list.
-function projectKey(path, windows) {
+export function projectKey(path, windows) {
   if (!windows) return path;
   return path.replaceAll("/", "\\").toLowerCase().replace(/^\\\\\?\\unc\\/, "\\\\").replace(/^\\\\\?\\/, "");
 }
@@ -16,6 +16,7 @@ export async function reviewProjects(account, host, refresh) {
   const label = account.label || account.name || account.id;
   const key = (folder) => projectKey(folder, host === "windows");
   let enabled = new Set(account.enabled_projects.map(key));
+  let vendorGrants = hasVendorGrants(account);
   const status = el("p", { class: "hint", text: "Loading projects…", attrs: { role: "status" } });
   const list = el("div", { class: "plugin-project-list" });
   const close = el("button", { type: "button", class: "btn sm", text: "Done", on: { click: () => dialog.close() } });
@@ -24,7 +25,9 @@ export async function reviewProjects(account, host, refresh) {
     el("div", { class: "dialog-head" }, el("h2", { id: "plugin-project-title",
       class: "dialog-title", text: "Projects · " + label }), close),
     el("div", { class: "dialog-body" },
-      el("p", { class: "hint", text: OMP_WORK_GUIDE }), status, list));
+      el("p", { class: "hint", text: OMP_WORK_GUIDE }),
+      el("p", { class: "hint", text: "Eva Native, OMP and Pi Chat use their saved permissions across projects." }),
+      status, list));
   const session = currentSessionRevision();
   const active = () => dialog.open && session === currentSessionRevision();
   function dismiss() { dialog.close(); }
@@ -60,15 +63,18 @@ export async function reviewProjects(account, host, refresh) {
         disabled: !connected && !!reason, attrs: { "data-project-toggle": project.id,
           "aria-label": (connected ? "Disconnect " : "Connect ") + name },
         on: { click: () => {
-          if (connected) return save(project, false);
+          const resetsTools = vendorGrants && (connected ? enabled.size === 1 : enabled.size > 0);
+          if (connected && !resetsTools) return save(project, false);
           list.querySelector(".plugin-project-confirm")?.remove();
           const cancel = el("button", { type: "button", class: "btn sm", text: "Cancel",
             on: { click: () => { confirm.remove(); button.focus(); } } });
           const confirm = el("div", { class: "plugin-project-confirm" },
-            el("p", { class: "hint", text: "Connect " + label + " to " + name +
-              "? Project engines already enabled for this account can use it here. This leaves Chat tools and engine switches unchanged." }),
-            el("div", { class: "actions" }, cancel, el("button", { type: "button", class: "btn sm primary", text: "Connect project",
-              attrs: { "data-project-confirm": project.id }, on: { click: () => save(project, true) } })));
+            el("p", { class: "hint", text: (connected ? `Disconnect ${label} from ${name}` : `Connect ${label} to ${name}`) +
+              "? " + (connected ? "" : "Enabled project engines can use this account here. ") +
+              (resetsTools ? "This widens the folder scope. Codex and Claude tools will turn off until you choose them again."
+              : vendorGrants ? "Codex and Claude tools will be limited to this project." : "Chat tools and engine switches stay unchanged.") }),
+            el("div", { class: "actions" }, cancel, el("button", { type: "button", class: "btn sm primary", text: connected ? "Disconnect project" : "Connect project",
+              attrs: { "data-project-confirm": project.id }, on: { click: () => save(project, !connected) } })));
           row.append(confirm);
           cancel.focus();
         } } });
@@ -88,7 +94,10 @@ export async function reviewProjects(account, host, refresh) {
       if (saved.account?.id !== account.id || !Array.isArray(saved.account.enabled_projects)) throw new Error();
       enabled = new Set(saved.account.enabled_projects.map(key));
       if (enabled.has(key(project.folder)) !== next) throw new Error();
-      show((project.name || project.folder) + (next ? " connected." : " disconnected."));
+      const cleared = vendorGrants && !hasVendorGrants(saved.account);
+      vendorGrants = hasVendorGrants(saved.account);
+      show((project.name || project.folder) + (next ? " connected." : " disconnected.") +
+        (cleared ? " Choose Codex and Claude tools again to share them." : ""));
       list.inert = false;
       list.querySelector('[data-project-toggle="' + CSS.escape(project.id) + '"]')?.focus();
     } catch (e) {
@@ -105,13 +114,18 @@ export async function reviewProjects(account, host, refresh) {
   show();
 }
 
-const fields = ["allowed_tools", "omp_chat_tools", "pi_chat_tools"];
-const captions = ["Allow", "OMP", "Pi"];
+function hasVendorGrants(account) {
+  return Boolean(account.codex_chat_tools?.length || account.claude_chat_tools?.length);
+}
+export function hasVendorSharing(account) {
+  return [account.codex_chat_tools, account.claude_chat_tools, account.enabled_projects].every(Array.isArray);
+}
 const piName = (name) => name.replace(/[.-]/g, "_");
-const supported = (name, col) => name.length > 0 && [...name].length <= 128 &&
-  !/[\s*?\[\]]/.test(name) && (col !== 2 || /^[a-zA-Z0-9_.-]+$/.test(name));
+export const supportsSharedTool = (name, col) => name.length > 0 && [...name].length <= 128 &&
+  !/[\s*?\[\]]/.test(name) && (col !== 2 || /^[a-zA-Z0-9_.-]+$/.test(name)) &&
+  (col < 3 || (/^[a-zA-Z0-9_-]{1,37}$/.test(name) && !name.includes("__")));
 
-const firstTasks = {
+export const firstTasks = {
   "free-search": ["Search the web", "web_search_exa"],
   "notion-cli": ["Read a saved page", "notion_page_summary", "notion_page_excerpt"],
   "github-cli": ["Check recent releases", "github_repository_summary", "github_recent_releases"],
@@ -125,7 +139,15 @@ const firstTasks = {
 
 export function reviewSharing(account, tools, save, describe, service) {
   if (document.getElementById("plugin-sharing")) return;
+  const extended = hasVendorSharing(account);
+  const fields = ["allowed_tools", "omp_chat_tools", "pi_chat_tools"];
+  const captions = ["Allow", "OMP", "Pi"];
+  if (extended) {
+    fields.push("codex_chat_tools", "claude_chat_tools");
+    captions.push("Codex", "Claude");
+  }
   const expected = Object.fromEntries(fields.map((f) => [f, [...account[f]].sort()]));
+  if (extended) expected.enabled_projects = [...account.enabled_projects];
   const selected = fields.map((f) => new Set(expected[f]));
   const names = new Set(tools.map((t) => t.name));
   const hiddenCount = expected.allowed_tools.filter((n) => !names.has(n)).length;
@@ -150,22 +172,27 @@ export function reviewSharing(account, tools, save, describe, service) {
       }, { "data-sharing-first": "", "aria-pressed": "false" })
     : null;
   let saving = false;
-  const dialog = el("dialog", { class: "dialog sharing-dialog", id: "plugin-sharing",
+  const dialog = el("dialog", { class: "dialog sharing-dialog" + (extended ? " extended" : ""), id: "plugin-sharing",
     attrs: { "aria-labelledby": "sharing-title", "aria-describedby": "sharing-explainer" } },
     el("div", { class: "sharing-top" },
       el("h2", { id: "sharing-title", class: "dialog-title", text: "Chat tools · " + (account.label || account.name) }),
-      el("p", { id: "sharing-explainer", class: "hint", text: "Allowed tools can run without asking. Selecting OMP or Pi allows that tool and sends its results to the Chat model." }),
+      el("p", { id: "sharing-explainer", class: "hint", text: "Choosing an agent turns on Allow. Tools can run without asking and send results to the model." }),
+      extended ? el("p", { class: "hint", text: "For Codex and Claude, select the account again in Chat → Plugins" +
+        (account.enabled_projects.length ? " in a connected project." : " in each chat.") + " Claude asks before each use." }) : null,
       el("details", { class: "hint" }, el("summary", { text: "Where these choices apply" }),
-        el("p", { text: "Safe mode requires the server’s read-only label. Plan, sandboxed projects and saved CLI profiles get no tools here. Pi needs an API connection. FreeHand uses separate controls." }),
+        el("p", { text: "OMP and Pi Chat use shared tools across projects. Allow also lets Eva Native use the tool without asking when enabled." }),
+        el("p", { text: "Safe mode requires the server’s read-only label. Plan and sandboxed projects get no tools here. Use OMP’s default sign-in or a shared API account for OMP, and a shared account for Pi. FreeHand uses separate controls." }),
+        extended ? el("p", { text: "CLI tool names must be at most 37 letters, digits, underscores or hyphens with no double underscores." }) : null,
+        extended && account.enabled_projects.length ? el("p", { text: "Codex and Claude projects · " + account.enabled_projects.join(", ") }) : null,
         el("p", { text: OMP_WORK_GUIDE }),
-        el("p", { text: "Clearing Allow removes both Chat choices for that tool. New tools stay off." })),
+        el("p", { text: "Clearing Allow removes all Chat choices for that tool. New tools stay off." })),
       hiddenCount ? el("p", { class: "hint", text: hiddenCount + " previously approved but unlisted. Their permissions stay unchanged." }) : null),
     controls, error,
     el("div", { class: "sharing-actions" }, result, cancel, apply));
   const empty = el("p", { class: "hint", text: "No tools match.", hidden: true });
   const visible = () => tools.filter((t) => !rows.get(t.name).row.hidden);
   function set(name, col, checked) {
-    if (checked && !supported(name, col)) return;
+    if (checked && !supportsSharedTool(name, col)) return;
     if (checked) {
       selected[col].add(name);
       selected[0].add(name);
@@ -217,22 +244,38 @@ export function reviewSharing(account, tools, save, describe, service) {
     });
     return picker;
   });
+  if (extended) {
+    const tabs = el("div", { class: "sharing-tabs", attrs: { role: "group", "aria-label": "Chat agents" } });
+    for (const [label, group] of [["OMP & Pi", "main"], ["Codex & Claude", "vendor"]]) {
+      const tab = button(label, () => {
+        dialog.classList.toggle("show-vendor", group === "vendor");
+        for (const choice of tabs.children) choice.setAttribute("aria-pressed", String(choice === tab));
+      }, { "data-agents": group, "aria-pressed": String(group === "main") });
+      tabs.append(tab);
+    }
+    controls.append(tabs);
+  }
   if (filterTask) controls.append(filterTask);
   controls.append(el("div", { class: "sharing-grid sharing-head" }, search, pickers), list);
   for (const tool of tools) {
     const name = tool.name;
     const boxes = captions.map((caption, col) => el("input", {
-      type: "checkbox", value: name, disabled: !supported(name, col) && !selected[col].has(name),
+      type: "checkbox", value: name, disabled: !supportsSharedTool(name, col) && !selected[col].has(name),
       attrs: { "aria-label": caption + " · " + name, "data-sharing-col": col },
       on: { change: (ev) => { set(name, col, ev.target.checked); update(); } },
     }));
-    const heading = el("div", { class: "sharing-title" }, el("strong", { text: tool.title || name }),
+    const title = tool.title && tool.title !== name ? tool.title :
+      name.replace(/^(github|notion|firecrawl|browser)_/, "").replace(/_/g, " ").replace(/^./, c => c.toUpperCase());
+    const heading = el("div", { class: "sharing-title" }, el("strong", { text: title }),
       el("span", { class: tool.reads_only ? "read" : "write", text: tool.reads_only ? "Read only" : "May edit" }));
+    const description = el("div", { class: "sharing-description", id: "sharing-detail-" + rows.size },
+      el("code", { text: name }), describe(tool, true));
     const row = el("div", { class: "sharing-grid sharing-row" },
-      el("details", {}, el("summary", {}, heading), el("code", { text: name }), describe(tool)),
-      boxes.map((box, col) => el("label", {}, box,
-        !supported(name, col) ? el("span", { class: "hint", text: "N/A" }) : null)));
-    rows.set(name, { row, boxes, label: (name + " " + (tool.title || "")).toLowerCase() });
+      el("details", {}, el("summary", { attrs: { "aria-controls": description.id } }, heading)),
+      ...boxes.map((box, col) => el("label", {}, box,
+        !supportsSharedTool(name, col) ? el("span", { class: "hint", text: "N/A", attrs: { title: "This agent does not support the tool name" } }) : null)),
+      description);
+    rows.set(name, { row, boxes, label: (name + " " + title).toLowerCase() });
     list.append(row);
   }
   list.append(empty);
@@ -248,7 +291,10 @@ export function reviewSharing(account, tools, save, describe, service) {
     } catch (e) {
       saving = cancel.disabled = false;
       cancel.textContent = "Close";
+      controls.hidden = true;
+      result.hidden = true;
       apply.hidden = true;
+      cancel.focus();
       error.hidden = false;
       error.textContent = e?.status === 409
         ? "Tools or permissions changed elsewhere. Close this review and check the updated choices."

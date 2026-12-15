@@ -1,13 +1,14 @@
 // Plugins and Starter kits view: grouped plugins with search, and starter kits with folded skills.
 
+import { pluginSetupButton } from "./plugin-start.js";
 import { browserControls, browserState } from "./plugin-browser.js";
-import { OMP_WORK_GUIDE, reviewProjects, reviewSharing } from "./plugin-sharing.js";
-import { pluginAccessReason, CHAT_ENGINES } from "./chat-plugins.js";
+import { OMP_WORK_GUIDE, hasVendorSharing, reviewProjects, reviewSharing } from "./plugin-sharing.js";
+import { pluginAccessReason, CHAT_ENGINES, isVendorEngine } from "./chat-plugins.js";
 import { checkGithubLogin, checkNotionLogin, currentSessionRevision, trialPage } from "./api.js";
 import { clear, el } from "./dom.js";
 import { chip, commandBox, empty, mark, notice, panel, skeleton } from "./components.js";
 import {
-  adapterActions, COMMON_PLUGINS, launcherIssue, offerAdapter, pluginSetupGuide, quickGuide, quickSetup,
+  adapterActions, launcherIssue, offerAdapter, pluginCategory, pluginGroups, pluginSetupGuide,
 } from "./plugin-setup.js";
 
 // A provider may expose its tool names before it asks the user to sign in.
@@ -107,7 +108,7 @@ export function pluginToolsExpanded(plugin, accountId, overrides) {
   return overrides[accountId] ?? (accountId === pluginAccountId(plugin));
 }
 
-function defaultAccountForm(plugin, existingAccount = null) {
+function defaultAccountForm(plugin, existingAccount, labels) {
   const fields = {};
   const secrets = {};
   const catalogFields = Array.isArray(plugin && plugin.fields) ? plugin.fields : [];
@@ -124,10 +125,11 @@ function defaultAccountForm(plugin, existingAccount = null) {
   const harnesses = existingAccount && Array.isArray(existingAccount.enabled_harnesses)
     ? [...existingAccount.enabled_harnesses]
     : [];
+  let label = existingAccount ? String(existingAccount.label || existingAccount.name || "")
+    : plugin.id ? plugin.id + "-main" : "default";
+  for (let n = 2; !existingAccount && labels.has(label.toLowerCase()); n++) label = plugin.id + "-" + n;
   return {
-    label: existingAccount
-      ? String(existingAccount.label || existingAccount.name || "")
-      : (plugin && plugin.id ? plugin.id + "-main" : "default"),
+    label,
     fields,
     secrets,
     read_only: existingAccount ? Boolean(existingAccount.read_only) : plugin.read_only_enforced !== false,
@@ -202,15 +204,29 @@ function cliLoginControl(input, saving, notion) {
           ? "Signed in as " + login + "."
           : "Active login is " + login + ". Your entry was kept.";
       } catch {
-        message.textContent = "Couldn’t verify a login. Sign in with " + (notion ? "ntn login" : "gh auth login") +
-          " on the computer running Eva and try again.";
+        message.textContent = trialPage
+          ? "No verified sign-in in this trial. Open your regular Eva installation to check your usual account."
+          : "Couldn’t verify a login. Sign in with " + (notion ? "ntn login" : "gh auth login") +
+            " on the computer running Eva and try again.";
       } finally {
         button.disabled = false;
       }
     } },
   });
   input.addEventListener("input", () => { message.textContent = ""; });
-  return el("div", { class: "field" }, input, el("div", { class: "plugin-guide-meta" }, button, message));
+  return el("div", { class: "field" }, input,
+    trialPage ? el("small", { class: "hint", text: "This trial uses a separate home folder. Your usual " + provider + " sign-in may be unavailable." }) : null,
+    el("div", { class: "plugin-guide-meta" }, button, message));
+}
+
+// Opening or closing a form rebuilds the directory. Move keyboard focus
+// to the new form or back to the action that opened it.
+function focusAccountControl(key, action) {
+  const selector = action === "form" ? "account-form" : action;
+  const node = document.querySelector('[data-plugin-' + selector + '="' + CSS.escape(key) + '"]');
+  const target = action === "form" ? node?.querySelector("input:not(:disabled), select:not(:disabled)") : node;
+  target?.focus({ preventScroll: true });
+  target?.scrollIntoView({ block: "center" });
 }
 
 function buildPluginAccountForm({
@@ -231,9 +247,11 @@ function buildPluginAccountForm({
   const needsLauncher = Boolean((install || githubCli || notionCli ||
     ["neptune-memory", "firecrawl-local"].includes(plugin.id)) && plugin.setup?.missing_launcher);
   const formKey = isEdit ? "edit:" + existingAccount.id : "add:" + plugin.id;
-  const state = draft || defaultAccountForm(plugin, existingAccount);
+  const labels = new Set(pluginAccountsList(plugin).filter(a => !a._synthetic)
+    .map(a => String(a.label || "").trim().toLowerCase()));
+  const state = draft || defaultAccountForm(plugin, existingAccount, labels);
   const catalogFields = Array.isArray(plugin && plugin.fields) ? plugin.fields : [];
-  const steps = Array.isArray(plugin && plugin.setup_steps) ? plugin.setup_steps.filter(Boolean) : [];
+  const steps = !plugin.setup && Array.isArray(plugin.setup_steps) ? plugin.setup_steps.filter(Boolean) : [];
   const prefix = "plugin-form-" + (isEdit ? existingAccount.id : plugin.id);
 
   const notify = () => {
@@ -253,6 +271,14 @@ function buildPluginAccountForm({
         const cleanLabel = String(state.label || "").trim();
         if (!isEdit && !cleanLabel) {
           onSubmit(formKey, { _validationError: "Enter an account name first." });
+          return;
+        }
+        // Catch a known conflict before asking the host to download an adapter.
+        // The host still checks the current account list when it saves.
+        if (!isEdit && labels.has(cleanLabel.toLowerCase())) {
+          const label = form.querySelector('input[id$="-label"]');
+          label.setCustomValidity("This plugin already has an account with that name. Choose another.");
+          label.reportValidity();
           return;
         }
         for (const f of catalogFields) {
@@ -294,9 +320,9 @@ function buildPluginAccountForm({
           allow_read_only_tools: Boolean(state.allow_read_only_tools),
           enabled_harnesses: Array.isArray(state.enabled_harnesses) ? state.enabled_harnesses : [],
         });
-        // After the first save the access summary grows above the form. Keep
-        // the connection result and next actions in view on a narrow phone.
-        if (!isEdit && savedId && window.matchMedia("(max-width: 660px)").matches) {
+        // A newly connected service moves to the top of the catalog.
+        // Keep its result and next actions in view.
+        if (!isEdit && savedId) {
           window.requestAnimationFrame(() => {
             const card = document.querySelector('[data-plugin-account-card="' + CSS.escape(savedId) + '"]');
             if (!card || document.activeElement !== document.body) return;
@@ -308,14 +334,9 @@ function buildPluginAccountForm({
     },
   });
 
-  form.append(
-    el("div", {
-      class: "group-label",
-      text: isEdit
-        ? "Edit " + (existingAccount.label || existingAccount.name || plugin.label || "account")
-        : "Connect " + (plugin.label || plugin.id || "plugin"),
-    }),
-  );
+  if (isEdit) form.append(el("strong", {
+    text: "Edit " + (existingAccount.label || existingAccount.name || plugin.label || "account"),
+  }));
 
   if (fixedScope) form.append(el("p", {
     class: "hint", text: notionCli ? "To change the workspace, connection or page, add another account." :
@@ -324,7 +345,7 @@ function buildPluginAccountForm({
   if (plugin.id === "github") form.append(el("p", {
     class: "hint", text: "For file questions, give your token read access to Contents on the repositories you choose.",
   }));
-  if (!isEdit && steps.length && !quickGuide(plugin)) {
+  if (!isEdit && steps.length) {
     const ol = el("ol", { class: "plugin-setup-steps" });
     for (const step of steps) {
       ol.append(el("li", { text: String(step) }));
@@ -351,6 +372,7 @@ function buildPluginAccountForm({
           attrs: { autocomplete: "off", spellcheck: "false" },
           on: {
             input: (ev) => {
+              ev.target.setCustomValidity("");
               state.label = ev.target.value;
               notify();
             },
@@ -382,7 +404,7 @@ function buildPluginAccountForm({
       required: Boolean(!fixedScope && field.required && !(isSecret && isEdit)),
       placeholder:
         isSecret && isEdit
-          ? "Leave blank to keep stored key"
+          ? "Leave blank to keep"
           : example || field.placeholder || (typeof field.default === "string" ? field.default : ""),
       attrs: { autocomplete: "off", spellcheck: "false" },
       on: {
@@ -523,27 +545,30 @@ function buildPluginAccountForm({
       : null,
   );
   const hasTools = plugin.transport !== "none";
+  const restriction = el("small", {
+    class: "hint",
+    text: plugin.read_only_note || (supportsReadOnly
+      ? "Read-only mode limits the actions the plugin offers. Turning it off can expose tools that make changes."
+      : "This plugin has no read-only mode. Its tools may make changes."),
+  });
   let permissions = form;
-  if (!isEdit && hasTools && !supportsReadOnly && quickGuide(plugin)) {
+  if (!isEdit && hasTools) {
     const title = el("summary");
     const updateTitle = () => {
       const selected = (state.enabled_harnesses || []).length;
-      title.textContent = "Permissions and sharing · " + (selected ? selected + " selected" : "Off") +
+      title.textContent = "Sharing · " + (selected ? selected + " selected" : "Off") +
         (state.allow_read_only_tools ? " · Auto-approval on" : "");
     };
     updateTitle();
+    // Keep launch restrictions visible even when optional grants are folded.
+    if (supportsReadOnly) form.append(checksRow.firstElementChild, restriction);
     permissions = el("div", { class: "plugin-permission-options" });
     const disclosure = el("details", { class: "plugin-setup-more", on: { change: updateTitle } }, title, permissions);
     disclosure.open = Boolean(state.allow_read_only_tools || state.enabled_harnesses?.length);
     form.append(disclosure);
   }
   if (hasTools && (supportsReadOnly || !isEdit)) permissions.append(checksRow);
-  if (hasTools) permissions.append(el("small", {
-    class: "hint",
-    text: plugin.read_only_note || (supportsReadOnly
-      ? "Read-only mode limits the actions the plugin offers. Turning it off can expose tools that make changes."
-      : "This plugin has no read-only mode. Its tools may make changes."),
-  }));
+  if (hasTools && (!supportsReadOnly || isEdit)) permissions.append(restriction);
   if (hasTools && !isEdit) {
     permissions.append(el("small", {
       class: "hint",
@@ -614,7 +639,10 @@ function buildPluginAccountForm({
             type: "button",
             disabled: Boolean(saving),
             text: "Cancel",
-            on: { click: () => onCancel(formKey) },
+            on: { click: () => {
+              onCancel(formKey);
+              focusAccountControl(isEdit ? existingAccount.id : plugin.id, isEdit ? "edit-account" : "add-open");
+            } },
           })
         : null,
     ),
@@ -686,7 +714,7 @@ function buildConnectedAccountCard({
     ? toolsState.data.tools : [];
   const batch = plugin.transport !== "none" && onApplySharing && !account._synthetic && ready &&
     tools.length && [account.allowed_tools, account.omp_chat_tools, account.pi_chat_tools].every(Array.isArray);
-  const switches = document.createDocumentFragment();
+  const switches = el("div", { class: "plugin-permission-options" });
 
   const card = el(
     "div",
@@ -705,9 +733,6 @@ function buildConnectedAccountCard({
           class: "plugin-account-title",
           text: account.label || account.name || accId,
         }),
-        !account._synthetic
-          ? el("code", { class: "plugin-account-id", text: accId })
-          : null,
       ),
       el(
         "div",
@@ -748,6 +773,7 @@ function buildConnectedAccountCard({
             click: () => {
               if (editing && onCancelEditAccount) onCancelEditAccount("edit:" + accId);
               else if (onOpenEditAccount) onOpenEditAccount(plugin, account);
+              focusAccountControl(accId, editing ? "edit-account" : "form");
             },
           },
         }),
@@ -797,8 +823,13 @@ function buildConnectedAccountCard({
               checked: enabledSet.has(opt.id),
               disabled: busy || editing,
               on: {
-                change: (ev) =>
-                  onToggleHarness && onToggleHarness(account, opt.id, ev.target.checked),
+                change: async (ev) => {
+                  const revision = currentSessionRevision();
+                  await onToggleHarness?.(account, opt.id, ev.target.checked);
+                  if (revision === currentSessionRevision() && document.activeElement === document.body) {
+                    document.getElementById(id)?.focus({ preventScroll: true });
+                  }
+                },
               },
             }),
             el("span", { text: opt.label }),
@@ -815,7 +846,7 @@ function buildConnectedAccountCard({
       el("p", { class: "hint", text: OMP_WORK_GUIDE }),
       el("p", { class: "hint", text: "Use a new default session with Advisor and worktree off. Plan mode and sandboxed projects can’t use these tools." })));
     if (enabledSet.has("eva") && account.eva_allowed_by_config === false) {
-      switches.append(notice("warn",
+      card.append(notice("warn",
         'The main assistant cannot use this account. To grant access, add "' + accId +
         '" to the plugins list under [agents.eva] in eva.toml and restart Eva.'));
     }
@@ -885,11 +916,11 @@ function buildConnectedAccountCard({
     if (!checking && passed && Number.isInteger(count)) {
       const next = listedOnly ? "The provider may ask you to sign in when you first use a tool." : {
         "free-search": "Share web_search_exa to search the public web. Try asking for Blender’s official documentation.",
-        "firecrawl-free": "Firecrawl can still decline anonymous requests. If a public search fails, use the API key or Exa options above.",
+        "firecrawl-free": "Firecrawl can still decline anonymous requests. For a failed search, try the API key or Exa options in setup.",
         "firecrawl-local": "Share firecrawl_read_page to read a public page. Use Exa for search.",
         "firecrawl-cloud": "After sharing, try reading a public page. Firecrawl uses your account credits.",
         github: toolsState?.data?.tools?.some((t) => t.name === "get_file_contents")
-          ? "Share get_file_contents to let Chat read repository files." : "",
+          ? "Use get_file_contents for repository files." : "",
         playwright: "This check lists tools without opening Chrome. After sharing, ask the agent to read the title of a test page.",
         "chrome-devtools": "This check lists tools without opening Chrome. After sharing, ask the agent to inspect a test page’s console.",
         blender: "This check lists tools without opening Blender. After sharing, ask for a summary of a saved .blend file. Only live tools need the MCP add-on.",
@@ -928,11 +959,19 @@ function buildConnectedAccountCard({
         attrs: { "data-plugin-sharing": accId },
         disabled: busy || savingTools || editing || dirty || confirmDelete,
         on: { click: () => reviewSharing(account, tools, onApplySharing, pluginToolSummary, plugin.id) } }),
-      el("span", { class: "hint", text: dirty ? "Save your tool edits first." :
-        "Allowed " + account.allowed_tools.length + " · OMP " + account.omp_chat_tools.length + " · Pi " + account.pi_chat_tools.length })));
+      el("span", { class: "hint plugin-grant-counts", text: dirty ? "Save your tool edits first." :
+        "Allowed\u00a0" + account.allowed_tools.length + " · OMP\u00a0" + account.omp_chat_tools.length + " · Pi\u00a0" + account.pi_chat_tools.length +
+        (hasVendorSharing(account) ? " · Codex\u00a0" + account.codex_chat_tools.length + " · Claude\u00a0" + account.claude_chat_tools.length : "") })));
     individual.open = dirty || Boolean(saveToolsErr || savedToolsMsg);
   }
-  card.append(switches);
+  if (!account._synthetic) {
+    const enabled = PLUGIN_HARNESS_OPTIONS.filter(opt => account.enabled_harnesses?.includes(opt.id));
+    const label = plugin.transport === "none" ? "Account details"
+      : "Native, FreeHand & projects · " + (enabled.length || "Off");
+    switches.append(el("div", { class: "hint" }, "Account ID ", el("code", { class: "plugin-account-id", text: accId })));
+    card.append(el("details", { class: "plugin-setup-more plugin-agent-sharing" },
+      el("summary", { text: label }), switches));
+  }
   if (batch) card.append(individual);
   if (plugin.transport !== "none" && onShareChatTools) {
     for (const engine of ["omp", "pi"]) {
@@ -965,10 +1004,10 @@ function buildConnectedAccountCard({
   return card;
 }
 
-function pluginToolSummary(tool) {
+function pluginToolSummary(tool, expanded = false) {
   const text = tool.summary?.trim();
   if (!text) return null;
-  if (text.length <= 120 && !text.includes("\n")) return el("span", { class: "plugin-tool-summary", text });
+  if (expanded || (text.length <= 120 && !text.includes("\n"))) return el("span", { class: "plugin-tool-summary", text });
   const firstLine = text.split("\n", 1)[0].trim();
   const preview = firstLine.length <= 84 ? firstLine : firstLine.slice(0, 84).replace(/\s+\S*$/, "") || firstLine.slice(0, 84);
   return el(
@@ -1102,11 +1141,10 @@ function buildPluginToolsSection({
   };
   wrap.append(el("p", {
     class: "hint",
-    text: "Save replaces this account’s automatic approvals with the selected tools. Select all can include tools that change or delete data. Read-only labels come from the plugin.",
-  }), el("p", {
-    class: "hint",
-    text: "Select all covers only the tools listed here. It grants no engine access and shares no additional tools with OMP or Pi Chat. These checkboxes do not limit FreeHand.",
-  }), actions());
+    text: "Save replaces automatic approvals. Select all includes tools that may change or delete data. The plugin supplies read-only labels.",
+  }), el("details", { class: "plugin-setup-more" },
+    el("summary", { text: "What these approvals cover" }),
+    el("p", { class: "hint", text: "Select all covers this list only. It grants no engine access and adds no Chat tools. These choices do not limit FreeHand." })), actions());
   if (saveError) wrap.append(notice("danger", saveError));
   else if (savedMessage) wrap.append(notice("ok", savedMessage));
   const list = el("ul", { class: "plugin-tools-list" });
@@ -1228,93 +1266,92 @@ function chatSharing(engine, account, tools, disabled, save) {
 
 function pluginAccess({ plugins, agents, availableAgents, selection, toolsByAccount, tests, onSelect, review }) {
   const rows = plugins.flatMap((plugin) => pluginAccountsList(plugin).map((account) => ({ plugin, account })));
-  const quick = COMMON_PLUGINS.filter(([id]) => plugins.some((p) =>
-    p.id === id && !p.added && p.setup?.missing_launcher !== "unsupported"));
-  if (!rows.length && !quick.length) return null;
-  const section = panel(rows.length ? "Chat access" : "Quick setup", { id: "plugin-access" });
-  if (rows.length) {
-    const agent = agents.find((a) => a.id === selection?.agent) || agents.find((a) => a.id === "eva") || agents[0];
-    const engine = selection?.engine || agent?.engine || "harness";
-    const scoped = ["omp", "pi"].includes(engine);
-    const options = Object.keys(CHAT_ENGINES);
-    if (!options.includes(engine)) options.push(engine);
-    const unavailable = availableAgents.find((a) => a.id === engine)?.available === false;
-    const pick = (label, current, choices, change) => el("label", { class: "plugin-access-picker" }, label,
-      el("select", { attrs: { "aria-label": label }, on: { change: (ev) => change(ev.target.value) } },
-        choices.map(([value, text]) => el("option", { value, text, selected: current === value }))));
-    const filters = el("div", { class: "plugin-guide-meta" },
-      agent ? pick("Agent", agent.id, agents.map((a) => [a.id, a.name || a.id]),
-        (id) => onSelect?.({ agent: id })) : null,
-      pick("Chat engine", engine, options.map((id) => [id, (CHAT_ENGINES[id] || id) + (agent?.engine === id ? " · default" : "")]),
-        (id) => onSelect?.({ agent: agent?.id, engine: id })),
-    );
-    section.body.append(filters);
-    const description = engine === "freehand"
-      ? "Default FreeHand Chat can call every tool on a shared server without asking. Eva omits servers in Safe or Plan mode, sandboxed projects, read-only or draft agents, saved CLI profiles and the text fallback. FreeHand requires macOS, Linux or WSL."
-      : scoped
-        ? (engine === "pi" ? "Native Pi Chat requires an API connection and its own shared tools. " :
-          "Default OMP Chat and API connections receive only shared tools. ") +
-          "Safe mode and restricted agents require a read-only label. Plan mode, sandboxed projects and saved CLI profiles are excluded." +
-          (engine === "omp" ? " OMP Work uses a shared API or local model account and a separate tool selection for each session." : "")
-        : engine === "harness"
-          ? "Eva Native can ask before using a tool. Saved approvals let it run individual tools without asking."
-          : "This Chat engine receives no plugin accounts through Eva. Select a different engine here to preview its access.";
-    section.body.append(el("p", { class: "hint", text: description }),
-      el("p", { class: "hint" },
-        unavailable ? (CHAT_ENGINES[engine] || engine) + " is unavailable. " : "This preview shows saved permissions. ",
-        el("a", { href: "#/models?tab=agents", text: "Check engines and sign-in in Models" })));
-    const accounts = el("div", { class: "plugin-access-rows", attrs: { "aria-live": "polite" } });
-    for (const { plugin, account } of rows) {
-      const tools = toolsByAccount[account.id];
-      const test = tests[account.id];
-      const listed = tools?.data?.reachable && Array.isArray(tools.data.tools) ? tools.data.tools : null;
-      const checkFailed = test ? !test.loading && !test.ok : Boolean(tools?.error);
-      const changed = listed && Number.isInteger(test?.tools_count) && listed.length !== test.tools_count;
-      const grants = scoped ? account[engine + "_chat_tools"] || [] : account.allowed_tools || [];
-      const reason = pluginAccessReason(plugin, account, agent, engine);
-      const missing = plugin.setup?.missing_launcher;
-      const browser = browserState(plugin, account);
-      const status = missing ? launcherIssue(missing) : account.needs_key ? "Needs key" :
-        tools?.loading || test?.loading ? "Checking…" : checkFailed ? "Check failed" :
-        changed ? "Tool list changed" : browser ? browser.label : signInUnverified(plugin, test, tools) ?
-          (listed || test?.ok ? "Tools listed · Sign-in unverified" : "Sign-in unverified") : listed ? "Listed " + listed.length + " tools" :
-        test?.ok ? "Check passed" : account.key_state === "unknown" ? "Key unverified" :
-        account.ready ? "Connection unchecked" : "Needs setup";
-      const valid = listed && !missing && !account.needs_key && !checkFailed && !changed && !test?.loading;
-      const toolNames = valid ? listed.filter((t) => !scoped ||
-        (grants.includes(t.name) && (!agent?.[engine + "_read_only"] || t.reads_only))).map((t) => t.name) : [];
-      const sharedNote = grants.length + " shared" + (valid && toolNames.length !== grants.length
-        ? " · " + toolNames.length + " eligible on this list" : "");
-      const note = reason || (engine === "freehand" ? "Server enabled" :
-        scoped ? sharedNote : "Enabled · " + grants.length + " approved");
-      const summary = el("div", { class: "plugin-access-main" },
-        el("strong", { text: plugin.label + " · " + (account.label || account.name || account.id) }),
-        el("span", { class: "hint", text: note + (plugin.transport !== "none" ? " · " + status : "") }));
-      if (agent && reason === "Agent policy excludes this account") {
-        summary.append(el("span", { class: "hint" }, "Review ",
-          el("code", { text: "[agents." + agent.id + "].plugins" }),
-          " in eva.toml for account ", el("code", { text: account.id })));
-      }
-      if (!reason) {
-        const names = valid ? toolNames : engine === "freehand" ? [] : grants;
-        if (names.length) summary.append(el("details", {},
-          el("summary", { text: valid ? "Listed tools (" + names.length + ")" : "Saved permissions (" + names.length + ")" }),
-          el("div", { class: "plugin-access-names" }, names.map((name) =>
-            el("code", { text: name + (valid && engine === "harness" && grants.includes(name) ? " · approved" : "") })))));
-        else if (valid && engine === "omp") summary.append(el("span", { class: "hint", text: "No shared tools match the current list and policy." }));
-      }
-      accounts.append(el("div", { class: "plugin-access-row", attrs: { "data-plugin-access": account.id } },
-        summary, el("button", { class: "btn sm", type: "button", text: "Review", attrs: { "aria-label": "Review " + plugin.label + " " + account.label },
-          on: { click: () => review(plugin.id, account.id) } })));
+  if (!rows.length) return null;
+  const section = panel("Chat access", { id: "plugin-access" });
+  const agent = agents.find((a) => a.id === selection?.agent) || agents.find((a) => a.id === "eva") || agents[0];
+  const engine = selection?.engine || agent?.engine || "harness";
+  const vendor = isVendorEngine(engine) && rows.some(({ account }) => hasVendorSharing(account));
+  const scoped = vendor || ["omp", "pi"].includes(engine);
+  const options = Object.keys(CHAT_ENGINES);
+  if (!options.includes(engine)) options.push(engine);
+  const unavailable = availableAgents.find((a) => a.id === engine)?.available === false;
+  const pick = (label, current, choices, change) => el("label", { class: "plugin-access-picker" }, label,
+    el("select", { attrs: { "aria-label": label }, on: { change: (ev) => change(ev.target.value) } },
+      choices.map(([value, text]) => el("option", { value, text, selected: current === value }))));
+  const filters = el("div", { class: "plugin-guide-meta" },
+    agent ? pick("Agent", agent.id, agents.map((a) => [a.id, a.name || a.id]),
+      (id) => onSelect?.({ agent: id })) : null,
+    pick("Chat engine", engine, options.map((id) => [id, (CHAT_ENGINES[id] || id) + (agent?.engine === id ? " · default" : "")]),
+      (id) => onSelect?.({ agent: agent?.id, engine: id })),
+  );
+  section.body.append(filters);
+  const description = engine === "freehand"
+    ? "Default FreeHand Chat can call every tool on a shared server without asking. Eva omits servers in Safe or Plan mode, sandboxed projects, read-only or draft agents, saved CLI profiles and the text fallback. FreeHand requires macOS, Linux or WSL."
+    : vendor
+      ? "Tools stay off until you select an account in Chat → Plugins. Connected projects restrict where you can use it. Plan mode and sandboxed projects get no Eva plugins." +
+        (engine === "claude" ? " Claude asks before each use." : "")
+    : scoped
+      ? (engine === "pi" ? "Sharing tools across projects in Pi Chat requires an API connection or a shared local model account. " :
+        "OMP Chat uses shared tools across projects with the default sign-in or a shared API or local model account. ") +
+        "Safe mode and restricted agents require a read-only label. Plan mode, sandboxed projects and saved CLI profiles are excluded." +
+        (engine === "omp" ? " OMP Work uses a shared API or local model account and a separate tool selection for each session." : "")
+      : engine === "harness"
+        ? "Eva Native can request tools across projects. Saved approvals let it run individual tools without asking."
+        : "This Chat engine receives no plugin accounts through Eva. Select a different engine here to preview its access.";
+  section.body.append(el("p", { class: "hint", text: description }),
+    el("p", { class: "hint" },
+      unavailable ? (CHAT_ENGINES[engine] || engine) + " is unavailable. " : "This preview shows saved permissions. ",
+      el("a", { href: "#/models?tab=agents", text: "Check engines and sign-in in Models" })));
+  const accounts = el("div", { class: "plugin-access-rows", attrs: { "aria-live": "polite" } });
+  for (const { plugin, account } of rows) {
+    const tools = toolsByAccount[account.id];
+    const test = tests[account.id];
+    const listed = tools?.data?.reachable && Array.isArray(tools.data.tools) ? tools.data.tools : null;
+    const checkFailed = test ? !test.loading && !test.ok : Boolean(tools?.error);
+    const changed = listed && Number.isInteger(test?.tools_count) && listed.length !== test.tools_count;
+    const grants = scoped ? account[engine + "_chat_tools"] || [] : account.allowed_tools || [];
+    const reason = pluginAccessReason(plugin, account, agent, engine);
+    const missing = plugin.setup?.missing_launcher;
+    const browser = browserState(plugin, account);
+    const status = missing ? launcherIssue(missing) : account.needs_key ? "Needs key" :
+      tools?.loading || test?.loading ? "Checking…" : checkFailed ? "Check failed" :
+      changed ? "Tool list changed" : browser ? browser.label : signInUnverified(plugin, test, tools) ?
+        (listed || test?.ok ? "Tools listed · Sign-in unverified" : "Sign-in unverified") : listed ? "Listed " + listed.length + " tools" :
+      test?.ok ? "Check passed" : account.key_state === "unknown" ? "Key unverified" :
+      account.ready ? "Connection unchecked" : "Needs setup";
+    const valid = listed && !missing && !account.needs_key && !checkFailed && !changed && !test?.loading;
+    const toolNames = valid ? listed.filter((t) => !scoped ||
+      (grants.includes(t.name) && (!agent?.[engine + "_read_only"] || t.reads_only))).map((t) => t.name) : [];
+    const sharedNote = grants.length + " shared" + (valid && toolNames.length !== grants.length
+      ? " · " + toolNames.length + " eligible on this list" : "");
+    const note = reason || (engine === "freehand" ? "Server enabled" :
+      scoped ? sharedNote : "Enabled · " + grants.length + " approved");
+    const summary = el("div", { class: "plugin-access-main" },
+      el("strong", { text: plugin.label + " · " + (account.label || account.name || account.id) }),
+      el("span", { class: "hint", text: note + (plugin.transport !== "none" ? " · " + status : "") }));
+    if (agent && reason === "Agent policy excludes this account") {
+      summary.append(el("details", { class: "hint" }, el("summary", { text: "Review policy" }),
+        el("p", {}, "Check ", el("code", { text: "[agents." + agent.id + "].plugins" }),
+          " in eva.toml for account ", el("code", { text: account.id }))));
     }
-    section.body.append(accounts);
+    if (!reason) {
+      const names = valid ? toolNames : engine === "freehand" ? [] : grants;
+      if (names.length) summary.append(el("details", {},
+        el("summary", { text: valid ? "Listed tools (" + names.length + ")" : "Saved permissions (" + names.length + ")" }),
+        el("div", { class: "plugin-access-names" }, names.map((name) =>
+          el("code", { text: name + (valid && engine === "harness" && grants.includes(name) ? " · approved" : "") })))));
+      else if (valid && engine === "omp") summary.append(el("span", { class: "hint", text: "No shared tools match the current list and policy." }));
+    }
+    accounts.append(el("div", { class: "plugin-access-row", attrs: { "data-plugin-access": account.id } },
+      summary, el("button", { class: "btn sm", type: "button", text: "Review", attrs: { "aria-label": "Review " + plugin.label + " " + account.label },
+        on: { click: () => review(plugin.id, account.id) } })));
   }
-  if (quick.length) section.body.append(quickSetup(quick, plugins, review, rows.length > 0));
+  section.body.append(accounts);
   return section.el;
 }
 
 function buildPluginsSection({
-  agents, availableAgents, selection, onSelectAccess, onShareChatTools, onApplySharing, onRetry,
+  category, showCatalog, agents, availableAgents, selection, onSelectAccess, onShareChatTools, onApplySharing, onRetry,
   projectSharing, onProjectsChanged,
   plugins,
   searchQuery,
@@ -1353,77 +1390,54 @@ function buildPluginsSection({
   onCancelDeleteAccount,
   onConfirmDeleteAccount,
 }) {
-  const wrap = el("div", { class: "stack" });
-
-  const searchInput = el("input", {
-    type: "search",
-    id: "plugins-search-input",
-    class: "plugins-search-input",
-    placeholder: "Search plugins and tools…",
-    value: searchQuery || "",
-    attrs: { "aria-label": "Search plugins, accounts and tools" },
-    on: {
-      input: (ev) => onSearchChange(ev.target.value),
-    },
+  const wrap = el("div", { class: "plugin-directory" });
+  const catalog = el("div", { class: "plugin-catalog", id: "plugin-catalog" });
+  const categories = [...new Set(plugins.map(pluginCategory))].sort();
+  const select = el("select", {
+    id: "plugins-filter", attrs: { "aria-label": "Filter plugins" },
+    on: { change: () => onSearchChange(searchQuery) },
+  }, el("option", { value: "", text: "All plugins" }),
+    el("option", { value: "saved", text: "Connected" }),
+    el("option", { value: "new", text: "Available" }),
+    el("optgroup", { attrs: { label: "Categories" } }, categories.map(name =>
+      el("option", { value: "category:" + name, text: name }))));
+  if (category && [...select.options].some(o => o.value === category)) select.value = category;
+  const scope = select.value;
+  select.title = select.selectedOptions[0].textContent;
+  const query = String(searchQuery || "").trim().toLowerCase();
+  const list = plugins;
+  const results = !query ? list : list.filter(p => {
+    const words = pluginAccountsList(p).flatMap(a => [
+      a.label, a.name, a.id, ...(a.allowed_tools || []),
+      ...(pluginToolsByAccount[a.id]?.data?.tools || []).map(tool => tool.name),
+    ]);
+    return [p.label, p.id, p.summary, p.category, pluginCategory(p), ...words]
+      .filter(Boolean).join(" ").toLowerCase().includes(query);
+  });
+  const filtered = !scope ? results : results.filter(p => {
+    const saved = p.added || p.accounts?.length;
+    return scope === "saved" ? saved : scope === "new" ? !saved : scope === "category:" + pluginCategory(p);
   });
 
-  wrap.append(
-    el(
-      "div",
-      { class: "plugins-search-bar" },
-      searchInput,
-      el("a", {
-        class: "btn sm quiet",
-        id: "plugins-open-terminal",
-        href: "#/terminal?preset=eva-plugins-list",
-        text: "Terminal",
-        attrs: { "aria-label": "Open plugins in Terminal" },
-      }),
-    ),
-  );
-
-  if (pluginAccountNotice) {
-    wrap.append(notice("ok", pluginAccountNotice));
-  }
-
-  const query = String(searchQuery || "").trim().toLowerCase();
-  const list = Array.isArray(plugins) ? plugins : [];
-  const filtered = query
-    ? list.filter((p) => {
-        const words = pluginAccountsList(p).flatMap((a) => [
-          a.label, a.name, a.id, ...(a.allowed_tools || []),
-          ...(pluginToolsByAccount[a.id]?.data?.tools || []).map((tool) => tool.name),
-        ]);
-        const hay = [p.label, p.id, p.summary, p.category, ...words].filter(Boolean).join(" ").toLowerCase();
-        return hay.includes(query);
-      })
-    : list;
-
-  if (!list.length) {
-    const emptyPanel = panel("Plugins", { count: 0 });
-    emptyPanel.body.append(empty("No plugins available"));
-    wrap.append(emptyPanel.el);
-    return wrap;
-  }
-
-  if (!filtered.length) {
-    const noMatch = panel("Plugins", { count: 0 });
-    noMatch.body.append(
-      empty("No plugins match \"" + searchQuery.trim() + "\"", [
-        el("button", {
-          class: "btn sm",
-          type: "button",
-          text: "Clear search",
-          on: { click: () => onSearchChange("") },
-        }),
-      ]),
-    );
-    wrap.append(noMatch.el);
-    return wrap;
-  }
-
+  wrap.append(el("div", { class: "plugins-search-bar" },
+    el("input", {
+      type: "search", id: "plugins-search-input", class: "plugins-search-input",
+      placeholder: "Search plugins", value: searchQuery || "",
+      attrs: { "aria-label": "Search plugins, accounts and tools" },
+      on: { input: ev => onSearchChange(ev.target.value) },
+    }), select));
+  if (pluginAccountNotice) wrap.append(notice("ok", pluginAccountNotice));
+  const reset = () => {
+    select.value = "";
+    onSearchChange("");
+    document.getElementById("plugins-search-input")?.focus({ preventScroll: true });
+  };
+  const noResults = message => empty(message, [
+    el("button", { class: "btn sm", type: "button", text: "Clear search", on: { click: reset } }),
+  ]);
   const review = (id, accountId) => {
-    if (!filtered.some((plugin) => plugin.id === id)) onSearchChange?.("");
+    showCatalog();
+    if (!filtered.some((plugin) => plugin.id === id)) reset();
     onTogglePlugin?.(id, true);
     if (accountId && list.find((plugin) => plugin.id === id)?.transport !== "none") {
       onToggleAccountTools?.(accountId, true);
@@ -1436,21 +1450,19 @@ function buildPluginsSection({
     });
   };
   const access = pluginAccess({
-    plugins: filtered, agents, availableAgents, selection, toolsByAccount: pluginToolsByAccount,
+    plugins: results, agents, availableAgents, selection, toolsByAccount: pluginToolsByAccount,
     tests: pluginTestResults, onSelect: onSelectAccess, review,
   });
-  if (access) wrap.append(access);
+  wrap.append(catalog, el("div", { class: "plugin-access-view" },
+    access || noResults("No connected accounts match your search.")));
+  if (!list.length) catalog.append(empty("No plugins available"));
+  else if (!filtered.length) catalog.append(noResults(query
+    ? "No plugins match “" + searchQuery.trim() + "”" : "No plugins in this view."));
 
-  const byCategory = new Map();
-  for (const plugin of filtered) {
-    const cat = (plugin.category && plugin.category.trim()) || "Other";
-    if (!byCategory.has(cat)) byCategory.set(cat, []);
-    byCategory.get(cat).push(plugin);
-  }
-
-  for (const [category, items] of byCategory.entries()) {
-    const p = panel(category, { count: items.length });
-    const rows = el("div", { class: "rows" });
+  for (const [category, items, quick] of pluginGroups(filtered, !query && !scope)) {
+    const rows = el("div", { class: quick ? "rows plugin-quick-tasks" : "rows" });
+    catalog.append(el("section", { class: "plugin-group" },
+      el("h2", { class: "plugin-list-heading" }, category, el("span", { text: String(items.length) })), rows));
     for (const plugin of items) {
       const st = pluginStateInfo(plugin);
       const pluginId = plugin.id || plugin.label || "plugin";
@@ -1466,11 +1478,17 @@ function buildPluginsSection({
       const body = el("div", { class: "disclosure-body" });
 
       if (isOpen) {
+        let maintenance, accountGuide;
         if (plugin.setup) {
           const guide = pluginSetupGuide(plugin, onRetry, list, review);
           const adapter = adapterActions(plugin, onInstallAdapter, pluginFormSavingKey, pluginFormErrors["adapter:" + plugin.id]);
           if (adapter) guide.append(adapter);
-          body.append(guide);
+          if (accounts.length && addFormOpen) accountGuide = guide;
+          else if (!accounts.length || plugin.setup.missing_launcher || offerAdapter(plugin)) body.append(guide);
+          else maintenance = el("details", {
+            class: "plugin-setup-more plugin-maintenance",
+            open: pluginFormSavingKey === "adapter:" + plugin.id || Boolean(pluginFormErrors["adapter:" + plugin.id]),
+          }, el("summary", { text: "Setup and maintenance" }), guide);
         }
         // Connected accounts list
         if (accounts.length) {
@@ -1522,6 +1540,7 @@ function buildPluginsSection({
         // Add / Configure button & inline setup form
         const supported = plugin.setup?.missing_launcher !== "unsupported";
         if (supported && addFormOpen) {
+          if (accountGuide) body.append(accountGuide);
           body.append(
             buildPluginAccountForm({
               plugin,
@@ -1540,15 +1559,19 @@ function buildPluginsSection({
               "div",
               { class: "plugin-add-bar" },
               el("button", {
-                class: "btn sm primary",
+                class: "btn sm",
                 type: "button",
                 text: plugin.added ? "Add another account" : "Configure",
                 attrs: { "data-plugin-add-open": pluginId },
-                on: { click: () => onOpenAddAccount && onOpenAddAccount(plugin) },
+                on: { click: () => {
+                  onOpenAddAccount?.(plugin);
+                  focusAccountControl(pluginId, "form");
+                } },
               }),
             ),
           );
         }
+        if (maintenance) body.append(maintenance);
       }
 
       // Secondary collapsible CLI helper + Terminal jump (kept in disclosure body
@@ -1572,45 +1595,30 @@ function buildPluginsSection({
         ),
       );
 
-      const details = el(
-        "details",
-        {
-          class: "disclosure-row",
-          attrs: {
-            "data-plugin-id": pluginId,
-            ...(isOpen ? { open: "" } : {}),
-          },
-        },
-        el(
-          "summary",
-          { class: "disclosure-summary" },
-          mark(st.markState),
-          el(
-            "div",
-            { class: "row-main" },
-            el("span", { class: "row-title", text: plugin.label || plugin.id || "Plugin" }),
-            plugin.summary ? el("span", { class: "row-meta", text: plugin.summary }) : null,
-          ),
-          el(
-            "div",
-            { class: "row-end" },
-            accounts.length > 1
-              ? chip(accounts.length + " accounts")
-              : null,
-            chip(st.label, st.chipKind),
-          ),
-        ),
-        body,
-      );
+      const hint = quick?.get(plugin.id);
+      const summary = !isOpen && accounts.length
+        ? accounts.map(a => a.label || a.name).filter(Boolean).join(", ")
+        : !isOpen && hint || plugin.summary;
+      const needsSetup = st.chipKind === "warn";
+      const details = el("details", {
+        class: "disclosure-row",
+        attrs: { "data-plugin-id": pluginId, ...(isOpen ? { open: "" } : {}) },
+      }, el("summary", {
+        class: "disclosure-summary is-no-mark",
+        attrs: !plugin.added && plugin.setup?.missing_launcher !== "unsupported" ? { "data-plugin-setup": pluginId } : {},
+      },
+      el("div", { class: "row-main" },
+        el("span", { class: "row-title", text: plugin.label || plugin.id || "Plugin" }),
+        summary ? el("span", { class: "row-meta", text: summary }) : null),
+      el("span", { class: "plugin-row-state" },
+        needsSetup ? chip(st.label, "warn") : accounts.length > 1 ? chip(accounts.length + " accounts") : null)), body);
       if (onTogglePlugin) {
-        details.addEventListener("toggle", () =>
-          onTogglePlugin(pluginId, details.open, plugin.added ? accountId : ""),
-        );
+        details.addEventListener("toggle", () => {
+          if (details.isConnected) onTogglePlugin(pluginId, details.open, plugin.added ? accountId : "");
+        });
       }
       rows.append(details);
     }
-    p.body.append(rows);
-    wrap.append(p.el);
   }
 
   return wrap;
@@ -1624,7 +1632,7 @@ function buildKitsSection({ kits, expandedKitIds, onToggleKit }) {
     return emptyPanel.el;
   }
 
-  const p = panel("Starter kits", { count: list.length });
+  const p = panel("Starter kits", { count: list.length, id: "plugin-kits" });
   const rows = el("div", { class: "rows" });
   for (const kit of list) {
     const skills = Array.isArray(kit.skills) ? kit.skills : [];
@@ -1742,7 +1750,7 @@ function buildCustomMcpSection({
   onMcpDelete,
 }) {
   const list = Array.isArray(mcpServers) ? mcpServers : [];
-  const sectionPanel = panel("Custom MCP Servers", {
+  const sectionPanel = panel("Custom MCP servers", {
     count: mcpUnavailable ? null : list.length,
     id: "custom-mcp-servers-panel",
   });
@@ -1761,7 +1769,11 @@ function buildCustomMcpSection({
     return sectionPanel.el;
   }
 
-  sectionPanel.body.append(el("p", { class: "hint", text: "Enabled custom servers follow agent policy in Eva Native and default FreeHand Chat. FreeHand can call the whole server without asking. Eva excludes these servers from FreeHand in Safe or Plan mode, sandboxed projects and read-only or draft agents. OMP and Pi Chat accept only shared catalog tools from Eva." }));
+  sectionPanel.body.append(
+    el("p", { class: "hint", text: "Eva Native and default FreeHand Chat can use enabled servers when agent policy permits. FreeHand can call the whole server without asking." }),
+    el("details", { class: "plugin-setup-more" },
+      el("summary", { text: "Agent limits" }),
+      el("p", { class: "hint", text: "FreeHand excludes custom servers in Safe or Plan mode, sandboxed projects and read-only or draft agents. OMP, Pi, Codex and Claude Chat only receive shared catalog tools from Eva." })));
 
   if (mcpError) {
     sectionPanel.body.append(notice("danger", mcpError));
@@ -1771,13 +1783,7 @@ function buildCustomMcpSection({
     sectionPanel.body.append(notice("ok", mcpNotice));
   }
 
-  if (!list.length) {
-    sectionPanel.body.append(
-      empty("No custom MCP servers added yet.", {
-        detail: "Add a local command or HTTP/SSE server below. New servers start disabled until you test and enable them.",
-      }),
-    );
-  } else {
+  if (list.length) {
     const ul = el("ul", { class: "mcp-server-list", attrs: { "data-mcp-server-list": "true" } });
     for (const server of list) {
       if (!server || !server.id) continue;
@@ -1954,21 +1960,21 @@ function buildCustomMcpSection({
         },
       },
     },
-    el("h3", { class: "group-label", text: "Add custom MCP server" }),
+    el("h3", { class: "group-label", text: "Add a server" }),
     el(
       "div",
-      { class: "mcp-transport-picker", attrs: { role: "radiogroup", "aria-label": "Server transport" } },
+      { class: "mcp-transport-picker", attrs: { role: "group", "aria-label": "Server transport" } },
       el("button", {
         class: "btn sm" + (kind === "stdio" ? " primary" : ""),
         type: "button",
-        text: "Local command (stdio)",
+        text: "Local command",
         attrs: { "data-mcp-kind": "stdio", "aria-pressed": String(kind === "stdio") },
         on: { click: () => onMcpKindChange("stdio") },
       }),
       el("button", {
         class: "btn sm" + (kind === "http" ? " primary" : ""),
         type: "button",
-        text: "HTTP/SSE URL",
+        text: "HTTP/SSE",
         attrs: { "data-mcp-kind": "http", "aria-pressed": String(kind === "http") },
         on: { click: () => onMcpKindChange("http") },
       }),
@@ -2008,7 +2014,7 @@ function buildCustomMcpSection({
         ? el(
             "div",
             { class: "mcp-field" },
-            el("label", { attrs: { for: "mcp-server-command" }, text: "Command" }),
+            el("label", { attrs: { for: "mcp-server-command" }, text: "Command (stdio)" }),
             el("input", {
               type: "text",
               id: "mcp-server-command",
@@ -2100,7 +2106,7 @@ export function renderPlugins(
     pluginTogglingHarnessId = "",
     pluginAccountActionErrors = {},
     pluginAccessSelection, availableAgents = [], onSelectAccess, onShareChatTools, onApplySharing,
-    projectSharing = false, onProjectsChanged,
+    projectSharing = false, onProjectsChanged, firstSetup = false,
     onTogglePlugin,
     onTogglePluginTool,
     onSelectPluginTools,
@@ -2146,6 +2152,21 @@ export function renderPlugins(
     onRetry,
   },
 ) {
+  const previous = root.querySelector(".plugins-hub");
+  const priorPage = previous?.dataset.pluginPanel;
+  let category = previous?.querySelector("#plugins-filter")?.value || previous?.dataset.category || "";
+  // A new connection leaves the Available filter. Reveal the saved account
+  // only after it succeeds so failed installations keep their context.
+  if (category === "new" && pluginFormSavingKey?.startsWith("add:") && pluginAccountNotice) category = "";
+  const focused = document.activeElement;
+  const focusedPlugin = focused?.matches("summary.disclosure-summary") && focused.parentElement.dataset.pluginId;
+  const focusedTab = focused?.dataset?.pluginPage;
+  const openControls = [...root.querySelectorAll(".plugin-agent-sharing[open], .plugin-individual[open]")]
+    .map(node => {
+      const account = node.closest("[data-plugin-account-card]").dataset.pluginAccountCard;
+      const section = node.classList.contains("plugin-individual") ? ".plugin-individual" : ".plugin-agent-sharing";
+      return '[data-plugin-account-card="' + CSS.escape(account) + '"] ' + section;
+    });
   const prevSearch = document.getElementById("plugins-search-input");
   const hadFocus = prevSearch && document.activeElement === prevSearch;
   const selStart = hadFocus ? prevSearch.selectionStart : null;
@@ -2156,24 +2177,15 @@ export function renderPlugins(
   const plugins = Array.isArray(pluginsData && pluginsData.plugins) ? pluginsData.plugins : [];
   const kits = Array.isArray(kitsData && kitsData.kits) ? kitsData.kits : [];
 
-  const page = el(
-    "div",
-    { class: "view" },
-    el(
-      "div",
-      { class: "page-head" },
-      el(
-        "div",
-        { class: "page-head-main" },
-        el("h1", { class: "title", text: "Plugins", tabindex: -1 }),
-        el("p", {
-          class: "lede",
-          text: "Connect services and control access.",
-        }),
-      ),
-      fromSetup ? el("a", { class: "btn sm", href: "#/first-steps", text: "Back to setup" }) : null,
-    ),
-  );
+  const start = firstSetup && onApplySharing && !pluginFormSavingKey && !error && !searchQuery && (!category || category === "new")
+    ? pluginSetupButton(plugins, availableAgents, onProjectsChanged) : null;
+  start?.classList.add("primary");
+  const page = el("div", { class: "view plugins-hub" },
+    el("div", { class: "page-head" },
+      el("h1", { class: "title", text: "Plugins", tabindex: -1 }),
+      el("div", { class: "page-head-actions" },
+        fromSetup ? el("a", { class: "btn sm", href: "#/first-steps", text: "Back to setup" }) : null,
+        start)));
 
   if (loading && !pluginsData && !kitsData) {
     const loadPanel = panel("Loading plugins");
@@ -2195,35 +2207,57 @@ export function renderPlugins(
     return;
   }
 
-  const tabs = [
-    { id: "plugins", label: "Plugins", count: pluginsData ? plugins.length : null },
-    { id: "kits", label: "Starter kits", count: kitsData ? kits.length : null },
-  ];
-  const seg = el("div", {
-    class: "segmented",
-    attrs: { role: "tablist", "aria-label": "Plugins and starter kits" },
-  });
-  for (const tab of tabs) {
-    const isActive = activeTab === tab.id;
-    seg.append(
-      el(
-        "button",
-        {
-          class: "seg-btn",
-          type: "button",
-          attrs: {
-            role: "tab",
-            "aria-selected": String(isActive),
-          },
-          on: { click: () => onTabChange(tab.id) },
-        },
-        el("span", { text: tab.label }),
-        tab.count !== null ? el("span", { class: "seg-count", text: String(tab.count) }) : null,
-      ),
-    );
+  // Keep the host's two data sources (plugins and kits). The other views
+  // only change what is visible, without reloading accounts or drafts.
+  const hasAccounts = plugins.some(p => pluginAccountsList(p).length);
+  const tabs = [["catalog", "Catalog"]];
+  if (hasAccounts) tabs.push(["access", "Chat access", "Access"]);
+  tabs.push(["servers", "Custom servers", "Servers"], ["kits", "Starter kits"]);
+  const selected = activeTab === "kits" ? "kits"
+    : priorPage === "servers" ? "servers"
+    : hasAccounts && (priorPage === "access" || (!priorPage && pluginAccessSelection?.engine)) ? "access"
+    : "catalog";
+  const nav = el("div", { class: "tab-bar plugin-pages", attrs: { role: "tablist", "aria-label": "Plugins" } });
+  function showPage(id) {
+    page.dataset.pluginPanel = id;
+    for (const tab of nav.children) {
+      const current = tab.dataset.pluginPage === id;
+      tab.setAttribute("aria-selected", String(current));
+      tab.tabIndex = current ? 0 : -1;
+    }
+    if (start) start.hidden = id !== "catalog";
+    if (activeTab === "kits") return;
+    page.querySelector(".mcp-section").hidden = id !== "servers";
+    page.querySelector(".plugin-directory").hidden = id === "servers";
+    page.querySelector(".plugin-access-view").hidden = id !== "access";
+    page.querySelector("#plugin-catalog").hidden = id !== "catalog";
+    page.querySelector("#plugins-filter").hidden = id !== "catalog";
   }
-  page.append(el("div", { class: "filter-bar" }, seg));
-
+  for (const [id, label, short] of tabs) {
+    const button = el("button", {
+      class: "tab-btn", type: "button", attrs: { role: "tab", "data-plugin-page": id, "aria-label": label },
+      on: { click: () => {
+        if (page.dataset.pluginPanel === id) return;
+        showPage(id);
+        if ((id === "kits") !== (activeTab === "kits")) onTabChange(id === "kits" ? "kits" : "plugins");
+      } },
+    }, el("span", { class: short ? "plugin-wide" : "", text: label }),
+      short ? el("span", { class: "plugin-narrow", text: short }) : null);
+    nav.append(button);
+  }
+  nav.addEventListener("keydown", event => {
+    const i = Array.from(nav.children).indexOf(event.target);
+    const n = nav.children.length;
+    const target = { ArrowRight: (i + 1) % n, ArrowLeft: (i + n - 1) % n, Home: 0, End: n - 1 }[event.key];
+    if (i < 0 || !Number.isInteger(target)) return;
+    event.preventDefault();
+    nav.children[target].focus();
+    nav.children[target].click();
+  });
+  page.append(el("div", { class: "plugin-nav" }, nav,
+    !trialPage ? el("a", { class: "plugin-terminal", id: "plugins-open-terminal",
+      href: "#/terminal?preset=eva-plugins-list", text: "Open in Terminal" }) : null));
+  if (activeTab === "kits") page.dataset.category = category;
   if (activeTab === "kits") {
     if (kitsLoading && !kitsData) {
       const loadKitsPanel = panel("Loading starter kits");
@@ -2236,7 +2270,7 @@ export function renderPlugins(
     page.append(
       buildPluginsSection({
         agents: pluginsData?.agents || [], availableAgents, selection: pluginAccessSelection, onSelectAccess, onShareChatTools, onApplySharing, onRetry,
-        projectSharing, onProjectsChanged,
+        projectSharing, onProjectsChanged, category, showCatalog: () => showPage("catalog"),
         plugins,
         searchQuery,
         expandedPluginIds,
@@ -2308,10 +2342,22 @@ export function renderPlugins(
     );
   }
 
-  page.append(el("a", { class: "watch-entry", href: "#/watch-factory", text: "Built in  ·  /watch-factory  ·  Watch agents by project  →" }));
+  page.append(el("a", { class: "watch-entry", href: "#/watch-factory", text: "Watch agents by project →" }));
+  showPage(selected);
+  for (const selector of openControls) {
+    const control = page.querySelector(selector);
+    if (control) control.open = true;
+  }
   root.append(page);
 
-  if (hadFocus && activeTab === "plugins") {
+  if (focusedTab) nav.querySelector('[aria-selected="true"]')?.focus({ preventScroll: true });
+  else if (focused?.dataset.mcpKind) page.querySelector('[data-mcp-kind][aria-pressed="true"]')?.focus({ preventScroll: true });
+  else if (focused?.matches(".plugin-tool-switch-input")) document.getElementById(focused.id)?.focus({ preventScroll: true });
+  else if (focusedPlugin) {
+    const row = [...page.querySelectorAll("[data-plugin-id]")].find(node => node.dataset.pluginId === focusedPlugin);
+    row?.querySelector("summary")?.focus({ preventScroll: true });
+  } else if (focused?.id === "plugins-filter") page.querySelector("#plugins-filter")?.focus({ preventScroll: true });
+  else if (hadFocus && activeTab === "plugins") {
     const nextSearch = document.getElementById("plugins-search-input");
     if (nextSearch) {
       nextSearch.focus({ preventScroll: true });

@@ -19,6 +19,9 @@
     <link rel="stylesheet" href="/css/chat.css" />
     <link rel="stylesheet" href="/css/local.css" />
     <link rel="stylesheet" href="/css/agent-profiles.css" />
+    <link rel="stylesheet" href="/css/models.css" />
+    <link rel="stylesheet" href="/css/first-steps.css" />
+    <link rel="stylesheet" href="/css/plugins.css" />
     <link rel="stylesheet" href="/css/routines.css" />
     <link rel="stylesheet" href="/css/factories.css" />
     <link rel="stylesheet" href="/css/templates.css" />
@@ -27,12 +30,16 @@
     <link rel="stylesheet" href="/css/terminal.css" />
     <link rel="stylesheet" href="/css/work.css" />
     <link rel="stylesheet" href="/css/watch.css" />
+    <link rel="stylesheet" href="/css/settings-hub.css" />
     <link rel="stylesheet" href="/css/today.css" />
   </head>
   <body>
     <a class="btn skip-link" id="skip-link" href="#main-content">Skip to main content</a>
 
     <svg class="sprite" aria-hidden="true" focusable="false">
+      <symbol id="i-pin" viewBox="0 0 24 24">
+        <path d="M14 3 21 10l-3 1-4 4-.5 4-9-9 4-.5 4-4L14 3ZM9 15l-6 6" />
+      </symbol>
       <symbol id="i-folder" viewBox="0 0 24 24">
         <path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
         <path d="M3 10h18" />
@@ -189,6 +196,15 @@
         <polyline points="7 9 10 12 7 15" />
         <line x1="12" y1="15" x2="17" y2="15" />
       </symbol>
+      <symbol id="i-watch" viewBox="0 0 24 24">
+        <path d="M2 12h5l3-8 4 16 3-8h5"/>
+      </symbol>
+      <symbol id="i-exit" viewBox="0 0 24 24">
+        <path d="M10 4H5c-1 0-2 1-2 2v12c0 1 1 2 2 2h5m5-13 5 5-5 5m5-5H8"/>
+      </symbol>
+      <symbol id="i-up" viewBox="0 0 24 24">
+        <path d="M12 20V4m-7 7 7-7 7 7" />
+      </symbol>
       <symbol id="i-work" viewBox="0 0 24 24">
         <polyline points="8 7 3 12 8 17" />
         <polyline points="16 7 21 12 16 17" />
@@ -208,6 +224,7 @@
           type="button"
           class="mode-switcher-btn"
           id="mode-switcher-btn"
+          aria-label="Eva spaces"
           aria-haspopup="menu"
           aria-expanded="false"
           aria-controls="mode-switcher-menu"
@@ -286,12 +303,12 @@
           </span>
         </a>
         <div class="nav-group-label" id="rail-tools-label" data-level-heading="tools">Tools &amp; System</div>
-        <a class="nav" id="nav-first-steps" href="#/first-steps" data-route="first-steps" data-level="chat">
+        <a class="nav" id="nav-first-steps" data-short="Setup" aria-label="First steps" href="#/first-steps" data-route="first-steps" data-level="chat">
           <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-first-steps"></use></svg>
           <span class="nav-label">First steps</span>
         </a>
-        <a class="nav" id="nav-watch-factory" href="#/watch-factory" data-route="watch-factory" data-level="chat">
-          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-runs"></use></svg>
+        <a class="nav" id="nav-watch-factory" data-short="Watch" aria-label="Watch factory" href="#/watch-factory" data-route="watch-factory" data-level="chat">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-watch"></use></svg>
           <span class="nav-label">Watch factory</span>
         </a>
         <a class="nav" id="nav-runs" href="#/runs" data-route="runs" data-level="work">
@@ -358,12 +375,27 @@
         </button>
       </nav>
 
+      <div id="rail-shortcuts">
+          <a class="nav" data-route="plugins" href="#/plugins">
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-plugins"></use></svg>
+            <span class="nav-label">Plugins</span>
+          </a>
+          <a class="nav" data-route="models" href="#/models">
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-models"></use></svg>
+            <span class="nav-label">Models</span>
+          </a>
+        </div>
       <div class="rail-foot">
-        <button class="nav" id="theme-toggle" type="button">
+        <button type="button" class="nav" id="rail-tools-menu" data-short="More" aria-label="More tools" aria-haspopup="dialog" aria-controls="more-sheet">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-more"></use></svg>
+          <span class="nav-label">More tools</span>
+        </button>
+        <button class="nav" id="theme-toggle" data-short="Theme" aria-label="Appearance" type="button">
           <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-theme"></use></svg>
           <span class="nav-label" id="theme-toggle-label">Appearance: System</span>
         </button>
         <button class="nav" id="signout-btn" type="button" hidden>
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-exit"></use></svg>
           <span class="nav-label">Sign out</span>
         </button>
       </div>
@@ -393,6 +425,7 @@
           aria-controls="cmd-palette"
           aria-keyshortcuts="Control+K Meta+K"
         >
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-search"></use></svg>
           <span class="jump-label">Jump…</span>
           <kbd class="kbd">Ctrl+K</kbd>
         </button>
@@ -400,7 +433,7 @@
           <span class="mark idle" id="conn-mark" aria-hidden="true"></span>
           <span id="conn-text">Connecting</span>
         </div>
-        <button class="btn sm quiet" id="refresh-btn" type="button" aria-label="Refresh">
+        <button class="btn sm quiet" id="refresh-btn" type="button" aria-label="Refresh" title="Refresh">
           <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-refresh"></use></svg>
           <span>Refresh</span>
         </button>
@@ -440,7 +473,8 @@
             </p>
             <div id="signin-cmd-host" class="signin-cmd" data-command="eva setup token --copy"></div>
             <div class="field" id="signin-trial-file" hidden>
-              <button class="btn primary" type="button" id="signin-choose-file">Sign in with trial file</button>
+              <button class="btn primary" type="button" id="signin-choose-file" aria-describedby="signin-drop-help">Sign in with trial file</button>
+              <small class="hint" id="signin-drop-help">Or drop the trial file here</small>
               <input type="file" id="signin-private-file" aria-label="Select trial sign-in file" autocomplete="off" accept=".env" hidden />
             </div>
             <div id="signin-error" class="field" hidden></div>
@@ -539,7 +573,7 @@
             <span class="nav-label">First steps</span>
           </a>
           <a class="nav" id="more-watch-factory" href="#/watch-factory" data-route="watch-factory" data-level="chat">
-            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-runs"></use></svg>
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-watch"></use></svg>
             <span class="nav-label">Watch factory</span>
           </a>
           <a class="nav" id="more-runs" href="#/runs" data-route="runs" data-level="work">

@@ -207,27 +207,56 @@ pub fn probe_all_clis() -> Vec<CliProbe> {
 }
 
 pub fn resolve_bin(bin: &str) -> Option<PathBuf> {
+    let agent = matches!(bin, "omp" | "pi");
     let env_key = format!("WB_{}_BIN", bin.to_ascii_uppercase().replace('-', "_"));
     if let Ok(custom) = std::env::var(&env_key) {
         let trimmed = custom.trim();
         if !trimmed.is_empty() {
             let p = PathBuf::from(trimmed);
+            if agent {
+                return agent_program(&p).then_some(p);
+            }
             if p.is_file() {
                 return Some(p);
             }
         }
     }
+    #[cfg(windows)]
+    if agent {
+        let exe = format!("{bin}.exe");
+        if let Some(p) = which::which(&exe).ok()
+            .or_else(|| home_program(&crate::vault::home_dir(), &exe, true))
+        {
+            return Some(p);
+        }
+    }
     if let Ok(p) = which::which(bin) {
         return Some(p);
     }
-    let home = crate::vault::home_dir();
+    home_program(&crate::vault::home_dir(), bin, agent)
+}
+
+fn agent_program(path: &Path) -> bool {
+    if !path.is_absolute() || !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        return path.metadata().is_ok_and(|m| m.permissions().mode() & 0o111 != 0);
+    }
+    #[cfg(not(unix))]
+    true
+}
+
+fn home_program(home: &Path, bin: &str, agent: bool) -> Option<PathBuf> {
     let extras = [
         home.join(".local").join("bin").join(bin),
         home.join(".cargo").join("bin").join(bin),
         home.join(".pi").join("agent").join("bin").join(bin),
         home.join(".bun").join("bin").join(bin),
     ];
-    extras.into_iter().find(|p| p.is_file())
+    extras.into_iter().find(|p| if agent { agent_program(p) } else { p.is_file() })
 }
 
 /// Parse ONLY preset key names under `presets:` in an OMP `config.yml`.
@@ -3215,6 +3244,27 @@ fn replay_response(opts: &InvokeOpts, t0: Instant) -> HarnessResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standalone_agents_use_executable_home_fallbacks() {
+        let home = std::env::temp_dir().join(format!("wb-agents-{}", uuid::Uuid::new_v4().simple()));
+        for (dir, name) in [(".local/bin", "omp"), (".pi/agent/bin", "pi")] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+            for file in [name.to_string(), format!("{name}.exe")] {
+                let path = home.join(dir).join(&file);
+                std::fs::write(&path, "fixture only").unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    assert_eq!(home_program(&home, &file, true), None);
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+                }
+                assert_eq!(home_program(&home, &file, true), Some(path));
+            }
+        }
+        assert!(!agent_program(Path::new("omp")));
+        std::fs::remove_dir_all(home).unwrap();
+    }
 
     fn fedora_omp_caps() -> OmpCapabilities {
         parse_omp_capabilities_from_output(

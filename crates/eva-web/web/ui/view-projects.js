@@ -66,14 +66,23 @@ function safeId(raw) {
   return String(raw || "").replace(/[^A-Za-z0-9_-]/g, "_");
 }
 
-/** Hide chats whose title does not contain `query`, across every group. */
+/** Search titles and folder names, including the path of a project with no chats yet. */
 export function applyHistoryFilter(root, rawQuery) {
   if (!root) return;
   const query = String(rawQuery || "").trim().toLowerCase();
   let visible = 0;
+  const projectMatches = new Set();
+  for (const group of root.querySelectorAll(".proj-group")) {
+    if (query && (group.dataset.projectSearch || "").toLowerCase().includes(query)) {
+      projectMatches.add(group);
+      visible++;
+    }
+  }
   for (const item of root.querySelectorAll(".chat-thread-item")) {
     const title = String(item.dataset.title || item.textContent || "").toLowerCase();
-    const match = !query || title.includes(query);
+    const match = !query || title.includes(query) ||
+      (item.dataset.projectSearch || "").toLowerCase().includes(query) ||
+      projectMatches.has(item.closest(".proj-group"));
     item.hidden = !match;
     const row = item.closest(".chat-thread-row");
     if (row) row.hidden = !match;
@@ -86,7 +95,7 @@ export function applyHistoryFilter(root, rawQuery) {
     if (query) {
       if (!folders.hasAttribute("data-before-filter")) folders.dataset.beforeFilter = String(folders.open);
       folders.open = true;
-      folders.hidden = !folders.querySelector(".chat-thread-item:not([hidden])");
+      folders.hidden = !projectMatches.size && !folders.querySelector(".chat-thread-item:not([hidden])");
     } else {
       folders.hidden = false;
       if (folders.hasAttribute("data-before-filter")) {
@@ -98,7 +107,7 @@ export function applyHistoryFilter(root, rawQuery) {
   for (const group of root.querySelectorAll(".proj-group")) {
     const list = group.querySelector(".chat-threads-list");
     const toggle = group.querySelector(".proj-toggle");
-    const hasMatch = Boolean(group.querySelector(".chat-thread-item:not([hidden])"));
+    const hasMatch = projectMatches.has(group) || Boolean(group.querySelector(".chat-thread-item:not([hidden])"));
     const folded = group.dataset.folded === "true";
     if (query) {
       group.hidden = !hasMatch;
@@ -116,8 +125,8 @@ export function applyHistoryFilter(root, rawQuery) {
     const offToggle = off.querySelector(".proj-off-toggle");
     const offFolded = off.dataset.folded === "true";
     if (query) {
-      const hasMatch = Boolean(off.querySelector(".chat-thread-item:not([hidden])"));
-      off.hidden = !hasMatch;
+      off.hidden = !off.querySelector(".proj-group:not([hidden])");
+      if (offToggle) offToggle.setAttribute("aria-expanded", "true");
       if (offList) offList.hidden = false;
     } else {
       off.hidden = false;
@@ -135,8 +144,8 @@ export function buildHistoryFilter({ value = "", onChange, getRoot }) {
     type: "search",
     class: "chat-history-filter",
     value: value || "",
-    placeholder: "Find a chat",
-    attrs: { "aria-label": "Find a chat by its title", autocomplete: "off", spellcheck: "false" },
+    placeholder: "Find chats or projects",
+    attrs: { "aria-label": "Find chats or projects", autocomplete: "off", spellcheck: "false" },
     on: {
       input: (ev) => {
         const next = ev.target.value;
@@ -154,9 +163,11 @@ function groupHead({ key, idPrefix, title, badge, meta, folder, metaTitle, folde
     {
       class: "proj-toggle",
       type: "button",
-      attrs: { "aria-expanded": String(!folded), "aria-controls": controlsId, "data-group-key": key },
+      attrs: { "aria-expanded": String(!folded), "aria-controls": controlsId, "data-group-key": key,
+        title: [title, metaTitle, meta, badge?.textContent].filter(Boolean).join(" · ") },
       on: { click: onToggle },
     },
+    icon("folder"),
     el("span", { class: "proj-chevron", attrs: { "aria-hidden": "true" }, text: "▸" }),
     el(
       "span",
@@ -202,7 +213,8 @@ function buildGroup({
   const listId = idPrefix + "-grp-" + safeId(key);
   const group = el("section", {
     class: "proj-group" + (extraClass ? " " + extraClass : ""),
-    attrs: { "data-group": key, "data-folded": String(folded), "aria-labelledby": idPrefix + "-head-" + safeId(key) },
+    attrs: { "data-group": key, "data-folded": String(folded), "aria-labelledby": idPrefix + "-head-" + safeId(key),
+      "data-project-search": [title, metaTitle].filter(Boolean).join(" ") },
   });
   const list = el("div", {
     class: "chat-threads-list",
@@ -479,7 +491,7 @@ export function buildChatProjectBar({
     );
     if (project.folder_exists === false) folderLine.hidden = false;
   } else {
-    row.append(el("span", { class: "chat-proj-none", text: "No project" }));
+    row.append(el("span", { class: "chat-proj-none", text: thread.title || "Chat" }));
   }
   if (onChatActions && thread.id !== "__default__") {
     row.append(
@@ -487,10 +499,9 @@ export function buildChatProjectBar({
         class: "btn sm quiet chat-proj-actions",
         type: "button",
         id: "chat-actions-btn",
-        text: "Rename or move",
-        attrs: { "aria-haspopup": "dialog" },
+        attrs: { "aria-haspopup": "dialog", "aria-label": "Rename or move", title: "Rename or move" },
         on: { click: () => onChatActions(thread, "chat-actions-btn") },
-      }),
+      }, icon("more")),
     );
   }
   return el("div", { class: "chat-proj-bar" }, row, folderLine);
@@ -526,6 +537,7 @@ function projectDialog() {
     if (event.target === dlg && dlg.open) dlg.close();
   });
   dlg.addEventListener("close", () => {
+    if (dlg.open) return; // A different sheet opened before the queued close event.
     const target =
       (returnFocusId && document.getElementById(returnFocusId)) ||
       (returnFocusFallback && document.getElementById(returnFocusFallback)) ||
@@ -541,12 +553,15 @@ function openProjectDialog(title, openerId, fallbackId) {
   returnFocusId = openerId || "";
   returnFocusFallback = fallbackId || "";
   document.getElementById(DIALOG_ID + "-title").textContent = title;
-  const body = document.getElementById(DIALOG_ID + "-body");
+  // Each visit owns its own body. A late save or preset response can
+  // refresh the list, but must never edit or close the next dialog.
+  const body = el("div", { class: "dialog-body", id: DIALOG_ID + "-body" });
+  document.getElementById(body.id).replaceWith(body);
   if (!dlg.open) dlg.showModal();
   return body;
 }
 
-function closeProjectDialog() {
+export function closeProjectDialog() {
   const dlg = document.getElementById(DIALOG_ID);
   if (dlg && dlg.open) dlg.close();
 }
@@ -570,7 +585,40 @@ const WHY_TEXT = {
   agent: "An agent's folder",
 };
 
-/** Always ask this host for its home. A previous dialog can still have a request in flight. */
+// Review a task in a separate folder without moving the conversation itself.
+// Deliberately keep both the text and the selected project out of the URL.
+export function chooseTaskProject({ projects, suggestions, onPick }) {
+  const available = (projects || []).filter(p => p.id && p.shown !== false && p.folder_exists !== false);
+  const openerId = "chat-open-work";
+  const addFolder = () => openAddProjectDialog({
+    projects, suggestions, openerId, allowExisting: true, onAdded: onPick,
+  });
+  if (!available.length) return addFolder();
+  const body = openProjectDialog("Where should this task run?", openerId, "chat-input");
+  const list = el("div", { class: "task-folders" });
+  const empty = el("p", { class: "hint", text: "No projects match.", hidden: true });
+  const rows = available.map(p => el("button", {
+    class: "task-folder", type: "button", attrs: { "data-project": p.id },
+    on: { click: () => { closeProjectDialog(); onPick(p); } },
+  }, icon("folder"), el("span", {},
+    el("strong", { text: p.name || p.id }),
+    el("span", { class: "hint", text: p.folder || "" })), icon("chevron")));
+  const search = available.length > 5 ? el("input", {
+    class: "input", type: "search", placeholder: "Find a project", attrs: { "aria-label": "Find a project" },
+    on: { input: ev => {
+      const term = ev.target.value.trim().toLowerCase();
+      rows.forEach(row => { row.hidden = !row.textContent.toLowerCase().includes(term); });
+      empty.hidden = rows.some(row => !row.hidden);
+    } },
+  }) : null;
+  list.append(...rows, empty);
+  const intro = el("p", { class: "hint", text: "Only the draft goes to Work. This chat stays here." });
+  const add = el("button", { class: "btn quiet", type: "button", id: "task-add-project",
+    on: { click: addFolder } }, icon("plus"), "Add a project");
+  body.replaceChildren(...[intro, search, list, add].filter(Boolean));
+  focusFirst(body);
+}
+
 export function openAddProjectDialog({ suggestions = [], projects = [], openerId = "", fallbackId = "", allowExisting = false, onAdded }) {
   const body = el("div", { class: "proj-add-content" });
   openProjectDialog("Add a project", openerId, fallbackId).replaceChildren(body);
@@ -829,13 +877,9 @@ function sandboxBackendLabel(backend) {
   return "Unavailable";
 }
 
-let projectOptionsToken = 0;
-
 /** Open the options for one project. `onChanged` runs after a change was saved. */
 export function openProjectOptionsDialog({ project, chatCount = 0, sandboxInfo = null, openerId = "", fallbackId = "", onChanged }) {
   if (!project) return;
-  projectOptionsToken += 1;
-  const token = projectOptionsToken;
   const view = {
     confirmRemove: false,
     busy: false,
@@ -847,18 +891,23 @@ export function openProjectOptionsDialog({ project, chatCount = 0, sandboxInfo =
     sandboxLoading: !sandboxInfo,
     sandboxUnavailable: false,
   };
-  openProjectDialog("Project: " + project.name, openerId, fallbackId);
+  const body = openProjectDialog("Project: " + project.name, openerId, fallbackId);
+  const current = () => body.closest("dialog[open]");
 
   const run = async (work, doneText) => {
+    if (!current() || view.busy || view.sandboxBusy) return;
     view.busy = true;
     view.error = "";
     render();
     try {
       await work();
-      closeProjectDialog();
-      if (doneText) announce(doneText);
+      if (current()) {
+        closeProjectDialog();
+        if (doneText) announce(doneText);
+      }
       if (onChanged) onChanged();
     } catch (err) {
+      if (!current()) return;
       view.busy = false;
       if (err && err.unauthorized) {
         closeProjectDialog();
@@ -878,6 +927,7 @@ export function openProjectOptionsDialog({ project, chatCount = 0, sandboxInfo =
       const res = await patchProject(project.id, { sandbox_enabled: next });
       const saved = res && res.project ? Boolean(res.project.sandbox_enabled) : next;
       project.sandbox_enabled = saved;
+      if (!current()) return onChanged?.();
       view.sandboxEnabled = saved;
       view.sandboxBusy = false;
       render();
@@ -886,6 +936,7 @@ export function openProjectOptionsDialog({ project, chatCount = 0, sandboxInfo =
       announce(saved ? "Turned sandbox on for " + project.name + "." : "Turned sandbox off for " + project.name + ".");
       if (onChanged) onChanged();
     } catch (err) {
+      if (!current()) return;
       view.sandboxBusy = false;
       if (err && err.unauthorized) {
         closeProjectDialog();
@@ -899,18 +950,14 @@ export function openProjectOptionsDialog({ project, chatCount = 0, sandboxInfo =
   if (!view.sandboxInfo) {
     fetchLocalPresets()
       .then((res) => {
-        if (token !== projectOptionsToken) return;
-        const dlg = document.getElementById(DIALOG_ID);
-        if (!dlg || !dlg.open) return;
+        if (!current()) return;
         view.sandboxInfo = res && res.sandbox && typeof res.sandbox === "object" ? res.sandbox : null;
         view.sandboxLoading = false;
         if (!view.sandboxInfo) view.sandboxUnavailable = true;
         render();
       })
       .catch((err) => {
-        if (token !== projectOptionsToken) return;
-        const dlg = document.getElementById(DIALOG_ID);
-        if (!dlg || !dlg.open) return;
+        if (!current()) return;
         view.sandboxLoading = false;
         view.sandboxUnavailable = Boolean(!err || err.status === 404);
         render();
@@ -918,8 +965,7 @@ export function openProjectOptionsDialog({ project, chatCount = 0, sandboxInfo =
   }
 
   const render = () => {
-    const body = document.getElementById(DIALOG_ID + "-body");
-    if (!body) return;
+    if (!current()) return;
     const focusWasInside = Boolean(document.activeElement && body.contains(document.activeElement));
     const hadFocusId = focusWasInside ? document.activeElement.id : "";
     clear(body);
@@ -945,9 +991,11 @@ export function openProjectOptionsDialog({ project, chatCount = 0, sandboxInfo =
             "”? The folder is not touched and its " +
             chatsText(n).replace("no chats", "chats") +
             (n === 1 ? " is" : " are") +
-            " kept; " +
-            (n === 1 ? "it shows" : "they show") +
-            " under No project.",
+            " kept under No project.",
+        }),
+        el("p", {
+          class: "hint",
+          text: "Folder notes and their settings stay with this path. If another project uses it, enabled notes can be recalled there. Manage them in Settings → Memory & Best Practices.",
         }),
         el(
           "div",
@@ -968,7 +1016,7 @@ export function openProjectOptionsDialog({ project, chatCount = 0, sandboxInfo =
               click: () => {
                 view.confirmRemove = false;
                 render();
-                focusFirst(document.getElementById(DIALOG_ID + "-body"), "#proj-remove");
+                focusFirst(body, "#proj-remove");
               },
             },
           }),
@@ -1119,7 +1167,7 @@ export function openProjectOptionsDialog({ project, chatCount = 0, sandboxInfo =
   };
 
   render();
-  focusFirst(document.getElementById(DIALOG_ID + "-body"), "#proj-rename");
+  focusFirst(body, "#proj-rename");
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1127,22 +1175,27 @@ export function openProjectOptionsDialog({ project, chatCount = 0, sandboxInfo =
 // ------------------------------------------------------------------------------------------------
 
 /** Open the options for one chat. `onChanged(thread)` runs with the saved chat. */
-export function openChatOptionsDialog({ dotId, thread, projects, openerId = "", fallbackId = "", onChanged }) {
+export function openChatOptionsDialog({ dotId, thread, projects, openerId = "", fallbackId = "", onChanged, save = patchThread }) {
   if (!thread || !thread.id) return;
   const all = Array.isArray(projects) ? projects : [];
   const view = { busy: false, error: "", title: thread.title || "", target: thread.project_id || "" };
-  openProjectDialog("Chat: " + (thread.title || "Conversation"), openerId, fallbackId);
+  const body = openProjectDialog("Chat: " + (thread.title || "Conversation"), openerId, fallbackId);
+  const current = () => body.closest("dialog[open]");
 
   const run = async (changes, doneText) => {
+    if (!current() || view.busy) return;
     view.busy = true;
     view.error = "";
     render();
     try {
-      const res = await patchThread(dotId, thread.id, changes);
-      closeProjectDialog();
-      if (doneText) announce(doneText);
+      const res = await save(dotId, thread.id, changes);
+      if (current()) {
+        closeProjectDialog();
+        if (doneText) announce(doneText);
+      }
       if (onChanged) onChanged((res && (res.thread || res)) || null);
     } catch (err) {
+      if (!current()) return;
       view.busy = false;
       if (err && err.unauthorized) {
         closeProjectDialog();
@@ -1154,8 +1207,7 @@ export function openChatOptionsDialog({ dotId, thread, projects, openerId = "", 
   };
 
   const render = () => {
-    const body = document.getElementById(DIALOG_ID + "-body");
-    if (!body) return;
+    if (!current()) return;
     clear(body);
     if (view.error) body.append(notice("danger", view.error));
     const titleInput = el("input", {
@@ -1218,5 +1270,5 @@ export function openChatOptionsDialog({ dotId, thread, projects, openerId = "", 
   };
 
   render();
-  focusFirst(document.getElementById(DIALOG_ID + "-body"), "#chat-rename");
+  focusFirst(body, "#chat-rename");
 }

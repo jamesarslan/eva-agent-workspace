@@ -1134,6 +1134,19 @@ fn work_hub_projects_launcher_and_options_in_headless_browser() {
       issues.push("project options missing the sandbox explanation");
     }
     if (!optText.includes("Bubblewrap")) issues.push("project options missing the Bubblewrap backend");
+    const memory = optDlg?.querySelector('[data-work-memory="p_web"]');
+    const memoryLabel = () => document.querySelector('[data-project-id="p_web"] .work-memory-enabled');
+    if (!memory || memory.disabled || memory.checked || memoryLabel()) {
+      issues.push("folder memory should be available and off for web-app");
+    } else {
+      memory.click();
+      await waitForState(() => !memory.disabled && memory.checked && memoryLabel(), "web-app memory enabled");
+      if (document.querySelector('[data-project-id="p_notes"] .work-memory-enabled')) {
+        issues.push("enabling web-app memory also enabled the notes folder");
+      }
+      memory.click();
+      await waitForState(() => !memory.disabled && !memory.checked && !memoryLabel(), "web-app memory disabled");
+    }
     optDlg?.querySelector('[data-sandbox-value="on"]')?.click();
     await waitForState(
       () => document.querySelector('[data-project-id="p_web"]')?.textContent.includes("Sandboxed"),
@@ -1270,6 +1283,12 @@ fn work_hub_projects_launcher_and_options_in_headless_browser() {
     );
     if (textOf("#work-launch-level") !== "Level: Safe") issues.push("launcher kept the old level after lowering");
     if (!levelBanner?.hidden) issues.push("stale Turbo warning after lowering");
+    const access = safeDlg.querySelector(".work-access");
+    if (!access || access.open || !access.querySelector("summary")?.innerText.includes("Ask for everything")) {
+      issues.push("access should summarize the saved level before opening");
+    }
+    access?.querySelector("summary")?.click();
+    if (!access?.open) issues.push("the Access control must reveal the full trust choices");
     if (safeDlg.textContent.split("eva level balanced").length !== 2 ||
         !safeDlg.querySelector("#work-trust-hint")?.innerText.includes("eva level balanced")) {
       issues.push("Safe should show the local command once for both disabled trust modes");
@@ -1341,7 +1360,15 @@ fn work_hub_projects_launcher_and_options_in_headless_browser() {
       body: JSON.stringify({ available: true }),
     });
 
-    // One project.
+    // A missing folder must not turn a folder-only switch into a global grant.
+    window.fetch = async (input, init) => {
+      const response = await realFetch(input, init);
+      if (new URL(input.url || input, location.href).pathname !== "/api/local/work-sessions") return response;
+      const data = await response.json();
+      const notes = data.projects?.find(p => p.id === "p_notes");
+      if (notes) notes.folder = " ";
+      return Response.json(data);
+    };
     window.location.hash = "#/work/p/p_notes";
     await waitForState(
       () =>
@@ -1350,6 +1377,20 @@ fn work_hub_projects_launcher_and_options_in_headless_browser() {
         document.querySelector("#main-content h1")?.textContent.trim() === "notes-app",
       "project route",
     );
+    window.fetch = realFetch;
+    document.querySelector('[data-project-options="p_notes"]').click();
+    const options = await waitForState(() => document.querySelector('dialog[data-work-dialog="project-options"][open]'),
+      "options for unavailable folder");
+    if (options.querySelector("[data-work-memory]")) issues.push("folder memory offered without a path");
+    options.close();
+    // On POSIX a literal backslash is not the separator in /home/user/dev/web-app.
+    await realFetch("/api/local/memory/scopes/bind", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: "/home/user/dev\\web-app", enabled: true }),
+    });
+    location.hash = "#/work";
+    await waitForState(() => document.querySelector('[data-project-options="p_web"]'), "original web folder");
+    if (memoryLabel()) issues.push("sibling path changed the folder memory indicator");
     "##
     );
 
@@ -1780,6 +1821,200 @@ fn settings_freehand_plan_switch_in_headless_browser() {
 }
 
 #[test]
+fn work_button_reviews_only_the_chat_draft_and_never_moves_the_thread() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::Default,
+        "#/work",
+        "/chat-work-handoff-driver.js",
+        include_str!("fixtures/chat-work-handoff.js"),
+        "chat-work-handoff-result",
+        &[("320,640", true), ("390,844", false), ("1280,800", false)],
+    );
+}
+
+#[test]
+fn work_chat_routes_preserve_account_model_and_explicit_access() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+
+    let driver_js = r##"
+    const { prepareWorkLaunch, routeFromChat } = await import("/ui/view-work.js");
+    const q = sel => document.querySelector(sel);
+    const expect = (ok, why) => { if (!ok) issues.push(why); };
+    const report = await fetch("/api/preview/shared-model", {method:"POST", body:"{}"}).then(r => r.json());
+    const shared = report.model_connections[0].id;
+    const managed = "mc_" + "e".repeat(32);
+    report.model_connections.push({...report.model_connections[0], id: managed, managed: true, shared: false});
+    report.vendor_profiles = ["omp", "freehand", "codex", "claude"].map((agent, index) =>
+      ({ agent, label: "Personal", id: "vp_" + String(index).repeat(32) }));
+    for (const {agent, id} of report.vendor_profiles) {
+      const target = routeFromChat(agent, id, report);
+      expect(target?.harness === agent && target.model_connection === id && target.sourceProfile.model_connection === id &&
+        target.sourceProfile.preset === "default" && target.sourceProfile.trust_mode === "strict", "vendor pin " + agent);
+      expect(routeFromChat(agent, "", report)?.model_connection === "", "agent default " + agent);
+    }
+    for (const id of [shared, managed]) {
+      for (const agent of ["omp", "freehand"]) {
+        expect(routeFromChat(agent, id, report)?.model_connection === id, "API account " + agent);
+      }
+      const native = routeFromChat("harness", id, report);
+      expect(native?.harness === "eva" && native.chatSource === "Eva Native" && native.model_connection === "" &&
+        native.sourceProfile.preset === "lane:" + id.replace(/^shared:/, ""), "native model preset");
+    }
+    for (const [agent, account] of [["pi", shared], ["agy", ""], ["classic", ""], ["codex", shared],
+        ["claude", report.vendor_profiles[0].id], ["omp", "missing"], ["harness", report.vendor_profiles[2].id]]) {
+      expect(routeFromChat(agent, account, report) === null, "unsafe agent or account combination " + agent);
+    }
+    expect(!routeFromChat("harness", shared, {...report, model_connections: [...report.model_connections,
+      report.model_connections[0]]}), "duplicate account id should not map");
+
+    const real = window.fetch;
+    const creates = [];
+    let shadow = false, noStrict = false;
+    window.fetch = async (target, options = {}) => {
+      const path = new URL(target.url || target, location.href).pathname;
+      if (path === "/api/local/work-sessions" && options.method === "POST") {
+        creates.push(JSON.parse(options.body));
+        return Response.json({ error: "Synthetic refusal" }, { status: 409 });
+      }
+      const response = await real(target, options);
+      if (path === "/api/local/work-sessions") {
+        const hub = await response.json();
+        const notes = hub.projects?.find(p => p.id === "p_notes");
+        if (notes) notes.last_profile = {harness:"eva", preset:"lane:free", trust_mode:"experienced_engineer", worktree:false};
+        return Response.json(hub);
+      }
+      if (path !== "/api/local/presets") return response;
+      const data = await response.json();
+      if (noStrict) data.trust_modes = data.trust_modes.filter(m => m.id !== "strict");
+      if (shadow) {
+        data.model_connections = [];
+        // A local lane now has exactly the id of the vanished Chat provider.
+        data.presets.find(p => p.name === "lane:studio-router").source = "eva_lane";
+      }
+      return Response.json(data);
+    };
+    const submit = () => q("[data-launcher-submit]");
+    const preset = () => q("#work-launch-preset")?.value;
+    const review = async id => {
+      await waitForState(() => q("#chat-input"), "back in Chat");
+      prepareWorkLaunch("p_notes", "Draft only", { ...routeFromChat("harness", id, report), fromChat: true });
+      location.hash = "#/work?launch=review";
+      await waitForState(() => q("dialog[open] #work-chat-review"), "review dialog");
+    };
+    await review(shared);
+    await waitForState(() => submit() && !submit().disabled, "verified shared provider");
+    expect(preset() === "lane:studio-router" && q('[data-trust="strict"]').checked &&
+      !q("#work-launch-worktree").checked, "wrong account, permissions or checkout on handoff");
+    q('[data-harness="omp"]').click();
+    q('[data-harness="eva"]').click();
+    expect(preset() === "lane:studio-router", "agent round trip lost the Chat model");
+    shadow = true;
+    submit().click();
+    await waitForState(() => q("[data-launcher-error]")?.innerText.includes("Could not verify"), "model recheck");
+    expect(submit().disabled && !creates.length && preset() === "lane:studio-router" &&
+      q("#work-launch-prompt").value === "Draft only", "same-name local lane replaced Chat model");
+    shadow = false;
+    q("#work-launch-preset-uses button").click();
+    await waitForState(() => !submit().disabled, "provider restored");
+    submit().click();
+    await waitForState(() => creates.length && !submit().disabled, "verified provider request");
+    expect(creates[0].model_connection === "" && creates[0].preset === "lane:studio-router" &&
+      creates[0].trust_mode === "strict", "wrong native route sent");
+    q('dialog[open] a[href="#/"]').click();
+    noStrict = true;
+    await review("");
+    await waitForState(() => !q('[data-trust="strict"]') && q('[data-trust="ask"]'), "daemon without strict");
+    expect(preset() === "local" && submit().disabled && q(".work-access").open &&
+      !q("[data-trust]:checked"), "silent trust or model fallback");
+    q('[data-trust="ask"]').click();
+    await waitForState(() => !submit().disabled, "explicit access");
+    submit().click();
+    await waitForState(() => creates.length === 2, "explicit native order");
+    expect(creates[1].preset === "local" && creates[1].model_connection === "" &&
+      creates[1].trust_mode === "ask", "agent default used the saved project profile");
+    "##;
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::Default,
+        "#/",
+        "/work-chat-routes-driver.js",
+        driver_js,
+        "work-chat-routes-result",
+        &[("320,640", false), ("1280,800", true)],
+    );
+}
+
+#[test]
+fn work_chat_review_pins_the_folder_and_rejects_missing_destinations() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+
+    let driver_js = r##"
+    const q = sel => document.querySelector(sel);
+    const { prepareWorkLaunch } = await import("/ui/view-work.js");
+    const text = "Review the failing test without applying changes.";
+    const draft = await waitForState(() => q("#chat-input"), "Chat draft");
+    draft.value = text;
+    draft.dispatchEvent(new Event("input", { bubbles: true }));
+    let creates = 0, started = 0;
+    const send = window.fetch;
+    window.fetch = (url, opts) => {
+      if (opts?.method === "POST" && new URL(url, location.href).pathname === "/api/local/work-sessions") creates++;
+      return send(url, opts);
+    };
+    const review = (project, extra) => {
+      prepareWorkLaunch(project, text, Object.freeze({
+        fromChat: true, harness: "omp", model_connection: "deleted-connection",
+        onStarted: () => started++, ...extra,
+      }));
+      location.hash = "#/work?launch=review";
+    };
+    review("p_notes", { chatSource: "Pi", chatPlugins: true });
+    const note = await waitForState(() => q("dialog[open] #work-chat-review"), "handoff note");
+    const task = q("#work-launch-prompt");
+    const project = q("#work-launch-project");
+    if (task.value !== text || !project.disabled || project.value !== "p_notes" ||
+        !project.parentElement.querySelector(".custom-select-trigger").disabled ||
+        !note.innerText.includes("From Pi Chat") || !note.innerText.includes("Work will use OMP") ||
+        !note.innerText.includes("Chat tools stay in Chat")) issues.push("missing pinned handoff context");
+    if (!q("[data-launcher-submit]").disabled || q("#work-launch-connection")?.value !== "deleted-connection") {
+      issues.push("an unavailable account must remain visible and block Start");
+    }
+    task.value = "Only in the Work editor";
+    task.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, cancelable: true }));
+    q('[data-harness="codex"]').click();
+    if (!note.innerText.includes("Work will use Codex")) issues.push("agent change not reflected in review");
+    const back = q('dialog[open] a[href="#/"]');
+    if (back?.textContent !== "Back to Chat") issues.push("back link missing");
+    back.click();
+    await waitForState(() => location.hash === "#/" && q("#chat-input")?.value === text, "original unsent Chat draft");
+    if (q("dialog[open]") || creates || started) issues.push("Back must leave Work without launching");
+    review("", {});
+    await waitForState(() => document.body.innerText.includes("Your draft is still in Chat"), "unavailable project guidance");
+    if (q("#work-launch-prompt") || creates || started) issues.push("missing folder fell back to another project");
+    "##;
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::Default,
+        "#/",
+        "/work-chat-review-driver.js",
+        driver_js,
+        "work-chat-review-result",
+        &[("320,640", true), ("390,844", false), ("1280,800", false)],
+    );
+}
+
+#[test]
 fn work_zero_horizontal_overflow_across_viewports_and_themes() {
     let Some(browser_bin) = find_headless_browser() else {
         eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
@@ -1821,6 +2056,22 @@ fn work_zero_horizontal_overflow_across_viewports_and_themes() {
     document.querySelector('[data-work-launcher="p_notes"]')?.click();
     await waitForState(() => document.querySelector('dialog[data-work-dialog="launcher"][open]'), "launcher open");
     checkOverflow("launcher");
+    const launchBody = document.querySelector("dialog[open] .dialog-body");
+    const task = document.querySelector("#work-launch-prompt");
+    if (!task || task.clientHeight < 100 || launchBody.scrollWidth > launchBody.clientWidth + 1) {
+      issues.push("launcher needs room to edit without sideways scrolling");
+    }
+    if (document.querySelector(".work-access")?.open || document.querySelector(".work-advanced")?.open) {
+      issues.push("extra session settings should start collapsed");
+    }
+    const access = document.querySelector(".work-access > summary");
+    access.click();
+    await waitForState(() => {
+      const option = document.querySelector(".work-trust-option").getBoundingClientRect();
+      const body = launchBody.getBoundingClientRect();
+      return option.top >= body.top - 1 && option.bottom <= body.bottom + 1;
+    }, "expanded access options above the footer");
+    access.click();
     document.querySelector('[data-harness="eva"]')?.click();
     const nativePreset = document.querySelector("#work-launch-preset");
     nativePreset.value = "local";
@@ -1842,10 +2093,16 @@ fn work_zero_horizontal_overflow_across_viewports_and_themes() {
       );
       checkOverflow(id);
       if (window.innerWidth < 1180) {
-        document.querySelector('[data-work-drawer-toggle="true"]')?.click();
+        const toggle = document.querySelector('[data-work-drawer-toggle="true"]');
+        const details = document.getElementById(toggle?.getAttribute("aria-controls"));
+        toggle?.click();
         await waitForState(() => document.querySelector('.work-session-layout[data-drawer-open="true"]'), "drawer open");
+        if (!details || document.activeElement !== details) issues.push("Details did not focus the drawer");
         checkOverflow(id + " with details open");
-        document.querySelector('[data-work-drawer-toggle="true"]')?.click();
+        details?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+        if (document.activeElement !== toggle || toggle?.getAttribute("aria-expanded") !== "false") {
+          issues.push("Escape should return focus to Details");
+        }
       }
     }
     "##;
@@ -2256,13 +2513,18 @@ fn agent_default_reviews_the_right_sign_in_and_rechecks_after_a_conflict() {
       label:"Personal", is_default:true, ready:true };
     const other = { ...personal, id:"vp_"+"b".repeat(32), label:"Other profile" };
     const prior = window.fetch;
-    const defaults = {local:{pi:{default_account_id:"shared:gone", default_preset:"default"}}};
+    const defaults = {local:{pi:{default_account_id:"shared:gone", default_preset:"default"}},
+      "gpu-box":{eva:{default_preset:"lane:prior"}}};
     let current = personal;
     let saves = 0;
     window.fetch = async (target, options) => {
       const path = new URL(target, location.href).pathname;
+      if (path === "/api/local/machines") return json({machines:[{name:"gpu-box"}]});
       if (path === "/api/local/model-router") return json({
-        routes: current ? [api,current] : [api], active_default:current,
+        routes: [api,...(current ? [current] : []),
+          {kind:"lane", id:"native", ready:true, label:"Local model", native_default:true},
+          {kind:"lane", id:"cli", ready:true, label:"CLI only", native_default:false}],
+        active_default:current,
       });
       if (path === "/api/local/harness-defaults") {
         if (options?.method === "PUT") {
@@ -2277,7 +2539,8 @@ fn agent_default_reviews_the_right_sign_in_and_rechecks_after_a_conflict() {
           defaults.local.omp = body;
           current = null;
         }
-        return json({defaults, harnesses:[{id:"omp",label:"OMP"}, {id:"pi",label:"Pi"}]});
+        return json({defaults, harnesses:[{id:"omp",label:"OMP"}, {id:"pi",label:"Pi"},
+          {id:"codex",label:"Codex"}, {id:"harness",label:"Eva Native"}]});
       }
       return prior(target, options);
     };
@@ -2286,6 +2549,16 @@ fn agent_default_reviews_the_right_sign_in_and_rechecks_after_a_conflict() {
     const confirm = "#agent-default-confirm";
     const save = selector => query(selector).closest(".models-agent-controls").querySelector("button.btn");
     await waitForState(() => query(picker)?.value === personal.id, "preferred sign-in");
+    const machine = name => [...document.querySelectorAll(".models-machine-pills button")].find(b => b.textContent === name);
+    expect(!query("#agent-default-codex") && query('#agent-default-eva option[value="lane:native"]') &&
+      !query('#agent-default-eva option[value="lane:cli"]') && save("#agent-default-eva").disabled,
+      "inapplicable model or unchanged choice can be saved");
+    machine("gpu-box").click();
+    expect((await ready("#paired-agent-defaults")).textContent.includes("Open Models on gpu-box") &&
+      !query(".models-agent-controls") && !query("#models-install-batteries-btn") && !saves,
+      "local settings presented as paired controls");
+    machine("This computer").click();
+    await waitForState(() => query(picker)?.value === personal.id, "restored local settings");
     expect(save(picker).disabled && save("#agent-default-pi").disabled, "unavailable default saved");
     expect(!query("#agent-default-pi").textContent.includes("shared:gone"), "raw unavailable id shown");
     const review = async () => {
@@ -2925,7 +3198,7 @@ fn pasted_secret_guards_cover_chat_work_launch_followups_and_note_fields() {
       expect(safe(field.value), "platform insertion left a raw value");
     };
     location.hash = "#/";
-    const chat = await ready("#chat-input");
+    const chat = await waitForState(() => query("#chat-send-btn:not(:disabled)") && query("#chat-input"), "chat ready to send");
     const wrapped = "{\n  \"api_key\":\n    \"" + opaque + "\"\n}";
     insert(chat, wrapped, "insertFromPaste");
     expect(chat.value.includes("INLINE_SECRET") && !vaults, "mobile paste registered the entire draft");
@@ -3187,6 +3460,13 @@ fn work_reviews_keep_decisions_reachable_and_ended_sessions_read_only() {
     review().click();
     await paint();
     expect(document.activeElement === query(".work-approval-card"), "review should focus the request");
+    const origin = query(".work-approval-context")?.innerText || "";
+    expect(origin.includes("OMP") && origin.includes("example-api"), "approval missing agent or project");
+    for (const key of ["Enter", "Escape"]) {
+      const event = new KeyboardEvent("keydown", { key, repeat: true, cancelable: true, bubbles: true });
+      document.activeElement.dispatchEvent(event);
+      expect(event.defaultPrevented, "key repeat should never decide a request");
+    }
     query("[data-approval-show-all]").click();
     await paint();
     expect(document.activeElement === query("[data-approval-show-all]"), "command disclosure lost focus");

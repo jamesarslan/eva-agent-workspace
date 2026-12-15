@@ -91,7 +91,7 @@
       const body = JSON.parse(opts.body);
       installs.push(body);
       if (installs.length === 1) return Response.json({ error: "Install unavailable" }, { status: 400 });
-      const browser = { ...account, id: browserId, label: "Browser", enabled_harnesses: [], allowed_tools: [] };
+      const browser = { ...account, id: browserId, label: body.label, enabled_harnesses: [], allowed_tools: [] };
       chrome.accounts = [browser];
       chrome.added = true;
       // Model a previously connected browser whose adapter needs repair.
@@ -130,7 +130,7 @@
     if (path === "/api/local/plugins/" + id + "/tools" && opts.method === "GET") {
       checks++;
       return Response.json({ reachable: true, tools: [
-        { name: "list_issues", reads_only: true, allowed: true },
+        { name: "list_issues", reads_only: true, allowed: true, summary: "Find issues.\n" + "LongFilter".repeat(90) },
         { name: "write_issue", reads_only: false, allowed: true },
         { name: "new_tool", reads_only: true, allowed: false },
       ] });
@@ -167,6 +167,20 @@
     const engine = '#plugin-access select[aria-label="Chat engine"]';
     const agent = '#plugin-access select[aria-label="Agent"]';
     await wait(access, "installed account");
+    const page = name => query('[data-plugin-page="' + name + '"]');
+    const active = name => page(name)?.getAttribute("aria-selected") === "true";
+    const press = key => document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+    const visible = node => !!node?.getClientRects().length;
+    const directory = () => [...document.querySelectorAll("[data-plugin-id]")].map(node => node.dataset.pluginId);
+    const fits = node => visible(node) && node.scrollWidth <= node.clientWidth + 1 &&
+      node.getBoundingClientRect().right <= innerWidth + 1;
+    check(active("catalog") && !visible(access()) && !visible(query(".mcp-section")), "overlapping plugin views");
+    check(directory().length === plugins.length && new Set(directory()).size === plugins.length,
+      "duplicate or missing directory service");
+    page("catalog").focus();
+    press("ArrowRight");
+    check(active("access") && document.activeElement === page("access") && fits(query("#plugin-access")) &&
+      !visible(query("#plugins-filter")) && !visible(query("#plugin-catalog")), "keyboard access view");
     check(access().textContent.includes("Connection unchecked"), "saved account called verified");
     value(agent, "desk");
     check(access().textContent.includes("policy excludes"), "agent access ignores config");
@@ -189,14 +203,40 @@
     check(access().textContent.includes("FreeHand sharing blocked"), "restricted FreeHand preview");
     value(agent, "eva");
     value(engine, "omp");
-    check(!checks && !writes, "preview requested tools or changed permissions");
+    page("access").focus();
+    press("ArrowRight");
+    check(active("servers") && visible(query("#custom-mcp-servers-panel")) && !visible(query(".plugin-directory")),
+      "custom server page");
+    const http = () => query('[data-mcp-kind="http"]');
+    await wait(http, "custom server transports");
+    http().focus();
+    http().click();
+    check(document.activeElement === http() && visible(query("#mcp-server-url")), "transport choice lost focus");
+    page("servers").focus();
+    press("End");
+    check(active("kits") && document.activeElement === page("kits"), "starter kits focus");
+    press("Home");
+    check(active("catalog") && document.activeElement === page("catalog") && fits(query(".plugin-pages")),
+      "catalog focus");
+    value("#plugins-filter", "saved");
+    check(directory().sort().join() === "github,imap", "connected filter");
+    value("#plugins-filter", "category:Browsers");
+    check(directory().sort().join() === "chrome-devtools,playwright", "recommended service missing from category");
+    value("#plugins-search-input", "Team A", "input");
+    check(!directory().length && visible(query("#plugin-catalog button")), "category search empty state");
+    query("#plugin-catalog button").click();
+    check(directory().length === plugins.length && document.activeElement?.id === "plugins-search-input" &&
+      !query("#plugins-filter").value && !query("#plugins-search-input").value, "clear search and filter");
+    check(!checks && !writes && !installs.length, "preview requested tools or changed permissions");
     const tasks = [...document.querySelectorAll(".plugin-quick-tasks [data-plugin-setup]")];
     check(tasks.map((b) => b.dataset.pluginSetup).join() === "free-search,playwright,blender,firecrawl-free",
       "first tasks duplicated, absent or out of order");
     check(tasks[0]?.textContent.includes("No key or install") && tasks[1]?.textContent.includes("Needs npm") &&
       tasks[2]?.textContent.includes("Needs Git") && tasks[3]?.textContent.includes("Optional"), "unclear requirements");
-    query('[data-plugin-setup="playwright"]').click();
+    tasks[1].focus();
+    tasks[1].click();
     await wait(() => query(".plugin-guide"), "setup guide");
+    check(document.activeElement === query('[data-plugin-setup="playwright"]'), "expanded service lost keyboard focus");
     check(query(".plugin-guide").textContent.includes("cannot find npx"), "missing package launcher");
     check(query(".plugin-guide").textContent.includes("Compatible Chat engines") &&
       query(".plugin-guide").textContent.includes("OMP Safe mode"), "missing browser compatibility");
@@ -214,12 +254,17 @@
     options.querySelector('input[id$="-h-eva"]').click();
     check(options.querySelector("summary").textContent.includes("Off") && !writes, "permissions did not reset");
     check(query(".plugin-setup-form").textContent.includes("FreeHand can call the whole server without asking"), "FreeHand setup warning");
+    value("#plugin-form-playwright-label", "Test browser", "input");
+    page("servers").click();
+    page("catalog").click();
+    check(query("#plugin-form-playwright-label")?.value === "Test browser", "draft lost when switching views");
     query('[data-plugin-setup="blender"]').click();
     await wait(() => query('[data-plugin-id="blender"] .plugin-guide'), "Blender setup");
     check(query('[data-plugin-id="blender"] .plugin-guide').textContent.includes("Install Git"), "missing Git guidance");
     check(query('[data-plugin-id="blender"] .plugin-guide').textContent.includes("macOS"), "missing host platform");
     check(query('[data-plugin-account-form="blender"] input[id$="-blender_path"]').placeholder === "/Applications/Blender.app",
       "missing Mac Blender path");
+    value("#plugins-filter", "new");
     query('[data-plugin-setup="chrome-devtools"]').click();
     await wait(() => query('[data-plugin-id="chrome-devtools"] .plugin-guide'), "Chrome setup");
     check(query('[data-plugin-id="chrome-devtools"] .plugin-guide').textContent.includes("npx.cmd"), "Windows launcher hint");
@@ -230,16 +275,29 @@
     connect().click();
     await wait(() => query('[data-plugin-account-form="chrome-devtools"]')?.textContent.includes("Install unavailable"),
       "recoverable install error");
+    check(query("#plugins-filter").value === "new", "failed install lost its filter");
     check(installs.length === 1 && installs[0].install_adapter === true && installs[0].service === chrome.id &&
       !installs[0].enabled_harnesses.length && !installs[0].allow_read_only_tools, "unexpected access during install");
     connect().click();
     const manage = () => query('[data-plugin-install="chrome-devtools"]');
     await wait(() => manage()?.textContent === "Install adapter" && !manage().disabled, "legacy adapter offer");
-    check(!maintenance.length, "installed on refresh");
+    check(!maintenance.length && !query("#plugins-filter").value && visible(manage()),
+      "connected account lost in Available filter or installed on refresh");
+    query('[data-plugin-add-open="chrome-devtools"]').click();
+    const browserName = "#plugin-form-chrome-devtools-label";
+    check(query(browserName).value === "chrome-devtools-2", "duplicate account name offered");
+    value(browserName, " CHROME-DEVTOOLS-main ", "input");
+    connect().click();
+    check(query(browserName).validity.customError && installs.length === 2, "duplicate account triggered installation");
+    value(browserName, "Second browser", "input");
+    check(query(browserName).validity.valid, "account error stayed after editing");
+    query('[data-plugin-account-form="chrome-devtools"] button.quiet').click();
     manage().click();
     await wait(() => manage()?.textContent === "Reinstall adapter" && !manage().disabled, "repair after install");
     check(!manage().closest("details").open, "routine setup prompts repair");
+    manage().closest(".plugin-maintenance").open = true;
     manage().closest("details").open = true;
+    check(visible(manage()), "adapter maintenance unreachable");
     manage().click();
     await wait(() => maintenance.length && !manage().disabled, "reinstall adapter");
     check(maintenance.length === 2 && maintenance[0].repair === false && maintenance[1].repair === true &&
@@ -248,11 +306,26 @@
     query('[data-plugin-id="imap"] > summary').click();
     await wait(() => query('[data-plugin-id="imap"] .plugin-account-card'), "trigger settings");
     check(!query('[data-plugin-id="imap"] [data-plugin-tools-toggle]'), "trigger offered MCP tools");
+    value("#plugins-filter", "new");
+    page("access").click();
+    check(visible(access()), "catalog category hid connected accounts in access");
     access().querySelector("button").click();
     await wait(() => share()?.querySelector("input"), "OMP sharing controls");
-    const toolsPanel = query("[data-plugin-tools-account]");
+    const add = () => query('[data-plugin-add-open="github"]');
+    const edit = () => query('[data-plugin-edit-account="' + id + '"]');
+    for (const [action, key] of [[add, "github"], [edit, id]]) {
+      action().focus();
+      action().click();
+      const form = query('[data-plugin-account-form="' + key + '"]');
+      check(form.contains(document.activeElement) && fits(form), "account form lost focus or overflowed");
+      form.querySelector("button.quiet").click();
+      check(document.activeElement === action() && !document.contains(form), "cancel lost account focus");
+    }
+    const toolsPanel = query('[data-plugin-tools-account="' + id + '"]');
+    check(active("catalog") && !query("#plugins-filter").value &&
+      visible(query('[data-plugin-account-card="' + id + '"]')), "account review stayed filtered");
     const reveal = () => {
-      const item = query(".plugin-individual");
+      const item = query('[data-plugin-account-card="' + id + '"] .plugin-individual');
       if (item && !item.open) item.querySelector("summary").click();
     };
     reveal();
@@ -262,8 +335,16 @@
     share().open = true;
     check(share().querySelectorAll("input").length === 2 && !share().querySelector("input:checked"), "shared unapproved or default tool");
     check(share().textContent.includes("Excluded in Safe mode"), "missing read-only restriction");
-    check(query("[data-plugin-tools-account]").textContent.includes("grants no engine access"), "missing bulk selection limits");
-    check(query("[data-plugin-tools-account]").textContent.includes("do not limit FreeHand"), "FreeHand approval warning");
+    check(toolsPanel.textContent.includes("grants no engine access"), "missing bulk selection limits");
+    check(toolsPanel.textContent.includes("do not limit FreeHand"), "FreeHand approval warning");
+    const issueTool = () => query("#plugin-tool-" + id + "-list_issues");
+    issueTool().focus();
+    for (const checked of [false, true]) {
+      issueTool().click();
+      check(document.activeElement === issueTool() && issueTool().checked === checked && !writes,
+        "editing permission draft lost keyboard focus or saved prematurely");
+    }
+    share().open = true;
     share().querySelector('[data-chat-select="all"]').click();
     check(!writes && share().textContent.includes("2 selected"), "bulk selection changed permissions before saving");
     share().querySelector("button[type=submit]").click();
@@ -289,9 +370,11 @@
     share().open = true;
     reveal();
     pi().open = true;
-    for (const target of [query("#plugin-access"), share(), pi(), query(".plugin-guide")]) {
-      check(target.scrollWidth <= target.clientWidth + 1, "horizontal overflow in " + (target.id || target.className));
-      check(target.getBoundingClientRect().right <= innerWidth + 1, "clipped " + (target.id || target.className));
+    page("access").click();
+    check(fits(query("#plugin-access")), "clipped access panel");
+    page("catalog").click();
+    for (const target of [share(), pi(), query('[data-plugin-id="playwright"] .plugin-guide')]) {
+      check(fits(target), "clipped or hidden " + (target.id || target.className));
     }
     share().querySelector('[data-chat-stop="omp"]').click();
     await wait(() => access()?.textContent.includes("OMP sharing off"), "sharing stopped");
@@ -392,6 +475,15 @@
     await wait(() => start() && !start().disabled, "choose Chat tools");
     start().click();
     check(apply().disabled && dialog().open && !box(1, "list_issues").checked, "initial draft");
+    const row = box(1, "list_issues").closest(".sharing-row");
+    const description = row.querySelector(".sharing-description");
+    check(!visible(description), "expanded all descriptions by default");
+    row.querySelector("summary").click();
+    check(fits(description) && description.textContent.includes("LongFilter".repeat(90)) &&
+      description.clientWidth > row.clientWidth * 0.6 && !description.querySelector("details"),
+      "long tool description clipped, hidden or too narrow");
+    row.querySelector("summary").click();
+    check(apply().disabled && !box(1, "list_issues").checked, "reading a description changed permissions");
     choose(1, "read");
     check(box(0, "new_tool").checked && box(1, "new_tool").checked &&
       !box(1, "write_issue").checked && !box(2, "new_tool").checked, "bulk read leaked grants");

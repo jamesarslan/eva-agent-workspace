@@ -606,6 +606,10 @@ pub struct LocalPluginAccount {
     #[serde(default)]
     pub pi_chat_tools: Vec<String>,
     #[serde(default)]
+    pub codex_chat_tools: Vec<String>,
+    #[serde(default)]
+    pub claude_chat_tools: Vec<String>,
+    #[serde(default)]
     pub fields: BTreeMap<String, String>,
     #[serde(default)]
     pub enabled_harnesses: Vec<String>,
@@ -661,6 +665,10 @@ pub struct PluginAgentAccess {
     pub omp_read_only: bool,
     #[serde(default)]
     pub pi_read_only: bool,
+    #[serde(default)]
+    pub codex_read_only: bool,
+    #[serde(default)]
+    pub claude_read_only: bool,
     /// Eligibility outside Plan mode and sandboxed projects, before account policy.
     #[serde(default)]
     pub freehand_server_access: bool,
@@ -943,6 +951,7 @@ struct TimedEntry<T> {
 pub struct LocalCache {
     ttl: Duration,
     doctor: Mutex<Option<TimedEntry<DoctorReport>>>,
+    omp: Mutex<Option<TimedEntry<presets::OmpProbe>>>,
     servers: Mutex<Option<TimedEntry<ServersReport>>>,
     machines: Mutex<Option<TimedEntry<MachinesReport>>>,
     plugins: Mutex<Option<TimedEntry<PluginsReport>>>,
@@ -967,6 +976,7 @@ impl LocalCache {
         Self {
             ttl,
             doctor: Mutex::new(None),
+            omp: Mutex::new(None),
             servers: Mutex::new(None),
             machines: Mutex::new(None),
             plugins: Mutex::new(None),
@@ -983,6 +993,7 @@ impl LocalCache {
     /// Drop all cached entries.
     pub fn clear(&self) {
         *self.doctor.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.omp.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.servers.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.machines.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.plugins.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -1643,6 +1654,8 @@ fn plugins_with_programs<V: eva_plugins::Vault>(
                 allowed_tools: acct.allowed_tools,
                 omp_chat_tools: acct.enabled.omp_chat_tools,
                 pi_chat_tools: acct.enabled.pi_chat_tools,
+                codex_chat_tools: acct.enabled.codex_chat_tools,
+                claude_chat_tools: acct.enabled.claude_chat_tools,
                 fields: acct.fields,
                 enabled_harnesses,
                 freehand_chat_only: acct.enabled.freehand_chat_only,
@@ -1711,6 +1724,7 @@ fn plugins_with_programs<V: eva_plugins::Vault>(
                         "playwright" | "chrome-devtools" => Some("https://www.google.com/chrome/".into()),
                         "blender" => Some("https://www.blender.org/download/".into()),
                         "firecrawl-cloud" => Some("https://www.firecrawl.dev/app/api-keys".into()),
+                        "slack" => eva_plugins::catalog::slack_manifest_url(),
                         _ => None,
                     },
                     host_os: std::env::consts::OS.into(),
@@ -3027,6 +3041,7 @@ mod tests {
         assert_eq!(setup("playwright").host_os, std::env::consts::OS);
         assert_eq!(setup("blender").application_url.as_deref(), Some("https://www.blender.org/download/"));
         assert_eq!(setup("firecrawl-cloud").application_url.as_deref(), Some("https://www.firecrawl.dev/app/api-keys"));
+        assert_eq!(setup("slack").application_url, eva_plugins::catalog::slack_manifest_url());
         assert_eq!(setup("blender").missing_launcher.as_deref(), Some("git"));
         assert_eq!(setup("blender").launcher_docs_url.as_deref(), Some("https://git-scm.com/install/"));
         assert_eq!(setup("blender").launcher.as_deref(), Some("uvx"));

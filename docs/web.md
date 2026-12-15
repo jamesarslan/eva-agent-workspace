@@ -56,6 +56,8 @@ Pending run approvals appear inline at the top with a summary and **Approve** / 
 
 For a second account, open **Models → Agent sign-ins → Add sign-in**. Pick the agent and account below a draft. If you change either in an existing chat, review who will receive its history before choosing **Share and send**. **Cancel** keeps the draft. [Set up a profile](agent-sign-ins.md) or start a new chat for a separate conversation.
 
+Choose **Plugins** beside the message to see what the selected agent can use. For Codex and Claude, select an account here after sharing its tools in Plugins. OMP and Pi can use approved catalogue tools with compatible connections. Check the [account and project rules](plugins.md#limit-tools-for-a-conversation) before changing folders.
+
 ### Interactive questions and inline images
 
 - **Clarifying question cards and checklists**: when Eva Native (`ask_user`), FreeHand (`eva_ask_user` via MCP), OMP (`ask`, classic or HTML form), or Claude Code (`AskUserQuestion`) asks clarifying questions, Web Chat renders an interactive card with single-choice or multi-choice options (plus optional custom text) and sends your answers to `POST /api/questions/{id}/answer`. Multi-step turns also display a live checklist updated by `update_todo` / `eva_todo_update`.
@@ -250,7 +252,7 @@ The Plugins view displays available service plugins grouped by purpose (such as 
 
 See [Memory and long chats](memory.md) for what Eva keeps between turns, when a summary is used and how to review or clear a note.
 
-In **Settings → Memory**, choose **Add folder** and select the computer and folder. Turn on **Use notes for this folder**. Save a short note such as “Use the green finish.” In a new chat for that project, ask “Which finish should I use?” Try the same question in a sibling project to check the boundary. An enabled **All projects** note is shared by design. A paired computer's path has its own entry on the Eva host. This picker does not sync notes between installations.
+In **Settings → Memory**, choose **Add folder** and select the computer and folder. Turn on **Use notes for this folder**. Save a short note such as “Use the green finish.” In a new chat for that project, ask “Which finish should I use?” Try the same question in a sibling project to check the boundary. An enabled **All projects** note is shared by design. For a paired computer, choose **Check remote memory** to review and change the settings of that [registered project](memory.md#use-folder-memory-on-a-paired-computer). Choose **Keep notes here** for a local reference instead. The two locations keep separate notes.
 
 **Save marked decisions** is a separate opt-in. Start the first line of your own message with `Decision:`, `Constraint:`, `Procedure:` or `Lesson:`. Keep the note to 400 characters or fewer. Eva skips duplicates and suspected secrets, and limits automatically saved notes to 100 per location. It makes no extra model call for this. You can opt into empty folder memory for new projects separately. Existing folder preferences stay in place.
 

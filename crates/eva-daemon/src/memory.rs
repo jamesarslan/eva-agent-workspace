@@ -30,11 +30,32 @@ const MAX_MARKED_NOTES: usize = 100;
 pub const MEMORY_PLUGIN_CONFIG_KEY: &str = "memory.plugin_config";
 
 mod consolidation;
+pub(crate) mod paired;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NoteReader {
     Owner,
     Agent,
+}
+
+fn scoped_terms(reader: NoteReader, query: &str) -> Vec<String> {
+    let words = |c: char| !c.is_alphanumeric() && c != '_' && c != '-';
+    let searchable = |w: &&str| w.chars().any(char::is_alphanumeric);
+    if reader == NoteReader::Owner {
+        return query.split(words).filter(searchable).map(|w| format!("\"{w}\"")).collect();
+    }
+
+    // Keep room for the subject at the end of a conversational question.
+    // FTS ranks these alternatives locally, without language-specific stop words.
+    let query: String = query.chars().take(512).collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut terms: Vec<_> = query.split(words).filter(searchable)
+        .filter(|w| w.len() >= 2 && seen.insert(w.to_lowercase()))
+        .map(|w| format!("\"{w}\"")).collect();
+    if terms.len() > 24 {
+        terms.drain(12..terms.len() - 12);
+    }
+    terms
 }
 
 /// Opt-in configuration for Eva's global and folder-scoped memory plugin.
@@ -51,7 +72,7 @@ pub struct MemoryPluginConfig {
     pub carry_harness_settings: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryScope {
     pub id: String,
     pub kind: String, // "global" | "folder"
@@ -789,16 +810,8 @@ impl EvaDb {
         // The owner reads an extra row for pagination. Agent reads may skip up
         // to 100 repeated notes per location before reaching the requested limit.
         let lim = limit.clamp(1, if reader == NoteReader::Agent { 50 } else { 51 });
-        // History search is a filter, including short terms such as a drawing
-        // number. A conversational prompt still uses a few alternative keywords.
         let owner = reader == NoteReader::Owner;
-        let tokens: Vec<String> = query
-            .unwrap_or("")
-            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
-            .filter(|w| if owner { w.chars().any(char::is_alphanumeric) } else { w.len() >= 2 })
-            .take(if owner { usize::MAX } else { 6 })
-            .map(|w| format!("\"{w}\""))
-            .collect();
+        let tokens = scoped_terms(reader, query.unwrap_or_default());
 
         // Check the location and grouping switches in the same statement as
         // the notes. Manual notes and owner history always pass through intact.
@@ -907,10 +920,10 @@ impl EvaDb {
         // Search only saved notes in each enabled location. The current request
         // helps rank them locally and never becomes a note through this lookup.
         let query = (!request.trim().is_empty() && !self.secrets_vault.unsafe_for_memory(request))
-            .then(|| request.chars().take(512).collect::<String>());
+            .then_some(request);
         let mut lines = Vec::new();
         for sid in &scope_ids {
-            let matches = query.as_deref()
+            let matches = query
                 .and_then(|q| self.recall_scoped_memories(Some(sid), None, Some(q), 2).ok())
                 .unwrap_or_default();
             let recent = self.recall_scoped_memories(Some(sid), None, None, 8).unwrap_or_default();
@@ -963,7 +976,7 @@ fn normalize_memory_kind(raw: &str) -> Result<&'static str, String> {
 
 // Paired folders are identified by their machine label and remote path.
 // They are never relative paths to resolve against the daemon's working directory.
-fn paired_folder(raw: &str) -> bool {
+pub(crate) fn paired_folder(raw: &str) -> bool {
     raw.split_once(':').is_some_and(|(label, path)| {
         !label.is_empty() && !label.contains(['/', '\\'])
             && !(cfg!(windows) && label.len() == 1 && label.as_bytes()[0].is_ascii_alphabetic())
@@ -1071,6 +1084,7 @@ struct MemoryApiState {
 pub fn routes<S: Clone + Send + Sync + 'static>(cfg: Arc<EvaConfig>, db: EvaDb) -> Router<S> {
     let state = MemoryApiState { cfg, db };
     Router::new()
+        .merge(paired::routes(state.clone()))
         .route("/api/local/memory/config", get(api_get_config).put(api_put_config))
         .route("/api/local/memory/scopes", get(api_list_scopes))
         .route("/api/local/memory/scopes/bind", post(api_bind_scope))

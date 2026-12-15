@@ -46,6 +46,48 @@ fn a_delayed_setup_check_preserves_chat_input_and_local_previews() {
 }
 
 #[test]
+fn settings_hub_keeps_chat_defaults_explicit_at_every_width() {
+    let Some(browser) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+    let deadline = Instant::now() + HEADLESS_TEST_TIMEOUT;
+    let mut session = CdpSession::launch(browser, deadline).expect("launch isolated browser");
+    for (width, height, dark) in [(1360, 860, false), (390, 844, true), (320, 640, false)] {
+        let handle =
+            PreviewServer::bind_with_scenario("127.0.0.1:0", PreviewScenario::NothingSetUp)
+                .expect("bind loopback preview")
+                .spawn();
+        let addr = handle.addr();
+        wait_for_http_ready(addr, "/", DEFAULT_SERVER_READY_TIMEOUT).expect("preview ready");
+        session
+            .open_and_wait(
+                &format!("http://{addr}/#/first-steps"),
+                width,
+                height,
+                dark,
+                "!!document.querySelector('#first-steps-ask-btn:disabled')",
+                "first steps without a model",
+                DEFAULT_STATE_WAIT_TIMEOUT,
+            )
+            .expect("open first steps");
+        let issues = session
+            .eval_promise(
+                include_str!("fixtures/settings-hub.js"),
+                deadline,
+                "settings navigation and explicit Chat defaults",
+            )
+            .expect("evaluate settings navigation");
+        handle.stop();
+        assert_eq!(
+            issues,
+            serde_json::json!([]),
+            "settings at {width}x{height}"
+        );
+    }
+}
+
+#[test]
 fn settings_guide_reviews_in_english_and_swedish_without_a_model() {
     let Some(browser) = find_headless_browser() else {
         eprintln!("skipping headless browser test: no chromium/chrome found on PATH");

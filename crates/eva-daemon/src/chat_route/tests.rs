@@ -46,6 +46,7 @@ fn host(confirm_history: bool) -> Route {
         selected: None,
         api: None,
         implicit: false, plugins: None,
+        expected_project_id: None,
         confirm_history,
     }
 }
@@ -262,7 +263,7 @@ if [ "$*" = "--profile $OMP_PROFILE usage accounts --json --no-extensions" ]; th
     echo '{"accounts":[{"provider":"openai-codex","identityKey":"subject-one"}]}'
     exit 0
 fi
-test "$*" = "--profile $OMP_PROFILE --offline --provider openai-codex -p --no-session --mode json"
+test "$*" = "--profile $OMP_PROFILE --offline --provider openai-codex -p --no-session --mode json --no-title --no-prewalk --no-tools --no-extensions --no-lsp --no-skills --no-rules --no-context-files"
 cat > "$(dirname "$0")/$OMP_PROFILE.prompt"
 echo '{"type":"message_end","message":{"role":"assistant","model":"test","content":[{"type":"text","text":"First reply."}]}}'
 echo '{"type":"agent_end","messages":[{"role":"assistant","content":[{"type":"text","text":"First reply."}]}]}'
@@ -359,7 +360,7 @@ echo '{"type":"agent_end","messages":[{"role":"assistant","provider":"openai-cod
         let select = |id: &'static str| {
             let result = agent_profiles::acquire(&cfg, db, id, "pi", Some(bin.clone()));
             async move {
-                Route { api: None, implicit: false, plugins: None, selected: Some(result.await.unwrap()), confirm_history: false }
+                Route { expected_project_id: None, api: None, implicit: false, plugins: None, selected: Some(result.await.unwrap()), confirm_history: false }
             }
         };
         let initial = select(first).await;
@@ -406,6 +407,7 @@ echo '{"type":"agent_end","messages":[{"role":"assistant","provider":"openai-cod
             &EvaConfig::default(), db, profile, "omp", Some(helper(&f, "omp", OMP)),
         ).await.unwrap();
         let route = Route {
+            expected_project_id: None,
             api: None, implicit: false, plugins: None, selected: Some(selected), confirm_history: false,
         };
         let conn = db.open_conn().unwrap();
@@ -471,6 +473,7 @@ echo '{"type":"agent_end","messages":[{"role":"assistant","provider":"openai-cod
         let omp = helper(&f, "omp", OMP);
         let codex = helper(&f, "codex", CODEX);
         let initial = Route {
+            expected_project_id: None,
             api: None,
             implicit: false, plugins: None,
             selected: Some(
@@ -481,6 +484,7 @@ echo '{"type":"agent_end","messages":[{"role":"assistant","provider":"openai-cod
             confirm_history: false,
         };
         let mut next = Route {
+            expected_project_id: None,
             api: None,
             implicit: false, plugins: None,
             selected: Some(
@@ -656,4 +660,80 @@ fn chat_plugin_limit_survives_reload_handoff_and_rejects_older_clients_until_exp
     reset.finish_question("done").unwrap();
     assert_eq!(reloaded.list_messages("eva", 1).unwrap()[0].route_plugins, None);
     assert_eq!(first.chat_plugins(), Some(ids.as_slice()));
+}
+
+#[tokio::test]
+async fn vendor_plugin_turn_checks_the_reviewed_project_before_saving() {
+    for engine in [ChatEngine::Claude, ChatEngine::Codex] {
+        let root = tempfile::tempdir().unwrap();
+        let st = crate::tests::offline_state(root.path());
+        let db = &st.db;
+        let thread = db.create_thread_in_project("eva", "Guide", Some("studio")).unwrap();
+        let choice = serde_json::from_value(json!({
+            "agent":engine.as_str(), "profile_id":"default", "confirm_history":false,
+            "plugins":{"accounts":["d000000000000001"]}, "expected_project_id":"studio"
+        })).unwrap();
+        let mut route = prepare(&st, &HeaderMap::new(), true, Some(choice), Some(engine), Some(0))
+            .await.unwrap().unwrap();
+        let claim = |route: &Route| db.claim_turn("eva", &thread.id, "turn", "Read", Some(0), engine, Some(route));
+        // Another tab moves a previously empty thread. The latest message ID is still zero.
+        crate::projects::set_thread_project(db, &thread.id, Some("library")).unwrap();
+        assert_eq!(claim(&route).err().as_deref(), Some(CHAT_CHANGED));
+        route.expected_project_id = None;
+        assert_eq!(claim(&route).err().as_deref(), Some(CHAT_CHANGED));
+        crate::projects::set_thread_project(db, &thread.id, None).unwrap();
+        assert_eq!(claim(&route).err().as_deref(), Some(CHAT_CHANGED));
+        route.expected_project_id = Some("library".into());
+        assert_eq!(claim(&route).err().as_deref(), Some(CHAT_CHANGED));
+        assert!(db.list_messages_for_thread("eva", &thread.id, 10).unwrap().is_empty());
+        route.expected_project_id = Some(String::new());
+        let approved = claim(&route).unwrap();
+        assert_eq!(approved.chat_plugins().unwrap(), ["d000000000000001"]);
+        assert_eq!(crate::projects::set_thread_project(db, &thread.id, Some("studio")).err().as_deref(),
+            Some(crate::projects::ACTIVE_PLUGIN_CHAT));
+        approved.finish_question("done").unwrap();
+    }
+}
+
+#[test]
+fn vendor_plugin_project_change_preserves_history_but_requires_reselection_after_reload() {
+    use crate::projects::{self, AddOutcome};
+    let f = Fixture::new();
+    let db = &f.db;
+    let folder = f.root.join("studio");
+    std::fs::create_dir(&folder).unwrap();
+    let AddOutcome::Added(p) = projects::add_project(db, &folder, None).unwrap() else { panic!() };
+    let chat = db.create_thread_in_project("eva", "Guide", Some(&p.id)).unwrap();
+    let other = db.create_thread("eva", "Other").unwrap();
+    let account = "d000000000000001".to_string();
+    let select = |thread: &str, engine, ids: Vec<String>| {
+        let latest = db.list_messages_for_thread("eva", thread, 1).unwrap().last().map_or(0, |row| row.id);
+        let mut route = host(true);
+        route.plugins = Some(ChatPlugins::Accounts(ids));
+        route.expected_project_id = Some(db.get_thread(thread).unwrap().unwrap().project_id.unwrap_or_default());
+        db.claim_turn("eva", thread, &uuid::Uuid::new_v4().to_string(), "Read", Some(latest), engine, Some(&route))
+            .unwrap().finish_question("done").unwrap();
+    };
+    select(&chat.id, ChatEngine::Omp, vec![account.clone()]);
+    select(&chat.id, ChatEngine::Claude, vec![]);
+    select(&chat.id, ChatEngine::Claude, vec![account.clone()]);
+    select(&other.id, ChatEngine::Codex, vec![account.clone()]);
+    let reload = || EvaDb::open(f.root.join("eva.db")).unwrap()
+        .list_messages_for_thread("eva", &chat.id, 10).unwrap();
+    let original = reload();
+    projects::set_thread_project(db, &chat.id, Some(&p.id)).unwrap();
+    projects::rename_thread(db, &chat.id, "New name").unwrap();
+    assert!(reload().iter().all(|m| !m.route_plugins_reset));
+    projects::set_thread_project(db, &chat.id, None).unwrap();
+    projects::set_thread_project(db, &chat.id, Some(&p.id)).unwrap();
+    let moved = reload();
+    assert_eq!(moved.iter().map(|m| m.route_plugins_reset).collect::<Vec<_>>(), [false, false, true]);
+    let mut expected = serde_json::to_value(original).unwrap();
+    expected[2]["route_plugins_reset"] = json!(true);
+    assert_eq!(serde_json::to_value(moved).unwrap(), expected);
+    select(&chat.id, ChatEngine::Codex, vec![account]);
+    assert!(!reload()[3].route_plugins_reset);
+    projects::remove_project(db, &p.id).unwrap().unwrap();
+    assert!(reload()[3].route_plugins_reset);
+    assert!(!db.list_messages_for_thread("eva", &other.id, 1).unwrap()[0].route_plugins_reset);
 }

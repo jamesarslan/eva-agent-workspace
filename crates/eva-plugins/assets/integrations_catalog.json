@@ -274,13 +274,15 @@
          "help": "The bot token of a Slack app you create in your own workspace.", "placeholder": "xoxb-..."}
       ],
       "setup": [
-        "Open api.slack.com/apps, choose Create New App, then From scratch, and pick your workspace.",
-        "Under OAuth & Permissions add the bot token scopes channels:history, channels:read, groups:history, groups:read and users:read, and chat:write if agents may post.",
-        "Choose Install to Workspace, then copy the Bot User OAuth Token, which starts with xoxb-, and paste it here.",
-        "In Slack, invite the app to each channel it should read with /invite."
+        "Open the Slack app template, choose your workspace and review the read permissions. Your workspace may require admin approval.",
+        "Create the app and install it to the workspace. Under OAuth & Permissions, copy its Bot User OAuth Token into Eva.",
+        "Invite the bot to each channel it should read. Use channels_me to find the channel ID for history and replies."
       ],
-      "scopes_note": "A bot reads only the channels it was invited to. Factory Slack triggers use the same token.",
-      "read_only_option": {"note": "Posting stays off while read-only is on; the server turns posting on only when read-only is off."},
+      "scopes_note": "The template requests channel metadata, invited channels’ history and user details for message authors. It has no posting permission. Factory Slack triggers use the same token.",
+      "read_only_option": {
+        "args": ["--no-cache", "--enabled-tools", "channels_me,conversations_history,conversations_replies"],
+        "note": "Read-only mode lists the bot’s channels and reads messages and thread replies by channel ID. It skips the startup directory cache. Turning this off enables other tools if Slack permits them."
+      },
       "write_option": {"env": {"SLACK_MCP_ADD_MESSAGE_TOOL": "true"}},
       "docs_url": "https://github.com/korotovsky/slack-mcp-server",
       "licence": "MIT",

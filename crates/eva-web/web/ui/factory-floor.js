@@ -76,7 +76,7 @@ function trend(key, series) {
   const known = values.filter(Number.isFinite);
   if (known.length < 2 || !Number.isFinite(values.at(-1))) return null;
   const range = [Math.min(...known), Math.max(...known)].map(n => readingText(key, n)).join(" to ");
-  const label = metrics[key] + " · " + known.length + " readings · " + range;
+  const label = metrics[key] + " · " + known.length + " readings · " + range + " · Latest " + readingText(key, values.at(-1));
   const canvas = el("canvas", { width: 240, height: 64, title: label, attrs: { role: "img", "aria-label": label } });
   const ctx = canvas.getContext?.("2d");
   if (!ctx) return null;
@@ -143,7 +143,7 @@ export function updateResources(host, row, series = []) {
   const note = text => el("span", { class: "wf-note", text });
   if (!sample) {
     const reasons = {
-      Saved: "Saved sessions have no live readings.",
+      Saved: "Saved history has no live readings.",
       Run: "This run has no verified local process.",
       Work: row.data.harness === "eva" ? "Eva shares a process across sessions." :
         row.directOnly ? "Windows has no reading for the process Eva started. Child processes are excluded." :
@@ -157,10 +157,16 @@ export function updateResources(host, row, series = []) {
   const time = new Date(sample.time).toLocaleTimeString();
   const process = sample.directInstance ? "Direct process only" :
     sample.processes === 1 ? "1 process" : sample.processes + " processes";
-  const values = Object.entries(metrics).map(([key, title]) =>
-    el("div", { class: "wf-metric", attrs: { "data-metric": key } },
-      note(title), Number.isFinite(sample[key])
-        ? el("strong", { text: readingText(key, sample[key]) }) : note("No data"), trend(key, series)));
+  const available = [], absent = [];
+  for (const [key, title] of Object.entries(metrics)) {
+    if (Number.isFinite(sample[key])) {
+      available.push(el("div", { class: "wf-metric", attrs: { "data-metric": key } },
+        note(title), el("strong", { text: readingText(key, sample[key]) }), trend(key, series)));
+    } else {
+      absent.push(el("span", { class: "wf-note wf-metric is-unavailable",
+        attrs: { "data-metric": key }, text: title + " · No data" }));
+    }
+  }
   const span = series.length > 1 ? Math.round((sample.time - series[0].time) / 1000) : 0;
   // Keep the explanation mounted and keyboard focus intact while polling.
   const scope = sample.directInstance ? "direct" : sample.platform || "tree";
@@ -175,9 +181,13 @@ export function updateResources(host, row, series = []) {
       note(scopeNote(sample)),
       row.source === "Work" ? note("Session age includes idle time. Any OMP estimate covers only the latest reported step. Missing or zero estimates cannot confirm free use.") : null));
   }
-  host.querySelector(".wf-sample-time").textContent = "Sampled " + time + (span ? " · Last " + span + " s" : "");
+  host.querySelector(".wf-sample-time").textContent = "Sampled " + time;
   host.querySelector(".wf-child-use").textContent = childUsage(sample);
   const age = sessionAge(row, sample.time);
-  readout.replaceChildren(el("div", { class: "wf-metrics" }, ...values),
-    el("div", { class: "wf-sample" }, note("PID " + sample.pid + " · " + process), age ? note(age) : null));
+  readout.replaceChildren(
+    el("div", { class: "wf-sample" }, note("PID " + sample.pid + " · " + process), age ? note(age) : null),
+    el("div", { class: "wf-metrics", hidden: !available.length }, ...available),
+    el("div", { class: "wf-window" },
+      available.length ? note(span ? "Last " + span + " s" : "First reading") : null,
+      ...absent));
 }

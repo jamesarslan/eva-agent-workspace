@@ -37,6 +37,10 @@ If the **display name is taken**, change it. If the **sign-in is already linked*
 
 On macOS or Fedora, use OMP on the computer running Eva, under the same operating system account. If Eva runs on Fedora and you open it from a Mac, check the OMP setup on Fedora.
 
+**For project work**, OMP Chat can use the conversation and [enabled folder notes](memory.md). Eva turns off OMP’s built-in file and shell tools in every Chat mode, including Build. For changes to local files, open [Work](work.md), check the folder and sign-in, and choose a trust mode before starting. **Strict** asks before each file change and command.
+
+**For plugin tools in Chat**, use **Agent default** or a saved API connection and [share the exact tools](plugins.md#sharing-tools-with-omp-chat). A named OMP sign-in, Plan mode or a sandboxed project receives no Eva plugin tools in Chat.
+
 **Already signed in to OMP?** Choose **Add sign-in → OMP → Existing sign-in**. Leave the profile field blank for OMP’s default profile. For a named profile, enter just its name, such as `studio` if you normally run `omp --profile studio`. To check [which settings folder OMP uses](https://github.com/can1357/oh-my-pi/blob/main/docs/settings.md), run `omp config path` or `omp --profile studio config path` on the Eva host.
 
 Choose **Save profile → Check**. Eva shows **ChatGPT via OMP** when [OMP reports](https://github.com/can1357/oh-my-pi/blob/main/docs/cli-reference.md) one verifiable OpenAI Codex sign-in. Check older profiles again to see the label. OMP still chooses the model from its settings. For ChatGPT, make sure that profile uses an OpenAI Codex model.
@@ -85,6 +89,18 @@ Choose the agent and account below the draft. The choice applies when you send. 
 - When you continue with the same command-line agent and saved account, Eva sends the most recent complete messages that fit those limits. A notice below the reply tells you when earlier messages were left out. If the last message alone is too large, no prior messages are sent. The full chat stays saved. Restate any older details that matter for your next question.
 
 The account picker shows sign-ins and compatible API connections. Choosing a Work-only connection prepares a draft for review. Starting the Work session sends the draft. Earlier Chat messages stay in Chat. When you return, Chat keeps the sign-in you chose for that agent, even if you changed accounts in Work.
+
+## Use Eva plugins in Codex and Claude Chat
+
+1. In **Plugins**, open the account and approve the tools you need. Share each tool with **Codex** or **Claude** separately. Approving it for OMP or Pi leaves both off.
+2. In **Chat**, choose Codex or Claude Code and its default sign-in or a checked named profile. Open **Plugins** beside the message box and select the account for this chat. Until you select an account, Eva sends no plugins to these two agents.
+3. If Claude Code asks for permission, check the account, tool and arguments on the approval card. Approval covers one call. Declining, stopping the turn or letting the request expire prevents that call. Eva rechecks access after approval. During this turn, Eva declines requests to approve tools outside your selection.
+
+The chat selection can only narrow saved permissions. An account linked to projects requires a chat in one of those folders. An unlinked account still needs both choices above. Wait for the turn to finish or stop it before moving the chat or removing its project. Revoking a grant blocks later calls. It cannot undo work already performed.
+
+Turn plugins off for Plan mode and projects that require a sandbox. Safe mode, read-only or draft-only agents and read-only accounts can use only tools the server marks as read-only. Pick a tool with a name of 1–37 ASCII letters, digits, hyphens or underscores, with no double underscore. Custom servers and trigger-only connections aren't available here.
+
+Eva supplies temporary MCP settings to the installed CLI. [Codex](https://developers.openai.com/codex/mcp/) keeps its own tools and policies. [Claude Code](https://code.claude.com/docs/en/cli-reference) uses only the supplied MCP servers for a selected turn. The CLI’s own permissions still apply. These choices do not edit the CLI’s saved settings or enable Work plugins. Use the native executable on Windows. The integration was checked with Codex CLI 0.171.0 and Claude Code 2.1.340 using a local test model.
 
 ## Keep a Work session on one account
 

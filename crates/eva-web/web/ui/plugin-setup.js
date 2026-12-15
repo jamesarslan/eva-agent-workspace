@@ -6,7 +6,7 @@ import { OMP_WORK_GUIDE } from "./plugin-sharing.js";
 const LAUNCHER_NAMES = {
   node: "Node.js", npx: "npm", uvx: "uv", git: "Git", gh: "GitHub CLI", ntn: "Notion CLI",
   "neptune-memory": "Neptune Memory", eva: "Eva CLI", cc: "C build tools", cargo: "Rust and Cargo",
-  rustc: "Rust", "firecrawl-local": "Firecrawl Local",
+  rustc: "Rust", python: "Python", "firecrawl-local": "Firecrawl Local",
 };
 
 export function launcherIssue(runtime) {
@@ -14,35 +14,43 @@ export function launcherIssue(runtime) {
   return runtime ? "Needs " + (LAUNCHER_NAMES[runtime] || runtime) : "";
 }
 
-export const COMMON_PLUGINS = [
-  ["free-search", "Web search", "Exa · No key or install"],
-  ["playwright", "Browse pages", "Playwright"],
-  ["blender", "3D scenes", "Blender"],
-  ["firecrawl-free", "Read sites", "Firecrawl · Optional"],
-  ["firecrawl-local", "Firecrawl Local"], ["chrome-devtools", "Chrome DevTools"], ["github-cli", "GitHub CLI"], ["github", "GitHub with token"],
-  ["slack", "Slack"], ["notion-cli", "Notion CLI"], ["notion", "Notion with token"],
-];
+// A recommended service gets one row, in the same list as the rest of the
+// catalog. The category filter still includes every recommendation.
+const recommended = new Map([
+  ["free-search", "Find public pages · No key or install"],
+  ["playwright", "Browse pages in a separate browser"],
+  ["blender", "Inspect and edit 3D scenes"],
+  ["firecrawl-free", "Read public pages · Optional"],
+]);
 
-export function quickSetup(choices, plugins, review, hasAccounts) {
-  const heading = el("div", { class: "plugin-quick" });
-  const primary = choices.filter(([, , hint]) => hint);
-  const others = choices.filter(([, , hint]) => !hint);
-  const open = (id) => ({ type: "button", attrs: { "data-plugin-setup": id }, on: { click: () => review(id) } });
-  if (primary.length) {
-    heading.append(el("p", { class: "hint", text: hasAccounts
-      ? "Quick setup · Connect another service with sharing off."
-      : "Connect, test and share selected tools." }));
-    heading.append(el("div", { class: "plugin-quick-tasks" }, primary.map(([id, title, hint]) => {
-      const missing = plugins.find((p) => p.id === id)?.setup?.missing_launcher;
-      const requirement = launcherIssue(missing);
-      return el("button", { ...open(id), class: "plugin-quick-task" },
-        el("strong", { text: title }), el("span", { text: hint + (requirement ? " · " + requirement : "") }));
-    })));
+const categoryNames = new Map(Object.entries({
+  "3d": "3D design", automation: "Automation", browser: "Browsers", business: "Business",
+  chat: "Chat", cloud: "Cloud services", code: "Development", data: "Databases",
+  docs: "Reference", mail: "Mail & calendars", search: "Web search", voice: "Voice & calls", work: "Workspaces",
+}));
+
+export function pluginCategory(plugin) {
+  const name = plugin.category?.trim() || "Other";
+  return categoryNames.get(name.toLowerCase()) || name;
+}
+
+export function pluginGroups(plugins, grouped) {
+  const byName = (a, b) => String(a.label || a.id).localeCompare(String(b.label || b.id));
+  const saved = [], available = [];
+  for (const p of plugins) (p.added || p.accounts?.length ? saved : available).push(p);
+  const quick = grouped ? [...recommended.keys()].map(id =>
+    available.find(p => p.id === id && p.setup?.missing_launcher !== "unsupported")).filter(Boolean) : [];
+  const categories = new Map();
+  for (const plugin of available.filter(p => !quick.includes(p)).sort(byName)) {
+    const title = grouped ? pluginCategory(plugin) : "Available";
+    if (!categories.has(title)) categories.set(title, []);
+    categories.get(title).push(plugin);
   }
-  if (others.length) heading.append(el("div", { class: "plugin-guide-meta" },
-    el("span", { class: "hint", text: primary.length ? "More" : "Quick setup" }),
-    others.map(([id, label]) => el("button", { ...open(id), class: "btn sm", text: label }))));
-  return heading;
+  return [
+    ["Connected", saved.sort(byName)],
+    ["Quick picks", quick, recommended],
+    ...[...categories].sort(([a], [b]) => a.localeCompare(b)),
+  ].filter(([, rows]) => rows.length);
 }
 
 function setupLink(href, text) {
@@ -79,7 +87,7 @@ export function offerAdapter(plugin) {
   return canManageAdapter(plugin) && !plugin.setup.installed;
 }
 
-export function quickGuide(plugin) {
+function quickGuide(plugin) {
   return Boolean(plugin.setup) && ["playwright", "chrome-devtools", "blender", "firecrawl-local", "firecrawl-free", "firecrawl-cloud", "free-search", "github-cli", "notion-cli", "neptune-memory"].includes(plugin.id);
 }
 
@@ -97,7 +105,7 @@ export function pluginSetupGuide(plugin, onRetry, alternatives, review) {
   guide.append(el("div", { class: "plugin-guide-meta" },
     chip(host), chip(plugin.id === "neptune-memory" ? "Vendor graph access" : plugin.id === "github-cli" ? "GitHub CLI sign-in" : plugin.id === "notion-cli" ? "Notion CLI sign-in" : auth[s.auth] || "Check sign-in"), [s.publisher, version].filter(Boolean).join(" · "),
     setupLink(s.docs_url, "Setup guide ↗"),
-    setupLink(s.application_url, plugin.id === "blender" ? "Get Blender ↗" :
+    setupLink(s.application_url, plugin.id === "slack" ? "Create a read-only Slack app ↗" : plugin.id === "blender" ? "Get Blender ↗" :
       plugin.id === "firecrawl-cloud" ? "Get an API key ↗" : "Get Chrome ↗"),
   ));
   if (unsupported) {
@@ -131,7 +139,8 @@ export function pluginSetupGuide(plugin, onRetry, alternatives, review) {
   } else if (["npx", "uvx"].includes(s.launcher)) {
     guide.append(el("span", { text: "Connecting can download and run this package on the computer running Eva." }));
   }
-  const steps = quickGuide(plugin) && Array.isArray(plugin.setup_steps) ? plugin.setup_steps.filter(Boolean) : [];
+  const steps = Array.isArray(plugin.setup_steps) ? plugin.setup_steps.filter(Boolean) : [];
+  const quick = quickGuide(plugin);
   const browser = ["playwright", "chrome-devtools"].includes(plugin.id);
   const missingNode = ["node", "npx"].includes(s.missing_launcher);
   if (browser && s.browser?.supported) {
@@ -144,13 +153,13 @@ export function pluginSetupGuide(plugin, onRetry, alternatives, review) {
   } else if (browser && s.host_os === "macos") {
     guide.append(el("span", { text: "On the Mac running Eva, " +
       (missingNode || s.installed ? "" : "install Node.js LTS with npm and ") + "put Google Chrome in Applications." }));
-  } else if (steps.length && !unsupported && (!localReader || s.missing_launcher)) guide.append(el("span", { text: steps[0] }));
-  const more = quickGuide(plugin) ? el("div", { class: "plugin-permission-options" }) : guide;
-  if (steps.length > 1 && !unsupported) {
-    const from = localReader ? (s.installed ? 2 : s.missing_launcher ? 1 : 0) : 1;
-    more.append(el("ol", { class: "plugin-setup-steps" }, steps.slice(from).map((text) => el("li", { text }))));
+  } else if (quick && steps.length && !unsupported && (!localReader || s.missing_launcher)) guide.append(el("span", { text: steps[0] }));
+  const more = el("div", { class: "plugin-permission-options" });
+  if (steps.length && !unsupported) {
+    const from = localReader ? (s.installed ? 2 : s.missing_launcher ? 1 : 0) : quick ? 1 : 0;
+    if (steps.length > from) more.append(el("ol", { class: "plugin-setup-steps" }, steps.slice(from).map((text) => el("li", { text }))));
   }
-  if (quickGuide(plugin) || ["browser", "search"].includes(String(plugin.category).toLowerCase())) {
+  if (quick || ["browser", "search"].includes(String(plugin.category).toLowerCase())) {
     more.append(el("span", { text: "Compatible Chat engines include Eva Native, default FreeHand, OMP and Pi with an API connection. OMP and Pi each require explicit sharing. Agent policy still applies." }),
       el("span", { text: OMP_WORK_GUIDE }));
     if (browser) {
@@ -179,9 +188,7 @@ export function pluginSetupGuide(plugin, onRetry, alternatives, review) {
   more.append(el("small", { class: "hint", text: plugin.transport === "none"
     ? "This connection supports triggers. Checking settings does not contact the server."
     : "A successful connection check lists tools. It does not run them or verify access to a particular page, file or app." }));
-  if (more !== guide) {
-    guide.append(el("details", { class: "plugin-setup-more" },
-      el("summary", { text: "Setup steps and compatible Chat engines" }), more));
-  }
+  guide.append(el("details", { class: "plugin-setup-more" },
+    el("summary", { text: quick ? "Setup steps and compatible Chat engines" : "Setup and network details" }), more));
   return guide;
 }

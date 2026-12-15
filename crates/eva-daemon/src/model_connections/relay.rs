@@ -145,6 +145,9 @@ fn home(accounts: &Accounts, session: &str, harness: HarnessKind) -> Result<Path
     let mut path = accounts.db.data_dir().canonicalize().map_err(|_| SETUP)?;
     for part in ["model-sessions", session, harness.as_str()] {
         path.push(part);
+        #[cfg(not(unix))]
+        let builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {

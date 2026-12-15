@@ -70,6 +70,24 @@ pub(crate) struct McpServeArgs {
     #[arg(long, value_name = "ACCOUNT_ID", conflicts_with_all = ["plugins", "workspace", "plugins_only"])]
     pub(crate) pi_plugins_only: Option<String>,
 
+    /// Serve one account's explicitly shared Codex Chat tools.
+    #[arg(long, value_name = "ACCOUNT_ID", group = "scoped_chat", requires = "chat_tools",
+        conflicts_with_all = ["plugins", "workspace", "plugins_only", "pi_plugins_only"])]
+    pub(crate) codex_plugins_only: Option<String>,
+
+    /// Serve one account's explicitly shared Claude Chat tools.
+    #[arg(long, value_name = "ACCOUNT_ID", group = "scoped_chat", requires = "chat_tools",
+        conflicts_with_all = ["plugins", "workspace", "plugins_only", "pi_plugins_only"])]
+    pub(crate) claude_plugins_only: Option<String>,
+
+    /// Exact saved tool list at launch, sorted and comma-separated.
+    #[arg(long, value_name = "NAMES", requires = "scoped_chat")]
+    pub(crate) chat_tools: Option<String>,
+
+    /// Absolute project folder for a scoped Claude or Codex Chat turn.
+    #[arg(long, value_name = "FOLDER", requires = "scoped_chat")]
+    pub(crate) chat_project: Option<PathBuf>,
+
     /// Expose read-only operations only and refuse mutating tools.
     #[arg(long = "read-only")]
     pub(crate) read_only: bool,
@@ -1367,11 +1385,16 @@ pub(crate) fn run_mcp(action: McpAction) -> io::Result<ExitCode> {
 }
 
 fn run_mcp_serve(args: McpServeArgs) -> io::Result<ExitCode> {
-    if let Some(id) = args.plugins_only {
-        return plugins_only::serve(eva_data_dir(), &id, args.read_only, plugins_only::Engine::Omp);
-    }
-    if let Some(id) = args.pi_plugins_only {
-        return plugins_only::serve(eva_data_dir(), &id, args.read_only, plugins_only::Engine::Pi);
+    use plugins_only::Engine;
+    for (id, engine) in [
+        (&args.plugins_only, Engine::Omp),
+        (&args.pi_plugins_only, Engine::Pi),
+        (&args.codex_plugins_only, Engine::Codex),
+        (&args.claude_plugins_only, Engine::Claude),
+    ] {
+        if let Some(id) = id {
+            return plugins_only::serve(eva_data_dir(), id, &args, engine);
+        }
     }
     let workspace = match args.workspace {
         Some(dir) => dir,

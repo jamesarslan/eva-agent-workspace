@@ -917,9 +917,14 @@ fn delivery_write_option_applies_when_read_only_is_off() {
     store
         .set_enabled(&view.id, Some(Harness::Pi), Some(&project), true, false)
         .unwrap();
-    assert!(!store.servers_for(&project, Harness::Pi).unwrap()["slack-team"]
-        .env
-        .contains_key("SLACK_MCP_ADD_MESSAGE_TOOL"));
+    let servers = store.servers_for(&project, Harness::Pi).unwrap();
+    let server = &servers["slack-team"];
+    assert!(!server.env.contains_key("SLACK_MCP_ADD_MESSAGE_TOOL"));
+    assert!(server.args.ends_with(&[
+        "--no-cache".into(),
+        "--enabled-tools".into(),
+        "channels_me,conversations_history,conversations_replies".into(),
+    ]));
     store.set_read_only(&view.id, false).unwrap();
     assert_eq!(
         store.servers_for(&project, Harness::Pi).unwrap()["slack-team"].env,
@@ -1450,4 +1455,31 @@ fn set_harness_enabled_and_test_account_ready_helpers() {
     assert!(info.ok);
     assert_eq!(info.count, 12);
     assert!(!info.at.is_empty());
+}
+
+#[test]
+fn first_connection_collision_keeps_the_winner_and_allows_separate_manual_accounts() {
+    use std::sync::{Arc, Barrier};
+    let (_dir, data, store) = make_store();
+    let gate = Arc::new(Barrier::new(3));
+    let jobs = ["Left", "Right"].map(|label| {
+        let data = data.clone();
+        let gate = gate.clone();
+        std::thread::spawn(move || {
+            let client = PluginStore::with_default_catalog(data, MemoryVault::new()).unwrap();
+            gate.wait();
+            client.add_first_connection("playwright", label, &map(&[]))
+        })
+    });
+    gate.wait();
+    let rows = jobs.map(|job| job.join().unwrap());
+    assert_eq!(rows.iter().filter(|r| r.is_ok()).count(), 1);
+    let err = rows.iter().find_map(|r| r.as_ref().err()).unwrap();
+    assert_eq!(err.kind(), eva_plugins::ErrorKind::Conflict);
+    let persisted = store.account_records().unwrap();
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted[0].enabled.eva, Some(false));
+    assert!(persisted[0].allowed_tools.is_empty());
+    store.save_unassigned_account("playwright", "Manual", &map(&[]), &map(&[])).unwrap();
+    assert_eq!(store.account_records().unwrap().len(), 2);
 }

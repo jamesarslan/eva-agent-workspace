@@ -142,6 +142,12 @@
     set(mem().querySelector("textarea"), "Keep as a draft");
     await selectPath("gpu-box", "/home/remote/sample-workspace");
     check(mem().querySelector("textarea").value === "" && !mem().textContent.includes("Favorite trim"), "folder data crossed devices");
+    check($(".memory-destination").textContent.startsWith("Save on this computer for "), "remote reference looks like a remote save");
+    set(mem().querySelector('[placeholder="Short title"]'), "Reference");
+    set(mem().querySelector("textarea"), "Local to this computer");
+    mem().querySelector("form").requestSubmit();
+    await wait(() => mem().textContent.includes("Reference note saved on this computer.") &&
+      mem().querySelector("article")?.textContent.includes("Local to this computer"), "local reference label");
     choose($("#memory-location"), first);
     await wait(() => mem().querySelector("article")?.textContent.includes("Favorite trim"), "note lost");
     check(mem().querySelector("textarea").value === "Keep as a draft", "wrong draft after switching");

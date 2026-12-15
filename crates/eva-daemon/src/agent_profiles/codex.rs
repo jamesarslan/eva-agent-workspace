@@ -1,5 +1,6 @@
 //! Codex app-server uses stdio only. Pi uses its private device terminal.
-//! Both agents own authentication. Only the initiating owner receives a link.
+//! Other supported agents open their own browser on the Eva host. All
+//! methods use the same owner-bound cancellation, lease and expiry.
 use super::*;
 use std::process::Stdio;
 use tokio::{
@@ -202,6 +203,7 @@ pub(super) fn expire(accounts: &Accounts, request_id: &str) {
 enum Active {
     Codex(Client, String),
     Pi(pi::Device),
+    Host(host_browser::Login),
 }
 
 impl Active {
@@ -215,11 +217,20 @@ impl Active {
                 device.finished().await?;
                 pi::status(db, row, bin).await
             }
+            Self::Host(login) => login.finish(db, row, bin).await,
         }
     }
 }
 
-async fn launch(db: &EvaDb, row: &Row, bin: &Path, device: bool) -> Result<(Active, Value)> {
+async fn launch(db: &EvaDb, row: &Row, bin: &Path, method: &str) -> Result<(Active, Value)> {
+    if method == "host_browser" {
+        let login = host_browser::Login::launch(db, row, bin)?;
+        return Ok((
+            Active::Host(login),
+            json!({"method":method, "expires_in":LIFETIME.as_secs()}),
+        ));
+    }
+    let device = method == "device";
     if row.agent == "pi" {
         let (terminal, response) = pi::Device::launch(db, row, bin).await?;
         return Ok((Active::Pi(terminal), response));
@@ -253,6 +264,9 @@ pub(super) async fn begin(
     id: &str,
     method: &str,
 ) -> Result<Value> {
+    if method == "host_browser" && !host_browser::has_desktop() {
+        return Err(INVALID);
+    }
     begin_using(accounts, owner, id, method, None).await
 }
 
@@ -263,16 +277,16 @@ pub(super) async fn begin_using(
     method: &str,
     injected: Option<PathBuf>,
 ) -> Result<Value> {
-    let device = match method {
-        "device" => true,
-        "browser" => false,
-        _ => return Err(INVALID),
-    };
     let db = &accounts.db;
     let lease = Lease::claim(db, id, true)?;
     let row = lookup(db, id)?;
-    if row.existing || !(row.agent == "codex" ||
-        (row.agent == "pi" && device && row.fingerprint.is_none())) {
+    let allowed = match method {
+        "host_browser" => host_browser::eligible(&row),
+        "browser" => row.agent == "codex",
+        "device" => row.agent == "codex" || (row.agent == "pi" && row.fingerprint.is_none()),
+        _ => false,
+    };
+    if row.existing || !allowed {
         return Err(INVALID);
     }
     let bin = binary(&accounts.cfg, &row.agent, injected)?;
@@ -296,7 +310,7 @@ pub(super) async fn begin_using(
             },
         );
     }
-    let started = timeout(START, launch(db, &row, &bin, device))
+    let started = timeout(START, launch(db, &row, &bin, method))
         .await
         .map_err(|_| TIMEOUT)
         .and_then(|r| r);
@@ -325,7 +339,7 @@ pub(super) async fn begin_using(
                 client.cancel(login).await;
             }
         }
-        // Dropping the private Pi PTY terminates the child even on timeout.
+        // Drop the login child before releasing the account, even on timeout.
         drop(active);
         if let Ok(mut flows) = accounts.native_logins.0.lock() {
             if let Some(flow) = flows.get_mut(&request_id) {

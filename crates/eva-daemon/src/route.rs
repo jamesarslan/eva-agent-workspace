@@ -204,14 +204,21 @@ pub struct BinEnv {
 
 impl BinEnv {
     pub fn from_process() -> Self {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        #[cfg(windows)]
+        let home = home.filter(|p| p.is_absolute())
+            .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from).filter(|p| p.is_absolute()));
         Self {
             path: std::env::var_os("PATH"),
-            home: std::env::var_os("HOME").map(PathBuf::from),
+            home,
             overrides: std::env::vars().filter(|(k, _)| k.starts_with("WB_") && k.ends_with("_BIN")).collect(),
         }
     }
 
     pub fn resolve(&self, bin: &str) -> Option<PathBuf> {
+        if matches!(bin, "omp" | "pi") {
+            return self.agent_binary(bin, cfg!(windows));
+        }
         let key = format!("WB_{}_BIN", bin.to_ascii_uppercase().replace('-', "_"));
         if let Some(custom) = self.overrides.get(&key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
             let p = PathBuf::from(custom);
@@ -230,9 +237,19 @@ impl BinEnv {
         let home = self.home.as_ref()?;
         [".local/bin", ".cargo/bin", ".pi/agent/bin", ".bun/bin"].iter().map(|d| home.join(d).join(bin)).find(|p| p.is_file())
     }
+
+    fn agent_binary(&self, bin: &str, windows: bool) -> Option<PathBuf> {
+        let key = format!("WB_{}_BIN", bin.to_ascii_uppercase());
+        eva_local::presets::AgentSearch {
+            windows,
+            requested: self.overrides.get(&key).map(String::as_str),
+            path: self.path.as_deref(),
+            home: self.home.as_deref(),
+        }.resolve(bin)
+    }
 }
 
-fn is_executable(p: &Path) -> bool {
+pub(crate) fn is_executable(p: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1348,6 +1365,47 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn standalone_agents_prefer_windows_executables_and_respect_pinned_choices() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("fresh");
+        let npm = root.path().join("shim folder");
+        std::fs::create_dir_all(&npm).unwrap();
+        let stub = |path: PathBuf| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "fixture only").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            path
+        };
+        for (name, dir) in [("pi", ".pi/agent/bin"), ("omp", ".local/bin")] {
+            let mut env = BinEnv {
+                path: Some(npm.clone().into_os_string()),
+                home: Some(home.clone()),
+                ..BinEnv::default()
+            };
+            assert!(env.agent_binary(name, true).is_none());
+            let bare = stub(npm.join(name));
+            let shim = stub(npm.join(format!("{name}.cmd")));
+            assert_eq!(env.agent_binary(name, true), Some(shim));
+            let exe = stub(home.join(dir).join(format!("{name}.exe")));
+            assert_eq!(env.agent_binary(name, true), Some(exe));
+            assert_eq!(env.agent_binary(name, false), Some(bare));
+            let key = format!("WB_{}_BIN", name.to_ascii_uppercase());
+            let custom = stub(home.join(format!("custom {name}.exe")));
+            env.overrides.insert(key.clone(), custom.display().to_string());
+            assert_eq!(env.agent_binary(name, true), Some(custom));
+            for other in [home.join("missing.exe"), PathBuf::from("relative.exe")] {
+                env.overrides.insert(key.clone(), other.display().to_string());
+                assert!(env.agent_binary(name, true).is_none());
+                assert!(crate::freehand_chat::resolve_cli_bin(&env, name).is_none());
+            }
+        }
+    }
+
+    #[test]
     fn stored_policy_overrides_config() {
         let dir = temp_dir();
         let db = EvaDb::open(dir.join("eva.db")).unwrap();
@@ -1521,13 +1579,17 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A fake home whose `~/.local/bin` holds plain files named like the given programs (found the
-    /// same way on every OS; not runnable).
+    /// A fake home with detectable stubs. The first-pick API must never execute them.
     fn plain_env(dir: &Path, bins: &[&str]) -> BinEnv {
         let bin = dir.join(".local").join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         for b in bins {
             std::fs::write(bin.join(b), "x").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(bin.join(b), std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
         }
         BinEnv { path: Some(OsString::new()), home: Some(dir.to_path_buf()), overrides: HashMap::new() }
     }

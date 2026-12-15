@@ -261,6 +261,7 @@ export function openFolderPickerDialog({
   startPath = "",
   confirmLabel = "Use this folder",
   allowMachines = false,
+  onPickPaired,
   machines = [],
   loadProjects,
   onPick,
@@ -289,12 +290,14 @@ export function openFolderPickerDialog({
       .map((m) => ({ id: m.name || m.id || m.label, label: m.label || m.name || m.id })),
   ];
 
-  const pick = (path) => {
-    const clean = String(path || "").trim();
-    if (!clean) return;
-    if (dlg.open) dlg.close();
+  const pick = (path, handler = onPick) => {
+    if (!dlg.open || request !== pickerGeneration || (handler === onPickPaired && browser.state.loading)) return;
+    const clean = String(path || "");
+    if (!clean.trim()) return;
+    const machine = browser.state.machine || "local";
+    dlg.close();
     announce("Chose the folder " + clean + ".");
-    if (onPick) onPick(clean, browser.state.machine || "local");
+    if (handler) handler(clean, machine);
   };
 
   const browser = createFolderBrowser({
@@ -338,11 +341,13 @@ export function openFolderPickerDialog({
     clear(body);
     const activeMachine = browser.state.machine || "local";
     const machineObj = availableMachines.find((m) => m.id === activeMachine) || availableMachines[0];
+    const paired = Boolean(onPickPaired && activeMachine !== "local");
     body.append(
       el("p", {
         class: "muted proj-intro",
         text: activeMachine === "local"
           ? "Folders on the computer Eva runs on."
+          : paired ? "Check an existing Eva project on " + activeMachine + ", or keep separate notes on this computer."
           : "Folders on paired SSH machine " + (machineObj?.label || activeMachine) + ".",
       }),
     );
@@ -362,7 +367,7 @@ export function openFolderPickerDialog({
             attrs: { "aria-pressed": pressed ? "true" : "false" },
             on: {
               click: () => {
-                if (m.id === browser.state.machine) return;
+                if (request !== pickerGeneration || !dlg.open || m.id === browser.state.machine) return;
                 browser.load("", { machine: m.id, focusList: true, quiet: true });
               },
             },
@@ -408,6 +413,11 @@ export function openFolderPickerDialog({
       attrs: { "aria-label": "Folder path on " + (machineObj?.label || activeMachine), autocomplete: "off", spellcheck: "false" } });
     jump.dataset.machine = activeMachine;
     jump.defaultValue = listing?.path || "";
+    const canChoose = () => listing && !browser.state.loading && jump.value === listing.path;
+    const syncChoice = () => {
+      for (const action of body.querySelectorAll("#fpick-choose, #fpick-paired")) action.disabled = !canChoose();
+    };
+    jump.addEventListener("input", syncChoice);
     body.append(el("form", { class: "proj-inline", on: { submit: (event) => {
       event.preventDefault();
       const value = jump.value.trim().replace(/^"([^"]+)"$/, "$1");
@@ -417,18 +427,24 @@ export function openFolderPickerDialog({
       el(
         "div",
         { class: "proj-add-row folder-pick-actions" },
+        paired && el("button", {
+          class: "btn primary", type: "button", id: "fpick-paired",
+          disabled: !listing || browser.state.loading, text: "Check remote memory",
+          on: { click: () => canChoose() && jump.isConnected && pick(listing.path, onPickPaired) },
+        }),
         el("button", {
-          class: "btn primary",
+          class: paired ? "btn" : "btn primary",
           type: "button",
           id: "fpick-choose",
           disabled: !listing || browser.state.loading,
-          text: listing ? (confirmLabel === "Use this folder" ? "Use “" + here + "”" : confirmLabel) : confirmLabel,
+          text: paired ? "Keep notes here" : listing ? (confirmLabel === "Use this folder" ? "Use “" + here + "”" : confirmLabel) : confirmLabel,
           attrs: listing ? { "data-path": listing.path } : {},
-          on: { click: () => listing && pick(listing.path) },
+          on: { click: () => canChoose() && jump.isConnected && pick(listing.path) },
         }),
         el("button", { class: "btn quiet", type: "button", id: "fpick-cancel", text: "Cancel", on: { click: () => dlg.close() } }),
       ),
     );
+    syncChoice();
     const again = hadFocusId ? document.getElementById(hadFocusId) : null;
     if (again && !again.disabled) {
       again.focus();

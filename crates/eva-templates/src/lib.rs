@@ -4,6 +4,7 @@
 pub mod check;
 pub mod load;
 pub mod needs;
+pub mod personal;
 pub mod render;
 pub mod types;
 

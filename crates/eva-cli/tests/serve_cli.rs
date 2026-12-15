@@ -13,7 +13,9 @@ use std::process::{Child, Stdio};
 use std::process::{Command, Output};
 #[cfg(unix)]
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
 use common::{accept_with_timeout, DEFAULT_ACCEPT_TIMEOUT};

@@ -1,9 +1,12 @@
 // Guided First steps view: five live checks from daemon routes, the computer's safety level, copyable commands, and starter chat handoff.
 
+import { agentSetup } from "./agent-setup.js";
+import { pluginSetupButton } from "./plugin-start.js";
 import { trialPage } from "./api.js";
-import { defaultChatAccount, signIns, chatSignIn } from "./model-connections.js";
+import { connectionSummary, defaultChatAccount, signIns, chatSignIn } from "./model-connections.js";
+import { CHAT_ENGINES, pluginAccessReason, isVendorEngine } from "./chat-plugins.js";
 import { clear, el } from "./dom.js";
-import { chip, commandBox, mark, notice, offlineChecks, panel, skeleton } from "./components.js";
+import { chip, commandBox, icon, mark, notice, offlineChecks, panel, skeleton } from "./components.js";
 import { parseDoctorFix } from "./view-computer.js";
 import { buildReadinessStrip, buildStarterCards } from "./view-chat.js";
 import { settingsGuideButton } from "./settings-guide.js";
@@ -72,7 +75,12 @@ function pickSuggestedPack(packs) {
   return byStatus("existing_server") || byStatus("selected") || byStatus("not_needed") || packs[0];
 }
 
+function setupAccount(accounts, engine) {
+  return signIns(accounts).find(row => row.preferred && row.agent === engine) || defaultChatAccount(accounts, engine);
+}
+
 export function evaluateFirstSteps({
+  accounts = null,
   hardware = null,
   doctor = null,
   servers = null,
@@ -119,9 +127,10 @@ export function evaluateFirstSteps({
 
   const selectedTool = selectedChatTool(harnessSettings);
   if (selectedTool) {
-    modelState = selectedTool.ready ? "done" : "todo";
+    // An executable is enough to open a draft. It proves nothing about billing.
+    modelState = selectedTool.ready ? "unknown" : "todo";
     modelSummary = selectedTool.ready
-      ? selectedTool.name + " uses its own model settings. Try a question in Chat to check the connection."
+      ? selectedTool.name + " is installed. Its own sign-in has not been checked."
       : selectedTool.name + " needs setup. Check its sign-in in Settings or choose another assistant.";
   } else if (lanesList) {
     if (answeringLane) {
@@ -170,6 +179,22 @@ export function evaluateFirstSteps({
     }
   } else {
     modelSummary = "Could not read model status from the daemon.";
+  }
+
+  // A default API connection and a CLI sign-in can be ready independently.
+  // Use the same rule for the visible steps, navigation and spoken summary.
+  const engine = setupEngine(harnessSettings);
+  const provider = setupAccount(accounts, engine);
+  if (provider || engine === "pi") {
+    const usable = provider?.agent ? chatSignIn(provider) : provider?.ready === true;
+    const available = !selectedTool || harnessSettings.available_agents?.some(a =>
+      a?.id === engine && a.available && a.supports_chat);
+    modelState = usable && available ? "done" : "todo";
+    modelSummary = provider
+      ? [provider.label, connectionSummary(provider), !available ? "Agent unavailable" :
+          usable ? "Selected" : "Check this account"].filter(Boolean).join(" · ")
+      : "Choose a shared model or sign in with Pi.";
+    modelFindings.length = modelCommands.length = 0;
   }
 
   // 3. Agents
@@ -248,6 +273,7 @@ export function evaluateFirstSteps({
     steps,
     allDone,
     modelDone: steps.model.state === "done",
+    provider, engine,
   };
 }
 
@@ -339,25 +365,49 @@ function buildWorkLevelStepBody(workLevel, onOpenWorkLevel) {
   ];
 }
 
-function buildEngineChoices(harnessSettings, engineSaving, onSelectChatEngine) {
-  const active = harnessSettings?.chat_engine === "classic" ? "harness" : harnessSettings?.chat_engine || "harness";
-  const available = Array.isArray(harnessSettings?.available_agents) ? harnessSettings.available_agents : [];
-  const choices = [
-    { id: "harness", label: "Eva Native" },
-    ...available.filter((a) => a?.id && a.id !== "harness" && a.id !== "classic" && a.available && a.supports_chat),
-  ];
-  return el(
-    "div",
-    { class: "first-steps-engine-choices", attrs: { role: "group", "aria-label": "Choose an agent" } },
-    choices.map((agent) => el("button", {
-      class: "btn sm" + (active === agent.id ? " primary" : ""),
-      type: "button",
+function setupEngine(settings) {
+  const agent = settings?.chat_engine;
+  return !agent || agent === "classic" ? "harness" : agent;
+}
+
+function buildEngineChoices(settings, engineSaving, onSelectChatEngine, account, active, onRecheck) {
+  const agents = (settings?.available_agents || []).filter(a =>
+    a?.id && !["harness", "classic"].includes(a.id) && a.available && a.supports_chat);
+  const guide = agentSetup({ settings, onRecheck });
+  guide.id = "setup-agent-guide";
+  if (!agents.length && active === "harness") return guide;
+  const choices = [{id:"harness"}, ...agents];
+  const suggestion = !account?.agent && ["omp", "pi"].find(id =>
+    agents.some(agent => agent.id === id) && (!account || account.chat_agents?.includes(id)));
+  const picker = el("div", {
+    class: "first-steps-engine-choices", attrs: { role: "group", "aria-label": "Default Chat agent" },
+  }, choices.map(agent => {
+    const label = CHAT_ENGINES[agent.id] || agent.label || agent.id;
+    return el("button", {
+      type: "button", class: "btn sm",
       disabled: Boolean(engineSaving || !onSelectChatEngine),
-      text: agent.label || agent.id,
       attrs: { "data-first-steps-engine": agent.id, "aria-pressed": String(active === agent.id) },
-      on: { click: () => { onSelectChatEngine(agent.id); } },
-    })),
-  );
+      on: { click: () => {
+        changer.open = false;
+        summary.focus({ preventScroll: true });
+        if (agent.id !== active) onSelectChatEngine(agent.id);
+      } },
+    }, agent.id === suggestion && agent.id !== active ? label + " (suggested)" : label);
+  }));
+  const summary = el("summary", { id: "setup-change-agent" }, "Change agent", icon("chevron"));
+  const changer = el("details", { id: "setup-engines", class: "setup-engines" }, summary,
+    el("p", { class: "hint", text: "Choose the default agent for new chats." }), picker, guide);
+  return changer;
+}
+
+function sharedAccountCount(plugins, agentId, engine) {
+  const agent = plugins?.agents?.find(a => a.id === agentId);
+  if (!agent) return 0;
+  return (plugins.plugins || []).reduce((count, plugin) => {
+    if (plugin.setup?.missing_launcher) return count;
+    return count + (plugin.accounts || []).filter(account =>
+      account.ready && !account.needs_key && !pluginAccessReason(plugin, account, agent, engine)).length;
+  }, 0);
 }
 
 function openRouterGuide() {
@@ -424,11 +474,12 @@ function buildQuickEngineCard({ harnessSettings = null }) {
   return p.el;
 }
 
-function savedProjectControl(projects, busy, selectedId, onPick, onOpen) {
+function savedProjectControl(projects, busy, selectedId, onPick, onOpen, primary) {
   const multiple = projects.length > 1;
   const selected = projects.find(p => p.id === selectedId);
   const open = el("button", {
-    id: "setup-open-project", type: "button", class: "btn primary", disabled: Boolean(busy || (multiple && !selected)),
+    id: "setup-open-project", type: "button", class: primary ? "btn primary" : "btn",
+    hidden: multiple && !selected, disabled: Boolean(busy || (multiple && !selected)),
     text: multiple ? "Open" : "Open " + projects[0].name,
     title: multiple ? "Open the selected project" : projects[0].folder,
     on: { click: () => {
@@ -441,11 +492,12 @@ function savedProjectControl(projects, busy, selectedId, onPick, onOpen) {
     id: "setup-saved", title: selected?.folder || "", disabled: Boolean(busy), attrs: { "aria-label": "Saved projects" },
     on: { change: (event) => {
       const project = projects.find(p => p.id === event.target.value);
+      open.hidden = !project;
       open.disabled = busy || !project;
       picker.title = project?.folder || "";
       onPick?.(project?.id || "");
     } },
-  }, el("option", { value: "", text: "Saved projects" }), projects.map(p => el("option", {
+  }, el("option", { value: "", text: "Choose a saved folder" }), projects.map(p => el("option", {
     value: p.id, text: p.name + " · " + p.folder, title: p.folder, selected: p === selected,
   })));
   return el("div", { class: "setup-saved" }, picker, open);
@@ -455,7 +507,8 @@ export function renderFirstSteps(
   root,
   {
     onSettingsGuide,
-    folderChat = false,
+    folderChat = null,
+    agentId = "eva",
     onFolderMode,
     onAddFolder,
     onOpenFolder,
@@ -486,14 +539,20 @@ export function renderFirstSteps(
     harnessSettings = null,
     harnessSaving = false,
     modelConnectionsAvailable = false,
+    firstSetup = false,
     onSelectChatEngine = null,
+    onRecheckAgents,
     plugins = null,
     onPickStarterFlow = null,
   } = {},
 ) {
+  // A check or a late inventory refresh must not hide the result the user
+  // opened. Leaving First steps discards this page-local disclosure state.
+  const openPanels = new Set(Array.from(root.querySelectorAll(".first-steps-view details[id][open]"), d => d.id));
   clear(root);
 
   const evalResult = evaluateFirstSteps({
+    accounts,
     hardware,
     doctor,
     servers,
@@ -502,35 +561,17 @@ export function renderFirstSteps(
     packs,
     harnessSettings,
   });
-  const { steps, allDone } = evalResult;
-  const engine = harnessSettings?.chat_engine === "classic" ? "harness" : harnessSettings?.chat_engine || "harness";
-  const provider = signIns(accounts).find((row) => row.preferred && row.agent === engine) ||
-    defaultChatAccount(accounts, engine);
-  const modelDone = provider ? (provider.agent ? chatSignIn(provider) : provider.ready) : engine !== "pi" && evalResult.modelDone;
-  if (provider) {
-    steps.model.state = modelDone ? "done" : "todo";
-    steps.model.summary = [provider.label, provider.model, modelDone ? "Selected" : "Check this account"].filter(Boolean).join(" · ");
-    steps.model.commands = [];
-    steps.model.findings = [];
-  }
-
+  const { steps, engine, provider, modelDone } = evalResult;
+  const agentDefault = !provider && engine !== "pi" && steps.model.selectedTool?.ready;
+  const canTry = Boolean(modelDone || agentDefault);
   const header = el(
     "div",
     { class: "first-steps-hero" },
     buildBrandMarkLarge(),
-    el(
-      "div",
-      { class: "first-steps-hero-copy" },
-      el("h1", { class: "title", text: "First steps", tabindex: -1 }),
-      el("p", {
-        class: "lede",
-        text: modelDone ? "Start a conversation or work in a folder." : "Choose what answers your first message.",
-      }),
-    ),
+    el("h1", { class: "title", text: "First steps", tabindex: -1 }),
     el(
       "div",
       { class: "first-steps-hero-actions" },
-      settingsGuideButton(onSettingsGuide),
       el("button", {
         class: "btn sm quiet",
         id: "first-steps-skip",
@@ -547,6 +588,13 @@ export function renderFirstSteps(
     { class: "view first-steps-view", attrs: { "data-loaded": isLoaded ? "true" : "false" } },
     header,
   );
+  function show() {
+    for (const section of page.querySelectorAll("details[id]")) {
+      if (openPanels.has(section.id)) section.open = true;
+    }
+    root.append(page);
+    return evalResult;
+  }
 
   if (error) {
     page.append(
@@ -558,12 +606,11 @@ export function renderFirstSteps(
     );
   }
 
-  if (loading && !hardware && !doctor && !lanes && !packs) {
+  if (loading && projects === null) {
     const p = panel("Checking your setup");
     p.body.append(skeleton(5, "setup steps"));
     page.append(p.el);
-    root.append(page);
-    return evalResult;
+    return show();
   }
 
   // Step 1 body: This computer
@@ -777,7 +824,7 @@ export function renderFirstSteps(
   const readyBody = [
     el("p", {
       class: "first-step-line",
-      text: modelDone
+      text: canTry
         ? "Try a starter question in Chat. You can edit it before sending."
         : "Finish the model step above to enable your first question.",
     }),
@@ -788,7 +835,7 @@ export function renderFirstSteps(
         class: "btn primary",
         id: "first-steps-ask-btn",
         type: "button",
-        disabled: !modelDone || harnessSaving,
+        disabled: !canTry || harnessSaving,
         text: "Ask your first question",
         on: { click: () => onAskFirstQuestion && onAskFirstQuestion(STARTER_QUESTION) },
       }),
@@ -856,66 +903,91 @@ export function renderFirstSteps(
   );
 
   const available = harnessSettings?.available_agents || [];
-  const count = (plugins?.plugins || []).filter((item) => item?.ready || item?.accounts?.some((a) => a.ready)).length;
-  function step(index, title, detail, action, done = false) {
-    return el("div", { class: "setup-row" + (done ? " is-set" : "") },
-      el("span", { class: "setup-index", text: done ? "✓" : index, attrs: { "aria-hidden": "true" } }),
-      el("div", { class: "setup-copy" }, el("h2", { text: title }), el("p", { text: detail })), action);
-  }
-  const installed = (id) => available.some(a => a.id === id && a.available && a.supports_chat);
-  const suggest = engine === "harness" && (installed("omp") || installed("pi"));
-  const hint = {
-    omp: provider?.agent ? "This OMP sign-in uses its own models. Check tool access in Plugins."
-      : "Use Chat for shared plugins or select project tools when starting Work.",
-    pi: provider?.agent ? "Pi uses this sign-in for text chat. For tools, choose an API account."
-      : "Use a shared model and selected plugins in Chat. Pi works in Chat only.",
-    harness: suggest ? (installed("omp") ? "Try OMP for coding with tools in Chat and Work." : "Try Pi in Chat with a shared model and tools.")
-      : "Start with an API account or local model. You can add another agent later.",
-    freehand: "Chat uses FreeHand’s own sign-in. A shared API account applies only to Work. FreeHand can run commands without asking.",
-  }[engine] || "This agent uses its own sign-in and tools. You can switch agents before sending.";
-  const pluginLabel = count ? count + " configured. Access depends on the selected agent." : "Optional. Connect a browser, search, files or other tools later.";
-  const go = (text, href, on = {}) => el("a", { class: "btn sm", href, text, on });
-  const choose = buildEngineChoices(harnessSettings, harnessSaving, onSelectChatEngine);
   const selected = available.find(a => a.id === engine);
   const chatOnly = engine === "pi" || (selected && engine !== "harness" && selected.supports_runs === false);
-  const inChat = Boolean(chatOnly || folderChat);
+  const inChat = Boolean(chatOnly || (folderChat ?? (!canTry || engine === "harness" || engine === "freehand")));
+  const engineName = CHAT_ENGINES[engine] || selected?.label || engine;
+  const count = sharedAccountCount(plugins, agentId, engine);
+  const basic = provider?.agent && ["pi", "omp", "freehand"].includes(engine);
+  const toolsForAgent = basic ? "This sign-in uses its own tools in Chat."
+    : !inChat && engine === "omp" && provider?.shared ? "Choose project tools in Work before starting."
+    : !inChat ? "Chat and Work have separate tool settings."
+    : isVendorEngine(engine) && count ? "Select an account in Chat before sending."
+    : count ? count + (count === 1 ? " account" : " accounts") + " shared with " + engineName + " in Chat."
+    : "Connect tools for browsing, search or 3D scenes.";
+  const hint = {
+    omp: provider?.agent ? "This sign-in uses OMP’s own models." : "Chat for questions, Work for file edits.",
+    pi: "Chat only. Choose a shared model for Eva plugins.",
+    harness: "Eva’s built-in agent.",
+    freehand: "API accounts work in Work only. FreeHand can run commands without asking.",
+  }[engine] || "Uses its own sign-in.";
+  function step(index, title, detail, action, done = false) {
+    return el("div", { class: "setup-row" + (done ? " is-set" : ""), attrs: { "data-setup-step": index } },
+      el("h2", { text: title }), detail && el("p", { text: detail }), action);
+  }
+
+  const modelName = provider?.label ||
+    (agentDefault ? engineName + " default" : modelDone ? steps.model.answeringLane?.label || "Your model" : "Choose a model");
+  const modelDescription = provider
+    ? [connectionSummary(provider), !modelDone && "Check this account"].filter(Boolean).join(" · ")
+    : agentDefault ? "Uses the agent’s own settings. Sign-in unverified."
+    : modelDone ? "Selected for Eva Native."
+      : "Use an agent sign-in, an API key or a model on this computer.";
+  const model = step(1, modelName, modelDescription,
+    el("a", { class: canTry ? "btn link" : "btn primary", href: "#/models?from=setup", on: {
+      click: (event) => {
+        if (!provider && !canTry && modelConnectionsAvailable && event.button === 0 &&
+            !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) onConnectModel?.();
+      },
+    } }, canTry ? "Manage accounts" : provider ? "Check account" : "Connect model", canTry ? null : icon("forward")), modelDone);
+
   const destination = chatOnly ? null : el("div", {
     class: "segmented setup-mode", attrs: { role: "group", "aria-label": "How to open your folder" },
   }, [true, false].map((chat) => el("button", {
-    class: "seg-btn", type: "button", text: chat ? "Chat" : "Work",
+    class: "seg-btn", type: "button", id: chat ? "setup-mode-chat" : "setup-mode-work",
     attrs: { "aria-pressed": String(chat === inChat), "data-setup-destination": chat ? "chat" : "work" },
-    on: { click: () => onFolderMode?.(chat) },
-  })));
+    on: { click: () => { if (chat !== inChat) onFolderMode?.(chat); } },
+  }, icon(chat ? "chat" : "work"), chat ? "Chat" : "Background Work")));
+  const folderTip = !inChat ? "Review permissions before starting a background task."
+    : !canTry ? "Set up a project chat now. Connect a model to send."
+    : "Ask questions and keep the conversation with your project.";
   const saved = (projects || []).filter(p => p?.id && p.shown !== false && p.folder_exists !== false);
-  const existing = saved.length && onOpenFolder && !loading
-    ? savedProjectControl(saved, harnessSaving, savedProjectId, onPickProject, project => onOpenFolder(project, inChat, engine))
+  const canOpen = onOpenFolder && (saved.length === 1 || saved.some(p => p.id === savedProjectId));
+  const add = el("button", { id: "setup-project", type: "button", class: canTry && !canOpen ? "btn primary" : "btn",
+    disabled: Boolean(harnessSaving),
+    on: { click: () => onAddFolder ? onAddFolder(inChat, engine) : (window.location.hash = "#/work") } },
+    icon("folder"), saved.length ? "Add folder" : "Choose folder");
+  const existing = saved.length && onOpenFolder
+    ? savedProjectControl(saved, harnessSaving, savedProjectId, id => {
+        add.className = canTry && !id ? "btn primary" : "btn";
+        onPickProject?.(id);
+      }, project => onOpenFolder(project, inChat, engine), canTry)
     : null;
+  const launch = el("div", { class: "setup-start" },
+    el("h2", { text: chatOnly ? "Chat in a folder" : "Start in a folder" }), destination,
+    el("p", { text: folderTip }),
+    el("div", { class: "setup-buttons" }, existing, add,
+      el("button", { id: "setup-chat", type: "button", class: "btn link", disabled: Boolean(harnessSaving),
+        text: "Chat without a folder", on: { click: () => onStartChat ? onStartChat(engine) : onSkip?.() } })));
+
+  const addSeveral = firstSetup && Array.isArray(plugins?.plugins)
+    ? pluginSetupButton(plugins.plugins, available, onRetry) : null;
   const setup = el("section", { class: "setup-path", attrs: { "aria-label": "Quick setup" } },
-    step(1, provider?.label || (modelDone ? "Your model" : "Connect a model"),
-      provider ? [provider.billing || provider.model || "API", modelDone ? "Selected" : "Needs attention"].filter(Boolean).join(" · ")
-        : modelDone ? steps.model.summary : "Sign in with an installed agent, add an API account or use a local server.",
-      go(modelDone ? "Manage accounts" : "Connect model", "#/models?from=setup", {
-        click: (event) => {
-          if (!modelDone && !loading && modelConnectionsAvailable && event.button === 0 &&
-              !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) onConnectModel?.();
-        },
-      }), modelDone),
-    step(2, "Choose an agent", hint, choose, modelDone && (engine === "harness" || installed(engine))),
-    step(3, "Add tools", pluginLabel, go("Browse plugins", "#/plugins?from=setup", { click: () => onReviewPlugins?.(engine) }), count > 0),
-    el("div", { class: "setup-start" },
-      el("div", { class: "setup-copy" }, el("h2", { text: "Start in a folder" }),
-        el("p", { text: inChat
-          ? "Chat with your project and the tools you shared with this agent."
-          : "Review the model and permissions before starting a coding session." })),
-      el("div", { class: "setup-buttons" }, destination, existing,
-        el("button", { id: "setup-project", type: "button", class: existing ? "btn" : "btn primary", disabled: Boolean(harnessSaving),
-          text: existing ? "Add folder" : "Choose folder", on: { click: () => onAddFolder ? onAddFolder(inChat, engine) : (window.location.hash = "#/work") } }),
-        el("button", { id: "setup-chat", type: "button", class: "btn quiet", disabled: Boolean(harnessSaving),
-          text: "Chat without a folder", on: { click: () => onStartChat ? onStartChat(engine) : onSkip?.() } }))));
+    canTry ? launch : model,
+    canTry ? model : launch,
+    step(2, engineName, hint,
+      buildEngineChoices(harnessSettings, harnessSaving, onSelectChatEngine, provider, engine, onRecheckAgents),
+      engine === "harness" || selected?.available),
+    step(3, "Optional plugins", toolsForAgent,
+      el("div", { class: "setup-plugins" }, addSeveral,
+        el("a", { class: "btn link", href: "#/plugins?from=setup",
+          text: addSeveral ? "All plugins" : count ? "Manage plugins" : "Add plugins",
+          on: { click: () => onReviewPlugins?.(engine) } })), count > 0 && !basic && !isVendorEngine(engine) && inChat));
   if (checks) setup.append(offlineChecks(checks));
   page.append(setup);
-  const details = el("details", { class: "setup-checks" },
-    el("summary", { text: "Setup checks and troubleshooting" }),
+  const details = el("details", { id: "setup-diagnostics", class: "setup-checks" },
+    el("summary", {}, loading ? "Checking this computer…" : "Setup checks and troubleshooting", icon("chevron")),
+    settingsGuideButton(onSettingsGuide),
     buildReadinessStrip({
       id: "first-steps-readiness-strip",
       lanesData: lanes,
@@ -923,10 +995,13 @@ export function renderFirstSteps(
       harnessSettings,
       pluginsData: plugins,
     }), list);
-  page.append(details);
-
-  const starterPanel = panel("Try one of these starter flows", { id: "first-steps-starter-panel" });
-  starterPanel.body.append(
+  if (loading) {
+    details.replaceChildren(details.firstElementChild, skeleton(3, "setup checks"));
+    page.append(details);
+    return show();
+  }
+  const starterPanel = el("details", { class: "setup-checks", id: "first-steps-starter-panel" },
+    el("summary", {}, "Ideas for your first chat", icon("chevron")),
     buildStarterCards({
       id: "first-steps-starter-cards",
       onPickStarterFlow: (flow) => {
@@ -935,9 +1010,9 @@ export function renderFirstSteps(
       },
     }),
   );
-  page.append(starterPanel.el);
-
+  if (modelDone) page.append(starterPanel);
   details.append(buildQuickEngineCard({ harnessSettings }));
-  root.append(page);
-  return evalResult;
+  page.append(details);
+  if (!modelDone) page.append(starterPanel);
+  return show();
 }

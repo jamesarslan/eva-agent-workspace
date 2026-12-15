@@ -409,6 +409,7 @@ fn health_features(local_socket: bool, cfg: &EvaConfig) -> Vec<&'static str> {
     f.push("machines");
     f.push("models");
     f.push("templates");
+    f.push("personal_templates");
     f.push("sessions");
     f.push("custom_mcp");
     f.push("makers");
@@ -429,8 +430,11 @@ fn health_features(local_socket: bool, cfg: &EvaConfig) -> Vec<&'static str> {
     f.push("mcp_server");
     f.push("plugin_crud");
     f.push("plugin_sharing_batch");
+    f.push("first_plugin_setup");
     f.push("chat_plugin_scope");
+    f.push("vendor_chat_plugins");
     f.push("memory_consolidation");
+    f.push("paired_project_memory");
     f.push("openrouter_models");
     f.push("plugin_project_access");
     f.push("omp_work_plugins");
@@ -2194,7 +2198,7 @@ fn build_router(state: AppState) -> Router {
             normalize_bearer(state.api_bearer.as_deref()).is_some(),
             Arc::clone(&ws_manager),
         ))
-        .merge(templates_api::routes(Arc::clone(&state.cfg)))
+        .merge(templates_api::routes(Arc::clone(&state.cfg), &state.db))
         .merge(mcp_api::routes(Arc::clone(&state.cfg), state.db.data_dir()))
         .merge(makers_api::routes(Arc::clone(&state.cfg), state.db.data_dir()))
         .merge(projects_api::routes(Arc::clone(&state.cfg), state.db.clone()))
@@ -2361,6 +2365,7 @@ mod tests {
             route_engine: None,
             route_profile: None,
             route_plugins: None,
+            route_plugins_reset: false,
             sender: "assistant".into(),
             model_used: "vertex/gemini-4-hydrogen".into(),
             content: "pong".into(),

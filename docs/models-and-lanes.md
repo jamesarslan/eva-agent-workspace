@@ -51,7 +51,16 @@ eva settings set chat_engine harness
 eva settings set chat_engine classic
 ```
 
-You can also override `chat_engine` for a single agent under `[agents.<id>]` in `<EVA_HOME>/eva.toml`.
+To give one assistant a different starting agent, set `chat_engine` under its section in `<EVA_HOME>/eva.toml` and restart Eva. For example, this starts new Scout conversations with OMP.
+
+```toml
+[agents.scout]
+chat_engine = "omp"
+```
+
+In Chat, select **Scout** from the assistant list. Check the agent and account beside your message. A preferred OMP sign-in or an API account chosen for OMP can apply here. A preferred sign-in for another agent cannot replace Scout’s choice. An unavailable agent stays visible so you can change it. If Eva cannot check your default account, use **Refresh** to retry with your draft intact. Existing conversations and explicit draft choices keep their destinations.
+
+**Models → Agents & Defaults → This computer** changes the Eva host you have open. To change a paired computer’s defaults, open Models in Eva on that computer. Older choices recorded here for a paired computer remain local. Pairing never transfers sign-ins or API accounts.
 
 ## Connected agents and FreeHand
 
@@ -59,7 +68,7 @@ Right above the Chat composer (and in **Settings → Chat harness and connected 
 
 ### Microsoft FreeHand
 
-Install Eva's pure-Rust FreeHand batteries (5 skills, 5 slash commands, `pre_bash` safety hook, and the Eva MCP server entry) from the command line or from Settings (**Install FreeHand batteries**):
+In **Models → Agents & Defaults → FreeHand tools** on this computer, choose **Install or update**. The six skills, five slash commands, `pre_bash` hook and Eva MCP server entry are specific to FreeHand. Existing project trust stays in place. You can also use the command line.
 
 ```sh
 eva freehand setup

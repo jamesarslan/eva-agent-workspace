@@ -4,13 +4,21 @@ Use a **folder note** for a decision that should follow a project into a new cha
 
 ## Remember a project decision
 
-1. Open **Settings → Memory & Best Practices → Add folder**. Pick the computer and folder, then choose **Use this folder**.
+1. Open **Settings → Memory & Best Practices → Add folder**. Pick **This computer** and the project folder, then choose **Use this folder**.
 2. Check that the selected location is correct and **Use notes for this folder** is on. Choose **Decision**, enter a short title and a note such as “Use the jade finish on the lantern.” Choose **Save note**.
 3. Open a new chat in that project and ask “Which finish should I use on the lantern?” Check the same question in a sibling project. The folder note belongs only to the selected folder.
 
 For a shared preference, select **All projects** and turn on **Share notes across projects**. You can also enable **Start new projects with folder memory**. That gives new projects an empty, separate location and leaves existing preferences alone.
 
-Notes stay on the Eva host. A path on a paired computer has its own location on that host. It does not sync to another installation or supply notes to local sessions with a similar path.
+## Use folder memory on a paired computer
+
+Folder memory follows the project on the computer running Chat or Work. [Pair the computer over SSH](machines.md) and give it a unique name. The other computer needs a compatible Eva running on macOS or Linux, its local Unix socket enabled, and the `eva` command available to noninteractive SSH sessions. Add the folder there as a visible project under that user's home folder.
+
+1. In **Settings → Memory & Best Practices → Add folder**, choose the paired computer and open the exact project folder.
+2. Choose **Check remote memory**. Check the SSH destination, folder, saved note count and current settings. Turn on folder notes and, if you want to capture marked lines, **Save marked decisions**. Choose **Save on** for that computer within two minutes. If the check expires or another tab changes the settings, check again.
+3. Open Eva on that computer. Add a note there or send a marked decision. Try a new Chat or Work session in the same project. A sibling project or a folder with the same name on this computer won't receive that folder's notes.
+
+This changes only the two folder settings. Note text stays on the project computer until its own Chat or Work uses it with a selected model. **Keep notes here** saves a local reference for that path. The paired computer cannot read this note through its own folder memory. Eva never copies them across or switches to a local folder if the other computer is unavailable. Turning memory off keeps the notes for later.
 
 ## Save a line from a message
 

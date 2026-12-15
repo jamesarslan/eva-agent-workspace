@@ -1734,6 +1734,12 @@ export function bindMemoryScope(body) {
   });
 }
 
+export function pairedProjectMemory(machine, folder, change, signal) {
+  return request("/api/local/memory/paired-project", {
+    method: "POST", redirect: "error", signal, body: { machine, folder, ...change },
+  });
+}
+
 export function memoryConsolidation(scope, enabled) {
   const path = "/api/local/memory/scopes/" + encodeURIComponent(scope) + "/consolidation";
   return request(path, enabled === undefined ? {} : { method: "PUT", body: { enabled } });

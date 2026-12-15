@@ -69,6 +69,12 @@
   const more = () => [...list().querySelectorAll("button")].find(b => b.textContent === "Show more");
   const toggle = () => $("#memory-group-marked");
   const open = () => reach($("#memory-recall summary")).click();
+  const compose = () => $("#memory-compose");
+  const add = async () => {
+    check(!compose().open && count() > 0, "saved notes should come before the empty editor");
+    reach($("#memory-compose summary")).click();
+    await wait(() => compose().open && body().getClientRects().length, "note editor did not open");
+  };
   const select = async (id, size) => {
     change(picker(), id);
     await wait(() => picker().value === id && count() === size, "location did not load");
@@ -92,6 +98,7 @@
     const a = option("Lantern Room"), b = option("Kite");
     const path = "/api/local/memory/scopes/" + a + "/consolidation";
     await select(a, 3);
+    await add();
     change(title(), "Lantern draft");
     change(body(), "Check the frame.");
     change(kind(), "procedure");
@@ -111,6 +118,7 @@
     await wait(() => pending.arrived, "folder preview was not requested");
     await select(b, 50);
     check(!title().value && !body().value && kind().value === "decision", "folder draft leaked");
+    await add();
     change(body(), "Kite draft");
     open();
     await ready(false, "2 eligible lines · 1");
@@ -123,7 +131,7 @@
     await wait(() => pending.arrived, "second page was not requested");
     await select(a, 3);
     await releasePage();
-    check(count() === 3 && !list().innerText.includes("Kite") && title().value === "Lantern draft" &&
+    check(compose().open && count() === 3 && !list().innerText.includes("Kite") && title().value === "Lantern draft" &&
       body().value === "Check the frame." && kind().value === "procedure", "late page replaced list or draft");
     open();
     await ready(true, "3 eligible lines · 2");
@@ -139,9 +147,12 @@
     reach(vote("Unhelpful 0")).click();
     await ready(false, "No repeated lines among eligible notes.");
     await wait(() => count() === 3 && vote("Unhelpful 1"), "rating did not update");
+    check(vote("Unhelpful 1").closest("article").innerText.includes("Skipped in recall"), "exclusion not explained");
     check(!$(".memory-preview-row") && title().value === "Lantern draft", "rejected copy remains or draft lost");
     reach(vote("Helpful 0")).click();
     await ready(false, "3 eligible lines · 2");
+    await wait(() => count() === 3 && vote("Helpful 1"), "rating did not recover");
+    check(!list().innerText.includes("Skipped in recall"), "restored note still labelled as skipped");
 
     await select(b, 50);
     check(body().value === "Kite draft", "wrong draft after return");

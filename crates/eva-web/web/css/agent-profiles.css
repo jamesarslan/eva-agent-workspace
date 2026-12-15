@@ -29,3 +29,37 @@
   #agent-profiles { padding-inline: var(--space-5); }
   #agent-profile-dialog .seg-btn { padding-inline: var(--space-2); }
 }
+
+/* Shared by the agent choices in First Steps and Models. */
+.agent-setup {
+  min-width: 0;
+  margin-block: var(--space-4);
+  font-size: var(--text-md);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.agent-setup summary { padding-block: var(--space-4); cursor: pointer; font-weight: var(--weight-strong); }
+.agent-setup-body { border: 1px solid var(--border); border-radius: var(--radius-md); padding: 0 var(--space-5); }
+.agent-setup-guide { border-top: 1px solid var(--border); }
+.agent-setup-guide .btn { max-width: 100%; height: auto; white-space: normal; text-align: center; }
+.agent-setup .hint { margin-block: var(--space-4); }
+.agent-setup-hash summary, .agent-setup-help summary { font-size: var(--text-sm); font-weight: normal; color: var(--text-muted); }
+.agent-setup code {
+  display: block;
+  margin-top: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  background: var(--surface-sunken);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+.agent-setup ol { margin: 0 0 var(--space-4); padding-inline-start: var(--space-7); list-style: decimal; }
+.agent-setup li { padding-block: var(--space-2); }
+.agent-setup-check { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4); padding-top: var(--space-4); }
+@media (max-width: 720px) {
+  .agent-setup summary, .agent-setup .btn { min-height: 44px; padding-block: var(--space-5); }
+  .setup-engines .agent-setup .btn { min-height: 44px; }
+}
+.freehand-tools .agent-setup-body { padding-bottom: var(--space-4); overflow-wrap: anywhere; }
+.freehand-tools .btn { max-width: 100%; white-space: normal; }

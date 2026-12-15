@@ -1,659 +1,345 @@
-// Templates gallery view: Chat starters, Work recipes, and Factory jobs.
-
-import { clear, el } from "./dom.js";
-import { chip, empty, notice, skeleton } from "./components.js";
+// Templates are drafts. Only the explicit preview action calls the local renderer.
+import { el } from "./dom.js";
+import { empty, notice, skeleton } from "./components.js";
 import { isLevelVisible, LEVEL_META, nextLevelFor, normalizeLevel } from "./router.js";
 
 const SECTIONS = [
-  {
-    key: "chat",
-    title: "Chat starters",
-    badge: "Chat starter",
-    minLevel: "chat",
-    description: "Ready-to-use prompts you can fill in and send straight to Chat.",
-  },
-  {
-    key: "work",
-    title: "Work recipes",
-    badge: "Work recipe",
-    minLevel: "work",
-    description: "Repeatable tasks that use your packs, plugins, and tools.",
-  },
-  {
-    key: "factory",
-    title: "Factory jobs",
-    badge: "Factory job",
-    minLevel: "work",
-    description: "Structured code jobs built for a guarded or autonomous factory.",
-  },
+  { key: "chat", label: "Chat", title: "Chat starters", level: "chat" },
+  { key: "work", label: "Work", title: "Work recipes", level: "work" },
+  { key: "factory", label: "Build", title: "Factory jobs", level: "work" },
 ];
 
-function kindMeta(kind) {
-  const k = String(kind || "chat").toLowerCase();
-  return SECTIONS.find((s) => s.key === k) || SECTIONS[0];
+const MULTILINE = new Set([
+  "notes", "text", "tasks", "report", "expected", "evidence", "symptom", "feature",
+  "examples", "first", "second", "targets",
+]);
+
+function sectionFor(item) {
+  return SECTIONS.find((s) => s.key === item.kind) || SECTIONS[0];
 }
 
-function templateLevel(tpl) {
-  // The Build level describes the job. The All tools view includes factory jobs.
-  if (tpl && tpl.kind === "factory") return kindMeta(tpl.kind).minLevel;
-  if (tpl && tpl.level) return normalizeLevel(tpl.level);
-  const k = String((tpl && tpl.kind) || "chat").toLowerCase();
-  if (k === "chat") return "chat";
-  return "work";
+function visibleAt(item, level) {
+  // All tools includes Factory jobs, even those marked Build.
+  const minimum = item.kind === "factory" ? "work" : item.level || sectionFor(item).level;
+  return isLevelVisible(normalizeLevel(minimum), level);
 }
 
-const MULTILINE_FIELDS = new Set(["notes", "text", "tasks", "report", "expected", "evidence", "symptom", "feature"]);
-
-function formatMissingNeedPlain(item) {
-  if (!item) return "";
-  if (typeof item === "string") return item;
-  const label = item.label || item.name || item.kind || "Setup item";
-  const reason = item.reason || item.detail || "";
-  if (reason && !String(label).includes(reason)) {
-    return label + " — " + reason;
-  }
-  return String(label);
+function button(text, click, props) {
+  return el("button", { type: "button", class: "btn", text, on: { click }, ...props });
 }
 
-function collectMissingNeeds(tpl) {
-  if (!tpl) return [];
-  if (Array.isArray(tpl.missing_needs) && tpl.missing_needs.length > 0) {
-    return tpl.missing_needs.map(formatMissingNeedPlain).filter(Boolean);
-  }
-  if (Array.isArray(tpl.needs_status)) {
-    const missing = tpl.needs_status
-      .filter((n) => n && n.met === false)
-      .map(formatMissingNeedPlain)
-      .filter(Boolean);
-    if (missing.length > 0) return missing;
-  }
-  const needs = tpl.needs || {};
-  const fallback = [];
-  if (Array.isArray(needs.packs)) {
-    for (const p of needs.packs) fallback.push("Pack: " + p);
-  }
-  if (Array.isArray(needs.plugins)) {
-    for (const p of needs.plugins) fallback.push("Plugin: " + p);
-  }
-  if (needs.code_folder) fallback.push("Code folder");
-  if (needs.factory) fallback.push("Code factory");
-  if (needs.tool_model) fallback.push("Tool-capable model");
-  return tpl.ready === false ? fallback : [];
-}
-
-function readinessLabel(tpl) {
-  if (tpl && tpl.ready !== false) return { text: "Ready", kind: "ok" };
-  const missing = collectMissingNeeds(tpl);
-  if (missing.length === 0) return { text: "Needs setup", kind: "warn" };
-  const first = missing[0];
-  const suffix = missing.length > 1 ? " +" + (missing.length - 1) : "";
-  return { text: "Needs: " + first + suffix, kind: "warn" };
-}
-
-function guidanceLinksForNeeds(tpl) {
+function setupNotice(detail, preview) {
+  const status = preview?.needs_status ? preview : detail;
+  const needs = detail.needs || {};
+  const missing = (status.missing_needs?.length ? status.missing_needs : status.needs_status?.filter((n) => !n.met)) || [];
+  if (status.ready !== false && !missing.length) return null;
   const links = [];
-  const needs = (tpl && tpl.needs) || {};
-  if (Array.isArray(needs.packs) && needs.packs.length > 0) {
-    links.push({ label: "Open Packs", href: "#/packs" });
+  function link(kind, required, title, route) {
+    if (missing.some((n) => n.kind) ? missing.some((n) => n.kind === kind) : required) {
+      links.push(el("a", { href: "#/" + route, text: title }));
+    }
   }
-  if (Array.isArray(needs.plugins) && needs.plugins.length > 0) {
-    links.push({ label: "Open Plugins", href: "#/plugins" });
-  }
-  if (needs.factory) {
-    links.push({ label: "Open Factories", href: "#/factories" });
-  }
-  if (needs.tool_model) {
-    links.push({ label: "Open Models", href: "#/models" });
-  }
-  if (needs.code_folder && !needs.factory) {
-    links.push({ label: "Open This computer", href: "#/computer" });
-  }
-  return links;
-}
-
-function buildTemplateCard(tpl, { selected, onSelect }) {
-  const meta = kindMeta(tpl.kind);
-  const readyInfo = readinessLabel(tpl);
-  const card = el(
-    "button",
-    {
-      class: "template-card" + (selected ? " selected" : ""),
-      type: "button",
-      attrs: {
-        "data-template-id": tpl.id || "",
-        "data-template-kind": meta.key,
-        "aria-pressed": selected ? "true" : "false",
-      },
-      on: {
-        click: () => onSelect && onSelect(tpl.id),
-      },
-    },
-    el(
-      "div",
-      { class: "template-card-head" },
-      el("h3", { class: "template-card-title", text: tpl.title || tpl.id || "Template" }),
-    ),
-    tpl.summary ? el("p", { class: "template-card-summary", text: tpl.summary }) : null,
-    el(
-      "div",
-      { class: "template-card-badges" },
-      chip(meta.badge, "accent"),
-      chip(readyInfo.text, readyInfo.kind),
-    ),
+  link("pack", needs.packs?.length, "Packs", "packs");
+  link("plugin", needs.plugins?.length, "Plugins", "plugins");
+  link("tool_model", needs.tool_model, "Models", "models");
+  link("factory", needs.factory, "Factories", "factories");
+  if (!needs.factory) link("code_folder", needs.code_folder, "This computer", "computer");
+  const labels = missing.map((n) => n.label || n.name || n.kind || String(n));
+  return el("div", { id: "template-missing-needs", class: "template-needs", attrs: { role: "status" } },
+    el("span", { text: labels.length ? "To run this, set up " + labels.join(" and ") + "." : "Setup needed before running." }),
+    links,
   );
-  return card;
 }
 
-function buildDetailPanel({
-  selectedId,
-  detailLoading,
-  detailError,
-  detail,
-  inputValues,
-  rendering,
-  renderError,
-  rendered,
-  copied,
-  onClose,
-  onRetryDetail,
-  onInputChange,
-  onSubmitRender,
-  onSendToChat,
-  onCopyPrompt,
-  onOpenInFactories,
-  onDraftRun,
-}) {
-  if (!selectedId) return null;
-
-  const box = el("section", {
-    class: "template-detail",
-    id: "template-detail-panel",
-    attrs: { "aria-labelledby": "template-detail-title" },
+function previewBox(props, preview) {
+  const { detail, copied, chatBlock, onSendToChat, onCopyPrompt, onDraftRun, onOpenInFactories } = props;
+  const text = preview.rendered;
+  const factory = detail.kind === "factory";
+  const canDraft = factory && typeof onDraftRun === "function";
+  const prompt = el("pre", { id: "template-rendered-text", text, tabIndex: 0 });
+  const expand = button("Show all", () => {
+    const full = prompt.classList.toggle("is-expanded");
+    expand.setAttribute("aria-expanded", String(full));
+    expand.textContent = full ? "Show less" : "Show all";
+  }, {
+    id: "template-expand", class: "btn sm quiet", hidden: true,
+    attrs: { "aria-controls": prompt.id, "aria-expanded": "false" },
   });
-
-  if (detailLoading && !detail) {
-    box.append(
-      el(
-        "div",
-        { class: "template-detail-head" },
-        el("h2", { class: "template-detail-title", id: "template-detail-title", text: "Loading template" }),
-        el("button", {
-          class: "btn sm quiet",
-          type: "button",
-          id: "template-detail-close",
-          text: "Close",
-          on: { click: () => onClose && onClose() },
-        }),
-      ),
-      skeleton(3, "template details"),
-    );
-    return box;
-  }
-
-  if (detailError && !detail) {
-    box.append(
-      el(
-        "div",
-        { class: "template-detail-head" },
-        el("h2", { class: "template-detail-title", id: "template-detail-title", text: "Template details" }),
-        el("button", {
-          class: "btn sm quiet",
-          type: "button",
-          id: "template-detail-close",
-          text: "Close",
-          on: { click: () => onClose && onClose() },
-        }),
-      ),
-      notice("danger", detailError, {
-        actions: [
-          el("button", {
-            class: "btn sm",
-            type: "button",
-            text: "Try again",
-            on: { click: () => onRetryDetail && onRetryDetail(selectedId) },
+  return el("section", { class: "template-preview", id: "template-rendered-box", attrs: { "aria-label": "Prompt preview" } },
+    el("div", { class: "template-actions" }, el("h2", { text: "Prompt preview" }), expand),
+    prompt,
+    chatBlock ? el("p", { class: "hint", text: chatBlock }) : null,
+    el("div", { class: "template-actions" },
+      canDraft ? button("Review in Runs", () => onDraftRun(text), {
+        class: "btn primary", id: "template-open-factories-btn",
+      }) : null,
+      chatBlock
+        ? el("a", { class: "btn", id: "template-back-chat", text: "Back to Chat", href: "#/chat" })
+        : button("Draft in Chat", () => onSendToChat?.(text), {
+            class: canDraft ? "btn" : "btn primary", id: "template-send-chat-btn",
           }),
-        ],
-      }),
-    );
+      button(copied ? "Copied" : "Copy prompt", () => onCopyPrompt?.(text), { id: "template-copy-btn" }),
+      factory && !canDraft ? button("Open in Factories", () => onOpenInFactories?.(preview), {
+        id: "template-open-factories-btn",
+      }) : null,
+    ),
+  );
+}
+
+function buildDetail(props) {
+  const { selectedId, detail, detailError, inputValues, rendering, renderError, rendered } = props;
+  const box = el("section", {
+    id: "template-detail-panel", class: "template-detail", attrs: { "aria-labelledby": "template-detail-title" },
+  });
+  box.append(
+    button("Back to templates", () => props.onCloseDetail?.(), { id: "template-detail-close", class: "template-back" }),
+    el("h1", {
+      id: "template-detail-title", class: "title", tabIndex: -1,
+      text: detail ? detail.title || selectedId : detailError ? "Template unavailable" : "Loading template",
+    }),
+  );
+  if (!detail) {
+    box.append(detailError ? notice("danger", detailError, {
+      actions: [button("Try again", () => props.onRetryDetail?.(selectedId))],
+    }) : skeleton(3, "template details"));
     return box;
   }
+  const preview = rendered?.id === detail.id && typeof rendered.rendered === "string" ? rendered : null;
+  const setup = setupNotice(detail, preview);
+  if (detail.summary) box.append(el("p", { class: "template-summary", text: detail.summary }));
+  if (setup) box.append(setup);
 
-  if (!detail) return null;
-
-  const meta = kindMeta(detail.kind);
-  const readyInfo = readinessLabel(detail);
-  const missingNeeds = collectMissingNeeds(detail);
-  const guidanceLinks = guidanceLinksForNeeds(detail);
-  const inputs = Array.isArray(detail.inputs) ? detail.inputs : [];
-  const values = inputValues || {};
-
-  box.append(
-    el(
-      "div",
-      { class: "template-detail-head" },
-      el(
-        "div",
-        { class: "template-detail-title-group" },
-        el("h2", {
-          class: "template-detail-title",
-          id: "template-detail-title",
-          text: detail.title || detail.id || "Template",
-        }),
-        detail.summary ? el("p", { class: "template-detail-summary", text: detail.summary }) : null,
-        el(
-          "div",
-          { class: "template-card-badges" },
-          chip(meta.badge, "accent"),
-          chip(readyInfo.text, readyInfo.kind),
-        ),
-      ),
-      el("button", {
-        class: "btn sm quiet",
-        type: "button",
-        id: "template-detail-close",
-        text: "Close",
-        on: { click: () => onClose && onClose() },
-      }),
-    ),
-  );
-
-  if (detail.ready === false || missingNeeds.length > 0) {
-    const needsBox = el(
-      "div",
-      { class: "template-needs-box", id: "template-missing-needs", attrs: { role: "status" } },
-      el("p", {
-        class: "template-needs-title",
-        text: "Set up these items before running this template:",
-      }),
-      el(
-        "ul",
-        { class: "template-needs-list" },
-        (missingNeeds.length > 0 ? missingNeeds : ["Additional setup is needed on this computer."]).map((item) =>
-          el("li", { text: item }),
-        ),
-      ),
-    );
-    if (guidanceLinks.length > 0) {
-      needsBox.append(
-        el(
-          "div",
-          { class: "template-needs-links" },
-          guidanceLinks.map((lnk) =>
-            el("a", { class: "btn sm", href: lnk.href, text: lnk.label }),
-          ),
-        ),
-      );
-    }
-    box.append(needsBox);
+  const form = el("form", { id: "template-render-form", class: "template-form" });
+  for (const input of detail.inputs || []) {
+    const name = input.name;
+    const id = "template-input-" + name.replace(/[^a-zA-Z0-9_-]/g, "_");
+    const multiline = MULTILINE.has(name);
+    const field = el(multiline ? "textarea" : "input", {
+      id, name, type: multiline ? undefined : "text", rows: multiline ? 3 : undefined,
+      value: inputValues?.[name] ?? input.default ?? "",
+      placeholder: input.default ?? "", required: input.required,
+      attrs: { "data-template-input": name },
+    });
+    field.addEventListener("input", () => {
+      field.setCustomValidity("");
+      // Remove only the stale result. Keep focus and the insertion point.
+      box.querySelector("#template-rendered-box")?.remove();
+      form.querySelector('[role="alert"]')?.remove();
+      form.querySelector("#template-render-btn").hidden = false;
+      props.onInputChange?.(name, field.value);
+    });
+    form.append(el("div", { class: "template-field" },
+      el("label", { class: "field-label", htmlFor: id }, input.question || name,
+        input.required ? null : el("span", { text: "Optional" })),
+      field,
+    ));
   }
-
-  const form = el("form", {
-    class: "template-form",
-    id: "template-render-form",
-    attrs: { novalidate: "" },
-    on: {
-      submit: (ev) => {
-        ev.preventDefault();
-        if (onSubmitRender) onSubmitRender(detail.id);
-      },
-    },
-  });
-
-  if (inputs.length > 0) {
-    for (const input of inputs) {
-      const name = String(input.name || "");
-      const inputId = "template-input-" + name.replace(/[^a-zA-Z0-9_-]/g, "_");
-      const currentVal =
-        values[name] !== undefined
-          ? String(values[name])
-          : input.default !== undefined && input.default !== null
-            ? String(input.default)
-            : "";
-      const label = el(
-        "label",
-        { class: "template-field-label", attrs: { for: inputId } },
-        input.question || name,
-        input.required ? el("span", { class: "template-field-req", text: "(required)" }) : null,
-      );
-      const multiline = MULTILINE_FIELDS.has(name);
-      const fieldInput = el(multiline ? "textarea" : "input", {
-        id: inputId,
-        name,
-        type: multiline ? undefined : "text",
-        rows: multiline ? 4 : undefined,
-        value: currentVal,
-        placeholder: input.default ? String(input.default) : "",
-        attrs: {
-          "data-template-input": name,
-          required: input.required ? "" : null,
-        },
-        on: {
-          input: (ev) => {
-            // Invalidate the preview without rebuilding the form and losing the caret.
-            box.querySelector("#template-rendered-box")?.remove();
-            form.querySelector('[role="alert"]')?.remove();
-            if (onInputChange) onInputChange(name, ev.target.value);
-          },
-        },
-      });
-      form.append(el("div", { class: "template-field" }, label, fieldInput));
-    }
-  } else {
-    form.append(
-      el("p", {
-        class: "templates-section-desc",
-        text: "This template has no inputs to fill in. Preview the prompt below.",
-      }),
-    );
-  }
-
-  if (renderError) {
-    form.append(notice("danger", renderError));
-  }
-
+  if (renderError) form.append(notice("danger", renderError));
   form.append(
-    el(
-      "div",
-      { class: "template-actions" },
+    el("div", { class: "template-actions" },
       el("button", {
-        class: "btn primary",
-        type: "submit",
-        id: "template-render-btn",
-        disabled: Boolean(rendering),
-        text: rendering ? "Rendering…" : "Preview prompt",
+        type: "submit", class: "btn primary", id: "template-render-btn", hidden: !!preview,
+        disabled: rendering, text: rendering ? "Preparing…" : "Preview prompt",
       }),
+      el("span", { class: "hint", text: "Preview only. You choose when to send or run." }),
     ),
   );
-
-  box.append(form);
-
-  if (rendered && rendered.id === detail.id && typeof rendered.rendered === "string") {
-    const actionButtons = [
-      el("button", {
-        class: "btn primary",
-        type: "button",
-        id: "template-send-chat-btn",
-        text: "Send to Chat",
-        on: { click: () => onSendToChat && onSendToChat(rendered.rendered) },
-      }),
-      el("button", {
-        class: "btn",
-        type: "button",
-        id: "template-copy-btn",
-        text: copied ? "Copied" : "Copy prompt",
-        on: { click: () => onCopyPrompt && onCopyPrompt(rendered.rendered) },
-      }),
-    ];
-    if (meta.key === "factory") {
-      const canDraft = typeof onDraftRun === "function";
-      actionButtons.push(
-        el("button", {
-          class: "btn",
-          type: "button",
-          id: "template-open-factories-btn",
-          text: canDraft ? "Review in Runs" : "Open in Factories",
-          on: {
-            click: () => {
-              if (canDraft) onDraftRun(rendered.rendered);
-              else if (onOpenInFactories) onOpenInFactories(rendered);
-            },
-          },
-        }),
-      );
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    for (const field of form.querySelectorAll("[required]")) {
+      if (!field.value.trim()) {
+        field.setCustomValidity("Fill in this field.");
+        field.reportValidity();
+        return;
+      }
     }
-
-    box.append(
-      el(
-        "div",
-        { class: "template-rendered-box", id: "template-rendered-box" },
-        el("p", { class: "template-rendered-label", text: "Rendered prompt" }),
-        el("pre", {
-          class: "template-rendered-text",
-          id: "template-rendered-text",
-          text: rendered.rendered,
-        }),
-        el("div", { class: "template-actions" }, actionButtons),
-      ),
-    );
-  }
-
+    if (!rendering && !form.querySelector("#template-render-btn").hidden) props.onSubmitRender?.(detail.id);
+  });
+  box.append(form);
+  if (preview) box.append(previewBox(props, preview));
   return box;
 }
 
-export function renderTemplates(
-  root,
-  {
-    uiLevel = "chat",
-    loading = false,
-    error = "",
-    data = null,
-    activeTab = "all",
-    selectedId = "",
-    detailLoading = false,
-    detailError = "",
-    detail = null,
-    inputValues = {},
-    rendering = false,
-    renderError = "",
-    rendered = null,
-    copied = false,
-    onSelectTab,
-    onSelectTemplate,
-    onCloseDetail,
-    onRetry,
-    onRetryDetail,
-    onInputChange,
-    onSubmitRender,
-    onSendToChat,
-    onCopyPrompt,
-    onOpenInFactories,
-    onDraftRun,
-    onOpenShowMore,
+function buildRow(item, showSetup, select) {
+  return el("button", {
+    type: "button", class: "template-card",
+    attrs: { "data-template-id": item.id, "data-template-kind": item.kind },
+    on: { click: () => select?.(item.id) },
   },
-) {
-  clear(root);
-  const currentLevel = normalizeLevel(uiLevel);
-  const allTemplates = Array.isArray(data && data.templates) ? data.templates : [];
-
-  const visibleTemplates = allTemplates.filter((tpl) =>
-    isLevelVisible(templateLevel(tpl), currentLevel),
+    el("span", { class: "template-card-title", text: item.title || item.id }),
+    item.summary ? el("span", { class: "template-card-summary", text: item.summary }) : null,
+    showSetup && item.ready === false ? el("span", { class: "template-setup", text: "Needs setup" }) : null,
   );
-  const hiddenCount = allTemplates.length - visibleTemplates.length;
+}
 
-  const page = el(
-    "div",
-    { class: "view templates-view", attrs: { "data-loaded": data ? "true" : "false" } },
-    el(
-      "div",
-      { class: "page-head templates-head" },
-      el(
-        "div",
-        { class: "page-head-main templates-head-copy" },
-        el("h1", { class: "title", text: "Templates", tabindex: -1 }),
-        el("p", {
-          class: "lede",
-          text: "Choose a template, fill in the details and review the prompt before using it.",
-        }),
-      ),
-    ),
-  );
-
-  if (loading && !data) {
-    page.append(skeleton(4, "templates"));
-    root.append(page);
-    return;
+function buildCatalog(props, previous) {
+  const level = normalizeLevel(props.uiLevel);
+  const items = props.data?.templates || [];
+  const visible = items.filter((item) => visibleAt(item, level));
+  const groups = SECTIONS.filter((group) => isLevelVisible(group.level, level));
+  const tab = groups.some((group) => group.key === props.activeTab) ? props.activeTab : "all";
+  const catalog = el("div", { id: "template-catalog", hidden: !!props.selectedId });
+  const head = el("div", { class: "page-head templates-head" }, el("h1", { class: "title", text: "Templates", tabIndex: -1 }));
+  catalog.append(head);
+  if (!props.data && props.loading) {
+    catalog.append(skeleton(4, "templates"));
+    return catalog;
+  }
+  if (props.error) {
+    catalog.append(notice(props.data ? "warn" : "danger", props.error, {
+      actions: [button("Try again", () => props.onRetry?.())],
+    }));
+    if (!props.data) return catalog;
   }
 
-  if (error && !data) {
-    page.append(
-      notice("danger", error, {
-        actions: [
-          el("button", {
-            class: "btn sm",
-            type: "button",
-            text: "Try again",
-            on: { click: () => onRetry && onRetry() },
-          }),
-        ],
-      }),
-    );
-    root.append(page);
-    return;
-  }
-
-  if (error) {
-    page.append(notice("warn", error));
-  }
-
-  const visibleSections = SECTIONS.filter((sec) => isLevelVisible(sec.minLevel, currentLevel));
-  const countsByKind = new Map();
-  for (const sec of SECTIONS) countsByKind.set(sec.key, 0);
-  for (const tpl of visibleTemplates) {
-    const key = kindMeta(tpl.kind).key;
-    countsByKind.set(key, (countsByKind.get(key) || 0) + 1);
-  }
-
-  const effectiveTab =
-    activeTab === "all" || visibleSections.some((s) => s.key === activeTab) ? activeTab : "all";
-
-  if (visibleSections.length > 1) {
-    const tabBar = el("div", {
-      class: "templates-tabs",
-      attrs: { role: "group", "aria-label": "Template categories" },
-    });
-    const tabs = [
-      { key: "all", label: "All", count: visibleTemplates.length },
-      ...visibleSections.map((sec) => ({
-        key: sec.key,
-        label: sec.title,
-        count: countsByKind.get(sec.key) || 0,
-      })),
-    ];
-    for (const t of tabs) {
-      tabBar.append(
-        el(
-          "button",
-          {
-            class: "templates-tab",
-            type: "button",
-            attrs: {
-              "data-templates-tab": t.key,
-              "aria-pressed": effectiveTab === t.key ? "true" : "false",
-            },
-            on: { click: () => onSelectTab && onSelectTab(t.key) },
-          },
-          el("span", { text: t.label }),
-          el("span", { class: "templates-tab-count", text: String(t.count) }),
-        ),
-      );
-    }
-    page.append(tabBar);
-  }
-
-  const detailNode = buildDetailPanel({
-    selectedId,
-    detailLoading,
-    detailError,
-    detail,
-    inputValues,
-    rendering,
-    renderError,
-    rendered,
-    copied,
-    onClose: onCloseDetail,
-    onRetryDetail,
-    onInputChange,
-    onSubmitRender,
-    onSendToChat,
-    onCopyPrompt,
-    onOpenInFactories,
-    onDraftRun,
+  const search = el("input", {
+    type: "search", id: "templates-search", placeholder: "Find a template", autocomplete: "off",
+    value: previous?.querySelector("#templates-search")?.value || "",
+    attrs: { "aria-label": "Search templates" },
   });
-  if (detailNode) {
-    page.append(detailNode);
-  }
-
-  if (visibleTemplates.length === 0) {
-    page.append(
-      empty("No templates available at this level yet.", {
-        detail: "Try refreshing or showing more sections to see Work recipes and Factory jobs.",
-      }),
-    );
-  } else {
-    const sectionsToRender =
-      effectiveTab === "all"
-        ? visibleSections
-        : visibleSections.filter((s) => s.key === effectiveTab);
-
-    for (const sec of sectionsToRender) {
-      const items = visibleTemplates.filter((tpl) => kindMeta(tpl.kind).key === sec.key);
-      if (items.length === 0 && effectiveTab === "all") continue;
-
-      const sectionEl = el(
-        "section",
-        {
-          class: "templates-section",
-          attrs: { "data-templates-section": sec.key },
-        },
-        el(
-          "div",
-          { class: "templates-section-head" },
-          el("h2", { class: "templates-section-title", text: sec.title }),
-          el("p", { class: "templates-section-desc", text: sec.description }),
-        ),
-      );
-
-      if (items.length === 0) {
-        sectionEl.append(empty("No " + sec.title.toLowerCase() + " yet."));
-      } else {
-        sectionEl.append(
-          el(
-            "div",
-            { class: "templates-grid" },
-            items.map((tpl) =>
-              buildTemplateCard(tpl, {
-                selected: selectedId === tpl.id,
-                onSelect: onSelectTemplate,
-              }),
-            ),
-          ),
-        );
-      }
-
-      page.append(sectionEl);
+  const filter = el("select", { id: "templates-filter", attrs: { "aria-label": "Setup status" } },
+    el("option", { value: "all", text: "All statuses" }),
+    el("option", { value: "ready", text: "Ready" }),
+    el("option", { value: "setup", text: "Needs setup" }),
+  );
+  filter.value = previous?.querySelector("#templates-filter")?.value || "all";
+  const live = el("span", { class: "sr-only", attrs: { role: "status" } });
+  const list = el("div", { class: "template-list" });
+  const tabs = el("div", { class: "tab-bar templates-tabs", attrs: { role: "group", "aria-label": "Template categories" } });
+  if (groups.length > 1) {
+    for (const { key, label, title } of [{ key: "all", label: "All", title: "All templates" }, ...groups]) {
+      tabs.append(el("button", {
+        class: "tab-btn", type: "button", title,
+        attrs: { "data-templates-tab": key, "aria-pressed": key === tab },
+        on: { click: () => props.onSelectTab?.(key) },
+      }, label, el("span", { class: "templates-tab-count" })));
     }
+    tabs.addEventListener("keydown", (event) => {
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+      event.preventDefault();
+      const current = event.target;
+      const next = event.key === "ArrowRight"
+        ? current.nextElementSibling || tabs.firstElementChild
+        : current.previousElementSibling || tabs.lastElementChild;
+      next.click();
+    });
+    head.append(tabs);
+  }
+  catalog.append(el("div", { class: "templates-filters" }, search, filter), live, list);
+
+  function reset() {
+    search.value = "";
+    filter.value = "all";
+    if (tab !== "all") props.onSelectTab?.("all");
+    else update();
+    search.focus();
+  }
+  function update() {
+    const words = search.value.toLowerCase().trim().split(/\s+/).filter(Boolean);
+    list.classList.toggle("has-search", !!words.length);
+    const hits = visible.filter((item) => {
+      if (filter.value !== "all" && (item.ready === false ? "setup" : "ready") !== filter.value) return false;
+      const terms = [item.id, item.title, item.summary, sectionFor(item).title, ...(item.needs_status || []).map((n) => n.label)];
+      const text = terms.join(" ").toLowerCase();
+      return words.every((word) => text.includes(word));
+    });
+    const results = document.createDocumentFragment();
+    let count = 0;
+    for (const group of groups) {
+      const rows = hits.filter((item) => sectionFor(item) === group);
+      const counter = tabs.querySelector('[data-templates-tab="' + group.key + '"] span');
+      if (counter) counter.textContent = rows.length;
+      if (!rows.length || (tab !== "all" && group.key !== tab)) continue;
+      count += rows.length;
+      const allNeedSetup = rows.every((item) => item.ready === false);
+      results.append(el("section", { class: "templates-section", attrs: { "data-templates-section": group.key } },
+        el("h2", { class: "templates-section-title" }, group.title,
+          groups.length === 1 ? el("span", { class: "templates-tab-count", text: rows.length }) : null,
+          allNeedSetup ? el("span", { class: "template-setup", text: "Needs setup" }) : null),
+        rows.map((item) => buildRow(item, !allNeedSetup, props.onSelectTemplate)),
+      ));
+    }
+    if (tabs.firstChild) tabs.firstChild.lastChild.textContent = hits.length;
+    live.textContent = count + (count === 1 ? " template" : " templates");
+    if (!count) results.append(empty(visible.length ? "No matching templates" : "No templates available", {
+      actions: visible.length ? [button("Clear filters", reset, { id: "templates-clear" })] : [],
+    }));
+    list.replaceChildren(results);
+  }
+  search.addEventListener("input", update);
+  filter.addEventListener("change", update);
+  search.addEventListener("keydown", (event) => {
+    if (event.isComposing) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      reset();
+    } else if (event.key === "Enter" && list.querySelectorAll(".template-card").length === 1) {
+      list.querySelector(".template-card").click();
+    }
+  });
+  update();
+
+  const hidden = items.length - visible.length;
+  if (hidden) {
+    const next = LEVEL_META[nextLevelFor(level)]?.label || "All tools";
+    head.append(el("div", { id: "templates-show-more-note", class: "templates-more-note" },
+      el("span", { text: hidden + " more in " + next }),
+      props.onOpenShowMore ? button("Show more", (event) => props.onOpenShowMore(event.currentTarget), {
+        id: "templates-show-more-btn", class: "btn sm",
+      }) : null,
+    ));
+  }
+  return catalog;
+}
+
+export function renderTemplates(root, props) {
+  const previous = root.querySelector(".templates-view");
+  const active = previous?.contains(document.activeElement) ? document.activeElement : null;
+  const opened = previous?.dataset.opened || previous?.dataset.returnTo;
+  const page = el("div", {
+    class: "view templates-view", attrs: { "data-loaded": !!props.data, "data-opened": props.selectedId || "" },
+  });
+  if (props.selectedId) page.append(buildDetail(props));
+  page.append(buildCatalog(props, previous));
+  root.replaceChildren(page);
+  const prompt = page.querySelector("#template-rendered-text");
+  if (prompt && prompt.scrollHeight > prompt.clientHeight + 1) {
+    const expand = page.querySelector("#template-expand");
+    expand.hidden = false;
+    const prior = previous?.querySelector("#template-rendered-text");
+    if (prior?.classList.contains("is-expanded")) expand.click();
+    else if (prior) prompt.scrollTop = prior.scrollTop;
   }
 
-  if (hiddenCount > 0) {
-    const nextLvl = nextLevelFor(currentLevel);
-    const nextLabel = nextLvl && LEVEL_META[nextLvl] ? LEVEL_META[nextLvl].label : "Work";
-    const plural = hiddenCount === 1 ? "template is" : "templates are";
-    page.append(
-      el(
-        "div",
-        { class: "templates-more-note", id: "templates-show-more-note" },
-        el("p", {
-          class: "templates-more-note-text",
-          text:
-            hiddenCount +
-            " more " +
-            plural +
-            " available in " +
-            nextLabel +
-            " (Work recipes and Factory jobs).",
-        }),
-        onOpenShowMore
-          ? el("button", {
-              class: "btn sm",
-              type: "button",
-              id: "templates-show-more-btn",
-              text: "Show more",
-              on: { click: (ev) => onOpenShowMore(ev.currentTarget) },
-            })
-          : null,
-      ),
-    );
+  // The host repaints on both navigation and asynchronous list/detail refreshes.
+  let target;
+  if (props.selectedId) {
+    if (prompt && !previous?.querySelector("#template-rendered-text")) {
+      target = prompt;
+    } else if (props.renderError && !previous?.querySelector('[role="alert"]')) {
+      target = page.querySelector('[role="alert"]');
+      if (target) target.tabIndex = -1;
+    } else if (props.detail && !previous?.querySelector("#template-render-form")) {
+      target = page.querySelector("#template-detail-title");
+    }
+  } else if (opened || active?.dataset.templateId) {
+    if (opened) page.dataset.returnTo = opened;
+    target = Array.from(page.querySelectorAll(".template-card")).find((row) =>
+      row.dataset.templateId === (opened || active.dataset.templateId));
+    if (!target) delete page.dataset.returnTo;
+  } else if (active?.dataset.templatesTab || active?.id === "templates-clear") {
+    target = page.querySelector(active.id === "templates-clear" ? "#templates-search" : '[aria-pressed="true"]');
   }
-
-  root.append(page);
+  if (!target && active?.id) target = page.querySelector("#" + CSS.escape(active.id));
+  if (!target || target.closest("[hidden]")) return;
+  target.focus({ preventScroll: true });
+  if (target.setSelectionRange && active?.id === target.id) target.setSelectionRange(active.selectionStart, active.selectionEnd);
+  requestAnimationFrame(() => {
+    if (!target.isConnected) return;
+    if (page.dataset.returnTo) {
+      delete page.dataset.returnTo;
+      if (document.activeElement.matches("body, h1")) target.focus({ preventScroll: true });
+    }
+    if (target === document.activeElement) (target.closest("#template-rendered-box") || target).scrollIntoView({ block: "nearest" });
+  });
 }

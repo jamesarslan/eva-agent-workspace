@@ -4,11 +4,12 @@ struct GithubFixture(String);
 
 impl PluginLoader for GithubFixture {
     fn list_candidates(&self, selection: &PluginSelection) -> Vec<PluginCandidate> {
-        assert!(matches!(selection, PluginSelection::All));
+        assert!(selection.allows_account("fixture"));
         vec![PluginCandidate {
             key: "github-2".into(),
             plugin_name: "GitHub".into(),
             account_id: "fixture".into(),
+            consent: PluginConsent::default(),
             eva_enabled: true,
             catalogue_line: "github-2: GitHub repositories.".into(),
             setup_guidance: vec![],

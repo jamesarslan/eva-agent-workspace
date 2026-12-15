@@ -36,7 +36,7 @@ function choiceName(row, choices) {
   return row.label + (row.shared ? " (" + row.model + ")" : row.managed ? " (Eva)" : " (CLI)");
 }
 
-function connectionSummary(row) {
+export function connectionSummary(row) {
   const effort = row.shared && row.reasoning_effort && row.reasoning_effort !== "auto"
     ? row.reasoning_effort + " effort" : "";
   const model = row.model && !row.billing?.includes(row.model) ? row.model : "";

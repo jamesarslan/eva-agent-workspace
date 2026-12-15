@@ -29,6 +29,15 @@ const INVALID_PI_NAMES: &str = "Choose distinct Pi tool names using letters, num
 const RELATIVE_FOLDER: &str =
     "Enter the full path to the project folder on the computer running Eva.";
 
+// A first setup checks the absence of this service while holding the same
+// lock as a normal save. A second window cannot replace another connection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InitialAccess {
+    Standard,
+    Off,
+    FirstConnection,
+}
+
 /// Per-harness and per-project enable switches stored for an account.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountEnabled {
@@ -47,11 +56,25 @@ pub struct AccountEnabled {
     /// Native Pi Chat only. Neither OMP nor a Pi project preference grants access.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pi_chat_tools: Vec<String>,
+    /// Independent Chat grants. Project launch preferences never enable Chat.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub codex_chat_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claude_chat_tools: Vec<String>,
     pub harnesses: BTreeMap<String, bool>,
     pub projects: BTreeMap<String, bool>,
 }
 
 impl AccountEnabled {
+    fn chat_grants(&mut self) -> [&mut Vec<String>; 4] {
+        [
+            &mut self.omp_chat_tools,
+            &mut self.pi_chat_tools,
+            &mut self.codex_chat_tools,
+            &mut self.claude_chat_tools,
+        ]
+    }
+
     pub fn freehand_chat_enabled(&self) -> bool {
         self.freehand_chat_only || self.harnesses.get(Harness::Freehand.id()) == Some(&true)
     }
@@ -79,6 +102,10 @@ pub struct AccountRecord {
     pub created: String,
     pub updated: String,
     pub enabled: AccountEnabled,
+    /// Invalidates per-chat approvals when this account is replaced or disabled.
+    /// Older accounts use their original ID until the first such change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_revision: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub managed_browser: bool,
     pub read_only: bool,
@@ -86,6 +113,19 @@ pub struct AccountRecord {
     pub allowed_tools: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tested: Option<TestedInfo>,
+}
+
+impl AccountRecord {
+    /// Claude and Codex Chat use only the exact linked folders, when set.
+    pub fn allows_chat_project(&self, project: Option<&Path>) -> bool {
+        let Some(path) = project else {
+            return self.enabled.projects.is_empty();
+        };
+        path.is_absolute() && path.is_dir() && fs::canonicalize(path).is_ok_and(|root| {
+            fold_path(&root.to_string_lossy()) == fold_path(&path.to_string_lossy())
+                && (self.enabled.projects.is_empty() || on_project(self, &root))
+        })
+    }
 }
 
 // Finder and Explorer can supply the application bundle or install directory.
@@ -307,20 +347,20 @@ impl<V: Vault> PluginStore<V> {
         self.data_dir.join(STORE_FILE)
     }
 
-    /// List every saved account, sorted by `(service, label.to_lowercase())`.
-    pub fn list_accounts(&self, project: Option<&Path>) -> Result<Vec<AccountView>, Error> {
-        let root = match project {
-            Some(p) => Some(canonical_dir(p)?),
-            None => None,
-        };
-        let store = self.load_store()?;
-        let mut records: Vec<&AccountRecord> = store.accounts.values().collect();
+    /// Read saved account metadata without checking credentials or project folders.
+    pub fn account_records(&self) -> Result<Vec<AccountRecord>, Error> {
+        let mut records: Vec<_> = self.load_accounts()?.into_values().collect();
         records.sort_by(|a, b| {
             (a.service.as_str(), a.label.to_lowercase())
                 .cmp(&(b.service.as_str(), b.label.to_lowercase()))
         });
-        Ok(records
-            .into_iter()
+        Ok(records)
+    }
+
+    /// List every saved account, sorted by service and lowercase label.
+    pub fn list_accounts(&self, project: Option<&Path>) -> Result<Vec<AccountView>, Error> {
+        let root = project.map(canonical_dir).transpose()?;
+        Ok(self.account_records()?.iter()
             .map(|r| self.view_record(r, root.as_deref()))
             .collect())
     }
@@ -396,7 +436,7 @@ impl<V: Vault> PluginStore<V> {
         account_id: Option<&str>,
         forget: &[&str],
     ) -> Result<AccountView, Error> {
-        self.save_account_inner(service, label, fields, secrets, account_id, forget, true)
+        self.save_account_inner(service, label, fields, secrets, account_id, forget, InitialAccess::Standard)
     }
 
     /// Create an account with no engine access, even if a later setup step fails.
@@ -407,7 +447,19 @@ impl<V: Vault> PluginStore<V> {
         fields: &BTreeMap<String, String>,
         secrets: &BTreeMap<String, String>,
     ) -> Result<AccountView, Error> {
-        self.save_account_inner(service, label, fields, secrets, None, &[], false)
+        self.save_account_inner(service, label, fields, secrets, None, &[], InitialAccess::Off)
+    }
+
+    /// Create a first, unshared connection. An existing account is always left alone.
+    pub fn add_first_connection(
+        &self,
+        service: &str,
+        label: &str,
+        fields: &BTreeMap<String, String>,
+    ) -> Result<AccountView, Error> {
+        self.save_account_inner(
+            service, label, fields, &BTreeMap::new(), None, &[], InitialAccess::FirstConnection,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -419,7 +471,7 @@ impl<V: Vault> PluginStore<V> {
         secrets: &BTreeMap<String, String>,
         account_id: Option<&str>,
         forget: &[&str],
-        enable_eva: bool,
+        initial: InitialAccess,
     ) -> Result<AccountView, Error> {
         let entry = self
             .catalog
@@ -443,6 +495,11 @@ impl<V: Vault> PluginStore<V> {
 
         let (_guard, mut store) = self.load_for_update()?;
         let is_new = account_id.is_none();
+        if initial == InitialAccess::FirstConnection
+            && store.accounts.values().any(|a| a.service == entry.id)
+        {
+            return Err(Error::conflict("This plugin already has a connection. Refresh to see it."));
+        }
 
         let (ident, mut record) = match account_id {
             None => {
@@ -461,9 +518,10 @@ impl<V: Vault> PluginStore<V> {
                     has: BTreeMap::new(),
                     created: now_utc(),
                     updated: String::new(),
+                    native_revision: None,
                     managed_browser: false,
                     enabled: AccountEnabled {
-                        eva: Some(enable_eva && !matches!(entry.id.as_str(), "neptune-memory" | "firecrawl-local")),
+                        eva: Some(initial == InitialAccess::Standard && !matches!(entry.id.as_str(), "neptune-memory" | "firecrawl-local")),
                         ..AccountEnabled::default()
                     },
                     read_only: matches!(entry.id.as_str(), "github-cli" | "notion-cli" | "firecrawl-local") || entry.read_only_enforced(),
@@ -499,8 +557,12 @@ impl<V: Vault> PluginStore<V> {
         let next_fields = clean_fields(entry, fields, &record.fields)?;
         if next_fields != record.fields || !secret_values.is_empty() || !dropped.is_empty() {
             // A changed identity or endpoint requires a new sharing decision.
-            record.enabled.omp_chat_tools.clear();
-            record.enabled.pi_chat_tools.clear();
+            if !is_new {
+                record.native_revision = Some(random_hex_16()?);
+            }
+            for grant in record.enabled.chat_grants() {
+                grant.clear();
+            }
         }
         record.fields = next_fields;
         record.label = label.clone();
@@ -711,6 +773,9 @@ impl<V: Vault> PluginStore<V> {
             .accounts
             .get_mut(account_id)
             .ok_or_else(Error::no_account)?;
+        if !eva && record.enabled.eva.unwrap_or(true) {
+            record.native_revision = Some(random_hex_16()?);
+        }
         record.enabled.eva = Some(eva);
         // A web form round-trips the effective chat choices, including the
         // legacy default. Do not turn that default into a new project grant.
@@ -734,6 +799,7 @@ impl<V: Vault> PluginStore<V> {
         if record.managed_browser == managed {
             return Ok(());
         }
+        record.native_revision = Some(random_hex_16()?);
         record.managed_browser = managed;
         record.tested = None;
         record.updated = now_utc();
@@ -752,6 +818,18 @@ impl<V: Vault> PluginStore<V> {
             return Err(Error::validation(INVALID_PI_NAMES));
         }
         self.set_chat_tools(account_id, names, |enabled| &mut enabled.pi_chat_tools)
+    }
+
+    /// Share previously approved tools with Codex Chat only.
+    pub fn set_codex_chat_tools(&self, account_id: &str, names: &[String]) -> Result<(), Error> {
+        validate_cli_names(names)?;
+        self.set_chat_tools(account_id, names, |enabled| &mut enabled.codex_chat_tools)
+    }
+
+    /// Share previously approved tools with Claude Chat only.
+    pub fn set_claude_chat_tools(&self, account_id: &str, names: &[String]) -> Result<(), Error> {
+        validate_cli_names(names)?;
+        self.set_chat_tools(account_id, names, |enabled| &mut enabled.claude_chat_tools)
     }
 
     fn set_chat_tools(
@@ -781,6 +859,16 @@ impl<V: Vault> PluginStore<V> {
     /// Native Pi grants only. Project preferences, OMP and legacy settings never count.
     pub fn pi_chat_accounts(&self) -> Result<Vec<AccountRecord>, Error> {
         self.chat_accounts(|enabled| &enabled.pi_chat_tools)
+    }
+
+    /// Exact Codex Chat grants. Callers must also check the current project.
+    pub fn codex_chat_accounts(&self) -> Result<Vec<AccountRecord>, Error> {
+        self.chat_accounts(|enabled| &enabled.codex_chat_tools)
+    }
+
+    /// Exact Claude Chat grants. Callers must also check the current project.
+    pub fn claude_chat_accounts(&self) -> Result<Vec<AccountRecord>, Error> {
+        self.chat_accounts(|enabled| &enabled.claude_chat_tools)
     }
 
     fn chat_accounts(
@@ -950,8 +1038,10 @@ impl<V: Vault> PluginStore<V> {
         // generic form submits a false default for services without a switch.
         let on = on || matches!(record.service.as_str(), "github-cli" | "notion-cli" | "firecrawl-local");
         if record.read_only != on {
-            record.enabled.omp_chat_tools.clear();
-            record.enabled.pi_chat_tools.clear();
+            record.native_revision = Some(random_hex_16()?);
+            for grant in record.enabled.chat_grants() {
+                grant.clear();
+            }
         }
         record.read_only = on;
         record.updated = now_utc();
@@ -985,8 +1075,9 @@ impl<V: Vault> PluginStore<V> {
             .get_mut(account_id)
             .ok_or_else(Error::no_account)?;
         record.allowed_tools = unique.into_iter().collect();
-        record.enabled.omp_chat_tools.retain(|name| record.allowed_tools.contains(name));
-        record.enabled.pi_chat_tools.retain(|name| record.allowed_tools.contains(name));
+        for grant in record.enabled.chat_grants() {
+            grant.retain(|name| record.allowed_tools.contains(name));
+        }
         record.updated = now_utc();
         let record_clone = record.clone();
         self.write_store_atomic(&store)?;
@@ -1019,8 +1110,9 @@ impl<V: Vault> PluginStore<V> {
             .get_mut(account_id)
             .ok_or_else(Error::no_account)?;
         record.allowed_tools.retain(|t| t != &clean);
-        record.enabled.omp_chat_tools.retain(|t| t != &clean);
-        record.enabled.pi_chat_tools.retain(|t| t != &clean);
+        for grant in record.enabled.chat_grants() {
+            grant.retain(|t| t != &clean);
+        }
         record.updated = now_utc();
         let record_clone = record.clone();
         self.write_store_atomic(&store)?;
@@ -1436,7 +1528,29 @@ fn parse_record(raw: &Value, ident: &str) -> Option<AccountRecord> {
     if !valid_pi_chat_names(&pi_chat_tools) {
         pi_chat_tools.clear();
     }
+    let raw_projects = enabled_obj.and_then(|e| e.get("projects"));
+    let projects = parse_bool_map(raw_projects, None);
+    let cli_names = |key| {
+        let Some(raw) = enabled_obj.and_then(|e| e.get(key)).and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        // Never reinterpret a missing or damaged restriction as unrestricted.
+        if raw_projects.and_then(Value::as_object).is_none_or(|map| map.len() != projects.len()) {
+            return Vec::new();
+        }
+        let mut names: Vec<_> = raw.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+        names.sort_unstable();
+        if names.len() != raw.len()
+            || validate_cli_names(&names).is_err()
+            || names.iter().any(|name| !allowed_tools.contains(name))
+        {
+            return Vec::new();
+        }
+        names
+    };
     let enabled = AccountEnabled {
+        codex_chat_tools: cli_names("codex_chat_tools"),
+        claude_chat_tools: cli_names("claude_chat_tools"),
         omp_chat_tools,
         pi_chat_tools,
         eva: enabled_obj
@@ -1449,7 +1563,7 @@ fn parse_record(raw: &Value, ident: &str) -> Option<AccountRecord> {
             enabled_obj.and_then(|e| e.get("harnesses")),
             Some(&harness_ids),
         ),
-        projects: parse_bool_map(enabled_obj.and_then(|e| e.get("projects")), None),
+        projects,
     };
 
     let tested = obj
@@ -1484,11 +1598,32 @@ fn parse_record(raw: &Value, ident: &str) -> Option<AccountRecord> {
             .map(|s| clean_text(s, 40))
             .unwrap_or_default(),
         enabled,
+        native_revision: match obj.get("native_revision") {
+            Some(value) => Some(value.as_str().filter(|s| is_account_id(s))?.to_owned()),
+            None => None,
+        },
         managed_browser: obj.get("managed_browser").and_then(Value::as_bool) == Some(true),
         read_only: obj.get("read_only").and_then(Value::as_bool) == Some(true),
         allowed_tools,
         tested,
     })
+}
+
+// mcp__eva_<16 hex digits>__ consumes 27 of 64 characters. Tool names
+// cannot contain a second separator, wildcards or syntax in an allowlist.
+fn validate_cli_names(names: &[String]) -> Result<(), Error> {
+    let mut seen = BTreeSet::new();
+    if names.iter().any(|name| {
+        !(1..=37).contains(&name.len())
+            || name.contains("__")
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            || !seen.insert(name)
+    }) {
+        return Err(Error::validation(
+            "Claude and Codex need unique tool names of 1–37 letters (A–Z or a–z), digits, hyphens or single underscores.",
+        ));
+    }
+    Ok(())
 }
 
 fn valid_pi_chat_names(names: &[String]) -> bool {
@@ -1846,8 +1981,8 @@ pub(crate) fn on_project(record: &AccountRecord, root: &Path) -> bool {
     record
         .enabled
         .projects
-        .keys()
-        .any(|p| fold_path(p) == key)
+        .iter()
+        .any(|(p, enabled)| *enabled && fold_path(p) == key)
 }
 
 fn set_project(record: &mut AccountRecord, root: &Path, on: bool) {
@@ -1861,6 +1996,13 @@ fn set_project(record: &mut AccountRecord, root: &Path, on: bool) {
         .collect();
     if on {
         projects.insert(root.to_string_lossy().into_owned(), true);
+    }
+    // Adding another linked project or removing the last restriction must
+    // never extend a saved Chat grant to new folders.
+    let old_len = record.enabled.projects.len();
+    if old_len > 0 && (projects.is_empty() || projects.len() > old_len) {
+        record.enabled.codex_chat_tools.clear();
+        record.enabled.claude_chat_tools.clear();
     }
     record.enabled.projects = projects;
 }

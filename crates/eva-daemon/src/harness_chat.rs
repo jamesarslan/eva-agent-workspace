@@ -725,7 +725,7 @@ fn approval_step_key(tool_name: &str, args: &Value) -> String {
     format!("{}:{}", tool_name.trim(), canonical_json_trimmed(args))
 }
 
-fn looks_like_secret_key(key: &str) -> bool {
+pub(crate) fn looks_like_secret_key(key: &str) -> bool {
     let low = key.to_ascii_lowercase();
     low.contains("secret")
         || low.contains("token")
@@ -989,6 +989,8 @@ fn prompt_for_builtin_tool(req: &ApprovalRequest, workspace: &Path) -> ApprovalP
 // ------------------------------------------------------------------------------------------------
 
 mod github;
+mod plugin_consent;
+use plugin_consent::PluginConsent;
 
 /// One added plugin account offered in the model catalogue.
 #[derive(Clone, Debug)]
@@ -997,6 +999,8 @@ pub struct PluginCandidate {
     pub key: String,
     /// Account ID in `eva-plugins`.
     pub account_id: String,
+    /// Owner-side permission snapshot. Never included in the model catalogue.
+    consent: PluginConsent,
     /// Only interactive Eva Native chats use the account's engine selection.
     pub eva_enabled: bool,
     /// Display name of the plugin service (e.g. `"GitHub"`).
@@ -1014,6 +1018,11 @@ pub trait PluginLoader: Send + Sync {
         let mut candidates = self.list_candidates(selection);
         candidates.retain(|candidate| candidate.eva_enabled);
         candidates
+    }
+    fn still_shared(&self, expected: &PluginCandidate) -> bool {
+        self.chat_candidates(&PluginSelection::Accounts(vec![expected.account_id.clone()]))
+            .iter()
+            .any(|c| c.account_id == expected.account_id && c.consent == expected.consent)
     }
     fn build_mcp_config(&self, account_id: &str) -> Result<PluginConfig, eva_plugins::Error>;
     fn account_exists(&self, account_id: &str) -> bool {
@@ -1040,7 +1049,7 @@ impl<V: Vault + Send + Sync> PluginLoader for StorePluginLoader<V> {
         if matches!(selection, PluginSelection::None) {
             return Vec::new();
         }
-        let Ok(accounts) = self.store.list_accounts(None) else {
+        let Ok(accounts) = self.store.account_records() else {
             return Vec::new();
         };
         let mut counts: HashMap<String, usize> = HashMap::new();
@@ -1069,6 +1078,7 @@ impl<V: Vault + Send + Sync> PluginLoader for StorePluginLoader<V> {
             };
             out.push(PluginCandidate {
                 key,
+                consent: PluginConsent::account(&acct),
                 account_id: acct.id,
                 eva_enabled: acct.enabled.eva.unwrap_or(true),
                 plugin_name: entry.label.clone(),
@@ -1139,6 +1149,7 @@ impl<V: Vault + Send + Sync> PluginLoader for CompositePluginLoader<V> {
             };
             out.push(PluginCandidate {
                 key: base_key.clone(),
+                consent: PluginConsent::custom(&srv),
                 account_id: format!("custom:{}", srv.id),
                 eva_enabled: true,
                 plugin_name: srv.name.clone(),
@@ -1361,6 +1372,15 @@ impl PluginSession {
         }
     }
 
+    fn check_consent(&self, account: &PluginCandidate) -> Result<(), String> {
+        if matches!(self.approval, PluginApprovalMode::Interactive(_))
+            && !self.loader.still_shared(account)
+        {
+            return Err("Plugin access changed. Review the account in Plugins and try again.".into());
+        }
+        Ok(())
+    }
+
     fn load_plugin(&self, key: &str) -> Result<Vec<McpToolDef>, String> {
         let norm = key.trim();
         let Some(cand) = self
@@ -1371,6 +1391,7 @@ impl PluginSession {
             return Err(format!("No plugin named '{norm}' is available."));
         };
 
+        self.check_consent(cand)?;
         if let Ok(guard) = self.loaded.lock() {
             if let Some(existing) = guard.get(&cand.key) {
                 return Ok(existing.defs.clone());
@@ -1390,6 +1411,7 @@ impl PluginSession {
             .loader
             .build_mcp_config(&cand.account_id)
             .map_err(|err| unavailable(&plain_plugin_error_reason(&err)))?;
+        self.check_consent(cand)?;
         let client = Arc::new(
             McpClient::connect(&config).map_err(|err| unavailable(&err.to_string()))?,
         );
@@ -1425,6 +1447,9 @@ impl PluginSession {
     ) -> ToolOutput {
         let norm_key = plugin_key.trim();
         let norm_tool = tool_name.trim();
+        let Some(account) = self.candidates.iter().find(|c| c.key.eq_ignore_ascii_case(norm_key)) else {
+            return ToolOutput::err(format!("No plugin named '{norm_key}' is available."));
+        };
         let topic = self.github_for(norm_key);
         let needs_load = self
             .loaded
@@ -1508,19 +1533,20 @@ impl PluginSession {
                         ));
                     }
                     if !allowed_turn {
+                        if let Err(message) = self.check_consent(account) {
+                            return ToolOutput::err(message);
+                        }
+                        let consent = &account.consent;
+                        let owner_label = consent.display_name(&approval_ctx.db, &plugin_name);
                         let title = format!("Use {plugin_name}: {tool_title}");
                         let args_body = format_args_body(&arguments);
-                        let detail = format!("{plugin_name}: {tool_title}\n{args_body}");
+                        let detail = format!("{owner_label}: {tool_title}\n{args_body}");
                         let body = format!(
-                            "Plugin: {plugin_name}\nTool: {tool_title}\nArguments:\n{args_body}"
+                            "Plugin: {owner_label}\nTool: {tool_title}\nArguments:\n{args_body}"
                         );
                         let tool_id = format!("{norm_key}__{norm_tool}");
-                        let session_allow = session_allow_for_plugin_tool(
-                            &loaded_key,
-                            &plugin_name,
-                            norm_tool,
-                            &tool_title,
-                        );
+                        let session_allow = consent.allow(&owner_label, norm_tool, &tool_title);
+                        let allow_key = session_allow.as_ref().map(|(key, _)| key.clone());
                         let prompt = ApprovalPrompt {
                             tool: tool_id.clone(),
                             event_tool_name: "use_plugin_tool".to_string(),
@@ -1530,7 +1556,8 @@ impl PluginSession {
                             body,
                             detail,
                             fingerprint: format!(
-                                "plugin:{norm_key}:{norm_tool}:{}",
+                                "plugin:{}:{norm_tool}:{}",
+                                consent.scope,
                                 canonical_json(&arguments)
                             ),
                             step_key: approval_step_key(&tool_id, &arguments),
@@ -1538,11 +1565,14 @@ impl PluginSession {
                         };
                         match approval_ctx.ask(prompt) {
                             ApprovalDecision::Allow => {
-                                if let Ok(mut s) = self.approved_this_turn.lock() {
-                                    s.insert((
-                                        loaded_key.to_ascii_lowercase(),
-                                        norm_tool.to_string(),
-                                    ));
+                                // A chat grant is revocable even during this turn.
+                                // Only carry forward a one-turn approval here.
+                                if !allow_key.is_some_and(|key| approval_ctx.db.has_chat_session_allow(
+                                    &approval_ctx.dot_id, &approval_ctx.thread_id, &key,
+                                )) {
+                                    if let Ok(mut s) = self.approved_this_turn.lock() {
+                                        s.insert((loaded_key.to_ascii_lowercase(), norm_tool.to_string()));
+                                    }
                                 }
                             }
                             ApprovalDecision::Deny(reason) => {
@@ -1570,6 +1600,11 @@ impl PluginSession {
             }
         }
 
+        // The account may have changed while the model was thinking or the
+        // owner was reviewing an approval. Never dispatch on the old client.
+        if let Err(message) = self.check_consent(account) {
+            return ToolOutput::err(message);
+        }
         let timeout = client.call_timeout().min(ctx.command_timeout);
         let page = arguments["page"].as_u64().unwrap_or(1);
         match client.call_tool(&def.name, arguments, Some(timeout), Some(ctx.cancel)) {
@@ -4978,6 +5013,7 @@ mod tests {
     use super::*;
 
     mod github_discovery;
+    mod native_plugin_approval;
 
     #[test]
     fn resumed_native_chat_refreshes_notes_without_rewriting_history_or_summary() {
@@ -5959,6 +5995,7 @@ mod tests {
         l
     }
 
+    #[cfg(unix)]
     fn make_cli_lane_cfg(id: &str, label: &str, bin: &Path) -> crate::config::LaneConfig {
         let mut l = make_disabled_openai_lane();
         l.id = id.into();
@@ -6750,6 +6787,7 @@ mod tests {
     }
 
     /// A write-capable agent writes without asking from Balanced up; at Safe every change asks first.
+    #[cfg(unix)]
     fn at_balanced(db: &EvaDb) {
         eva_worklevel::set(&db.data_dir(), eva_worklevel::WorkLevel::Balanced, eva_worklevel::SetFrom::Computer).unwrap();
     }
@@ -6934,6 +6972,7 @@ mod tests {
     }
 
     /// `(--repo, --profile)` of each run the fake wb of [`wb_that_logs_runs`] started.
+    #[cfg(unix)]
     fn runs_in(log: &Path) -> Vec<(String, String)> {
         let value = |words: &[&str], flag: &str| {
             words.iter().position(|w| *w == flag).and_then(|i| words.get(i + 1)).map(|s| s.to_string()).unwrap_or_default()
@@ -7003,6 +7042,7 @@ mod tests {
     }
 
     /// Serves the approval routes on a loopback port for a test; returns the base URL.
+    #[cfg(unix)]
     fn serve_approval_routes(cfg: &EvaConfig, db: &EvaDb, env: Option<BinEnv>) -> (tokio::runtime::Runtime, String) {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
@@ -7013,6 +7053,7 @@ mod tests {
     }
 
     /// `POST /api/approvals/{id}/decide` with `body`: (status, answer).
+    #[cfg(unix)]
     fn post_decide(base: &str, id: &str, body: Value) -> (u16, Value) {
         match ureq::post(&format!("{base}/api/approvals/{id}/decide")).send_json(body) {
             Ok(r) => (r.status(), r.into_json().unwrap_or(Value::Null)),
@@ -7021,6 +7062,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn pending_harness_card(db: &EvaDb) -> crate::db::ApprovalCard {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -7284,10 +7326,12 @@ mod tests {
     // ---- check_runs and send_file ------------------------------------------------------------
 
     /// One request the fake Bot API received: method, Content-Type, raw body.
+    #[cfg(unix)]
     type UploadCall = (String, String, Vec<u8>);
 
     /// A fake Bot API that keeps raw bodies (uploads are multipart). `sendMessage` answers with a
     /// message id; a method listed in `fail` answers HTTP 400 with a `description`.
+    #[cfg(unix)]
     fn spawn_upload_telegram(fail: &'static [&'static str]) -> (String, Arc<Mutex<Vec<UploadCall>>>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -7351,6 +7395,7 @@ mod tests {
     }
 
     /// The parts of a multipart body: (name, filename, content type, bytes).
+    #[cfg(unix)]
     fn multipart_parts(content_type: &str, body: &[u8]) -> Vec<(String, Option<String>, Option<String>, Vec<u8>)> {
         let boundary = content_type.split("boundary=").nth(1).expect("boundary").trim().to_string();
         let delim = format!("--{boundary}").into_bytes();
@@ -7377,8 +7422,10 @@ mod tests {
         parts
     }
 
+    #[cfg(unix)]
     const SEND_TOKEN: &str = "123456:TEST-ONLY-token-never-shown";
 
+    #[cfg(unix)]
     struct SendFixture {
         dir: PathBuf,
         ws: PathBuf,
@@ -7391,12 +7438,14 @@ mod tests {
         status_log: PathBuf,
     }
 
+    #[cfg(unix)]
     impl Drop for SendFixture {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
 
+    #[cfg(unix)]
     const LAMP_TASK: &str = "Make a 3D model of a desk lamp and export it\nKeep it simple.";
 
     #[cfg(unix)]
@@ -7427,6 +7476,7 @@ mod tests {
         SendFixture { dir, ws, repo, db, cfg, tg, calls, status_file, status_log }
     }
 
+    #[cfg(unix)]
     impl SendFixture {
         fn set_instances(&self, instances: Vec<Value>) {
             std::fs::write(&self.status_file, json!({ "instances": instances }).to_string()).unwrap();
@@ -7512,11 +7562,13 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn set_mtime(p: &Path, epoch: f64) {
         let f = std::fs::File::options().write(true).open(p).unwrap();
         f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs_f64(epoch)).unwrap();
     }
 
+    #[cfg(unix)]
     fn put(p: &Path, data: &[u8], epoch: f64) {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, data).unwrap();
@@ -7524,6 +7576,7 @@ mod tests {
     }
 
     /// A wb instance as `wb status --json` gives it: times as epoch-second strings, `repo` a name.
+    #[cfg(unix)]
     fn wb_instance(id: &str, pid: i64, started: f64, updated: f64, status: &str, stage_label: &str) -> Value {
         json!({
             "instance_id": id,
